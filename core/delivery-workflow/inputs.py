@@ -356,7 +356,7 @@ def mark_disposition(
     input_id: str,
     disposition: str,
     *,
-    intake_ref: str | None = None,
+    work_item_ref: str | None = None,
     now_dt: dt.datetime | None = None,
 ) -> dict:
     """Update the disposition overlay for `input_id` without rewriting monthly JSONL files."""
@@ -366,8 +366,8 @@ def mark_disposition(
         raise InputLedgerError("disposition is required", "usage")
     ts = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rec = {"disposition": disposition.strip(), "updated_at": ts}
-    if intake_ref:
-        rec["intake_ref"] = intake_ref
+    if work_item_ref:
+        rec["work_item_ref"] = work_item_ref
     with _inputs_lock(state_root):
         disps = _load_dispositions_unlocked(state_root)
         disps[input_id.strip()] = rec
@@ -418,8 +418,9 @@ def load_inputs(
                     overlay = disps.get(obj["input_id"])
                     if isinstance(overlay, dict):
                         obj = {**obj, "disposition": overlay.get("disposition", obj.get("disposition", "pending"))}
-                        if overlay.get("intake_ref"):
-                            obj["intake_ref"] = overlay["intake_ref"]
+                        wi_ref = overlay.get("work_item_ref") or overlay.get("intake_ref")
+                        if wi_ref:
+                            obj["work_item_ref"] = wi_ref
                     out.append(obj)
         except OSError:
             continue

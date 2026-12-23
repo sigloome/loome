@@ -1,6 +1,6 @@
 # delivery-workflow
 
-The generic delivery workflow: intake → iterations → tasks → engineering phases → release. Three skills drive it:
+The generic delivery workflow: unified `work_item` tree (with private `feedback` sidecar) → engineering phases → release. Three skills drive it:
 
 - [`triaging-intake`](../skills/triaging-intake/SKILL.md): collect requests, triage them, and start accepted ones.
 - [`requirements-management`](../skills/requirements-management/SKILL.md): iterations and tasks, breakdown, progress, and timesheets.
@@ -15,7 +15,7 @@ Python standard library only.
 | Path | What it is |
 | --- | --- |
 | `delivery.py` | the agent CLI (below) |
-| `config.py`, `data.py`, `intake.py`, `gates.py` | config lookup, the `loome data` client, the intake queue, the stage gates |
+| `config.py`, `data.py`, `work_items.py`, `gates.py` | config lookup, the `loome data` client, the unified work-item queue (with private `feedback` sidecar), the stage gates |
 | `inputs.py`, `callbacks.py` | Tier-1 private input ledger (`inputs`), declarative post-lifecycle callbacks and outbox (`callbacks`) |
 | `decision_check.py` | the decision recheck behind `decisions`, for review |
 | `pipeline.py` | automatic feedback chain config parsing, presets and resolution (`pipeline status`) |
@@ -93,16 +93,16 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `personal-main status\|sync [--repo DIR] …` | inspect or rebuild `<prefix>/<user>/master` (default `loome/<user>/master`) in an isolated temp worktree and auto-push with `--force-with-lease` (`--dry-run`, `--no-push`, `--no-fetch`, `--archive`, `--branch`) |
 | `self-apply <branch>` | loome's own repository only (the source checkout this install was made from): rebase, `dev/check.sh --changed`, independent review, fast-forward and push `main`, reinstall; `safety_paths` names the safety-relevant files it changed; a refusal names its `error.code` and leaves `main` as it was, unless `error.sha` is set (merged, then the push or reinstall failed) |
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
-| `tasks <iteration>` | the iteration's tasks (records whose `parent` is it) |
-| `decisions <iteration> [--path repo:path …]` | review: the decisions binding the iteration and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
-| `intake add/list/next/show/decide/edit/repro/start/complete/attach-report/archive/archive-stale/callback-add/link/unlink/apply-rules …` | the intake queue (requests, personal to-dos, follow-ups; `work` vs `telemetry` buckets, curated `--view`s); see [docs/intake.md](docs/intake.md) |
+| `tasks <work_item>` | the work item's children (records whose `parent` is it) |
+| `decisions <work_item> [--path repo:path …]` | review: the decisions binding the work item and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
+| `work-item add/list/next/show/decide/edit/repro/start/complete/attach-report/archive/archive-stale/callback-add/link/unlink/apply-rules …` | the unified work-item queue (12 states, `work` vs `telemetry` buckets, curated `--view`s; raw provenance stored on private `feedback` `FB-` sidecars); see [docs/intake.md](docs/intake.md) |
 | `inputs add/q/promote/prune …` | Tier-1 machine-local private input ledger (`<state-root>/inputs/<yyyy-mm>.jsonl`, 90d TTL, mode 0600) |
 | `callbacks list/emit …` | declarative post-lifecycle callbacks (`notify` -> handoff draft, internal `loop` / `unblock` hooks) |
 | `hitl route --type …` | channel-agnostic HITL routing (who to contact, where, fallback chain, quiet hours & cooldowns) |
 | `handoff draft/list/show/edit/reject/defer/send …` | human-gated outbound handoff drafts (G1 trust-zone scan, G2 allowlist, G3 `--confirm` + `--sha256`, G4 idempotent receipt) |
-| `gate check --evidence FILE [--phase P] [--iteration REF]` | check a phase's gates against an evidence file (and pre-release intake links for `merged`/`released`/`completed`); writes nothing |
-| `gate advance <iteration> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the iteration (blocks `released`/`completed` on open `blocks_release` intake items; warns on `warns_release` and at `merged`) |
-| `gate pre-release <iteration>` | list hard (`blocks_release`) and soft (`warns_release`) pre-release intake items and open counts for an iteration; writes nothing |
+| `gate check --evidence FILE [--phase P] [--work-item REF]` | check a phase's gates against an evidence file (and pre-release `blocks_release`/`warns_release` links for `merged`/`released`/`completed`); writes nothing |
+| `gate advance <WI-ref> --phase P --evidence FILE --by WHO [--rework-reason R]` | check, then record the phase and work-item status on the work item (blocks `released`/`completed` on open `blocks_release` work items; warns on `warns_release` and at `merged`) |
+| `gate pre-release <WI-ref>` | list hard (`blocks_release`) and soft (`warns_release`) pre-release work items and open counts for a work item; writes nothing |
 | `test select\|run\|record\|status\|policy\|trigger …` | select/run/record/check work-item tests, check full-suite policy, or print scheduled full-suite trigger setup (`agent-cron` default; `launchd`/`cron`/`manual` optional, print-only; [docs/tests.md](docs/tests.md)) |
 | `ports list`, `ports preflight <service>`, `ports run <service>` | dev server ports: validate and show them, pick a free one before starting, or pick and start ([docs/ports.md](docs/ports.md)) |
 | `lease acquire/renew/release/release-all/preempt/check/status/migrate …` | advisory leases on scarce shared resources, such as a singleton dev server; busy exits 3 ([docs/ports.md](docs/ports.md)) |
@@ -112,12 +112,11 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 
 | Record | Kind | Key fields |
 | --- | --- | --- |
-| intake item | `intake` (private) | `status`, `source`, `ref`, `requester`, `assignee`, `kind`, `repos`, `priority`, `received_at`, `due`, `trigger`, `history`, `work_items`, `done_at`, `result` |
-| iteration (requirement) | `iteration` | `status` (7 states), `phase`, `work_type`, `workdir`, `sources`, `origin`, `external_refs` |
-| task | `task` | `parent`, `status`, `external_refs`, `acceptance`, `repos` |
-| decision | `decision` | `status`, `type`, `scope`, `repos`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
+| work item | `work_item` (`WI-`, `private` or `shared`) | `type` (`epic\|feature\|bug\|improvement\|chore\|task`), `status` (12 unified states: `intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`), `visibility`, `bucket` (`work\|telemetry`), `parent`, `phase`, `priority`, `repos`, `acceptance`, `external_refs` |
+| feedback sidecar | `feedback` (`FB-`, always private) | `title`, `channel_origin`, `reports`, `prep`, `callbacks`, `rule_match`, `repro_attempt`, `requester`, `raw_text`, `source` |
+| decision | `decision` (`D-`, shared) | `status`, `type`, `scope`, `repos`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 
-Links: intake `led_to` iteration; intake `derived_from` intake/iteration/task/decision; intake `depends_on` intake/iteration/task; intake `relates`; intake `blocks_release` iteration (hard release gate); intake `warns_release` iteration (soft release reminder); decision `applies_to` iteration or task; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
+Links: feedback `sources` work_item; work_item `parent` tree (replaces `led_to`); work_item `derived_from` work_item/decision; work_item `depends_on` work_item; work_item `relates`; work_item `blocks_release` work_item (hard release gate); work_item `warns_release` work_item (soft release reminder); decision `applies_to` work_item; `supersedes`; `revises`; decision `conflicts_with` decision; `duplicate_of`.
 
 ## Data access
 

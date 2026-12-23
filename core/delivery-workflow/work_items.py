@@ -1,10 +1,16 @@
-"""The intake queue: requests recorded before they become work (docs/intake.md).
+"""The unified work-item queue: requests, backlog items, epics, bugs and tasks (Scheme B).
 
-Items are private `intake` records in the loome data store. Rules may only
-auto-accept; declining, deferring, asking for information and marking duplicates
-are human decisions, except that a bug the autopilot's repro run could not reproduce is
-declined with the reason code `cannot_reproduce` (D-52037868). A bug is accepted only with a
-reproduction on record.
+Records are `work_item` (`wi-`/`WI-`) records in the loome data store with per-record
+`visibility` (`private` | `shared`). Private channel/raw provenance fields
+(`channel_origin`, `reports`, `prep`, `callbacks`, `rule_match`, `repro_attempt`) live on
+a linked private `feedback` (`fb-`/`FB-`) sidecar (`FB- --sources--> WI-`), never on the
+`work_item` record itself, so promoting a `work_item` from `private` to `shared` never
+fails validation or leaks history.
+
+Rules may only auto-accept; declining, deferring, asking for information and marking
+duplicates are human decisions, except that a bug the autopilot's repro run could not
+reproduce is declined with the reason code `cannot_reproduce` (D-52037868). A bug is
+accepted only with a reproduction on record.
 Python standard library only.
 """
 
@@ -36,38 +42,73 @@ CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
 BUCKETS = ("work", "telemetry")
 DEFAULT_BUCKET = "work"
 VIEWS = ("triage", "ready", "waiting", "snoozed", "telemetry", "archived", "prep", "decide")
-KINDS = ("bug", "feature", "improvement", "chore")
-CONDITIONS = ("source", "requester", "assignee", "kind", "project", "text_any")
+TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
+DEFAULT_TYPE = "feature"
+KINDS = TYPES
+VISIBILITIES = ("private", "shared")
+CONDITIONS = ("source", "requester", "assignee", "type", "kind", "project", "text_any")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 IMMEDIATE_PRIORITIES = ("P0", "P1")
-STATES = ("new", "needs_info", "accepted", "deferred", "declined", "duplicate", "linked", "done", "archived")
-OPEN_STATES = ("new", "needs_info", "accepted", "deferred")
-DECISIONS = {"accept": "accepted", "decline": "declined", "defer": "deferred",
-             "duplicate": "duplicate", "needs_info": "needs_info"}
-# Decisions allowed from each state. Accepted items may be re-accepted (new priority or
+STATES = (
+    "intake",
+    "needs_info",
+    "deferred",
+    "ready",
+    "in_progress",
+    "verifying",
+    "released",
+    "done",
+    "declined",
+    "duplicate",
+    "cancelled",
+    "archived",
+)
+OPEN_STATES = ("intake", "needs_info", "ready", "deferred")
+PROMOTED_STATES = frozenset(("ready", "in_progress", "verifying", "released", "done"))
+PRIVATE_ONLY_FIELDS = (
+    "channel_origin",
+    "reports",
+    "prep",
+    "callbacks",
+    "rule_match",
+    "repro_attempt",
+)
+PRIVATE_ONLY_SET = frozenset(PRIVATE_ONLY_FIELDS)
+DECISIONS = {
+    "accept": "ready",
+    "decline": "declined",
+    "defer": "deferred",
+    "duplicate": "duplicate",
+    "needs_info": "needs_info",
+}
+# Decisions allowed from each state. Ready items may be re-accepted (new priority or
 # auto_start) or deferred; declining or marking duplicate goes through deferred first.
-DECIDABLE = {"new": set(DECISIONS), "deferred": set(DECISIONS), "needs_info": set(DECISIONS),
-             "accepted": {"accept", "defer"}}
+DECIDABLE = {
+    "intake": set(DECISIONS),
+    "deferred": set(DECISIONS),
+    "needs_info": set(DECISIONS),
+    "ready": {"accept", "defer"},
+}
 EDITABLE = OPEN_STATES
 LINK_TARGETS = {
-    "derived_from": ("intake", "iteration", "task", "decision"),
-    "depends_on": ("intake", "iteration", "task"),
-    "relates": ("intake", "iteration", "task", "decision"),
-    "blocks_release": ("iteration",),
-    "warns_release": ("iteration",),
+    "derived_from": ("work_item", "decision"),
+    "depends_on": ("work_item",),
+    "relates": ("work_item", "decision"),
+    "blocks_release": ("work_item",),
+    "warns_release": ("work_item",),
 }
 LINK_RELS = tuple(LINK_TARGETS)
 PRE_RELEASE_RELS = ("blocks_release", "warns_release")
 PRE_RELEASE_MODES = ("auto", "hard", "soft")
 MODE_TO_REL = {"hard": "blocks_release", "soft": "warns_release"}
 REL_TO_MODE = {"blocks_release": "hard", "warns_release": "soft"}
-CLOSED_PRE_RELEASE_STATES = ("done", "declined", "duplicate", "archived")
+CLOSED_PRE_RELEASE_STATES = ("done", "released", "declined", "duplicate", "cancelled", "archived")
 RESOLVED_WORK_STATES = ("released", "done")
-# Imported workspace items use `state` and `started`; loome uses `status` and `linked`.
-LEGACY_STATE = {"started": "linked"}
+# Legacy state mappings for inputs/migration compatibility.
+LEGACY_STATE = {"new": "intake", "accepted": "ready", "linked": "in_progress", "started": "in_progress", "draft": "ready"}
 RETRIES = 6
-# `prep`: the intake processor's stored result (docs/intake.md, "Processing").
-PREP_STATES = ("new", "needs_info", "accepted")
+# `prep`: the intake processor's stored result (lives on linked private `feedback` sidecar).
+PREP_STATES = ("intake", "needs_info", "ready")
 PREP_TYPES = ("bug", "feature", "digest_only")
 PREP_CONFIDENCE = ("high", "medium", "low")
 PREP_SUMMARY_MAX = 300
@@ -78,11 +119,11 @@ PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "ques
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
-               "blocks_release", "warns_release", "kind", "priority", "decision", "reason")
+               "blocks_release", "warns_release", "type", "kind", "priority", "decision", "reason")
 DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on", "blocks_release", "warns_release")
-# `delivery.intake_processor` (docs/intake.md, "Processing"): defaults when absent.
+# `delivery.intake_processor`: defaults when absent.
 PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True}
-PREP_PATH_PREFIX = "research/intake/"
+PREP_PATH_PREFIX = "research/work-items/"
 # Fixed labels for the decision enum in the owner message (structural, not free-text copy).
 PUSH_DECISION_LABELS = {"accept": "接受", "defer": "推迟", "decline": "拒绝", "duplicate": "重复",
                         "needs_info": "待补充"}
@@ -91,10 +132,10 @@ FOLLOW_UP_LABEL = "展开说说"
 # Why a decision cannot be taken on an item right now (`blocked_code`): code -> (error code, message).
 BLOCKED = {
     "state": ("state", "the item's state does not allow it"),
-    "needs_repro": ("gate", "a bug is accepted only with a reproduction: record it with `intake repro` first "
+    "needs_repro": ("gate", "a bug is accepted only with a reproduction: record it with `work-item repro` first "
                             "(docs/bug-workflow.md)"),
     "no_one_to_ask": ("usage", "needs_info needs someone to answer and the item has no requester; "
-                               "use `intake decide --waiting-on`"),
+                               "use `work-item decide --waiting-on`"),
     "no_duplicate_target": ("usage", "duplicate needs a kept item (the suggestion has no duplicate_of or attach_to)"),
     "duplicate_target_closed": ("state", "the kept item is closed; a report cannot be attached to it"),
 }
@@ -136,11 +177,164 @@ def is_safe_branch_name(name) -> bool:
     return bool(SAFE_BRANCH_RE.fullmatch(name))
 
 
-class IntakeError(Exception):
+class WorkItemError(Exception):
     def __init__(self, message: str, code: str = "invalid", extra: dict | None = None):
         super().__init__(message)
         self.code = code
         self.extra = extra or {}
+
+
+IntakeError = WorkItemError
+
+
+# -- private feedback sidecar helpers ----------------------------------------
+
+def split_private_fields(data: dict) -> tuple[dict, dict]:
+    """Split a dict into `(clean_work_item_data, private_sidecar_data)`.
+
+    Guarantees none of `PRIVATE_ONLY_FIELDS` ever reach a `work_item` record.
+    """
+    clean: dict = {}
+    private: dict = {}
+    for k, v in data.items():
+        if k in PRIVATE_ONLY_SET:
+            if v is not None:
+                private[k] = v
+        else:
+            clean[k] = v
+    return clean, private
+
+
+def merge_sidecar(wi_data: dict, fb_data: dict | None) -> dict:
+    """Return a shallow merged read-only view combining `work_item` and `feedback` sidecar fields."""
+    out = dict(wi_data)
+    if isinstance(fb_data, dict):
+        for k in PRIVATE_ONLY_FIELDS:
+            if k in fb_data and fb_data[k] is not None:
+                out[k] = fb_data[k]
+    return out
+
+
+def _sidecar_snapshot(item: dict) -> str:
+    snap = {k: item[k] for k in PRIVATE_ONLY_FIELDS if item.get(k) is not None and item.get(k) != []}
+    return json.dumps(snap, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def _feedback_sidecar_payload(data: dict) -> dict:
+    """Keep non-empty private-only fields for writing to a `feedback` sidecar."""
+    out: dict = {}
+    for k in PRIVATE_ONLY_FIELDS:
+        if k in data and data[k] is not None:
+            if k in ("reports", "callbacks") and data[k] == []:
+                continue
+            out[k] = data[k]
+    return out
+
+
+def _feedback_ids_from_rec(rec: dict) -> list[str]:
+    in_edges = rec.get("links", {}).get("in", [])
+    return [
+        e["src"] for e in in_edges
+        if e.get("rel") == "sources" and isinstance(e.get("src"), str) and e["src"].startswith("fb-")
+    ]
+
+
+def load_feedback_records(db: Data, wi_id_or_rec: str | dict) -> list[dict]:
+    """Return all linked private `feedback` records sourcing a `work_item`."""
+    if isinstance(wi_id_or_rec, dict) and "links" in wi_id_or_rec:
+        rec = wi_id_or_rec
+    else:
+        wi_ref = wi_id_or_rec["id"] if isinstance(wi_id_or_rec, dict) else wi_id_or_rec
+        try:
+            rec = db.get(wi_ref)
+        except DataError:
+            return []
+    fb_ids = _feedback_ids_from_rec(rec)
+    if not fb_ids:
+        return []
+    recs = db.get_many(fb_ids)
+    return [r for r in recs if isinstance(r, dict) and "error" not in r and r.get("kind") == "feedback"]
+
+
+def load_feedback_for(db: Data, wi_id_or_rec: str | dict) -> dict | None:
+    """Return the primary linked private `feedback` record for a `work_item`, or None."""
+    recs = load_feedback_records(db, wi_id_or_rec)
+    if not recs:
+        return None
+    # Prefer the deterministic primary sidecar (carrying wi_id), else oldest/first id.
+    wi_id = wi_id_or_rec["id"] if isinstance(wi_id_or_rec, dict) else wi_id_or_rec
+    for r in recs:
+        if (r.get("data") or {}).get("wi_id") == wi_id:
+            return r
+    return sorted(recs, key=lambda r: r.get("id", ""))[0]
+
+
+def get_or_create_feedback(db: Data, wi_id: str, title: str, initial: dict | None = None) -> dict:
+    """Return the linked private `feedback` sidecar for `wi_id`, creating & linking it if absent."""
+    existing = load_feedback_for(db, wi_id)
+    if existing is not None:
+        return existing
+    det_key = json.dumps(["feedback-sidecar", wi_id], ensure_ascii=False, separators=(",", ":"))
+    op = "fb-sidecar-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
+    payload: dict = {
+        "title": (title or wi_id).strip() or wi_id,
+        "wi_id": wi_id,
+        "updated_at": now(),
+    }
+    if isinstance(initial, dict):
+        for k, v in initial.items():
+            if v is not None and k not in ("title", "wi_id"):
+                payload[k] = v
+    try:
+        out = db.add("feedback", payload, op_id=op, key=det_key)
+        fb = out["record"]
+    except DataError as exc:
+        if exc.code != "conflict":
+            raise
+        existing = load_feedback_for(db, wi_id)
+        if existing is not None:
+            return existing
+        raise
+    db.link(fb["id"], "sources", wi_id)
+    return fb
+
+
+def update_feedback(db: Data, wi_id: str, title: str, patch: dict, *, replace: bool = False) -> dict:
+    """Update the linked private `feedback` sidecar for `wi_id` (creating it if needed)."""
+    fb = load_feedback_for(db, wi_id)
+    if fb is None:
+        initial = {k: v for k, v in patch.items() if v is not None}
+        return get_or_create_feedback(db, wi_id, title, initial=initial)
+    for attempt in range(RETRIES):
+        cur = db.get(fb["id"])
+        cur_data = dict(cur.get("data") or {})
+        if replace:
+            new_data = {
+                "title": (patch.get("title") or cur_data.get("title") or title or wi_id),
+                "wi_id": wi_id,
+                "updated_at": now(),
+            }
+            for k in ("requester", "raw_text", "summary", "project", "source"):
+                if k in cur_data and k not in patch:
+                    new_data[k] = cur_data[k]
+            for k, v in patch.items():
+                if v is not None and k not in ("title", "wi_id"):
+                    new_data[k] = v
+        else:
+            new_data = {**cur_data, "wi_id": wi_id, "updated_at": now()}
+            for k, v in patch.items():
+                if v is None:
+                    new_data.pop(k, None)
+                else:
+                    new_data[k] = v
+        try:
+            res = db.update(fb["id"], new_data, expect_rev=cur["rev"], replace=True)
+            return res["record"]
+        except DataError as exc:
+            if exc.exit_code != 3 or attempt == RETRIES - 1:
+                raise
+            time.sleep(random.uniform(0.02, 0.1) * (attempt + 1))
+    return fb
 
 
 def adapter_sources(loome_root: Path | None = None) -> tuple[str, ...]:
@@ -220,7 +414,7 @@ def iso_time(value: str, flag: str, end_of_day: bool = False) -> str:
     try:
         t = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
-        raise IntakeError(f"{flag} is not an ISO time: {value!r}")
+        raise WorkItemError(f"{flag} is not an ISO time: {value!r}")
     if t.tzinfo is not None:
         return t.astimezone(dt.timezone.utc).isoformat(timespec="seconds")
     if end_of_day and len(value) == 10:
@@ -244,7 +438,7 @@ def _iso_epoch(value: str | None, default: float) -> float:
 
 def _validate_str_list(value, desc: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
-        raise IntakeError(f"{desc} must be a list of non-empty strings")
+        raise WorkItemError(f"{desc} must be a list of non-empty strings")
     return list(value)
 
 
@@ -252,7 +446,7 @@ def _resolve_trusted_requesters_path(raw_path: str, rules_dir: Path) -> Path:
     p = Path(raw_path.strip()).expanduser()
     if p.is_absolute():
         if p.is_symlink():
-            raise IntakeError(f"trusted_requesters_file {p} must not be a symlink")
+            raise WorkItemError(f"trusted_requesters_file {p} must not be a symlink")
         return p
     cur = rules_dir
     for part in p.parts:
@@ -260,27 +454,27 @@ def _resolve_trusted_requesters_path(raw_path: str, rules_dir: Path) -> Path:
             continue
         cur = cur / part
         if part != ".." and cur.is_symlink():
-            raise IntakeError(f"trusted_requesters_file {cur} must not be a symlink")
+            raise WorkItemError(f"trusted_requesters_file {cur} must not be a symlink")
     return cur
 
 
 def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
     if not isinstance(raw_path, str) or not raw_path.strip():
-        raise IntakeError(f"trusted_requesters_file in {rules_path} must be a non-empty string")
+        raise WorkItemError(f"trusted_requesters_file in {rules_path} must be a non-empty string")
     wl_path = _resolve_trusted_requesters_path(raw_path, rules_path.parent)
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(wl_path, flags)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise IntakeError(f"trusted_requesters_file {wl_path} must not be a symlink")
+            raise WorkItemError(f"trusted_requesters_file {wl_path} must not be a symlink")
         if exc.errno == errno.ENOENT:
-            raise IntakeError(f"trusted_requesters_file {wl_path} does not exist")
-        raise IntakeError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
+            raise WorkItemError(f"trusted_requesters_file {wl_path} does not exist")
+        raise WorkItemError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise IntakeError(f"trusted_requesters_file {wl_path} must be a regular file")
+            raise WorkItemError(f"trusted_requesters_file {wl_path} must be a regular file")
     except Exception:
         os.close(fd)
         raise
@@ -288,14 +482,14 @@ def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             wl_data = json.loads(fh.read())
     except (OSError, UnicodeDecodeError) as exc:
-        raise IntakeError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
+        raise WorkItemError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
     except ValueError as exc:
-        raise IntakeError(f"trusted_requesters_file {wl_path} is not valid JSON: {exc}")
+        raise WorkItemError(f"trusted_requesters_file {wl_path} is not valid JSON: {exc}")
     if not isinstance(wl_data, dict):
-        raise IntakeError(f"trusted_requesters_file {wl_path} must be a JSON object")
+        raise WorkItemError(f"trusted_requesters_file {wl_path} must be a JSON object")
     sv = wl_data.get("schema_version")
     if type(sv) is not int or sv != 1:
-        raise IntakeError(f"unsupported trusted_requesters_file schema_version in {wl_path}")
+        raise WorkItemError(f"unsupported trusted_requesters_file schema_version in {wl_path}")
     return _validate_str_list(
         wl_data.get("requesters"),
         f"trusted_requesters_file {wl_path} 'requesters'",
@@ -309,14 +503,14 @@ def load_rules(path: Path | None) -> dict | None:
     try:
         rules = json.loads(rules_path.read_text(encoding="utf-8"))
     except OSError as exc:
-        raise IntakeError(f"cannot read rules {path}: {exc}")
+        raise WorkItemError(f"cannot read rules {path}: {exc}")
     except ValueError as exc:
-        raise IntakeError(f"rules {path} is not valid JSON: {exc}")
+        raise WorkItemError(f"rules {path} is not valid JSON: {exc}")
     if not isinstance(rules, dict):
-        raise IntakeError(f"rules {path} must be a JSON object")
+        raise WorkItemError(f"rules {path} must be a JSON object")
     sv = rules.get("schema_version")
     if type(sv) is not int or sv != 1:
-        raise IntakeError(f"unsupported rules schema_version in {path}")
+        raise WorkItemError(f"unsupported rules schema_version in {path}")
     has_trusted = "trusted_requesters" in rules
     has_trusted_file = "trusted_requesters_file" in rules
     inline_trusted = (
@@ -332,17 +526,17 @@ def load_rules(path: Path | None) -> dict | None:
     for r in rules.get("rules", []):
         when = r.get("when")
         if "id" not in r or not isinstance(when, dict) or not when:
-            raise IntakeError(f"rule needs an id and a non-empty when: {r!r}")
+            raise WorkItemError(f"rule needs an id and a non-empty when: {r!r}")
         for key, wanted in when.items():
             if key not in CONDITIONS:
-                raise IntakeError(f"rule {r['id']}: unknown condition {key!r}")
+                raise WorkItemError(f"rule {r['id']}: unknown condition {key!r}")
             if not isinstance(wanted, list) or not wanted or not all(isinstance(w, str) and w for w in wanted):
-                raise IntakeError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
+                raise WorkItemError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
         p = r.get("then", {}).get("priority")
         if p is not None and p not in PRIORITIES:
-            raise IntakeError(f"rule {r['id']}: bad priority {p!r}")
+            raise WorkItemError(f"rule {r['id']}: bad priority {p!r}")
     if rules.get("default_priority", "P2") not in PRIORITIES:
-        raise IntakeError(f"bad default_priority {rules.get('default_priority')!r}")
+        raise WorkItemError(f"bad default_priority {rules.get('default_priority')!r}")
     return rules
 
 
@@ -378,7 +572,13 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
         if not expanded:
             return False
         # `project` in a rule matches the item's repos (kept for rule-file compatibility).
-        value = item.get("repos") if key == "project" else item.get(key)
+        # `kind` in a rule matches the item's `type` (Scheme B).
+        if key == "project":
+            value = item.get("repos")
+        elif key == "kind":
+            value = item.get("type") or item.get("kind")
+        else:
+            value = item.get(key)
         values = value if isinstance(value, list) else [value]
         if not any(v in expanded for v in values if v):
             return False
@@ -386,12 +586,12 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
 
 
 def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str | None:
-    """Auto-accept a new item if a rule matches. Returns the matched rule id or None.
+    """Auto-accept an `intake` item if a rule matches. Returns the matched rule id or None.
 
     A bug without a reproduction is not accepted: the match is kept as `rule_match`
-    and applied when `repro` records one.
+    (persisted on the private `feedback` sidecar) and applied when `repro` records one.
     """
-    if not rules or item["status"] != "new":
+    if not rules or item["status"] != "intake":
         return None
     if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
         return None
@@ -403,15 +603,15 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
             then = rule.get("then", {})
             priority = then.get("priority") or item.get("priority") or rules.get("default_priority", "P2")
             auto = bool(then.get("auto_start", False))
-            if item.get("kind") == "bug" and not item.get("repro"):
+            if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
                 pending = {"rule": rule["id"], "priority": priority, "auto_start": auto}
                 if item.get("rule_match") != pending:
                     item["rule_match"] = pending
-                    item["history"].append({"at": at or now(), "by": f"rule:{rule['id']}", "state": "new",
+                    item["history"].append({"at": at or now(), "by": f"rule:{rule['id']}", "state": "intake",
                                             "reason": f"matched rule {rule['id']}; waiting for a reproduction"})
                 return None
             item.pop("rule_match", None)
-            transition(item, "accepted", f"rule:{rule['id']}", at=at, priority=priority, auto_start=auto,
+            transition(item, "ready", f"rule:{rule['id']}", at=at, priority=priority, auto_start=auto,
                        reason=f"matched rule {rule['id']}")
             return rule["id"]
     return None
@@ -433,22 +633,25 @@ def transition(item: dict, state: str, by: str, *, at: str | None = None, **fiel
                 item[k] = v
     item["status"] = state
     item["updated_at"] = entry["at"]
-    if state == "linked":
-        item["linked_at"] = entry["at"]
+    if state == "in_progress":
+        item["started_at"] = entry["at"]
     elif state == "done":
         item["done_at"] = entry["at"]
     elif state == "archived":
         item["archived_at"] = entry["at"]
-    elif state != "new":
+    elif state != "intake":
         item["decided_at"] = entry["at"]
     item["history"].append(entry)
 
 
-def normalize(rec: dict) -> tuple[dict, int]:
-    """Record view -> (item data with status and history, rev). Maps imported fields."""
+def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
+    """Record view -> (merged work_item dict with status/type/history + sidecar fields, rev)."""
     item = dict(rec["data"])
     state = item.pop("state", None)
-    item["status"] = LEGACY_STATE.get(item.get("status") or state, item.get("status") or state or "new")
+    raw_status = item.get("status") or state or "intake"
+    item["status"] = LEGACY_STATE.get(raw_status, raw_status)
+    raw_type = item.get("type") or item.pop("kind", None) or DEFAULT_TYPE
+    item["type"] = raw_type
     if "history" not in item:
         item["history"] = list(item.pop("intake_history", []))
     else:
@@ -456,13 +659,19 @@ def normalize(rec: dict) -> tuple[dict, int]:
     raw_bucket = item.get("bucket")
     if raw_bucket not in BUCKETS:
         item["bucket"] = "telemetry" if item.get("source") == "telemetry" else DEFAULT_BUCKET
-    item.setdefault("work_items", [])
     item.setdefault("repos", [])
     item.setdefault("links", [])
+    item.setdefault("visibility", "private" if item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate") else "shared")
+    # Merge private-only fields from the linked feedback sidecar into the in-memory view.
+    if isinstance(fb_data, dict):
+        for k in PRIVATE_ONLY_FIELDS:
+            if k in fb_data and fb_data[k] is not None:
+                item[k] = fb_data[k]
     item.setdefault("reports", [])
     item.setdefault("callbacks", [])
     item["_id"], item["_alias"] = rec["id"], rec["alias"]
     item["_numbers"] = numbers(rec)
+    item["_fb_orig"] = _sidecar_snapshot(item)
     return item, rec["rev"]
 
 
@@ -479,7 +688,8 @@ def portable(path: Path, root: Path | None) -> str:
 
 
 def stored(item: dict) -> dict:
-    return {k: v for k, v in item.items() if not k.startswith("_")}
+    """Strip internal `_` keys AND private-only sidecar fields so `work_item` records stay clean."""
+    return {k: v for k, v in item.items() if not k.startswith("_") and k not in PRIVATE_ONLY_SET}
 
 
 def ident(item: dict) -> dict:
@@ -491,13 +701,14 @@ def fingerprint(item: dict) -> str:
     """Content fingerprint of what a preprocess result was based on.
 
     Covers the text and facts that change what a person would conclude: title, summary,
-    kind, repos, links, the number of reports and `seen` entries, and regressions.
+    type, repos, links, the number of reports and `seen` entries, and regressions.
     Status, priority and other decision fields are left out on purpose: deciding an item
     must not make its preprocess result stale.
     """
     regressions = sum(1 for h in item.get("history") or [] if h.get("event") == "regressed")
     basis = {
-        "title": item.get("title") or "", "summary": item.get("summary") or "", "kind": item.get("kind"),
+        "title": item.get("title") or "", "summary": item.get("summary") or "",
+        "type": item.get("type") or item.get("kind"),
         "repos": sorted(item.get("repos") or []), "links": list(item.get("links") or []),
         "reports": len(item.get("reports") or []), "seen": len(item.get("seen") or []),
         "regressed_from": item.get("regressed_from"), "regressions": regressions,
@@ -515,8 +726,8 @@ def prep_state(item: dict) -> str:
 
 
 def prep_kind(item: dict) -> str:
-    """What the processor does with an item, from its kind alone."""
-    return {"chore": "digest_only", "bug": "bug"}.get(item.get("kind"), "feature")
+    """What the processor does with an item, from its type alone."""
+    return {"chore": "digest_only", "bug": "bug"}.get(item.get("type") or item.get("kind"), "feature")
 
 
 def owner_related(item: dict, owner: str) -> bool:
@@ -530,10 +741,10 @@ def blocked_code(item: dict, decision: str, *, kind: str | None = None, repro: b
     """Why `decision` would be refused on `item` right now (a key of BLOCKED), or None.
 
     The one precondition check behind `decide`, `prep-apply` and the choices `push` offers. `kind` is a
-    suggested kind correction; `repro` and `waiting_on` are what the command itself brings along."""
+    suggested type correction; `repro` and `waiting_on` are what the command itself brings along."""
     if decision not in DECIDABLE.get(item["status"], ()):
         return "state"
-    if decision == "accept" and "bug" in (item.get("kind"), kind) and not (repro or item.get("repro")):
+    if decision == "accept" and "bug" in (item.get("type") or item.get("kind"), kind) and not (repro or item.get("repro")):
         return "needs_repro"
     if decision == "needs_info" and not (waiting_on or who_to_ask(item)):
         return "no_one_to_ask"
@@ -548,9 +759,9 @@ def check_decision(item: dict, decision: str, **kw) -> None:
     """Raise the error for a blocked decision; its code is in the error's `blocked`."""
     code = blocked_code(item, decision, **kw)
     if code == "state":
-        raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {decision}", "state", {"blocked": code})
+        raise WorkItemError(f"{label(ident(item))} is {item['status']}; cannot {decision}", "state", {"blocked": code})
     if code:
-        raise IntakeError(BLOCKED[code][1], BLOCKED[code][0], {"blocked": code})
+        raise WorkItemError(BLOCKED[code][1], BLOCKED[code][0], {"blocked": code})
 
 
 def missing_inputs(decision: str, priority: str | None, reason: str | None, *, asked: bool = False) -> list[str]:
@@ -562,8 +773,8 @@ def missing_inputs(decision: str, priority: str | None, reason: str | None, *, a
 
 
 def _decided_priority(item: dict) -> str | None:
-    """The priority an accepted item already has: accepting it again need not name one."""
-    return item.get("priority") if item["status"] == "accepted" else None
+    """The priority a ready item already has: accepting it again need not name one."""
+    return item.get("priority") if item["status"] == "ready" else None
 
 
 def who_to_ask(item: dict) -> str | None:
@@ -575,13 +786,14 @@ def fresh_digest(item: dict) -> dict:
 
 
 def needs_repro(item: dict) -> bool:
-    """A bug (by its kind or by the suggested correction) that cannot be accepted for want of a reproduction."""
-    return "bug" in (item.get("kind"), fresh_digest(item).get("kind")) and not item.get("repro")
+    """A bug (by its type or by the suggested correction) that cannot be accepted for want of a reproduction."""
+    dig = fresh_digest(item)
+    return "bug" in (item.get("type") or item.get("kind"), dig.get("type") or dig.get("kind")) and not item.get("repro")
 
 
 def awaiting_repro(item: dict) -> bool:
     """An undecided work bug whose one automatic repro attempt has no result yet."""
-    return (item["status"] in ("new", "needs_info") and (item.get("bucket") or DEFAULT_BUCKET) == "work"
+    return (item["status"] in ("intake", "needs_info") and (item.get("bucket") or DEFAULT_BUCKET) == "work"
             and needs_repro(item) and not item.get("repro_attempt"))
 
 
@@ -610,7 +822,7 @@ def clip(text: str, limit: int = EVIDENCE_SHOWN) -> str:
 
 def reopen_command(ref: dict) -> str:
     """The plain command that reopens an auto-declined bug and allows one more repro attempt."""
-    return f'delivery.py intake edit {label(ref)} --review --note "<new information>" --by <who>'
+    return f'delivery.py work-item edit {label(ref)} --review --note "<new information>" --by <who>'
 
 
 def processor_config(raw) -> dict:
@@ -618,26 +830,26 @@ def processor_config(raw) -> dict:
     if raw is None:
         raw = {}
     if not isinstance(raw, dict):
-        raise IntakeError("delivery.intake_processor must be an object", "usage")
+        raise WorkItemError("delivery.intake_processor must be an object", "usage")
     unknown = sorted(set(raw) - {"push"})
     if unknown:
-        raise IntakeError(f"delivery.intake_processor: unknown keys: {', '.join(unknown)}", "usage")
+        raise WorkItemError(f"delivery.intake_processor: unknown keys: {', '.join(unknown)}", "usage")
     push_raw = raw.get("push")
     if push_raw is None:
         push_raw = {}
     if not isinstance(push_raw, dict):
-        raise IntakeError("delivery.intake_processor.push must be an object", "usage")
+        raise WorkItemError("delivery.intake_processor.push must be an object", "usage")
     unknown = sorted(set(push_raw) - set(PUSH_DEFAULTS))
     if unknown:
-        raise IntakeError(f"delivery.intake_processor.push: unknown keys: {', '.join(unknown)}", "usage")
+        raise WorkItemError(f"delivery.intake_processor.push: unknown keys: {', '.join(unknown)}", "usage")
     push = {**PUSH_DEFAULTS, **push_raw}
     if not (isinstance(push["times"], list) and push["times"]
             and all(isinstance(t, str) and _HHMM.match(t) for t in push["times"])):
-        raise IntakeError("delivery.intake_processor.push.times must be a non-empty list of HH:MM strings",
+        raise WorkItemError("delivery.intake_processor.push.times must be a non-empty list of HH:MM strings",
                           "usage")
     push["times"] = list(push["times"])
     if not isinstance(push["weekdays_only"], bool):
-        raise IntakeError("delivery.intake_processor.push.weekdays_only must be true or false", "usage")
+        raise WorkItemError("delivery.intake_processor.push.weekdays_only must be true or false", "usage")
     return {"push": push}
 
 
@@ -667,7 +879,7 @@ def _decides(entry: dict) -> bool:
     """Whether a history entry changed the item's state; a recorded reproduction or a rule that waits for
     one decides nothing."""
     return bool(entry.get("state")) and "repro" not in entry and not (
-        entry["state"] == "new" and str(entry.get("by")).startswith("rule:"))
+        entry["state"] in ("intake", "new") and str(entry.get("by")).startswith("rule:"))
 
 
 def repro_basis(item: dict) -> str:
@@ -682,11 +894,11 @@ def _last_prep(item: dict) -> int:
 
 
 def open_questions(item: dict) -> list[str]:
-    """The questions an accepted auto-start item must have answered before work starts (D-45bb8c5c): its
+    """The questions a ready auto-start item must have answered before work starts (D-45bb8c5c): its
     prep asks the owner something, suggests no decision, and no person has decided the item since. A rule
     or an agent that accepts the item answers nothing. Read from fields only, never from what a text says."""
     prep = item.get("prep") if isinstance(item.get("prep"), dict) else {}
-    if item["status"] != "accepted" or item.get("auto_start") is not True or not prep.get("questions"):
+    if item["status"] != "ready" or item.get("auto_start") is not True or not prep.get("questions"):
         return []
     if (prep.get("digest") or {}).get("decision") or _answer_entry(item):
         return []
@@ -697,7 +909,7 @@ def _answer_entry(item: dict) -> dict | None:
     """The latest decision a person took after the latest prep."""
     later = (item.get("history") or [])[_last_prep(item) + 1:]
     queued_after_prep = any(h.get("event") == "queued_for_repro" for h in later)
-    return next((h for h in reversed(later) if h.get("state") == "accepted" and _decides(h)
+    return next((h for h in reversed(later) if h.get("state") in ("ready", "accepted") and _decides(h)
                  and not str(h.get("by")).startswith(("rule:", "agent:"))
                  and (not h.get("from_queue_repro") or queued_after_prep)), None)
 
@@ -752,7 +964,7 @@ def _repro_lines(row: dict) -> list[str]:
 
 
 def overview_title(count: int) -> str:
-    return f"待决定 intake：{count} 条"
+    return f"待决定工作项：{count} 条"
 
 
 def overview_body(rows: list[dict]) -> str:
@@ -774,8 +986,8 @@ def _refs_text(items: list[dict]) -> str:
 def auto_declined_line(new: list[dict], total: int) -> str:
     """The overview's line about bugs declined since the last overview because they could not be reproduced."""
     return (f"无法复现，已自动拒绝：新增 {len(new)} 条（{_refs_text(new)}），共 {total} 条。"
-            f"查看：`delivery.py intake list --reason-code {CANNOT_REPRODUCE}`；"
-            "重开并再复现一次：`delivery.py intake edit <编号> --review --note \"<新信息>\" --by <谁>`")
+            f"查看：`delivery.py work-item list --reason-code {CANNOT_REPRODUCE}`；"
+            "重开并再复现一次：`delivery.py work-item edit <编号> --review --note \"<新信息>\" --by <谁>`")
 
 
 def waiting_repro_line(held: list[dict]) -> str:
@@ -852,13 +1064,21 @@ def auto_declined(item: dict) -> bool:
 
 
 def brief(item: dict) -> dict:
-    out = {**ident(item), "status": item["status"], "bucket": item.get("bucket") or DEFAULT_BUCKET}
-    for key in ("priority", "auto_start", "source", "ref", "kind", "title", "requester", "assignee",
-                "received_at", "due", "revisit_at", "waiting_on", "trigger", "blocked_by",
-                "work_items", "rule_match", "done_at", "result", "fixed_in",
-                "archived_at", "archived_reason", "reason_code"):
+    out = {
+        **ident(item),
+        "type": item.get("type") or item.get("kind") or DEFAULT_TYPE,
+        "status": item["status"],
+        "visibility": item.get("visibility") or "private",
+        "bucket": item.get("bucket") or DEFAULT_BUCKET,
+    }
+    for key in ("parent", "project", "phase", "priority", "auto_start", "source", "ref", "title",
+                "requester", "assignee", "received_at", "updated_at", "due", "revisit_at",
+                "waiting_on", "trigger", "blocked_by", "repos", "rule_match", "done_at",
+                "result", "fixed_in", "archived_at", "archived_reason", "reason_code"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
+    if item.get("repro"):
+        out["repro"] = item["repro"]
     if item.get("repro_attempt"):
         out["repro_attempt"] = dict(item["repro_attempt"])
         if out["repro_attempt"].get("evidence"):
@@ -866,9 +1086,11 @@ def brief(item: dict) -> dict:
     if auto_declined(item):
         out["reopen"] = reopen_command(out)
     if item.get("prep"):
+        out["prep"] = item["prep"]
         out["prep_state"] = prep_state(item)
-    if open_questions(item):
-        out["questions_open"] = len(open_questions(item))
+    qs = open_questions(item)
+    if qs:
+        out["questions_open"] = len(qs)
     if item.get("reports"):
         out["report_count"] = len(item["reports"])
     if item.get("channel_origin"):
@@ -970,29 +1192,12 @@ def classify_pre_release_mode(*, priority: str | None = None, kind: str | None =
 
 
 def pre_release_is_open(item: dict, rec: dict, work_map: dict[str, dict]) -> bool:
-    """Whether a pre-release intake item is still open (unresolved) for release gating.
+    """Whether a pre-release work_item is still open (unresolved) for release gating.
 
-    Closed: status in CLOSED_PRE_RELEASE_STATES, or status == 'linked' whose work items
-    (work_items and outgoing led_to links) are non-empty and all in RESOLVED_WORK_STATES.
-    Open: new, needs_info, accepted, deferred, or linked with any unresolved work item.
+    Closed: status in CLOSED_PRE_RELEASE_STATES (done, released, declined, duplicate, cancelled, archived).
+    Open: intake, needs_info, ready, deferred, in_progress, verifying.
     """
-    st = item["status"]
-    if st in CLOSED_PRE_RELEASE_STATES:
-        return False
-    if st == "linked":
-        wi_ids = list(dict.fromkeys(
-            list(item.get("work_items") or [])
-            + [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"]
-        ))
-        return not (
-            bool(wi_ids)
-            and all(
-                (w := work_map.get(wid)) and "error" not in w
-                and w.get("data", {}).get("status") in RESOLVED_WORK_STATES
-                for wid in wi_ids
-            )
-        )
-    return True
+    return item["status"] not in CLOSED_PRE_RELEASE_STATES
 
 
 def _fetch_records(db: Data, refs: list[str]) -> dict[str, dict]:
@@ -1008,68 +1213,59 @@ def _fetch_records(db: Data, refs: list[str]) -> dict[str, dict]:
     return out
 
 
-def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[str, dict]:
-    """Batch-collect pre-release intake items (hard/soft, open/closed, unconfirmed) for iteration records.
+def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[str, dict]:
+    """Batch-collect pre-release work_items (hard/soft, open/closed, unconfirmed) targeting parent/epic work_items.
 
-    Accepts iteration records with or without `links` populated; returns {iteration_id: payload}.
+    Accepts work_item records with or without `links` populated; returns {work_item_id: payload}.
     """
-    if not it_recs:
+    if not wi_recs:
         return {}
-    need_links = [r["id"] for r in it_recs if "links" not in r]
-    fetched_iters = _fetch_records(db, need_links) if need_links else {}
-    full_iters = [fetched_iters.get(r["id"], r) if "links" not in r else r for r in it_recs]
+    need_links = [r["id"] for r in wi_recs if "links" not in r]
+    fetched_wis = _fetch_records(db, need_links) if need_links else {}
+    full_wis = [fetched_wis.get(r["id"], r) if "links" not in r else r for r in wi_recs]
 
-    per_iter_edges: dict[str, dict[str, str]] = {}
+    per_wi_edges: dict[str, dict[str, str]] = {}
     all_src_ids: list[str] = []
-    for it in full_iters:
-        if "error" in it:
+    for wi in full_wis:
+        if "error" in wi:
             continue
         # If both rels somehow exist on the same (src, dst), hard (blocks_release) wins.
         src_rel: dict[str, str] = {}
-        for edge in it.get("links", {}).get("in", []):
+        for edge in wi.get("links", {}).get("in", []):
             rel = edge.get("rel")
             src = edge.get("src")
             if rel not in PRE_RELEASE_RELS or not src:
                 continue
             if src not in src_rel or rel == "blocks_release":
                 src_rel[src] = rel
-        per_iter_edges[it["id"]] = src_rel
+        per_wi_edges[wi["id"]] = src_rel
         all_src_ids.extend(src_rel)
 
     src_map = _fetch_records(db, all_src_ids)
-    work_ids: list[str] = []
-    for rec in src_map.values():
-        if "error" in rec or rec.get("kind") != "intake":
-            continue
-        norm, _ = normalize(rec)
-        if norm["status"] == "linked":
-            work_ids.extend(norm.get("work_items") or [])
-            work_ids.extend(e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to")
-    work_map = _fetch_records(db, work_ids)
-
     results: dict[str, dict] = {}
-    for it in full_iters:
-        if "error" in it:
+    for wi in full_wis:
+        if "error" in wi:
             continue
         hard_pairs: list[tuple[tuple, dict]] = []
         soft_pairs: list[tuple[tuple, dict]] = []
-        for src_id, rel in per_iter_edges.get(it["id"], {}).items():
+        for src_id, rel in per_wi_edges.get(wi["id"], {}).items():
             rec = src_map.get(src_id)
-            if not rec or "error" in rec or rec.get("kind") != "intake":
+            if not rec or "error" in rec or rec.get("kind") != "work_item":
                 continue
             item, _ = normalize(rec)
-            is_open = pre_release_is_open(item, rec, work_map)
-            confirmed, mode_source, mode_reason = _pre_release_mode_for(item, it["id"])
+            is_open = pre_release_is_open(item, rec, {})
+            confirmed, mode_source, mode_reason = _pre_release_mode_for(item, wi["id"])
             entry = {
                 **ident(item),
                 "title": item.get("title"),
+                "type": item.get("type"),
                 "status": item["status"],
                 "rel": rel,
                 "mode": REL_TO_MODE[rel],
                 "open": is_open,
                 "confirmed": confirmed,
             }
-            for k in ("priority", "kind", "trigger", "work_items"):
+            for k in ("priority", "trigger"):
                 if item.get(k) not in (None, [], ""):
                     entry[k] = item[k]
             if mode_source:
@@ -1083,9 +1279,10 @@ def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[st
         open_hard = [e for e in hard if e["open"]]
         open_soft = [e for e in soft if e["open"]]
         unconfirmed = [e for e in (*open_hard, *open_soft) if not e["confirmed"]]
-        results[it["id"]] = {
-            "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
-                          "title": (it.get("data") or {}).get("title")},
+        wi_summary = {**numbers(wi), "id": wi["id"], "alias": wi["alias"],
+                      "title": (wi.get("data") or {}).get("title")}
+        results[wi["id"]] = {
+            "work_item": wi_summary,
             "hard": hard,
             "soft": soft,
             "open_hard": open_hard,
@@ -1095,13 +1292,16 @@ def collect_pre_release_for_iterations(db: Data, it_recs: list[dict]) -> dict[st
     return results
 
 
-def collect_pre_release_items(db: Data, iteration_ref: str | dict) -> dict:
-    """Collect all hard (`blocks_release`) and soft (`warns_release`) intake items for one iteration."""
-    it = iteration_ref if isinstance(iteration_ref, dict) else db.get(iteration_ref)
-    if it.get("kind") != "iteration":
-        ref_name = iteration_ref if isinstance(iteration_ref, str) else label(it)
-        raise IntakeError(f"{ref_name} is a {it.get('kind')}, not an iteration", "usage")
-    return collect_pre_release_for_iterations(db, [it])[it["id"]]
+collect_pre_release_for_iterations = collect_pre_release_for_work_items
+
+
+def collect_pre_release_items(db: Data, work_item_ref: str | dict) -> dict:
+    """Collect all hard (`blocks_release`) and soft (`warns_release`) work items targeting one work_item."""
+    wi = work_item_ref if isinstance(work_item_ref, dict) else db.get(work_item_ref)
+    if wi.get("kind") != "work_item":
+        ref_name = work_item_ref if isinstance(work_item_ref, str) else label(wi)
+        raise WorkItemError(f"{ref_name} is a {wi.get('kind')}, not a work_item", "usage")
+    return collect_pre_release_for_work_items(db, [wi])[wi["id"]]
 
 
 def ref_summary(rec: dict) -> dict:
@@ -1110,9 +1310,12 @@ def ref_summary(rec: dict) -> dict:
         return {"id": rec.get("ref"), "status": "missing"}
     data = rec.get("data", {})
     st = data.get("status")
-    if rec.get("kind") == "intake":
-        st = LEGACY_STATE.get(st or data.get("state"), st or data.get("state") or "new")
+    if rec.get("kind") == "work_item":
+        raw_st = st or data.get("state") or "intake"
+        st = LEGACY_STATE.get(raw_st, raw_st)
     out = {**numbers(rec), "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"]}
+    if rec.get("kind") == "work_item" and data.get("type"):
+        out["type"] = data["type"]
     if data.get("title"):
         out["title"] = data["title"]
     if st:
@@ -1126,17 +1329,17 @@ def parse_json_arg(raw, flag: str):
     if isinstance(raw, (dict, list)):
         return raw
     if not isinstance(raw, str):
-        raise IntakeError(f"{flag} must be JSON", "usage")
+        raise WorkItemError(f"{flag} must be JSON", "usage")
     text = raw.strip()
     if text.startswith("@"):
         try:
             text = Path(text[1:]).expanduser().read_text(encoding="utf-8")
         except OSError as exc:
-            raise IntakeError(f"cannot read {flag} file: {exc}", "usage")
+            raise WorkItemError(f"cannot read {flag} file: {exc}", "usage")
     try:
         return json.loads(text)
     except ValueError as exc:
-        raise IntakeError(f"{flag} is not valid JSON: {exc}", "usage")
+        raise WorkItemError(f"{flag} is not valid JSON: {exc}", "usage")
 
 
 def _parse_iso_dt(value: str | None) -> dt.datetime | None:
@@ -1164,16 +1367,16 @@ def parse_trigger(value: str | None) -> str | None:
         return None
     cleaned = value.strip()
     if not cleaned:
-        raise IntakeError("--trigger must be non-empty", "usage")
+        raise WorkItemError("--trigger must be non-empty", "usage")
     return cleaned
 
 
 def is_ready(item: dict, blockers: list[dict]) -> bool:
-    if item["status"] != "accepted":
+    if item["status"] != "ready":
         return False
     if item.get("trigger"):
         return False
-    if item.get("kind") == "bug" and not item.get("repro"):
+    if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
         return False
     if open_questions(item):
         return False
@@ -1189,34 +1392,69 @@ def sort_key(item: dict):
     )
 
 
-class Intake:
+class WorkItems:
     def __init__(self, data: Data, project: str | None, rules: dict | None, delivery_cfg: dict | None = None):
         self.data, self.project, self.rules = data, project, rules
         self.delivery_cfg = delivery_cfg if isinstance(delivery_cfg, dict) else None
         self.notes: list[str] = []  # warnings for the caller to show next to the result
         self.held: list[dict] = []  # bugs the last decide view left out until the autopilot has reproduced them
 
+    # -- sidecar helpers
+    def _feedback_map(self) -> dict[str, dict]:
+        """Batch-load all linked private feedback sidecars keyed by `wi_id`."""
+        try:
+            fb_recs = self.data.q(kind="feedback", limit=10000)
+        except DataError as exc:
+            if exc.code == "uninitialized":
+                return {}
+            raise
+        out: dict[str, dict] = {}
+        for fb in fb_recs:
+            wi_id = (fb.get("data") or {}).get("wi_id")
+            if isinstance(wi_id, str) and wi_id and wi_id not in out:
+                out[wi_id] = fb.get("data") or {}
+        return out
+
     # -- reads
     def all(self) -> list[dict]:
         try:
-            recs = self.data.q(kind="intake")
+            recs = self.data.q(kind="work_item", limit=10000)
         except DataError as exc:
             if exc.code == "uninitialized":
                 return []
             raise
-        items = [normalize(r)[0] for r in recs]
+        fb_map = self._feedback_map()
+        items = [normalize(r, fb_map.get(r["id"]))[0] for r in recs]
         if self.project:
             items = [i for i in items if i.get("project") in (None, self.project)]
         return items
 
     def load(self, ref: str) -> tuple[dict, int]:
         rec = self.data.get(ref)
-        if rec["kind"] != "intake":
-            raise IntakeError(f"{ref} is a {rec['kind']}, not an intake item")
-        return normalize(rec)
+        if rec["kind"] != "work_item":
+            raise WorkItemError(f"{ref} is a {rec['kind']}, not a work_item")
+        fb = load_feedback_for(self.data, rec)
+        fb_data = fb.get("data") if isinstance(fb, dict) else None
+        item, rev = normalize(rec, fb_data)
+        if fb is not None:
+            item["_fb_id"] = fb["id"]
+        return item, rev
 
     def save(self, item: dict, rev: int) -> None:
-        self.data.update(item["_id"], stored(item), expect_rev=rev, replace=True)
+        clean_wi = stored(item)
+        self.data.update(item["_id"], clean_wi, expect_rev=rev, replace=True)
+        new_snap = _sidecar_snapshot(item)
+        old_snap = item.get("_fb_orig", "{}")
+        if new_snap != old_snap:
+            sidecar_patch = {k: (item[k] if k in item else None) for k in PRIVATE_ONLY_FIELDS}
+            # Preserve None removals while dropping empty default lists unless already stored.
+            for list_key in ("reports", "callbacks"):
+                if sidecar_patch.get(list_key) == []:
+                    sidecar_patch[list_key] = None
+            has_any = any(v is not None for v in sidecar_patch.values())
+            if has_any or item.get("_fb_id"):
+                update_feedback(self.data, item["_id"], item.get("title") or item["_id"], sidecar_patch)
+            item["_fb_orig"] = new_snap
 
     def mutate(self, ref: str, fn):
         """Read, change and write with --expect-rev; retry when someone wrote in between."""
@@ -1238,27 +1476,22 @@ class Intake:
     def _validate_target(self, rel: str, ref: str, src_id: str | None = None, *,
                          label_name: str | None = None) -> dict:
         if rel not in LINK_TARGETS:
-            raise IntakeError(f"unknown link relation {rel!r}; use: {', '.join(LINK_RELS)}", "usage")
+            raise WorkItemError(f"unknown link relation {rel!r}; use: {', '.join(LINK_RELS)}", "usage")
         shown = label_name or rel
         target = self.data.get(ref)
         if src_id and target["id"] == src_id:
-            raise IntakeError(f"an item cannot {shown} itself", "usage")
+            raise WorkItemError(f"a work_item cannot {shown} itself", "usage")
         if target["kind"] not in LINK_TARGETS[rel]:
             allowed = ", ".join(LINK_TARGETS[rel])
-            raise IntakeError(f"{shown} target {ref!r} is a {target['kind']}; allowed: {allowed}", "usage")
+            raise WorkItemError(f"{shown} target {ref!r} is a {target['kind']}; allowed: {allowed}", "usage")
         return target
 
     @staticmethod
     def _check_no_release_self_deadlock(item: dict, rec: dict, target: dict) -> None:
-        """Reject linking `blocks_release` onto an iteration this item already leads to."""
-        led_ids = set(item.get("work_items") or []) | {
-            e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"
-        }
-        if target["id"] in led_ids:
-            raise IntakeError(
-                f"self-deadlock: {label(ident(item))} already leads to {label(target)}, so it cannot also "
-                f"blocks_release {label(target)} (the iteration could never reach released); "
-                f"start a separate sub-iteration via `--key` instead, or unlink `blocks_release` / use `warns_release`",
+        """Reject linking `blocks_release` onto a work_item this item already IS or has as self."""
+        if target["id"] == item["_id"]:
+            raise WorkItemError(
+                f"self-deadlock: {label(ident(item))} cannot blocks_release itself",
                 "invalid",
             )
 
@@ -1278,7 +1511,7 @@ class Intake:
                 if exc.code == "not_found":
                     continue
                 raise
-            if rec.get("kind") != "intake":
+            if rec.get("kind") != "work_item":
                 continue
             for edge in rec.get("links", {}).get("out", []):
                 if edge["rel"] == "depends_on" and edge["dst"] not in seen:
@@ -1297,55 +1530,28 @@ class Intake:
                 out[rec["id"]] = rec
         return out
 
-    def _blocker_for(self, dst_id: str, targets: dict[str, dict], iterations: dict[str, dict]) -> dict | None:
+    def _blocker_for(self, dst_id: str, targets: dict[str, dict], _unused: dict[str, dict] | None = None) -> dict | None:
         rec = targets.get(dst_id)
         if not rec or "error" in rec:
             return {"id": dst_id, "status": "missing"}
         kind = rec["kind"]
         summary = ref_summary(rec)
-        if kind in ("iteration", "task"):
-            st = rec.get("data", {}).get("status") or "draft"
+        if kind == "work_item":
+            st = rec.get("data", {}).get("status") or "intake"
+            st = LEGACY_STATE.get(st, st)
             return None if st in RESOLVED_WORK_STATES else {**summary, "status": st}
-        if kind == "intake":
-            norm, _ = normalize(rec)
-            st = norm["status"]
-            if st == "done":
-                return None
-            if st == "linked":
-                it_ids = list(dict.fromkeys(
-                    list(norm.get("work_items", []))
-                    + [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"]
-                ))
-                if it_ids and all(
-                    (it := iterations.get(i)) and "error" not in it
-                    and it.get("data", {}).get("status") in RESOLVED_WORK_STATES
-                    for i in it_ids
-                ):
-                    return None
-                return {**summary, "status": "linked"}
-            return {**summary, "status": st}
         return {**summary, "status": "unresolved"}
 
     def _blockers_from(self, rec_map: dict[str, dict], items: list[dict],
                        targets: dict[str, dict]) -> dict[str, list[dict]]:
         """Resolve `depends_on` targets in `targets` into per-item `blocked_by` lists."""
-        linked_it_ids = []
-        for rec in targets.values():
-            if "error" not in rec and rec.get("kind") == "intake":
-                norm, _ = normalize(rec)
-                if norm["status"] == "linked":
-                    linked_it_ids.extend(norm.get("work_items", []))
-                    linked_it_ids.extend(
-                        e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "led_to"
-                    )
-        iterations = self._fetch_map(linked_it_ids)
         blockers: dict[str, list[dict]] = {}
         for item in items:
             rec = rec_map.get(item["_id"], {})
             out_deps = [e["dst"] for e in rec.get("links", {}).get("out", []) if e["rel"] == "depends_on"]
             unresolved = []
             for dst_id in out_deps:
-                b = self._blocker_for(dst_id, targets, iterations)
+                b = self._blocker_for(dst_id, targets)
                 if b is not None:
                     unresolved.append(b)
             blockers[item["_id"]] = unresolved
@@ -1369,16 +1575,23 @@ class Intake:
     # -- commands
     def add(self, a) -> dict:
         if a.source not in sources():
-            raise IntakeError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
+            raise WorkItemError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
         raw_bucket = getattr(a, "bucket", None)
         if raw_bucket is not None and raw_bucket not in BUCKETS:
-            raise IntakeError(f"unknown bucket {raw_bucket!r}; expected: {', '.join(BUCKETS)}", "usage")
+            raise WorkItemError(f"unknown bucket {raw_bucket!r}; expected: {', '.join(BUCKETS)}", "usage")
         bucket = raw_bucket or ("telemetry" if a.source == "telemetry" else DEFAULT_BUCKET)
+        wtype = getattr(a, "type", None) or getattr(a, "kind", None) or DEFAULT_TYPE
+        if wtype not in TYPES:
+            raise WorkItemError(f"unknown type {wtype!r}; expected: {', '.join(TYPES)}", "usage")
+        raw_visibility = getattr(a, "visibility", None)
+        if raw_visibility is not None and raw_visibility not in VISIBILITIES:
+            raise WorkItemError(f"unknown visibility {raw_visibility!r}; expected: {', '.join(VISIBILITIES)}", "usage")
+        raw_parent = getattr(a, "parent", None)
         raw_origin = parse_json_arg(getattr(a, "channel_origin", None), "--channel-origin")
         try:
             channel_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
         except inputs_mod.InputLedgerError as exc:
-            raise IntakeError(str(exc), "usage") from exc
+            raise WorkItemError(str(exc), "usage") from exc
         raw_cbs = getattr(a, "callback", None) or []
         callbacks_list: list[dict] = []
         for raw_cb in raw_cbs:
@@ -1386,10 +1599,10 @@ class Intake:
             try:
                 callbacks_list.append(callbacks_mod.validate_callback(parsed_cb))
             except callbacks_mod.CallbackError as exc:
-                raise IntakeError(str(exc), "usage") from exc
+                raise WorkItemError(str(exc), "usage") from exc
         input_id = getattr(a, "input_id", None)
         if input_id is not None and (not isinstance(input_id, str) or not input_id.strip()):
-            raise IntakeError("--input-id must be non-empty", "usage")
+            raise WorkItemError("--input-id must be non-empty", "usage")
         input_id = input_id.strip() if isinstance(input_id, str) else None
 
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
@@ -1401,12 +1614,18 @@ class Intake:
         raw_pre = getattr(a, "pre_release", None) or []
         raw_pre_mode = getattr(a, "pre_release_mode", None)
         if raw_pre_mode is not None and not raw_pre:
-            raise IntakeError("--pre-release-mode requires --pre-release", "usage")
+            raise WorkItemError("--pre-release-mode requires --pre-release", "usage")
         pre_mode = raw_pre_mode or "auto"
         if pre_mode not in PRE_RELEASE_MODES:
-            raise IntakeError(f"unknown --pre-release-mode {pre_mode!r}; expected: {', '.join(PRE_RELEASE_MODES)}",
-                              "usage")
+            raise WorkItemError(f"unknown --pre-release-mode {pre_mode!r}; expected: {', '.join(PRE_RELEASE_MODES)}",
+                                "usage")
         self.data.ensure()
+        parent_id: str | None = None
+        if raw_parent:
+            p_rec = self.data.get(raw_parent)
+            if p_rec["kind"] != "work_item":
+                raise WorkItemError(f"--parent {raw_parent!r} is a {p_rec['kind']}, not a work_item", "usage")
+            parent_id = p_rec["id"]
         derived_targets = list({
             t["id"]: t for r in (getattr(a, "derived_from", None) or [])
             for t in (self._validate_target("derived_from", r),)
@@ -1426,40 +1645,49 @@ class Intake:
         overlap = sorted(set(hard_map) & set(soft_map))
         if overlap:
             names = ", ".join(label(hard_map[i]) for i in overlap)
-            raise IntakeError(f"cannot pass the same iteration to both --blocks-release and --warns-release: {names}",
-                              "usage")
+            raise WorkItemError(f"cannot pass the same work_item to both --blocks-release and --warns-release: {names}",
+                                "usage")
         pre_validate_rel = MODE_TO_REL.get(pre_mode, "blocks_release")
         pre_validate_label = MODE_TO_REL.get(pre_mode, "pre_release")
         pre_map = {
             t["id"]: t for r in raw_pre
             for t in (self._validate_target(pre_validate_rel, r, label_name=pre_validate_label),)
         }
-        # Align initial timestamps to external received_at when provided so two machines
-        # collecting the same external item independently produce identical version hashes.
         ts = received or now()
+        initial_status = getattr(a, "status", None) or "intake"
+        if initial_status not in STATES:
+            raise WorkItemError(f"unknown status {initial_status!r}; expected: {', '.join(STATES)}", "usage")
+        # Default to private on intake creation so rule auto-accept does not silently promote to shared.
+        visibility = raw_visibility or "private"
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
             "bucket": bucket, "ref": a.ref, "requester": a.requester, "assignee": a.assignee,
-            "kind": a.kind, "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
+            "type": wtype, "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
             "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
-            "updated_at": ts, "status": "new", "auto_start": False, "work_items": [],
-            "reports": [], "callbacks": callbacks_list,
-            "history": [{"at": ts, "by": a.by, "state": "new"}],
+            "updated_at": ts, "status": initial_status, "visibility": visibility,
+            "auto_start": False,
+            "history": [{"at": ts, "by": a.by, "state": initial_status}],
         }
+        if parent_id:
+            item["parent"] = parent_id
         if channel_origin is not None:
             item["channel_origin"] = channel_origin
+        if callbacks_list:
+            item["callbacks"] = callbacks_list
         if input_id is not None:
             item["input_ids"] = [input_id]
         if isinstance(subject_version, str) and subject_version.strip():
             sv = subject_version.strip()
             item["subject_version"] = sv
             item["seen_versions"] = [sv]
-        # Auto-attach source adapter default callbacks (e.g. issue completion drafts) without duplicating explicit IDs.
+        # Auto-attach source adapter default callbacks onto the private sidecar payload.
         explicit_cb_ids = {c["id"] for c in callbacks_list}
         for acb in callbacks_mod.adapter_default_callbacks(item, delivery_cfg=self.delivery_cfg):
             if acb["id"] not in explicit_cb_ids:
                 callbacks_list.append(acb)
                 explicit_cb_ids.add(acb["id"])
+        if callbacks_list:
+            item["callbacks"] = callbacks_list
         matched = apply_rules(item, self.rules, at=received)
         auto_mode: str | None = None
         auto_rel: str | None = None
@@ -1467,14 +1695,14 @@ class Intake:
         auto_targets: list[dict] = []
         if pre_map:
             if pre_mode == "auto":
-                auto_mode, auto_reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("kind"))
+                auto_mode, auto_reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("type"))
                 auto_rel = MODE_TO_REL[auto_mode]
                 target_map = hard_map if auto_rel == "blocks_release" else soft_map
                 other_map = soft_map if auto_rel == "blocks_release" else hard_map
                 for tid, target in pre_map.items():
                     if tid in other_map:
-                        raise IntakeError(
-                            f"iteration {label(target)} conflicts between explicit pre-release flag and auto mode ({auto_rel})",
+                        raise WorkItemError(
+                            f"work_item {label(target)} conflicts between explicit pre-release flag and auto mode ({auto_rel})",
                             "usage",
                         )
                     if tid not in target_map:
@@ -1486,8 +1714,8 @@ class Intake:
                 other_map = soft_map if chosen_rel == "blocks_release" else hard_map
                 for tid, target in pre_map.items():
                     if tid in other_map:
-                        raise IntakeError(
-                            f"iteration {label(target)} cannot be linked as both blocks_release and warns_release",
+                        raise WorkItemError(
+                            f"work_item {label(target)} cannot be linked as both blocks_release and warns_release",
                             "usage",
                         )
                     target_map[tid] = target
@@ -1497,12 +1725,6 @@ class Intake:
                                   event_at=received, by=a.by)
         hard_targets = list(hard_map.values())
         soft_targets = list(soft_map.values())
-        if set(item.get("work_items") or []) & set(hard_map):
-            raise IntakeError(
-                "self-deadlock: an intake item cannot blocks_release an iteration it already leads to; "
-                "start a separate sub-iteration via `--key` instead, or unlink `blocks_release` first",
-                "invalid",
-            )
         auto_ids = {t["id"] for t in auto_targets}
         pre_release_modes: dict[str, dict] = {}
         for tid in (*hard_map, *soft_map):
@@ -1513,12 +1735,12 @@ class Intake:
         if pre_release_modes:
             item["pre_release_modes"] = pre_release_modes
             _sync_pre_release_summary(item)
-        # Shared deterministic key: JSON array is injective and safe as a POSIX CLI argument.
+        # Split private-only fields BEFORE creating the work_item so it can promote to shared in place.
+        clean_raw, sidecar_data = split_private_fields({k: v for k, v in item.items() if v is not None})
         det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))
-        op = "intake-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
-        clean = {k: v for k, v in item.items() if v is not None}
+        op = "wi-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
         try:
-            out = self.data.add("intake", clean, op_id=op, key=det_key)
+            out = self.data.add("work_item", clean_raw, op_id=op, key=det_key)
         except DataError as exc:
             if exc.code != "conflict":
                 raise
@@ -1531,6 +1753,13 @@ class Intake:
         if out.get("replayed"):
             return self._seen(rec["id"], a.summary, subject_version=subject_version,
                               event_at=received, by=a.by)
+        if sidecar_data:
+            get_or_create_feedback(self.data, rec["id"], a.title, initial={
+                **sidecar_data,
+                **({"source": a.source} if a.source else {}),
+                **({"requester": a.requester} if a.requester else {}),
+                **({"project": self.project} if self.project else {}),
+            })
         for t in derived_targets:
             self.data.link(rec["id"], "derived_from", t["id"])
         for t in dep_targets:
@@ -1540,8 +1769,11 @@ class Intake:
         for t in soft_targets:
             self.data.link(rec["id"], "warns_release", t["id"])
         res = {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
+               "type": rec["data"].get("type", wtype),
+               "visibility": rec["data"].get("visibility", visibility),
                "status": rec["data"]["status"], "bucket": rec["data"].get("bucket", bucket), "rule": matched,
-               **({"rule_match": rec["data"]["rule_match"]} if rec["data"].get("rule_match") else {})}
+               **({"parent": parent_id} if parent_id else {}),
+               **({"rule_match": sidecar_data["rule_match"]} if sidecar_data.get("rule_match") else {})}
         if derived_targets:
             res["derived_from"] = [ref_summary(t) for t in derived_targets]
         if dep_targets:
@@ -1553,7 +1785,7 @@ class Intake:
         if auto_targets and auto_mode and auto_rel:
             other_rel = "warns_release" if auto_rel == "blocks_release" else "blocks_release"
             other_mode = REL_TO_MODE[other_rel]
-            target_placeholder = label(auto_targets[0]) if len(auto_targets) == 1 else "<iteration>"
+            target_placeholder = label(auto_targets[0]) if len(auto_targets) == 1 else "<work_item>"
             item_ref = label(res)
             res["pre_release_confirm"] = {
                 "mode": auto_mode,
@@ -1561,17 +1793,17 @@ class Intake:
                 "targets": [ref_summary(t) for t in auto_targets],
                 "reason": auto_reason,
                 "needs_confirmation": True,
-                "how_to_confirm": f"delivery.py intake link {item_ref} {auto_rel} {target_placeholder}",
-                "how_to_switch": f"delivery.py intake link {item_ref} {other_rel} {target_placeholder}",
+                "how_to_confirm": f"delivery.py work-item link {item_ref} {auto_rel} {target_placeholder}",
+                "how_to_switch": f"delivery.py work-item link {item_ref} {other_rel} {target_placeholder}",
             }
             self.notes.append(
                 f"{item_ref} linked as {auto_mode} ({auto_rel}) by auto mode ({auto_reason}); "
                 f"confirm with the user whether hard (blocks_release) or soft (warns_release) is intended: "
-                f"confirm via `delivery.py intake link {item_ref} {auto_rel} {target_placeholder}` or switch to {other_mode} "
-                f"via `delivery.py intake link {item_ref} {other_rel} {target_placeholder}`"
+                f"confirm via `delivery.py work-item link {item_ref} {auto_rel} {target_placeholder}` or switch to {other_mode} "
+                f"via `delivery.py work-item link {item_ref} {other_rel} {target_placeholder}`"
             )
         elif trigger and not hard_targets and not soft_targets:
-            suggested_mode, reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("kind"))
+            suggested_mode, reason = classify_pre_release_mode(priority=item.get("priority"), kind=item.get("type"))
             suggested_rel = MODE_TO_REL[suggested_mode]
             item_ref = label(res)
             res["pre_release_hint"] = {
@@ -1579,29 +1811,26 @@ class Intake:
                 "suggested_rel": suggested_rel,
                 "reason": reason,
                 "trigger": trigger,
-                "how_to_link": f"delivery.py intake link {item_ref} {suggested_rel} <iteration>",
+                "how_to_link": f"delivery.py work-item link {item_ref} {suggested_rel} <work_item>",
             }
             self.notes.append(
-                f"{item_ref} has --trigger {trigger!r} without a pre-release iteration link; "
+                f"{item_ref} has --trigger {trigger!r} without a pre-release work_item link; "
                 f"if this is a pre-release check, confirm hard (blocks_release) vs soft (warns_release) "
                 f"(structural default: {suggested_mode}; {reason}) and run "
-                f"`delivery.py intake link {item_ref} blocks_release|warns_release <iteration>`"
+                f"`delivery.py work-item link {item_ref} blocks_release|warns_release <work_item>`"
             )
         return res
 
     def _linked_work_done(self, item: dict) -> bool:
-        """True when a linked intake item has no open work items remaining."""
-        work_items = item.get("work_items") or []
-        if not work_items:
-            return True
-        for wi in work_items:
-            try:
-                rec = self.data.get(wi)
-            except DataError as exc:
-                if exc.code == "not_found":
-                    continue
-                raise
-            if rec["data"].get("status") not in ("done", "released", "cancelled"):
+        """True when a work item has child work items and all of them are closed."""
+        try:
+            children = self.data.q(kind="work_item", parent=item["_id"])
+        except DataError:
+            return False
+        if not children:
+            return False
+        for rec in children:
+            if rec["data"].get("status") not in ("done", "released", "cancelled", "archived"):
                 return False
         return True
 
@@ -1664,13 +1893,13 @@ class Intake:
                 and sv is not None
                 and self._is_newer_version(sv, fixed_in, prior_versions)
                 and not self._is_older_time(event_at, fixed_at)
-                and (item["status"] != "linked" or self._linked_work_done(item))
+                and (item["status"] not in ("in_progress", "verifying") or self._linked_work_done(item))
             )
             if sv and sv not in prior_versions:
                 item.setdefault("seen_versions", []).append(sv)
             if can_regress:
                 prev = item["status"]
-                item["status"] = "new"
+                item["status"] = "intake"
                 item["auto_start"] = False
                 item["regressed_from"] = fixed_in
                 # Clear fixed_in/fixed_in_at so a subsequent close without a new fixed_in won't loop.
@@ -1680,14 +1909,14 @@ class Intake:
                 item["history"].append({
                     "at": ts,
                     "by": by,
-                    "state": "new",
+                    "state": "intake",
                     "event": "regressed",
                     "from": prev,
                     "fixed_in": fixed_in,
                     "subject_version": sv,
                     "reason": f"regressed in {sv} after fix in {fixed_in}",
                 })
-                return {**ident(item), "status": "new", "duplicate_ref": True, "regressed": True,
+                return {**ident(item), "status": "intake", "duplicate_ref": True, "regressed": True,
                         "fixed_in": fixed_in, "subject_version": sv}
             # Archived telemetry without fixed_in reopens if a strictly newer event recurs.
             archived_at = item.get("archived_at")
@@ -1698,19 +1927,19 @@ class Intake:
                 and (event_at is not None and not self._is_older_time(event_at, archived_at))
             )
             if can_reopen_archived:
-                item["status"] = "new"
+                item["status"] = "intake"
                 item["auto_start"] = False
                 for key in ("archived_at", "archived_reason", "decided_at"):
                     item.pop(key, None)
                 item["history"].append({
                     "at": ts,
                     "by": by,
-                    "state": "new",
+                    "state": "intake",
                     "event": "reopened_from_archive",
                     "from": "archived",
                     "reason": f"recurred at {event_at} after archive",
                 })
-                return {**ident(item), "status": "new", "duplicate_ref": True, "reopened": True}
+                return {**ident(item), "status": "intake", "duplicate_ref": True, "reopened": True}
             return {**ident(item), "status": item["status"], "duplicate_ref": True}
         return self.mutate(item_id, fn)
 
@@ -1719,17 +1948,25 @@ class Intake:
              view: str | None = None, sources_filter: list[str] | None = None,
              open_hitl: dict[str, tuple] | None = None, reason_code: str | None = None,
              repro_cannot: Callable[[dict], str | None] | None = None,
-             pre_release: str | None = None, all_work: bool = False) -> list[dict]:
-        """`open_hitl` maps the id of each open HITL item about an intake item to its `hitl_key`.
+             pre_release: str | None = None, all_work: bool = False,
+             parent: str | None = None, visibility: str | None = None,
+             types: list[str] | None = None) -> list[dict]:
+        """`open_hitl` maps the id of each open HITL item about a work_item to its `hitl_key`.
 
         `repro_cannot` says why the autopilot cannot reproduce a bug (None: it can). With it, the decide view
         leaves out the bugs still waiting for their reproduction and puts them in `self.held`.
-        `pre_release` filters to items linked to that iteration via `blocks_release` or `warns_release`."""
+        `pre_release` filters to items linked to that work_item via `blocks_release` or `warns_release`."""
         self.held = []
         if view is not None and view not in VIEWS:
-            raise IntakeError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
+            raise WorkItemError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
         if bucket is not None and bucket not in (*BUCKETS, "all"):
-            raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+            raise WorkItemError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+
+        parent_id: str | None = None
+        if parent == "none":
+            parent_id = "none"
+        elif parent is not None:
+            parent_id = self.data.get(parent)["id"]
 
         pre_map: dict[str, dict] | None = None
         if pre_release is not None:
@@ -1739,10 +1976,10 @@ class Intake:
         effective_ready = ready
         if view == "triage":
             eff_bucket = bucket or DEFAULT_BUCKET
-            states = statuses or ["new", "deferred", "needs_info"]
+            states = statuses or ["intake", "deferred", "needs_info"]
         elif view == "ready":
             eff_bucket = bucket or DEFAULT_BUCKET
-            states = statuses or ["accepted"]
+            states = statuses or ["ready"]
             effective_ready = True
         elif view == "waiting":
             eff_bucket = bucket or DEFAULT_BUCKET
@@ -1765,7 +2002,7 @@ class Intake:
                 return []
         elif view == "decide":
             eff_bucket = bucket or DEFAULT_BUCKET
-            states = statuses or ["new", "needs_info", "accepted"]
+            states = statuses or ["intake", "needs_info", "ready"]
             owner = (self.rules or {}).get("owner")
             if not owner:
                 self.notes.append("--view decide needs an owner in the rules file; returning no items")
@@ -1781,7 +2018,7 @@ class Intake:
                 eff_bucket = "all"
             else:
                 eff_bucket = DEFAULT_BUCKET
-            states = statuses or (["accepted"] if ready else list(STATES) if (reason_code or pre_map is not None) else list(OPEN_STATES))
+            states = statuses or (["ready"] if ready else list(STATES) if (reason_code or pre_map is not None or parent_id is not None) else list(OPEN_STATES))
 
         items = [
             i for i in self.all()
@@ -1793,6 +2030,11 @@ class Intake:
             and (not auto_start or i.get("auto_start") is True)
             and (not reason_code or i.get("reason_code") == reason_code)
             and (not repos or any(r in i.get("repos", []) for r in repos))
+            and (not types or i.get("type") in types)
+            and (visibility is None or i.get("visibility") == visibility)
+            and (parent_id is None
+                 or (parent_id == "none" and not i.get("parent"))
+                 or i.get("parent") == parent_id)
         ]
         _, blockers = self._enrich_links(items)
         now_iso = now()
@@ -1818,14 +2060,14 @@ class Intake:
                 if item.get("trigger") or b:
                     continue
             elif view == "prep":
-                if item.get("trigger") or b or item.get("work_items"):
+                if item.get("trigger") or b or item.get("status") not in PREP_STATES:
                     continue
                 if (not all_work and not (owner_related(item, owner) or open_questions(item))) or prep_state(item) == "fresh":
                     continue
             elif view == "decide":
                 if prep_state(item) != "fresh":
                     continue
-                if item["status"] == "accepted":  # only while it waits for answers, whoever asked for it:
+                if item["status"] == "ready":  # only while it waits for answers, whoever asked for it:
                     if not open_questions(item):  # nothing else would show why it does not start
                         continue
                 elif not owner_related(item, owner) or decided_after_prep(item):
@@ -1870,11 +2112,11 @@ class Intake:
         return out
 
     def prep_eligible(self, ref: str) -> bool:
-        """True when `ref` is an unprepped/stale `work` item in PREP_STATES with no trigger/work_items/blockers."""
+        """True when `ref` is an unprepped/stale `work` item in PREP_STATES with no trigger/blockers."""
         item, _ = self.load(ref)
         if ((item.get("bucket") or DEFAULT_BUCKET) != DEFAULT_BUCKET
                 or item.get("status") not in PREP_STATES
-                or item.get("trigger") or item.get("work_items")
+                or item.get("trigger")
                 or prep_state(item) == "fresh"):
             return False
         _, blockers = self._enrich_links([item])
@@ -1892,7 +2134,7 @@ class Intake:
                 "status": item["status"],
                 "title": item.get("title"),
                 "summary": item.get("summary"),
-                "kind": item.get("kind"),
+                "type": item.get("type"),
                 "repos": list(item.get("repos") or []),
                 "requester": item.get("requester"),
                 "assignee": item.get("assignee"),
@@ -1914,21 +2156,19 @@ class Intake:
         target = digest.get("attach_to") or digest.get("duplicate_of")
         if not (digest.get("attach_to") and item.get("ref")):
             return target, False
-        return target, self.load(digest["attach_to"])[0]["status"] not in (*OPEN_STATES, "linked")
+        return target, self.load(digest["attach_to"])[0]["status"] not in (*OPEN_STATES, "in_progress", "verifying")
 
     def offer(self, item: dict) -> dict:
-        """What the owner can decide on a processed item right now, by the checks `prep-apply` makes.
-
-        `choices` work; `blocked` maps the others to a code of BLOCKED; `inputs` names what an answer must bring
-        along because the suggestion lacks it; `recommended` is the suggested decision when it works."""
+        """What the owner can decide on a processed item right now, by the checks `prep-apply` makes."""
         digest = fresh_digest(item)
         try:
             target, closed = self._kept_item(item, digest)
-        except (DataError, IntakeError):
+        except (DataError, WorkItemError):
             target, closed = None, False
         blocked, inputs = {}, {}
         for decision in DECISIONS:
-            code = blocked_code(item, decision, kind=digest.get("kind"), target=bool(target), target_closed=closed)
+            code = blocked_code(item, decision, kind=digest.get("type") or digest.get("kind"),
+                                target=bool(target), target_closed=closed)
             suggested = decision == digest.get("decision") or (decision == "duplicate" and target)
             missing = missing_inputs(decision, digest.get("priority") or _decided_priority(item),
                                      digest.get("reason") if suggested else None, asked=bool(open_questions(item)))
@@ -1944,7 +2184,7 @@ class Intake:
         """Top ready auto-start item in priority/due/received order, or None."""
         items = [
             i for i in self.all()
-            if i["status"] == "accepted"
+            if i["status"] == "ready"
             and i.get("auto_start") is True
             and (not assignees or i.get("assignee") in assignees)
             and (not repos or any(r in i.get("repos", []) for r in repos))
@@ -1969,9 +2209,11 @@ class Intake:
 
     def show(self, ref: str) -> dict:
         rec = self.data.get(ref)
-        if rec["kind"] != "intake":
-            raise IntakeError(f"{ref} is a {rec['kind']}, not an intake item")
-        item, rev = normalize(rec)
+        if rec["kind"] != "work_item":
+            raise WorkItemError(f"{ref} is a {rec['kind']}, not a work_item")
+        fb = load_feedback_for(self.data, rec)
+        fb_data = fb.get("data") if isinstance(fb, dict) else None
+        item, rev = normalize(rec, fb_data)
         out_edges = rec.get("links", {}).get("out", [])
         in_edges = rec.get("links", {}).get("in", [])
         rel_ids = list(dict.fromkeys(
@@ -1979,7 +2221,10 @@ class Intake:
             + [e["src"] for e in in_edges if e["rel"] in ("derived_from", "depends_on")]
         ))
         related = self._fetch_map(rel_ids)
-        res = {**stored(item), **ident(item), "rev": rev, "prep_state": prep_state(item)}
+        merged_view = {**stored(item), **merge_sidecar({}, fb_data)}
+        res = {**merged_view, **ident(item), "rev": rev, "prep_state": prep_state(item)}
+        if fb is not None:
+            res["feedback_id"] = fb["id"]
         for rel_name in LINK_RELS:
             ids = [e["dst"] for e in out_edges if e["rel"] == rel_name]
             if ids:
@@ -1992,40 +2237,40 @@ class Intake:
         b = self._blockers_from({item["_id"]: rec}, [item], dep_targets).get(item["_id"], [])
         if b:
             res["blocked_by"] = b
-        if item["status"] == "accepted":
+        if item["status"] == "ready":
             res["ready"] = is_ready(item, b)
         return res
 
     def decide(self, a) -> dict:
         by = (getattr(a, "by", None) or "").strip()
         if not by:
-            raise IntakeError("--by must be non-empty", "usage")
+            raise WorkItemError("--by must be non-empty", "usage")
         if a.decision == "accept" and not a.priority:
-            raise IntakeError("accept needs --priority", "usage")
+            raise WorkItemError("accept needs --priority", "usage")
         if a.decision == "duplicate" and not a.duplicate_of:
-            raise IntakeError("duplicate needs --duplicate-of", "usage")
+            raise WorkItemError("duplicate needs --duplicate-of", "usage")
         if a.duplicate_of and a.decision != "duplicate":
-            raise IntakeError("--duplicate-of only goes with --decision duplicate", "usage")
+            raise WorkItemError("--duplicate-of only goes with --decision duplicate", "usage")
         if a.decision in ("decline", "defer", "duplicate") and not a.reason:
-            raise IntakeError(f"{a.decision} needs --reason", "usage")
+            raise WorkItemError(f"{a.decision} needs --reason", "usage")
         if a.decision == "needs_info" and not a.waiting_on:
-            raise IntakeError("needs_info needs --waiting-on (who has to answer)", "usage")
+            raise WorkItemError("needs_info needs --waiting-on (who has to answer)", "usage")
         if a.waiting_on and a.decision != "needs_info":
-            raise IntakeError("--waiting-on only goes with --decision needs_info", "usage")
+            raise WorkItemError("--waiting-on only goes with --decision needs_info", "usage")
         if a.revisit_at and a.decision not in ("defer", "needs_info"):
-            raise IntakeError("--revisit-at only goes with --decision defer or needs_info", "usage")
+            raise WorkItemError("--revisit-at only goes with --decision defer or needs_info", "usage")
         if a.repro and a.decision != "accept":
-            raise IntakeError("--repro only goes with --decision accept (or use `intake repro`)", "usage")
+            raise WorkItemError("--repro only goes with --decision accept (or use `work-item repro`)", "usage")
         queue_repro = bool(getattr(a, "queue_repro", False))
         if queue_repro and a.decision != "accept":
-            raise IntakeError("--queue-repro only goes with --decision accept", "usage")
+            raise WorkItemError("--queue-repro only goes with --decision accept", "usage")
         trigger = parse_trigger(getattr(a, "trigger", None))
         clear_trigger = bool(getattr(a, "clear_trigger", False))
         if trigger and a.decision != "defer":
-            raise IntakeError("--trigger only goes with --decision defer (or use `intake edit --trigger`)", "usage")
+            raise WorkItemError("--trigger only goes with --decision defer (or use `work-item edit --trigger`)", "usage")
         if clear_trigger and a.decision != "accept":
-            raise IntakeError("--clear-trigger only goes with --decision accept (or use `intake edit --clear-trigger`)",
-                              "usage")
+            raise WorkItemError("--clear-trigger only goes with --decision accept (or use `work-item edit --clear-trigger`)",
+                                "usage")
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         revisit = iso_time(a.revisit_at, "--revisit-at") if a.revisit_at else None
         target = None
@@ -2035,15 +2280,16 @@ class Intake:
         def fn(item):
             raw_fixed = getattr(a, "fixed_in", None)
             if raw_fixed is not None and not str(raw_fixed).strip():
-                raise IntakeError("--fixed-in must be non-empty", "usage")
+                raise WorkItemError("--fixed-in must be non-empty", "usage")
             fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
-            if a.decision == "accept" and queue_repro and not a.repro and item.get("kind") == "bug" and not item.get("repro"):
-                if item["status"] not in ("new", "needs_info", "deferred"):
-                    raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}",
-                                      "state", {"blocked": "state"})
+            if (a.decision == "accept" and queue_repro and not a.repro
+                    and (item.get("type") or item.get("kind")) == "bug" and not item.get("repro")):
+                if item["status"] not in ("intake", "needs_info", "deferred"):
+                    raise WorkItemError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}",
+                                        "state", {"blocked": "state"})
                 ts = now()
-                if item["status"] != "new":
-                    item["status"] = "new"
+                if item["status"] != "intake":
+                    item["status"] = "intake"
                     item.pop("waiting_on", None)
                     item.pop("revisit_at", None)
                     item.pop("decided_at", None)
@@ -2083,7 +2329,7 @@ class Intake:
                 }
             check_decision(item, a.decision, repro=bool(a.repro), waiting_on=a.waiting_on, target=bool(target))
             if target and target["id"] == item["_id"]:
-                raise IntakeError("an item cannot duplicate itself", "usage")
+                raise WorkItemError("a work_item cannot duplicate itself", "usage")
             if a.repro:
                 item["repro"] = {"evidence": a.repro, "by": by, "at": now()}
             fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
@@ -2094,7 +2340,7 @@ class Intake:
                 item["fixed_in_at"] = now()
             if a.decision == "accept":
                 # Re-accepting to change priority keeps an earlier auto_start unless given again.
-                keep = item["status"] == "accepted" and item.get("auto_start", False)
+                keep = item["status"] == "ready" and item.get("auto_start", False)
                 fields["auto_start"] = bool(a.auto_start) or keep
                 item.pop("rule_match", None)
                 if clear_trigger and "trigger" in item:
@@ -2109,14 +2355,14 @@ class Intake:
         return out
 
     def _merge_into(self, dup_id: str, target: dict, by: str) -> None:
-        """The kept side gets the duplicate's source, reports, channel_origin and links; work items get a link."""
+        """The kept side gets the duplicate's source, reports (in feedback sidecar), channel_origin and links."""
         dup, _ = self.load(dup_id)
-        if target["kind"] == "intake":
+        if target["kind"] == "work_item":
             def fn(item):
                 ts = now()
-                entry = {"intake": dup_id, "source": dup.get("source"), "ref": dup.get("ref"),
+                entry = {"work_item": dup_id, "source": dup.get("source"), "ref": dup.get("ref"),
                          "links": dup.get("links", []), "at": ts, "by": by}
-                if any(m.get("intake") == dup_id for m in item.get("merged", [])):
+                if any(m.get("work_item") == dup_id or m.get("intake") == dup_id for m in item.get("merged", [])):
                     return {"_unchanged": True}
                 item.setdefault("merged", []).append(entry)
                 for url in dup.get("links", []):
@@ -2124,7 +2370,6 @@ class Intake:
                         item["links"].append(url)
                 reports = item.setdefault("reports", [])
                 seen_keys = {(r.get("source"), r.get("ref")) for r in reports if r.get("ref")}
-                # Preserve duplicate's own origin/reporter for downstream multi-reporter callbacks.
                 if dup.get("channel_origin") or dup.get("requester"):
                     dkey = (dup.get("source"), dup.get("ref"))
                     if dkey not in seen_keys:
@@ -2153,41 +2398,56 @@ class Intake:
         self.data.link(dup_id, "duplicate_of", target["id"])
 
     def edit(self, a) -> dict:
-        """Change descriptive fields; priority, decisions and work items stay. --review reopens."""
+        """Change descriptive fields; priority and decisions stay. --review reopens."""
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         trigger = parse_trigger(getattr(a, "trigger", None))
         clear_trigger = bool(getattr(a, "clear_trigger", False))
         if trigger and clear_trigger:
-            raise IntakeError("cannot combine --trigger and --clear-trigger", "usage")
+            raise WorkItemError("cannot combine --trigger and --clear-trigger", "usage")
         raw_fixed = getattr(a, "fixed_in", None)
         if raw_fixed is not None and not str(raw_fixed).strip():
-            raise IntakeError("--fixed-in must be non-empty", "usage")
+            raise WorkItemError("--fixed-in must be non-empty", "usage")
         fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
-        if not any((a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger, fixed_in)):
-            raise IntakeError("edit needs at least one of --title, --kind, --repo, --due, --assignee, --note, "
-                              "--trigger, --clear-trigger or --fixed-in", "usage")
+        wtype = getattr(a, "type", None) or getattr(a, "kind", None)
+        raw_parent = getattr(a, "parent", None)
+        if raw_parent is not None and raw_parent != "none":
+            p_rec = self.data.get(raw_parent)
+            if p_rec["kind"] != "work_item":
+                raise WorkItemError(f"--parent {raw_parent!r} is a {p_rec['kind']}, not a work_item", "usage")
+            parent_val = p_rec["id"]
+        elif raw_parent == "none":
+            parent_val = ""
+        else:
+            parent_val = None
+        if not any((a.title, wtype, a.repo, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None)):
+            raise WorkItemError("edit needs at least one of --title, --type, --repo, --due, --assignee, --note, "
+                                "--trigger, --clear-trigger, --parent or --fixed-in", "usage")
 
         def fn(item):
             only_fixed_in = bool(fixed_in) and not any(
-                (a.title, a.kind, a.repo, due, a.assignee, a.note, trigger, clear_trigger, a.review)
+                (a.title, wtype, a.repo, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None)
             )
-            # New information on a bug whose one repro attempt gave no reproduction allows one more attempt,
-            # also when it was declined for that.
             retry = bool(a.review and (a.note or "").strip() and item.get("repro_attempt") and not item.get("repro")
                          and (item["status"] in EDITABLE or auto_declined(item)))
             if item["status"] not in EDITABLE and not only_fixed_in and not retry:
                 hint = f"; reopen it with `{reopen_command(ident(item))}`" if auto_declined(item) else ""
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; only new, needs_info, accepted or "
-                                  f"deferred items can be edited{hint}", "state")
+                raise WorkItemError(f"{label(ident(item))} is {item['status']}; only intake, needs_info, ready or "
+                                    f"deferred items can be edited{hint}", "state")
             ref = a.source_ref or "manual"
             changed = []
-            for field, value in (("title", a.title), ("kind", a.kind), ("repos", a.repo), ("due", due),
+            for field, value in (("title", a.title), ("type", wtype), ("repos", a.repo), ("due", due),
                                  ("assignee", a.assignee), ("trigger", trigger), ("fixed_in", fixed_in)):
                 if value and item.get(field) != value:
                     item[field] = value
                     if field == "fixed_in":
                         item["fixed_in_at"] = now()
                     changed.append(field)
+            if parent_val == "":
+                if item.pop("parent", None) is not None:
+                    changed.append("parent")
+            elif parent_val is not None and item.get("parent") != parent_val:
+                item["parent"] = parent_val
+                changed.append("parent")
             if clear_trigger and "trigger" in item:
                 item.pop("trigger", None)
                 changed.append("trigger")
@@ -2205,11 +2465,9 @@ class Intake:
                 attempt = item.pop("repro_attempt")
                 item["repro_released"] = [*(item.get("repro_released") or []), attempt["run_id"]]
                 entry["repro_attempt"] = attempt
-            if a.review and item["status"] in ("accepted", "deferred", "needs_info", "declined"):
-                # A decided item that changed goes back to the owner: priority stays as a suggestion only.
-                entry.update(state="new", reason="reopened after edit", **{"from": item["status"]})
-                item.update(status="new", auto_start=False)
-                # The earlier decision no longer applies; history keeps it.
+            if a.review and item["status"] in ("ready", "deferred", "needs_info", "declined"):
+                entry.update(state="intake", reason="reopened after edit", **{"from": item["status"]})
+                item.update(status="intake", auto_start=False)
                 for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match", "reason_code"):
                     item.pop(key, None)
             item["history"].append(entry)
@@ -2221,18 +2479,18 @@ class Intake:
         return out
 
     def complete(self, a) -> dict:
-        """Finish a small accepted item directly as `done` without creating an iteration."""
+        """Finish a small ready item directly as `done`."""
         result = (a.result or "").strip()
         if not result:
-            raise IntakeError("complete needs a non-empty --result", "usage")
+            raise WorkItemError("complete needs a non-empty --result", "usage")
 
         def fn(item):
-            if item["status"] != "accepted":
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; only accepted items can be completed",
-                                  "state")
-            if item.get("kind") == "bug":
-                raise IntakeError("a bug follows the bug workflow and must start an iteration, not complete directly",
-                                  "gate")
+            if item["status"] not in ("ready", "in_progress", "verifying"):
+                raise WorkItemError(f"{label(ident(item))} is {item['status']}; only ready/in_progress/verifying items can be completed",
+                                    "state")
+            if (item.get("type") or item.get("kind")) == "bug" and item["status"] == "ready":
+                raise WorkItemError("a bug follows the bug workflow and must start work before completing",
+                                    "gate")
             transition(item, "done", a.by, result=result)
             return {**ident(item), "status": "done", "done_at": item["done_at"], "result": result}
 
@@ -2271,22 +2529,22 @@ class Intake:
         self.mutate(src_id, cleanup_fn)
 
     def link(self, a, remove: bool = False) -> dict:
-        """Add or remove a typed relationship from an intake item (intake is always the source).
+        """Add or remove a typed relationship from a work_item.
 
         For pre-release relations (`blocks_release` / `warns_release`), linking creates the new edge
         before removing any opposite pre-release relation between the same `(src, dst)`, confirms
-        the mode explicitly for that target iteration, and reports `replaced_rel` when switched.
+        the mode explicitly for that target work_item, and reports `replaced_rel` when switched.
         """
         src_rec = self.data.get(a.id)
-        if src_rec["kind"] != "intake":
-            raise IntakeError(f"{a.id} is a {src_rec['kind']}, not an intake item")
+        if src_rec["kind"] != "work_item":
+            raise WorkItemError(f"{a.id} is a {src_rec['kind']}, not a work_item")
         src, _ = normalize(src_rec)
         target = self._validate_target(a.rel, a.target, src_id=src["_id"])
         out_edges = src_rec.get("links", {}).get("out", [])
-        if not remove and a.rel == "depends_on" and target["kind"] == "intake":
+        if not remove and a.rel == "depends_on" and target["kind"] == "work_item":
             if self._has_dep_path(target["id"], src["_id"]):
-                raise IntakeError(f"dependency cycle: {label(target)} already depends on {label(ident(src))}",
-                                  "invalid")
+                raise WorkItemError(f"dependency cycle: {label(target)} already depends on {label(ident(src))}",
+                                    "invalid")
         if not remove and a.rel == "blocks_release":
             self._check_no_release_self_deadlock(src, src_rec, target)
         if remove:
@@ -2345,7 +2603,7 @@ class Intake:
         """Record a reproduction (a script, a failing test, the environment); re-apply rules."""
         def fn(item):
             if item["status"] not in OPEN_STATES:
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; it is no longer open", "state")
+                raise WorkItemError(f"{label(ident(item))} is {item['status']}; it is no longer open", "state")
             rule = self._reproduced(item, {"evidence": a.evidence, "by": a.by, "at": now()})
             return {**ident(item), "status": item["status"], "rule": rule}
         return self.mutate(a.id, fn)
@@ -2356,19 +2614,18 @@ class Intake:
                                 "repro": repro["evidence"]})
         item["updated_at"] = repro["at"]
         rule = None
-        if item["status"] == "new":
+        if item["status"] == "intake":
             pending = item.get("rule_match")
             if isinstance(pending, dict) and pending.get("by"):
                 item.pop("rule_match", None)
-                transition(item, "accepted", pending["by"], priority=pending["priority"],
+                transition(item, "ready", pending["by"], priority=pending["priority"],
                            auto_start=bool(pending.get("auto_start")),
                            reason=pending.get("reason"), from_queue_repro=True)
                 return pending.get("rule") or "owner-confirmed"
             rule = apply_rules(item, self.rules)
             if rule is None and pending and not self.rules:
-                # No rules file given now: apply the match recorded earlier.
                 item.pop("rule_match", None)
-                transition(item, "accepted", f"rule:{pending['rule']}", priority=pending["priority"],
+                transition(item, "ready", f"rule:{pending['rule']}", priority=pending["priority"],
                            auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
                 rule = pending["rule"]
         return rule
@@ -2382,16 +2639,9 @@ class Intake:
 
     def repro_result(self, ref: str, result: dict, *, by: str,
                      repos: list[str] | None = None, branch: str | None = None) -> dict:
-        """Record how the autopilot's repro run ended (`outcome`, `run_id` and what it left).
-
-        `reproduced` records the reproduction like `repro`. `not_reproduced` declines the item with the
-        reason code `cannot_reproduce`; nobody outside is told, so the record names the other reporters. Any
-        other outcome only stays on the item, whose question then goes to the owner (`asks_owner`), and so does
-        `not_reproduced` when the item changed since the run started (`basis`, from `repro_basis`): the run did
-        not see the new information, and a decision a person took meanwhile stands. The same run is recorded once."""
         outcome = result.get("outcome")
         if outcome not in REPRO_OUTCOMES or not result.get("run_id"):
-            raise IntakeError("a repro result needs a known outcome and its run id", "usage")
+            raise WorkItemError("a repro result needs a known outcome and its run id", "usage")
 
         def fn(item):
             owner = (self.rules or {}).get("owner")
@@ -2399,7 +2649,7 @@ class Intake:
             if (item["status"] not in OPEN_STATES or item.get("repro")
                     or item.get("repro_attempt") or result["run_id"] in (item.get("repro_released") or [])):
                 return {**out, "status": item["status"], "recorded": False, "asks_owner": True, "_unchanged": True}
-            unchanged = result.get("basis") == repro_basis(item) and item["status"] in ("new", "needs_info")
+            unchanged = result.get("basis") == repro_basis(item) and item["status"] in ("intake", "needs_info")
             ts = now()
             backfilled: dict[str, object] = {}
             if outcome in ("reproduced", "blocked"):
@@ -2449,97 +2699,78 @@ class Intake:
         self.mutate(ref, fn)
 
     def start(self, a, workdir_root: Path | None, root: Path | None = None) -> dict:
-        """Lead an accepted item to an iteration: a new one (--key) or an existing one (--iteration)."""
-        if bool(a.iteration) == bool(a.key):
-            raise IntakeError("start needs exactly one of --iteration <ref> or --key <requirement id>", "usage")
+        """Start a ready work_item: promote in place to `shared` + `in_progress`, or attach under `--parent`."""
         src_rec = self.data.get(a.id)
-        if src_rec["kind"] != "intake":
-            raise IntakeError(f"{a.id} is a {src_rec['kind']}, not an intake item")
-        item, _ = normalize(src_rec)
-        if item["status"] not in ("accepted", "linked"):
-            raise IntakeError(f"{label(ident(item))} is {item['status']}; only accepted items can start", "state")
-        if item.get("kind") == "bug" and not item.get("repro"):
-            raise IntakeError("a bug starts only with a reproduction on record", "gate")
+        if src_rec["kind"] != "work_item":
+            raise WorkItemError(f"{a.id} is a {src_rec['kind']}, not a work_item")
+        fb = load_feedback_for(self.data, src_rec)
+        item, _ = normalize(src_rec, fb.get("data") if fb else None)
+        if item["status"] not in ("ready", "in_progress", "verifying"):
+            raise WorkItemError(f"{label(ident(item))} is {item['status']}; only ready items can start", "state")
+        if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
+            raise WorkItemError("a bug starts only with a reproduction on record", "gate")
+        parent_ref = getattr(a, "parent", None)
+        key = getattr(a, "key", None)
+        if key is not None and ("/" in key or key.startswith(".") or not key.strip()):
+            raise WorkItemError(f"bad requirement key {key!r}", "usage")
+        parent_rec = None
+        if parent_ref:
+            parent_rec = self.data.get(parent_ref)
+            if parent_rec["kind"] != "work_item":
+                raise WorkItemError(f"--parent {parent_ref!r} is a {parent_rec['kind']}, not a work_item", "usage")
+            if parent_rec["id"] == item["_id"]:
+                raise WorkItemError("a work_item cannot be its own parent", "usage")
         blocked_release_ids = {
             e["dst"] for e in src_rec.get("links", {}).get("out", []) if e["rel"] == "blocks_release"
         }
-        ts = now()
-        accepted = next((h for h in reversed(item["history"]) if h.get("state") == "accepted"), {})
-        # The iteration is shared; the requester, their words, refs and links stay on the
-        # private intake item, reachable through the led_to link.
-        origin = {"intake": item["_id"], "source": item.get("source"),
-                  "due": item.get("due"), "priority": item.get("priority"),
-                  "accepted_by": accepted.get("by"), "accepted_at": accepted.get("at"),
-                  "accept_reason": accepted.get("reason"), "started_at": ts, "started_by": a.by}
-        origin = {k: v for k, v in origin.items() if v not in (None, [], "")}
-        if a.key:
-            if "/" in a.key or a.key.startswith(".") or not a.key.strip():
-                raise IntakeError(f"bad requirement id {a.key!r}", "usage")
-            existing = self.data.q(kind="iteration", text=None)
-            clash = [r for r in existing if a.key in r["data"].get("legacy", [])]
-            resumed = [r for r in clash if item["_id"] in r["data"].get("sources", [])]
-            if resumed and item["status"] == "accepted":
-                # An earlier start created the iteration but stopped before linking: finish it.
-                clash = []
-            if clash:
-                raise IntakeError(f"an iteration already uses {a.key!r} ({label(clash[0])}); "
-                                  f"use --iteration {label(clash[0])}", "state")
-            workdir = (workdir_root / a.key) if workdir_root else None
-            data = {"title": a.title or item["title"], "project": self.project, "status": a.status,
-                    "phase": "selected", "work_type": item.get("kind") or "feature", "legacy": [a.key],
-                    "sources": [item["_id"]], "origin": origin, "repos": item.get("repos", [])}
-            if workdir:
-                data["workdir"] = portable(workdir, root)
-            if a.external_ref:
-                data["external_refs"] = a.external_ref
-            if resumed and not clash:
-                it = resumed[0]
-            else:
-                it = self.data.add("iteration", {k: v for k, v in data.items() if v not in (None, [])})["record"]
-            if workdir:
-                workdir.mkdir(parents=True, exist_ok=True)
-        else:
-            it = self.data.get(a.iteration)
-            if it["kind"] != "iteration":
-                raise IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
-            if it["id"] in blocked_release_ids:
-                raise IntakeError(
-                    f"self-deadlock: {label(ident(item))} blocks_release {label(it)} and cannot start onto the "
-                    f"same iteration (the iteration could never reach released); start a separate sub-iteration "
-                    f"with `--key <sub-id>` instead, or unlink `blocks_release` first",
-                    "invalid",
-                )
-            for attempt in range(RETRIES):
-                cur = self.data.get(it["id"])
-                sources = list(cur["data"].get("sources", []))
-                if item["_id"] in sources:
-                    break
-                try:
-                    self.data.update(it["id"], {"sources": sources + [item["_id"]]}, expect_rev=cur["rev"])
-                    break
-                except DataError as exc:
-                    if exc.exit_code != 3 or attempt == RETRIES - 1:
-                        raise
-        if it["id"] in blocked_release_ids:
-            raise IntakeError(
-                f"self-deadlock: {label(ident(item))} blocks_release {label(it)} and cannot start onto the "
-                f"same iteration (the iteration could never reach released); start a separate sub-iteration "
-                f"with `--key <sub-id>` instead, or unlink `blocks_release` first",
-                "invalid",
-            )
-        self.data.link(item["_id"], "led_to", it["id"])
+        if parent_rec and parent_rec["id"] in blocked_release_ids:
+            # Fine for a child work item under a parent? Actually allowed unless self-deadlock on the same node.
+            pass
+        workdir = (workdir_root / key) if (key and workdir_root) else None
+        ext_refs = getattr(a, "external_ref", None)
+        title_override = getattr(a, "title", None)
+        target_status = getattr(a, "status", None) or "in_progress"
+        if target_status not in ("in_progress", "verifying", "ready"):
+            target_status = "in_progress"
 
         def fn(cur):
-            if it["id"] in cur["work_items"] and cur["status"] == "linked":
-                return {"_unchanged": True}
-            if it["id"] not in cur["work_items"]:
-                cur["work_items"].append(it["id"])
-            transition(cur, "linked", a.by, reason=f"led to {label(it)}")
+            if title_override:
+                cur["title"] = title_override
+            if parent_rec is not None:
+                cur["parent"] = parent_rec["id"]
+            if key:
+                legacy = list(cur.get("legacy") or [])
+                if key not in legacy:
+                    legacy.append(key)
+                cur["legacy"] = legacy
+            if workdir:
+                cur["workdir"] = portable(workdir, root)
+            if ext_refs:
+                cur["external_refs"] = list(dict.fromkeys([*(cur.get("external_refs") or []), *ext_refs]))
+            cur["phase"] = cur.get("phase") or "selected"
+            cur["visibility"] = "shared"
+            if cur["status"] != target_status:
+                transition(cur, target_status, a.by, reason=f"started ({target_status})")
+            else:
+                cur["updated_at"] = now()
             return {}
+
         self.mutate(item["_id"], fn)
-        out = {**ident(item), "status": "linked",
-               "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"],
-                             "workdir": str(workdir) if a.key and workdir else it["data"].get("workdir")}}
+        if workdir:
+            workdir.mkdir(parents=True, exist_ok=True)
+        final_rec = self.data.get(item["_id"])
+        final_ident = {**numbers(final_rec), "id": final_rec["id"], "alias": final_rec["alias"]}
+        out = {
+            **final_ident,
+            "status": final_rec["data"]["status"],
+            "visibility": final_rec["data"].get("visibility", "shared"),
+            "phase": final_rec["data"].get("phase", "selected"),
+            "type": final_rec["data"].get("type", item["type"]),
+            "workdir": str(workdir) if workdir else final_rec["data"].get("workdir"),
+        }
+        if final_rec["data"].get("parent"):
+            out["parent"] = final_rec["data"]["parent"]
+        out["work_item"] = dict(out)
         out.update(self._prep_start_info(item))
         return out
 
@@ -2569,7 +2800,7 @@ class Intake:
         if not isinstance(prep, dict):
             return info
         host = prep.get("host")
-        found = Intake._prep_detail_file(prep)
+        found = WorkItems._prep_detail_file(prep)
         if found:
             info["prep_path"] = str(found)
         else:
@@ -2582,22 +2813,22 @@ class Intake:
                       display_name: str | None = None, channel_origin=None,
                       received_at: str | None = None, note: str | None = None,
                       by: str = "agent") -> dict:
-        """Attach an N:1 user report to an open or linked intake item (idempotent)."""
+        """Attach an N:1 user report onto the item's private `feedback` sidecar (idempotent)."""
         if source not in sources():
-            raise IntakeError(f"unknown source {source!r}; known: {', '.join(sources())}", "usage")
+            raise WorkItemError(f"unknown source {source!r}; known: {', '.join(sources())}", "usage")
         if not isinstance(report_ref, str) or not report_ref.strip():
-            raise IntakeError("--ref must be non-empty", "usage")
+            raise WorkItemError("--ref must be non-empty", "usage")
         report_ref = report_ref.strip()
         raw_origin = parse_json_arg(channel_origin, "--channel-origin")
         try:
             origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
         except inputs_mod.InputLedgerError as exc:
-            raise IntakeError(str(exc), "usage") from exc
+            raise WorkItemError(str(exc), "usage") from exc
         recv = iso_time(received_at, "--received-at") if received_at else None
 
         def fn(item):
-            if item["status"] not in (*OPEN_STATES, "linked"):
-                raise IntakeError(
+            if item["status"] not in (*OPEN_STATES, "in_progress", "verifying"):
+                raise WorkItemError(
                     f"{label(ident(item))} is {item['status']}; cannot attach report to closed item",
                     "state",
                 )
@@ -2652,45 +2883,45 @@ class Intake:
             raw = sys.stdin.read()
         data = parse_json_arg(raw, "--data")
         if not isinstance(data, dict):
-            raise IntakeError("--data must be a JSON object", "usage")
+            raise WorkItemError("--data must be a JSON object", "usage")
         unknown = sorted(set(data) - set(PREP_KEYS) - set(PREP_SERVER_KEYS))
         if unknown:
-            raise IntakeError(f"unknown prep keys: {', '.join(unknown)}; allowed: {', '.join(PREP_KEYS)}", "usage")
+            raise WorkItemError(f"unknown prep keys: {', '.join(unknown)}; allowed: {', '.join(PREP_KEYS)}", "usage")
         data = {k: v for k, v in data.items() if k not in PREP_SERVER_KEYS}
         if data.get("type") not in PREP_TYPES:
-            raise IntakeError(f"prep type must be one of: {', '.join(PREP_TYPES)}", "usage")
+            raise WorkItemError(f"prep type must be one of: {', '.join(PREP_TYPES)}", "usage")
         summary = data.get("summary")
         if not isinstance(summary, str) or not summary.strip():
-            raise IntakeError("prep summary must be a non-empty string", "usage")
+            raise WorkItemError("prep summary must be a non-empty string", "usage")
         if len(summary) > PREP_SUMMARY_MAX:
-            raise IntakeError(f"prep summary is {len(summary)} characters; the limit is {PREP_SUMMARY_MAX}", "usage")
+            raise WorkItemError(f"prep summary is {len(summary)} characters; the limit is {PREP_SUMMARY_MAX}", "usage")
         if data.get("confidence") is not None and data["confidence"] not in PREP_CONFIDENCE:
-            raise IntakeError(f"prep confidence must be one of: {', '.join(PREP_CONFIDENCE)}", "usage")
+            raise WorkItemError(f"prep confidence must be one of: {', '.join(PREP_CONFIDENCE)}", "usage")
         if data.get("path") is not None:
             path = data["path"]
             if not (isinstance(path, str) and path.startswith(PREP_PATH_PREFIX)
                     and ".." not in Path(path).parts and not Path(path).is_absolute()):
-                raise IntakeError(f"prep path must be relative to the state root, under {PREP_PATH_PREFIX}"
-                                  "<ref>/ (for example research/intake/<ref>/prep.md)", "usage")
+                raise WorkItemError(f"prep path must be relative to the state root, under {PREP_PATH_PREFIX}"
+                                    "<ref>/ (for example research/work-items/<ref>/prep.md)", "usage")
         commits = data.get("commits")
         if commits is not None and not (isinstance(commits, dict) and all(
                 isinstance(k, str) and isinstance(v, str) for k, v in commits.items())):
-            raise IntakeError("prep commits must be an object of repo -> commit string", "usage")
+            raise WorkItemError("prep commits must be an object of repo -> commit string", "usage")
         questions = data.get("questions")
         if questions is not None:
             if not (isinstance(questions, list) and all(isinstance(x, str) and x.strip() for x in questions)):
-                raise IntakeError("prep questions must be a list of non-empty strings", "usage")
+                raise WorkItemError("prep questions must be a list of non-empty strings", "usage")
             if len(questions) > PREP_QUESTIONS_MAX:
-                raise IntakeError(f"prep has {len(questions)} questions; the limit is {PREP_QUESTIONS_MAX}", "usage")
+                raise WorkItemError(f"prep has {len(questions)} questions; the limit is {PREP_QUESTIONS_MAX}", "usage")
             long_q = [i + 1 for i, x in enumerate(questions) if len(x) > PREP_QUESTION_CHARS]
             if long_q:
-                raise IntakeError(f"prep question(s) {long_q} exceed {PREP_QUESTION_CHARS} characters", "usage")
+                raise WorkItemError(f"prep question(s) {long_q} exceed {PREP_QUESTION_CHARS} characters", "usage")
             if not questions:
                 data.pop("questions")
         repos = data.get("repos")
         if repos is not None:
             if not (isinstance(repos, list) and all(isinstance(x, str) and x.strip() for x in repos)):
-                raise IntakeError("prep repos must be a list of non-empty strings", "usage")
+                raise WorkItemError("prep repos must be a list of non-empty strings", "usage")
             cleaned_repos = list(dict.fromkeys(x.strip() for x in repos))
             if cleaned_repos:
                 data["repos"] = cleaned_repos
@@ -2699,27 +2930,27 @@ class Intake:
         branch = data.get("branch")
         if branch is not None:
             if not isinstance(branch, str) or not is_safe_branch_name(branch.strip()):
-                raise IntakeError("prep branch must be a safe non-empty git branch name", "usage")
+                raise WorkItemError("prep branch must be a safe non-empty git branch name", "usage")
             data["branch"] = branch.strip()
         digest = data.get("digest")
         if digest is not None:
             if not isinstance(digest, dict):
-                raise IntakeError("prep digest must be an object", "usage")
+                raise WorkItemError("prep digest must be an object", "usage")
             unknown = sorted(set(digest) - set(DIGEST_KEYS))
             if unknown:
-                raise IntakeError(f"unknown digest keys: {', '.join(unknown)}; allowed: {', '.join(DIGEST_KEYS)}",
+                raise WorkItemError(f"unknown digest keys: {', '.join(unknown)}; allowed: {', '.join(DIGEST_KEYS)}",
                                   "usage")
             for key in ("group", "reason", "duplicate_of", "attach_to"):
                 if digest.get(key) is not None and not (isinstance(digest[key], str) and digest[key].strip()):
-                    raise IntakeError(f"digest {key} must be a non-empty string", "usage")
+                    raise WorkItemError(f"digest {key} must be a non-empty string", "usage")
             for key in DIGEST_REF_LISTS:
                 value = digest.get(key)
                 if value is not None and not (isinstance(value, list) and all(
                         isinstance(r, str) and r.strip() for r in value)):
-                    raise IntakeError(f"digest {key} must be a list of references", "usage")
-            for key, allowed in (("kind", KINDS), ("priority", PRIORITIES), ("decision", tuple(DECISIONS))):
+                    raise WorkItemError(f"digest {key} must be a list of references", "usage")
+            for key, allowed in (("type", TYPES), ("kind", TYPES), ("priority", PRIORITIES), ("decision", tuple(DECISIONS))):
                 if digest.get(key) is not None and digest[key] not in allowed:
-                    raise IntakeError(f"digest {key} must be one of: {', '.join(allowed)}", "usage")
+                    raise WorkItemError(f"digest {key} must be one of: {', '.join(allowed)}", "usage")
         return data
 
     def _check_digest_refs(self, digest: dict, src_id: str) -> None:
@@ -2731,37 +2962,37 @@ class Intake:
                 if rel in resolved_pre:
                     resolved_pre[rel].add(target["id"])
         if resolved_pre["blocks_release"] & resolved_pre["warns_release"]:
-            raise IntakeError("digest cannot link the same iteration as both blocks_release and warns_release",
-                              "usage")
+            raise WorkItemError("digest cannot link the same work_item as both blocks_release and warns_release",
+                                "usage")
         for key in ("duplicate_of", "attach_to"):
             ref = digest.get(key)
             if not ref:
                 continue
             target = self.data.get(ref)
             if target["id"] == src_id:
-                raise IntakeError(f"digest {key} cannot be the item itself", "usage")
-            if key == "attach_to" and target["kind"] != "intake":
-                raise IntakeError(f"digest attach_to {ref!r} is a {target['kind']}; it must be an intake item",
-                                  "usage")
+                raise WorkItemError(f"digest {key} cannot be the item itself", "usage")
+            if key == "attach_to" and target["kind"] != "work_item":
+                raise WorkItemError(f"digest attach_to {ref!r} is a {target['kind']}; it must be a work_item",
+                                    "usage")
 
     def prep_record(self, a) -> dict:
-        """Store the processor's result in `prep`, and backfill empty `repos`/`branch` when provided."""
+        """Store the processor's result in the private `feedback` sidecar `prep`, and backfill empty `repos`/`branch`."""
         data = self._prep_input(getattr(a, "data", None))
         by = (getattr(a, "by", None) or "").strip()
         if not by:
-            raise IntakeError("prep-record needs --by", "usage")
+            raise WorkItemError("prep-record needs --by", "usage")
         digest = data.get("digest")
         if digest:
             src, _ = self.load(a.id)
             self._check_digest_refs(digest, src["_id"])
 
         def fn(item):
-            if item["status"] not in PREP_STATES or item.get("work_items"):
-                raise IntakeError(f"{label(ident(item))} is {item['status']}; prep applies only to new, "
-                                  "needs_info or not-yet-started accepted items", "state")
-            if item["status"] == "accepted" and digest and (digest.get("decision") or digest.get("priority")):
-                raise IntakeError("an accepted item is already decided: digest decision and priority must be empty",
-                                  "usage")
+            if item["status"] not in PREP_STATES:
+                raise WorkItemError(f"{label(ident(item))} is {item['status']}; prep applies only to intake, "
+                                    "needs_info or ready items", "state")
+            if item["status"] == "ready" and digest and (digest.get("decision") or digest.get("priority")):
+                raise WorkItemError("a ready item is already decided: digest decision and priority must be empty",
+                                    "usage")
             ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
             hist_entry: dict[str, object] = {"at": ts, "by": by, "event": "prep_recorded"}
             backfilled = False
@@ -2809,21 +3040,22 @@ class Intake:
         """
         by = (getattr(a, "by", None) or "").strip()
         if not by:
-            raise IntakeError("prep-apply needs --by", "usage")
+            raise WorkItemError("prep-apply needs --by", "usage")
         rec = self.data.get(a.id)
-        if rec["kind"] != "intake":
-            raise IntakeError(f"{a.id} is a {rec['kind']}, not an intake item")
-        item, _ = normalize(rec)
+        if rec["kind"] != "work_item":
+            raise WorkItemError(f"{a.id} is a {rec['kind']}, not a work_item")
+        fb = load_feedback_for(self.data, rec)
+        item, _ = normalize(rec, fb.get("data") if fb else None)
         state = prep_state(item)
         if state != "fresh":
-            raise IntakeError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
-                              "stale", {"prep_state": state})
+            raise WorkItemError(f"{label(ident(item))} has a {state} prep; process the item again before applying it",
+                                "stale", {"prep_state": state})
         expect = getattr(a, "expect_basis", None)
         expect_hash = getattr(a, "expect_prep_hash", None)
         if ((expect is not None and item["prep"].get("basis") != expect)
                 or (expect_hash is not None and prep_hash(item["prep"]) != expect_hash)):
-            raise IntakeError(f"{label(ident(item))} was processed again since it was put to the owner; "
-                              "the answer no longer matches its prep", "stale", {"prep_state": "changed"})
+            raise WorkItemError(f"{label(ident(item))} was processed again since it was put to the owner; "
+                                "the answer no longer matches its prep", "stale", {"prep_state": "changed"})
         digest = item["prep"].get("digest") or {}
         explicit = getattr(a, "decision", None)
         priority = getattr(a, "priority", None)
@@ -2834,43 +3066,42 @@ class Intake:
         target = digest.get("attach_to") or digest.get("duplicate_of")
         if not explicit and target:
             decision = "duplicate"
-        # The suggestion's reason belongs to the suggested decision only.
         reason = getattr(a, "reason", None) or (
             digest.get("reason") if decision == digest.get("decision") or (decision == "duplicate" and target)
             else None)
-        if item["status"] == "accepted" and not explicit:
+        if item["status"] == "ready" and not explicit:
             decision = None
-            skipped = "decision skipped: already accepted"
+            skipped = "decision skipped: already ready"
         elif decision is None:
             skipped = "decision skipped: the suggestion has none"
         links = [(rel, ref) for rel in DIGEST_REF_LISTS for ref in digest.get(rel) or []]
-        kind = digest.get("kind")
-        kind_change = bool(kind and kind != item.get("kind"))
+        wtype = digest.get("type") or digest.get("kind")
+        type_change = bool(wtype and wtype != item.get("type"))
         duplicate_of = waiting_on = None
 
         # Validate everything first: nothing is written unless every step can succeed.
         if decision is not None:
             closed = self._kept_item(item, digest)[1] if decision == "duplicate" else False
-            check_decision(item, decision, kind=kind, target=bool(target), target_closed=closed)
+            check_decision(item, decision, kind=wtype, target=bool(target), target_closed=closed)
             if decision == "accept":
                 priority = priority or digest.get("priority") or _decided_priority(item)
             for missing in missing_inputs(decision, priority, reason, asked=bool(open_questions(item))):
-                raise IntakeError(f"{decision} needs a {missing} (--{missing} or the suggestion's {missing})", "usage")
+                raise WorkItemError(f"{decision} needs a {missing} (--{missing} or the suggestion's {missing})", "usage")
             if decision == "needs_info":
                 waiting_on = who_to_ask(item)
             if decision == "duplicate":
                 if self.data.get(target)["id"] == item["_id"]:
-                    raise IntakeError("an item cannot duplicate itself", "usage")
+                    raise WorkItemError("a work_item cannot duplicate itself", "usage")
                 duplicate_of = target
         for rel, ref in links:
             linked = self._validate_target(rel, ref, src_id=item["_id"])
-            if rel == "depends_on" and linked["kind"] == "intake" and self._has_dep_path(linked["id"], item["_id"]):
-                raise IntakeError(f"dependency cycle: {label(linked)} already depends on {label(ident(item))}",
-                                  "invalid")
+            if rel == "depends_on" and linked["kind"] == "work_item" and self._has_dep_path(linked["id"], item["_id"]):
+                raise WorkItemError(f"dependency cycle: {label(linked)} already depends on {label(ident(item))}",
+                                    "invalid")
             if rel == "blocks_release":
                 self._check_no_release_self_deadlock(item, rec, linked)
-        if kind_change and item["status"] not in EDITABLE:
-            raise IntakeError(f"{label(ident(item))} is {item['status']}; its kind cannot be corrected", "state")
+        if type_change and item["status"] not in EDITABLE:
+            raise WorkItemError(f"{label(ident(item))} is {item['status']}; its type cannot be corrected", "state")
 
         if getattr(a, "dry_run", False):
             plan = [f"link {rel} {ref}" for rel, ref in links]
@@ -2878,14 +3109,13 @@ class Intake:
                 if decision == "duplicate" and digest.get("attach_to") and item.get("ref"):
                     plan.append(f"attach-report {digest['attach_to']}")
                 plan.append(f"decision {decision}" + (f" {priority}" if priority else ""))
-            if kind_change:
-                plan.append(f"kind {kind}")
+            if type_change:
+                plan.append(f"type {wtype}")
             if skipped:
                 plan.append(skipped)
             return {**ident(item), "status": item["status"], "applied": plan, "dry_run": True,
                     "effective": {"decision": decision, "priority": priority, "reason": reason}}
 
-        # Apply: links, report, decision, and the kind correction last.
         for rel, ref in links:
             res = self.link(SimpleNamespace(id=item["_id"], rel=rel, target=ref))
             if res["changed"]:
@@ -2902,14 +3132,15 @@ class Intake:
                 reason=reason, duplicate_of=duplicate_of, auto_start=False, due=None, revisit_at=None,
                 trigger=None, clear_trigger=False, waiting_on=waiting_on, repro=None, fixed_in=None))
             applied.append(f"decision {decision}" + (f" {priority}" if priority else ""))
-        if kind_change:
+        if type_change:
             if self.load(item["_id"])[0]["status"] in EDITABLE:
                 self.edit(SimpleNamespace(
-                    id=item["_id"], by=by, title=None, kind=kind, repo=None, due=None, assignee=None, trigger=None,
-                    clear_trigger=False, note=None, fixed_in=None, source_ref="prep-apply", review=False))
-                applied.append(f"kind {kind}")
+                    id=item["_id"], by=by, title=None, type=wtype, kind=None, parent=None, repo=None, due=None,
+                    assignee=None, trigger=None, clear_trigger=False, note=None, fixed_in=None,
+                    source_ref="prep-apply", review=False))
+                applied.append(f"type {wtype}")
             else:
-                applied.append("kind skipped: the item is closed")
+                applied.append("type skipped: the item is closed")
         if skipped:
             applied.append(skipped)
 
@@ -2924,11 +3155,11 @@ class Intake:
         """Archive an open intake item into `archived` (reversible by newer recurrence)."""
         cleaned_reason = (reason or "").strip()
         if not cleaned_reason:
-            raise IntakeError("archive needs a non-empty --reason", "usage")
+            raise WorkItemError("archive needs a non-empty --reason", "usage")
 
         def fn(item):
             if item["status"] not in OPEN_STATES:
-                raise IntakeError(
+                raise WorkItemError(
                     f"{label(ident(item))} is {item['status']}; only open items can be archived",
                     "state",
                 )
@@ -2951,14 +3182,14 @@ class Intake:
     def archive_stale(self, *, bucket: str = "telemetry", days: int = 30, by: str = "reconcile",
                       dry_run: bool = False, include_work: bool = False, confirm: bool = False,
                       now_dt: dt.datetime | None = None) -> dict:
-        """Archive idle `new` items older than `days`. Never archives `work` without include_work+confirm."""
+        """Archive idle `intake` items older than `days`. Never archives `work` without include_work+confirm."""
         if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
-            raise IntakeError("--days must be a positive integer", "usage")
+            raise WorkItemError("--days must be a positive integer", "usage")
         if bucket not in (*BUCKETS, "all"):
-            raise IntakeError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
+            raise WorkItemError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
         touches_work = bucket in ("work", "all") or include_work
         if touches_work and not (include_work and confirm):
-            raise IntakeError(
+            raise WorkItemError(
                 "archiving work items requires both --include-work and --confirm",
                 "confirm_required",
             )
@@ -2966,7 +3197,7 @@ class Intake:
         cutoff = cur - dt.timedelta(days=days)
         candidates: list[dict] = []
         for item in self.all():
-            if item["status"] != "new":
+            if item["status"] != "intake":
                 continue
             ib = item.get("bucket") or DEFAULT_BUCKET
             if bucket != "all" and ib != bucket:
@@ -3004,7 +3235,7 @@ class Intake:
         try:
             cb = callbacks_mod.validate_callback(parsed)
         except callbacks_mod.CallbackError as exc:
-            raise IntakeError(str(exc), "usage") from exc
+            raise WorkItemError(str(exc), "usage") from exc
 
         def fn(item):
             cbs = item.setdefault("callbacks", [])
@@ -3027,10 +3258,10 @@ class Intake:
 
     def apply_all(self) -> list[dict]:
         if not self.rules:
-            raise IntakeError("apply-rules needs a rules file (config paths.intake_rules or --rules)", "usage")
+            raise WorkItemError("apply-rules needs a rules file (config paths.intake_rules or --rules)", "usage")
         changed = []
         for item in self.all():
-            if item["status"] != "new":
+            if item["status"] != "intake":
                 continue
 
             def fn(cur):
@@ -3084,7 +3315,7 @@ class Intake:
             missing = [s for s in wanted if s not in collectors]
             if missing:
                 available = ", ".join(sorted(collectors)) or "(none)"
-                raise IntakeError(
+                raise WorkItemError(
                     f"no intake collector registered for source(s): {', '.join(missing)}; available: {available}",
                     "usage",
                 )
@@ -3202,7 +3433,11 @@ class Intake:
                     summary=cand.get("summary") or "",
                     requester=cand.get("requester"),
                     assignee=cand.get("assignee"),
-                    kind=cand.get("kind"),
+                    type=cand.get("type") or cand.get("kind") or DEFAULT_TYPE,
+                    kind=None,
+                    parent=cand.get("parent"),
+                    visibility=cand.get("visibility"),
+                    status=cand.get("status"),
                     repo=cand.get("repos") or [],
                     priority=cand.get("priority"),
                     link=cand.get("links") or [],

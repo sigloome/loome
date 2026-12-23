@@ -107,7 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     rc.add_argument("--project", help="project slug (for scope=project records; scope=loome records always get project loome)")
     rc.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     rc.add_argument("--decided-by", default="user")
-    rc.add_argument("--link", action="append", metavar="REL:REF", help="store link e.g. applies_to:IT-1234abcd")
+    rc.add_argument("--link", action="append", metavar="REL:REF", help="store link e.g. applies_to:WI-1234abcd")
     rc.add_argument("--append-verbatim", metavar="REF",
                     help="append the ledger quote to an existing decision record's user_words instead of adding a record")
     rc.add_argument("--dry-run", action="store_true")

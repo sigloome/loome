@@ -274,7 +274,7 @@ class DecidedByGovernanceTests(_IsolatedStoreMixin, unittest.TestCase):
         import loome_data  # noqa: PLC0415
 
         self.data_cli("init")
-        it = self.data_cli("add", "iteration", "--title", "Legacy it", "--project", "p")["data"]["record"]
+        it = self.data_cli("add", "work_item", "--title", "Legacy it", "--project", "p")["data"]["record"]
 
         # Seed two pre-existing legacy records bypassing new validate() (as created by older loome).
         adapter = loome_data.load_adapter()
@@ -382,7 +382,7 @@ class CrossStagePreFilterTests(_IsolatedStoreMixin, unittest.TestCase):
             self.assertFalse(decision_check.globs_overlap(g2, g1), f"expected symmetric disjoint: {g2!r} vs {g1!r}")
 
     def test_stage1_emits_overlapping_candidates_and_excludes_linked_disjoint_and_inactive(self):
-        it = self.data_cli("add", "iteration", "--title", "Feature X", "--set", 'legacy=["IT-X"]')["data"]["record"]
+        it = self.data_cli("add", "work_item", "--title", "Feature X", "--set", 'legacy=["IT-X"]')["data"]["record"]
 
         # Active dev decision in iteration scope (scoped to auth).
         dev_auth = self.data_cli(
@@ -538,7 +538,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         _git(app_repo, "commit", "-q", "-m", "feat unmerged", env=self.env)
         _git(app_repo, "checkout", "-q", "main", env=self.env)
 
-        it = self.data_cli("add", "iteration", "--title", "Release 1.5", "--project", "demo",
+        it = self.data_cli("add", "work_item", "--title", "Release 1.5", "--project", "demo",
                            "--set", 'legacy=["IT-15"]')["data"]["record"]
         rel = self.data_cli("add", "release", "--title", "v1.5.0", "--project", "demo")["data"]["record"]
 
@@ -622,7 +622,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         # 1. Dry-run preview (default, no --confirm).
         preview_env = self.delivery_cli(
             "decisions", "promote",
-            "--iteration", "IT-15",
+            "--work-item", "IT-15",
             "--release", rel["alias"],
             "--target-branch", "main",
             "--repo-root", f"app={app_repo}",
@@ -671,7 +671,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         # 2. Confirmed execution (`--confirm`).
         conf_env = self.delivery_cli(
             "decisions", "promote",
-            "--iteration", "IT-15",
+            "--work-item", "IT-15",
             "--release", rel["alias"],
             "--target-branch", "main",
             "--repo-root", f"app={app_repo}",
@@ -716,7 +716,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         # 3. Second `--confirm` run is idempotent (skips all already-promoted decisions).
         res2 = self.delivery_cli(
             "decisions", "promote",
-            "--iteration", "IT-15",
+            "--work-item", "IT-15",
             "--release", rel["alias"],
             "--target-branch", "main",
             "--confirm",
@@ -731,32 +731,32 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         self.assertTrue(ck["id"])
 
     def test_promote_usage_errors_and_global_flag_forms(self):
-        it = self.data_cli("add", "iteration", "--title", "It 1")["data"]["record"]
+        it = self.data_cli("add", "work_item", "--title", "It 1")["data"]["record"]
         dec = self.data_cli("add", "decision", "--title", "D1", "--status", "decided",
                             "--set", "stage=dev", "--set", "decided_by=human:alice")["data"]["record"]
         self.data_cli("link", dec["id"], "applies_to", it["id"])
 
         # Non-online --target-branch rejected with usage error (exit 2).
         bad_branch = self.delivery_cli(
-            "decisions", "promote", "--iteration", it["alias"], "--target-branch", "feat/x", expect=2
+            "decisions", "promote", "--work-item", it["alias"], "--target-branch", "feat/x", expect=2
         )
         self.assertEqual(bad_branch["error"]["code"], "usage")
 
-        # Non-iteration --iteration rejected with usage error (exit 2).
+        # Non-work_item --work-item rejected with usage error (exit 2).
         bad_it = self.delivery_cli(
-            "decisions", "promote", "--iteration", dec["alias"], expect=2
+            "decisions", "promote", "--work-item", dec["alias"], expect=2
         )
         self.assertEqual(bad_it["error"]["code"], "usage")
 
         # Non-release --release rejected with usage error (exit 2).
         bad_rel = self.delivery_cli(
-            "decisions", "promote", "--iteration", it["alias"], "--release", it["alias"], expect=2
+            "decisions", "promote", "--work-item", it["alias"], "--release", it["alias"], expect=2
         )
         self.assertEqual(bad_rel["error"]["code"], "usage")
 
         # Malformed --repo-root rejected with usage error (exit 2).
         bad_rr = self.delivery_cli(
-            "decisions", "promote", "--iteration", it["alias"], "--repo-root", "missing-equals", expect=2
+            "decisions", "promote", "--work-item", it["alias"], "--repo-root", "missing-equals", expect=2
         )
         self.assertEqual(bad_rr["error"]["code"], "usage")
 
@@ -764,17 +764,19 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         cmd = [
             sys.executable, "-B", str(DELIVERY_CLI),
             f"--db={self.db_path}",
-            "decisions", "promote", "--iteration", it["alias"], "--target-branch", "v1.2.0",
+            "decisions", "promote", "--work-item", it["alias"], "--target-branch", "v1.2.0",
         ]
         proc = subprocess.run(cmd, capture_output=True, text=True, env=self.env, cwd=self.tmp)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         parsed = json.loads(proc.stdout)["data"]
         self.assertEqual(parsed["target_branch"], "v1.2.0")
         self.assertEqual(len(parsed["candidates"]), 1)
+        self.assertEqual(parsed["work_item"]["alias"], it["alias"])
 
-        # Existing `delivery.py decisions <iteration>` remains fully backward compatible.
+        # Existing `delivery.py decisions <work_item>` returns `"work_item"` key.
         check_out = self.delivery_cli("decisions", it["alias"])["data"]
         self.assertTrue(check_out["clean"])
+        self.assertEqual(check_out["work_item"]["alias"], it["alias"])
         self.assertEqual(len(check_out["decisions"]), 1)
         self.assertIn("cross_stage_candidates", check_out)
 
@@ -782,7 +784,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         """Regression for promoting legacy dev decisions with plain or missing decided_by (#37)."""
         import loome_data  # noqa: PLC0415
 
-        it = self.data_cli("add", "iteration", "--title", "Legacy promote it", "--project", "demo")["data"]["record"]
+        it = self.data_cli("add", "work_item", "--title", "Legacy promote it", "--project", "demo")["data"]["record"]
         # One normal modern dev decision.
         modern = self.data_cli(
             "add", "decision", "--title", "Modern dev rule", "--status", "decided",
@@ -820,7 +822,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
             self.data_cli("link", d_id, "applies_to", it["id"])
 
         # Dry-run succeeds for ALL 3 decisions, normalizing missing/legacy actors with warnings.
-        dry_env = self.delivery_cli("decisions", "promote", "--iteration", it["alias"])
+        dry_env = self.delivery_cli("decisions", "promote", "--work-item", it["alias"])
         dry = dry_env["data"]
         self.assertTrue(dry["dry_run"])
         by_src = {c["source"]["id"]: c for c in dry["candidates"]}
@@ -832,7 +834,7 @@ class DecisionPromoteTests(_IsolatedStoreMixin, unittest.TestCase):
         self.assertTrue(any("missing decided_by" in w for w in dry_env["warnings"]))
 
         # Confirmed promotion creates valid online clones and leaves source legacy record untouched.
-        conf_env = self.delivery_cli("decisions", "promote", "--iteration", it["alias"], "--confirm")
+        conf_env = self.delivery_cli("decisions", "promote", "--work-item", it["alias"], "--confirm")
         promoted = {p["source"]["id"]: p for p in conf_env["data"]["promoted"]}
         self.assertEqual(len(promoted), 3)
         self.assertEqual(

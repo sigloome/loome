@@ -1,4 +1,4 @@
-"""Declarative post-lifecycle callbacks for intake and iteration milestones.
+"""Declarative post-lifecycle callbacks for unified work_item milestones.
 
 Supports four callback kinds:
 - `notify`: compiles a G1/G2-checked `core/handoff` draft or dispatches an auto-delivery
@@ -9,11 +9,12 @@ Supports four callback kinds:
   pending draft, or routing to the cross-environment relay queue when opted in). Origin
   callbacks (`cb-builtin-origin-notify`) in `auto` mode enforce G1/G2/G4 and deliver via
   a configured local sender or the cross-environment relay queue. Expands
-  `origin_all_reporters` across `channel_origin` and N:1 `reports[]` while coalescing
-  mentions per `(adapter, conversation_id)`.
+  `origin_all_reporters` across `channel_origin` and N:1 `reports[]` (from the merged
+  `work_item` view or linked private `feedback` sidecar) while coalescing mentions per
+  `(adapter, conversation_id)`.
 - `loop`: runs internal loome closeout checks/hints (telemetry `fixed_in` check,
   dev->online decision promotion candidates, checks sync recommendation).
-- `unblock`: inspects incoming `depends_on` edges to surface newly unblocked intakes.
+- `unblock`: inspects incoming `depends_on` edges to surface newly unblocked work items.
 - `archive`: records a structured completion entry in `<state-root>/callbacks/archive.jsonl`.
 
 Every firing is recorded idempotently in `<state-root>/callbacks/outbox.jsonl`
@@ -50,26 +51,28 @@ from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 
 EVENTS = (
-    "intake.created",
-    "intake.needs_info",
-    "intake.accepted",
-    "intake.declined",
-    "intake.duplicate",
-    "intake.linked",
-    "intake.done",
-    "iteration.mr_ready",
-    "iteration.test_deployed",
-    "iteration.accepted",
-    "iteration.merged",
-    "iteration.released",
-    "iteration.completed",
+    "work_item.created",
+    "work_item.needs_info",
+    "work_item.ready",
+    "work_item.in_progress",
+    "work_item.verifying",
+    "work_item.declined",
+    "work_item.duplicate",
+    "work_item.cancelled",
+    "work_item.done",
+    "work_item.mr_ready",
+    "work_item.test_deployed",
+    "work_item.accepted",
+    "work_item.merged",
+    "work_item.released",
+    "work_item.completed",
 )
 CALLBACK_KINDS = ("notify", "loop", "unblock", "archive")
 CALLBACK_MODES = ("draft", "auto")
 CALLBACK_DELIVERIES = ("local", "relay")
 LOOP_ACTIONS = ("record_fixed_in", "promote_decisions_preview", "checks_sync_hint")
-ORIGIN_NOTIFY_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
-ARCHIVE_DEFAULT_EVENTS = ["intake.done", "iteration.released", "iteration.completed"]
+ORIGIN_NOTIFY_DEFAULT_EVENTS = ["work_item.done", "work_item.released", "work_item.completed"]
+ARCHIVE_DEFAULT_EVENTS = ["work_item.done", "work_item.released", "work_item.completed"]
 CALLBACKS_DIRNAME = "callbacks"
 OUTBOX_FILE = "outbox.jsonl"
 ARCHIVE_FILE = "archive.jsonl"
@@ -312,6 +315,46 @@ def validate_callback(spec: Any) -> dict[str, Any]:
     return out
 
 
+def _item_type(item: dict[str, Any]) -> str | None:
+    t = item.get("type")
+    if isinstance(t, str) and t:
+        return t
+    k = item.get("kind")
+    if isinstance(k, str) and k and k != "work_item":
+        return k
+    return None
+
+
+def _merge_feedback_view(db, item: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Ensure a work_item dict carries private sidecar fields from its linked `feedback` record."""
+    if not isinstance(item, dict):
+        return item
+    is_raw = item.get("kind") == "work_item" and isinstance(item.get("data"), dict)
+    if is_raw:
+        base = dict(item["data"])
+        base["_id"] = item.get("id")
+        base["_alias"] = item.get("alias")
+        base["_numbers"] = numbers(item)
+        if item.get("links") is not None:
+            base["_links"] = item["links"]
+        if item.get("rev") is not None:
+            base["_rev"] = item["rev"]
+    else:
+        base = dict(item)
+    wi_id = base.get("_id") or base.get("id")
+    need_fb = any(not base.get(k) for k in ("channel_origin", "reports", "callbacks"))
+    if db is not None and wi_id and need_fb:
+        import work_items as work_items_mod
+        try:
+            fb = work_items_mod.load_feedback_for(db, item if is_raw else str(wi_id))
+        except Exception:  # noqa: BLE001
+            fb = None
+        if isinstance(fb, dict):
+            fb_data = fb.get("data") if isinstance(fb.get("data"), dict) else fb
+            return work_items_mod.merge_sidecar(base, fb_data)
+    return base
+
+
 def _has_any_channel_origin(item: dict[str, Any]) -> bool:
     if isinstance(item.get("channel_origin"), dict) and item["channel_origin"].get("adapter"):
         return True
@@ -326,8 +369,11 @@ def _has_external_channel_origin(
     delivery_cfg: dict[str, Any] | None = None,
     *,
     state_root: Path | None = None,
+    db=None,
 ) -> bool:
-    """True when `item` (or any report) has a `channel_origin` from a non-owner (or owner is unset)."""
+    """True when `item` (or its feedback sidecar / any report) has a `channel_origin` from a non-owner."""
+    if db is not None:
+        item = _merge_feedback_view(db, item) or item
     if not _has_any_channel_origin(item):
         return False
     cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
@@ -374,6 +420,24 @@ def _default_matches(rule: dict[str, Any], item: dict[str, Any]) -> bool:
         wanted = when["bucket"] if isinstance(when["bucket"], list) else [when["bucket"]]
         if item.get("bucket") not in wanted:
             return False
+    if "type" in when:
+        wanted = when["type"] if isinstance(when["type"], list) else [when["type"]]
+        if _item_type(item) not in wanted:
+            return False
+    if "work_item" in when and isinstance(when["work_item"], dict):
+        wi_when = when["work_item"]
+        if "type" in wi_when:
+            wanted = wi_when["type"] if isinstance(wi_when["type"], list) else [wi_when["type"]]
+            if _item_type(item) not in wanted:
+                return False
+        if "status" in wi_when:
+            wanted = wi_when["status"] if isinstance(wi_when["status"], list) else [wi_when["status"]]
+            if item.get("status") not in wanted:
+                return False
+        if "bucket" in wi_when:
+            wanted = wi_when["bucket"] if isinstance(wi_when["bucket"], list) else [wi_when["bucket"]]
+            if item.get("bucket") not in wanted:
+                return False
     if when.get("has_channel_origin") is True and not _has_any_channel_origin(item):
         return False
     return True
@@ -541,7 +605,7 @@ def adapter_default_callbacks(
 def build_completion_payload(
     event_name: str,
     item: dict[str, Any],
-    iteration_rec: dict[str, Any] | None = None,
+    parent_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build a platform-agnostic structured completion payload for adapter callback handlers."""
@@ -549,20 +613,21 @@ def build_completion_payload(
     item_id = item.get("_id") or item.get("id")
     item_alias = item.get("_alias") or item.get("alias")
     item_label = label({**item.get("_numbers", {}), "id": item_id, "alias": item_alias})
+    item_type = _item_type(item)
 
-    it_info: dict[str, Any] | None = None
-    if isinstance(iteration_rec, dict):
-        it_data = iteration_rec.get("data") or {}
-        it_info = {
-            "id": iteration_rec.get("id"),
-            "alias": iteration_rec.get("alias"),
-            "label": label(iteration_rec),
-            "title": it_data.get("title"),
-            "phase": it_data.get("phase"),
-            "status": it_data.get("status"),
-            "work_type": it_data.get("work_type"),
-            "repos": list(it_data.get("repos") or []),
-            "external_refs": list(it_data.get("external_refs") or []),
+    parent_info: dict[str, Any] | None = None
+    if isinstance(parent_rec, dict):
+        p_data = parent_rec.get("data") or {}
+        parent_info = {
+            "id": parent_rec.get("id"),
+            "alias": parent_rec.get("alias"),
+            "label": label(parent_rec),
+            "title": p_data.get("title"),
+            "type": p_data.get("type"),
+            "phase": p_data.get("phase"),
+            "status": p_data.get("status"),
+            "repos": list(p_data.get("repos") or []),
+            "external_refs": list(p_data.get("external_refs") or []),
         }
 
     summary = (
@@ -612,10 +677,12 @@ def build_completion_payload(
             "alias": item_alias,
             "label": item_label,
             "title": item.get("title") or "",
-            "kind": item.get("kind"),
+            "type": item_type,
+            "kind": item_type,
             "source": item.get("source"),
             "ref": item.get("ref"),
             "status": item.get("status"),
+            "phase": item.get("phase"),
             "priority": item.get("priority"),
             "requester": item.get("requester"),
             "assignee": item.get("assignee"),
@@ -625,7 +692,8 @@ def build_completion_payload(
             "done_at": item.get("done_at"),
             "fixed_in": item.get("fixed_in"),
         },
-        "iteration": it_info,
+        "parent": parent_info,
+        "work_item": parent_info,
         "summary": str(summary).strip(),
         "verification": verification,
         "links": {k: v for k, v in links_info.items() if v not in (None, [], "")},
@@ -646,8 +714,11 @@ def default_callbacks_for(
     *,
     loome_root: Path | None = None,
     state_root: Path | None = None,
+    db=None,
 ) -> list[dict[str, Any]]:
-    """Build default callbacks for an intake item from project config, source adapter, and core defaults."""
+    """Build default callbacks for a work_item from project config, source adapter, and core defaults."""
+    if db is not None:
+        item = _merge_feedback_view(db, item) or item
     cfg = delivery_cfg if isinstance(delivery_cfg, dict) else {}
     cb_cfg = cfg.get("callbacks") if isinstance(cfg.get("callbacks"), dict) else {}
     out: list[dict[str, Any]] = []
@@ -686,12 +757,12 @@ def default_callbacks_for(
     builtins: list[dict[str, Any]] = [
         {
             "id": "cb-builtin-unblock",
-            "on": ["intake.done", "iteration.released", "iteration.completed"],
+            "on": ["work_item.done", "work_item.released", "work_item.completed"],
             "kind": "unblock",
         },
         {
             "id": "cb-builtin-loop",
-            "on": ["iteration.merged", "iteration.released", "iteration.completed"],
+            "on": ["work_item.merged", "work_item.released", "work_item.completed"],
             "kind": "loop",
             "actions": ["record_fixed_in", "promote_decisions_preview", "checks_sync_hint"],
         },
@@ -790,7 +861,7 @@ def _collect_origin_targets(
         if hitl_type not in handoff_routing.HITL_TYPES:
             hitl_type = "triage_decision"
         route = handoff_routing.resolve_hitl_route(
-            delivery_cfg, hitl_type, intake=item, state_root=state_root, now_dt=now_dt,
+            delivery_cfg, hitl_type, work_item=item, state_root=state_root, now_dt=now_dt,
         )
         addr = route.get("target_address") or {}
         if addr.get("adapter") and addr.get("target"):
@@ -840,7 +911,7 @@ def _collect_origin_targets(
 def _render_notify_body(
     event_name: str,
     item: dict[str, Any],
-    iteration_rec: dict[str, Any] | None,
+    parent_rec: dict[str, Any] | None,
     context: dict[str, Any] | None,
     template: str | None = None,
 ) -> tuple[str, str]:
@@ -849,10 +920,10 @@ def _render_notify_body(
     if template:
         return title, template
     lines = [f"Update for {item_label} ({item.get('title') or ''}): event `{event_name}`."]
-    if iteration_rec:
-        it_label = label(iteration_rec)
-        it_phase = (iteration_rec.get("data") or {}).get("phase")
-        lines.append(f"Iteration: {it_label} (phase: {it_phase}).")
+    if parent_rec:
+        p_label = label(parent_rec)
+        p_phase = (parent_rec.get("data") or {}).get("phase")
+        lines.append(f"Parent: {p_label} (phase: {p_phase}).")
     if item.get("result"):
         lines.append(f"Result: {item['result']}")
     if isinstance(context, dict):
@@ -864,7 +935,7 @@ def _render_notify_body(
 
 
 def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
-    """Find accepted intake items depending on `subject_ids` that now have no unresolved blockers."""
+    """Find ready work items depending on `subject_ids` that now have no unresolved blockers."""
     candidate_ids: list[str] = []
     for sid in subject_ids:
         try:
@@ -876,22 +947,22 @@ def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
                 candidate_ids.append(edge["src"])
     if not candidate_ids:
         return []
-    import intake as intake_mod
-    q = intake_mod.Intake(db, None, None)
+    import work_items as work_items_mod
+    q = work_items_mod.WorkItems(db, None, None)
     loaded: list[dict[str, Any]] = []
     for cid in candidate_ids:
         try:
             item, _ = q.load(cid)
-        except (DataError, intake_mod.IntakeError):
+        except (DataError, work_items_mod.WorkItemError):
             continue
-        if item.get("status") == "accepted":
+        if item.get("status") == "ready":
             loaded.append(item)
     if not loaded:
         return []
     _, blockers = q._enrich_links(loaded)
     unblocked = []
     for item in loaded:
-        if intake_mod.is_ready(item, blockers.get(item["_id"], [])):
+        if work_items_mod.is_ready(item, blockers.get(item["_id"], [])):
             unblocked.append({**item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"], "title": item.get("title")})
     return unblocked
 
@@ -900,22 +971,22 @@ def _run_loop_actions(
     db,
     actions: list[str],
     item: dict[str, Any] | None,
-    iteration_rec: dict[str, Any] | None,
+    parent_rec: dict[str, Any] | None,
     event_name: str,
 ) -> dict[str, Any]:
     res: dict[str, Any] = {}
     if "record_fixed_in" in actions and item is not None:
-        if item.get("source") == "telemetry" and not item.get("fixed_in"):
+        if (item.get("bucket") == "telemetry" or item.get("source") == "telemetry") and not item.get("fixed_in"):
             res["needs_fixed_in"] = {
                 **item.get("_numbers", {}),
                 "id": item.get("_id") or item.get("id"),
                 "alias": item.get("_alias") or item.get("alias"),
                 "ref": item.get("ref"),
             }
-    if "promote_decisions_preview" in actions and iteration_rec is not None:
+    if "promote_decisions_preview" in actions and parent_rec is not None:
         candidates = []
         try:
-            decs = db.q(kind="decision", linked=iteration_rec["id"])
+            decs = db.q(kind="decision", linked=parent_rec["id"])
         except DataError:
             decs = []
         for dec in decs:
@@ -929,29 +1000,79 @@ def _run_loop_actions(
                 })
         if candidates:
             res["promote_decision_candidates"] = candidates
-    if "checks_sync_hint" in actions and event_name in ("iteration.merged", "iteration.released", "iteration.completed"):
+    if "checks_sync_hint" in actions and event_name in ("work_item.merged", "work_item.released", "work_item.completed"):
         res["checks_sync_recommended"] = True
     return res
 
 
-def _linked_intakes_for_iteration(db, iteration_rec: dict[str, Any]) -> list[dict[str, Any]]:
-    import intake as intake_mod
-    q = intake_mod.Intake(db, None, None)
-    ids: list[str] = []
-    for edge in (iteration_rec.get("links") or {}).get("in", []):
-        if edge.get("rel") == "led_to" and edge.get("src") not in ids:
-            ids.append(edge["src"])
-    for src_id in (iteration_rec.get("data") or {}).get("sources") or []:
-        if isinstance(src_id, str) and src_id not in ids:
-            ids.append(src_id)
-    items: list[dict[str, Any]] = []
-    for iid in ids:
-        try:
-            item, _ = q.load(iid)
-        except (DataError, intake_mod.IntakeError):
+def _related_work_items_for_parent(db, parent_rec: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return `parent_rec` plus descendant `work_item`s (via `data.parent`) that carry feedback/callbacks."""
+    import work_items as work_items_mod
+    q = work_items_mod.WorkItems(db, None, None)
+    parent_id = parent_rec.get("id")
+    if not isinstance(parent_id, str) or not parent_id:
+        return []
+    try:
+        all_wi = db.q(kind="work_item", limit=2000) or []
+    except DataError:
+        all_wi = []
+    children_by_parent: dict[str, list[str]] = {}
+    for rec in all_wi:
+        if not isinstance(rec, dict) or rec.get("kind") != "work_item":
             continue
-        items.append(item)
+        p = (rec.get("data") or {}).get("parent")
+        rid = rec.get("id")
+        if isinstance(p, str) and p and isinstance(rid, str) and rid:
+            children_by_parent.setdefault(p, []).append(rid)
+
+    items: list[dict[str, Any]] = []
+    try:
+        root_item, _ = q.load(parent_id)
+        items.append(_merge_feedback_view(db, root_item))
+    except (DataError, work_items_mod.WorkItemError):
+        items.append(_merge_feedback_view(db, parent_rec))
+
+    # Cycle-safe BFS downward through the `parent` tree; only attach descendants with callbacks or origins.
+    visited: set[str] = {parent_id}
+    queue: list[str] = [parent_id]
+    while queue:
+        cur = queue.pop(0)
+        for cid in children_by_parent.get(cur, []):
+            if cid in visited:
+                continue
+            visited.add(cid)
+            queue.append(cid)
+            try:
+                child_item, _ = q.load(cid)
+            except (DataError, work_items_mod.WorkItemError):
+                continue
+            merged = _merge_feedback_view(db, child_item)
+            if merged and (merged.get("callbacks") or _has_any_channel_origin(merged)):
+                items.append(merged)
     return items
+
+
+def _call_prepare_completion(
+    prepare_fn,
+    payload: dict[str, Any],
+    *,
+    callback: dict[str, Any],
+    item: dict[str, Any],
+    parent_rec: dict[str, Any] | None,
+    context: dict[str, Any] | None,
+):
+    """Invoke an adapter `prepare_completion`, passing `parent_rec` or legacy `iteration_rec` per signature."""
+    kwargs: dict[str, Any] = {"callback": callback, "item": item, "context": context}
+    try:
+        params = inspect.signature(prepare_fn).parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if "parent_rec" in params or accepts_varkw:
+            kwargs["parent_rec"] = parent_rec
+        elif "iteration_rec" in params:
+            kwargs["iteration_rec"] = parent_rec
+    except (TypeError, ValueError):
+        kwargs["parent_rec"] = parent_rec
+    return prepare_fn(payload, **kwargs)
 
 
 def _safe_validate_callbacks(raw_list: Any) -> list[dict[str, Any]]:
@@ -1206,61 +1327,61 @@ def _build_archive_entry(
     idem: str,
     ts: str,
     item: dict[str, Any] | None,
-    iteration_rec: dict[str, Any] | None,
+    parent_rec: dict[str, Any] | None,
     context: dict[str, Any] | None,
     sibling_entries: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Build a structured completion archive entry for `callbacks/archive.jsonl`."""
     ctx = dict(context) if isinstance(context, dict) else {}
-    if iteration_rec is not None and not ctx.get("verification"):
-        it_data = iteration_rec.get("data") or {}
+    if parent_rec is not None and not ctx.get("verification"):
+        p_data = parent_rec.get("data") or {}
         evidences = [
             h["evidence"]
-            for h in (it_data.get("phase_history") or [])
+            for h in (p_data.get("phase_history") or [])
             if isinstance(h, dict) and h.get("evidence")
         ]
         if evidences:
             ctx["verification"] = evidences
 
     if item is not None:
-        payload = build_completion_payload(event_name, item, iteration_rec, ctx)
+        payload = build_completion_payload(event_name, item, parent_rec, ctx)
         nums = item.get("_numbers") if isinstance(item.get("_numbers"), dict) else {}
         item_id = item.get("_id") or item.get("id")
         item_alias = item.get("_alias") or item.get("alias")
-        it_info = payload.get("iteration")
+        parent_info = payload.get("parent")
         links = dict(payload.get("links") or {})
         title = payload["item"]["title"]
         source = payload["item"]["source"]
         ref = payload["item"]["ref"]
         requester = payload["item"]["requester"]
         project = item.get("project")
-        intake_label = payload["item"]["label"]
+        wi_label = payload["item"]["label"]
         summary = payload["summary"]
         verification = payload["verification"]
     else:
-        it_data = (iteration_rec or {}).get("data") or {}
-        it_label = label(iteration_rec) if iteration_rec else None
-        it_info = {
-            "id": iteration_rec["id"],
-            "alias": iteration_rec.get("alias"),
-            "label": it_label,
-            "title": it_data.get("title"),
-            "phase": it_data.get("phase"),
-            "status": it_data.get("status"),
-            "work_type": it_data.get("work_type"),
-            "repos": list(it_data.get("repos") or []),
-            "external_refs": list(it_data.get("external_refs") or []),
-        } if iteration_rec else None
+        p_data = (parent_rec or {}).get("data") or {}
+        p_label = label(parent_rec) if parent_rec else None
+        parent_info = {
+            "id": parent_rec["id"],
+            "alias": parent_rec.get("alias"),
+            "label": p_label,
+            "title": p_data.get("title"),
+            "type": p_data.get("type"),
+            "phase": p_data.get("phase"),
+            "status": p_data.get("status"),
+            "repos": list(p_data.get("repos") or []),
+            "external_refs": list(p_data.get("external_refs") or []),
+        } if parent_rec else None
         nums = {}
         item_id = None
         item_alias = None
-        intake_label = None
-        title = it_data.get("title") or ""
-        source = "iteration"
-        ref = it_label
+        wi_label = None
+        title = p_data.get("title") or ""
+        source = "work_item"
+        ref = p_label
         requester = None
-        project = it_data.get("project")
-        summary = str(ctx.get("summary") or ctx.get("note") or f"Completed {it_label or ''}".strip())
+        project = p_data.get("project")
+        summary = str(ctx.get("summary") or ctx.get("note") or f"Completed {p_label or ''}".strip())
         verification = list(ctx.get("verification") or []) if isinstance(ctx.get("verification"), list) else []
         links = {
             k: v
@@ -1293,11 +1414,11 @@ def _build_archive_entry(
         "at": ts,
         "event": event_name,
         "callback_id": cb_id,
-        "intake_id": item_id,
-        "intake_number": nums.get("number"),
-        "intake_full_number": nums.get("full_number"),
-        "intake_alias": item_alias,
-        "intake_label": intake_label,
+        "work_item_id": item_id,
+        "work_item_number": nums.get("number"),
+        "work_item_full_number": nums.get("full_number"),
+        "work_item_alias": item_alias,
+        "work_item_label": wi_label,
         "title": title,
         "source": source,
         "ref": ref,
@@ -1305,7 +1426,7 @@ def _build_archive_entry(
         "project": project,
         "summary": summary,
         "verification": verification,
-        "iteration": it_info,
+        "parent": parent_info,
         "links": links,
         "callbacks": cb_statuses,
     }
@@ -1320,7 +1441,7 @@ def _dispatch_notify(
     idem: str,
     ts: str,
     item: dict[str, Any],
-    iteration_rec: dict[str, Any] | None,
+    parent_rec: dict[str, Any] | None,
     adapter_name: str,
     target_kind: str,
     target_val: str,
@@ -1341,7 +1462,7 @@ def _dispatch_notify(
     now_dt: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Dispatch one notify destination in `draft` or `auto` mode while enforcing G1, G2, and G4."""
-    intake_id = item.get("_id") or item.get("id")
+    wi_id = item.get("_id") or item.get("id")
     cb_id = cb["id"]
     repos = item.get("repos") or []
     cb_cfg = (delivery_cfg or {}).get("callbacks") if isinstance((delivery_cfg or {}).get("callbacks"), dict) else {}
@@ -1357,8 +1478,8 @@ def _dispatch_notify(
             "callback_id": cb_id,
             "kind": "notify",
             "mode": eff_mode,
-            "intake_id": intake_id,
-            "iteration_id": iteration_rec["id"] if iteration_rec else None,
+            "work_item_id": wi_id,
+            "parent_id": parent_rec["id"] if parent_rec else None,
             "status": status_val,
             "adapter": adapter_name,
             "target_kind": target_kind,
@@ -1381,8 +1502,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
-            intake_id=intake_id,
-            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
             hitl_type=hitl_type,
@@ -1432,8 +1552,7 @@ def _dispatch_notify(
                     mentions=mentions,
                     trust_zone=trust_zone,
                     channel_origin=channel_origin,
-                    intake_id=intake_id,
-                    iteration_id=iteration_rec["id"] if iteration_rec else None,
+                    work_item_id=wi_id,
                     draft_id=draft_res.get("id"),
                     event_name=event_name,
                     callback_id=cb_id,
@@ -1459,7 +1578,7 @@ def _dispatch_notify(
                             idempotency_key=idem,
                             by=str(rec_info.get("by") or "relay"),
                             draft_id=draft_res.get("id"),
-                            intake_id=intake_id,
+                            work_item_id=wi_id,
                             callback_id=cb_id,
                             event_name=event_name,
                             external_ref=rec_info.get("external_ref"),
@@ -1513,8 +1632,8 @@ def _dispatch_notify(
         return entry
 
     sup_keys = {idem}
-    if intake_id and cb_id:
-        sup_keys.add(f"{intake_id}:{cb_id}:{adapter_name}:{target_val}")
+    if wi_id and cb_id:
+        sup_keys.add(f"{wi_id}:{cb_id}:{adapter_name}:{target_val}")
     if handoff_drafts.find_active_suppression(sr, sup_keys, now_dt=now_dt) is not None:
         return _base_entry("suppressed")
 
@@ -1547,8 +1666,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
-            intake_id=intake_id,
-            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
             hitl_type=hitl_type,
@@ -1593,8 +1711,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
-            intake_id=intake_id,
-            iteration_id=iteration_rec["id"] if iteration_rec else None,
+            work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
             hitl_type=hitl_type,
@@ -1616,7 +1733,7 @@ def _dispatch_notify(
             "mention": mentions,
             "trust_zone": trust_zone,
             "idempotency_key": idem,
-            "intake_id": intake_id,
+            "work_item_id": wi_id,
             "callback_id": cb_id,
             "event_name": event_name,
             "channel_origin": channel_origin,
@@ -1643,7 +1760,7 @@ def _dispatch_notify(
                 payload_sha256=sha,
                 idempotency_key=idem,
                 by="policy:auto",
-                intake_id=intake_id,
+                work_item_id=wi_id,
                 callback_id=cb_id,
                 event_name=event_name,
                 external_ref=str(ext_ref) if ext_ref is not None else None,
@@ -1687,8 +1804,7 @@ def _dispatch_notify(
         mentions=mentions,
         trust_zone=trust_zone,
         channel_origin=channel_origin,
-        intake_id=intake_id,
-        iteration_id=iteration_rec["id"] if iteration_rec else None,
+        work_item_id=wi_id,
         event_name=event_name,
         callback_id=cb_id,
         mode="auto",
@@ -1708,14 +1824,16 @@ def _dispatch_notify(
         if rec_info.get("receipt_id"):
             entry["receipt_id"] = rec_info["receipt_id"]
     return entry
+
+
 def emit_event(
     conf,
     db,
     state_root: Path | None,
     event_name: str,
     *,
-    intake_item: dict[str, Any] | None = None,
-    iteration_rec: dict[str, Any] | None = None,
+    work_item: dict[str, Any] | None = None,
+    parent_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
     loome_root: Path | None = None,
     now_dt: dt.datetime | None = None,
@@ -1737,10 +1855,10 @@ def emit_event(
     payload_ctx = _clean_payload_context(context)
 
     target_items: list[dict[str, Any]] = []
-    if intake_item is not None:
-        target_items = [intake_item]
-    elif iteration_rec is not None:
-        target_items = _linked_intakes_for_iteration(db, iteration_rec)
+    if work_item is not None:
+        target_items = [_merge_feedback_view(db, work_item)]
+    elif parent_rec is not None:
+        target_items = _related_work_items_for_parent(db, parent_rec)
 
     ts = _iso_now(now_dt)
     fired: list[dict[str, Any]] = []
@@ -1752,23 +1870,22 @@ def emit_event(
             if e.get("status") in ("executed", "drafted", "sent", "queued", "blocked", "suppressed", "already_sent")
         }
 
-        # When an iteration fires a lifecycle event without linked intakes, still run iteration-level loop/unblock/archive.
         work_pairs: list[tuple[dict[str, Any] | None, list[dict[str, Any]]]] = []
         if target_items:
             for item in target_items:
                 explicit = _safe_validate_callbacks(item.get("callbacks"))
                 explicit_ids = {c["id"] for c in explicit}
                 defaults = [
-                    c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root, state_root=sr)
+                    c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root, state_root=sr, db=db)
                     if c["id"] not in explicit_ids
                 ]
                 work_pairs.append((item, explicit + defaults))
-        elif iteration_rec is not None:
+        elif parent_rec is not None:
             work_pairs.append((None, [
-                {"id": "cb-builtin-unblock", "on": ["iteration.released", "iteration.completed"], "kind": "unblock"},
+                {"id": "cb-builtin-unblock", "on": ["work_item.released", "work_item.completed"], "kind": "unblock"},
                 {
                     "id": "cb-builtin-loop",
-                    "on": ["iteration.merged", "iteration.released", "iteration.completed"],
+                    "on": ["work_item.merged", "work_item.released", "work_item.completed"],
                     "kind": "loop",
                     "actions": ["promote_decisions_preview", "checks_sync_hint"],
                 },
@@ -1782,18 +1899,17 @@ def emit_event(
         for item, cbs in work_pairs:
             subject_id = (
                 (item.get("_id") or item.get("id")) if item is not None
-                else (iteration_rec["id"] if iteration_rec else "unknown")
+                else (parent_rec["id"] if parent_rec else "unknown")
             )
-            # Include iteration_rec["id"] so a second iteration for the same intake fires its own callbacks.
             scope_id = (
-                f"{iteration_rec['id']}:{subject_id}"
-                if (iteration_rec is not None and item is not None)
+                f"{parent_rec['id']}:{subject_id}"
+                if (parent_rec is not None and item is not None and parent_rec.get("id") != subject_id)
                 else subject_id
             )
-            subject_ids = [s for s in [
+            subject_ids = list(dict.fromkeys(s for s in [
                 (item.get("_id") or item.get("id")) if item else None,
-                iteration_rec["id"] if iteration_rec else None,
-            ] if s]
+                parent_rec["id"] if parent_rec else None,
+            ] if s))
 
             ordered_cbs = [c for c in cbs if c.get("kind") != "archive"] + [c for c in cbs if c.get("kind") == "archive"]
             item_fired: list[dict[str, Any]] = []
@@ -1817,8 +1933,8 @@ def emit_event(
                         "event": event_name,
                         "callback_id": cb_id,
                         "kind": "unblock",
-                        "intake_id": (item.get("_id") or item.get("id")) if item else None,
-                        "iteration_id": iteration_rec["id"] if iteration_rec else None,
+                        "work_item_id": (item.get("_id") or item.get("id")) if item else None,
+                        "parent_id": parent_rec["id"] if parent_rec else None,
                         "status": "executed",
                         "unblocked": unblocked,
                     }
@@ -1831,15 +1947,15 @@ def emit_event(
                     idem = f"{event_name}:{scope_id}:{cb_id}"
                     if idem in existing_keys:
                         continue
-                    loop_res = _run_loop_actions(db, cb.get("actions") or [], item, iteration_rec, event_name)
+                    loop_res = _run_loop_actions(db, cb.get("actions") or [], item, parent_rec, event_name)
                     entry = {
                         "at": ts,
                         "idempotency_key": idem,
                         "event": event_name,
                         "callback_id": cb_id,
                         "kind": "loop",
-                        "intake_id": (item.get("_id") or item.get("id")) if item else None,
-                        "iteration_id": iteration_rec["id"] if iteration_rec else None,
+                        "work_item_id": (item.get("_id") or item.get("id")) if item else None,
+                        "parent_id": parent_rec["id"] if parent_rec else None,
                         "status": "executed",
                         "result": loop_res,
                     }
@@ -1855,12 +1971,13 @@ def emit_event(
                         prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
                         if not callable(prepare_fn):
                             continue
-                        payload = build_completion_payload(event_name, item, iteration_rec, payload_ctx)
-                        prepared = prepare_fn(
+                        payload = build_completion_payload(event_name, item, parent_rec, payload_ctx)
+                        prepared = _call_prepare_completion(
+                            prepare_fn,
                             payload,
                             callback=cb,
                             item=item,
-                            iteration_rec=iteration_rec,
+                            parent_rec=parent_rec,
                             context=payload_ctx,
                         )
                         if not isinstance(prepared, dict) or prepared.get("skip"):
@@ -1900,7 +2017,7 @@ def emit_event(
                             idem=idem,
                             ts=ts,
                             item=item,
-                            iteration_rec=iteration_rec,
+                            parent_rec=parent_rec,
                             adapter_name=adapter_name,
                             target_kind=target_kind,
                             target_val=target_val,
@@ -1929,7 +2046,7 @@ def emit_event(
                         item, cb.get("target") or "origin", delivery_cfg, sr, now_dt,
                     )
                     title, body = _render_notify_body(
-                        event_name, item, iteration_rec, payload_ctx, template=cb.get("template"),
+                        event_name, item, parent_rec, payload_ctx, template=cb.get("template"),
                     )
                     for dest in destinations:
                         idem = f"{event_name}:{scope_id}:{cb_id}:{dest['adapter']}:{dest['target']}"
@@ -1947,7 +2064,7 @@ def emit_event(
                             idem=idem,
                             ts=ts,
                             item=item,
-                            iteration_rec=iteration_rec,
+                            parent_rec=parent_rec,
                             adapter_name=dest["adapter"],
                             target_kind=dest["target_kind"],
                             target_val=dest["target"],
@@ -1975,7 +2092,7 @@ def emit_event(
                     if idem in existing_keys:
                         continue
                     archive_rec = _build_archive_entry(
-                        event_name, cb_id, idem, ts, item, iteration_rec, payload_ctx, item_fired,
+                        event_name, cb_id, idem, ts, item, parent_rec, payload_ctx, item_fired,
                     )
                     _append_archive_entry(sr, archive_rec)
                     entry = {
@@ -1984,8 +2101,8 @@ def emit_event(
                         "event": event_name,
                         "callback_id": cb_id,
                         "kind": "archive",
-                        "intake_id": (item.get("_id") or item.get("id")) if item else None,
-                        "iteration_id": iteration_rec["id"] if iteration_rec else None,
+                        "work_item_id": (item.get("_id") or item.get("id")) if item else None,
+                        "parent_id": parent_rec["id"] if parent_rec else None,
                         "status": "executed",
                         "archive_id": archive_rec["archive_id"],
                     }
@@ -2062,7 +2179,7 @@ def list_archive(
     *,
     limit: int | None = 50,
     source: str | None = None,
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Query completed delivery archive entries (newest first) with live callback statuses."""
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0):
@@ -2090,7 +2207,7 @@ def list_archive(
     for row in rows:
         if source and row.get("source") != source:
             continue
-        if intake_id and row.get("intake_id") != intake_id:
+        if work_item_id and row.get("work_item_id") != work_item_id:
             continue
         filtered.append(
             _enrich_archive_callbacks(
@@ -2106,14 +2223,14 @@ def list_archive(
 def list_outbox(
     state_root: Path,
     *,
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
     status: str | None = None,
     event_name: str | None = None,
 ) -> list[dict[str, Any]]:
     entries = _read_outbox_unlocked(Path(state_root))
     out: list[dict[str, Any]] = []
     for e in entries:
-        if intake_id and e.get("intake_id") != intake_id:
+        if work_item_id and e.get("work_item_id") != work_item_id:
             continue
         if status and e.get("status") != status:
             continue
@@ -2123,66 +2240,71 @@ def list_outbox(
     return out
 
 
-_COMPLETED_ITERATION_STATUSES = ("released", "done")
-_COMPLETED_ITERATION_PHASES = ("released", "completed", "merged")
-_COMPLETION_EVENTS = frozenset(("intake.done", "iteration.merged", "iteration.released", "iteration.completed"))
+_COMPLETED_WORK_ITEM_STATUSES = ("released", "done")
+_COMPLETED_WORK_ITEM_PHASES = ("released", "completed", "merged")
+_COMPLETION_EVENTS = frozenset(("work_item.done", "work_item.merged", "work_item.released", "work_item.completed"))
 
 
 def _completion_state_for_item(db, item: dict[str, Any]) -> tuple[str | None, dict[str, Any] | None]:
-    """Return `(event_name, iteration_rec)` when an intake item is completed/released, else `(None, None)`."""
+    """Return `(event_name, parent_rec)` when a work item (or its ancestor) is completed/released."""
     status = item.get("status")
+    phase = item.get("phase")
+    if phase == "released" or status == "released":
+        return "work_item.released", None
+    if phase == "completed":
+        return "work_item.completed", None
+    if phase == "merged":
+        return "work_item.merged", None
     if status == "done":
-        return "intake.done", None
-    if status != "linked":
+        return "work_item.done", None
+    if status not in ("in_progress", "verifying"):
         return None, None
 
-    it_ids: list[str] = list(item.get("work_items") or [])
-    try:
-        rec = db.get(item["_id"])
-        for edge in (rec.get("links") or {}).get("out", []):
-            if edge.get("rel") == "led_to" and edge.get("dst") not in it_ids:
-                it_ids.append(edge["dst"])
-    except DataError:
-        pass
-
-    resolved: list[tuple[str, dict[str, Any]]] = []
-    for iid in it_ids:
+    # Walk upward through `parent` links (cycle-safe) to detect completion on an enclosing work item.
+    visited: set[str] = set()
+    cur_id = item.get("_id") or item.get("id")
+    if isinstance(cur_id, str):
+        visited.add(cur_id)
+    parent_id = item.get("parent")
+    while isinstance(parent_id, str) and parent_id and parent_id not in visited:
+        visited.add(parent_id)
         try:
-            it_rec = db.get(iid)
+            p_rec = db.get(parent_id)
         except DataError:
-            continue
-        it_data = it_rec.get("data") or {}
-        phase = it_data.get("phase")
-        it_status = it_data.get("status")
-        if phase == "released" or it_status == "released":
-            resolved.append(("iteration.released", it_rec))
-        elif phase == "completed" or it_status == "done":
-            resolved.append(("iteration.completed", it_rec))
-        elif phase == "merged":
-            resolved.append(("iteration.merged", it_rec))
+            break
+        if p_rec.get("kind") != "work_item":
+            break
+        p_data = p_rec.get("data") or {}
+        p_phase = p_data.get("phase")
+        p_status = p_data.get("status")
+        if p_phase == "released" or p_status == "released":
+            return "work_item.released", p_rec
+        if p_phase == "completed" or p_status == "done":
+            return "work_item.completed", p_rec
+        if p_phase == "merged":
+            return "work_item.merged", p_rec
+        parent_id = p_data.get("parent")
 
-    if not resolved:
-        return None, None
-    return resolved[-1]
+    return None, None
 
 
 def _already_covered_completions(
     state_root: Path,
-    intake_id: str,
+    work_item_id: str,
     *,
     completion_events: frozenset[str] = _COMPLETION_EVENTS,
 ) -> tuple[set[tuple[str, str]], set[str]]:
-    """Return completion-event coverage for `intake_id` as `((adapter, callback_id) pairs, adapter-only set)`.
+    """Return completion-event coverage for `work_item_id` as `((adapter, callback_id) pairs, adapter-only set)`.
 
     Only entries for events in `completion_events` count as covering a completion callback so
-    earlier non-completion drafts (such as `iteration.mr_ready` or `iteration.test_deployed`)
+    earlier non-completion drafts (such as `work_item.mr_ready` or `work_item.test_deployed`)
     never suppress a missing completion callback.
     """
     covered_pairs: set[tuple[str, str]] = set()
     covered_adapters: set[str] = set()
     for e in _read_outbox_unlocked(state_root):
         if (
-            e.get("intake_id") == intake_id
+            e.get("work_item_id") == work_item_id
             and e.get("kind") == "notify"
             and e.get("adapter")
             and e.get("event") in completion_events
@@ -2194,7 +2316,7 @@ def _already_covered_completions(
                 covered_pairs.add((ad, cb_id))
             else:
                 covered_adapters.add(ad)
-    for d in handoff_drafts.list_drafts(state_root, intake_id=intake_id):
+    for d in handoff_drafts.list_drafts(state_root, work_item_id=work_item_id):
         if (
             d.get("adapter")
             and d.get("event_name") in completion_events
@@ -2206,7 +2328,7 @@ def _already_covered_completions(
                 covered_pairs.add((ad, cb_id))
             else:
                 covered_adapters.add(ad)
-    for r in handoff_drafts.list_sent_receipts(state_root, intake_id=intake_id):
+    for r in handoff_drafts.list_sent_receipts(state_root, work_item_id=work_item_id):
         if r.get("adapter") and r.get("event_name") in completion_events:
             ad = str(r["adapter"])
             cb_id = r.get("callback_id")
@@ -2214,7 +2336,7 @@ def _already_covered_completions(
                 covered_pairs.add((ad, cb_id))
             else:
                 covered_adapters.add(ad)
-    for rel in callback_relay.list_relay(state_root, status="all", intake_id=intake_id):
+    for rel in callback_relay.list_relay(state_root, status="all", work_item_id=work_item_id):
         if rel.get("adapter") and rel.get("event_name") in completion_events:
             ad = str(rel["adapter"])
             cb_id = rel.get("callback_id")
@@ -2258,9 +2380,9 @@ def backfill_completed(
     handoff_cfg = delivery_cfg.get("handoff") if isinstance(delivery_cfg.get("handoff"), dict) else {}
     project = getattr(conf, "project", None) if conf is not None else None
 
-    import intake as intake_mod
-    q = intake_mod.Intake(db, project, None, delivery_cfg=delivery_cfg)
-    all_items = q.all()
+    import work_items as work_items_mod
+    q = work_items_mod.WorkItems(db, project, None, delivery_cfg=delivery_cfg)
+    all_items = [_merge_feedback_view(db, it) for it in q.all()]
     src_filter = set(sources) if sources else None
 
     missing: list[dict[str, Any]] = []
@@ -2272,14 +2394,14 @@ def backfill_completed(
     for item in all_items:
         if src_filter is not None and item.get("source") not in src_filter:
             continue
-        event_name, it_rec = _completion_state_for_item(db, item)
+        event_name, parent_rec = _completion_state_for_item(db, item)
         if event_name is None:
             continue
 
         explicit = _safe_validate_callbacks(item.get("callbacks"))
         explicit_ids = {c["id"] for c in explicit}
         defaults = [
-            c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root)
+            c for c in default_callbacks_for(item, delivery_cfg, loome_root=loome_root, db=db)
             if c["id"] not in explicit_ids
         ]
         adapter_cbs = [
@@ -2301,7 +2423,7 @@ def backfill_completed(
                 allowed_adapters = {c["adapter"] for c in adapter_cbs}
                 cb_modes_by_id = {(c["adapter"], c["id"]): (c.get("mode") or "draft") for c in adapter_cbs}
                 cb_deliveries_by_id = {(c["adapter"], c["id"]): c.get("delivery") for c in adapter_cbs}
-                for pending_draft in handoff_drafts.list_drafts(sr, status="pending", intake_id=item_id):
+                for pending_draft in handoff_drafts.list_drafts(sr, status="pending", work_item_id=item_id):
                     if limit is not None and (len(drafted) + len(delivered)) >= limit:
                         break
                     d_meta = pending_draft.get("metadata") if isinstance(pending_draft.get("metadata"), dict) else {}
@@ -2347,8 +2469,8 @@ def backfill_completed(
                                 "callback_id": pending_draft.get("callback_id"),
                                 "kind": "notify",
                                 "mode": "auto",
-                                "intake_id": item_id,
-                                "iteration_id": it_rec["id"] if it_rec else None,
+                                "work_item_id": item_id,
+                                "parent_id": parent_rec["id"] if parent_rec else None,
                                 "status": st,
                                 "adapter": ad_name,
                                 "target_kind": pending_draft.get("target_kind"),
@@ -2400,15 +2522,15 @@ def backfill_completed(
 
         backfill_ctx: dict[str, Any] = dict(context) if isinstance(context, dict) else {}
         backfill_ctx["backfill"] = True
-        if it_rec is not None:
-            it_data = it_rec.get("data") or {}
-            phase_hist = it_data.get("phase_history") or []
+        if parent_rec is not None:
+            p_data = parent_rec.get("data") or {}
+            phase_hist = p_data.get("phase_history") or []
             evidences = [h["evidence"] for h in phase_hist if isinstance(h, dict) and h.get("evidence")]
             if evidences and "verification" not in backfill_ctx:
                 backfill_ctx["verification"] = evidences
 
         clean_ctx = _clean_payload_context(backfill_ctx)
-        payload = build_completion_payload(event_name, item, it_rec, clean_ctx)
+        payload = build_completion_payload(event_name, item, parent_rec, clean_ctx)
         selected_cb_ids: set[str] = set()
 
         for cb in pending_cbs:
@@ -2419,8 +2541,8 @@ def backfill_completed(
             prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
             if not callable(prepare_fn):
                 continue
-            prepared = prepare_fn(
-                payload, callback=cb, item=item, iteration_rec=it_rec, context=clean_ctx,
+            prepared = _call_prepare_completion(
+                prepare_fn, payload, callback=cb, item=item, parent_rec=parent_rec, context=clean_ctx,
             )
             if not isinstance(prepared, dict) or prepared.get("skip"):
                 continue
@@ -2434,7 +2556,7 @@ def backfill_completed(
                 "title": item.get("title"),
                 "status": item.get("status"),
                 "event": event_name,
-                "iteration_id": it_rec["id"] if it_rec else None,
+                "parent_id": parent_rec["id"] if parent_rec else None,
                 "adapter": adapter_name,
                 "mode": cb.get("mode") or "draft",
                 "target_kind": prepared.get("target_kind") or cb.get("target_kind") or "issue",
@@ -2456,8 +2578,8 @@ def backfill_completed(
         if create_drafts and selected_cb_ids and (limit is None or (len(drafted) + len(delivered)) < limit):
             res = emit_event(
                 conf, db, sr, event_name,
-                intake_item=item,
-                iteration_rec=it_rec,
+                work_item=item,
+                parent_rec=parent_rec,
                 context=backfill_ctx,
                 loome_root=loome_root,
                 now_dt=now_dt,

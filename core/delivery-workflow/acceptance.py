@@ -1,6 +1,6 @@
-"""Who accepts a finished requirement, and loome's own acceptance of a ready autopilot branch.
+"""Who accepts a finished work item, and loome's own acceptance of a ready autopilot branch.
 
-`delivery.policies.review_gate` (gates.review_gate) says per iteration whether a person accepts
+`delivery.policies.review_gate` (gates.review_gate) says per work item whether a person accepts
 (`required`) or loome does (`auto`). Whatever cannot be resolved keeps the person.
 
 Accepting only records a verdict: merging, pushing and deploying keep their own authorization.
@@ -29,21 +29,54 @@ def resolver(explicit: str | None = None, db: str | None = None):
             rec = store.get(requirement_id) if requirement_id else None
         except data_mod.DataError:
             rec = None  # unknown here: nothing says it is small, so a person accepts
-        return of_iteration(policies, store, rec) if rec and rec.get("kind") == "iteration" else "required"
+        return of_work_item(policies, store, rec) if rec and rec.get("kind") == "work_item" else "required"
     return resolve
 
 
-def of_iteration(policies: dict, db, rec: dict) -> str:
-    """The gate of an iteration record. The intake items it was started from count with every iteration
-    they are linked to: an item of a large iteration keeps the person although it has its own one."""
+def of_work_item(policies: dict, db, rec: dict) -> str:
+    """The gate of a work_item record. Sibling work items sharing the same parent, source, or
+    `derived_from` parent count together: a small item of a large work item keeps the person."""
+    parent_id = rec["data"].get("parent")
+    others: list[dict] = []
+    seen_ids = {rec["id"]}
+
+    def _add_other(cand: dict | None) -> None:
+        if cand and cand.get("kind") == "work_item" and cand.get("id") not in seen_ids:
+            seen_ids.add(cand["id"])
+            others.append(cand)
+
+    if parent_id:
+        for r in db.q(kind="work_item", parent=parent_id):
+            _add_other(r)
+        try:
+            _add_other(db.get(parent_id))
+        except data_mod.DataError:
+            pass
+    # Follow outgoing derived_from edges on this work_item (with links fetched if absent).
+    full_rec = rec if "links" in rec else None
+    if full_rec is None:
+        try:
+            full_rec = db.get(rec["id"])
+        except data_mod.DataError:
+            full_rec = rec
+    for edge in (full_rec.get("links") or {}).get("out") or []:
+        if edge.get("rel") == "derived_from" and edge.get("dst"):
+            try:
+                _add_other(db.get(edge["dst"]))
+            except data_mod.DataError:
+                pass
     sources = rec["data"].get("sources") or []
-    linked = {r["id"]: r for src in sources for r in db.q(kind="iteration", linked=src)}
-    others = [r for i, r in linked.items() if i != rec["id"]]
-    return _judge(policies, [rec], others) if len(sources) <= 1 else gates.review_gate(policies, [rec, *others])
+    for src in sources:
+        for r in db.q(kind="work_item", linked=src):
+            _add_other(r)
+    return _judge(policies, [rec], others) if len(sources) <= 1 and not parent_id else gates.review_gate(policies, [rec, *others])
+
+
+of_iteration = of_work_item
 
 
 def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
-    """A `review_gate` field on the item's own iteration was set for this requirement, so it decides alone
+    """A `review_gate` field on the item's own work_item was set for this requirement, so it decides alone
     (one shared by several items is not `own`)."""
     if any(r["data"].get("review_gate") for r in own):
         others = []
@@ -51,19 +84,19 @@ def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
 
 
 def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str) -> dict | None:
-    """The tick's hook for a ready branch: None when a person accepts it, else the review's result.
-
-    Every iteration the intake item is linked to counts, not only the one autopilot started for it.
-    """
-    iterations = db.q(kind="iteration", linked=item_id)
-    own = [r for r in iterations if r["data"].get("sources") == [item_id]]
-    if _judge(conf.delivery.get("policies") or {}, own, [r for r in iterations if r not in own]) == "required":
-        return None
+    """The tick's hook for a ready branch: None when a person accepts it, else the review's result."""
     rec = db.get(item_id)
+    if rec.get("kind") != "work_item":
+        return None
+    children = db.q(kind="work_item", parent=item_id)
+    linked = db.q(kind="work_item", linked=item_id)
+    others = [r for r in (*children, *linked) if r["id"] != item_id]
+    own = [rec]
+    if _judge(conf.delivery.get("policies") or {}, own, others) == "required":
+        return None
     item = rec["data"]
     lines = [f"Item: {data_mod.label(rec)}", f"Title: {item.get('title') or '-'}", "", item.get("summary") or ""]
-    # Only from the iteration that is this item alone; a related or shared one lists other work too.
-    criteria = [c for r in own for c in r["data"].get("acceptance") or []]
+    criteria = list(item.get("acceptance") or [])
     if criteria:
         lines += ["", "Acceptance criteria:", *(f"- {c.get('text') or c if isinstance(c, dict) else c}" for c in criteria)]
     return review_branch(repo, branch, base, "\n".join(lines) + "\n")

@@ -106,7 +106,7 @@ class WorktreeBindTests(unittest.TestCase):
             f"def sync(binding):\n"
             f"    with open({str(sync_log)!r}, 'a', encoding='utf-8') as fh:\n"
             f"        fh.write(json.dumps(binding) + '\\n')\n"
-            f"    return {{'synced': True, 'ref': binding.get('issue_ref')}}\n",
+            f"    return {{'synced': True, 'ref': binding.get('work_item_ref')}}\n",
             encoding="utf-8",
         )
         # Also install a broken adapter to prove best-effort isolation
@@ -114,9 +114,9 @@ class WorktreeBindTests(unittest.TestCase):
         bad_dir.mkdir(parents=True)
         (bad_dir / "sync.py").write_text("def sync(binding):\n    raise RuntimeError('boom')\n", encoding="utf-8")
 
-        res = self.cli("worktree", "bind", "--path", str(wt), "--issue", "IT-99", "--session", "sess-ext-1", "--host", "sample-host")
+        res = self.cli("worktree", "bind", "--path", str(wt), "--work-item", "WI-99", "--session", "sess-ext-1", "--host", "sample-host")
         data = res["data"]
-        self.assertEqual(data["binding"]["issue_ref"], "IT-99")
+        self.assertEqual(data["binding"]["work_item_ref"], "WI-99")
         self.assertEqual(data["binding"]["branch"], "feat/bind-test")
         self.assertTrue(data["stops_bound"])
         sync_by_adapter = {s["adapter"]: s for s in data["sync"]}
@@ -124,7 +124,7 @@ class WorktreeBindTests(unittest.TestCase):
         self.assertFalse(sync_by_adapter["broken-host"]["ok"])
         self.assertTrue(sync_log.is_file())
         logged = json.loads(sync_log.read_text(encoding="utf-8").strip())
-        self.assertEqual(logged["issue_ref"], "IT-99")
+        self.assertEqual(logged["work_item_ref"], "WI-99")
 
         # Persisted in worktree_bindings.json and stops
         listed = self.cli("worktree", "list")["data"]["bindings"]
@@ -132,7 +132,7 @@ class WorktreeBindTests(unittest.TestCase):
         self.assertEqual(listed[0]["path"], str(wt))
         found = stops.lookup(self.sr, "sess-ext-1", str(wt), learn=False)
         self.assertIsNotNone(found)
-        self.assertEqual(found["issue"]["ref"], "IT-99")
+        self.assertEqual(found["issue"]["ref"], "WI-99")
 
     def test_adopt_external_manual_worktree_surfaces_in_status_dashboard_and_overview(self):
         wt = self._add_worktree("feat/manual-agent-task")
@@ -144,7 +144,7 @@ class WorktreeBindTests(unittest.TestCase):
             "--host", "external-cli",
         )["data"]
         self.assertTrue(adopted["adopted"])
-        self.assertIsNotNone(adopted["intake_created"])
+        self.assertIsNotNone(adopted["work_item_created"])
         self.assertEqual(adopted["binding"]["source"], "adopt")
         self.assertEqual(adopted["binding"]["host"], "external-cli")
         self.assertTrue(adopted["stops_bound"])
@@ -169,7 +169,7 @@ class WorktreeBindTests(unittest.TestCase):
     def test_list_unbound_finds_only_unbound_worktrees(self):
         wt_bound = self._add_worktree("feat/is-bound")
         wt_free = self._add_worktree("feat/is-unbound")
-        self.cli("worktree", "adopt", "--path", str(wt_bound), "--issue", "IT-500")
+        self.cli("worktree", "adopt", "--path", str(wt_bound), "--work-item", "WI-500")
 
         res = self.cli("worktree", "list-unbound")["data"]
         self.assertEqual(res["total_worktrees"], 2)
@@ -212,12 +212,12 @@ class WorktreeBindTests(unittest.TestCase):
         )
         res_bound = quota_runs.start_run(
             self.sr, cfg, task_type="implement", cwd=str(wt), prompt_file=str(prompt),
-            issue="IT-777", root=self.adapters,
+            work_item="WI-777", root=self.adapters,
         )
         self.assertNotIn("binding_warning", res_bound)
         bindings = worktree_bind.load_bindings(self.sr)
         self.assertIn(str(wt), bindings)
-        self.assertEqual(bindings[str(wt)]["issue_ref"], "IT-777")
+        self.assertEqual(bindings[str(wt)]["work_item_ref"], "WI-777")
 
         # Unbound without --adhoc emits binding_warning
         res_warn = quota_runs.start_run(
@@ -249,7 +249,7 @@ class WorktreeBindTests(unittest.TestCase):
         stub_orca.chmod(0o755)
         with mock.patch.dict(os.environ, {"ORCA_BIN": str(stub_orca)}):
             res = worktree_bind.bind_worktree(
-                self.sr, wt, issue_ref="IT-301", title="Orca E2E",
+                self.sr, wt, work_item_ref="WI-301", title="Orca E2E",
                 adapters_root=REPO / "adapters",
             )
         by_adapter = {s["adapter"]: s for s in res["sync"]}
@@ -261,12 +261,12 @@ class WorktreeBindTests(unittest.TestCase):
         self.assertIn("--display-name", calls[0])
         self.assertIn("Orca E2E", calls[0])
         self.assertIn("--gitlab-issue", calls[0])
-        self.assertIn("IT-301", calls[0])
+        self.assertIn("WI-301", calls[0])
 
         # When orca binary is unavailable, sync skips cleanly without error
         with mock.patch.dict(os.environ, {"ORCA_BIN": str(self.tmp / "no-such-orca")}):
             res_skip = worktree_bind.bind_worktree(
-                self.sr, wt, issue_ref="IT-301", title="Orca Skip",
+                self.sr, wt, work_item_ref="WI-301", title="Orca Skip",
                 adapters_root=REPO / "adapters",
             )
         skip_by = {s["adapter"]: s for s in res_skip["sync"]}
@@ -304,13 +304,13 @@ class WorktreeBindTests(unittest.TestCase):
         (evil_adapter / "worktree" / "sync.py").write_text(evil_py.read_text(encoding="utf-8"), encoding="utf-8")
         (self.adapters / "evil-dir").symlink_to(evil_adapter)
 
-        res = worktree_bind.sync_worktree_metadata({"path": str(wt), "issue_ref": "IT-1"}, adapters_root=self.adapters)
+        res = worktree_bind.sync_worktree_metadata({"path": str(wt), "work_item_ref": "WI-1"}, adapters_root=self.adapters)
         self.assertEqual(res, [])
         self.assertFalse(marker.exists(), "symlinked adapter sync.py must never be imported or executed")
 
     def test_worktree_bind_error_cli_emits_clean_json_and_refuses_symlink_target(self):
         # Missing path -> WorktreeBindError -> clean JSON error envelope (exit 2, no AttributeError)
-        err = self.cli("worktree", "bind", "--path", str(self.tmp / "does-not-exist"), "--issue", "IT-404", rc=2)
+        err = self.cli("worktree", "bind", "--path", str(self.tmp / "does-not-exist"), "--work-item", "WI-404", rc=2)
         self.assertFalse(err["ok"])
         self.assertEqual(err["error"]["code"], "usage")
         self.assertIn("does not exist", err["error"]["message"])
@@ -325,22 +325,21 @@ class WorktreeBindTests(unittest.TestCase):
             worktree_bind._write_private(link, {"schema": 1, "bindings": {}})
         self.assertEqual(victim.read_text(encoding="utf-8"), "keep\n")
 
-    def test_branches_overview_preserves_worktree_bind_iteration_ref_over_run_intake_ref(self):
+    def test_branches_overview_uses_work_item_ref_binding(self):
         from core.workflow.run_store import RunStore, default_db_path
         wt = self._add_worktree("feat/iter-vs-intake")
         worktree_bind.bind_worktree(
-            self.sr, wt, issue_ref="IT-888", intake_ref="IN-raw-1", iteration_ref="IT-888",
+            self.sr, wt, work_item_ref="WI-888",
             bind_stops=False, adapters_root=self.adapters,
         )
         RunStore(default_db_path(self.sr)).create_run(
             "run-overlap-1", kind="background", status="ready",
-            intake_ref="IN-raw-1", branch="feat/iter-vs-intake", worktree=str(wt),
+            work_item_ref="WI-888", branch="feat/iter-vs-intake", worktree=str(wt),
         )
         ov = self.cli("branches", "overview")["data"]
         reqs = {r["requirement"]: [rr["branch"] for rr in r["repos"]] for r in ov["requirements"]}
-        self.assertIn("IT-888", reqs)
-        self.assertIn("feat/iter-vs-intake", reqs["IT-888"])
-        self.assertNotIn("IN-raw-1", reqs)
+        self.assertIn("WI-888", reqs)
+        self.assertIn("feat/iter-vs-intake", reqs["WI-888"])
 
     def test_list_unbound_treats_multi_repo_autopilot_clones_as_bound(self):
         from core.workflow.run_store import RunStore, default_db_path
@@ -348,7 +347,7 @@ class WorktreeBindTests(unittest.TestCase):
         wt2 = self._add_worktree("autopilot/IN-MULTI-2")
         RunStore(default_db_path(self.sr)).create_run(
             "run-multi-bind", kind="background", status="running",
-            intake_ref="IN-M", branch="autopilot/IN-MULTI", worktree=str(self.tmp / "multi-dir"),
+            work_item_ref="WI-M", branch="autopilot/IN-MULTI", worktree=str(self.tmp / "multi-dir"),
             start_args={"autopilot": {"repos": [
                 {"name": "app", "repo": str(self.repo), "clone": str(wt1), "branch": "autopilot/IN-MULTI-1"},
                 {"name": "app", "repo": str(self.repo), "clone": str(wt2), "branch": "autopilot/IN-MULTI-2"},

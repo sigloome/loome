@@ -1,6 +1,6 @@
 # Bug workflow
 
-Bugs and features share one workflow: the same intake, the same phases, the same 7 work-item states. Bugs add evidence at a few points. This applies to loome itself, its modules, and projects built with it.
+Bugs and features share one workflow: the same `work_item` record (`type: bug`), the same phases, and the same 12 unified states (`intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`). Bugs add evidence at a few points. This applies to loome itself, its modules, and projects built with it.
 
 ## Basis
 
@@ -19,15 +19,15 @@ Bugs and features share one workflow: the same intake, the same phases, the same
    - problems in loome itself go to issues on loome's GitLab mirror (the GitLab copy of the loome repository, which loome's `main` is pushed to), where colleagues can reach them (decisions.md, "2026-11-28 (bug workflow decisions)");
    - problems in a project go to the platform the project's config names.
 
-   The owner takes the report into [intake](intake.md): `source` by channel, the original report's ID or link in `ref`, `kind` `bug`.
+   The owner takes the report into [work items](intake.md) (`delivery.py work-item add`): `source` by channel, the original report's ID or link in `ref`, `--type bug` (raw provenance stays on the linked private `FB-` `feedback` sidecar).
    - Route every test-found fix per [IS-1..4](../../rules/delegation.md). For slowdowns carry the [speed matrix](speed-rubric.md) from real red reproduction through optimization and same-condition regression. A stub can help isolate a cause but cannot settle a timing report.
 3. **Reproduce (before accepting).** Set up an environment from the report and reproduce the problem.
-   - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `intake repro`. Once the bug has its iteration, the failing test names the bug's alias (`[IT-…]`), and a red run is recorded before the fix: `delivery.py test run --repo <r> --item <bug> --expect fail` ([tests.md](tests.md)).
+   - Keep the evidence: a repro script or a failing test, plus the environment it ran in. Record it with `work-item repro`. The failing test names the bug's alias (`[WI-…]`), and a red run is recorded before the fix: `delivery.py test run --repo <r> --item <bug> --expect fail` ([tests.md](tests.md)).
    - The autopilot does this first, with one `repro` run, before the owner is asked anything about the bug ([intake.md](intake.md#automatic-reproduction), D-52037868). The owner then decides with the evidence at hand.
-   - If that run finishes and the bug does not appear, the bug is declined automatically with the reason code `cannot_reproduce`. `intake list --reason-code cannot_reproduce` lists those bugs with what was tried; `intake edit <item> --review --note "<new information>" --by <who>` reopens one and allows one more attempt. No reporter is told automatically.
+   - If that run finishes and the bug does not appear, the bug is declined automatically with the reason code `cannot_reproduce`. `work-item list --reason-code cannot_reproduce` lists those bugs with what was tried; `work-item edit <item> --review --note "<new information>" --by <who>` reopens one and allows one more attempt. No reporter is told automatically.
    - A run that could not be carried out (a missing database, credential, device or service, a denied command, a crash or a timeout) says nothing about the bug and never declines it: the owner is asked, and told what is missing. Prefer a unit or stubbed test where the real service is unavailable.
    - Mark repeated reports `duplicate`.
-   - Accept only after it reproduces. Starting it creates an iteration with `work_type: bug`.
+   - Accept only after it reproduces. Starting it moves the `work_item` (`type: bug`) into development (`in_progress`).
 4. **Root cause, candidate fixes, decision (before work starts).**
    - Write down why it happens.
    - By default, list about two candidate fixes and run a small benchmark on the repro test and related tests, following the trial and benchmark steps of the technology-selection practice.
@@ -50,7 +50,7 @@ Stop the damage outside the workflow first (roll back, switch off a flag); don't
 
 ## Evidence
 
-These keys add to the phase evidence in [stages.md](stages.md). `delivery.py gate` checks them when the evidence file has `"kind": "bug"` or the iteration has `work_type: bug`.
+These keys add to the phase evidence in [stages.md](stages.md). `delivery.py gate` checks them when the evidence file has `"kind": "bug"` or the work item has `type: bug` (or legacy `work_type: bug`).
 
 | Point | Key | Content |
 | --- | --- | --- |

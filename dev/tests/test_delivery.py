@@ -107,14 +107,14 @@ class DeliveryTestCase(unittest.TestCase):
         self.data_cli("init")  # idempotent: an existing store is left as it is
         code, env = self.run_cli("get", requirement, script=Path(DATA_CLI))
         alias = env["data"]["alias"] if code == 0 else self.data_cli(
-            "add", "iteration", "--title", requirement, "--data", json.dumps({"legacy": [requirement]}))["record"]["alias"]
+            "add", "work_item", "--title", requirement, "--data", json.dumps({"legacy": [requirement]}))["record"]["alias"]
         data = {"verifies": [alias], "title": "green run", "repo": "app", "mode": "full", "command": "make test", "exit_code": 0,
                 "outcome": "passed", "counts": {"total": 3, "passed": 3}, "expect": "pass", "source": "run",
                 "dirty": False, "commit": commit, "root": str(self.repo), "log": "/tmp/x.log"}
         return self.data_cli("add", "testrun", "--data", json.dumps(data))["record"]["alias"]
 
     def add(self, ref, title, source="chat", *extra):
-        return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title, *extra)
+        return self.ok("work-item", "add", "--source", source, "--ref", ref, "--title", title, *extra)
 
 
 class IntakeTests(DeliveryTestCase):
@@ -123,7 +123,7 @@ class IntakeTests(DeliveryTestCase):
         again = self.add("m1", "export fails", "chat", "--summary", "again")
         self.assertEqual(first["id"], again["id"])
         self.assertTrue(again["duplicate_ref"])
-        item = self.ok("intake", "show", first["alias"])
+        item = self.ok("work-item", "show", first["alias"])
         self.assertEqual(item["seen"][0]["note"], "again")
         self.assertEqual(item["project"], "demo")
         other = self.add("m1", "export fails", "manual")
@@ -133,7 +133,7 @@ class IntakeTests(DeliveryTestCase):
         results = []
 
         def worker():
-            results.append(self.run_cli("intake", "add", "--source", "chat", "--ref", "race",
+            results.append(self.run_cli("work-item", "add", "--source", "chat", "--ref", "race",
                                         "--title", "same request"))
         self.ok("config")
         self.data_cli("init")
@@ -144,152 +144,152 @@ class IntakeTests(DeliveryTestCase):
             t.join()
         ids = {env["data"]["id"] for code, env in results if code == 0}
         self.assertEqual(len(ids), 1, results)
-        self.assertEqual(len(self.ok("intake", "list")), 1)
+        self.assertEqual(len(self.ok("work-item", "list")), 1)
 
     def test_sources_come_from_core_and_adapters(self):
         self.assertIn("tapd", self.ok("config")["sources"])
-        err = self.fails("intake", "add", "--source", "pigeon", "--ref", "x", "--title", "t", error="usage")
+        err = self.fails("work-item", "add", "--source", "pigeon", "--ref", "x", "--title", "t", error="usage")
         self.assertIn("unknown source", err["message"])
 
     def test_rule_accepts_platform_item_and_list_order(self):
         tapd = self.add("story:1", "assigned story", "tapd", "--assignee", "alice", "--priority", "P1",
                         "--received-at", "2026-11-20T10:00:00+08:00")
-        self.assertEqual(tapd["status"], "accepted")
+        self.assertEqual(tapd["status"], "ready")
         self.assertEqual(tapd["rule"], "tapd-assigned-to-owner")
         self.add("m2", "later due", "chat", "--priority", "P2", "--due", "2026-12-20",
                  "--received-at", "2026-11-01")
         self.add("m3", "earlier due", "chat", "--priority", "P2", "--due", "2026-12-10",
                  "--received-at", "2026-11-02")
         self.add("m4", "no priority", "chat", "--assignee", "bob")
-        titles = [i["title"] for i in self.ok("intake", "list")]
+        titles = [i["title"] for i in self.ok("work-item", "list")]
         self.assertEqual(titles, ["assigned story", "earlier due", "later due", "no priority"])
-        self.assertEqual([i["title"] for i in self.ok("intake", "list", "--assignee", "bob")], ["no priority"])
-        item = [i for i in self.ok("intake", "list") if i["title"] == "earlier due"][0]
+        self.assertEqual([i["title"] for i in self.ok("work-item", "list", "--assignee", "bob")], ["no priority"])
+        item = [i for i in self.ok("work-item", "list") if i["title"] == "earlier due"][0]
         self.assertTrue(item["due"].startswith("2026-12-10T23:59:59"))
 
     def test_bug_needs_reproduction_before_accept(self):
-        bug = self.add("m5", "login broken", "chat", "--requester", "alice", "--kind", "bug")
-        self.assertEqual(bug["status"], "new")
+        bug = self.add("m5", "login broken", "chat", "--requester", "alice", "--type", "bug")
+        self.assertEqual(bug["status"], "intake")
         self.assertEqual(bug["rule_match"]["rule"], "owner-bug")
-        err = self.fails("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+        err = self.fails("work-item", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
                          "--by", "alice", error="gate")
         self.assertIn("reproduction", err["message"])
-        out = self.ok("intake", "repro", bug["alias"], "--evidence", "tests/test_login.py fails on main", "--by", "agent")
-        self.assertEqual(out["status"], "accepted")
-        item = self.ok("intake", "show", bug["alias"])
+        out = self.ok("work-item", "repro", bug["alias"], "--evidence", "tests/test_login.py fails on main", "--by", "agent")
+        self.assertEqual(out["status"], "ready")
+        item = self.ok("work-item", "show", bug["alias"])
         self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
         self.assertNotIn("rule_match", item)
-        other = self.add("m6", "crash", "chat", "--kind", "bug")
-        self.ok("intake", "decide", other["alias"], "--decision", "accept", "--priority", "P2",
+        other = self.add("m6", "crash", "chat", "--type", "bug")
+        self.ok("work-item", "decide", other["alias"], "--decision", "accept", "--priority", "P2",
                 "--repro", "script.sh", "--by", "alice")
-        self.assertEqual(self.ok("intake", "show", other["alias"])["repro"]["evidence"], "script.sh")
+        self.assertEqual(self.ok("work-item", "show", other["alias"])["repro"]["evidence"], "script.sh")
 
     def test_queue_repro_on_owner_accept(self):
         # 1. Colleague-submitted un-reproduced bug confirmed with --queue-repro
-        bug = self.add("qr1", "export hangs", "chat", "--requester", "bob", "--kind", "bug")
+        bug = self.add("qr1", "export hangs", "chat", "--requester", "bob", "--type", "bug")
         self.assertNotIn("rule_match", bug)
         # Without --queue-repro, accept still fails with gate/needs_repro
-        err = self.fails("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+        err = self.fails("work-item", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
                          "--by", "alice", error="gate")
         self.assertEqual(err["blocked"], "needs_repro")
         # --queue-repro with non-accept decision fails with usage
-        self.fails("intake", "decide", bug["alias"], "--decision", "defer", "--reason", "later",
+        self.fails("work-item", "decide", bug["alias"], "--decision", "defer", "--reason", "later",
                    "--by", "alice", "--queue-repro", error="usage")
 
-        queued = self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
+        queued = self.ok("work-item", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
                          "--priority", "P1", "--auto-start", "--queue-repro", "--reason", "confirmed")
         self.assertTrue(queued["queued_for_repro"])
-        self.assertEqual(queued["status"], "new")
+        self.assertEqual(queued["status"], "intake")
         self.assertEqual(queued["rule_match"], {
             "rule": "owner-confirmed", "by": "alice", "priority": "P1",
             "auto_start": True, "reason": "confirmed",
         })
 
         # apply-rules does NOT wipe an owner-confirmed rule_match
-        self.assertEqual(self.ok("intake", "apply-rules"), [])
-        shown = self.ok("intake", "show", bug["alias"])
-        self.assertEqual(shown["status"], "new")
+        self.assertEqual(self.ok("work-item", "apply-rules"), [])
+        shown = self.ok("work-item", "show", bug["alias"])
+        self.assertEqual(shown["status"], "intake")
         self.assertEqual(shown["rule_match"]["by"], "alice")
 
-        # intake repro with rules loaded (owner-bug does NOT match bob) auto-accepts via owner-confirmed rule_match
-        rep = self.ok("intake", "repro", bug["alias"], "--evidence", "tests/test_export.py fails", "--by", "agent")
-        self.assertEqual(rep["status"], "accepted")
-        item = self.ok("intake", "show", bug["alias"])
+        # work-item repro with rules loaded (owner-bug does NOT match bob) auto-accepts via owner-confirmed rule_match
+        rep = self.ok("work-item", "repro", bug["alias"], "--evidence", "tests/test_export.py fails", "--by", "agent")
+        self.assertEqual(rep["status"], "ready")
+        item = self.ok("work-item", "show", bug["alias"])
         self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
         self.assertNotIn("rule_match", item)
-        accepted_entry = [h for h in item["history"] if h.get("state") == "accepted"][-1]
+        accepted_entry = [h for h in item["history"] if h.get("state") == "ready"][-1]
         self.assertEqual(accepted_entry["by"], "alice")
         self.assertEqual(accepted_entry["reason"], "confirmed")
 
         # --queue-repro on a closed/declined un-reproduced bug fails with state
-        declined = self.add("qr-declined", "old bug", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "wontfix", "--by", "alice")
-        self.fails("intake", "decide", declined["alias"], "--decision", "accept", "--priority", "P0",
+        declined = self.add("qr-declined", "old bug", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", declined["alias"], "--decision", "decline", "--reason", "wontfix", "--by", "alice")
+        self.fails("work-item", "decide", declined["alias"], "--decision", "accept", "--priority", "P0",
                    "--by", "alice", "--queue-repro", error="state")
 
         # --queue-repro on a non-bug or already-reproduced bug immediately accepts as normal
-        feat = self.add("qr2", "dark mode", "chat", "--requester", "bob", "--kind", "feature")
-        feat_out = self.ok("intake", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
+        feat = self.add("qr2", "dark mode", "chat", "--requester", "bob", "--type", "feature")
+        feat_out = self.ok("work-item", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
                            "--by", "alice", "--queue-repro")
-        self.assertEqual(feat_out["status"], "accepted")
+        self.assertEqual(feat_out["status"], "ready")
         self.assertNotIn("queued_for_repro", feat_out)
 
-        reproed = self.add("qr3", "crash on save", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "repro", reproed["alias"], "--evidence", "repro.sh", "--by", "agent")
-        rep_out = self.ok("intake", "decide", reproed["alias"], "--decision", "accept", "--priority", "P1",
+        reproed = self.add("qr3", "crash on save", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "repro", reproed["alias"], "--evidence", "repro.sh", "--by", "agent")
+        rep_out = self.ok("work-item", "decide", reproed["alias"], "--decision", "accept", "--priority", "P1",
                           "--by", "alice", "--queue-repro")
-        self.assertEqual(rep_out["status"], "accepted")
+        self.assertEqual(rep_out["status"], "ready")
         self.assertNotIn("queued_for_repro", rep_out)
 
         # needs_info / deferred un-reproduced bug with --queue-repro reopens to new and clears waiting fields & decided_at
-        ni = self.add("qr4", "slow query", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob",
+        ni = self.add("qr4", "slow query", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob",
                 "--revisit-at", "2026-12-30", "--by", "alice")
-        ni_q = self.ok("intake", "decide", ni["alias"], "--decision", "accept", "--priority", "P1",
+        ni_q = self.ok("work-item", "decide", ni["alias"], "--decision", "accept", "--priority", "P1",
                        "--auto-start", "--by", "alice", "--queue-repro")
         self.assertTrue(ni_q["queued_for_repro"])
-        self.assertEqual(ni_q["status"], "new")
-        ni_item = self.ok("intake", "show", ni["alias"])
+        self.assertEqual(ni_q["status"], "intake")
+        ni_item = self.ok("work-item", "show", ni["alias"])
         self.assertNotIn("waiting_on", ni_item)
         self.assertNotIn("revisit_at", ni_item)
         self.assertNotIn("decided_at", ni_item)
 
         # deferred preserves trigger without --clear-trigger, and clears it with --clear-trigger
-        df = self.add("qr5", "flaky job", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", df["alias"], "--decision", "defer", "--reason", "later",
+        df = self.add("qr5", "flaky job", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", df["alias"], "--decision", "defer", "--reason", "later",
                 "--trigger", "after release", "--revisit-at", "2026-12-30", "--by", "alice")
-        df_q = self.ok("intake", "decide", df["alias"], "--decision", "accept", "--priority", "P2",
+        df_q = self.ok("work-item", "decide", df["alias"], "--decision", "accept", "--priority", "P2",
                        "--by", "alice", "--queue-repro")
         self.assertTrue(df_q["queued_for_repro"])
-        self.assertEqual(df_q["status"], "new")
-        df_item = self.ok("intake", "show", df["alias"])
+        self.assertEqual(df_q["status"], "intake")
+        df_item = self.ok("work-item", "show", df["alias"])
         self.assertEqual(df_item["trigger"], "after release")
         self.assertNotIn("revisit_at", df_item)
         self.assertNotIn("decided_at", df_item)
 
-        df2 = self.add("qr5b", "flaky job 2", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", df2["alias"], "--decision", "defer", "--reason", "later",
+        df2 = self.add("qr5b", "flaky job 2", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", df2["alias"], "--decision", "defer", "--reason", "later",
                 "--trigger", "after release", "--by", "alice")
-        self.ok("intake", "decide", df2["alias"], "--decision", "accept", "--priority", "P2",
+        self.ok("work-item", "decide", df2["alias"], "--decision", "accept", "--priority", "P2",
                 "--by", "alice", "--queue-repro", "--clear-trigger")
-        df2_item = self.ok("intake", "show", df2["alias"])
+        df2_item = self.ok("work-item", "show", df2["alias"])
         self.assertNotIn("trigger", df2_item)
         self.assertTrue(df2_item["history"][-1]["cleared_trigger"])
 
         # telemetry bucket bug confirmed with --queue-repro is promoted to work
-        tel = self.add("qr-tel", "telemetry crash", "telemetry", "--kind", "bug")
+        tel = self.add("qr-tel", "telemetry crash", "telemetry", "--type", "bug")
         self.assertEqual(tel["bucket"], "telemetry")
-        self.ok("intake", "decide", tel["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", tel["alias"], "--decision", "accept", "--priority", "P1",
                 "--by", "alice", "--queue-repro")
-        self.assertEqual(self.ok("intake", "show", tel["alias"])["bucket"], "work")
+        self.assertEqual(self.ok("work-item", "show", tel["alias"])["bucket"], "work")
 
         # owner-submitted bug where owner-bug matches: explicit --queue-repro override is preserved by apply-rules
-        own = self.add("qr-own", "owner override", "chat", "--requester", "alice", "--kind", "bug")
+        own = self.add("qr-own", "owner override", "chat", "--requester", "alice", "--type", "bug")
         self.assertEqual(own["rule_match"]["rule"], "owner-bug")
-        self.ok("intake", "decide", own["alias"], "--decision", "accept", "--priority", "P0",
+        self.ok("work-item", "decide", own["alias"], "--decision", "accept", "--priority", "P0",
                 "--by", "alice", "--queue-repro")
-        self.assertEqual(self.ok("intake", "apply-rules"), [])
-        own_item = self.ok("intake", "show", own["alias"])
+        self.assertEqual(self.ok("work-item", "apply-rules"), [])
+        own_item = self.ok("work-item", "show", own["alias"])
         self.assertEqual((own_item["rule_match"]["priority"], own_item["rule_match"]["auto_start"]), ("P0", False))
 
         # _reproduced without --reason does not inject a synthetic reason, and works with rules=None
@@ -298,13 +298,13 @@ class IntakeTests(DeliveryTestCase):
         if str(DELIVERY.parent) not in sys.path:
             sys.path.insert(0, str(DELIVERY.parent))
         from core.workflow import wake as wake_mod
-        import intake as intake_mod
+        import work_items as intake_mod
         from data import Data
         state_root = self.tmp / "state-wake"
         self.env["LOOME_STATE_ROOT"] = str(state_root)
         try:
-            wk = self.add("qr-wake", "wake bug", "chat", "--requester", "bob", "--kind", "bug")
-            self.ok("intake", "decide", wk["alias"], "--decision", "accept", "--priority", "P1",
+            wk = self.add("qr-wake", "wake bug", "chat", "--requester", "bob", "--type", "bug")
+            self.ok("work-item", "decide", wk["alias"], "--decision", "accept", "--priority", "P1",
                     "--by", "alice", "--queue-repro")
             wakes = list(wake_mod.wake_dir(state_root).iterdir())
             self.assertTrue(any(wk["id"] in p.name for p in wakes), wakes)
@@ -312,315 +312,303 @@ class IntakeTests(DeliveryTestCase):
             self.env.pop("LOOME_STATE_ROOT", None)
 
         from types import SimpleNamespace
-        q_no_rules = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q_no_rules = intake_mod.WorkItems(Data(self.tmp / "data.db"), project="demo", rules=None)
         q_no_rules.repro(SimpleNamespace(id=wk["alias"], evidence="repro.sh", by="agent"))
-        wk_item = self.ok("intake", "show", wk["alias"])
-        self.assertEqual(wk_item["status"], "accepted")
-        wk_acc = [h for h in wk_item["history"] if h.get("state") == "accepted"][-1]
+        wk_item = self.ok("work-item", "show", wk["alias"])
+        self.assertEqual(wk_item["status"], "ready")
+        wk_acc = [h for h in wk_item["history"] if h.get("state") == "ready"][-1]
         self.assertNotIn("reason", wk_acc)
 
     def test_queue_repro_invariants_and_open_questions(self):
         if str(DELIVERY.parent) not in sys.path:
             sys.path.insert(0, str(DELIVERY.parent))
-        import intake as intake_mod
+        import work_items as intake_mod
         from data import Data
 
         # 1. --queue-repro BEFORE prep-record (with questions and no digest.decision): open_questions stays non-empty after repro
-        b1 = self.add("qr-oq1", "hangs on load", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", b1["alias"], "--decision", "accept", "--priority", "P1",
+        b1 = self.add("qr-oq1", "hangs on load", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", b1["alias"], "--decision", "accept", "--priority", "P1",
                 "--auto-start", "--by", "alice", "--queue-repro")
         self.prep(b1["alias"], {"type": "bug", "summary": "needs env", "confidence": "medium",
                                 "questions": ["which env?"]})
-        self.ok("intake", "repro", b1["alias"], "--evidence", "repro.sh", "--by", "agent")
-        b1_item = self.ok("intake", "show", b1["alias"])
-        self.assertEqual(b1_item["status"], "accepted")
+        self.ok("work-item", "repro", b1["alias"], "--evidence", "repro.sh", "--by", "agent")
+        b1_item = self.ok("work-item", "show", b1["alias"])
+        self.assertEqual(b1_item["status"], "ready")
         self.assertEqual(intake_mod.open_questions(b1_item), ["which env?"])
         self.assertNotIn("from_queue_repro", b1_item)
 
         # 2. --queue-repro AFTER prep-record (with questions and no digest.decision): open_questions is empty after repro
-        b2 = self.add("qr-oq2", "hangs on save", "chat", "--requester", "bob", "--kind", "bug")
+        b2 = self.add("qr-oq2", "hangs on save", "chat", "--requester", "bob", "--type", "bug")
         self.prep(b2["alias"], {"type": "bug", "summary": "needs env", "confidence": "medium",
                                 "questions": ["which env?"]})
-        self.ok("intake", "decide", b2["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", b2["alias"], "--decision", "accept", "--priority", "P1",
                 "--auto-start", "--by", "alice", "--queue-repro", "--reason", "prod env")
-        self.ok("intake", "repro", b2["alias"], "--evidence", "repro.sh", "--by", "agent")
-        b2_item = self.ok("intake", "show", b2["alias"])
-        self.assertEqual(b2_item["status"], "accepted")
+        self.ok("work-item", "repro", b2["alias"], "--evidence", "repro.sh", "--by", "agent")
+        b2_item = self.ok("work-item", "show", b2["alias"])
+        self.assertEqual(b2_item["status"], "ready")
         self.assertEqual(intake_mod.open_questions(b2_item), [])
 
         # 3. feature with fresh_digest.kind == "bug" confirmed with --queue-repro accepts immediately
-        feat = self.add("qr-feat-bug", "looks like bug", "chat", "--requester", "bob", "--kind", "feature")
+        feat = self.add("qr-feat-bug", "looks like bug", "chat", "--requester", "bob", "--type", "feature")
         self.prep(feat["alias"], {"type": "bug", "summary": "actually bug", "confidence": "medium",
                                   "digest": {"kind": "bug"}})
-        feat_out = self.ok("intake", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
+        feat_out = self.ok("work-item", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
                            "--by", "alice", "--queue-repro")
-        self.assertEqual(feat_out["status"], "accepted")
+        self.assertEqual(feat_out["status"], "ready")
         self.assertNotIn("queued_for_repro", feat_out)
 
         # 4. --queue-repro combined with --repro accepts immediately
-        b3 = self.add("qr-with-repro", "immediate repro", "chat", "--requester", "bob", "--kind", "bug")
-        b3_out = self.ok("intake", "decide", b3["alias"], "--decision", "accept", "--priority", "P1",
+        b3 = self.add("qr-with-repro", "immediate repro", "chat", "--requester", "bob", "--type", "bug")
+        b3_out = self.ok("work-item", "decide", b3["alias"], "--decision", "accept", "--priority", "P1",
                          "--by", "alice", "--repro", "manual.sh", "--queue-repro")
-        self.assertEqual(b3_out["status"], "accepted")
+        self.assertEqual(b3_out["status"], "ready")
         self.assertNotIn("queued_for_repro", b3_out)
 
         # 5. --queue-repro with --due and --fixed-in (including blank --fixed-in raising usage)
-        b4 = self.add("qr-fields", "due and fixed-in", "chat", "--requester", "bob", "--kind", "bug")
-        self.fails("intake", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
+        b4 = self.add("qr-fields", "due and fixed-in", "chat", "--requester", "bob", "--type", "bug")
+        self.fails("work-item", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
                    "--by", "alice", "--queue-repro", "--fixed-in", "   ", error="usage")
-        self.ok("intake", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
                 "--by", "alice", "--queue-repro", "--due", "2026-12-31", "--fixed-in", "v2.1.0")
-        b4_item = self.ok("intake", "show", b4["alias"])
+        b4_item = self.ok("work-item", "show", b4["alias"])
         self.assertTrue(b4_item["due"].startswith("2026-12-31"))
         self.assertEqual(b4_item["fixed_in"], "v2.1.0")
 
         # 6. --queue-repro on an already-accepted bug (without repro) is rejected with state
-        b_acc = self.add("qr-already-acc", "already accepted", "chat", "--requester", "bob", "--kind", "bug")
-        q = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
-        q.mutate(b_acc["id"], lambda it: (it.update({"status": "accepted", "priority": "P1"}), {})[1])
-        self.fails("intake", "decide", b_acc["alias"], "--decision", "accept", "--priority", "P0",
+        b_acc = self.add("qr-already-acc", "already accepted", "chat", "--requester", "bob", "--type", "bug")
+        q = intake_mod.WorkItems(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q.mutate(b_acc["id"], lambda it: (it.update({"status": "ready", "priority": "P1"}), {})[1])
+        self.fails("work-item", "decide", b_acc["alias"], "--decision", "accept", "--priority", "P0",
                    "--by", "alice", "--queue-repro", error="state")
 
         # 7. repeated --queue-repro calls update priority and auto_start
-        b5 = self.add("qr-repeat", "repeated queue", "chat", "--requester", "bob", "--kind", "bug")
-        self.ok("intake", "decide", b5["alias"], "--decision", "accept", "--priority", "P2",
+        b5 = self.add("qr-repeat", "repeated queue", "chat", "--requester", "bob", "--type", "bug")
+        self.ok("work-item", "decide", b5["alias"], "--decision", "accept", "--priority", "P2",
                 "--by", "alice", "--queue-repro")
-        self.ok("intake", "decide", b5["alias"], "--decision", "accept", "--priority", "P0",
+        self.ok("work-item", "decide", b5["alias"], "--decision", "accept", "--priority", "P0",
                 "--auto-start", "--by", "alice", "--queue-repro")
-        b5_item = self.ok("intake", "show", b5["alias"])
+        b5_item = self.ok("work-item", "show", b5["alias"])
         self.assertEqual((b5_item["rule_match"]["priority"], b5_item["rule_match"]["auto_start"]), ("P0", True))
 
         # 8. prior repro_attempt is preserved (not cleared/released) on --queue-repro
-        b6 = self.add("qr-keep-attempt", "keep attempt", "chat", "--requester", "bob", "--kind", "bug")
+        b6 = self.add("qr-keep-attempt", "keep attempt", "chat", "--requester", "bob", "--type", "bug")
         q.repro_result(b6["id"], {"outcome": "blocked", "run_id": "run-old", "needs": "logs"}, by="autopilot")
-        self.ok("intake", "decide", b6["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", b6["alias"], "--decision", "accept", "--priority", "P1",
                 "--by", "alice", "--queue-repro")
-        b6_item = self.ok("intake", "show", b6["alias"])
+        b6_item = self.ok("work-item", "show", b6["alias"])
         self.assertEqual(b6_item["repro_attempt"]["run_id"], "run-old")
         self.assertNotIn("repro_released", b6_item)
 
     def test_decide_rules(self):
         a = self.add("d1", "one")
-        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "   ", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "defer", "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "decline", "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "duplicate", "--reason", "same",
+        self.fails("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "   ", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "accept", "--by", "alice", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "defer", "--by", "alice", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "decline", "--by", "alice", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "duplicate", "--reason", "same",
                    "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "needs_info", "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2",
+        self.fails("work-item", "decide", a["alias"], "--decision", "needs_info", "--by", "alice", error="usage")
+        self.fails("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P2",
                    "--revisit-at", "2026-12-01", "--by", "alice", error="usage")
-        self.fails("intake", "decide", a["alias"], "--decision", "duplicate", "--duplicate-of", a["alias"],
+        self.fails("work-item", "decide", a["alias"], "--decision", "duplicate", "--duplicate-of", a["alias"],
                    "--reason", "x", "--by", "alice", error="usage")
-        out = self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob",
+        out = self.ok("work-item", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob",
                       "--revisit-at", "2020-01-01", "--by", "alice")
         self.assertEqual(out["status"], "needs_info")
-        listed = [i for i in self.ok("intake", "list") if i["id"] == a["id"]][0]
+        listed = [i for i in self.ok("work-item", "list") if i["id"] == a["id"]][0]
         self.assertEqual(listed["waiting_on"], "bob")
         self.assertTrue(listed["overdue"])
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
-        item = self.ok("intake", "show", a["alias"])
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        item = self.ok("work-item", "show", a["alias"])
         self.assertNotIn("waiting_on", item)
         self.assertNotIn("revisit_at", item)
         # Accepted items may be re-accepted or deferred, but not declined directly.
-        self.fails("intake", "decide", a["alias"], "--decision", "decline", "--reason", "no",
+        self.fails("work-item", "decide", a["alias"], "--decision", "decline", "--reason", "no",
                    "--by", "alice", error="state")
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P0", "--auto-start", "--by", "alice")
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        item = self.ok("intake", "show", a["alias"])
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P0", "--auto-start", "--by", "alice")
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        item = self.ok("work-item", "show", a["alias"])
         self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
         states = [h["state"] for h in item["history"]]
-        self.assertEqual(states, ["new", "needs_info", "accepted", "accepted", "accepted"])
+        self.assertEqual(states, ["intake", "needs_info", "ready", "ready", "ready"])
 
     def test_revisit_survives_moves_between_waiting_states(self):
         a = self.add("w1", "wait")
-        self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
-        self.ok("intake", "decide", a["alias"], "--decision", "defer", "--reason", "later",
+        self.ok("work-item", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", a["alias"], "--decision", "defer", "--reason", "later",
                 "--revisit-at", "2026-12-10", "--by", "alice")
-        item = self.ok("intake", "show", a["alias"])
+        item = self.ok("work-item", "show", a["alias"])
         self.assertTrue(item["revisit_at"].startswith("2026-12-10"))
         self.assertNotIn("waiting_on", item)
-        self.ok("intake", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "carol",
+        self.ok("work-item", "decide", a["alias"], "--decision", "needs_info", "--waiting-on", "carol",
                 "--revisit-at", "2026-12-20", "--by", "alice")
-        item = self.ok("intake", "show", a["alias"])
+        item = self.ok("work-item", "show", a["alias"])
         self.assertTrue(item["revisit_at"].startswith("2026-12-20"))
         self.assertEqual(item["waiting_on"], "carol")
 
     def test_duplicate_moves_source_to_kept_item(self):
         kept = self.add("k1", "kept", "chat", "--link", "https://chat.example/k1")
         dup = self.add("k2", "dup", "manual", "--link", "https://chat.example/k2")
-        self.ok("intake", "decide", dup["alias"], "--decision", "duplicate", "--duplicate-of", kept["alias"],
+        self.ok("work-item", "decide", dup["alias"], "--decision", "duplicate", "--duplicate-of", kept["alias"],
                 "--reason", "same request", "--by", "alice")
-        k = self.ok("intake", "show", kept["alias"])
-        self.assertEqual(k["merged"][0]["intake"], dup["id"])
+        k = self.ok("work-item", "show", kept["alias"])
+        self.assertEqual(k["merged"][0]["work_item"], dup["id"])
         self.assertIn("https://chat.example/k2", k["links"])
-        d = self.ok("intake", "show", dup["alias"])
+        d = self.ok("work-item", "show", dup["alias"])
         self.assertEqual((d["status"], d["duplicate_of"]), ("duplicate", kept["id"]))
         links = self.data_cli("get", dup["id"])["links"]["out"]
         self.assertIn({"rel": "duplicate_of", "dst": kept["id"]}, links)
 
     def test_edit_and_review(self):
         a = self.add("e1", "old title", "chat", "--repo", "app")
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--auto-start", "--by", "alice")
-        self.fails("intake", "edit", a["alias"], "--by", "bot", error="usage")
-        out = self.ok("intake", "edit", a["alias"], "--by", "bot", "--title", "old title")
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--auto-start", "--by", "alice")
+        self.fails("work-item", "edit", a["alias"], "--by", "bot", error="usage")
+        out = self.ok("work-item", "edit", a["alias"], "--by", "bot", "--title", "old title")
         self.assertEqual(out["edited"], [])
-        out = self.ok("intake", "edit", a["alias"], "--by", "bot", "--title", "new title", "--note", "more detail",
+        out = self.ok("work-item", "edit", a["alias"], "--by", "bot", "--title", "new title", "--note", "more detail",
                       "--source-ref", "run:7", "--repo", "web", "--review")
-        self.assertEqual(out["status"], "new")
+        self.assertEqual(out["status"], "intake")
         self.assertEqual(sorted(out["edited"]), ["repos", "summary", "title"])
-        item = self.ok("intake", "show", a["alias"])
+        item = self.ok("work-item", "show", a["alias"])
         self.assertFalse(item["auto_start"])
         self.assertEqual(item["repos"], ["web"])
         self.assertIn("run:7): more detail", item["summary"])
-        self.assertEqual(item["history"][-1]["from"], "accepted")
+        self.assertEqual(item["history"][-1]["from"], "ready")
         self.assertEqual(item["priority"], "P2")
-        self.ok("intake", "decide", a["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
-        self.fails("intake", "edit", a["alias"], "--by", "bot", "--title", "x", error="state")
+        self.ok("work-item", "decide", a["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.fails("work-item", "edit", a["alias"], "--by", "bot", "--title", "x", error="state")
 
     def test_apply_rules_after_rule_change(self):
         a = self.add("r1", "export to excel", "chat", "--requester", "carol")
-        self.assertEqual(a["status"], "new")
+        self.assertEqual(a["status"], "intake")
         rules = dict(RULES)
         rules["rules"] = RULES["rules"] + [{"id": "excel", "when": {"text_any": ["EXCEL"]}, "then": {"priority": "P3"}}]
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", rules)
-        changed = self.ok("intake", "apply-rules")
+        changed = self.ok("work-item", "apply-rules")
         self.assertEqual([(c["alias"], c["priority"]) for c in changed], [(a["alias"], "P3")])
-        self.assertEqual(self.ok("intake", "apply-rules"), [])
+        self.assertEqual(self.ok("work-item", "apply-rules"), [])
 
     def test_start_creates_and_links_iterations(self):
         a = self.add("s1", "new report page", "chat", "--requester", "bob", "--repo", "web")
-        self.fails("intake", "start", a["alias"], "--key", "report", "--by", "alice", error="state")
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--reason", "needed",
+        self.fails("work-item", "start", a["alias"], "--key", "report", "--by", "alice", error="state")
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--reason", "needed",
                 "--by", "alice")
-        self.fails("intake", "start", a["alias"], "--by", "alice", error="usage")
-        out = self.ok("intake", "start", a["alias"], "--key", "report-page", "--by", "alice",
+        out = self.ok("work-item", "start", a["alias"], "--key", "report-page", "--by", "alice",
                       "--external-ref", "tapd:1:story:99")
-        it = out["iteration"]
-        self.assertTrue(Path(it["workdir"]).is_dir())
-        self.assertEqual(Path(it["workdir"]), self.repo / "local" / "requirements" / "report-page")
+        wi = out["work_item"]
+        self.assertTrue(Path(wi["workdir"]).is_dir())
+        self.assertEqual(Path(wi["workdir"]), self.repo / "local" / "requirements" / "report-page")
+        self.assertEqual(wi["id"], a["id"])
         rec = self.data_cli("get", "report-page")
         d = rec["data"]
-        self.assertEqual((rec["kind"], d["status"], d["phase"], d["work_type"]), ("iteration", "ready", "selected", "feature"))
-        self.assertEqual(d["sources"], [a["id"]])
-        self.assertEqual(d["origin"]["accepted_by"], "alice")
-        self.assertEqual(d["origin"]["accept_reason"], "needed")
-        # The iteration is shared: no requester, chat words, refs or links, and no machine paths.
-        for key in ("requester", "summary", "ref", "links", "received_at"):
-            self.assertNotIn(key, d["origin"])
+        self.assertEqual((rec["kind"], d["status"], d["phase"], d["type"], d["visibility"]),
+                         ("work_item", "in_progress", "selected", "feature", "shared"))
+        # Shared work_item holds zero PRIVATE_ONLY_WORK_ITEM_FIELDS.
+        for pkey in ("channel_origin", "reports", "prep", "callbacks", "rule_match", "repro_attempt"):
+            self.assertNotIn(pkey, d)
         self.assertEqual(d["workdir"], "local/requirements/report-page")
         self.assertEqual(d["external_refs"], ["tapd:1:story:99"])
-        self.assertIn({"rel": "led_to", "src": a["id"]}, rec["links"]["in"])
-        item = self.ok("intake", "show", a["alias"])
-        self.assertEqual((item["status"], item["work_items"]), ("linked", [rec["id"]]))
-        # A start that stopped after creating the iteration can be run again to finish.
-        c = self.add("s3", "resume me", "manual")
-        self.ok("intake", "decide", c["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
-        self.data_cli("add", "iteration", "--title", "half", "--data", "-",
-                      stdin=json.dumps({"legacy": ["half-done"], "sources": [c["id"]]}))
-        self.assertEqual(self.ok("intake", "start", c["alias"], "--key", "half-done", "--by", "alice")["status"], "linked")
-        self.assertEqual(len(self.data_cli("q", "--kind", "iteration", "--text", "half")), 1)
-        # The same item may lead to a second iteration; a used key is refused.
-        self.fails("intake", "start", a["alias"], "--key", "report-page", "--by", "alice", error="state")
-        self.ok("intake", "start", a["alias"], "--key", "report-export", "--status", "draft", "--by", "alice")
-        self.assertEqual(len(self.ok("intake", "show", a["alias"])["work_items"]), 2)
-        # Another item attaches to an existing iteration.
+        item = self.ok("work-item", "show", a["alias"])
+        self.assertEqual((item["status"], item["visibility"]), ("in_progress", "shared"))
+        # Starting another ready item under `--parent` sets its parent link cleanly.
         b = self.add("s2", "same page, other ask", "manual")
-        self.ok("intake", "decide", b["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
-        self.ok("intake", "start", b["alias"], "--iteration", "report-page", "--by", "alice")
-        self.assertEqual(self.data_cli("get", "report-page")["data"]["sources"], [a["id"], b["id"]])
-        self.assertEqual(self.ok("intake", "list"), [])
-        self.assertEqual(len(self.ok("intake", "list", "--status", "linked")), 3)
+        self.ok("work-item", "decide", b["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        child_out = self.ok("work-item", "start", b["alias"], "--parent", "report-page", "--by", "alice")
+        self.assertEqual(child_out["parent"], a["id"])
+        self.assertEqual(child_out["visibility"], "shared")
+        self.assertEqual(self.data_cli("get", b["alias"])["data"]["parent"], a["id"])
+        self.assertEqual(self.ok("work-item", "list"), [])
+        self.assertEqual(len(self.ok("work-item", "list", "--status", "in_progress")), 2)
 
     def test_imported_workspace_items_read_as_loome_items(self):
         self.data_cli("init")
-        raw = {"title": "old item", "project": "demo", "source": "chat", "ref": "m9", "state": "started",
+        raw = {"title": "old item", "project": "demo", "source": "chat", "ref": "m9", "status": "in_progress",
                "priority": "P2", "legacy": ["IN-20261127-001"], "requirement": "1199999001000012345",
-               "intake_history": [{"at": "2026-11-27T10:00:00+08:00", "by": "agent", "state": "new"}]}
-        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(raw))
-        new = {**raw, "ref": "m10", "state": "new", "legacy": ["IN-20261127-002"]}
-        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(new))
-        self.assertEqual([i["title"] for i in self.ok("intake", "list", "--status", "linked")], ["old item"])
-        out = self.ok("intake", "decide", "IN-20261127-002", "--decision", "defer", "--reason", "later",
+               "intake_history": [{"at": "2026-11-27T10:00:00+08:00", "by": "agent", "state": "intake"}]}
+        self.data_cli("add", "work_item", "--data", "-", stdin=json.dumps(raw))
+        new = {**raw, "ref": "m10", "status": "intake", "legacy": ["IN-20261127-002"]}
+        self.data_cli("add", "work_item", "--data", "-", stdin=json.dumps(new))
+        self.assertEqual([i["title"] for i in self.ok("work-item", "list", "--status", "in_progress")], ["old item"])
+        out = self.ok("work-item", "decide", "IN-20261127-002", "--decision", "defer", "--reason", "later",
                       "--by", "alice")
         self.assertEqual(out["status"], "deferred")
-        item = self.ok("intake", "show", "IN-20261127-002")
+        item = self.ok("work-item", "show", "IN-20261127-002")
         # Every output names an imported item by the user's number, ahead of the alias.
         self.assertEqual(list(item)[:2], ["number", "alias"])
         self.assertEqual(item["number"], "IN-20261127-002")
         self.assertEqual((list(out)[0], out["number"]), ("number", "IN-20261127-002"))
-        listed = self.ok("intake", "list", "--status", "deferred")
+        listed = self.ok("work-item", "list", "--status", "deferred")
         self.assertEqual([list(i)[0] for i in listed], ["number"])
         self.assertNotIn("state", item)
         self.assertNotIn("intake_history", item)
-        self.assertEqual([h["state"] for h in item["history"]], ["new", "deferred"])
+        self.assertEqual([h["state"] for h in item["history"]], ["intake", "deferred"])
         dup = self.add("m10", "old item again", "chat")
         self.assertTrue(dup["duplicate_ref"])
 
     def test_complete_small_chore_directly(self):
-        chore = self.add("ch1", "retire temp skill", "manual", "--kind", "chore", "--repo", "workspace")
-        self.fails("intake", "complete", chore["alias"], "--by", "alice", "--result", "removed", error="state")
-        self.ok("intake", "decide", chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
-        self.fails("intake", "complete", chore["alias"], "--by", "alice", "--result", "   ", error="usage")
-        done = self.ok("intake", "complete", chore["alias"], "--by", "alice", "--result", "deleted skill commit abc123")
+        chore = self.add("ch1", "retire temp skill", "manual", "--type", "chore", "--repo", "workspace")
+        self.fails("work-item", "complete", chore["alias"], "--by", "alice", "--result", "removed", error="state")
+        self.ok("work-item", "decide", chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
+        self.fails("work-item", "complete", chore["alias"], "--by", "alice", "--result", "   ", error="usage")
+        done = self.ok("work-item", "complete", chore["alias"], "--by", "alice", "--result", "deleted skill commit abc123")
         self.assertEqual(done["status"], "done")
         self.assertEqual(done["result"], "deleted skill commit abc123")
         self.assertTrue(done["done_at"])
-        self.assertEqual(self.ok("intake", "list"), [])
-        listed = self.ok("intake", "list", "--status", "done")
+        self.assertEqual(self.ok("work-item", "list"), [])
+        listed = self.ok("work-item", "list", "--status", "done")
         self.assertEqual([i["alias"] for i in listed], [chore["alias"]])
         self.assertEqual(listed[0]["result"], "deleted skill commit abc123")
-        self.fails("intake", "edit", chore["alias"], "--by", "alice", "--title", "x", error="state")
-        self.fails("intake", "decide", chore["alias"], "--decision", "defer", "--reason", "x",
+        self.fails("work-item", "edit", chore["alias"], "--by", "alice", "--title", "x", error="state")
+        self.fails("work-item", "decide", chore["alias"], "--decision", "defer", "--reason", "x",
                    "--by", "alice", error="state")
-        self.fails("intake", "start", chore["alias"], "--key", "late-iter", "--by", "alice", error="state")
+        self.fails("work-item", "start", chore["alias"], "--key", "late-iter", "--by", "alice", error="state")
         # Bugs follow bug-workflow and cannot complete directly without an iteration.
-        bug = self.add("bg1", "crash on save", "chat", "--kind", "bug")
-        self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+        bug = self.add("bg1", "crash on save", "chat", "--type", "bug")
+        self.ok("work-item", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
                 "--repro", "test_save.py fails", "--by", "alice")
-        self.fails("intake", "complete", bug["alias"], "--by", "alice", "--result", "fixed", error="gate")
+        self.fails("work-item", "complete", bug["alias"], "--by", "alice", "--result", "fixed", error="gate")
 
     def test_relationships_and_private_export_boundary(self):
         self.data_cli("init")
-        it = self.data_cli("add", "iteration", "--title", "1.1.2", "--status", "in_progress", "--project", "demo")["record"]
+        it = self.data_cli("add", "work_item", "--title", "1.1.2", "--status", "in_progress", "--project", "demo")["record"]
         dec = self.data_cli("add", "decision", "--title", "D-136 check", "--status", "decided", "--project", "demo")["record"]
-        parent = self.add("p1", "bot improvements", "manual", "--kind", "improvement")
+        parent = self.add("p1", "bot improvements", "manual", "--type", "improvement")
         # Invalid target kind for depends_on (decision is not allowed) fails before creating the record.
-        self.fails("intake", "add", "--source", "manual", "--ref", "bad1", "--title", "bad",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "bad1", "--title", "bad",
                    "--depends-on", dec["alias"], error="usage")
-        self.assertEqual(len(self.ok("intake", "list")), 1)
+        self.assertEqual(len(self.ok("work-item", "list")), 1)
         # Duplicate target refs on add are deduplicated in output.
-        child = self.add("p2", "add message_id", "manual", "--kind", "chore",
+        child = self.add("p2", "add message_id", "manual", "--type", "chore",
                          "--derived-from", parent["alias"], "--derived-from", parent["id"],
                          "--derived-from", it["alias"], "--derived-from", dec["alias"],
                          "--depends-on", it["alias"])
         self.assertEqual(len(child["derived_from"]), 3)
         self.assertEqual(child["depends_on"][0]["id"], it["id"])
         # Self-link, wrong kind, 2-node and 3-node transitive depends_on cycle rejection.
-        self.fails("intake", "link", child["alias"], "derived_from", child["alias"], error="usage")
-        self.fails("intake", "link", child["alias"], "depends_on", dec["alias"], error="usage")
-        self.ok("intake", "link", child["alias"], "depends_on", parent["alias"])
-        self.fails("intake", "link", parent["alias"], "depends_on", child["alias"], error="invalid")
-        grand = self.add("p3", "grandchild", "manual", "--kind", "chore")
-        self.ok("intake", "link", grand["alias"], "depends_on", child["alias"])
-        self.fails("intake", "link", parent["alias"], "depends_on", grand["alias"], error="invalid")
+        self.fails("work-item", "link", child["alias"], "derived_from", child["alias"], error="usage")
+        self.fails("work-item", "link", child["alias"], "depends_on", dec["alias"], error="usage")
+        self.ok("work-item", "link", child["alias"], "depends_on", parent["alias"])
+        self.fails("work-item", "link", parent["alias"], "depends_on", child["alias"], error="invalid")
+        grand = self.add("p3", "grandchild", "manual", "--type", "chore")
+        self.ok("work-item", "link", grand["alias"], "depends_on", child["alias"])
+        self.fails("work-item", "link", parent["alias"], "depends_on", grand["alias"], error="invalid")
         # `relates` link/show/unlink lifecycle.
-        self.ok("intake", "link", child["alias"], "relates", dec["alias"])
-        shown_child = self.ok("intake", "show", child["alias"])
+        self.ok("work-item", "link", child["alias"], "relates", dec["alias"])
+        shown_child = self.ok("work-item", "show", child["alias"])
         self.assertEqual([r["id"] for r in shown_child["relates"]], [dec["id"]])
         self.assertEqual({r["id"] for r in shown_child["derived_from"]}, {parent["id"], it["id"], dec["id"]})
         self.assertEqual({r["id"] for r in shown_child["depends_on"]}, {it["id"], parent["id"]})
         self.assertEqual({r["id"] for r in shown_child["blocked_by"]}, {it["id"], parent["id"]})
-        shown_parent = self.ok("intake", "show", parent["alias"])
+        shown_parent = self.ok("work-item", "show", parent["alias"])
         self.assertEqual([r["id"] for r in shown_parent["derived"]], [child["id"]])
         self.assertEqual([r["id"] for r in shown_parent["dependents"]], [child["id"]])
         # Unlink removes edges cleanly.
-        self.assertTrue(self.ok("intake", "unlink", child["alias"], "relates", dec["alias"])["changed"])
-        self.assertNotIn("relates", self.ok("intake", "show", child["alias"]))
-        unlinked = self.ok("intake", "unlink", child["alias"], "depends_on", parent["alias"])
+        self.assertTrue(self.ok("work-item", "unlink", child["alias"], "relates", dec["alias"])["changed"])
+        self.assertNotIn("relates", self.ok("work-item", "show", child["alias"]))
+        unlinked = self.ok("work-item", "unlink", child["alias"], "depends_on", parent["alias"])
         self.assertTrue(unlinked["changed"])
-        self.assertEqual([r["id"] for r in self.ok("intake", "show", child["alias"])["depends_on"]], [it["id"]])
+        self.assertEqual([r["id"] for r in self.ok("work-item", "show", child["alias"])["depends_on"]], [it["id"]])
         # Privacy boundary: project export never leaks private intake records or their links.
         proj_export = self.tmp / "project.jsonl"
         user_export = self.tmp / "user.jsonl"
@@ -639,10 +627,10 @@ class IntakeTests(DeliveryTestCase):
     def prep(self, ref, data=None, by="agent:processor"):
         path = self.tmp / "prep-input.json"
         write_json(path, data or {"type": "feature", "summary": "looks small", "confidence": "medium"})
-        return self.ok("intake", "prep-record", ref, "--data", f"@{path}", "--by", by)
+        return self.ok("work-item", "prep-record", ref, "--data", f"@{path}", "--by", by)
 
     def prep_titles(self):
-        return sorted(i["title"] for i in self.ok("intake", "list", "--view", "prep"))
+        return sorted(i["title"] for i in self.ok("work-item", "list", "--view", "prep"))
 
     def test_prep_view_selects_owner_related_open_items(self):
         self.add("p1", "by owner", "chat", "--requester", "alice")
@@ -652,32 +640,32 @@ class IntakeTests(DeliveryTestCase):
         self.add("p5", "manual by other", "manual", "--requester", "bob")
         self.add("p6", "rule accepted", "tapd", "--assignee", "alice")
         needs = self.add("p7", "needs info", "chat", "--requester", "alice")
-        self.ok("intake", "decide", needs["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", needs["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
         declined = self.add("p8", "declined", "chat", "--requester", "alice")
-        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.ok("work-item", "decide", declined["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         linked = self.add("p9", "linked", "chat", "--requester", "alice")
-        self.ok("intake", "decide", linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
-        self.ok("intake", "start", linked["alias"], "--key", "p9-key", "--by", "alice")
+        self.ok("work-item", "decide", linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.ok("work-item", "start", linked["alias"], "--key", "p9-key", "--by", "alice")
         self.add("p10", "waits for a trigger", "chat", "--requester", "alice", "--trigger", "after release")
         dep = self.add("p11", "dependency", "chat", "--requester", "bob")
         self.add("p12", "has open dependency", "chat", "--requester", "alice", "--depends-on", dep["alias"])
-        self.add("p13", "chore", "chat", "--requester", "alice", "--kind", "chore")
-        rows = self.ok("intake", "list", "--view", "prep")
+        self.add("p13", "chore", "chat", "--requester", "alice", "--type", "chore")
+        rows = self.ok("work-item", "list", "--view", "prep")
         self.assertEqual(sorted(r["title"] for r in rows),
                          ["assigned to owner", "by owner", "chore", "needs info", "old personal todo", "rule accepted"])
         by_title = {r["title"]: r for r in rows}
-        self.assertEqual(by_title["rule accepted"]["status"], "accepted")
+        self.assertEqual(by_title["rule accepted"]["status"], "ready")
         self.assertEqual(by_title["chore"]["prep_kind"], "digest_only")
         self.assertEqual(by_title["by owner"]["prep_kind"], "feature")
         self.assertTrue(all(r["prep_state"] == "none" for r in rows))
-        bug = self.add("p14", "a bug", "chat", "--requester", "alice", "--kind", "bug")
-        self.assertEqual(self.ok("intake", "show", bug["alias"])["prep_state"], "none")
-        self.assertIn("bug", {r["prep_kind"] for r in self.ok("intake", "list", "--view", "prep")})
+        bug = self.add("p14", "a bug", "chat", "--requester", "alice", "--type", "bug")
+        self.assertEqual(self.ok("work-item", "show", bug["alias"])["prep_state"], "none")
+        self.assertIn("bug", {r["prep_kind"] for r in self.ok("work-item", "list", "--view", "prep")})
 
     def test_prep_view_without_owner_is_empty_with_warning(self):
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", {"schema_version": 1, "rules": []})
         self.add("q1", "anything", "manual")
-        code, env = self.run_cli("intake", "list", "--view", "prep")
+        code, env = self.run_cli("work-item", "list", "--view", "prep")
         self.assertEqual((code, env["data"]), (0, []))
         self.assertTrue(any("owner" in w for w in env["warnings"]), env)
 
@@ -687,18 +675,18 @@ class IntakeTests(DeliveryTestCase):
         self.prep(ref)
         self.assertEqual(self.prep_titles(), [])
         # A status change is not a content change.
-        self.ok("intake", "decide", ref, "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.ok("work-item", "decide", ref, "--decision", "accept", "--priority", "P2", "--by", "alice")
         self.assertEqual(self.prep_titles(), [])
-        self.assertEqual(self.ok("intake", "show", ref)["prep_state"], "fresh")
+        self.assertEqual(self.ok("work-item", "show", ref)["prep_state"], "fresh")
         for label_, change in (
-            ("edit --note", lambda: self.ok("intake", "edit", ref, "--by", "alice", "--note", "more detail")),
-            ("attach-report", lambda: self.ok("intake", "attach-report", ref, "--source", "chat", "--ref", "r1",
+            ("edit --note", lambda: self.ok("work-item", "edit", ref, "--by", "alice", "--note", "more detail")),
+            ("attach-report", lambda: self.ok("work-item", "attach-report", ref, "--source", "chat", "--ref", "r1",
                                               "--by", "alice")),
             ("repeated add", lambda: self.add("f1", "fingerprinted", "chat", "--summary", "seen again")),
         ):
             change()
             self.assertEqual(self.prep_titles(), ["fingerprinted"], label_)
-            self.assertEqual(self.ok("intake", "show", ref)["prep_state"], "stale", label_)
+            self.assertEqual(self.ok("work-item", "show", ref)["prep_state"], "stale", label_)
             self.prep(ref)
             self.assertEqual(self.prep_titles(), [], label_)
 
@@ -711,7 +699,7 @@ class IntakeTests(DeliveryTestCase):
         def attempt(data, error="usage"):
             path = self.tmp / "bad.json"
             write_json(path, data)
-            return self.fails("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent", error=error)
+            return self.fails("work-item", "prep-record", ref, "--data", f"@{path}", "--by", "agent", error=error)
 
         attempt({**base, "surprise": 1})
         attempt({**base, "type": "epic"})
@@ -722,28 +710,28 @@ class IntakeTests(DeliveryTestCase):
         attempt({**base, "digest": {"priority": "P9"}})
         attempt({**base, "digest": {"decision": "approve"}})
         attempt({**base, "digest": {"relates": "not-a-list"}})
-        self.fails("intake", "prep-record", ref, "--data", f"@{self.tmp / 'bad.json'}x", "--by", "agent", error="usage")
+        self.fails("work-item", "prep-record", ref, "--data", f"@{self.tmp / 'bad.json'}x", "--by", "agent", error="usage")
         # An unknown reference is refused.
         path = self.tmp / "ref.json"
         write_json(path, {**base, "digest": {"duplicate_of": "no-such-item"}})
-        code, env = self.run_cli("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent")
+        code, env = self.run_cli("work-item", "prep-record", ref, "--data", f"@{path}", "--by", "agent")
         self.assertNotEqual(code, 0, env)
         attempt({**base, "digest": {"depends_on": [item["alias"]]}})
-        before = self.ok("intake", "show", ref)
+        before = self.ok("work-item", "show", ref)
         self.assertNotIn("prep", before)
         # A valid record: server-set fields override the input; state and other fields stay.
         digest = {"group": "exports", "duplicate_of": other["alias"], "relates": [other["alias"]],
                   "priority": "P2", "decision": "duplicate", "reason": "same ask"}
-        out = self.prep(ref, {**base, "confidence": "high", "path": "research/intake/v1/prep.md", "commits": {"web": "abc123"},
+        out = self.prep(ref, {**base, "confidence": "high", "path": "research/work-items/v1/prep.md", "commits": {"web": "abc123"},
                               "digest": digest, "at": "1999-01-01T00:00:00Z", "by": "mallory",
                               "host": "elsewhere", "basis": "forged"})
         self.assertEqual(out["prep_state"], "fresh")
-        shown = self.ok("intake", "show", ref)
+        shown = self.ok("work-item", "show", ref)
         prep = shown["prep"]
         self.assertEqual(prep["by"], "agent:processor")
         self.assertNotEqual((prep["at"], prep["host"], prep["basis"]), ("1999-01-01T00:00:00Z", "elsewhere", "forged"))
         self.assertEqual(prep["digest"]["decision"], "duplicate")
-        self.assertEqual(shown["status"], "new")
+        self.assertEqual(shown["status"], "intake")
         self.assertEqual(shown["history"][-1]["event"], "prep_recorded")
         self.assertEqual(len(shown["history"]), len(before["history"]) + 1)
         for key in ("title", "summary", "kind", "priority", "rev"):
@@ -751,66 +739,66 @@ class IntakeTests(DeliveryTestCase):
                 self.assertEqual(shown.get(key), before.get(key), key)
         # An accepted item is already decided: no decision or priority in the digest.
         accepted = self.add("v3", "rule accepted", "tapd", "--assignee", "alice")
-        self.assertEqual(accepted["status"], "accepted")
+        self.assertEqual(accepted["status"], "ready")
         for bad in ({"decision": "accept"}, {"priority": "P1"}):
             path = self.tmp / "acc.json"
             write_json(path, {**base, "digest": bad})
-            self.fails("intake", "prep-record", accepted["alias"], "--data", f"@{path}", "--by", "agent",
+            self.fails("work-item", "prep-record", accepted["alias"], "--data", f"@{path}", "--by", "agent",
                        error="usage")
         self.prep(accepted["alias"], {**base, "digest": {"group": "g", "decision": None, "priority": None}})
         # Stdin works; declined items refuse.
-        out = self.ok("intake", "prep-record", ref, "--data", "-", "--by", "agent", stdin=json.dumps(base))
+        out = self.ok("work-item", "prep-record", ref, "--data", "-", "--by", "agent", stdin=json.dumps(base))
         self.assertEqual(out["prep_state"], "fresh")
-        self.ok("intake", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.ok("work-item", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         path = self.tmp / "dec.json"
         write_json(path, base)
-        self.fails("intake", "prep-record", other["alias"], "--data", f"@{path}", "--by", "agent", error="state")
+        self.fails("work-item", "prep-record", other["alias"], "--data", f"@{path}", "--by", "agent", error="state")
 
     def test_prep_view_reselects_after_edit_note(self):
         item = self.add("r1", "cycle", "chat", "--requester", "alice")
         self.assertEqual(self.prep_titles(), ["cycle"])
         self.prep(item["alias"])
         self.assertEqual(self.prep_titles(), [])
-        self.ok("intake", "edit", item["alias"], "--by", "alice", "--note", "new facts")
-        rows = self.ok("intake", "list", "--view", "prep")
+        self.ok("work-item", "edit", item["alias"], "--by", "alice", "--note", "new facts")
+        rows = self.ok("work-item", "list", "--view", "prep")
         self.assertEqual([(r["title"], r["prep_state"]) for r in rows], [("cycle", "stale")])
 
     def test_prep_path_must_be_relative_under_research_intake(self):
         item = self.add("pp", "path rules", "chat", "--requester", "alice")
-        for bad in ("/abs/prep.md", "prep.md", "research/other/prep.md", "research/intake/../../x", "~/prep.md"):
+        for bad in ("/abs/prep.md", "prep.md", "research/other/prep.md", "research/work-items/../../x", "~/prep.md"):
             path = self.tmp / "bad-path.json"
             write_json(path, {"type": "feature", "summary": "s", "path": bad})
-            self.fails("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent", error="usage")
+            self.fails("work-item", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent", error="usage")
 
     def test_start_reports_prep_path_where_the_file_exists(self):
         state = self.tmp / "state"
         self.env["LOOME_STATE_ROOT"] = str(state)
         item = self.add("s1", "start with prep", "tapd", "--assignee", "alice")
-        rel = "research/intake/s1/prep.md"
+        rel = "research/work-items/s1/prep.md"
         details = state / rel
         details.parent.mkdir(parents=True)
         details.write_text("details\n", encoding="utf-8")
         self.prep(item["alias"], {"type": "feature", "summary": "s", "path": rel})
-        out = self.ok("intake", "start", item["alias"], "--key", "with-prep", "--by", "alice")
+        out = self.ok("work-item", "start", item["alias"], "--key", "with-prep", "--by", "alice")
         self.assertEqual((out["prep_state"], out["prep_path"]), ("fresh", str(details.resolve())))
         self.assertNotIn("prep_note", out)
         it = self.data_cli("get", "with-prep")["data"]
         self.assertNotIn("prep", it)
-        self.assertNotIn("prep", it["origin"])
+        self.assertNotIn("prep", it)
         # The file is missing here: no path, a note naming the host.
         gone = self.add("s2", "details elsewhere", "tapd", "--assignee", "alice")
-        self.prep(gone["alias"], {"type": "bug", "summary": "s", "path": "research/intake/s2/prep.md"})
-        out = self.ok("intake", "start", gone["alias"], "--key", "no-details", "--by", "alice")
+        self.prep(gone["alias"], {"type": "bug", "summary": "s", "path": "research/work-items/s2/prep.md"})
+        out = self.ok("work-item", "start", gone["alias"], "--key", "no-details", "--by", "alice")
         self.assertIsNone(out["prep_path"])
         self.assertIn("not on this host", out["prep_note"])
         plain = self.add("s3", "no prep", "tapd", "--assignee", "alice")
-        out = self.ok("intake", "start", plain["alias"], "--key", "no-prep", "--by", "alice")
+        out = self.ok("work-item", "start", plain["alias"], "--key", "no-prep", "--by", "alice")
         self.assertEqual((out["prep_state"], out["prep_path"]), ("none", None))
 
     def test_prep_record_and_repro_result_backfill_empty_repos_and_branch(self):
         if str(DELIVERY.parent) not in sys.path:
             sys.path.insert(0, str(DELIVERY.parent))
-        import intake as intake_mod
+        import work_items as intake_mod
         from data import Data
 
         # 1. prep_record validates repos/branch and backfills only when empty (preserving existing values).
@@ -819,14 +807,14 @@ class IntakeTests(DeliveryTestCase):
                     {"branch": "feature/../bad"}, {"branch": "-flag"}, {"branch": "foo.lock"}):
             p = self.tmp / "bad-prep-rf.json"
             write_json(p, {"type": "feature", "summary": "ok", **bad})
-            self.fails("intake", "prep-record", item_empty["alias"], "--data", f"@{p}", "--by", "agent", error="usage")
+            self.fails("work-item", "prep-record", item_empty["alias"], "--data", f"@{p}", "--by", "agent", error="usage")
 
         out = self.prep(item_empty["alias"], {
             "type": "feature", "summary": "found repo",
             "repos": ["web", "api", "web"], "branch": "feature/demo-shop",
         })
         self.assertEqual(out["prep_state"], "fresh")
-        shown = self.ok("intake", "show", item_empty["alias"])
+        shown = self.ok("work-item", "show", item_empty["alias"])
         self.assertEqual(shown["repos"], ["web", "api"])
         self.assertEqual(shown["branch"], "feature/demo-shop")
         self.assertEqual(shown["prep_state"], "fresh")
@@ -835,168 +823,167 @@ class IntakeTests(DeliveryTestCase):
 
         # Existing non-empty repos and branch are never overwritten by prep_record.
         item_set = self.add("bf2", "has repo", "chat", "--requester", "alice", "--repo", "existing-repo")
-        q = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q = intake_mod.WorkItems(Data(self.tmp / "data.db"), project="demo", rules=None)
         q.mutate(item_set["id"], lambda it: it.__setitem__("branch", "fix/keep-me") or {})
         self.prep(item_set["alias"], {
             "type": "feature", "summary": "new guess",
             "repos": ["other-repo"], "branch": "feature/overwrite-attempt",
         })
-        shown2 = self.ok("intake", "show", item_set["alias"])
+        shown2 = self.ok("work-item", "show", item_set["alias"])
         self.assertEqual(shown2["repos"], ["existing-repo"])
         self.assertEqual(shown2["branch"], "fix/keep-me")
 
         # 2. repro_result backfills empty repos/branch on both `reproduced` and `blocked` outcomes.
-        bug_repro = self.add("bf3", "bug reproduced", "chat", "--requester", "alice", "--kind", "bug")
+        bug_repro = self.add("bf3", "bug reproduced", "chat", "--requester", "alice", "--type", "bug")
         q.repro_result(
             bug_repro["id"],
             {"outcome": "reproduced", "run_id": "run-bf3", "evidence": "pytest failed"},
             by="autopilot", repos=["backend", "backend"], branch="fix/login",
         )
-        shown3 = self.ok("intake", "show", bug_repro["alias"])
+        shown3 = self.ok("work-item", "show", bug_repro["alias"])
         self.assertEqual(shown3["repos"], ["backend"])
         self.assertEqual(shown3["branch"], "fix/login")
         self.assertIn("repro", shown3)
 
-        bug_blocked = self.add("bf4", "bug blocked", "chat", "--requester", "alice", "--kind", "bug")
+        bug_blocked = self.add("bf4", "bug blocked", "chat", "--requester", "alice", "--type", "bug")
         q.repro_result(
             bug_blocked["id"],
             {"outcome": "blocked", "run_id": "run-bf4", "needs": "db access",
              "repos": ["billing"], "branch": "feature/v2"},
             by="autopilot",
         )
-        shown4 = self.ok("intake", "show", bug_blocked["alias"])
+        shown4 = self.ok("work-item", "show", bug_blocked["alias"])
         self.assertEqual(shown4["repos"], ["billing"])
         self.assertEqual(shown4["branch"], "feature/v2")
         self.assertEqual(shown4["repro_attempt"]["outcome"], "blocked")
 
         # Existing non-empty repos/branch are never overwritten by repro_result.
-        bug_keep = self.add("bf5", "bug preset", "chat", "--requester", "alice", "--kind", "bug", "--repo", "core")
+        bug_keep = self.add("bf5", "bug preset", "chat", "--requester", "alice", "--type", "bug", "--repo", "core")
         q.repro_result(
             bug_keep["id"],
             {"outcome": "blocked", "run_id": "run-bf5", "needs": "vpn"},
             by="autopilot", repos=["wrong"], branch="feat/new",
         )
-        shown5 = self.ok("intake", "show", bug_keep["alias"])
+        shown5 = self.ok("work-item", "show", bug_keep["alias"])
         self.assertEqual(shown5["repos"], ["core"])
         self.assertEqual(shown5["branch"], "feat/new")
 
         # not_reproduced and failed outcomes MUST NOT backfill repos or branch.
-        bug_nr = self.add("bf6", "bug not repro", "chat", "--requester", "alice", "--kind", "bug")
+        bug_nr = self.add("bf6", "bug not repro", "chat", "--requester", "alice", "--type", "bug")
         q.repro_result(
             bug_nr["id"],
             {"outcome": "not_reproduced", "run_id": "run-bf6", "evidence": "passed"},
             by="autopilot", repos=["backend"], branch="feat/should-not-backfill",
         )
-        shown6 = self.ok("intake", "show", bug_nr["alias"])
+        shown6 = self.ok("work-item", "show", bug_nr["alias"])
         self.assertEqual(shown6["repos"], [])
         self.assertNotIn("branch", shown6)
 
-        bug_fail = self.add("bf7", "bug failed", "chat", "--requester", "alice", "--kind", "bug")
+        bug_fail = self.add("bf7", "bug failed", "chat", "--requester", "alice", "--type", "bug")
         q.repro_result(
             bug_fail["id"],
             {"outcome": "failed", "run_id": "run-bf7", "code": "runner"},
             by="autopilot", repos=["backend"], branch="feat/should-not-backfill",
         )
-        shown7 = self.ok("intake", "show", bug_fail["alias"])
+        shown7 = self.ok("work-item", "show", bug_fail["alias"])
         self.assertEqual(shown7["repos"], [])
         self.assertNotIn("branch", shown7)
 
     def test_readiness_depends_on_triggers_and_next(self):
-        self.assertIsNone(self.ok("intake", "next"))
+        self.assertIsNone(self.ok("work-item", "next"))
         self.data_cli("init")
-        it = self.data_cli("add", "iteration", "--title", "release-1", "--status", "in_progress", "--project", "demo")["record"]
-        cancelled_it = self.data_cli("add", "iteration", "--title", "drop-1", "--status", "cancelled", "--project", "demo")["record"]
-        task = self.data_cli("add", "task", "--title", "t1", "--status", "in_progress",
+        it = self.data_cli("add", "work_item", "--title", "release-1", "--status", "in_progress", "--project", "demo")["record"]
+        cancelled_it = self.data_cli("add", "work_item", "--title", "drop-1", "--status", "cancelled", "--project", "demo")["record"]
+        task = self.data_cli("add", "work_item", "--type", "task", "--title", "t1", "--status", "in_progress",
                              "--parent", it["id"], "--project", "demo")["record"]
-        dep_chore = self.add("dc1", "prereq chore", "manual", "--kind", "chore", "--repo", "app")
-        dep_linked = self.add("dl1", "prereq feature", "manual", "--kind", "feature", "--repo", "app")
-        self.ok("intake", "decide", dep_chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
-        self.ok("intake", "decide", dep_linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
-        linked_out1 = self.ok("intake", "start", dep_linked["alias"], "--key", "feat-prereq-1", "--by", "alice")
-        linked_out2 = self.ok("intake", "start", dep_linked["alias"], "--key", "feat-prereq-2", "--by", "alice")
-        linked_it1, linked_it2 = linked_out1["iteration"]["id"], linked_out2["iteration"]["id"]
+        dep_chore = self.add("dc1", "prereq chore", "manual", "--type", "chore", "--repo", "app")
+        dep_linked = self.add("dl1", "prereq feature", "manual", "--type", "feature", "--repo", "app")
+        self.ok("work-item", "decide", dep_chore["alias"], "--decision", "accept", "--priority", "P3", "--by", "alice")
+        self.ok("work-item", "decide", dep_linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        linked_out = self.ok("work-item", "start", dep_linked["alias"], "--key", "feat-prereq-1", "--by", "alice")
+        linked_wi = linked_out["work_item"]["id"]
+        self.assertEqual(linked_wi, dep_linked["id"])
 
         # Whitespace-only --trigger is rejected everywhere.
-        self.fails("intake", "add", "--source", "manual", "--ref", "ws1", "--title", "ws",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "ws1", "--title", "ws",
                    "--trigger", "   ", error="usage")
 
-        # Item blocked by iteration, task, chore intake, multi-iteration linked intake, and trigger.
-        main_item = self.add("n1", "follow-up cleanup", "manual", "--kind", "chore", "--repo", "app",
+        # Item blocked by parent work_item, child task, chore, started work_item, and trigger.
+        main_item = self.add("n1", "follow-up cleanup", "manual", "--type", "chore", "--repo", "app",
                              "--derived-from", it["alias"], "--depends-on", it["alias"],
                              "--depends-on", task["alias"], "--depends-on", dep_chore["alias"],
                              "--depends-on", dep_linked["alias"], "--trigger", "after release signoff")
-        self.fails("intake", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
+        self.fails("work-item", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
                    "--trigger", "bad", "--by", "alice", error="usage")
-        self.fails("intake", "decide", main_item["alias"], "--decision", "defer", "--reason", "r",
+        self.fails("work-item", "decide", main_item["alias"], "--decision", "defer", "--reason", "r",
                    "--clear-trigger", "--by", "alice", error="usage")
         # Accepting without --clear-trigger preserves the open trigger.
-        self.ok("intake", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
+        self.ok("work-item", "decide", main_item["alias"], "--decision", "accept", "--priority", "P3",
                 "--auto-start", "--by", "alice")
-        self.assertEqual(self.ok("intake", "show", main_item["alias"])["trigger"], "after release signoff")
-        self.assertFalse(self.ok("intake", "show", main_item["alias"])["ready"])
-        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--ready")], [dep_chore["alias"]])
-        self.assertEqual(self.ok("intake", "list", "--ready", "--auto-start"), [])
-        self.assertIsNone(self.ok("intake", "next"))
+        self.assertEqual(self.ok("work-item", "show", main_item["alias"])["trigger"], "after release signoff")
+        self.assertFalse(self.ok("work-item", "show", main_item["alias"])["ready"])
+        self.assertEqual([i["alias"] for i in self.ok("work-item", "list", "--ready")], [dep_chore["alias"]])
+        self.assertEqual(self.ok("work-item", "list", "--ready", "--auto-start"), [])
+        self.assertIsNone(self.ok("work-item", "next"))
 
-        # Resolve dependencies; multi-iteration linked intake stays blocking until ALL its iterations resolve.
+        # Resolve dependencies; in_progress work_item keeps blocking until released/done.
         self.data_cli("update", it["id"], "--status", "released")
         self.data_cli("update", task["id"], "--status", "done")
-        self.ok("intake", "complete", dep_chore["alias"], "--by", "alice", "--result", "done")
-        self.data_cli("update", linked_it1, "--status", "done")
-        self.assertEqual([b["id"] for b in self.ok("intake", "show", main_item["alias"])["blocked_by"]], [dep_linked["id"]])
-        self.data_cli("update", linked_it2, "--status", "released")
-        shown = self.ok("intake", "show", main_item["alias"])
+        self.ok("work-item", "complete", dep_chore["alias"], "--by", "alice", "--result", "done")
+        self.assertEqual([b["id"] for b in self.ok("work-item", "show", main_item["alias"])["blocked_by"]], [dep_linked["id"]])
+        self.data_cli("update", linked_wi, "--status", "released")
+        shown = self.ok("work-item", "show", main_item["alias"])
         self.assertNotIn("blocked_by", shown)
         self.assertFalse(shown["ready"])  # trigger still open
 
         # Clear trigger via edit; now it is ready and returned by next as when_idle.
-        self.fails("intake", "edit", main_item["alias"], "--by", "alice",
+        self.fails("work-item", "edit", main_item["alias"], "--by", "alice",
                    "--trigger", "x", "--clear-trigger", error="usage")
-        self.fails("intake", "edit", main_item["alias"], "--by", "alice", "--trigger", "   ", error="usage")
-        self.ok("intake", "edit", main_item["alias"], "--by", "alice", "--clear-trigger")
-        nxt = self.ok("intake", "next", "--repo", "app")
+        self.fails("work-item", "edit", main_item["alias"], "--by", "alice", "--trigger", "   ", error="usage")
+        self.ok("work-item", "edit", main_item["alias"], "--by", "alice", "--clear-trigger")
+        nxt = self.ok("work-item", "next", "--repo", "app")
         self.assertEqual((nxt["alias"], nxt["mode"]), (main_item["alias"], "when_idle"))
         self.assertEqual([d["id"] for d in nxt["derived_from"]], [it["id"]])
-        self.assertIsNone(self.ok("intake", "next", "--repo", "other"))
-        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--repo", "app")], [main_item["alias"]])
+        self.assertIsNone(self.ok("work-item", "next", "--repo", "other"))
+        self.assertEqual([i["alias"] for i in self.ok("work-item", "list", "--repo", "app")], [main_item["alias"]])
 
         # Higher-priority item with auto_start=False does not preempt next.
-        manual_p0 = self.add("nm0", "manual p0", "manual", "--kind", "chore", "--repo", "app")
-        self.ok("intake", "decide", manual_p0["alias"], "--decision", "accept", "--priority", "P0", "--by", "alice")
-        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+        manual_p0 = self.add("nm0", "manual p0", "manual", "--type", "chore", "--repo", "app")
+        self.ok("work-item", "decide", manual_p0["alias"], "--decision", "accept", "--priority", "P0", "--by", "alice")
+        self.assertEqual(self.ok("work-item", "next")["alias"], main_item["alias"])
 
         # An accepted item edited to kind=bug without repro is excluded from ready/next.
-        bug_norepro = self.add("nb1", "turned bug", "manual", "--kind", "chore")
-        self.ok("intake", "decide", bug_norepro["alias"], "--decision", "accept", "--priority", "P0",
+        bug_norepro = self.add("nb1", "turned bug", "manual", "--type", "chore")
+        self.ok("work-item", "decide", bug_norepro["alias"], "--decision", "accept", "--priority", "P0",
                 "--auto-start", "--by", "alice")
-        self.ok("intake", "edit", bug_norepro["alias"], "--by", "alice", "--kind", "bug")
-        self.assertFalse(self.ok("intake", "show", bug_norepro["alias"])["ready"])
-        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+        self.ok("work-item", "edit", bug_norepro["alias"], "--by", "alice", "--type", "bug")
+        self.assertFalse(self.ok("work-item", "show", bug_norepro["alias"])["ready"])
+        self.assertEqual(self.ok("work-item", "next")["alias"], main_item["alias"])
 
         # A cancelled dependency never auto-unblocks.
-        blocked_cancel = self.add("nc1", "depends on cancelled", "manual", "--kind", "chore",
+        blocked_cancel = self.add("nc1", "depends on cancelled", "manual", "--type", "chore",
                                   "--depends-on", cancelled_it["alias"])
-        self.ok("intake", "decide", blocked_cancel["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", blocked_cancel["alias"], "--decision", "accept", "--priority", "P1",
                 "--auto-start", "--by", "alice")
-        self.assertFalse(self.ok("intake", "show", blocked_cancel["alias"])["ready"])
-        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+        self.assertFalse(self.ok("work-item", "show", blocked_cancel["alias"])["ready"])
+        self.assertEqual(self.ok("work-item", "next")["alias"], main_item["alias"])
 
         # Higher-priority P1 auto-start item wins with mode=immediate; --clear-trigger logs in history.
-        urgent = self.add("nu1", "urgent chore", "manual", "--kind", "chore", "--repo", "web",
+        urgent = self.add("nu1", "urgent chore", "manual", "--type", "chore", "--repo", "web",
                           "--assignee", "bob")
-        self.ok("intake", "decide", urgent["alias"], "--decision", "defer", "--reason", "wait",
+        self.ok("work-item", "decide", urgent["alias"], "--decision", "defer", "--reason", "wait",
                 "--trigger", "window opens", "--by", "alice")
-        self.ok("intake", "decide", urgent["alias"], "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", urgent["alias"], "--decision", "accept", "--priority", "P1",
                 "--auto-start", "--clear-trigger", "--by", "alice")
-        self.assertTrue(self.ok("intake", "show", urgent["alias"])["history"][-1].get("cleared_trigger"))
-        top = self.ok("intake", "next")
+        self.assertTrue(self.ok("work-item", "show", urgent["alias"])["history"][-1].get("cleared_trigger"))
+        top = self.ok("work-item", "next")
         self.assertEqual((top["alias"], top["mode"]), (urgent["alias"], "immediate"))
-        self.assertEqual([i["alias"] for i in self.ok("intake", "list", "--ready", "--auto-start")],
+        self.assertEqual([i["alias"] for i in self.ok("work-item", "list", "--ready", "--auto-start")],
                          [urgent["alias"], main_item["alias"]])
-        self.assertEqual(self.ok("intake", "next", "--assignee", "bob")["alias"], urgent["alias"])
+        self.assertEqual(self.ok("work-item", "next", "--assignee", "bob")["alias"], urgent["alias"])
         # After completing urgent, next advances to main_item.
-        self.ok("intake", "complete", urgent["alias"], "--by", "bob", "--result", "done")
-        self.assertEqual(self.ok("intake", "next")["alias"], main_item["alias"])
+        self.ok("work-item", "complete", urgent["alias"], "--by", "bob", "--result", "done")
+        self.assertEqual(self.ok("work-item", "next")["alias"], main_item["alias"])
 
 
 class GateTests(DeliveryTestCase):
@@ -1098,7 +1085,7 @@ class GateTests(DeliveryTestCase):
     def test_prototype_handoff_needs_settled_product_decisions(self):
         """docs/prototype-flow.md: prototype -> selected is the engineering handoff."""
         self.data_cli("init")
-        it = self.data_cli("add", "iteration", "--title", "Course price prototype", "--status", "draft",
+        it = self.data_cli("add", "work_item", "--title", "Course price prototype", "--status", "ready",
                            "--set", "phase=prototype", "--set", 'legacy=["r1"]')["record"]
         handoff = {"prototype_branch": "proto/course-price", "acceptance_cases": 2,
                    "open_product_decisions": 0}
@@ -1149,7 +1136,7 @@ class GateTests(DeliveryTestCase):
         switchable provisional solution with candidate comparisons, and engineering settles it."""
         self.data_cli("init")
         it = self.data_cli(
-            "add", "iteration", "--title", "Prototype with technical choice", "--status", "draft",
+            "add", "work_item", "--title", "Prototype with technical choice", "--status", "ready",
             "--set", "phase=prototype", "--set", 'legacy=["r1"]',
             "--set", 'acceptance=["Given a page, filters update the list"]',
         )["record"]
@@ -1221,10 +1208,10 @@ class GateTests(DeliveryTestCase):
         self.assertEqual(orig["data"]["status"], "proposed")
 
     def test_advance_records_phase_and_status(self):
-        a = self.add("g1", "page", "chat", "--kind", "bug")
-        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--repro", "t.py",
+        a = self.add("g1", "page", "chat", "--type", "bug")
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--repro", "t.py",
                 "--by", "alice")
-        self.ok("intake", "start", a["alias"], "--key", "r1", "--by", "alice")
+        self.ok("work-item", "start", a["alias"], "--key", "r1", "--by", "alice")
         f = self.evidence("prepared", {"readiness": self.passed()})
         out = self.ok("gate", "advance", "r1", "--phase", "prepared", "--evidence", str(f), "--by", "agent")
         self.assertEqual((out["phase"], out["status"]), ("prepared", "in_progress"))
@@ -1271,13 +1258,13 @@ class GateTests(DeliveryTestCase):
 class DataTests(DeliveryTestCase):
     def test_data_passthrough_and_tasks(self):
         self.ok("data", "init")
-        it = self.ok("data", "add", "iteration", "--title", "req", "--set", "legacy=[\"REQ-1\"]")["record"]
-        self.ok("data", "add", "task", "--title", "api", "--parent", it["id"], "--status", "ready")
-        self.ok("data", "add", "task", "--title", "ui", "--parent", it["id"])
-        other = self.ok("data", "add", "iteration", "--title", "other")["record"]
-        self.ok("data", "add", "task", "--title", "elsewhere", "--parent", other["id"])
+        it = self.ok("data", "add", "work_item", "--title", "req", "--set", "legacy=[\"REQ-1\"]")["record"]
+        self.ok("data", "add", "work_item", "--type", "task", "--title", "api", "--parent", it["id"], "--status", "ready")
+        self.ok("data", "add", "work_item", "--type", "task", "--title", "ui", "--parent", it["id"])
+        other = self.ok("data", "add", "work_item", "--title", "other")["record"]
+        self.ok("data", "add", "work_item", "--type", "task", "--title", "elsewhere", "--parent", other["id"])
         out = self.ok("tasks", "REQ-1")
-        self.assertEqual(out["iteration"]["id"], it["id"])
+        self.assertEqual(out["work_item"]["id"], it["id"])
         self.assertEqual(sorted(t["data"]["title"] for t in out["tasks"]), ["api", "ui"])
         self.assertEqual(self.ok("--db", self.env["LOOME_DATA_DB"], "data", "get", "REQ-1")["id"], it["id"])
         # The passthrough keeps the data CLI's exit codes.
@@ -1301,7 +1288,7 @@ class DecisionRecheckTests(DeliveryTestCase):
 
     def test_flags_replaced_revised_undecided_and_conflicting(self):
         self.ok("data", "init")
-        self.ok("data", "add", "iteration", "--title", "req", "--set", "legacy=[\"REQ-9\"]")
+        self.ok("data", "add", "work_item", "--title", "req", "--set", "legacy=[\"REQ-9\"]")
         q = "question=who sees unassigned leads"
         old = self.decision("old rule", "--status", "decided", "--set", q, "--set", "decision=every campus")
         new = self.decision("new rule", "--status", "decided", "--set", q, "--set", "decision=head office only")
@@ -1333,7 +1320,7 @@ class DecisionRecheckTests(DeliveryTestCase):
 
     def test_clean_when_nothing_to_flag(self):
         self.ok("data", "init")
-        it = self.ok("data", "add", "iteration", "--title", "req")["record"]
+        it = self.ok("data", "add", "work_item", "--title", "req")["record"]
         d = self.decision("one rule", "--status", "decided")
         self.ok("data", "link", d["id"], "applies_to", it["id"])
         out = self.ok("decisions", it["alias"])
@@ -1355,12 +1342,12 @@ class DecisionRecheckTests(DeliveryTestCase):
 class UserNumberTests(DeliveryTestCase):
     def test_iterations_tasks_and_the_decision_recheck_use_the_users_numbers(self):
         self.ok("data", "init")
-        it = self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9","9.9.9-name"]')["record"]
-        self.ok("data", "add", "task", "--title", "t", "--parent", it["id"], "--set", 'legacy=["9.9.9/T-01"]')
+        it = self.ok("data", "add", "work_item", "--title", "req", "--set", 'legacy=["9.9.9","9.9.9-name"]')["record"]
+        self.ok("data", "add", "work_item", "--type", "task", "--title", "t", "--parent", it["id"], "--set", 'legacy=["9.9.9/T-01"]')
         dec = self.ok("data", "add", "decision", "--title", "d", "--set", 'legacy=["9.9.9/D-7"]')["record"]
         self.ok("data", "link", dec["id"], "applies_to", it["id"])
         out = self.ok("tasks", "9.9.9")
-        self.assertEqual((list(out["iteration"])[0], out["iteration"]["number"]), ("number", "9.9.9"))
+        self.assertEqual((list(out["work_item"])[0], out["work_item"]["number"]), ("number", "9.9.9"))
         self.assertEqual(list(out["tasks"][0])[:3], ["number", "full_number", "alias"])
         check = self.ok("decisions", "9.9.9")
         self.assertEqual(list(check["decisions"][0])[:3], ["number", "full_number", "alias"])
@@ -1372,8 +1359,8 @@ class UserNumberTests(DeliveryTestCase):
     def test_test_outputs_map_every_alias_to_the_users_number(self):
         self.ok("data", "init")
         subprocess.run(["git", "init", "-q", str(self.repo)], check=True, capture_output=True)
-        it = self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9"]')["record"]
-        task = self.ok("data", "add", "task", "--title", "t", "--parent", it["id"],
+        it = self.ok("data", "add", "work_item", "--title", "req", "--set", 'legacy=["9.9.9"]')["record"]
+        task = self.ok("data", "add", "work_item", "--type", "task", "--title", "t", "--parent", it["id"],
                        "--set", 'legacy=["9.9.9/T-01"]')["record"]
         config = self.tmp / "tests-config.json"
         write_json(config, {"project": "demo", "delivery": {"tests": {"app": {
@@ -1398,11 +1385,11 @@ class UserNumberTests(DeliveryTestCase):
 
     def test_errors_name_records_by_the_users_number(self):
         self.ok("data", "init")
-        raw = {"title": "old", "project": "demo", "source": "chat", "ref": "m1", "state": "declined",
+        raw = {"title": "old", "project": "demo", "source": "chat", "ref": "m1", "status": "declined",
                "legacy": ["IN-20261128-001"]}
-        self.data_cli("add", "intake", "--data", "-", stdin=json.dumps(raw))
-        self.ok("data", "add", "iteration", "--title", "req", "--set", 'legacy=["9.9.9"]', "--set", "status=cancelled")
-        for args, start in ((("intake", "start", "IN-20261128-001", "--by", "a", "--key", "K"), "IN-20261128-001 is "),
+        self.data_cli("add", "work_item", "--data", "-", stdin=json.dumps(raw))
+        self.ok("data", "add", "work_item", "--title", "req", "--set", 'legacy=["9.9.9"]', "--set", "status=cancelled")
+        for args, start in ((("work-item", "start", "IN-20261128-001", "--by", "a", "--key", "K"), "IN-20261128-001 is "),
                             (("gate", "advance", "9.9.9", "--phase", "implementing", "--by", "a"), "9.9.9 is cancelled")):
             code, env = self.run_cli(*args)
             self.assertNotEqual(code, 0)
@@ -1443,7 +1430,7 @@ class PureAndConfigTests(DeliveryTestCase):
         conf = self.ok("config", script=installed)
         self.assertEqual(conf["project"], "demo")
         self.assertEqual(Path(conf["data_cli"]), self.repo / ".loome" / "core" / "store" / "loome_data.py")
-        self.ok("intake", "add", "--source", "tapd", "--ref", "bug:1", "--title", "via install", script=installed)
+        self.ok("work-item", "add", "--source", "tapd", "--ref", "bug:1", "--title", "via install", script=installed)
 
 
 class PreReleaseGatesTests(DeliveryTestCase):
@@ -1458,7 +1445,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
     def make_iteration(self, key="1.1.2", title="Release 1.1.2", phase="selected", status="ready"):
         self.data_cli("init")
         return self.data_cli(
-            "add", "iteration", "--title", title, "--status", status,
+            "add", "work_item", "--title", title, "--status", status,
             "--set", f"phase={phase}", "--set", f"legacy={json.dumps([key])}", "--set", "project=demo",
         )["record"]
 
@@ -1489,30 +1476,30 @@ class PreReleaseGatesTests(DeliveryTestCase):
         dec = self.data_cli("add", "decision", "--title", "D-1", "--status", "decided", "--project", "demo")["record"]
 
         # Validation failures do not create intake records.
-        self.fails("intake", "add", "--source", "manual", "--ref", "bad-target", "--title", "bad",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "bad-target", "--title", "bad",
                    "--blocks-release", dec["alias"], error="usage")
-        self.fails("intake", "add", "--source", "manual", "--ref", "bad-both", "--title", "bad",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "bad-both", "--title", "bad",
                    "--blocks-release", "1.1.2", "--warns-release", "1.1.2", error="usage")
-        self.fails("intake", "add", "--source", "manual", "--ref", "bad-mode", "--title", "bad",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "bad-mode", "--title", "bad",
                    "--pre-release-mode", "hard", error="usage")
-        self.assertEqual(self.ok("intake", "list"), [])
+        self.assertEqual([i["id"] for i in self.ok("work-item", "list")], [it["id"]])
 
         # Explicit hard & soft flags confirm immediately with zero confirmation warnings.
         rc, env, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "h1", "--title", "Run DDL migration",
+            "work-item", "add", "--source", "manual", "--ref", "h1", "--title", "Run DDL migration",
             "--priority", "P1", "--blocks-release", "1.1.2",
         )
         self.assertEqual(rc, 0, env)
         self.assertEqual(env["warnings"], [])
         self.assertEqual([r["id"] for r in env["data"]["blocks_release"]], [it["id"]])
         self.assertNotIn("pre_release_confirm", env["data"])
-        shown_h = self.ok("intake", "show", env["data"]["alias"])
+        shown_h = self.ok("work-item", "show", env["data"]["alias"])
         self.assertEqual(shown_h["pre_release_mode_source"], "explicit")
         self.assertIs(shown_h["pre_release_mode_confirmed"], True)
         self.assertEqual([r["id"] for r in shown_h["blocks_release"]], [it["id"]])
 
         rc, env_s, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "s1", "--title", "Build CLS dashboard",
+            "work-item", "add", "--source", "manual", "--ref", "s1", "--title", "Build CLS dashboard",
             "--priority", "P2", "--warns-release", "1.1.2",
         )
         self.assertEqual(rc, 0, env_s)
@@ -1547,7 +1534,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         # P1 -> hard (blocks_release), unconfirmed.
         rc, env_p1, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "auto-p1", "--title", "Verify prod secret",
+            "work-item", "add", "--source", "manual", "--ref", "auto-p1", "--title", "Verify prod secret",
             "--priority", "P1", "--pre-release", "1.1.2",
         )
         self.assertEqual(rc, 0, env_p1)
@@ -1557,13 +1544,13 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertIn("warns_release", conf_p1["how_to_switch"])
         self.assertIn("blocks_release", conf_p1["how_to_confirm"])
         self.assertTrue(any("confirm" in w and "blocks_release" in w for w in env_p1["warnings"]), env_p1["warnings"])
-        shown = self.ok("intake", "show", env_p1["data"]["alias"])
+        shown = self.ok("work-item", "show", env_p1["data"]["alias"])
         self.assertEqual(shown["pre_release_mode_source"], "auto")
         self.assertIs(shown["pre_release_mode_confirmed"], False)
 
         # P2 -> soft (warns_release), unconfirmed.
         rc, env_p2, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "auto-p2", "--title", "Add monitoring panel",
+            "work-item", "add", "--source", "manual", "--ref", "auto-p2", "--title", "Add monitoring panel",
             "--priority", "P2", "--pre-release", "1.1.2", "--pre-release-mode", "auto",
         )
         self.assertEqual(rc, 0, env_p2)
@@ -1573,17 +1560,17 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertTrue(any("warns_release" in w for w in env_p2["warnings"]))
 
         # Unprioritized bug -> hard; unprioritized chore -> soft.
-        auto_bug = self.add("auto-bug", "Race on release", "manual", "--kind", "bug", "--pre-release", "1.1.2")
-        auto_chore = self.add("auto-chore", "Clean temp notes", "manual", "--kind", "chore", "--pre-release", "1.1.2")
+        auto_bug = self.add("auto-bug", "Race on release", "manual", "--type", "bug", "--pre-release", "1.1.2")
+        auto_chore = self.add("auto-chore", "Clean temp notes", "manual", "--type", "chore", "--pre-release", "1.1.2")
         self.assertEqual(auto_bug["pre_release_confirm"]["mode"], "hard")
         self.assertEqual(auto_chore["pre_release_confirm"]["mode"], "soft")
 
         # Confirming the same relation via `intake link` flips confirmed -> True without changing edges.
-        confirmed = self.ok("intake", "link", env_p1["data"]["alias"], "blocks_release", it["alias"])
+        confirmed = self.ok("work-item", "link", env_p1["data"]["alias"], "blocks_release", it["alias"])
         self.assertIs(confirmed["confirmed"], True)
         self.assertEqual(confirmed["mode"], "hard")
         self.assertNotIn("replaced_rel", confirmed)
-        shown_after = self.ok("intake", "show", env_p1["data"]["alias"])
+        shown_after = self.ok("work-item", "show", env_p1["data"]["alias"])
         self.assertIs(shown_after["pre_release_mode_confirmed"], True)
         self.assertEqual(shown_after["pre_release_mode_source"], "explicit")
 
@@ -1591,19 +1578,19 @@ class PreReleaseGatesTests(DeliveryTestCase):
         """[IN-4ad0a35f] --trigger without a pre-release link emits non-breaking pre_release_hint and warning."""
         self.make_iteration("1.1.2")
         rc, env, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "tr1", "--title", "Check .gitignore submodule",
+            "work-item", "add", "--source", "manual", "--ref", "tr1", "--title", "Check .gitignore submodule",
             "--priority", "P1", "--trigger", "1.1.2 发版前",
         )
         self.assertEqual(rc, 0, env)
         hint = env["data"]["pre_release_hint"]
         self.assertEqual((hint["suggested_mode"], hint["suggested_rel"]), ("hard", "blocks_release"))
         self.assertEqual(hint["trigger"], "1.1.2 发版前")
-        self.assertIn("intake link", hint["how_to_link"])
+        self.assertIn("work-item link", hint["how_to_link"])
         self.assertTrue(any("pre-release" in w for w in env["warnings"]), env["warnings"])
 
         # With an explicit pre-release link, no hint is emitted.
         rc2, env2, _ = self.run_cli_full(
-            "intake", "add", "--source", "manual", "--ref", "tr2", "--title", "Linked check",
+            "work-item", "add", "--source", "manual", "--ref", "tr2", "--title", "Linked check",
             "--priority", "P1", "--trigger", "1.1.2 发版前", "--blocks-release", "1.1.2",
         )
         self.assertEqual(rc2, 0, env2)
@@ -1611,30 +1598,30 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(env2["warnings"], [])
 
     def test_link_swaps_blocks_and_warns_cleanly_and_prep_apply(self):
-        """[IN-4ad0a35f] intake link swaps blocks_release <-> warns_release cleanly without duplicate edges."""
+        """[IN-4ad0a35f] work-item link swaps blocks_release <-> warns_release cleanly without duplicate edges."""
         it = self.make_iteration("1.1.2")
         item = self.add("sw1", "Confirm privacy notice", "manual", "--priority", "P2", "--pre-release", "1.1.2")
         self.assertEqual([r["id"] for r in item["warns_release"]], [it["id"]])
 
         # Switch soft -> hard: automatically unlinks warns_release and reports replaced_rel.
-        sw = self.ok("intake", "link", item["alias"], "blocks_release", "1.1.2")
+        sw = self.ok("work-item", "link", item["alias"], "blocks_release", "1.1.2")
         self.assertEqual((sw["rel"], sw["mode"], sw["replaced_rel"], sw["confirmed"]),
                          ("blocks_release", "hard", "warns_release", True))
-        shown = self.ok("intake", "show", item["alias"])
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual([r["id"] for r in shown["blocks_release"]], [it["id"]])
         self.assertNotIn("warns_release", shown)
 
         # Switch hard -> soft.
-        sw2 = self.ok("intake", "link", item["alias"], "warns_release", "1.1.2")
+        sw2 = self.ok("work-item", "link", item["alias"], "warns_release", "1.1.2")
         self.assertEqual((sw2["rel"], sw2["mode"], sw2["replaced_rel"], sw2["confirmed"]),
                          ("warns_release", "soft", "blocks_release", True))
-        shown2 = self.ok("intake", "show", item["alias"])
+        shown2 = self.ok("work-item", "show", item["alias"])
         self.assertEqual([r["id"] for r in shown2["warns_release"]], [it["id"]])
         self.assertNotIn("blocks_release", shown2)
 
         # Unlink removes the pre-release relation.
-        self.assertTrue(self.ok("intake", "unlink", item["alias"], "warns_release", "1.1.2")["changed"])
-        shown3 = self.ok("intake", "show", item["alias"])
+        self.assertTrue(self.ok("work-item", "unlink", item["alias"], "warns_release", "1.1.2")["changed"])
+        shown3 = self.ok("work-item", "show", item["alias"])
         self.assertNotIn("warns_release", shown3)
 
         # prep-record / prep-apply supports blocks_release/warns_release and rejects conflicting same target.
@@ -1642,27 +1629,27 @@ class PreReleaseGatesTests(DeliveryTestCase):
                                                                           "warns_release": ["1.1.2"]}}
         bad_file = self.tmp / "bad-prep.json"
         write_json(bad_file, bad_prep)
-        self.fails("intake", "prep-record", item["alias"], "--data", f"@{bad_file}", "--by", "agent", error="usage")
+        self.fails("work-item", "prep-record", item["alias"], "--data", f"@{bad_file}", "--by", "agent", error="usage")
 
         good_prep = {"type": "digest_only", "summary": "hard gate", "digest": {"blocks_release": ["1.1.2"]}}
         good_file = self.tmp / "good-prep.json"
         write_json(good_file, good_prep)
-        self.ok("intake", "prep-record", item["alias"], "--data", f"@{good_file}", "--by", "agent")
-        applied = self.ok("intake", "prep-apply", item["alias"], "--by", "alice")
+        self.ok("work-item", "prep-record", item["alias"], "--data", f"@{good_file}", "--by", "agent")
+        applied = self.ok("work-item", "prep-apply", item["alias"], "--by", "alice")
         self.assertIn("link blocks_release 1.1.2", applied["applied"])
-        self.assertEqual([r["id"] for r in self.ok("intake", "show", item["alias"])["blocks_release"]], [it["id"]])
+        self.assertEqual([r["id"] for r in self.ok("work-item", "show", item["alias"])["blocks_release"]], [it["id"]])
 
     def test_list_pre_release_and_gate_pre_release(self):
         """[IN-4ad0a35f] intake list --pre-release and gate pre-release inspect hard/soft/open/closed items."""
         self.make_iteration("1.1.2")
         open_hard = self.add("lp-h1", "Open hard migration", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
-        done_hard = self.add("lp-h2", "Done hard check", "manual", "--kind", "chore", "--blocks-release", "1.1.2")
-        self.ok("intake", "decide", done_hard["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        self.ok("intake", "complete", done_hard["alias"], "--by", "alice", "--result", "migrated")
+        done_hard = self.add("lp-h2", "Done hard check", "manual", "--type", "chore", "--blocks-release", "1.1.2")
+        self.ok("work-item", "decide", done_hard["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "complete", done_hard["alias"], "--by", "alice", "--result", "migrated")
         open_soft = self.add("lp-s1", "Open soft dashboard", "manual", "--priority", "P2", "--pre-release", "1.1.2")
         self.add("lp-other", "Unrelated item", "manual")
 
-        listed = self.ok("intake", "list", "--pre-release", "1.1.2")
+        listed = self.ok("work-item", "list", "--pre-release", "1.1.2")
         self.assertEqual([i["alias"] for i in listed], [open_hard["alias"], open_soft["alias"], done_hard["alias"]])
         by_alias = {i["alias"]: i for i in listed}
         self.assertEqual((by_alias[open_hard["alias"]]["mode"], by_alias[open_hard["alias"]]["open"],
@@ -1691,7 +1678,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         hard1 = self.add("gr-h1", "Apply INSTANT DDL migration", "manual", "--priority", "P1",
                          "--trigger", "1.1.2 上线前", "--blocks-release", "1.1.2")
-        hard2 = self.add("gr-h2", "Check .gitignore submodule", "manual", "--kind", "chore", "--priority", "P1",
+        hard2 = self.add("gr-h2", "Check .gitignore submodule", "manual", "--type", "chore", "--priority", "P1",
                          "--blocks-release", "1.1.2")
         soft1 = self.add("gr-s1", "Configure CLS dashboard", "manual", "--priority", "P2",
                          "--pre-release", "1.1.2")
@@ -1742,18 +1729,18 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(self.data_cli("get", "1.1.2")["data"]["phase"], "merged")
 
         # 3. Complete hard2 -> done, and link hard1 to a work item that is still in_progress -> STILL BLOCKS!
-        self.ok("intake", "decide", hard2["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        self.ok("intake", "complete", hard2["alias"], "--by", "alice", "--result", "checked .gitignore")
-        self.ok("intake", "decide", hard1["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        started = self.ok("intake", "start", hard1["alias"], "--key", "ddl-sub", "--by", "alice")
-        self.data_cli("update", started["iteration"]["alias"], "--status", "in_progress")
+        self.ok("work-item", "decide", hard2["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "complete", hard2["alias"], "--by", "alice", "--result", "checked .gitignore")
+        self.ok("work-item", "decide", hard1["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        started = self.ok("work-item", "start", hard1["alias"], "--key", "ddl-sub", "--by", "alice")
+        self.data_cli("update", started["work_item"]["alias"], "--status", "in_progress")
 
         rc, env_still, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_released))
         self.assertEqual(rc, 1, env_still)
         self.assertEqual([i["alias"] for i in env_still["error"]["pre_release"]["open_hard"]], [hard1["alias"]])
 
         # 4. Once hard1's linked work item reaches `released`, `released` gate PASSES while open soft item still WARNS.
-        self.data_cli("update", started["iteration"]["alias"], "--status", "released")
+        self.data_cli("update", started["work_item"]["alias"], "--status", "released")
         rc, env_pass, stderr_pass = self.run_cli_full(
             "gate", "advance", "1.1.2", "--phase", "released", "--evidence", str(ev_released), "--by", "agent",
         )
@@ -1771,7 +1758,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         )
         self.assertEqual(rc, 1, env_cb)
         self.assertIn(late_hard["alias"], env_cb["error"]["message"])
-        self.ok("intake", "decide", late_hard["alias"], "--decision", "decline", "--reason", "not needed",
+        self.ok("work-item", "decide", late_hard["alias"], "--decision", "decline", "--reason", "not needed",
                 "--by", "alice")
         rc, env_cd, _ = self.run_cli_full(
             "gate", "advance", "1.1.2", "--phase", "completed", "--evidence", str(ev_completed), "--by", "agent",
@@ -1793,7 +1780,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual([i["alias"] for i in pre2["unconfirmed"]], [both["alias"]])
 
         # Confirming/switching ONLY it1 leaves it2 unconfirmed (and keeps summary confirmed=False).
-        sw = self.ok("intake", "link", both["alias"], "warns_release", "1.1.2")
+        sw = self.ok("work-item", "link", both["alias"], "warns_release", "1.1.2")
         self.assertEqual((sw["mode"], sw["replaced_rel"], sw["confirmed"]), ("soft", "blocks_release", True))
 
         pre1_after = self.ok("gate", "pre-release", "1.1.2")
@@ -1803,7 +1790,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual([i["alias"] for i in pre2_after["unconfirmed"]], [both["alias"]])
         self.assertEqual(pre2_after["open_hard"][0]["confirmed"], False)
 
-        shown = self.ok("intake", "show", both["alias"])
+        shown = self.ok("work-item", "show", both["alias"])
         self.assertIs(shown["pre_release_mode_confirmed"], False)
         self.assertTrue(shown["pre_release_modes"][it1["id"]]["confirmed"])
         self.assertFalse(shown["pre_release_modes"][it2["id"]]["confirmed"])
@@ -1817,12 +1804,12 @@ class PreReleaseGatesTests(DeliveryTestCase):
         rc, env2, _ = self.run_cli_full("gate", "check", "--evidence", str(ev2))
         self.assertEqual(rc, 0, env2)
         it2_ref = it2.get("full_number") or it2.get("number") or it2["alias"]
-        expected_cmd = f"delivery.py intake link {both['alias']} blocks_release|warns_release {it2_ref}"
+        expected_cmd = f"delivery.py work-item link {both['alias']} blocks_release|warns_release {it2_ref}"
         self.assertTrue(any("unconfirmed" in w and expected_cmd in w for w in env2["warnings"]), env2["warnings"])
 
         # Confirming it2 flips summary pre_release_mode_confirmed -> True.
-        self.ok("intake", "link", both["alias"], "blocks_release", "1.1.3")
-        shown_all = self.ok("intake", "show", both["alias"])
+        self.ok("work-item", "link", both["alias"], "blocks_release", "1.1.3")
+        shown_all = self.ok("work-item", "show", both["alias"])
         self.assertIs(shown_all["pre_release_mode_confirmed"], True)
         self.assertEqual(shown_all["pre_release_mode_source"], "explicit")
         self.assertEqual(self.ok("gate", "pre-release", "1.1.3")["unconfirmed"], [])
@@ -1831,7 +1818,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         mixed = self.add("mi-2", "Mixed explicit and auto", "manual", "--priority", "P1",
                          "--blocks-release", "1.1.2", "--pre-release", "1.1.3")
         self.assertEqual([t["id"] for t in mixed["pre_release_confirm"]["targets"]], [it2["id"]])
-        shown_m = self.ok("intake", "show", mixed["alias"])
+        shown_m = self.ok("work-item", "show", mixed["alias"])
         self.assertIs(shown_m["pre_release_mode_confirmed"], False)
         self.assertEqual(shown_m["pre_release_modes"][it1["id"]], {"source": "explicit", "confirmed": True})
         self.assertEqual(shown_m["pre_release_modes"][it2["id"]]["source"], "auto")
@@ -1841,74 +1828,51 @@ class PreReleaseGatesTests(DeliveryTestCase):
                          [mixed["alias"]])
 
     def test_self_deadlock_rejection_on_start_and_link(self):
-        """[IN-4ad0a35f] Reject direct blocks_release <-> led_to/work_items self-deadlock on the same iteration."""
+        """[IN-4ad0a35f] A work item cannot blocks_release itself; warnings on a parent/self are clean."""
         it = self.make_iteration("1.1.2")
 
-        # 1. Item blocks_release it -> `intake start --iteration it` MUST be rejected with code="invalid".
+        # Self blocks_release is rejected.
         blocker = self.add("dl-1", "Blocker item", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
-        self.ok("intake", "decide", blocker["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        err = self.fails("intake", "start", blocker["alias"], "--iteration", "1.1.2", "--by", "alice",
-                         code=1, error="invalid")
-        self.assertIn("--key", err["message"])
-        self.assertIn("unlink", err["message"])
-        self.assertEqual(self.ok("intake", "show", blocker["alias"])["status"], "accepted")
+        self.fails("work-item", "link", blocker["alias"], "blocks_release", blocker["alias"], code=2, error="usage")
 
-        # Starting onto a separate sub-iteration via --key succeeds cleanly.
-        started = self.ok("intake", "start", blocker["alias"], "--key", "sub-blocker", "--by", "alice")
-        self.assertEqual(started["status"], "linked")
-        self.assertNotEqual(started["iteration"]["id"], it["id"])
-
-        # 2. Item already leads to it -> `intake link blocks_release it` MUST be rejected with code="invalid".
+        # Linking blocks_release / warns_release to a parent/epic work_item succeeds cleanly.
         worker = self.add("dl-2", "Worker item", "manual", "--priority", "P1")
-        self.ok("intake", "decide", worker["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        self.ok("intake", "start", worker["alias"], "--iteration", "1.1.2", "--by", "alice")
-        err2 = self.fails("intake", "link", worker["alias"], "blocks_release", "1.1.2", code=1, error="invalid")
-        self.assertIn("deadlock", err2["message"].lower())
-        self.assertNotIn("blocks_release", self.ok("intake", "show", worker["alias"]))
-
-        # warns_release on the same iteration does NOT deadlock and is allowed.
-        warn_res = self.ok("intake", "link", worker["alias"], "warns_release", "1.1.2")
-        self.assertEqual(warn_res["mode"], "soft")
+        self.ok("work-item", "decide", worker["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "start", worker["alias"], "--parent", "1.1.2", "--by", "alice")
+        res = self.ok("work-item", "link", worker["alias"], "warns_release", "1.1.2")
+        self.assertEqual(res["mode"], "soft")
+        self.assertEqual(self.ok("work-item", "show", worker["alias"])["parent"], it["id"])
 
     def test_pre_release_is_open_boundary_states(self):
-        """[IN-4ad0a35f] pre_release_is_open handles duplicate, archived, and linked edge cases correctly."""
+        """[IN-4ad0a35f] pre_release_is_open handles duplicate, archived, in_progress, cancelled, and done cleanly."""
         self.make_iteration("1.1.2")
         kept = self.add("kept-1", "Kept item", "manual")
 
         dup = self.add("st-dup", "Duplicate blocker", "manual", "--blocks-release", "1.1.2")
-        self.ok("intake", "decide", dup["alias"], "--decision", "duplicate",
+        self.ok("work-item", "decide", dup["alias"], "--decision", "duplicate",
                 "--duplicate-of", kept["alias"], "--reason", "same", "--by", "alice")
 
         arch = self.add("st-arch", "Archived blocker", "manual", "--blocks-release", "1.1.2")
-        self.ok("intake", "archive", arch["alias"], "--by", "alice", "--reason", "obsolete")
+        self.ok("work-item", "archive", arch["alias"], "--by", "alice", "--reason", "obsolete")
 
-        # Linked with empty work_items (and no led_to links): must stay OPEN.
-        empty_linked = self.add("st-empty", "Empty linked blocker", "manual", "--blocks-release", "1.1.2")
-        self.data_cli("update", empty_linked["alias"], "--set", "status=linked", "--set", "work_items=[]")
+        in_prog = self.add("st-prog", "In-progress blocker", "manual", "--blocks-release", "1.1.2")
+        self.data_cli("update", in_prog["alias"], "--status", "in_progress")
 
-        # Linked with a cancelled work item: must stay OPEN.
-        cancelled_item = self.add("st-cancel", "Cancelled work blocker", "manual", "--blocks-release", "1.1.2")
-        self.ok("intake", "decide", cancelled_item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        sub_c = self.ok("intake", "start", cancelled_item["alias"], "--key", "sub-cancelled", "--by", "alice")
-        self.data_cli("update", sub_c["iteration"]["alias"], "--status", "cancelled")
+        cancelled_item = self.add("st-cancel", "Cancelled blocker", "manual", "--blocks-release", "1.1.2")
+        self.data_cli("update", cancelled_item["alias"], "--status", "cancelled")
 
-        # Linked with a missing (non-existent) work item ID: must stay OPEN.
-        missing_item = self.add("st-missing", "Missing work blocker", "manual", "--blocks-release", "1.1.2")
-        self.data_cli("update", missing_item["alias"], "--set", "status=linked",
-                      "--set", 'work_items=["nonexistent-wi-id"]')
+        done_item = self.add("st-done", "Done blocker", "manual", "--blocks-release", "1.1.2")
+        self.data_cli("update", done_item["alias"], "--status", "done")
 
         inspect = self.ok("gate", "pre-release", "1.1.2")
         by_alias = {i["alias"]: i for i in inspect["hard"]}
-        self.assertIs(by_alias[dup["alias"]]["open"], False)
-        self.assertIs(by_alias[arch["alias"]]["open"], False)
-        self.assertIs(by_alias[empty_linked["alias"]]["open"], True)
-        self.assertIs(by_alias[cancelled_item["alias"]]["open"], True)
-        self.assertIs(by_alias[missing_item["alias"]]["open"], True)
+        self.assertFalse(by_alias[dup["alias"]]["open"])
+        self.assertFalse(by_alias[arch["alias"]]["open"])
+        self.assertTrue(by_alias[in_prog["alias"]]["open"])
+        self.assertFalse(by_alias[cancelled_item["alias"]]["open"])
+        self.assertFalse(by_alias[done_item["alias"]]["open"])
         self.assertTrue(inspect["summary"]["release_blocked"])
-        self.assertEqual(
-            {i["alias"] for i in inspect["open_hard"]},
-            {empty_linked["alias"], cancelled_item["alias"], missing_item["alias"]},
-        )
+        self.assertEqual({i["alias"] for i in inspect["open_hard"]}, {in_prog["alias"]})
 
     def test_idempotent_relink_unlink_cleanup_and_add_validation_edge_cases(self):
         """[IN-4ad0a35f] Re-linking confirmed edge is idempotent; unlink clears stale metadata; add validates cleanly."""
@@ -1917,40 +1881,40 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         # Should-fix: --pre-release <non-iter> --pre-release-mode soft mentions warns_release (not blocks_release),
         # and auto mode mentions pre_release.
-        err_soft = self.fails("intake", "add", "--source", "manual", "--ref", "val-soft", "--title", "bad",
+        err_soft = self.fails("work-item", "add", "--source", "manual", "--ref", "val-soft", "--title", "bad",
                               "--pre-release", dec["alias"], "--pre-release-mode", "soft", code=2, error="usage")
         self.assertIn("warns_release", err_soft["message"])
         self.assertNotIn("blocks_release", err_soft["message"])
-        err_auto = self.fails("intake", "add", "--source", "manual", "--ref", "val-auto", "--title", "bad",
+        err_auto = self.fails("work-item", "add", "--source", "manual", "--ref", "val-auto", "--title", "bad",
                               "--pre-release", dec["alias"], code=2, error="usage")
         self.assertIn("pre_release", err_auto["message"])
         self.assertNotIn("blocks_release", err_auto["message"])
 
         # Add confirmed item; re-linking same edge must be completely idempotent (no rev bump, no extra history).
         item = self.add("idem-1", "Confirmed blocker", "manual", "--priority", "P1", "--blocks-release", "1.1.2")
-        before = self.ok("intake", "show", item["alias"])
-        relink = self.ok("intake", "link", item["alias"], "blocks_release", "1.1.2")
+        before = self.ok("work-item", "show", item["alias"])
+        relink = self.ok("work-item", "link", item["alias"], "blocks_release", "1.1.2")
         self.assertIs(relink["changed"], False)
         self.assertIs(relink["confirmed"], True)
-        after = self.ok("intake", "show", item["alias"])
+        after = self.ok("work-item", "show", item["alias"])
         self.assertEqual(after["rev"], before["rev"])
         self.assertEqual(len(after["history"]), len(before["history"]))
 
         # Should-fix: conflicting flags on an existing (source, ref) still exit 2 (usage) before _seen early return.
-        self.fails("intake", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup conflict",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup conflict",
                    "--blocks-release", "1.1.2", "--pre-release", "1.1.2", "--pre-release-mode", "soft",
                    code=2, error="usage")
-        self.fails("intake", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup auto conflict",
+        self.fails("work-item", "add", "--source", "manual", "--ref", "idem-1", "--title", "dup auto conflict",
                    "--priority", "P2", "--blocks-release", "1.1.2", "--pre-release", "1.1.2",
                    code=2, error="usage")
 
         # Unlink removes ALL pre_release_mode* metadata once no pre-release links remain (both show & list).
-        self.assertTrue(self.ok("intake", "unlink", item["alias"], "blocks_release", "1.1.2")["changed"])
-        cleaned = self.ok("intake", "show", item["alias"])
+        self.assertTrue(self.ok("work-item", "unlink", item["alias"], "blocks_release", "1.1.2")["changed"])
+        cleaned = self.ok("work-item", "show", item["alias"])
         for key in ("blocks_release", "warns_release", "pre_release_modes",
                     "pre_release_mode_source", "pre_release_mode_confirmed", "pre_release_mode_reason"):
             self.assertNotIn(key, cleaned)
-        listed = [r for r in self.ok("intake", "list") if r["alias"] == item["alias"]][0]
+        listed = [r for r in self.ok("work-item", "list") if r["alias"] == item["alias"]][0]
         for key in ("pre_release_modes", "pre_release_mode_source",
                     "pre_release_mode_confirmed", "pre_release_mode_reason"):
             self.assertNotIn(key, listed)
@@ -2000,21 +1964,21 @@ class PreReleaseGatesTests(DeliveryTestCase):
         ev_amb_rel = make_exc_evidence("dup-key", "released", "amb-rel.json")
         ev_amb_mrg = make_exc_evidence("dup-key", "merged", "amb-mrg.json")
         err_amb = self.fails("gate", "check", "--evidence", str(ev_amb_rel), code=1, error="ambiguous")
-        self.assertIn("--iteration", err_amb["message"])
+        self.assertIn("--work-item", err_amb["message"])
 
         rc_mrg, env_mrg, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_amb_mrg))
         self.assertEqual(rc_mrg, 0, env_mrg)
-        self.assertTrue(any("ambiguous" in w and "--iteration" in w for w in env_mrg["warnings"]),
+        self.assertTrue(any("ambiguous" in w and "--work-item" in w for w in env_mrg["warnings"]),
                         env_mrg["warnings"])
 
         # Disambiguating with --iteration enforces it1's hard blocker and passes it2 (no blockers).
-        err_it1 = self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", it1["alias"],
+        err_it1 = self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--work-item", it1["alias"],
                              code=1, error="gate")
         self.assertIn(blocker["alias"], err_it1["message"])
-        ok_it2 = self.ok("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", it2["alias"])
+        ok_it2 = self.ok("gate", "check", "--evidence", str(ev_amb_rel), "--work-item", it2["alias"])
         self.assertTrue(ok_it2["pass"])
         # Invalid --iteration flags fail cleanly with usage (exit 2).
-        self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration", dec["alias"], code=2, error="usage")
+        self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--work-item", dec["alias"], code=2, error="usage")
         self.fails("gate", "check", "--evidence", str(ev_amb_rel), "--iteration=-bad", code=2, error="usage")
 
         # 3. Non-string and leading-dash requirement_id never crash with TypeError or DataError("usage").
@@ -2024,7 +1988,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
             ev_bad_mrg = make_exc_evidence(bad_rid, "merged", f"bad-mrg-{idx}.json")
             rc_bm, env_bm, _ = self.run_cli_full("gate", "check", "--evidence", str(ev_bad_mrg))
             self.assertEqual(rc_bm, 0, env_bm)
-            self.assertTrue(any("invalid" in w and "--iteration" in w for w in env_bm["warnings"]),
+            self.assertTrue(any("invalid" in w and "--work-item" in w for w in env_bm["warnings"]),
                             env_bm["warnings"])
 
         # 4. check_gate.py enforces the same pre-release gate and never bypasses blocks_release.
@@ -2039,7 +2003,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertIn(blocker["alias"], proc_blk.stdout)
 
         proc_pass = subprocess.run(
-            [sys.executable, "-B", str(checker), "--evidence", str(ev_amb_rel), "--iteration", it2["alias"]],
+            [sys.executable, "-B", str(checker), "--evidence", str(ev_amb_rel), "--work-item", it2["alias"]],
             cwd=self.repo, env=self.env, capture_output=True, text=True,
         )
         self.assertEqual(proc_pass.returncode, 0, proc_pass.stdout + proc_pass.stderr)
@@ -2061,21 +2025,21 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         # Unprioritized chore normally defaults to soft, but rule assigns P1 -> auto classifies as hard!
         res_hard = self.ok(
-            "intake", "--rules", str(rules_file), "add",
+            "work-item", "--rules", str(rules_file), "add",
             "--source", "manual", "--ref", "rule-p1", "--title", "Pre-release chore promoted to P1",
-            "--requester", "alice", "--kind", "chore", "--pre-release", "1.1.2",
+            "--requester", "alice", "--type", "chore", "--pre-release", "1.1.2",
         )
         self.assertEqual(res_hard["rule"], "urgent-chore")
-        self.assertEqual(res_hard["status"], "accepted")
+        self.assertEqual(res_hard["status"], "ready")
         self.assertEqual(res_hard["pre_release_confirm"]["mode"], "hard")
         self.assertEqual(res_hard["pre_release_confirm"]["rel"], "blocks_release")
         self.assertEqual([r["id"] for r in res_hard["blocks_release"]], [it["id"]])
 
         # Unprioritized feature with rule assigning P3 -> auto classifies as soft!
         res_soft = self.ok(
-            "intake", "--rules", str(rules_file), "add",
+            "work-item", "--rules", str(rules_file), "add",
             "--source", "manual", "--ref", "rule-p3", "--title", "Low priority reminder",
-            "--requester", "alice", "--kind", "feature", "--pre-release", "1.1.2",
+            "--requester", "alice", "--type", "feature", "--pre-release", "1.1.2",
         )
         self.assertEqual(res_soft["rule"], "low-feature")
         self.assertEqual(res_soft["pre_release_confirm"]["mode"], "soft")
@@ -2086,11 +2050,11 @@ class PreReleaseGatesTests(DeliveryTestCase):
         """[IN-4ad0a35f] check_gate.py emits warnings on stderr so stdout stays a single verdict line."""
         it = self.make_iteration("1.1.2")
         hard = self.ok(
-            "intake", "add", "--source", "manual", "--ref", "cg-hard",
+            "work-item", "add", "--source", "manual", "--ref", "cg-hard",
             "--title", "Unconfirmed hard blocker", "--priority", "P1", "--pre-release", "1.1.2",
         )
         soft = self.ok(
-            "intake", "add", "--source", "manual", "--ref", "cg-soft",
+            "work-item", "add", "--source", "manual", "--ref", "cg-soft",
             "--title", "Soft reminder", "--warns-release", "1.1.2",
         )
         passed = lambda **kw: {"status": "passed", "evidence": "ok", **kw}
@@ -2183,7 +2147,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertTrue(proc_implicit.stdout.strip().startswith("PASS released"), proc_implicit.stdout)
 
         proc_explicit = subprocess.run(
-            [sys.executable, "-B", str(checker), "--evidence", str(ev), "--iteration", "1.1.2"],
+            [sys.executable, "-B", str(checker), "--evidence", str(ev), "--work-item", "1.1.2"],
             cwd=bare_repo, env=env_no_db, capture_output=True, text=True,
         )
         self.assertEqual(proc_explicit.returncode, 1, proc_explicit.stdout + proc_explicit.stderr)
@@ -2197,7 +2161,7 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
     def _intake_mod():
         if str(DELIVERY.parent) not in sys.path:
             sys.path.insert(0, str(DELIVERY.parent))
-        import intake as intake_mod  # noqa: PLC0415
+        import work_items as intake_mod  # noqa: PLC0415
         return intake_mod
 
     def test_load_rules_trusted_requesters_inline_file_merge_and_errors(self):
@@ -2265,20 +2229,20 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         # Invalid inline trusted_requesters.
         for bad_inline in ("bob", [123], [""], ["   "], None):
             write_json(p_inline, {"schema_version": 1, "trusted_requesters": bad_inline, "rules": []})
-            with self.assertRaises(intake_mod.IntakeError):
+            with self.assertRaises(intake_mod.WorkItemError):
                 intake_mod.load_rules(p_inline)
 
         # Invalid trusted_requesters_file cases: missing, bad JSON, non-object, symlink, schema_version, requesters.
         p_bad = rules_dir / "bad.json"
         for bad_ref in ("missing.json", "", "   ", 123, None):
             write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": bad_ref, "rules": []})
-            with self.assertRaises(intake_mod.IntakeError):
+            with self.assertRaises(intake_mod.WorkItemError):
                 intake_mod.load_rules(p_bad)
 
         bad_wl = rules_dir / "bad-wl.json"
         write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "bad-wl.json", "rules": []})
         bad_wl.write_text("{broken json", encoding="utf-8")
-        with self.assertRaises(intake_mod.IntakeError):
+        with self.assertRaises(intake_mod.WorkItemError):
             intake_mod.load_rules(p_bad)
 
         for payload in (["alice"], None, {"schema_version": 2, "requesters": []},
@@ -2291,19 +2255,19 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
                         {"schema_version": 1, "requesters": [""]},
                         {"schema_version": 1, "requesters": ["   "]}):
             write_json(bad_wl, payload)
-            with self.assertRaises(intake_mod.IntakeError):
+            with self.assertRaises(intake_mod.WorkItemError):
                 intake_mod.load_rules(p_bad)
 
         # Reject float schema_version 1.0 on intake-rules.json as well.
         write_json(p_bad, {"schema_version": 1.0, "rules": []})
-        with self.assertRaises(intake_mod.IntakeError):
+        with self.assertRaises(intake_mod.WorkItemError):
             intake_mod.load_rules(p_bad)
 
         # Direct symlink target, symlinked intermediate dir, and non-regular directory target.
         sym_wl = rules_dir / "sym-wl.json"
         sym_wl.symlink_to(rel_wl)
         write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "sym-wl.json", "rules": []})
-        with self.assertRaises(intake_mod.IntakeError):
+        with self.assertRaises(intake_mod.WorkItemError):
             intake_mod.load_rules(p_bad)
 
         real_dir = rules_dir / "real-dir"
@@ -2312,11 +2276,11 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         sym_dir = rules_dir / "sym-dir"
         sym_dir.symlink_to(real_dir)
         write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "sym-dir/wl.json", "rules": []})
-        with self.assertRaises(intake_mod.IntakeError):
+        with self.assertRaises(intake_mod.WorkItemError):
             intake_mod.load_rules(p_bad)
 
         write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "real-dir", "rules": []})
-        with self.assertRaises(intake_mod.IntakeError) as ctx:
+        with self.assertRaises(intake_mod.WorkItemError) as ctx:
             intake_mod.load_rules(p_bad)
         self.assertIn("regular file", str(ctx.exception))
 
@@ -2353,24 +2317,24 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
                  "then": {"auto_start": True}},
             ],
         }
-        feat = {"status": "new", "kind": "feature", "requester": "bob", "history": []}
+        feat = {"status": "intake", "type": "feature", "requester": "bob", "history": []}
         self.assertEqual(intake_mod.apply_rules(feat, rules_mem, at="2026-12-23T00:00:00Z"), "trusted-any")
-        self.assertEqual((feat["status"], feat["priority"], feat["auto_start"]), ("accepted", "P2", True))
+        self.assertEqual((feat["status"], feat["priority"], feat["auto_start"]), ("ready", "P2", True))
 
-        bug = {"status": "new", "kind": "bug", "requester": "alice", "history": []}
+        bug = {"status": "intake", "type": "bug", "requester": "alice", "history": []}
         self.assertIsNone(intake_mod.apply_rules(bug, rules_mem, at="2026-12-23T00:00:00Z"))
-        self.assertEqual(bug["status"], "new")
+        self.assertEqual(bug["status"], "intake")
         self.assertEqual(bug["rule_match"], {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
 
-        stranger = {"status": "new", "kind": "feature", "requester": "eve", "history": []}
+        stranger = {"status": "intake", "type": "feature", "requester": "eve", "history": []}
         self.assertIsNone(intake_mod.apply_rules(stranger, rules_mem, at="2026-12-23T00:00:00Z"))
-        self.assertEqual(stranger["status"], "new")
+        self.assertEqual(stranger["status"], "intake")
         self.assertNotIn("rule_match", stranger)
 
         empty_rules = {**rules_mem, "trusted_requesters": []}
-        nobody = {"status": "new", "kind": "feature", "requester": "bob", "history": []}
+        nobody = {"status": "intake", "type": "feature", "requester": "bob", "history": []}
         self.assertIsNone(intake_mod.apply_rules(nobody, empty_rules, at="2026-12-23T00:00:00Z"))
-        self.assertEqual(nobody["status"], "new")
+        self.assertEqual(nobody["status"], "intake")
 
     def test_apply_rules_cli_persists_bug_rule_match_and_accepts_across_sources(self):
         # Start without bob/carol in whitelist: items stay new without rule_match.
@@ -2386,13 +2350,13 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         }
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", base_rules)
 
-        b_bug = self.add("w1", "bot bug", "bot", "--requester", "bob", "--kind", "bug")
-        g_feat = self.add("w2", "gitlab feat", "gitlab", "--requester", "bob", "--kind", "feature")
-        c_imp = self.add("w3", "chat imp", "chat", "--requester", "carol", "--kind", "improvement")
-        t_chore = self.add("w4", "tapd chore", "tapd", "--requester", "carol", "--kind", "chore")
-        other = self.add("w5", "stranger feat", "chat", "--requester", "mallory", "--kind", "feature")
+        b_bug = self.add("w1", "bot bug", "bot", "--requester", "bob", "--type", "bug")
+        g_feat = self.add("w2", "gitlab feat", "gitlab", "--requester", "bob", "--type", "feature")
+        c_imp = self.add("w3", "chat imp", "chat", "--requester", "carol", "--type", "improvement")
+        t_chore = self.add("w4", "tapd chore", "tapd", "--requester", "carol", "--type", "chore")
+        other = self.add("w5", "stranger feat", "chat", "--requester", "mallory", "--type", "feature")
         for x in (b_bug, g_feat, c_imp, t_chore, other):
-            self.assertEqual(x["status"], "new")
+            self.assertEqual(x["status"], "intake")
             self.assertNotIn("rule_match", x)
 
         # Update whitelist via external file + inline and run `intake apply-rules`.
@@ -2404,24 +2368,24 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
             "trusted_requesters_file": "trusted-requesters.json",
         })
 
-        changed = self.ok("intake", "apply-rules")
+        changed = self.ok("work-item", "apply-rules")
         by_id = {c["id"]: c for c in changed}
         self.assertEqual(set(by_id), {b_bug["id"], g_feat["id"], c_imp["id"], t_chore["id"]})
-        self.assertEqual(by_id[b_bug["id"]]["status"], "new")
+        self.assertEqual(by_id[b_bug["id"]]["status"], "intake")
         self.assertIsNone(by_id[b_bug["id"]]["rule"])
         self.assertEqual(by_id[b_bug["id"]]["rule_match"],
                          {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
         for fid in (g_feat["id"], c_imp["id"], t_chore["id"]):
-            self.assertEqual((by_id[fid]["status"], by_id[fid]["rule"]), ("accepted", "trusted-any"))
-            self.assertTrue(self.ok("intake", "show", fid)["auto_start"])
+            self.assertEqual((by_id[fid]["status"], by_id[fid]["rule"]), ("ready", "trusted-any"))
+            self.assertTrue(self.ok("work-item", "show", fid)["auto_start"])
 
         # Verify rule_match was actually persisted on the new bug and second apply-rules is a no-op.
-        persisted_bug = self.ok("intake", "show", b_bug["alias"])
-        self.assertEqual(persisted_bug["status"], "new")
+        persisted_bug = self.ok("work-item", "show", b_bug["alias"])
+        self.assertEqual(persisted_bug["status"], "intake")
         self.assertEqual(persisted_bug["rule_match"],
                          {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
-        self.assertEqual(self.ok("intake", "show", other["alias"])["status"], "new")
-        self.assertEqual(self.ok("intake", "apply-rules"), [])
+        self.assertEqual(self.ok("work-item", "show", other["alias"])["status"], "intake")
+        self.assertEqual(self.ok("work-item", "apply-rules"), [])
 
         # Updating rules to match a different rule/priority updates and persists rule_match on the existing new bug.
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", {
@@ -2433,15 +2397,15 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
                  "then": {"priority": "P0", "auto_start": False}},
             ],
         })
-        updated = self.ok("intake", "apply-rules")
+        updated = self.ok("work-item", "apply-rules")
         self.assertEqual([(u["id"], u["rule_match"]) for u in updated],
                          [(b_bug["id"], {"rule": "trusted-bug-p0", "priority": "P0", "auto_start": False})])
-        self.assertEqual(self.ok("intake", "show", b_bug["alias"])["rule_match"],
+        self.assertEqual(self.ok("work-item", "show", b_bug["alias"])["rule_match"],
                          {"rule": "trusted-bug-p0", "priority": "P0", "auto_start": False})
 
         # Repro later auto-accepts the bug using the updated persisted match.
-        reproed = self.ok("intake", "repro", b_bug["alias"], "--evidence", "repro.sh", "--by", "agent")
-        self.assertEqual(reproed["status"], "accepted")
+        reproed = self.ok("work-item", "repro", b_bug["alias"], "--evidence", "repro.sh", "--by", "agent")
+        self.assertEqual(reproed["status"], "ready")
         self.assertEqual(reproed["rule"], "trusted-bug-p0")
 
 

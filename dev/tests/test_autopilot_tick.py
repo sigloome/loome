@@ -142,7 +142,7 @@ class Base(unittest.TestCase):
             git("commit", "-q", "-m", f"c{n}", cwd=path)
         sa = fields.pop("start_args", {})
         sa.setdefault("autopilot", {}).update(item={"id": item, "alias": "IN-1"}, base=base, repo=str(repo))
-        self.mk(run_id, status, intake_ref=item, worktree=str(path), branch=branch, start_args=sa, **fields)
+        self.mk(run_id, status, work_item_ref=item, worktree=str(path), branch=branch, start_args=sa, **fields)
         return path
 
     def waiting_row(self, run_id="r1", **fields):
@@ -521,7 +521,7 @@ class DefaultsTests(Base):
 
 class StartTests(Base):
     def items(self, n=2):
-        return [{"id": f"i{k}", "alias": f"IN-{k}", "title": f"t{k}", "kind": "feature", "summary": None,
+        return [{"id": f"i{k}", "alias": f"WI-{k}", "title": f"t{k}", "type": "feature", "summary": None,
                  "repos": ["r"]} for k in range(1, n + 1)]
 
     def start_hook(self, item_id, key):
@@ -577,13 +577,13 @@ class StartTests(Base):
         self.assertEqual(args[args.index("--kind") + 1], "feature")
         cwd = Path(args[args.index("--cwd") + 1])
         self.assertTrue(cwd.is_dir())
-        self.assertEqual(self.started_items, [("i1", "IN-1")])
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
         self.assertIn("implement", Path(args[args.index("--prompt-file") + 1]).read_text())
         self.assertIn("not pushed", Path(args[args.index("--prompt-file") + 1]).read_text())
         rows = self.store().list_runs(kind="background")
-        self.assertEqual([(r["status"], r["intake_ref"], r["branch"]) for r in rows],
-                         [("running", "i1", "autopilot/IN-1")])
-        self.assertEqual(out["t2_exceptions"], [{"what": "intake start", "item": "i1"}])
+        self.assertEqual([(r["status"], r["work_item_ref"], r["branch"]) for r in rows],
+                         [("running", "i1", "autopilot/WI-1")])
+        self.assertEqual(out["t2_exceptions"], [{"what": "work-item start", "item": "i1"}])
         self.assertIn("t2_exception", (self.sr / "autopilot" / "tick.log").read_text())
         self.tick(**kw)
         self.assertEqual(len(self.launched), 1)
@@ -593,8 +593,8 @@ class StartTests(Base):
         """[AP-TICK.AC10] an item with an unresolvable repo (1 or multi) is skipped, the next one starts."""
         repo = self.make_repo()
         items = [
-            {"id": "i0", "alias": "IN-0", "title": "x", "kind": "feature", "repos": ["missing"]},
-            {"id": "i0b", "alias": "IN-0b", "title": "y", "kind": "feature", "repos": ["repo", "missing"]},
+            {"id": "i0", "alias": "WI-0", "title": "x", "type": "feature", "repos": ["missing"]},
+            {"id": "i0b", "alias": "WI-0b", "title": "y", "type": "feature", "repos": ["repo", "missing"]},
             *self.items(1),
         ]
         out = self.tick(
@@ -606,7 +606,7 @@ class StartTests(Base):
             out["skipped"],
             [{"item": "i0", "reason": "repo_not_resolvable"}, {"item": "i0b", "reason": "repo_not_resolvable"}],
         )
-        self.assertEqual(self.started_items, [("i1", "IN-1")])
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
 
     def test_queued_launch_keeps_pin_and_review_constraint(self):
         """[IT-5c37d79f] Queueing behind a busy slot must not change routing."""
@@ -660,7 +660,7 @@ class StartTests(Base):
         self.assertEqual(remotes.strip(), "")
         head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         self.assertEqual(row["start_args"]["autopilot"]["base"], head)
-        self.assertEqual(autopilot._git_branch(str(wt)), "autopilot/IN-1")
+        self.assertEqual(autopilot._git_branch(str(wt)), "autopilot/WI-1")
         nonce = row["start_args"]["autopilot"]["nonce"]
         self.assertEqual(self.launched[0][0][self.launched[0][0].index("--nonce") + 1], nonce)
         self.assertIsNone(row["pid"])
@@ -846,7 +846,7 @@ class FinishedTests(Base):
         """[AP-TICK.AC15] no hook at all: H4, H6 and the denial gate name the run id, not "<id>"."""
         self.item_row("r1", "ready", item=self.LONG_ID, branch="autopilot/a")
         self.item_row("r2", "ready", commits=0, item=self.LONG_ID, branch="autopilot/b")
-        self.mk("r3", "ready", intake_ref=self.LONG_ID,
+        self.mk("r3", "ready", work_item_ref=self.LONG_ID,
                 start_args={"denials": [{"tool": "Bash", "source": "user", "command_prefix": "rm"}]})
         self.tick()
         self.assertEqual([i["title"] for i in self.open_items("H4")], ["Branch ready for r1"])
@@ -855,7 +855,7 @@ class FinishedTests(Base):
 
     def test_ap_tick_denial_gate_title_names_the_intake_number(self):
         """[AP-TICK.AC16] the denial gate title shows the intake number when the lookup works."""
-        self.mk("r1", "ready", intake_ref=self.LONG_ID,
+        self.mk("r1", "ready", work_item_ref=self.LONG_ID,
                 start_args={"denials": [{"tool": "Bash", "source": "user", "command_prefix": "rm"}]})
         self.tick(intake_label=lambda _i: "IN-7cd05fe4")
         self.assertEqual([i["title"] for i in self.open_items("GATE")], ["Run IN-7cd05fe4: 1 denied request(s)"])
@@ -1038,7 +1038,7 @@ class FinishedTests(Base):
         denials = [{"tool": "Bash", "source": "user", "command_prefix": "rm"},
                    {"tool": "Read", "source": "policy", "path_class": "home"},
                    {"tool": "Glob", "source": "policy", "class": "SKIP"}]
-        self.mk("r1", "ready", intake_ref="i1", start_args={"denials": denials})
+        self.mk("r1", "ready", work_item_ref="i1", start_args={"denials": denials})
         out = self.tick()
         gate = self.open_items("GATE")
         self.assertEqual(len(gate), 1)
@@ -1218,7 +1218,7 @@ class ReproTests(Base):
         git("init", "-q", "-b", f"autopilot/repro-{run_id}", cwd=path)
         if result is not None:
             (path / autopilot.REPRO_RESULT).write_text(json.dumps(result), encoding="utf-8")
-        self.mk(run_id, status, intake_ref="b1", worktree=str(path), branch=f"autopilot/repro-{run_id}",
+        self.mk(run_id, status, work_item_ref="b1", worktree=str(path), branch=f"autopilot/repro-{run_id}",
                 start_args={**fields.pop("start_args", {}), "autopilot": {
                     "repro": {"id": "b1", "alias": "IN-1", "title": "login broken"}, **(ap or {})}},
                 **fields)
@@ -1229,7 +1229,7 @@ class ReproTests(Base):
         repo = self.make_repo()
         self.tick(**self.kw(repo))
         row, = self.store().list_runs(kind="background")
-        self.assertEqual(row["intake_ref"], "b1")
+        self.assertEqual(row["work_item_ref"], "b1")
         args = self.launched[0][0]
         self.assertEqual(args[args.index("--task-type") + 1], "repro")
         self.assertIn("--write", args)
@@ -1272,7 +1272,7 @@ class ReproTests(Base):
         ready = [{"id": "i1", "alias": "IN-9", "title": "t", "kind": "feature", "summary": None, "repos": ["r"]}]
         self.tick(**self.kw(repo, ready=ready))
         self.assertEqual(self.started_items, [("i1", "IN-9")])
-        self.assertEqual([r["intake_ref"] for r in self.store().list_runs(kind="background")], ["i1"])
+        self.assertEqual([r["work_item_ref"] for r in self.store().list_runs(kind="background")], ["i1"])
 
     def test_ap_tick_ac35_reproduced_result_records_the_repro_once_and_removes_the_clone(self):
         """[AP-TICK.AC35] a ready repro run whose result says reproduced is recorded once; no H4, no item."""
@@ -1447,7 +1447,7 @@ def tree_hash(root: Path) -> dict:
 class StatusTests(Base):
     def test_ap_tick_ac12_status_writes_nothing(self):
         """[AP-TICK.AC12] status leaves the state directory exactly as it was."""
-        self.mk("r1", "ready", intake_ref="i1", branch="b", start_args={})
+        self.mk("r1", "ready", work_item_ref="i1", branch="b", start_args={})
         self.mk("r2", "waiting", wait_reason="human")
         hitl.open_item(self.sr, hitl_type="clarification", title="which?", choices=["A", "B"],
                        origin={"kind": "run", "mode": "question", "run_id": "r2"})
@@ -1588,19 +1588,19 @@ class HooksTests(DeliveryTestCase):
         return delivery.autopilot_hooks(types.SimpleNamespace(config=None, db=None))
 
     def test_ap_tick_ac29_ready_start_and_resolve_repo_closures(self):
-        """[AP-TICK.AC29] only accepted auto-start items are ready; repos resolve to a sibling checkout; start works."""
-        ok = self.add("m5", "login broken", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc")
-        self.ok("intake", "repro", ok["alias"], "--evidence", "x", "--by", "agent")
+        """[AP-TICK.AC29] only ready auto-start items are ready; repos resolve to a sibling checkout; start works."""
+        ok = self.add("m5", "login broken", "chat", "--requester", "alice", "--type", "bug", "--repo", "svc")
+        self.ok("work-item", "repro", ok["alias"], "--evidence", "x", "--by", "agent")
         self.add("m6", "not accepted yet", "chat", "--repo", "svc")
         hooks = self.hooks()
         ready = hooks["intake_ready"]()
-        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in ready], [(ok["alias"], ["svc"], "bug")])
+        self.assertEqual([(i["alias"], i["repos"], i["type"]) for i in ready], [(ok["alias"], ["svc"], "bug")])
         self.assertIsNone(hooks["resolve_repo"]("svc"))
         sibling = self.repo.parent / "svc"
         sibling.mkdir()
         self.assertEqual(hooks["resolve_repo"]("svc"), sibling.resolve())
         hooks["intake_start"](ready[0]["id"], "k1")
-        self.assertEqual(self.ok("intake", "show", ok["alias"])["status"], "linked")
+        self.assertEqual(self.ok("work-item", "show", ok["alias"])["status"], "in_progress")
 
     def test_ap_tick_self_apply_hook_is_wired_to_the_loome_check(self):
         """[SELF-APPLY.AC8] the CLI tick applies through `self_apply.for_tick`, which skips other repositories."""
@@ -1627,37 +1627,37 @@ class HooksTests(DeliveryTestCase):
         """[AP-TICK.AC29] the label hook names an item by its number (alias when it has none); unknown ids give None."""
         item = self.add("m11", "label me", "chat", "--requester", "alice", "--repo", "svc")
         label = self.hooks()["intake_label"]
-        shown = self.ok("intake", "show", item["alias"])
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual(label(shown["id"]), item["alias"])  # no number yet: the alias
-        self.data_cli("update", shown["id"], "--set", 'legacy=["IN-7cd05fe4"]')
-        self.assertEqual(label(shown["id"]), "IN-7cd05fe4")  # a numbered item: its known number
-        self.assertIsNone(label("in-00000000-0000-0000-0000-000000000000"))
+        self.data_cli("update", shown["id"], "--set", 'legacy=["WI-7cd05fe4"]')
+        self.assertEqual(label(shown["id"]), "WI-7cd05fe4")  # a numbered item: its known number
+        self.assertIsNone(label("wi-00000000-0000-0000-0000-000000000000"))
 
     def test_ap_tick_ac34_repro_pending_and_record_closures(self):
-        """[AP-TICK.AC34] only new bugs a rule will auto-start once reproduced are pending; recording one starts the rule."""
-        bug = self.add("m7", "export crashes", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc")
-        self.add("m8", "member bug", "chat", "--requester", "bob", "--kind", "bug", "--repo", "svc")
-        self.add("m9", "owner feature", "chat", "--requester", "alice", "--kind", "feature", "--repo", "svc")
-        self.add("m10", "telemetry bug", "chat", "--requester", "alice", "--kind", "bug", "--repo", "svc",
+        """[AP-TICK.AC34] only intake bugs a rule will auto-start once reproduced are pending; recording one starts the rule."""
+        bug = self.add("m7", "export crashes", "chat", "--requester", "alice", "--type", "bug", "--repo", "svc")
+        self.add("m8", "member bug", "chat", "--requester", "bob", "--type", "bug", "--repo", "svc")
+        self.add("m9", "owner feature", "chat", "--requester", "alice", "--type", "feature", "--repo", "svc")
+        self.add("m10", "telemetry bug", "chat", "--requester", "alice", "--type", "bug", "--repo", "svc",
                  "--bucket", "telemetry")
         hooks = self.hooks()
         pending = hooks["intake_repro_pending"]()
-        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
+        self.assertEqual([(i["alias"], i["repos"], i["type"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
         hooks["intake_repro"](pending[0]["id"], {"outcome": "reproduced", "run_id": "run-1",
                                                  "evidence": "failing test tests/test_export.py"})
-        item = self.ok("intake", "show", bug["alias"])
-        self.assertEqual((item["status"], item["auto_start"], item["repro"]["by"]), ("accepted", True, "autopilot"))
+        item = self.ok("work-item", "show", bug["alias"])
+        self.assertEqual((item["status"], item["auto_start"], item["repro"]["by"]), ("ready", True, "autopilot"))
         self.assertEqual(hooks["intake_repro_pending"](), [])
 
     def test_ap_tick_ac34_a_bug_whose_question_would_go_out_is_pending_without_a_rule(self):
         """[AP-TICK.AC34] D-52037868: no rule match and no requester, but processed: reproduced before it is asked."""
-        bug = self.add("m20", "stats time out", "manual", "--kind", "bug", "--repo", "svc")
+        bug = self.add("m20", "stats time out", "manual", "--type", "bug", "--repo", "svc")
         hooks = self.hooks()
         self.assertEqual(hooks["intake_repro_pending"](), [])  # not processed yet: nothing would be asked
         prep = self.tmp / "prep.json"
         prep.write_text(json.dumps({"type": "bug", "summary": "s", "digest": {"decision": "accept", "priority": "P2",
                                                                               "reason": "r"}}))
-        self.ok("intake", "prep-record", bug["alias"], "--data", f"@{prep}", "--by", "agent")
+        self.ok("work-item", "prep-record", bug["alias"], "--data", f"@{prep}", "--by", "agent")
         one, = hooks["intake_repro_pending"]()
         self.assertEqual((one["alias"], one["released"]), (bug["alias"], []))
         res = hooks["intake_repro"](one["id"], {"outcome": "not_reproduced", "run_id": "run-1", "evidence": "passes",
@@ -1665,55 +1665,55 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(res["status"], "declined")
         self.assertEqual(hooks["intake_repro_pending"](), [])
         # Reopened with new information it waits again at once, before it is processed again.
-        self.ok("intake", "edit", bug["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        self.ok("work-item", "edit", bug["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
         one, = hooks["intake_repro_pending"]()
         self.assertEqual(one["released"], ["run-1"])
         self.assertIn("300 classes", one["summary"])
 
     def test_ap_tick_queue_repro_colleague_bug_repro_pending_and_auto_accept(self):
         """[D-b769cb82] colleague-submitted bug confirmed with --queue-repro enters repro_pending and auto-accepts."""
-        bug = self.add("qr-tick-1", "colleague crash", "chat", "--requester", "bob", "--kind", "bug", "--repo", "svc")
+        bug = self.add("qr-tick-1", "colleague crash", "chat", "--requester", "bob", "--type", "bug", "--repo", "svc")
         hooks = self.hooks()
         self.assertEqual(hooks["intake_repro_pending"](), [])
 
-        queued = self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
+        queued = self.ok("work-item", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
                          "--priority", "P1", "--auto-start", "--queue-repro")
         self.assertTrue(queued["queued_for_repro"])
         pending = hooks["intake_repro_pending"]()
-        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
+        self.assertEqual([(i["alias"], i["repos"], i["type"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
 
         res = hooks["intake_repro"](pending[0]["id"], {
             "outcome": "reproduced", "run_id": "run-qr-1", "evidence": "tests/test_colleague.py fails",
         })
-        self.assertEqual(res["status"], "accepted")
-        item = self.ok("intake", "show", bug["alias"])
+        self.assertEqual(res["status"], "ready")
+        item = self.ok("work-item", "show", bug["alias"])
         self.assertEqual((item["status"], item["priority"], item["auto_start"], item["repro"]["by"]),
-                         ("accepted", "P1", True, "autopilot"))
+                         ("ready", "P1", True, "autopilot"))
         self.assertNotIn("rule_match", item)
-        accepted_entry = [h for h in item["history"] if h.get("state") == "accepted"][-1]
+        accepted_entry = [h for h in item["history"] if h.get("state") == "ready"][-1]
         self.assertEqual(accepted_entry["by"], "alice")
         self.assertEqual(hooks["intake_repro_pending"](), [])
 
         # Deferred/needs_info bug with an earlier failed repro_attempt reopens, preserves repro_attempt, and does NOT enter repro_pending without edit --review --note.
-        ni = self.add("qr-tick-2", "deferred colleague bug", "chat", "--requester", "bob", "--kind", "bug",
+        ni = self.add("qr-tick-2", "deferred colleague bug", "chat", "--requester", "bob", "--type", "bug",
                       "--repo", "svc")
-        self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
         hooks["intake_repro"](ni["id"], {"outcome": "blocked", "run_id": "run-qr-old", "needs": "sample"})
         self.assertEqual(hooks["intake_repro_pending"](), [])
-        self.ok("intake", "decide", ni["alias"], "--decision", "accept", "--by", "alice",
+        self.ok("work-item", "decide", ni["alias"], "--decision", "accept", "--by", "alice",
                 "--priority", "P0", "--queue-repro")
         self.assertEqual(hooks["intake_repro_pending"](), [])
-        ni_item = self.ok("intake", "show", ni["alias"])
-        self.assertEqual(ni_item["status"], "new")
+        ni_item = self.ok("work-item", "show", ni["alias"])
+        self.assertEqual(ni_item["status"], "intake")
         self.assertEqual(ni_item["repro_attempt"]["run_id"], "run-qr-old")
         self.assertNotIn("repro_released", ni_item)
 
         # Fresh needs_info bug confirmed with --queue-repro (no --auto-start) enters repro_pending,
         # and repro_result(not_reproduced) with basis declines with cannot_reproduce.
-        ni2 = self.add("qr-tick-2b", "needs_info colleague bug", "chat", "--requester", "bob", "--kind", "bug",
+        ni2 = self.add("qr-tick-2b", "needs_info colleague bug", "chat", "--requester", "bob", "--type", "bug",
                        "--repo", "svc")
-        self.ok("intake", "decide", ni2["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
-        self.ok("intake", "decide", ni2["alias"], "--decision", "accept", "--by", "alice",
+        self.ok("work-item", "decide", ni2["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", ni2["alias"], "--decision", "accept", "--by", "alice",
                 "--priority", "P0", "--queue-repro")
         pending2 = hooks["intake_repro_pending"]()
         self.assertEqual([i["alias"] for i in pending2], [ni2["alias"]])
@@ -1722,12 +1722,12 @@ class HooksTests(DeliveryTestCase):
             "basis": pending2[0]["basis"],
         })
         self.assertEqual(dec["status"], "declined")
-        self.assertEqual(self.ok("intake", "show", ni2["alias"])["reason_code"], "cannot_reproduce")
+        self.assertEqual(self.ok("work-item", "show", ni2["alias"])["reason_code"], "cannot_reproduce")
 
         # telemetry bug confirmed with --queue-repro is promoted to work and picked up by repro_pending.
-        tel = self.add("qr-tick-tel", "tel bug", "telemetry", "--kind", "bug", "--repo", "svc")
+        tel = self.add("qr-tick-tel", "tel bug", "telemetry", "--type", "bug", "--repo", "svc")
         self.assertEqual(hooks["intake_repro_pending"](), [])
-        self.ok("intake", "decide", tel["alias"], "--decision", "accept", "--by", "alice",
+        self.ok("work-item", "decide", tel["alias"], "--decision", "accept", "--by", "alice",
                 "--priority", "P1", "--queue-repro")
         pending3 = hooks["intake_repro_pending"]()
         self.assertEqual([i["alias"] for i in pending3], [tel["alias"]])
@@ -2076,7 +2076,7 @@ class MultiAndZeroRepoTests(Base):
                 git("add", ".", cwd=clone)
                 git("commit", "-q", "-m", f"commit {idx}-{n}", cwd=clone)
             entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone), "base": base, "branch": branch})
-        self.mk(run_id, "ready", intake_ref="im1", worktree=str(cwd), branch=branch,
+        self.mk(run_id, "ready", work_item_ref="im1", worktree=str(cwd), branch=branch,
                 start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
                             "autopilot": {"item": {"id": "im1", "alias": "IN-M"}, "repos": entries}})
         return cwd, entries
@@ -2304,7 +2304,7 @@ class MultiAndZeroRepoTests(Base):
             intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new"},
             project_root=plain,
         )
-        row0 = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "b0")
+        row0 = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "b0")
         ws0 = Path(row0["worktree"])
         self.assertTrue(ws0.name.startswith("ws-repro-IN-B0-"))
         self.assertIsNone(row0["branch"])
@@ -2409,7 +2409,7 @@ class MultiAndZeroRepoTests(Base):
                 intake_start=lambda iid, key: self.started_items.append((iid, key)),
                 resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
             )
-        row_s = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "s1")
+        row_s = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "s1")
         clone_s = Path(row_s["worktree"])
         mcp_s = json.loads((clone_s / ".mcp.json").read_text(encoding="utf-8"))
         # Person connector `gitlab` overrides project `gitlab`; `tapd` comes from project.
@@ -2444,7 +2444,7 @@ class MultiAndZeroRepoTests(Base):
                 intake_start=lambda iid, key: self.started_items.append((iid, key)),
                 resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
             )
-        row_m = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "m1")
+        row_m = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "m1")
         wrap_m = Path(row_m["worktree"])
         mcp_wrap = json.loads((wrap_m / ".mcp.json").read_text(encoding="utf-8"))
         self.assertEqual(set(mcp_wrap["mcpServers"]), {"gitlab", "tapd", "figma"})
@@ -2472,7 +2472,7 @@ class MultiAndZeroRepoTests(Base):
             intake_start=lambda iid, key: self.started_items.append((iid, key)),
             resolve_repo=lambda n: {"proj-a": repo_a}.get(n),
         )
-        row_sbx = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "sbx1")
+        row_sbx = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "sbx1")
         self.assertTrue(row_sbx["start_args"]["sandbox"])
         self.assertNotIn("mcp_config", row_sbx["start_args"])
 
@@ -2500,7 +2500,7 @@ class MultiAndZeroRepoTests(Base):
             resolve_repo=lambda n: repo if n == "proj-fail" else None,
         )
         self.assertTrue(any("connector profile load failed" in w for w in out_env["warnings"]))
-        row_fc = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "fc1")
+        row_fc = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "fc1")
         self.assertFalse((Path(row_fc["worktree"]) / ".mcp.json").exists())
         self.assertNotIn("mcp_config", row_fc["start_args"])
 
@@ -2521,7 +2521,7 @@ class MultiAndZeroRepoTests(Base):
                 resolve_repo=lambda n: repo if n == "proj-fail" else None,
             )
         self.assertTrue(any("bad profile" in w for w in out_err["warnings"]))
-        row_fc2 = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "fc2")
+        row_fc2 = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "fc2")
         self.assertFalse((Path(row_fc2["worktree"]) / ".mcp.json").exists())
         self.assertNotIn("mcp_config", row_fc2["start_args"])
 
@@ -2541,7 +2541,7 @@ class MultiAndZeroRepoTests(Base):
             resolve_repo=lambda n: repo if n == "proj-fail" else None,
         )
         self.assertTrue(any("tracked by git" in w for w in out_trk["warnings"]))
-        row_trk = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "trk1")
+        row_trk = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "trk1")
         self.assertNotIn("mcp_config", row_trk["start_args"])
 
     def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
@@ -2561,9 +2561,9 @@ class MultiAndZeroRepoTests(Base):
             "branch": "feature/v2",
         }), encoding="utf-8")
         self.store().create_run(
-            "rr1", kind="background", status="ready", intake_ref="b-r1",
+            "rr1", kind="background", status="ready", work_item_ref="b-r1",
             worktree=str(p1), branch="autopilot/repro-rr1",
-            start_args={"autopilot": {"repro": {"id": "b-r1", "alias": "IN-R1", "title": "bug1", "basis": "x1"}}},
+            start_args={"autopilot": {"repro": {"id": "b-r1", "alias": "WI-R1", "title": "bug1", "basis": "x1"}}},
         )
 
         # Blocked case with discovered repo and branch
@@ -2578,9 +2578,9 @@ class MultiAndZeroRepoTests(Base):
             "branch": "fix/auth",
         }), encoding="utf-8")
         self.store().create_run(
-            "rr2", kind="background", status="ready", intake_ref="b-r2",
+            "rr2", kind="background", status="ready", work_item_ref="b-r2",
             worktree=str(p2), branch="autopilot/repro-rr2",
-            start_args={"autopilot": {"repro": {"id": "b-r2", "alias": "IN-R2", "title": "bug2", "basis": "x2"}}},
+            start_args={"autopilot": {"repro": {"id": "b-r2", "alias": "WI-R2", "title": "bug2", "basis": "x2"}}},
         )
 
         out = self.tick(
@@ -2633,7 +2633,7 @@ class MultiAndZeroRepoTests(Base):
             resolve_repo=lambda n: repo if n == "app" else None,
         )
         self.assertEqual(prep_calls["n"], 1)
-        rows = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(rows["f1"]["task_type"], "implement")
         self.assertEqual(rows["f0"]["task_type"], "research")
         self.assertEqual(rows["b0"]["task_type"], "research")
@@ -2663,17 +2663,17 @@ class MultiAndZeroRepoTests(Base):
             project_root=self.tmp / "non-git-root",
         )
         bg = self.store().list_runs(kind="background")
-        f0_runs = [r for r in bg if r["intake_ref"] == "f0" and r["task_type"] == "implement"]
-        b0_runs = [r for r in bg if r["intake_ref"] == "b0" and r["task_type"] == "repro"]
+        f0_runs = [r for r in bg if r["work_item_ref"] == "f0" and r["task_type"] == "implement"]
+        b0_runs = [r for r in bg if r["work_item_ref"] == "b0" and r["task_type"] == "repro"]
         self.assertEqual(len(f0_runs), 1)
         self.assertEqual(len(b0_runs), 1)
 
         # Edge case: if prep already attempted this basis (e.g. prep crashed/malformed) and prep_state is still "none",
         # _new_background / _new_repro MUST NOT deadlock.
-        ready_fail = [{"id": "f-fail", "alias": "IN-FF", "title": "failed prep", "kind": "feature",
+        ready_fail = [{"id": "f-fail", "alias": "WI-FF", "title": "failed prep", "type": "feature",
                        "summary": "s", "repos": [], "prep_state": "none"}]
-        prep_fail = [{"id": "f-fail", "alias": "IN-FF", "title": "failed prep", "kind": "feature",
-                      "summary": "s", "repos": [], "status": "accepted", "prep_kind": "feature", "basis": "bff"}]
+        prep_fail = [{"id": "f-fail", "alias": "WI-FF", "title": "failed prep", "type": "feature",
+                      "summary": "s", "repos": [], "status": "ready", "prep_kind": "feature", "basis": "bff"}]
         attempts = json.loads((self.sr / "autopilot" / "prep-attempts.json").read_text(encoding="utf-8"))
         attempts["f-fail"] = {"basis": "bff", "run_id": "run-old-prep", "at": "2026-12-02T12:00:00Z"}
         (self.sr / "autopilot" / "prep-attempts.json").write_text(json.dumps(attempts), encoding="utf-8")
@@ -2683,7 +2683,7 @@ class MultiAndZeroRepoTests(Base):
             intake_prep_pending=lambda: prep_fail,
             project_root=self.tmp / "non-git-root",
         )
-        self.assertTrue(any(r["intake_ref"] == "f-fail" and r["task_type"] == "implement"
+        self.assertTrue(any(r["work_item_ref"] == "f-fail" and r["task_type"] == "implement"
                             for r in self.store().list_runs(kind="background")))
 
 

@@ -1,12 +1,12 @@
 # Iterations and decisions as records
 
-How to keep a long-lived, traceable record of an iteration (one requirement, or a batch built together) and the business decisions made during it. In loome a requirement and an iteration are one record (kind `iteration`); decisions, open questions and checked assumptions are records linked to it. Read and write them only with `loome data` (`core/store/README.md`), run as `delivery.py data …`.
+How to keep a long-lived, traceable record of a work item (an epic, requirement, feature, bug, improvement, chore or task in the unified `work_item` tree) and the business decisions made during it. Decisions, open questions and checked assumptions are records linked to `WI-` records. Raw chat/channel provenance lives on linked private `feedback` (`FB-`) sidecar records (`FB- --sources--> WI-`). Read and write them only with `loome data` (`core/store/README.md`), run as `delivery.py data …`.
 
 ## What goes where
 
 | Workspace iteration folder | loome |
 | --- | --- |
-| `index.md` overview: name, period, platform link, requirement, status, summary, next step, blockers | the `iteration` record: `title`, `status` (7 states), `phase`, `period`, `external_refs`, `summary`, `next_step`, `blockers` |
+| `index.md` overview: name, period, platform link, requirement, status, summary, next step, blockers | the `work_item` record (`WI-`, `type: epic\|feature\|bug\|improvement\|chore\|task`): `title`, `status` (12 unified states: `intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`), `visibility`, `parent`, `phase`, `period`, `external_refs`, `summary`, `next_step`, `blockers` |
 | "requirement sources" rows | iteration `sources_of_truth`: a list of `{"kind": "prd" \| "design" \| …, "ref", "version", "date", "state"}`. A design row names the design file and node and whether it is final or an agent draft; a part with no design says so and why (for example "PRD does not require it") |
 | scope: in, out and why, dated changes | iteration `scope` (`in`, `out` with reasons, `changes` with dates) |
 | Q&A and decisions | `decision` records (below) |
@@ -58,7 +58,7 @@ A product manager's skill may use its own words for these; they map as follows:
 
 To list them: `q --kind decision --linked <iteration> --type product --status proposed` (open product questions), `q --kind decision --linked <iteration> --type technical` (what engineering may still change).
 
-Links: `applies_to` the iteration and any task it constrains; `promotes` an earlier-stage decision carried forward unchanged (`prototype` → `dev` → `online`); `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
+Links: `applies_to` the `work_item` (`WI-`) it constrains; `promotes` an earlier-stage decision carried forward unchanged (`prototype` → `dev` → `online`); `supersedes` an older decision it replaces; `revises` one it narrows; `conflicts_with` one in force that it contradicts, until the user settles it (`delivery.py decisions` flags the pair).
 
 ```bash
 python3 -B <loome>/core/delivery-workflow/delivery.py data add decision --title "…" --status proposed --project <slug> \

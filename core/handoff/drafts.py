@@ -330,7 +330,7 @@ def check_allowlist(
         return {"allowed": False, "reason": f"adapter {adapter!r} is denied by allowed_targets.denied_adapters"}
 
     # Verified stored issue origin: replying to the exact issue record that originated the
-    # intake under allow_origin_targets=true (never when trust_zone is None or public_oss,
+    # work item under allow_origin_targets=true (never when trust_zone is None or public_oss,
     # and never when allowed_targets.adapters is explicitly empty).
     if (
         allow_origin
@@ -369,7 +369,7 @@ def check_allowlist(
                     if prefix and (target.startswith(f"{prefix}#") or target.startswith(f"{prefix}:")):
                         return {"allowed": True, "reason": f"matched allowed_targets.{key} scope"}
 
-    # Origin target allowlist: replying back to the exact conversation/DM/issue that originated the intake.
+    # Origin target allowlist: replying back to the exact conversation/DM/issue that originated the work item.
     if allow_origin and isinstance(channel_origin, dict) and channel_origin.get("adapter") == adapter:
         conv_type = channel_origin.get("conversation_type")
         if target_kind == "group" and conv_type == "group" and channel_origin.get("conversation_id") == target:
@@ -487,8 +487,7 @@ def create_draft(
     title: str = "",
     mention: list[dict[str, Any]] | list[str] | None = None,
     metadata: dict[str, Any] | None = None,
-    intake_id: str | None = None,
-    iteration_id: str | None = None,
+    work_item_id: str | None = None,
     callback_id: str | None = None,
     event_name: str | None = None,
     hitl_type: str | None = None,
@@ -523,8 +522,8 @@ def create_draft(
     suppression_keys: set[str] = set()
     if idem:
         suppression_keys.add(idem)
-    if intake_id and callback_id:
-        suppression_keys.add(f"{intake_id}:{callback_id}:{adapter}:{target}")
+    if work_item_id and callback_id:
+        suppression_keys.add(f"{work_item_id}:{callback_id}:{adapter}:{target}")
 
     with _handoff_lock(state_root):
         prior_receipt = _find_sent_receipt(state_root, idem)
@@ -559,8 +558,7 @@ def create_draft(
             "body": body,
             "mention": norm_mention,
             "repos": norm_repos,
-            "intake_id": intake_id,
-            "iteration_id": iteration_id,
+            "work_item_id": work_item_id,
             "callback_id": callback_id,
             "event_name": event_name,
             "hitl_type": hitl_type,
@@ -582,12 +580,12 @@ def create_draft(
 def list_sent_receipts(
     state_root: Path,
     *,
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Return recorded delivery receipts from `sent.jsonl`, optionally filtered by `intake_id`."""
+    """Return recorded delivery receipts from `sent.jsonl`, optionally filtered by `work_item_id`."""
     out: list[dict[str, Any]] = []
     for entry in _read_jsonl(sent_log_path(state_root)):
-        if intake_id and entry.get("intake_id") != intake_id:
+        if work_item_id and entry.get("work_item_id") != work_item_id:
             continue
         out.append(entry)
     return out
@@ -597,7 +595,7 @@ def list_drafts(
     state_root: Path,
     *,
     status: str | None = None,
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
 ) -> list[dict[str, Any]]:
     if status is not None and status not in DRAFT_STATUSES:
         raise HandoffError(f"invalid draft status {status!r}; expected: {', '.join(DRAFT_STATUSES)}", "usage")
@@ -606,7 +604,7 @@ def list_drafts(
     for d in drafts:
         if status and d.get("status") != status:
             continue
-        if intake_id and d.get("intake_id") != intake_id:
+        if work_item_id and d.get("work_item_id") != work_item_id:
             continue
         out.append(d)
     out.sort(key=lambda x: x.get("created_at") or "")
@@ -691,8 +689,8 @@ def reject_draft(
         _save_draft_unlocked(state_root, draft)
 
         sup_key = draft.get("idempotency_key") or (
-            f"{draft.get('intake_id')}:{draft.get('callback_id')}:{draft.get('adapter')}:{draft.get('target')}"
-            if draft.get("intake_id") and draft.get("callback_id")
+            f"{draft.get('work_item_id')}:{draft.get('callback_id')}:{draft.get('adapter')}:{draft.get('target')}"
+            if draft.get("work_item_id") and draft.get("callback_id")
             else f"draft:{draft_id}"
         )
         entry = {
@@ -806,7 +804,7 @@ def record_external_receipt(
     idempotency_key: str,
     by: str = "relay",
     draft_id: str | None = None,
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
     callback_id: str | None = None,
     event_name: str | None = None,
     external_ref: str | None = None,
@@ -854,7 +852,7 @@ def record_external_receipt(
             "payload_sha256": payload_sha256,
             "sent_at": ts,
             "by": by,
-            "intake_id": intake_id,
+            "work_item_id": work_item_id,
             "callback_id": callback_id,
             "event_name": event_name,
             "external_ref": external_ref,
@@ -907,8 +905,7 @@ def _enqueue_via_relay(
             mentions=draft.get("mention") or [],
             trust_zone=draft.get("trust_zone") or "internal_im",
             channel_origin=draft.get("channel_origin"),
-            intake_id=draft.get("intake_id"),
-            iteration_id=draft.get("iteration_id"),
+            work_item_id=draft.get("work_item_id"),
             draft_id=draft["id"],
             event_name=draft.get("event_name"),
             callback_id=draft.get("callback_id"),
@@ -1147,7 +1144,7 @@ def send_draft(
             "payload_sha256": current_sha,
             "sent_at": ts,
             "by": by,
-            "intake_id": draft.get("intake_id"),
+            "work_item_id": draft.get("work_item_id"),
             "callback_id": draft.get("callback_id"),
             "event_name": draft.get("event_name"),
             "external_ref": (send_res or {}).get("external_ref") if isinstance(send_res, dict) else None,

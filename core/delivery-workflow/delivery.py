@@ -39,8 +39,8 @@ import evolve as evolve_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
-import intake  # noqa: E402
-import intake_sync  # noqa: E402
+import work_items  # noqa: E402
+import work_item_sync  # noqa: E402
 import landscape  # noqa: E402
 import leases  # noqa: E402
 import observations as observations_mod  # noqa: E402
@@ -63,7 +63,7 @@ from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 from core.workflow import autopilot_config, slot_sizing, wake as wake_files  # noqa: E402
-from model import PROMOTED_INTAKE_STATES, lead  # noqa: E402
+from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
@@ -85,85 +85,88 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("config", help="show the resolved config and data CLI")
 
-    ip = sub.add_parser("intake", help="the intake queue (docs/intake.md)")
+    ip = sub.add_parser("work-item", help="the unified work-item queue (Scheme B)")
     ip.add_argument("--rules", help="rules file (default: config paths.intake_rules)")
     ip.add_argument("--no-sync", action="store_true", help="skip automatic cross-machine records sync")
     isub = ip.add_subparsers(dest="icmd", required=True)
 
-    def _intake_sub(name: str, **kwargs):
+    def _wi_sub(name: str, **kwargs):
         sp = isub.add_parser(name, **kwargs)
         sp.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
                         help="skip automatic cross-machine records sync")
         return sp
 
-    s = _intake_sub("add", help="record an incoming request (deduplicated by source+ref)")
-    s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
+    s = _wi_sub("add", help="record a work item (deduplicated by source+ref)")
+    s.add_argument("--source", required=True, help=f"one of: {', '.join(work_items.sources())}")
     s.add_argument("--ref", required=True, help="stable id within the source")
     s.add_argument("--title", required=True)
     s.add_argument("--summary")
     s.add_argument("--requester")
     s.add_argument("--assignee")
-    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--type", choices=work_items.TYPES, help="work_item type (epic, feature, bug, improvement, chore, task)")
+    s.add_argument("--parent", metavar="REF", help="parent work_item reference")
+    s.add_argument("--visibility", choices=work_items.VISIBILITIES, help="private (default for intake) or shared")
+    s.add_argument("--status", choices=work_items.STATES, help="initial status (default: intake)")
     s.add_argument("--repo", action="append", help="logical repo or sub-project it touches (repeatable)")
-    s.add_argument("--priority", choices=intake.PRIORITIES, help="suggested priority")
+    s.add_argument("--priority", choices=work_items.PRIORITIES, help="suggested priority")
     s.add_argument("--link", action="append")
     s.add_argument("--received-at", help="ISO time the request was made in its channel")
     s.add_argument("--due", help="ISO date/time the requester or platform expects it done")
     s.add_argument("--trigger", help="non-date condition that must hold before automatic pickup")
     s.add_argument("--derived-from", action="append", metavar="REF",
-                   help="parent intake, iteration, task or decision this came from (repeatable)")
+                   help="parent work_item or decision this came from (repeatable)")
     s.add_argument("--depends-on", action="append", metavar="REF",
-                   help="intake, iteration or task that must finish before this is ready (repeatable)")
-    s.add_argument("--blocks-release", action="append", metavar="ITERATION",
-                   help="iteration whose release this item hard-blocks until resolved (repeatable)")
-    s.add_argument("--warns-release", action="append", metavar="ITERATION",
-                   help="iteration where this item emits a soft release reminder until resolved (repeatable)")
-    s.add_argument("--pre-release", action="append", metavar="ITERATION",
-                   help="iteration this pre-release item applies to; mode chosen by --pre-release-mode (repeatable)")
-    s.add_argument("--pre-release-mode", choices=intake.PRE_RELEASE_MODES, default=None,
+                   help="work_item that must finish before this is ready (repeatable)")
+    s.add_argument("--blocks-release", action="append", metavar="WORK_ITEM",
+                   help="parent/epic work_item whose release this item hard-blocks until resolved (repeatable)")
+    s.add_argument("--warns-release", action="append", metavar="WORK_ITEM",
+                   help="parent/epic work_item where this item emits a soft release reminder until resolved (repeatable)")
+    s.add_argument("--pre-release", action="append", metavar="WORK_ITEM",
+                   help="parent/epic work_item this pre-release item applies to; mode chosen by --pre-release-mode (repeatable)")
+    s.add_argument("--pre-release-mode", choices=work_items.PRE_RELEASE_MODES, default=None,
                    help="mode for --pre-release: auto (default, requires confirmation), hard (blocks_release), "
                         "or soft (warns_release)")
     s.add_argument("--subject-version", help="subject commit or loome fingerprint (used for regression detection)")
-    s.add_argument("--bucket", choices=intake.BUCKETS, help="queue bucket (default: telemetry for telemetry source, else work)")
-    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope (kept private on intake)")
+    s.add_argument("--bucket", choices=work_items.BUCKETS, help="queue bucket (default: telemetry for telemetry source, else work)")
+    s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope (kept on private feedback sidecar)")
     s.add_argument("--callback", action="append", help="JSON (or @file) declarative post-lifecycle callback (repeatable)")
-    s.add_argument("--input-id", help="Tier-1 input ledger id that originated this intake")
+    s.add_argument("--input-id", help="Tier-1 input ledger id that originated this work item")
     s.add_argument("--by", default="agent", help="who recorded it")
 
-    s = _intake_sub("list", help="open items sorted by priority, due, received")
-    s.add_argument("--status", action="append", choices=intake.STATES)
-    s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"),
+    s = _wi_sub("list", help="open work items sorted by priority, due, received")
+    s.add_argument("--status", action="append", choices=work_items.STATES)
+    s.add_argument("--type", action="append", choices=work_items.TYPES)
+    s.add_argument("--visibility", choices=work_items.VISIBILITIES)
+    s.add_argument("--parent", metavar="REF", help="direct children of this work_item, or 'none' for top-level")
+    s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"),
                    help="queue bucket (default: work unless --view or --source telemetry)")
-    s.add_argument("--view", choices=intake.VIEWS,
-                   help="curated view: triage, ready, waiting, snoozed, telemetry, archived, prep "
-                        "(owner-related items whose prep is missing or stale), decide "
-                        "(owner-related new or needs_info items whose prep is fresh)")
+    s.add_argument("--view", choices=work_items.VIEWS,
+                   help="curated view: triage, ready, waiting, snoozed, telemetry, archived, prep, decide")
     s.add_argument("--source", action="append", help="only items from this source (repeatable)")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
     s.add_argument("--ready", action="store_true",
-                   help="only accepted items with no unresolved depends_on, open trigger or missing bug repro")
+                   help="only ready items with no unresolved depends_on, open trigger or missing bug repro")
     s.add_argument("--auto-start", action="store_true", help="only items with auto_start enabled")
-    s.add_argument("--reason-code", choices=intake.REASON_CODES,
-                   help="only items closed with this structured reason, in any state, e.g. cannot_reproduce: "
-                        "bugs declined automatically because the repro run could not reproduce them")
-    s.add_argument("--pre-release", metavar="ITERATION",
-                   help="only pre-release items (blocks_release or warns_release) linked to this iteration")
+    s.add_argument("--reason-code", choices=work_items.REASON_CODES,
+                   help="only items closed with this structured reason, in any state")
+    s.add_argument("--pre-release", metavar="WORK_ITEM",
+                   help="only pre-release items (blocks_release or warns_release) linked to this work_item")
 
-    s = _intake_sub("next", help="top ready auto-start item for immediate or idle pickup, or null")
+    s = _wi_sub("next", help="top ready auto-start work item for immediate or idle pickup, or null")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
 
-    s = _intake_sub("show")
+    s = _wi_sub("show")
     s.add_argument("id")
 
-    s = _intake_sub("decide", help="human decision on an item")
+    s = _wi_sub("decide", help="human decision on a work item")
     s.add_argument("id")
-    s.add_argument("--decision", required=True, choices=list(intake.DECISIONS))
+    s.add_argument("--decision", required=True, choices=list(work_items.DECISIONS))
     s.add_argument("--by", required=True, help="username of the decider")
-    s.add_argument("--priority", choices=intake.PRIORITIES)
+    s.add_argument("--priority", choices=work_items.PRIORITIES)
     s.add_argument("--reason")
-    s.add_argument("--duplicate-of", help="the kept intake item or work item")
+    s.add_argument("--duplicate-of", help="the kept work item")
     s.add_argument("--auto-start", action="store_true", help="start or run automatically without asking again")
     s.add_argument("--due", help="set or change the expected completion time (ISO)")
     s.add_argument("--revisit-at", help="with defer or needs_info: when to look again (ISO)")
@@ -175,11 +178,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with accept on an un-reproduced bug: confirm and queue for automatic reproduction before auto-accept")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
-    s = _intake_sub("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
+    s = _wi_sub("edit", help="change title, type, parent, repos, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--title")
-    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--type", choices=work_items.TYPES)
+    s.add_argument("--parent", metavar="REF", help="set parent work_item, or 'none' to clear")
     s.add_argument("--repo", action="append", help="given at least once: replaces the repo list")
     s.add_argument("--due", help="ISO date/time")
     s.add_argument("--assignee", help="username of who should handle it")
@@ -189,42 +193,42 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
     s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
     s.add_argument("--review", action="store_true",
-                   help="an accepted, deferred or needs_info item goes back to new for a second decision; with --note, "
+                   help="a ready, deferred or needs_info item goes back to intake for a second decision; with --note, "
                         "so does a bug declined as cannot_reproduce, and it gets one more repro attempt")
 
-    s = _intake_sub("repro", help="record a bug reproduction; matching rules then accept it")
+    s = _wi_sub("repro", help="record a bug reproduction; matching rules then accept it")
     s.add_argument("id")
     s.add_argument("--evidence", required=True, help="repro script or failing test, and the environment")
     s.add_argument("--by", required=True)
 
-    s = _intake_sub("start", help="lead an accepted item to an iteration")
+    s = _wi_sub("start", help="start a ready work item (promotes to shared + in_progress)")
     s.add_argument("id")
     s.add_argument("--by", required=True)
-    s.add_argument("--key", help="requirement id for a new iteration (platform id or short name)")
-    s.add_argument("--iteration", help="an existing iteration to link instead")
-    s.add_argument("--title", help="new iteration title (default: the item's title)")
-    s.add_argument("--status", default="ready", choices=("ready", "draft"),
-                   help="new iteration status: draft when the requirement doc is still to be written")
+    s.add_argument("--key", help="legacy requirement id (optional)")
+    s.add_argument("--parent", help="optional parent/epic work_item ref")
+    s.add_argument("--title", help="updated title (default: keep existing title)")
+    s.add_argument("--status", default="in_progress", choices=("in_progress", "verifying", "ready"),
+                   help="target status (default: in_progress)")
     s.add_argument("--external-ref", action="append", help="platform reference, e.g. <provider>:<ws>:story:<id>")
 
-    s = _intake_sub("complete", help="complete a small accepted chore directly as done without an iteration")
+    s = _wi_sub("complete", help="complete a ready/in_progress/verifying work item directly as done")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--result", required=True, help="what was done, with commit or evidence")
 
-    s = _intake_sub("link", help="link an intake item to a parent, prerequisite, pre-release gate, or related record")
+    s = _wi_sub("link", help="link a work item to a parent, prerequisite, pre-release gate, or related record")
     s.add_argument("id")
-    s.add_argument("rel", choices=intake.LINK_RELS)
-    s.add_argument("target", help="target intake, iteration, task or decision reference")
+    s.add_argument("rel", choices=work_items.LINK_RELS)
+    s.add_argument("target", help="target work_item or decision reference")
 
-    s = _intake_sub("unlink", help="remove a relationship from an intake item")
+    s = _wi_sub("unlink", help="remove a relationship from a work item")
     s.add_argument("id")
-    s.add_argument("rel", choices=intake.LINK_RELS)
+    s.add_argument("rel", choices=work_items.LINK_RELS)
     s.add_argument("target", help="target record reference")
 
-    s = _intake_sub("attach-report", help="attach an N:1 user report to an open or linked intake item")
+    s = _wi_sub("attach-report", help="attach an N:1 user report to a work item's private feedback sidecar")
     s.add_argument("id")
-    s.add_argument("--source", required=True, help=f"one of: {', '.join(intake.sources())}")
+    s.add_argument("--source", required=True, help=f"one of: {', '.join(work_items.sources())}")
     s.add_argument("--ref", required=True, help="stable report id within the source")
     s.add_argument("--input-id", help="optional Tier-1 input ledger id")
     s.add_argument("--requester")
@@ -234,43 +238,43 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--note")
     s.add_argument("--by", default="agent")
 
-    s = _intake_sub("archive", help="archive an open intake item (reversible on recurrence)")
+    s = _wi_sub("archive", help="archive an open work item (reversible on recurrence)")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--reason", required=True)
 
-    s = _intake_sub("archive-stale", help="archive idle new items (telemetry by default; work requires --include-work --confirm)")
-    s.add_argument("--bucket", choices=(*intake.BUCKETS, "all"), default="telemetry")
+    s = _wi_sub("archive-stale", help="archive idle intake-status items (telemetry by default; work requires --include-work --confirm)")
+    s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"), default="telemetry")
     s.add_argument("--days", type=int, default=30)
     s.add_argument("--by", default="reconcile")
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--include-work", action="store_true")
     s.add_argument("--confirm", action="store_true")
 
-    s = _intake_sub("callback-add", help="attach or replace a declarative callback on an intake item")
+    s = _wi_sub("callback-add", help="attach or replace a declarative callback on a work item's private feedback sidecar")
     s.add_argument("id")
     s.add_argument("--callback", required=True, help="JSON (or @file) callback specification")
     s.add_argument("--by", default="agent")
 
-    s = _intake_sub("prep-record", help="store the intake processor's result as the item's `prep` (state unchanged)")
+    s = _wi_sub("prep-record", help="store the processor's result in the private feedback sidecar `prep`")
     s.add_argument("id")
     s.add_argument("--data", required=True, help="prep JSON: @<file>, or - for stdin")
     s.add_argument("--by", required=True, help="who or what produced it")
 
-    s = _intake_sub("push", help="put every item waiting for a decision to the owner as a HITL item, with one overview")
+    s = _wi_sub("push", help="put every item waiting for a decision to the owner as a HITL item, with one overview")
     s.add_argument("--by", required=True, help="who or what runs the push")
     s.add_argument("--dry-run", action="store_true", help="show what would be opened, kept or superseded; write nothing")
 
-    s = _intake_sub("prep-apply", help="carry out an item's prep suggestion, with optional overrides")
+    s = _wi_sub("prep-apply", help="carry out an item's prep suggestion, with optional overrides")
     s.add_argument("id")
     s.add_argument("--by", required=True, help="username of the decider")
-    s.add_argument("--decision", choices=list(intake.DECISIONS), help="overrides the suggested decision")
-    s.add_argument("--priority", choices=intake.PRIORITIES, help="overrides the suggested priority")
+    s.add_argument("--decision", choices=list(work_items.DECISIONS), help="overrides the suggested decision")
+    s.add_argument("--priority", choices=work_items.PRIORITIES, help="overrides the suggested priority")
     s.add_argument("--reason", help="overrides the suggested reason")
 
-    _intake_sub("apply-rules", help="re-run rules over items still in new")
+    _wi_sub("apply-rules", help="re-run rules over items still in intake")
 
-    s = _intake_sub("collect", help="collect open items from registered adapter intake collectors")
+    s = _wi_sub("collect", help="collect open items from registered adapter intake collectors")
     s.add_argument("--source", action="append", help="only collect from this source (repeatable)")
     s.add_argument("--dry-run", action="store_true", help="fetch and preview candidates without writing records")
 
@@ -299,11 +303,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--since-days", type=int)
     s.add_argument("--limit", type=int, default=50)
 
-    s = inpsub.add_parser("promote", help="promote a Tier-1 input into a new intake or attach to an existing intake")
+    s = inpsub.add_parser("promote", help="promote a Tier-1 input into a new private work_item + feedback sidecar or attach to an existing work_item")
     s.add_argument("input_id")
-    s.add_argument("--to", dest="target_intake", help="existing intake ref to attach as N:1 report")
-    s.add_argument("--title", help="title for new intake (default: input summary)")
-    s.add_argument("--kind", choices=intake.KINDS)
+    s.add_argument("--to", dest="target_work_item", help="existing work_item ref to attach as N:1 report")
+    s.add_argument("--title", help="title for new work_item (default: input summary)")
+    s.add_argument("--type", choices=work_items.TYPES)
     s.add_argument("--repo", action="append")
     s.add_argument("--by", default="agent")
 
@@ -320,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", default="")
     s.add_argument("--trust-zone", choices=handoff_routing.TRUST_ZONES, default="internal_im")
     s.add_argument("--mention", action="append")
-    s.add_argument("--intake-id")
+    s.add_argument("--work-item-id")
     s.add_argument("--callback-id")
     s.add_argument("--event-name")
     s.add_argument("--hitl-type", choices=handoff_routing.HITL_TYPES)
@@ -330,7 +334,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = hsub.add_parser("list", help="list handoff drafts")
     s.add_argument("--status", choices=handoff_drafts.DRAFT_STATUSES)
-    s.add_argument("--intake-id")
+    s.add_argument("--work-item-id")
 
     s = hsub.add_parser("show", help="show a handoff draft")
     s.add_argument("draft_id")
@@ -367,9 +371,9 @@ def build_parser() -> argparse.ArgumentParser:
     hitlsub = hitlp.add_subparsers(dest="hitlcmd", required=True)
     s = hitlsub.add_parser("route", help="resolve HITL route for a given escalation type")
     s.add_argument("--type", dest="hitl_type", required=True, choices=handoff_routing.HITL_TYPES)
-    s.add_argument("--intake", help="optional intake ref to pull channel_origin, repos and priority")
+    s.add_argument("--work-item", help="optional work_item ref to pull channel_origin, repos and priority")
     s.add_argument("--repo")
-    s.add_argument("--priority", choices=intake.PRIORITIES)
+    s.add_argument("--priority", choices=work_items.PRIORITIES)
     s.add_argument("--interactive", action="store_true", help="whether an interactive session is active")
 
     s = hitlsub.add_parser("list", help="list the open HITL items; read-only (use `hitl flush` to send queued ones)")
@@ -386,9 +390,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--answer", action="append", metavar="QUESTION=ANSWER",
                    help="a stopped run's question, with the choice `answer and continue`: the answer to one of "
                         "the item's `outcome.needs` (e.g. q1=<option or text>; repeatable)")
-    s.add_argument("--priority", choices=intake.PRIORITIES, help="intake item: the priority of an accept")
-    s.add_argument("--reason", help="intake item: the reason (default: --text, else the suggestion's)")
-    s.add_argument("--rules", help="intake item: rules file (default: config paths.intake_rules)")
+    s.add_argument("--priority", choices=work_items.PRIORITIES, help="work item: the priority of an accept")
+    s.add_argument("--reason", help="work item: the reason (default: --text, else the suggestion's)")
+    s.add_argument("--rules", help="work item: rules file (default: config paths.intake_rules)")
     s.add_argument("--by", required=True, help="who answers")
     s.add_argument("--confirm", action="store_true", help="G3 confirmation for a reply into a non-owner thread")
     s = hitlsub.add_parser("sweep", help="sweep stale HITL notices and obsolete run items")
@@ -405,17 +409,17 @@ def build_parser() -> argparse.ArgumentParser:
     cbsub = cbp.add_subparsers(dest="cbcmd", required=True)
     for outbox_cmd in ("list", "outbox"):
         s = cbsub.add_parser(outbox_cmd, help="list callback outbox records")
-        s.add_argument("--intake-id")
+        s.add_argument("--work-item-id")
         s.add_argument("--status")
         s.add_argument("--event", choices=callbacks_mod.EVENTS)
     s = cbsub.add_parser("emit", help="emit a lifecycle callback event manually")
     s.add_argument("--event", required=True, choices=callbacks_mod.EVENTS)
-    s.add_argument("--intake", help="intake ref")
-    s.add_argument("--iteration", help="iteration ref")
+    s.add_argument("--work-item", help="work_item ref")
+    s.add_argument("--parent", help="optional parent/epic work_item ref")
     s.add_argument("--context", help="JSON (or @file) event context")
     s.add_argument("--draft", action="store_true", help="force draft-only mode (do not auto-deliver even for mode='auto' callbacks)")
     s = cbsub.add_parser("backfill", help="inventory, draft, or auto-deliver completion callbacks for previously completed external items")
-    s.add_argument("--source", action="append", help="filter by intake source (repeatable)")
+    s.add_argument("--source", action="append", help="filter by source (repeatable)")
     s.add_argument("--limit", type=int, help="maximum number of missing items to process")
     s.add_argument("--draft", action="store_true", help="draft-only: create reviewable handoff drafts and never auto-send (overrides --apply/--auto-deliver)")
     s.add_argument("--apply", action="store_true", help="respect each callback mode: auto-deliver mode='auto' after G1/G2 (when live transport is configured) and draft mode='draft'")
@@ -427,7 +431,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--adapter", help="filter by adapter name")
     s.add_argument("--status", choices=(*callback_relay.RELAY_STATUSES, "all"), default="pending",
                    help="filter by status (default: pending)")
-    s.add_argument("--intake-id", help="filter by intake id")
+    s.add_argument("--work-item-id", help="filter by work_item id")
     s.add_argument("--limit", type=int, help="maximum number of items to return")
     s = cbrelaysub.add_parser("show", help="show a single relay queue item")
     s.add_argument("relay_id")
@@ -445,8 +449,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--title", default="")
     s.add_argument("--mention", action="append")
     s.add_argument("--trust-zone", choices=handoff_routing.TRUST_ZONES, default="internal_im")
-    s.add_argument("--intake-id")
-    s.add_argument("--iteration-id")
+    s.add_argument("--work-item-id")
+    s.add_argument("--parent-id")
     s.add_argument("--event-name", choices=callbacks_mod.EVENTS)
     s.add_argument("--mode", choices=callback_relay.RELAY_MODES, default="auto",
                    help="delivery policy mode ('auto' only; for draft mode use `handoff send <draft-id> --confirm --sha256 <sha> --relay`)")
@@ -457,20 +461,20 @@ def build_parser() -> argparse.ArgumentParser:
     arsub = arp.add_subparsers(dest="arcmd", required=True)
     s = arsub.add_parser("list", help="list completed delivery archive entries (newest first)")
     s.add_argument("--limit", type=int, default=50)
-    s.add_argument("--source", help="filter by intake source")
-    s.add_argument("--intake-id", help="filter by intake id")
+    s.add_argument("--source", help="filter by source")
+    s.add_argument("--work-item-id", help="filter by work_item id")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
     s = gsub.add_parser("check", help="check a phase's gates; writes nothing")
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
-    s.add_argument("--iteration", help="iteration reference for pre-release gate checks (default: evidence requirement_id)")
+    s.add_argument("--work-item", help="work_item reference for pre-release gate checks (default: evidence requirement_id)")
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
                                   "the test run with (default: the current directory); `<repo>=<checkout>` per "
                                   "repo, repeatable")
-    s = gsub.add_parser("advance", help="check, then record the phase and status on the iteration")
-    s.add_argument("iteration")
+    s = gsub.add_parser("advance", help="check, then record the phase and status on the work item")
+    s.add_argument("work_item")
     s.add_argument("--phase", required=True, choices=gates.PHASES)
     s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
     s.add_argument("--by", required=True)
@@ -478,14 +482,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
                                   "the test run with (default: the current directory); `<repo>=<checkout>` per "
                                   "repo, repeatable")
-    s = gsub.add_parser("pre-release", help="list hard and soft pre-release intake items for an iteration; writes nothing")
-    s.add_argument("iteration", help="iteration reference (number, alias or ID)")
+    s = gsub.add_parser("pre-release", help="list hard and soft pre-release work items for a target work item; writes nothing")
+    s.add_argument("work_item", help="work_item reference (number, alias or ID)")
 
-    s = sub.add_parser("tasks", help="the tasks of an iteration (records whose parent is it)")
-    s.add_argument("iteration")
-    s = sub.add_parser("decisions", help="review: check decisions binding an iteration (`decisions <iteration>`), "
-                                         "or promote decided prototype/dev decisions (`decisions promote --iteration <id>`)")
-    s.add_argument("iteration")
+    s = sub.add_parser("tasks", help="the child work items of a parent work item")
+    s.add_argument("work_item")
+    s = sub.add_parser("decisions", help="review: check decisions binding a work item (`decisions <work_item>`), "
+                                         "or promote decided prototype/dev decisions (`decisions promote --work-item <id>`)")
+    s.add_argument("work_item")
     s.add_argument("--path", action="append", metavar="REPO:PATH",
                    help="a changed path; decisions whose scopes cover it are included (repeatable)")
     sub.add_parser("data", help="run `loome data`: delivery.py data <command> …")
@@ -564,13 +568,11 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--prompt-file", required=True, help="file holding the prompt")
         s.add_argument("--scheduled", action="store_true",
                        help="run a standalone timer chore in its own bounded slot, outside development")
-        s.add_argument("--intake", help="intake reference the run belongs to")
-        s.add_argument("--issue", help="issue reference the run worktree binds to")
-        s.add_argument("--iteration", help="iteration reference the run worktree binds to")
+        s.add_argument("--work-item", help="work_item reference the run belongs to")
         s.add_argument("--adhoc", action="store_true",
-                       help="explicitly mark a maintenance run without issue/intake binding")
+                       help="explicitly mark a maintenance run without work_item binding")
         s.add_argument("--require-binding", action="store_true",
-                       help="refuse to start unless --intake, --issue, --iteration, or --adhoc is given")
+                       help="refuse to start unless --work-item or --adhoc is given")
         s.add_argument("--pool", help="use this pool instead of selecting one")
         s.add_argument("--impl-host", help="host of the implementer, for cross-host review")
         s.add_argument("--tools", default="", help="comma-separated tools for the run")
@@ -614,7 +616,7 @@ def build_parser() -> argparse.ArgumentParser:
     app = sub.add_parser("autopilot", help="unattended start, resume and status (docs/design/autopilot-and-hitl-loop.md)")
     apsub = app.add_subparsers(dest="apcmd", required=True)
     s = apsub.add_parser("tick", help="one tick: wake files, liveness, HITL defaults, resumes, new work (exit 0 when busy)")
-    s.add_argument("--intake", dest="intake_ref", help="start new work for this intake item (id or alias) only")
+    s.add_argument("--work-item", dest="work_item_ref", help="start new work for this work item (id or alias) only")
     s = apsub.add_parser("status", help="admission, slots, runs by status, open HITL items; writes nothing")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     s = apsub.add_parser("trigger", help="print, install, inspect, or uninstall the platform job that runs the tick")
@@ -647,11 +649,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="allow binding to a non-loopback host (requires --token or LOOME_WORKBENCH_TOKEN)")
     s.add_argument("--token", help="bearer token for HTTP/SSE/action auth (or set LOOME_WORKBENCH_TOKEN)")
 
-    stp = sub.add_parser("stops", help="stop control: an issue stops only at a hard HITL gate or when done "
+    stp = sub.add_parser("stops", help="stop control: a work item stops only at a hard HITL gate or when done "
                                        "(docs/design/stop-control.md)")
     stsub = stp.add_subparsers(dest="stcmd", required=True)
     for action, description in (
-        ("track", "Bind authorized work to an open issue, or create an iteration or child task."),
+        ("track", "Bind authorized work to an open work item, or create a work item or child task."),
         ("progress", "Record evidence and the next step for a tracked session. No merge or release."),
     ):
         s = stsub.add_parser(action, help=description, description=description,
@@ -660,56 +662,55 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--dry-run", action="store_true", help="preview without writing records or bindings")
         if action == "track":
             target = s.add_mutually_exclusive_group(required=True)
-            target.add_argument("--issue", help="reuse an iteration or task ref, including a qualified number")
-            target.add_argument("--title", help="new issue title, sanitized for the project store")
-            s.add_argument("--parent", help="create a task under this iteration instead of a standalone iteration")
+            target.add_argument("--work-item", help="reuse a work_item ref, including a qualified number")
+            target.add_argument("--title", help="new work_item title, sanitized for the project store")
+            s.add_argument("--parent", help="create a child task work_item under this parent work_item")
             s.add_argument("--criterion", action="append", default=[], help="acceptance criterion (repeatable)")
             s.add_argument("--role", choices=("owner", "worker", "report"), default="owner",
-                           help="owner (default), delegated worker on an owner's issue, or user-limited report")
+                           help="owner (default), delegated worker on an owner's work item, or user-limited report")
         else:
-            s.add_argument("issue", help="the tracked issue ref")
+            s.add_argument("work_item", help="the tracked work item ref")
             s.add_argument("--stage", choices=stops_mod.store.WORK_STAGES, required=True)
             s.add_argument("--case", default="default", help="stable case ID for failure, fix and retest")
             s.add_argument("--evidence", required=True, help="short sanitized result or proof reference")
             s.add_argument("--gate", choices=stops_mod.store.GATES, help="required when blocked")
             s.add_argument("--met", action="append", default=[], help="verified criterion ID, repeatable")
-    s = stsub.add_parser("bind", help="bind a session to an issue: with no option, the calling session declares "
-                                      "its own issue (an open iteration or intake item); --session/--cwd bind by hand")
-    s.add_argument("issue")
+    s = stsub.add_parser("bind", help="bind a session to a work item")
+    s.add_argument("work_item")
     s.add_argument("--session", help="the host's session id, as its hooks report it")
     s.add_argument("--cwd", help="the session's working directory (a worktree); its sessions are bound on first sight")
     s.add_argument("--desktop-session", help="the id the host's session list and send tool use, for the watchdog")
-    s = stsub.add_parser("unbind", help="remove an issue's session bindings")
-    s.add_argument("issue")
-    s = stsub.add_parser("lookup", help="the issue a session is bound to; writes nothing")
+    s = stsub.add_parser("unbind", help="remove a work item's session bindings")
+    s.add_argument("work_item")
+    s = stsub.add_parser("lookup", help="the work item a session is bound to; writes nothing")
     s.add_argument("--session")
     s.add_argument("--cwd")
-    s = stsub.add_parser("ready", help="mark an issue ready to run; refused without acceptance criteria")
-    s.add_argument("issue")
+    s = stsub.add_parser("ready", help="mark a work item ready to run; refused without acceptance criteria")
+    s.add_argument("work_item")
     s.add_argument("--criterion", action="append", default=[], help="one acceptance criterion (repeatable); "
                    "default: the `acceptance` list of the item's record")
     s = stsub.add_parser("criteria", help="record which acceptance criteria are met")
-    s.add_argument("issue")
+    s.add_argument("work_item")
     s.add_argument("--met", action="append", default=[], help="criterion id, e.g. AC1 (repeatable)")
     s.add_argument("--unmet", action="append", default=[], help="criterion id (repeatable)")
-    s = stsub.add_parser("done", help="mark an issue done; refused while a criterion is unmet")
-    s.add_argument("issue")
-    s = stsub.add_parser("pause", help="the user paused the issue: every stop is a hard gate until --off")
-    s.add_argument("issue")
+    s = stsub.add_parser("done", help="mark a work item done; refused while a criterion is unmet")
+    s.add_argument("work_item")
+    s = stsub.add_parser("pause", help="the user paused the work item: every stop is a hard gate until --off")
+    s.add_argument("work_item")
     s.add_argument("--off", action="store_true", help="clear the pause")
     s = stsub.add_parser("mode", help="show the mode per avoidable cause, or set one (observe records, enforce bounces)")
     s.add_argument("cause", nargs="?", choices=stops_mod.store.CAUSES)
     s.add_argument("mode", nargs="?", choices=stops_mod.store.MODES)
-    s = stsub.add_parser("ask", help="open a hard-gate HITL item for an issue (the legal way to stop for a person)")
-    s.add_argument("issue")
+    s = stsub.add_parser("ask", help="open a hard-gate HITL item for a work item (the legal way to stop for a person)")
+    s.add_argument("work_item")
     s.add_argument("--gate", required=True)
     s.add_argument("--title", required=True)
     s.add_argument("--body", default="")
     s.add_argument("--choice", action="append", default=[])
     s.add_argument("--recommended")
-    s = stsub.add_parser("report", help="stops per issue and per cause: done, hitl, avoidable, would-bounce")
+    s = stsub.add_parser("report", help="stops per work item and per cause: done, hitl, avoidable, would-bounce")
     s.add_argument("--days", type=int, help="only the last N days")
-    s.add_argument("--issue", help="only this issue")
+    s.add_argument("--work-item", help="only this work item")
     s = stsub.add_parser("proposals", help="permission-rule proposals from an audit result; applies nothing")
     s.add_argument("--audit", required=True, help="the audit output directory, or its permissions.json")
     s = stsub.add_parser("watchdog", help="bound sessions that should run but are stopped, with resume messages")
@@ -1029,21 +1030,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", action="append", metavar="PATH", help="repository path to sync (repeatable)")
     s.add_argument("--check-only", action="store_true", help="report behind/ahead without modifying local branches")
 
-    wtp = sub.add_parser("worktree", help="bind worktrees to issues/intakes and adopt manual external-agent tasks")
+    wtp = sub.add_parser("worktree", help="bind worktrees to work items and adopt manual external-agent tasks")
     wtsub = wtp.add_subparsers(dest="wtcmd", required=True)
     s = wtsub.add_parser("adopt", help="adopt an existing git worktree from any agent into loome tracking")
     s.add_argument("--path", required=True, help="worktree directory path")
-    s.add_argument("--issue", help="existing issue or iteration ref to link")
-    s.add_argument("--intake", help="existing intake ref to link")
-    s.add_argument("--iteration", help="iteration ref to link")
-    s.add_argument("--title", help="title for a new intake/tracking record when no ref is given")
+    s.add_argument("--work-item", help="existing work_item ref to link")
+    s.add_argument("--title", help="title for a new work_item when no ref is given")
     s.add_argument("--session", help="external agent session id")
     s.add_argument("--host", help="external host/agent identifier")
-    s = wtsub.add_parser("bind", help="bind a git worktree to an issue, intake, or iteration ref")
+    s = wtsub.add_parser("bind", help="bind a git worktree to a work_item ref")
     s.add_argument("--path", required=True, help="worktree directory path")
-    s.add_argument("--issue", help="issue ref")
-    s.add_argument("--intake", help="intake ref")
-    s.add_argument("--iteration", help="iteration ref")
+    s.add_argument("--work-item", help="work_item ref")
     s.add_argument("--session", help="session id")
     s.add_argument("--host", help="host identifier")
     s.add_argument("--title", help="optional display title")
@@ -1118,7 +1115,7 @@ def build_decisions_promote_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--config", help="project config (default: <repo>/.loome/config/project.json)")
     p.add_argument("--db", help="data store path, passed to `loome data --db`")
-    p.add_argument("--iteration", required=True, help="iteration ref whose prototype/dev decisions are promoted")
+    p.add_argument("--work-item", required=True, help="work_item ref whose prototype/dev decisions are promoted")
     p.add_argument("--release", help="optional release ref to link promoted online decisions via ships_in")
     p.add_argument("--target-branch", default=decision_promote.DEFAULT_TARGET_BRANCH,
                    help=f"target online branch or release tag (default: {decision_promote.DEFAULT_TARGET_BRANCH})")
@@ -1136,14 +1133,14 @@ def read_payload(value):
     try:
         return json.loads(text)
     except ValueError as exc:
-        raise intake.IntakeError(f"payload is not valid JSON: {exc}", "usage")
+        raise work_items.WorkItemError(f"payload is not valid JSON: {exc}", "usage")
 
 
 def _check_gate_pre_release(db: data_mod.Data, evidence_path: str, phase: str, *,
-                            iteration: str | None = None) -> tuple[dict | None, list[str]]:
-    """Evaluate pre-release intake gates during `gate check` and mirror blocks/warnings to stderr."""
+                            work_item: str | None = None) -> tuple[dict | None, list[str]]:
+    """Evaluate pre-release gates during `gate check` and mirror blocks/warnings to stderr."""
     try:
-        return gates.evaluate_pre_release_gate(db, evidence_path, phase, iteration=iteration)
+        return gates.evaluate_pre_release_gate(db, evidence_path, phase, work_item=work_item)
     except gates.GateError as exc:
         sys.stderr.write(str(exc) + "\n")
         for w in exc.extra.get("warnings") or []:
@@ -1152,12 +1149,12 @@ def _check_gate_pre_release(db: data_mod.Data, evidence_path: str, phase: str, *
 
 
 def advance(conf, db, a):
-    store = db.get(a.iteration)
-    if store["kind"] != "iteration":
-        raise intake.IntakeError(f"{a.iteration} is a {store['kind']}, not an iteration", "usage")
+    store = db.get(a.work_item)
+    if store["kind"] != "work_item":
+        raise work_items.WorkItemError(f"{a.work_item} is a {store['kind']}, not a work_item", "usage")
     d = store["data"]
     if d.get("status") == "cancelled":
-        raise intake.IntakeError(f"{data_mod.label(store)} is cancelled", "state")
+        raise work_items.WorkItemError(f"{data_mod.label(store)} is cancelled", "state")
     current = d.get("phase", "selected")
     gates.next_state(current, a.phase, a.rework_reason)
     rework = a.phase == "implementing" and gates.PHASES.index(current) > gates.PHASES.index("implementing")
@@ -1166,14 +1163,14 @@ def advance(conf, db, a):
     pre_warns: list[str] = []
     if not rework:
         if not a.evidence:
-            raise intake.IntakeError("--evidence is required to advance", "usage")
+            raise work_items.WorkItemError("--evidence is required to advance", "usage")
         evidence = gates.read_evidence(a.evidence)
         rid = evidence.get("requirement_id")
         if rid not in set(d.get("legacy", [])) | {store["id"], store["alias"]}:
-            raise intake.IntakeError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
-                                     f"(legacy {d.get('legacy', [])})", "invalid")
-        ok, message, _ = gates.check(a.evidence, a.phase, d.get("work_type"),
-                                     lambda _rid: acceptance.of_iteration(conf.delivery.get("policies") or {}, db, store),
+            raise work_items.WorkItemError(f"{a.evidence} is for requirement {rid!r}, not {data_mod.label(store)} "
+                                           f"(legacy {d.get('legacy', [])})", "invalid")
+        ok, message, _ = gates.check(a.evidence, a.phase, d.get("type") or d.get("work_type"),
+                                     lambda _rid: acceptance.of_work_item(conf.delivery.get("policies") or {}, db, store),
                                      runs=testing.RunLookup(db, conf), here=a.root)
         if not ok:
             raise gates.GateError("gate", message)
@@ -1181,8 +1178,6 @@ def advance(conf, db, a):
             if not d.get("acceptance"):
                 raise gates.GateError("gate", f"BLOCK selected: {data_mod.label(store)} has no acceptance "
                                               f"criteria (its `acceptance` list); they bind engineering")
-            # Pure technical decisions must not be finalized during PM prototyping; autonomous
-            # technical choices must keep candidates and comparisons so engineering can switch easily.
             proto_tech = db.q(kind="decision", linked=store["id"], type="technical", stage="prototype")
             for rec in proto_tech:
                 rd = rec["data"]
@@ -1200,15 +1195,12 @@ def advance(conf, db, a):
                             f"BLOCK selected: autonomous technical choice {data_mod.label(rec)} must "
                             "record at least two compared candidates (or skip_reason) so engineering can switch",
                         )
-        # Only for work that came through a prototype (its history has the handoff to `selected`).
         from_prototype = a.phase == "selected" or any(
             h.get("phase") == "selected" for h in d.get("phase_history", []))
         open_type = {"selected": "product", "planned": "technical"}.get(a.phase)
         if open_type and from_prototype:
-            # Product questions close before the handoff; technical suggestions before the plan.
             still_open = db.q(kind="decision", linked=store["id"], type=open_type, status="proposed")
             if open_type == "technical":
-                # A prototype technical decision promoted by a decided dev/online decision is settled.
                 unresolved = []
                 for rec in still_open:
                     promoted_by = rec.get("promoted_by") or []
@@ -1222,7 +1214,7 @@ def advance(conf, db, a):
                 raise gates.GateError("gate", f"BLOCK {a.phase}: {open_type} decisions linked to "
                                               f"{data_mod.label(store)} are still proposed: {names}")
         if a.phase in gates.PRE_RELEASE_PHASES:
-            pre_release = intake.collect_pre_release_items(db, store)
+            pre_release = work_items.collect_pre_release_items(db, store)
             block_msg, pre_warns = gates.check_pre_release(a.phase, pre_release)
             if block_msg:
                 full_block = f"BLOCK {a.phase}: {block_msg}"
@@ -1234,9 +1226,9 @@ def advance(conf, db, a):
             for w in pre_warns:
                 sys.stderr.write(w + "\n")
     status, stage = gates.STATUS[a.phase]
-    entry = {"phase": a.phase, "at": intake.now(), "by": a.by}
+    entry = {"phase": a.phase, "at": work_items.now(), "by": a.by}
     if a.evidence:
-        entry["evidence"] = intake.portable(Path(a.evidence), conf.root)
+        entry["evidence"] = work_items.portable(Path(a.evidence), conf.root)
     if rework:
         entry["rework_reason"] = a.rework_reason
     changes = {"phase": a.phase, "status": status, "verifying_stage": stage,
@@ -1249,14 +1241,14 @@ def advance(conf, db, a):
         res["notes"] = pre_warns
     if pre_release and (pre_release["hard"] or pre_release["soft"]):
         res["pre_release"] = pre_release
-    ev_name = f"iteration.{a.phase}"
+    ev_name = f"work_item.{a.phase}"
     sr = cfg.state_root()
     if sr is not None and ev_name in callbacks_mod.EVENTS:
         full_rec = db.get(rec["id"])
         adv_ctx = {"phase": a.phase, "by": a.by}
         if entry.get("evidence"):
             adv_ctx["evidence"] = entry["evidence"]
-        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, iteration_rec=full_rec, context=adv_ctx)
+        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, work_item=full_rec, parent_rec=full_rec, context=adv_ctx)
         if cb_res.get("fired"):
             res["callbacks"] = cb_res["fired"]
     return res, pre_warns
@@ -1311,53 +1303,49 @@ def test_command(conf, db, a):
 
 
 def open_intake_hitl(sr) -> dict[str, tuple]:
-    """Id -> `intake.hitl_key` of the open HITL items about an intake item (`current` in the decide view)."""
+    """Id -> `work_items.hitl_key` of the open HITL items about a work_item (`current` in the decide view)."""
     if sr is None:
         return {}
     try:
         items = hitl_items.list_items(sr, status="open")
     except hitl_items.HitlError:
         return {}
-    return {h["id"]: intake.hitl_key(h) for h in items
+    return {h["id"]: work_items.hitl_key(h) for h in items
             if (h.get("origin") or {}).get("kind") == "record"
-            and (h.get("origin") or {}).get("record_kind") == "intake"}
+            and (h.get("origin") or {}).get("record_kind") == "work_item"}
 
 
 def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
-    """`hitl answer` on an intake item: validate the application, close the HITL item, then apply it."""
+    """`hitl answer` on a work_item: validate the application, close the HITL item, then apply it."""
     item = hitl_items.get(sr, a.item_id)
     origin = item.get("origin") or {}
-    if a.choice not in intake.DECISIONS:
-        raise intake.IntakeError(f"{a.choice!r} is not a decision; expected: {', '.join(intake.DECISIONS)}", "usage")
+    if a.choice not in work_items.DECISIONS:
+        raise work_items.WorkItemError(f"{a.choice!r} is not a decision; expected: {', '.join(work_items.DECISIONS)}", "usage")
     rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
-    rules = intake.load_rules(rules_path) if rules_path else None
-    q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
+    rules = work_items.load_rules(rules_path) if rules_path else None
+    q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     was_open = item.get("status") == "open"
     apply_args = SimpleNamespace(id=origin["ref"], by=a.by, decision=a.choice, priority=a.priority,
                                  reason=a.reason or a.text, expect_basis=origin.get("basis"),
                                  expect_prep_hash=origin.get("prep_hash"), dry_run=True)
     if was_open:
-        # Refuses (nothing closed, nothing written) when the answer cannot be applied; the effective
-        # priority and reason are recorded with the answer so a retry applies exactly the same thing.
         eff = q.prep_apply(apply_args)["effective"]
         meta = {"priority": eff["priority"], "reason": eff["reason"]}
     else:
         meta = item.get("answer_meta")
         if meta is not None and ((a.priority and a.priority != meta.get("priority"))
                                  or (a.reason and a.reason != meta.get("reason"))):
-            raise intake.IntakeError(
+            raise work_items.WorkItemError(
                 f"{a.item_id} was already answered with a different priority or reason "
                 f"(priority {meta.get('priority')!r}, reason {meta.get('reason')!r})", "usage")
     answered = hitl_items.answer(sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm,
                                  meta=meta, **ctx)
     if not was_open:
-        # An identical re-answer applies the recorded answer only when the intake item still waits for
-        # it (this closes the crash window between closing the HITL item and applying the decision).
         cur, _ = q.load(origin["ref"])
-        if not (intake.prep_state(cur) == "fresh" and cur["prep"].get("basis") == origin.get("basis")
-                and (origin.get("prep_hash") is None or intake.prep_hash(cur["prep"]) == origin["prep_hash"])
-                and not intake.decided_after_prep(cur)):
-            return {**answered, "intake": None, "warnings": []}
+        if not (work_items.prep_state(cur) == "fresh" and cur["prep"].get("basis") == origin.get("basis")
+                and (origin.get("prep_hash") is None or work_items.prep_hash(cur["prep"]) == origin["prep_hash"])
+                and not work_items.decided_after_prep(cur)):
+            return {**answered, "work_item": None, "warnings": []}
     if meta is not None:
         apply_args.priority, apply_args.reason = meta.get("priority"), meta.get("reason")
     apply_args.dry_run = False
@@ -1368,20 +1356,20 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
     except Exception as exc:  # noqa: BLE001 - a callback problem never undoes the decision
         warnings.append(f"callbacks not emitted: {exc}")
     try:
-        warnings.extend(intake_sync.after_write(a.db))
+        warnings.extend(work_item_sync.after_write(a.db))
     except Exception:  # noqa: BLE001 - a sync problem never undoes the decision
         pass
-    return {**answered, "intake": applied, "warnings": warnings}
+    return {**answered, "work_item": applied, "warnings": warnings}
 
 
 def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
-    """Fire the `intake.<status>` callback after a prep-apply that took a decision (adds `res["callbacks"]`)."""
+    """Fire the `work_item.<status>` callback after a prep-apply that took a decision (adds `res["callbacks"]`)."""
     if sr is None or not any(s.startswith("decision ") for s in res["applied"]):
         return
-    ev_name = f"intake.{res['status']}"
+    ev_name = f"work_item.{res['status']}"
     if ev_name in callbacks_mod.EVENTS:
         item, _ = q.load(res["id"])
-        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
+        cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, work_item=item)
         if cb_res.get("fired"):
             res["callbacks"] = cb_res["fired"]
 
@@ -1405,7 +1393,7 @@ def _emit_collected_intake_events(
     entries: list[dict],
     warnings: list[str] | None = None,
 ) -> None:
-    """Emit creation/acceptance callbacks and wake files for newly collected intake items."""
+    """Emit creation/acceptance callbacks and wake files for newly collected work items."""
     for entry in entries:
         if entry.get("duplicate_ref"):
             continue
@@ -1413,15 +1401,15 @@ def _emit_collected_intake_events(
             try:
                 item, _ = q.load(entry["id"])
                 fired: list[dict] = []
-                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
-                if entry.get("status") == "accepted":
-                    fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
+                fired.extend(callbacks_mod.emit_event(conf, db, sr, "work_item.created", work_item=item).get("fired") or [])
+                if entry.get("status") == "ready":
+                    fired.extend(callbacks_mod.emit_event(conf, db, sr, "work_item.ready", work_item=item).get("fired") or [])
                 if fired:
                     entry["callbacks"] = fired
             except Exception as exc:  # noqa: BLE001 - a callback issue never fails committed items
                 if warnings is not None:
                     warnings.append(f"callbacks not emitted for {entry.get('id')}: {type(exc).__name__}: {exc}")
-        if entry.get("status") == "accepted":
+        if entry.get("status") == "ready":
             wake_files.drop(sr, f"intake-{entry.get('id')}")
         _maybe_drop_prep_wake(sr, q, entry.get("id"))
 
@@ -1490,13 +1478,13 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     at once when the policy holds or drops it; otherwise a later flush retries it. Outlets, G1 to G4 and the owner route
     are the HITL loop's (core/handoff/hitl.py); `now_dt` is injectable for tests.
     """
-    intake.processor_config(conf.delivery.get("intake_processor"))  # a bad config is a usage error
+    work_items.processor_config(conf.delivery.get("intake_processor"))  # a bad config is a usage error
     now_dt = now_dt or dt.datetime.now(dt.timezone.utc)
     out = {"pending": 0, "pushed": 0, "opened": [], "kept": [], "superseded": [], "closed": [], "overview": None,
            "flushed": [], "dry_run": bool(a.dry_run), "reason": None}
     rows = q.list(None, None, view="decide", repro_cannot=repro_cannot(conf, sr))
     held = q.held
-    declined = q.list(None, None, reason_code=intake.CANNOT_REPRODUCE)
+    declined = q.list(None, None, reason_code=work_items.CANNOT_REPRODUCE)
     unannounced = [i for i in declined if not (i.get("repro_attempt") or {}).get("announced_at")]
     out["pending"] = len(rows)
     ref_keys = ("id", "alias", "number", "full_number")
@@ -1513,17 +1501,16 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
     open_by_ref: dict[str, list[dict]] = {}
     for h in hitl_items.list_items(sr, status="open"):
         origin = h.get("origin") or {}
-        if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
+        if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
             open_by_ref.setdefault(origin.get("ref"), []).append(h)
-    # An open HITL item whose intake item is no longer pending (decided or reopened elsewhere) is closed.
     if not a.dry_run:  # an overview left open by an interrupted run is closed first
         for h in hitl_items.list_items(sr, status="open"):
             origin = h.get("origin") or {}
-            if origin.get("kind") == "notice" and origin.get("record_kind") == "intake":
+            if origin.get("kind") == "notice" and origin.get("record_kind") == "work_item":
                 hitl_items.close_item(sr, h["id"], reason="notice", by=a.by)
     pending_ids, held_ids = {r["id"] for r in rows}, {r["id"] for r in held}
     for ref, h in [(ref, h) for ref, hs in open_by_ref.items() if ref not in pending_ids for h in hs]:
-        waits = ref in held_ids  # it is asked again, with what works then, once the reproduction is in
+        waits = ref in held_ids
         if not a.dry_run:
             hitl_items.close_item(sr, h["id"], reason="superseded" if waits else "resolved", by=a.by)
         out["superseded" if waits else "closed"].append(h["id"])
@@ -1535,8 +1522,8 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
         item, _ = q.load(row["id"])
         basis = item["prep"]["basis"]
         existing = open_by_ref.get(row["id"], [])
-        key = intake.question_key(row, item["prep"])
-        keep = next((h for h in existing if intake.hitl_key(h) == key), None)
+        key = work_items.question_key(row, item["prep"])
+        keep = next((h for h in existing if work_items.hitl_key(h) == key), None)
         plan.append((row, item, basis, keep, [h for h in existing if h is not keep]))
     out["items"] = [{**{k: r[k] for k in ("id", "alias", "number", "full_number") if k in r},
                      "title": r.get("title"), **r["prep"]["digest"], "decision": r["offer"]["recommended"],
@@ -1544,9 +1531,9 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
                      "action": "keep" if keep else ("supersede" if old else "open")}
                     for r, _i, _b, keep, old in plan]
     out["message"] = "\n".join([
-        *([intake.auto_declined_line(unannounced, len(declined))] if unannounced else []),
-        *([intake.waiting_repro_line(held)] if held else []),
-        *([intake.overview_body(rows)] if rows else [])])
+        *([work_items.auto_declined_line(unannounced, len(declined))] if unannounced else []),
+        *([work_items.waiting_repro_line(held)] if held else []),
+        *([work_items.overview_body(rows)] if rows else [])])
     if a.dry_run:
         return out
     for row, item, basis, keep, old in plan:
@@ -1557,12 +1544,12 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             hid = keep["id"]
             out["kept"].append(hid)
         else:
-            offer, repro = row["offer"], intake.question_key(row, item["prep"])[-1]
-            fields = intake.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
+            offer, repro = row["offer"], work_items.question_key(row, item["prep"])[-1]
+            fields = work_items.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
             created = hitl_items.open_item(
                 sr, hitl_type="triage_decision", choices=offer["choices"], recommended=offer["recommended"],
-                origin={"kind": "record", "record_kind": "intake", "ref": row["id"], "basis": basis,
-                        "prep_hash": intake.prep_hash(item["prep"]), "blocked": offer["blocked"],
+                origin={"kind": "record", "record_kind": "work_item", "ref": row["id"], "basis": basis,
+                        "prep_hash": work_items.prep_hash(item["prep"]), "blocked": offer["blocked"],
                         "inputs": offer["inputs"], **({"repro": repro} if repro else {})},
                 now=now_dt, **fields)
             hitl_items.notify(sr, created, **ctx)
@@ -1570,17 +1557,13 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             out["opened"].append(hid)
         last = item["prep"].get("pushed") or {}
         if last.get("hitl_id") == hid and last.get("basis") == basis:
-            continue  # already recorded: no history or sync churn on every run
+            continue
         if q.mark_pushed(row["id"], by=a.by, hitl_id=hid, now_dt=now_dt):
             out["pushed"] += 1
-    # One overview of everything pending, whether or not it was pushed before; it goes out in the
-    # same flush as the new items and closes once every configured outlet takes it, at once when the policy holds or drops it.
-    # When a non-local outlet fails (e.g. inside a sandbox), it stays open and queued so a later flush
-    # retries it and closes it once delivered; the next push closes any still-undelivered overview first.
     overview = hitl_items.open_item(
         sr, hitl_type="triage_decision", body=out["message"],
-        title=intake.overview_title(len(rows)) if rows else intake.declined_title(len(unannounced)),
-        quick_replies=intake.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "intake"},
+        title=work_items.overview_title(len(rows)) if rows else work_items.declined_title(len(unannounced)),
+        quick_replies=work_items.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "work_item"},
         now=now_dt)
     out["overview"] = overview["id"]
     action = hitl_items.notify(sr, overview, **ctx).get("action")
@@ -1666,20 +1649,20 @@ def feedback_notify_new(conf, sr, result, *, warnings=None, now_dt=None, loome_r
 def _resolve_trusted_origin(
     db,
     project: str | None,
-    intake_id: str | None,
+    work_item_id: str | None,
     channel_origin_arg: str | None,
     *,
     delivery_cfg: dict | None = None,
 ) -> tuple[dict | None, list[str], dict | None]:
-    """Validate `--channel-origin` against origins stored on `intake_id` (fail-closed G2 guard)."""
-    raw_origin = intake.parse_json_arg(channel_origin_arg, "--channel-origin") if channel_origin_arg else None
+    """Validate `--channel-origin` against origins stored on `work_item_id`'s private feedback sidecar (G2)."""
+    raw_origin = work_items.parse_json_arg(channel_origin_arg, "--channel-origin") if channel_origin_arg else None
     validated_origin = inputs_mod.validate_channel_origin(raw_origin) if raw_origin is not None else None
     trusted_origin = None
     item_repos: list[str] = []
     ref_item: dict | None = None
-    if intake_id:
-        q_ref = intake.Intake(db, project, None, delivery_cfg=delivery_cfg)
-        ref_item, _ = q_ref.load(intake_id)
+    if work_item_id:
+        q_ref = work_items.WorkItems(db, project, None, delivery_cfg=delivery_cfg)
+        ref_item, _ = q_ref.load(work_item_id)
         item_repos = list(ref_item.get("repos") or [])
         stored_origins = [o for o in [ref_item.get("channel_origin")] if isinstance(o, dict)] + [
             r["channel_origin"] for r in (ref_item.get("reports") or [])
@@ -1716,7 +1699,7 @@ def run(a):
     if a.cmd in pure.COMMANDS:
         return pure.run_pure(a.cmd, read_payload(a.payload)), warnings
     if a.cmd == "gate" and a.gcmd == "pre-release":
-        pre = intake.collect_pre_release_items(data_mod.Data(a.db), a.iteration)
+        pre = work_items.collect_pre_release_items(data_mod.Data(a.db), a.work_item)
         return {
             **pre,
             "summary": {
@@ -1729,15 +1712,15 @@ def run(a):
             },
         }, warnings
     if a.cmd == "gate" and a.gcmd == "check":
-        if a.iteration is not None and gates.valid_iteration_ref(a.iteration) is None:
-            raise gates.GateError("usage", f"invalid --iteration reference: {a.iteration!r}")
+        if a.work_item is not None and gates.valid_work_item_ref(a.work_item) is None:
+            raise gates.GateError("usage", f"invalid --work-item reference: {a.work_item!r}")
         ok, message, phase = gates.check(a.evidence, a.phase, resolve=acceptance.resolver(a.config, a.db),
                                          runs=testing.RunLookup.open(a.config, a.db), here=a.root)
         if not ok:
             sys.stderr.write(message + "\n")
             raise gates.GateError("gate", message)
         pre_release, pre_warns = _check_gate_pre_release(
-            data_mod.Data(a.db), a.evidence, phase, iteration=a.iteration,
+            data_mod.Data(a.db), a.evidence, phase, work_item=a.work_item,
         )
         sys.stderr.write(message + "\n")
         for w in pre_warns:
@@ -1850,7 +1833,7 @@ def run(a):
     db = data_mod.Data(a.db)
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
-                "sources": list(intake.sources())}, warnings
+                "sources": list(work_items.sources())}, warnings
     if a.cmd == "pipeline":
         out = pipeline_mod.resolve_signal_hosts(pipeline_mod.status(conf))
         warnings.extend(out.get("warnings") or [])
@@ -1869,15 +1852,15 @@ def run(a):
             warnings.append(f"{out['alias']}: expected the tests to {want}, got {out['outcome']}")
         return out, warnings
     if a.cmd == "tasks":
-        it = db.get(a.iteration)
-        if it["kind"] != "iteration":
-            raise intake.IntakeError(f"{a.iteration} is a {it['kind']}, not an iteration", "usage")
-        tasks = [t for t in db.q(kind="task") if t["data"].get("parent") == it["id"]]
-        return {"iteration": {**data_mod.numbers(it), "id": it["id"], "alias": it["alias"],
-                              "title": it["data"].get("title")},
-                "tasks": tasks}, warnings
+        parent_wi = db.get(a.work_item)
+        if parent_wi["kind"] != "work_item":
+            raise work_items.WorkItemError(f"{a.work_item} is a {parent_wi['kind']}, not a work_item", "usage")
+        children = db.q(kind="work_item", parent=parent_wi["id"])
+        return {"work_item": {**data_mod.numbers(parent_wi), "id": parent_wi["id"], "alias": parent_wi["alias"],
+                              "title": parent_wi["data"].get("title")},
+                "tasks": children}, warnings
     if a.cmd == "decisions":
-        return decision_check.check(db, a.iteration, a.path), warnings
+        return decision_check.check(db, a.work_item, a.path), warnings
     if a.cmd == "decisions_promote":
         repo_roots: dict[str, Path] = {}
         for item in a.repo_root or []:
@@ -1888,7 +1871,7 @@ def run(a):
                 )
             repo_roots[rname] = Path(rpath).expanduser()
         res, p_warnings = decision_promote.promote(
-            conf, db, a.iteration,
+            conf, db, a.work_item,
             release=a.release,
             target_branch=a.target_branch,
             confirm=a.confirm,
@@ -2018,7 +2001,7 @@ def run(a):
         if sr is None:
             raise inputs_mod.InputLedgerError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         if a.inpcmd == "add":
-            origin = intake.parse_json_arg(a.channel_origin, "--channel-origin") if a.channel_origin else None
+            origin = work_items.parse_json_arg(a.channel_origin, "--channel-origin") if a.channel_origin else None
             entry = {
                 "adapter": a.adapter,
                 "source": a.source,
@@ -2050,13 +2033,13 @@ def run(a):
         # promote
         inp = inputs_mod.get_input(sr, a.input_id)
         rules_path = conf.rules_path
-        rules = intake.load_rules(rules_path) if rules_path else None
-        q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
+        rules = work_items.load_rules(rules_path) if rules_path else None
+        q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
         origin = inp.get("channel_origin")
-        if a.target_intake:
+        if a.target_work_item:
             rep = q.attach_report(
-                a.target_intake,
-                source=inp.get("source") if inp.get("source") in intake.sources() else "other",
+                a.target_work_item,
+                source=inp.get("source") if inp.get("source") in work_items.sources() else "other",
                 report_ref=inp.get("ref") or inp["input_id"],
                 input_id=inp["input_id"],
                 requester=(origin or {}).get("actor_slug"),
@@ -2067,11 +2050,10 @@ def run(a):
                 by=a.by,
             )
             disp = inputs_mod.mark_disposition(
-                sr, inp["input_id"], f"attached_to:{rep['alias']}", intake_ref=rep["alias"],
+                sr, inp["input_id"], f"attached_to:{rep['alias']}", work_item_ref=rep["alias"],
             )
-            return {"action": "attached", "input": disp, "intake": rep}, warnings
-        from types import SimpleNamespace
-        src = inp.get("source") if inp.get("source") in intake.sources() else "manual"
+            return {"action": "attached", "input": disp, "work_item": rep}, warnings
+        src = inp.get("source") if inp.get("source") in work_items.sources() else "manual"
         add_args = SimpleNamespace(
             source=src,
             ref=inp.get("ref") or inp["input_id"],
@@ -2079,7 +2061,11 @@ def run(a):
             summary=inp.get("summary") or "",
             requester=(origin or {}).get("actor_slug"),
             assignee=None,
-            kind=a.kind,
+            type=a.type or work_items.DEFAULT_TYPE,
+            kind=None,
+            parent=None,
+            visibility="private",
+            status="intake",
             repo=a.repo or inp.get("repos") or [],
             priority=None,
             link=[],
@@ -2098,14 +2084,14 @@ def run(a):
         created = q.add(add_args)
         if not created.get("duplicate_ref"):
             item_p, _ = q.load(created["id"])
-            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item_p)
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "work_item.created", work_item=item_p)
             if cb_res.get("fired"):
                 created["callbacks"] = cb_res["fired"]
         _maybe_drop_prep_wake(sr, q, created.get("id"))
         disp = inputs_mod.mark_disposition(
-            sr, inp["input_id"], f"promoted_to:{created['alias']}", intake_ref=created["alias"],
+            sr, inp["input_id"], f"promoted_to:{created['alias']}", work_item_ref=created["alias"],
         )
-        return {"action": "promoted", "input": disp, "intake": created}, warnings
+        return {"action": "promoted", "input": disp, "work_item": created}, warnings
     if a.cmd == "handoff":
         sr = cfg.state_root()
         if sr is None:
@@ -2113,7 +2099,7 @@ def run(a):
         handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
         if a.hcmd == "draft":
             trusted_origin, draft_repos, _ref_item = _resolve_trusted_origin(
-                db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery,
+                db, conf.project, a.work_item_id, a.channel_origin, delivery_cfg=conf.delivery,
             )
             return handoff_drafts.create_draft(
                 sr,
@@ -2124,7 +2110,7 @@ def run(a):
                 title=a.title,
                 trust_zone=a.trust_zone,
                 mention=a.mention,
-                intake_id=a.intake_id,
+                work_item_id=a.work_item_id,
                 callback_id=a.callback_id,
                 event_name=a.event_name,
                 hitl_type=a.hitl_type,
@@ -2135,7 +2121,7 @@ def run(a):
                 by=a.by,
             ), warnings
         if a.hcmd == "list":
-            return handoff_drafts.list_drafts(sr, status=a.status, intake_id=a.intake_id), warnings
+            return handoff_drafts.list_drafts(sr, status=a.status, work_item_id=a.work_item_id), warnings
         if a.hcmd == "show":
             return handoff_drafts.get_draft(sr, a.draft_id), warnings
         if a.hcmd == "edit":
@@ -2158,14 +2144,14 @@ def run(a):
         ), warnings
     if a.cmd == "hitl":
         sr = cfg.state_root()
-        intake_item = None
-        if a.intake:
-            q = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
-            intake_item, _ = q.load(a.intake)
+        wi_item = None
+        if a.work_item:
+            q = work_items.WorkItems(db, conf.project, None, delivery_cfg=conf.delivery)
+            wi_item, _ = q.load(a.work_item)
         return handoff_routing.resolve_hitl_route(
             conf.delivery,
             a.hitl_type,
-            intake=intake_item,
+            work_item=wi_item,
             repo=a.repo,
             priority=a.priority,
             interactive_active=a.interactive,
@@ -2175,18 +2161,18 @@ def run(a):
         sr = cfg.state_root()
         if sr is None:
             raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
-        return callbacks_mod.list_archive(sr, limit=a.limit, source=a.source, intake_id=a.intake_id), warnings
+        return callbacks_mod.list_archive(sr, limit=a.limit, source=a.source, work_item_id=a.work_item_id), warnings
     if a.cmd == "callbacks":
         sr = cfg.state_root()
         if sr is None:
             raise callbacks_mod.CallbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         if a.cbcmd in ("list", "outbox"):
-            return callbacks_mod.list_outbox(sr, intake_id=a.intake_id, status=a.status, event_name=a.event), warnings
+            return callbacks_mod.list_outbox(sr, work_item_id=a.work_item_id, status=a.status, event_name=a.event), warnings
         if a.cbcmd == "relay":
             handoff_cfg = conf.delivery.get("handoff") if isinstance(conf.delivery.get("handoff"), dict) else {}
             if a.cbrelaycmd == "list":
                 return callback_relay.list_relay(
-                    sr, adapter=a.adapter, status=a.status, intake_id=a.intake_id, limit=a.limit,
+                    sr, adapter=a.adapter, status=a.status, work_item_id=a.work_item_id, limit=a.limit,
                 ), warnings
             if a.cbrelaycmd == "show":
                 return callback_relay.get_relay(sr, a.relay_id), warnings
@@ -2202,7 +2188,7 @@ def run(a):
                     "confirm_required",
                 )
             trusted_origin, item_repos, ref_item = _resolve_trusted_origin(
-                db, conf.project, a.intake_id, a.channel_origin, delivery_cfg=conf.delivery,
+                db, conf.project, a.work_item_id, a.channel_origin, delivery_cfg=conf.delivery,
             )
             eff_mode = callbacks_mod.resolve_callback_mode(
                 {"mode": None}, ref_item, conf.delivery, adapter_name=a.adapter, loome_root=LOOME_ROOT,
@@ -2223,8 +2209,7 @@ def run(a):
                 mentions=a.mention,
                 trust_zone=a.trust_zone,
                 channel_origin=trusted_origin,
-                intake_id=a.intake_id,
-                iteration_id=a.iteration_id,
+                work_item_id=a.work_item_id,
                 event_name=a.event_name,
                 mode=a.mode,
                 confirmed_by="policy:auto",
@@ -2242,21 +2227,21 @@ def run(a):
                 create_drafts=create_drafts,
                 auto_deliver=auto_deliver,
             ), warnings
-        intake_item = None
-        iteration_rec = None
-        if a.intake:
-            q = intake.Intake(db, conf.project, None, delivery_cfg=conf.delivery)
-            intake_item, _ = q.load(a.intake)
-        if a.iteration:
-            iteration_rec = db.get(a.iteration)
-        ctx = intake.parse_json_arg(a.context, "--context") if a.context else None
+        wi_item = None
+        parent_rec = None
+        if a.work_item:
+            q = work_items.WorkItems(db, conf.project, None, delivery_cfg=conf.delivery)
+            wi_item, _ = q.load(a.work_item)
+        if a.parent:
+            parent_rec = db.get(a.parent)
+        ctx = work_items.parse_json_arg(a.context, "--context") if a.context else None
         return callbacks_mod.emit_event(
-            conf, db, sr, a.event, intake_item=intake_item, iteration_rec=iteration_rec,
+            conf, db, sr, a.event, work_item=wi_item, parent_rec=parent_rec,
             context=ctx, force_draft=bool(a.draft),
         ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
-    rules = intake.load_rules(rules_path) if rules_path else None
-    q = intake.Intake(db, conf.project, rules, delivery_cfg=conf.delivery)
+    rules = work_items.load_rules(rules_path) if rules_path else None
+    q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     try:
         sr = cfg.state_root()
     except Exception as exc:  # noqa: BLE001 - callbacks are optional when loome.json is malformed
@@ -2269,34 +2254,34 @@ def run(a):
         if sr is not None and not res.get("duplicate_ref"):
             item, _ = q.load(res["id"])
             fired: list[dict] = []
-            fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item).get("fired") or [])
-            if res.get("status") == "accepted":
-                fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
+            fired.extend(callbacks_mod.emit_event(conf, db, sr, "work_item.created", work_item=item).get("fired") or [])
+            if res.get("status") == "ready":
+                fired.extend(callbacks_mod.emit_event(conf, db, sr, "work_item.ready", work_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
-        if res.get("status") == "accepted":
-            wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
+        if res.get("status") == "ready":
+            wake_files.drop(sr, f"intake-{res.get('id')}")
         _maybe_drop_prep_wake(sr, q, res.get("id"))
         warnings.extend(q.notes)
         if do_sync:
             raw_tel = (a.source == "telemetry" and not res.get("regressed")
-                       and res.get("status") not in PROMOTED_INTAKE_STATES)
-            warnings.extend(intake_sync.after_write(a.db, raw_telemetry=raw_tel))
+                       and res.get("status") not in PROMOTED_WORK_ITEM_STATES)
+            warnings.extend(work_item_sync.after_write(a.db, raw_telemetry=raw_tel))
         return res, warnings
     if a.icmd == "collect":
         if do_sync and not a.dry_run:
-            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
         res = q.collect(sources=a.source, dry_run=a.dry_run)
         warnings.extend(res.pop("warnings", []) or [])
         if not a.dry_run:
             _emit_collected_intake_events(conf, db, sr, q, res.get("items") or [], warnings=warnings)
             if do_sync and res.get("added"):
-                warnings.extend(intake_sync.after_write(a.db))
+                warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "list":
         if do_sync:
-            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
         out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
@@ -2304,77 +2289,80 @@ def run(a):
             open_hitl=open_intake_hitl(sr) if a.view == "decide" else None, reason_code=a.reason_code,
             repro_cannot=repro_cannot(conf, sr) if a.view == "decide" else None,
             pre_release=a.pre_release,
+            parent=getattr(a, "parent", None),
+            visibility=getattr(a, "visibility", None),
+            types=getattr(a, "type", None),
         )
         if q.held:
             warnings.append(f"{len(q.held)} bug(s) left out until the autopilot has tried to reproduce them: "
                             + ", ".join(data_mod.label(r) for r in q.held))
         warnings.extend(q.notes)
-        warnings.extend(intake_sync.conflict_warnings(db))
+        warnings.extend(work_item_sync.conflict_warnings(db))
         return out, warnings
     if a.icmd == "next":
         if do_sync:
-            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
         out = q.next(assignees=a.assignee, repos=a.repo)
-        warnings.extend(intake_sync.conflict_warnings(db))
+        warnings.extend(work_item_sync.conflict_warnings(db))
         return out, warnings
     if a.icmd == "show":
         if do_sync:
-            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
         return q.show(a.id), warnings
     if a.icmd == "decide":
         res = q.decide(a)
-        ev_name = f"intake.{res['status']}"
-        if res.get("status") == "accepted" or res.get("queued_for_repro"):
+        ev_name = f"work_item.{res['status']}"
+        if res.get("status") == "ready" or res.get("queued_for_repro"):
             wake_files.drop(sr, f"intake-{res.get('id')}")
         if sr is not None and ev_name in callbacks_mod.EVENTS:
             item, _ = q.load(res["id"])
-            cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, intake_item=item)
+            cb_res = callbacks_mod.emit_event(conf, db, sr, ev_name, work_item=item)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "edit":
         out = q.edit(a)
         if out.get("repro_retry"):
-            wake_files.drop(sr, f"intake-{out.get('id')}")  # best effort: the tick may try it again
+            wake_files.drop(sr, f"intake-{out.get('id')}")
         _maybe_drop_prep_wake(sr, q, out.get("id"))
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
     if a.icmd == "repro":
         out = q.repro(a)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
     if a.icmd == "start":
         if do_sync:
-            res, sync_warn = intake_sync.claim_start(q, a, conf.workdir, conf.root, a.db)
+            res, sync_warn = work_item_sync.claim_start(q, a, conf.workdir, conf.root, a.db)
             warnings.extend(sync_warn)
         else:
             res = q.start(a, conf.workdir, conf.root)
         if sr is not None:
             item, _ = q.load(res["id"])
-            it_rec = db.get(res["iteration"]["id"]) if (res.get("iteration") or {}).get("id") else None
-            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.linked", intake_item=item, iteration_rec=it_rec)
+            parent_rec = db.get(res["parent"]) if res.get("parent") else None
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "work_item.in_progress", work_item=item, parent_rec=parent_rec)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
-            try:  # the new iteration is known to stop control at once, so its sessions bind without a command
+            try:
                 stops_mod.refresh_index(sr, stops_mod.index_records(db))
-            except Exception:  # noqa: BLE001 - binding then waits for the next index refresh
+            except Exception:  # noqa: BLE001
                 pass
         return res, warnings
     if a.icmd == "complete":
         res = q.complete(a)
         if sr is not None:
             item, _ = q.load(res["id"])
-            cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.done", intake_item=item)
+            cb_res = callbacks_mod.emit_event(conf, db, sr, "work_item.done", work_item=item)
             if cb_res.get("fired"):
                 res["callbacks"] = cb_res["fired"]
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "attach-report":
         res = q.attach_report(
@@ -2384,12 +2372,12 @@ def run(a):
             note=a.note, by=a.by,
         )
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "archive":
         res = q.archive(a.id, by=a.by, reason=a.reason)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "archive-stale":
         res = q.archive_stale(
@@ -2397,47 +2385,47 @@ def run(a):
             include_work=a.include_work, confirm=a.confirm,
         )
         if do_sync and not a.dry_run and res.get("archived"):
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "callback-add":
         res = q.add_callback(a.id, a.callback, by=a.by)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "prep-record":
         res = q.prep_record(a)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "push":
         if do_sync and not a.dry_run:
-            _pulled, sync_warn = intake_sync.pull_if_stale(a.db)
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
-        intake.processor_config(conf.delivery.get("intake_processor"))
+        work_items.processor_config(conf.delivery.get("intake_processor"))
         res = intake_push(conf, q, sr, a)
         warnings.extend(q.notes)
         if do_sync and (res.get("pushed") or res.get("auto_declined")):
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "prep-apply":
         res = q.prep_apply(a)
         emit_intake_callbacks(conf, db, sr, q, res)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "link":
         out = q.link(a, remove=False)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
     if a.icmd == "unlink":
         out = q.link(a, remove=True)
         if do_sync:
-            warnings.extend(intake_sync.after_write(a.db))
+            warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
     out = q.apply_all()
     if do_sync and out:
-        warnings.extend(intake_sync.after_write(a.db))
+        warnings.extend(work_item_sync.after_write(a.db))
     return out, warnings
 
 
@@ -2499,7 +2487,7 @@ def run_hitl(a):
         item = hitl_items.get(sr, a.item_id)
         origin = item.get("origin") or {}
         meta = run_outcome.check_answers(item, a.choice, a.answer, a.text)
-        if origin.get("kind") == "record" and origin.get("record_kind") == "intake":
+        if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
         if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
@@ -2560,8 +2548,8 @@ def autopilot_hooks(a) -> dict:
     def project() -> dict:
         if not parts:
             conf = cfg.load(a.config)
-            rules = intake.load_rules(conf.rules_path) if conf.rules_path else None
-            parts.update(conf=conf, q=intake.Intake(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery))
+            rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+            parts.update(conf=conf, q=work_items.WorkItems(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery))
         return parts
 
     def _requirement_branches_map() -> dict[str, list[str]]:
@@ -2575,14 +2563,25 @@ def autopilot_hooks(a) -> dict:
         db_conn = project()["q"].data
         out_edges = (rec.get("links") or {}).get("out") or []
         req_keys: list[str] = []
+        # Check self first (promoted work items carry their own legacy keys), then parent and linked work items.
+        candidate_targets = [rec]
+        parent_id = (rec.get("data") or {}).get("parent")
+        if parent_id:
+            try:
+                candidate_targets.append(db_conn.get(parent_id))
+            except data_mod.DataError:
+                pass
         for edge in out_edges:
-            if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on", "led_to"):
+            if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on"):
                 continue
             try:
                 target = db_conn.get(edge["dst"])
             except data_mod.DataError:
                 continue
-            if target.get("kind") != "iteration":
+            if target.get("kind") == "work_item":
+                candidate_targets.append(target)
+        for target in candidate_targets:
+            if target.get("kind") != "work_item":
                 continue
             td = target.get("data") or {}
             for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
@@ -2635,9 +2634,9 @@ def autopilot_hooks(a) -> dict:
     def ready() -> list[dict]:
         p = project()
         try:
-            with _deadline(60, "intake sync"):
-                intake_sync.pull_if_stale(a.db)  # best effort, like `intake next`
-        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001
             pass
         out = []
         for b in p["q"].list(None, None, ready=True, auto_start=True):
@@ -2645,17 +2644,17 @@ def autopilot_hooks(a) -> dict:
             rec = p["q"].data.get(b["id"])
             repos = list(item.get("repos") or [])
             req_branches = _linked_requirement_branches(rec, repos or None)
-            out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"), "kind": b.get("kind"),
-                        "summary": item.get("summary"), "repos": repos,
-                        "prep_state": intake.prep_state(item),
+            out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"),
+                        "type": b.get("type"), "summary": item.get("summary"), "repos": repos,
+                        "prep_state": work_items.prep_state(item),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
-                        "answers": intake.owner_answers(item)})
+                        "answers": work_items.owner_answers(item)})
         return out
 
     def start(item_id: str, key: str):
-        a2 = build_parser().parse_args([*glob, "intake", "start", item_id, "--by", "autopilot", "--key", key])
-        with _deadline(180, "intake start"):
+        a2 = build_parser().parse_args([*glob, "work-item", "start", item_id, "--by", "autopilot", "--key", key])
+        with _deadline(180, "work-item start"):
             return run(a2)[0]
 
     def repo_path(name: str):
@@ -2665,70 +2664,67 @@ def autopilot_hooks(a) -> dict:
         return project()["conf"].root
 
     def repro_pending() -> list[dict]:
-        """Bugs waiting for their one repro attempt: a rule or owner-confirmed `--queue-repro` (`match.get("by")`)
-        will accept them once reproduced, their question would otherwise go to the owner now, or new information
-        allowed another attempt."""
         q = project()["q"]
         asked = {r["id"] for r in q.list(None, None, view="decide")}
         out = []
         for item in q.all():
             match = item.get("rule_match") or {}
-            rule = item["status"] == "new" and (match.get("auto_start") is True or bool(match.get("by")))
-            if not intake.awaiting_repro(item) or not (rule or item["_id"] in asked or item.get("repro_released")):
+            rule = item["status"] == "intake" and (match.get("auto_start") is True or bool(match.get("by")))
+            if not work_items.awaiting_repro(item) or not (rule or item["_id"] in asked or item.get("repro_released")):
                 continue
-            priority = (match.get("priority") if rule else None) or intake.fresh_digest(item).get("priority")
+            priority = (match.get("priority") if rule else None) or work_items.fresh_digest(item).get("priority")
             repos = list(item.get("repos") or [])
             rec = q.data.get(item["_id"])
             req_branches = _linked_requirement_branches(rec, repos or None)
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
-                        "kind": "bug", "summary": item.get("summary"), "repos": repos,
-                        "prep_state": intake.prep_state(item),
+                        "type": "bug", "summary": item.get("summary"), "repos": repos,
+                        "prep_state": work_items.prep_state(item),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
-                        "released": list(item.get("repro_released") or []), "basis": intake.repro_basis(item),
+                        "released": list(item.get("repro_released") or []), "basis": work_items.repro_basis(item),
                         "_order": (priority or item.get("priority") or "P9", item.get("received_at") or "")})
         out.sort(key=lambda i: i.pop("_order"))
         return out
 
     def prep_pending() -> list[dict]:
-        """All `work`-bucket items in PREP_STATES awaiting fresh preprocessing (owner and colleague items)."""
         p = project()
         try:
-            with _deadline(60, "intake sync"):
-                intake_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001
             pass
         q = p["q"]
         pending = q.prep_pending()
         if not pending:
             return []
-        open_intake = [
-            {k: r[k] for k in ("number", "alias", "id", "status", "kind", "title", "requester") if r.get(k)}
+        open_work_items = [
+            {k: r[k] for k in ("number", "alias", "id", "status", "type", "title", "requester") if r.get(k)}
             for r in q.list(None, None)[:30]
         ]
-        recent_iterations = []
-        for rec in q.data.q(kind="iteration", text=None):
+        recent_work_items = []
+        for rec in q.data.q(kind="work_item", text=None):
             td = rec.get("data") or {}
-            if td.get("status") in ("done", "cancelled", "released"):
+            if td.get("status") in ("done", "cancelled", "released", "declined", "duplicate", "archived"):
                 continue
             if p["conf"].project and td.get("project") not in (None, p["conf"].project):
                 continue
-            recent_iterations.append({
+            recent_work_items.append({
                 "ref": data_mod.label(rec),
+                "type": td.get("type"),
                 "status": td.get("status"),
                 "title": td.get("title"),
                 **({"legacy": td["legacy"]} if td.get("legacy") else {}),
             })
-            if len(recent_iterations) >= 20:
+            if len(recent_work_items) >= 20:
                 break
-        intake_records = {
+        wi_records = {
             r["id"]: r for r in q.data.get_many([row["id"] for row in pending])
             if isinstance(r, dict) and r.get("id") and "error" not in r
         }
-        ctx_summary = {"open_intake": open_intake, "recent_iterations": recent_iterations}
+        ctx_summary = {"open_work_items": open_work_items, "recent_work_items": recent_work_items}
         out: list[dict] = []
         for row in pending:
-            rec = intake_records.get(row["id"])
+            rec = wi_records.get(row["id"])
             req_branches = _linked_requirement_branches(rec, row.get("repos") or None)
             if req_branches:
                 row["requirement_branches"] = req_branches
@@ -2737,38 +2733,35 @@ def autopilot_hooks(a) -> dict:
         return out
 
     def record_prep(item_id: str, data: dict) -> dict:
-        """Store an automatic prep result without notifying reporters."""
-        with _deadline(60, "intake prep-record"):
+        with _deadline(60, "work-item prep-record"):
             res = project()["q"].prep_record(SimpleNamespace(id=item_id, data=data, by="autopilot:prep"))
         try:
-            with _deadline(60, "intake sync"):
-                intake_sync.after_write(a.db)
-        except Exception:  # noqa: BLE001 - a sync problem never undoes the record
+            with _deadline(60, "work-item sync"):
+                work_item_sync.after_write(a.db)
+        except Exception:  # noqa: BLE001
             pass
         return res
 
     def record_repro(item_id: str, result: dict):
-        """Store a repro run's result. No callback fires: an automatic decline tells no reporter."""
-        with _deadline(60, "intake repro"):
+        with _deadline(60, "work-item repro"):
             res = project()["q"].repro_result(
                 item_id, result, by="autopilot",
                 repos=result.get("repos"), branch=result.get("branch"),
             )
         if res.get("recorded"):
             try:
-                with _deadline(60, "intake sync"):
-                    intake_sync.after_write(a.db)
-            except Exception:  # noqa: BLE001 - a sync problem never undoes the record
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
                 pass
         return res
 
     def label(item_id: str) -> str | None:
-        """The intake item's own number (else its alias), for naming a run in HITL titles."""
         try:
             item, _ = project()["q"].load(item_id)
-        except Exception:  # noqa: BLE001 - the caller falls back to the run id
+        except Exception:  # noqa: BLE001
             return None
-        return data_mod.label(intake.ident(item))
+        return data_mod.label(work_items.ident(item))
 
     def accept(item_id: str, repo: str, branch: str, base: str) -> dict | None:
         p = project()
@@ -2781,26 +2774,26 @@ def autopilot_hooks(a) -> dict:
         p = project()
         db_cb = data_mod.Data(a.db)
         item, _ = p["q"].load(item_id)
-        it_rec = None
-        work_items = item.get("work_items") or []
-        if work_items:
+        parent_rec = None
+        parent_id = item.get("parent")
+        if parent_id:
             try:
-                it_rec = db_cb.get(work_items[-1])
+                parent_rec = db_cb.get(parent_id)
             except data_mod.DataError:
-                it_rec = None
+                parent_rec = None
         return callbacks_mod.emit_event(
             p["conf"], db_cb, sr_cb, event_name,
-            intake_item=item, iteration_rec=it_rec, context=ctx,
+            work_item=item, parent_rec=parent_rec, context=ctx,
         )
 
     def collect_intake() -> dict:
         p = project()
         try:
-            with _deadline(60, "intake sync"):
-                intake_sync.pull_if_stale(a.db)
-        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001
             pass
-        with _deadline(90, "intake collect"):
+        with _deadline(90, "work-item collect"):
             res = p["q"].collect()
         sr_cb = cfg.state_root()
         cb_warnings: list[str] = []
@@ -2809,9 +2802,9 @@ def autopilot_hooks(a) -> dict:
             res.setdefault("warnings", []).extend(cb_warnings)
         if res.get("added"):
             try:
-                with _deadline(60, "intake sync"):
-                    intake_sync.after_write(a.db)
-            except Exception:  # noqa: BLE001 - a sync problem never undoes collected records
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
                 pass
         return res
 
@@ -2893,7 +2886,7 @@ def run_autopilot(a):
             workdir = None
         return {"job": autopilot_mod.render_trigger(sr, workdir=workdir),
                 "note": "printed only; nothing was installed (pass --install to opt in)"}, warnings
-    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_only=a.intake_ref, **autopilot_hooks(a))
+    out = autopilot_mod.tick(sr, hitl_ctx=_hitl_ctx(a), intake_only=a.work_item_ref, **autopilot_hooks(a))
     return out, warnings
 
 
@@ -3000,7 +2993,7 @@ def run_worktree(a):
         return worktree_bind_mod.list_unbound(sr, roots=roots, include_main=a.include_main)
     if a.wtcmd == "bind":
         return worktree_bind_mod.bind_worktree(
-            sr, a.path, issue_ref=a.issue, intake_ref=a.intake, iteration_ref=a.iteration,
+            sr, a.path, work_item_ref=a.work_item,
             session_id=a.session, host=a.host, title=a.title, source="bind",
         )
     try:
@@ -3008,7 +3001,7 @@ def run_worktree(a):
     except cfg.ConfigError:
         project = None
     return worktree_bind_mod.adopt_worktree(
-        sr, a.path, issue=a.issue, intake_ref=a.intake, iteration=a.iteration,
+        sr, a.path, work_item=a.work_item,
         title=a.title, session=a.session, host=a.host, db=data_mod.Data(a.db), project=project,
     )
 
@@ -3022,38 +3015,38 @@ def run_stops(a):
     if a.stcmd in ("track", "progress"):
         return stops_mod.session_work(sr, data_mod.Data(a.db), cfg.load(a.config).project, a)
     if a.stcmd == "bind":
-        if not (a.session or a.cwd):  # the calling session names its own issue
-            return stops_mod.declare(sr, a.issue)
-        return st.bind(sr, a.issue, session=a.session, cwd=a.cwd, desktop_session=a.desktop_session)
+        if not (a.session or a.cwd):
+            return stops_mod.declare(sr, a.work_item)
+        return st.bind(sr, a.work_item, session=a.session, cwd=a.cwd, desktop_session=a.desktop_session)
     if a.stcmd == "unbind":
-        return st.unbind(sr, a.issue)
+        return st.unbind(sr, a.work_item)
     if a.stcmd == "lookup":
         found = st.lookup(sr, a.session, a.cwd, learn=False)
-        return {"bound": bool(found), "issue": found["issue"]["ref"] if found else None,
+        return {"bound": bool(found), "work_item": found["issue"]["ref"] if found else None,
                 "via": found["via"] if found else None}
     if a.stcmd == "ready":
         criteria = st.normalize_criteria(a.criterion)
-        if not criteria:  # the item's own record is the source of truth when it lists acceptance criteria
+        if not criteria:
             try:
-                criteria = st.normalize_criteria(data_mod.Data(a.db).get(a.issue)["data"].get("acceptance"))
-            except Exception:  # noqa: BLE001 - no store or no such record: the gate decides on what is local
+                criteria = st.normalize_criteria(data_mod.Data(a.db).get(a.work_item)["data"].get("acceptance"))
+            except Exception:  # noqa: BLE001
                 criteria = []
-        return st.mark_ready(sr, a.issue, criteria or None)
+        return st.mark_ready(sr, a.work_item, criteria or None)
     if a.stcmd == "criteria":
-        return st.mark_criteria(sr, a.issue, met=a.met, unmet=a.unmet)
+        return st.mark_criteria(sr, a.work_item, met=a.met, unmet=a.unmet)
     if a.stcmd == "done":
-        return st.mark_done(sr, a.issue)
+        return st.mark_done(sr, a.work_item)
     if a.stcmd == "pause":
-        return st.set_paused(sr, a.issue, not a.off)
+        return st.set_paused(sr, a.work_item, not a.off)
     if a.stcmd == "mode":
         if bool(a.cause) != bool(a.mode):
             raise stops_mod.StopsError("mode takes a cause and a mode, or neither", "usage")
         return {"modes": st.set_mode(sr, a.cause, a.mode) if a.cause else st.load_modes(sr)}
     if a.stcmd == "ask":
-        return stops_mod.ask(sr, a.issue, gate=a.gate, title=a.title, body=a.body, choices=a.choice,
+        return stops_mod.ask(sr, a.work_item, gate=a.gate, title=a.title, body=a.body, choices=a.choice,
                              recommended=a.recommended, notify_ctx=_hitl_ctx(a))
     if a.stcmd == "report":
-        return stops_mod.report(sr, days=a.days, issue=a.issue)
+        return stops_mod.report(sr, days=a.days, issue=a.work_item)
     if a.stcmd == "proposals":
         return stops_mod.proposals(Path(a.audit))
     if a.stcmd == "index":
@@ -3188,7 +3181,7 @@ def main(argv=None) -> int:
         if exc.code in ("lease_held", "lease_needed"):
             return EXIT_CONFLICT
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
-    except (intake.IntakeError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
+    except (work_items.WorkItemError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
             decision_promote.DecisionPromoteError, signals_mod.SignalError, feedback_mod.FeedbackError,
             inputs_mod.InputLedgerError, callbacks_mod.CallbackError, handoff_routing.RoutingError,
             observations_mod.ObservationError) as exc:

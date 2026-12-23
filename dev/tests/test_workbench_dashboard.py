@@ -148,31 +148,25 @@ class DashboardProjectionTests(WorkbenchCase):
         self.assertNotEqual(dash_after["fleet"]["pools"]["agy-gemini"]["health"], "circuit_open")
         self.assertIsNone(dash_after["fleet"]["pools"]["agy-gemini"]["circuit_breaker"])
 
-    def test_build_issues_resolves_linked_accepted_and_done_intake_runs_to_iterations(self):
-        iterations = [
-            {"id": "rec-it-1", "alias": "feat-one", "number": "IT-101", "title": "Feature One", "status": "in_progress"},
-            {"id": "rec-it-2", "alias": "feat-two", "number": "IT-102", "title": "Feature Two", "status": "in_progress"},
-            {"id": "rec-it-3", "alias": "feat-three", "number": "IT-103", "title": "Feature Three", "status": "in_progress"},
+    def test_build_issues_resolves_work_item_runs(self):
+        work_items_open = [
+            {"id": "wi-1", "alias": "feat-one", "number": "WI-101", "status": "in_progress", "title": "Feature One"},
+            {"id": "wi-2", "alias": "feat-two", "number": "WI-102", "status": "ready", "title": "Feature Two"},
         ]
-        intake_open = [
-            {"id": "in-linked-id", "alias": "IN-1", "status": "linked", "title": "Linked", "work_items": ["IT-101"]},
-            {"id": "in-accepted-id", "alias": "IN-2", "number": "IN-202", "status": "accepted", "title": "Accepted", "work_items": ["rec-it-2"]},
-        ]
-        intake_extra = [
-            {"id": "in-done-id", "alias": "IN-3", "status": "done", "title": "Done", "work_items": [{"id": "rec-it-3"}]},
+        work_items_extra = [
+            {"id": "wi-3", "alias": "feat-three", "number": "WI-103", "status": "done", "title": "Feature Three"},
         ]
         all_runs = [
-            {"run_id": "r-linked", "status": "running", "intake_ref": "in-linked-id", "branch": "autopilot/1"},
-            {"run_id": "r-accepted", "status": "ready", "intake_ref": "IN-202", "branch": "autopilot/2"},
-            {"run_id": "r-done", "status": "ready", "intake_ref": "in-done-id", "branch": "autopilot/3"},
+            {"run_id": "r-1", "status": "running", "work_item_ref": "wi-1", "branch": "autopilot/1"},
+            {"run_id": "r-2", "status": "ready", "work_item_ref": "WI-102", "branch": "autopilot/2"},
+            {"run_id": "r-3", "status": "ready", "work_item_ref": "wi-3", "branch": "autopilot/3"},
         ]
-        issues = dashboard._build_issues([], iterations, all_runs, intake_open, [], intake_extra=intake_extra)
+        issues = dashboard._build_issues([], all_runs, work_items_open, [], work_items_extra=work_items_extra)
         by_ref = {i["ref"]: i for i in issues}
-        # All 3 runs bound to their IT-* iterations with zero orphan entries!
         self.assertEqual(set(by_ref), {"feat-one", "feat-two", "feat-three"})
-        self.assertEqual([r["run_id"] for r in by_ref["feat-one"]["runs"]], ["r-linked"])
-        self.assertEqual([r["run_id"] for r in by_ref["feat-two"]["runs"]], ["r-accepted"])
-        self.assertEqual([r["run_id"] for r in by_ref["feat-three"]["runs"]], ["r-done"])
+        self.assertEqual([r["run_id"] for r in by_ref["feat-one"]["runs"]], ["r-1"])
+        self.assertEqual([r["run_id"] for r in by_ref["feat-two"]["runs"]], ["r-2"])
+        self.assertEqual([r["run_id"] for r in by_ref["feat-three"]["runs"]], ["r-3"])
 
     def test_hitl_gate_preserved_and_user_pause_excluded(self):
         self.seed()

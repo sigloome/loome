@@ -272,8 +272,7 @@ def enqueue(
     mentions: list[Any] | None = None,
     trust_zone: str = "internal_im",
     channel_origin: dict[str, Any] | None = None,
-    intake_id: str | None = None,
-    iteration_id: str | None = None,
+    work_item_id: str | None = None,
     draft_id: str | None = None,
     event_name: str | None = None,
     callback_id: str | None = None,
@@ -388,8 +387,7 @@ def enqueue(
             "body": norm_body,
             "trust_zone": trust_zone,
             "channel_origin": channel_origin,
-            "intake_id": intake_id,
-            "iteration_id": iteration_id,
+            "work_item_id": work_item_id,
             "event_name": event_name,
             "mode": mode,
             "confirmed_by": confirmed_by,
@@ -413,10 +411,10 @@ def list_relay(
     *,
     adapter: str | None = None,
     status: str | None = "pending",
-    intake_id: str | None = None,
+    work_item_id: str | None = None,
     limit: int | None = None,
 ) -> list[dict[str, Any]]:
-    """List relay queue entries filtered by adapter, folded status (`pending|sent|failed|all`), and intake."""
+    """List relay queue entries filtered by adapter, folded status (`pending|sent|failed|all`), and work item."""
     if status is not None and status != "all" and status not in RELAY_STATUSES:
         raise RelayError(
             f"invalid relay status {status!r}; expected: {', '.join((*RELAY_STATUSES, 'all'))}",
@@ -438,7 +436,7 @@ def list_relay(
             continue
         if status and status != "all" and item.get("status") != status:
             continue
-        if intake_id and item.get("intake_id") != intake_id:
+        if work_item_id and item.get("work_item_id") != work_item_id:
             continue
         out.append(item)
     out.sort(key=lambda r: (str(r.get("created_at") or ""), str(r.get("relay_id") or "")))
@@ -537,7 +535,7 @@ def ack_relay(
             idempotency_key=idem,
             by=str(existing_sent.get("by") or consumer),
             draft_id=target_item.get("draft_id"),
-            intake_id=target_item.get("intake_id"),
+            work_item_id=target_item.get("work_item_id"),
             callback_id=target_item.get("callback_id"),
             event_name=target_item.get("event_name"),
             external_ref=eff_ext_ref,
@@ -574,7 +572,7 @@ def ack_relay(
         idempotency_key=idem,
         by=consumer,
         draft_id=target_item.get("draft_id"),
-        intake_id=target_item.get("intake_id"),
+        work_item_id=target_item.get("work_item_id"),
         callback_id=target_item.get("callback_id"),
         event_name=target_item.get("event_name"),
         external_ref=relay_receipt.get("external_ref"),
@@ -635,7 +633,7 @@ def sync_sent_receipts_to_handoff(state_root: Path) -> int:
             idempotency_key=idem,
             by=str(rec.get("by") or "relay"),
             draft_id=item.get("draft_id"),
-            intake_id=item.get("intake_id"),
+            work_item_id=item.get("work_item_id"),
             callback_id=item.get("callback_id"),
             event_name=item.get("event_name"),
             external_ref=rec.get("external_ref"),

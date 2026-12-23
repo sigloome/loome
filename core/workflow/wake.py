@@ -1,6 +1,6 @@
 """Wake files: `<state-root>/autopilot/wake/*` tells the autopilot tick that something changed.
 
-Writers (intake writes, run ends, `hitl answer`) drop a file; the tick consumes them. Dropping
+Writers (work item writes, run ends, `hitl answer`) drop a file; the tick consumes them. Dropping
 is best effort and never raises. Standard library only.
 """
 

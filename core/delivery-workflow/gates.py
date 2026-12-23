@@ -72,12 +72,13 @@ def require(condition, message, code="gate"):
         raise GateError(code, message)
 
 
-def review_gate(policies: dict, iterations) -> str:
-    """Who accepts work of these iteration records: `required` (a person) or `auto` (loome).
+def review_gate(policies: dict, work_items) -> str:
+    """Who accepts work of these work_item records: `required` (a person) or `auto` (loome).
 
-    Per iteration: its own `review_gate` field, else the first rule whose `when.iteration` globs match
-    its number, alias or requirement ids, else `default`. One `required` is enough. No iteration, or no
-    policy: `required`. `human_acceptance_before_merge` is the older key, read when `review_gate` is absent.
+    Per work_item: its own `review_gate` field, else the first rule whose `when.work_item` (or legacy
+    `when.iteration`) globs match its number, alias or legacy ids, else `default`. One `required` is
+    enough. No work_item, or no policy: `required`. `human_acceptance_before_merge` is the older key,
+    read when `review_gate` is absent.
     """
     require(isinstance(policies, dict), "delivery.policies must be an object", "invalid")
     policy = policies.get("review_gate")
@@ -90,18 +91,29 @@ def review_gate(policies: dict, iterations) -> str:
     require(isinstance(rules, list), f"{where}.rules must be a list", "invalid")
     for rule in rules:
         when = rule.get("when") if isinstance(rule, dict) else None
-        globs = when.get("iteration") if isinstance(when, dict) and set(when) == {"iteration"} else None
+        key = None
+        if isinstance(when, dict) and len(when) == 1:
+            if "work_item" in when:
+                key = "work_item"
+            elif "iteration" in when:
+                key = "iteration"
+        globs = when.get(key) if key else None
         require(isinstance(globs, list) and globs and all(isinstance(g, str) and g for g in globs)
                 and rule.get("gate") in REVIEW_GATES,
-                f"{where} rule needs when.iteration (a list of globs) and gate (required or auto): {rule!r}", "invalid")
+                f"{where} rule needs when.work_item (a list of globs) and gate (required or auto): {rule!r}", "invalid")
     modes = set()
-    for rec in iterations:
+    for rec in work_items:
         data = rec["data"]
         own = data.get("review_gate")
         require(own is None or own in REVIEW_GATES, f"review_gate {own!r} must be required or auto", "invalid")
         names = [n for n in (rec.get("number"), rec.get("alias"), *(data.get("legacy") or [])) if n]
-        modes.add(own or next((r["gate"] for r in rules for g in r["when"]["iteration"]
-                               if any(fnmatch.fnmatchcase(n, g) for n in names)), policy["default"]))
+        matched = None
+        for r in rules:
+            gl = r["when"].get("work_item") or r["when"].get("iteration") or []
+            if any(fnmatch.fnmatchcase(n, g) for g in gl for n in names):
+                matched = r["gate"]
+                break
+        modes.add(own or matched or policy["default"])
     return "auto" if modes == {"auto"} else "required"
 
 
@@ -719,19 +731,20 @@ def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None,
         for item in open_soft:
             warns.append(f"WARN pre-release (soft/warns_release): {_format_pre_release_item(item)}")
 
-    iter_info = pre_release.get("iteration") if isinstance(pre_release.get("iteration"), dict) else {}
-    iter_ref = _pre_release_label(iter_info) if iter_info else "<iteration>"
+    wi_info = pre_release.get("work_item") or pre_release.get("iteration")
+    wi_info = wi_info if isinstance(wi_info, dict) else {}
+    wi_ref = _pre_release_label(wi_info) if wi_info else "<work_item>"
     for item in unconfirmed:
         item_ref = _pre_release_label(item)
         warns.append(
             f"WARN pre-release mode unconfirmed for {item_ref} "
             f"(currently {item.get('mode')}/{item.get('rel')}): confirm hard vs soft via "
-            f"`delivery.py intake link {item_ref} blocks_release|warns_release {iter_ref}`"
+            f"`delivery.py work-item link {item_ref} blocks_release|warns_release {wi_ref}`"
         )
     return block_msg, warns
 
 
-def valid_iteration_ref(val) -> str | None:
+def valid_work_item_ref(val) -> str | None:
     """Return stripped non-empty, non-leading-dash string reference, or None if invalid."""
     if isinstance(val, str):
         cleaned = val.strip()
@@ -740,19 +753,24 @@ def valid_iteration_ref(val) -> str | None:
     return None
 
 
-def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
-                              iteration: str | None = None) -> tuple[dict | None, list[str]]:
-    """Resolve the target iteration and evaluate pre-release intake gates for `gate check` / `check_gate.py`.
+valid_iteration_ref = valid_work_item_ref
 
-    - Explicit `--iteration` is strictly validated (exit 2 on invalid syntax/non-iteration, exit 1 if missing/ambiguous).
+
+def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
+                              work_item: str | None = None,
+                              iteration: str | None = None) -> tuple[dict | None, list[str]]:
+    """Resolve the target work_item and evaluate pre-release gates for `gate check` / `check_gate.py`.
+
+    - Explicit `--work-item` is strictly validated (exit 2 on invalid syntax/non-work_item, exit 1 if missing/ambiguous).
     - Fallback `evidence["requirement_id"]` is strictly guarded against non-strings and leading `-` so it never
       crashes with `TypeError` or `DataError("usage")`, and NEVER silently fails open on `ambiguous` during
       `released`/`completed`.
     """
-    if iteration is not None:
-        explicit_ref = valid_iteration_ref(iteration)
+    target_arg = work_item if work_item is not None else iteration
+    if target_arg is not None:
+        explicit_ref = valid_work_item_ref(target_arg)
         if explicit_ref is None:
-            raise GateError("usage", f"invalid --iteration reference: {iteration!r}")
+            raise GateError("usage", f"invalid --work-item reference: {target_arg!r}")
     else:
         explicit_ref = None
 
@@ -760,7 +778,7 @@ def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
         return None, []
 
     import data as data_mod  # noqa: PLC0415 - lazy import keeps gates.py lightweight outside pre-release phases
-    import intake  # noqa: PLC0415
+    import work_items as work_items_mod  # noqa: PLC0415
 
     if explicit_ref is not None:
         try:
@@ -769,33 +787,33 @@ def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
             if exc.code == "ambiguous":
                 raise GateError(
                     "ambiguous",
-                    f"BLOCK {phase}: --iteration {explicit_ref!r} is ambiguous; pass an exact iteration number, alias or ID",
+                    f"BLOCK {phase}: --work-item {explicit_ref!r} is ambiguous; pass an exact work item number, alias or ID",
                 ) from exc
             if exc.code == "not_found":
-                raise GateError("gate", f"BLOCK {phase}: --iteration {explicit_ref!r} not found") from exc
+                raise GateError("gate", f"BLOCK {phase}: --work-item {explicit_ref!r} not found") from exc
             if exc.code in ("uninitialized", "usage"):
                 raise GateError(
                     "gate",
-                    f"BLOCK {phase}: data store is not available for --iteration {explicit_ref!r} ({exc})",
+                    f"BLOCK {phase}: data store is not available for --work-item {explicit_ref!r} ({exc})",
                 ) from exc
             raise
-        if it.get("kind") != "iteration":
-            raise GateError("usage", f"--iteration {explicit_ref!r} is a {it.get('kind')}, not an iteration")
+        if it.get("kind") != "work_item":
+            raise GateError("usage", f"--work-item {explicit_ref!r} is a {it.get('kind')}, not a work_item")
     else:
         rid = read_evidence(evidence_path).get("requirement_id")
         if rid is None or (isinstance(rid, str) and not rid.strip()):
             return None, []
-        ref = valid_iteration_ref(rid)
+        ref = valid_work_item_ref(rid)
         if ref is None:
             if phase in PRE_RELEASE_BLOCK_PHASES:
                 raise GateError(
                     "invalid",
                     f"BLOCK {phase}: evidence requirement_id {rid!r} is invalid for pre-release gate lookup; "
-                    f"fix requirement_id or pass --iteration <ref>",
+                    f"fix requirement_id or pass --work-item <ref>",
                 )
             return None, [
                 f"WARN pre-release: skipped pre-release lookup because evidence requirement_id {rid!r} is invalid; "
-                f"pass --iteration <ref> to check pre-release items"
+                f"pass --work-item <ref> to check pre-release items"
             ]
         try:
             it = db.get(ref)
@@ -807,17 +825,17 @@ def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
                     raise GateError(
                         "ambiguous",
                         f"BLOCK {phase}: requirement_id {ref!r} is ambiguous and cannot verify pre-release gates; "
-                        f"pass --iteration <ref> to disambiguate",
+                        f"pass --work-item <ref> to disambiguate",
                     ) from exc
                 return None, [
                     f"WARN pre-release: requirement_id {ref!r} is ambiguous; "
-                    f"pass --iteration <ref> to check pre-release items"
+                    f"pass --work-item <ref> to check pre-release items"
                 ]
             raise
-        if it.get("kind") != "iteration":
+        if it.get("kind") != "work_item":
             return None, []
 
-    pre = intake.collect_pre_release_items(db, it)
+    pre = work_items_mod.collect_pre_release_items(db, it)
     block_msg, pre_warns = check_pre_release(phase, pre)
     if block_msg:
         full_block = f"BLOCK {phase}: {block_msg}"

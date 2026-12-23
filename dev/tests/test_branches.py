@@ -892,10 +892,10 @@ class OverviewTests(BranchesCase):
         self.assertEqual(before, self.refs())
 
     def test_records_are_named_by_number_or_alias_and_tasks_count_for_their_requirement(self):
-        made = self.cli("data", "add", "iteration", "--data", json.dumps({"title": "商城", "status": "ready", "project": "demo"}))
+        made = self.cli("data", "add", "work_item", "--data", json.dumps({"title": "商城", "type": "feature", "status": "ready", "visibility": "shared", "project": "demo"}))
         it = made["data"]["record"]
-        task = self.cli("data", "add", "task", "--data", json.dumps(
-            {"title": "t", "status": "ready", "parent": it["id"], "project": "demo"}))["data"]["record"]
+        task = self.cli("data", "add", "work_item", "--data", json.dumps(
+            {"title": "t", "type": "task", "status": "ready", "visibility": "shared", "parent": it["id"], "project": "demo"}))["data"]["record"]
         self.git(self.repo, "branch", f"fix/{task['alias']}", "origin/master")
         self.conf["branches"]["count_only"] = ["old-*"]
         self.save_conf()

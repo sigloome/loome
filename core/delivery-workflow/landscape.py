@@ -1,7 +1,7 @@
 """The read-only landscape snapshot (`delivery.py status`) and the workbench page (`workbench render`).
 
-`snapshot` combines existing readers (autopilot status, the run store, HITL items, the intake queue,
-iterations, leases, the quota snapshot) into one dict. It writes nothing: no exit flush, no migration,
+`snapshot` combines existing readers (autopilot status, the run store, HITL items, unified work items,
+leases, the quota snapshot) into one dict. It writes nothing: no exit flush, no migration,
 no lock file, and no cross-machine sync. A section that cannot be read becomes a warning and an empty
 section, so one broken source never hides the rest.
 
@@ -25,9 +25,9 @@ from typing import Any, Callable
 import autopilot
 import branch_sync
 import callbacks as callbacks_mod
-import intake
 import leases
 import quota_runs
+import work_items
 import worktree_bind
 from core.handoff import drafts as handoff_drafts
 from core.handoff import hitl
@@ -37,10 +37,9 @@ from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 RENDERER_ENV = "LOOME_WORKBENCH_RENDERER"
-CLOSED_ITERATIONS = ("done", "cancelled", "released")  # the same set feedback.py skips
-INTAKE_PER_STATE = 25
-LINKED_STATE = "linked"  # an intake item that leads an iteration: still live work, though not in OPEN_STATES
-RUN_KEYS = ("run_id", "kind", "status", "intake_ref", "host", "pool", "task_type", "worktree", "branch",
+CLOSED_WORK_ITEMS = ("done", "cancelled", "released", "declined", "duplicate", "archived")
+WORK_ITEMS_PER_STATE = 25
+RUN_KEYS = ("run_id", "kind", "status", "work_item_ref", "host", "pool", "task_type", "worktree", "branch",
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
             "created_at", "updated_at")
 HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at",
@@ -56,7 +55,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
              full: bool = False) -> dict:
     """One JSON-ready view of the whole landscape. `db` is the data store (`data.Data`) or None.
 
-    Intake counts always cover every item; the open list keeps INTAKE_PER_STATE per state unless `full`."""
+    Work item counts always cover every item; the open list keeps WORK_ITEMS_PER_STATE per state unless `full`."""
     sr = Path(state_root)
     now = now or dt.datetime.now(dt.timezone.utc)
     warnings: list[str] = []
@@ -68,14 +67,14 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
             warnings.append(f"{name}: {type(exc).__name__}: {exc}")
             return default
 
-    empty_intake = {"counts": {}, "open": [], "auto_declined": []}
+    empty_work_items = {"counts": {}, "open": [], "auto_declined": []}
     ap = section("autopilot", lambda: autopilot.status(sr, reader=reader, now=now), {})
     warnings.extend(ap.get("warnings") or [])
     runs = section("runs", lambda: _runs(sr), {})
     hitl_items = section("hitl", lambda: _hitl(sr), [])
     notices = section("notices", lambda: _notices(sr), [])
     # Items a run or a decision points at are always listed, so the page can draw them.
-    keep = {r.get("intake_ref") for rows in runs.values() for r in rows}
+    keep = {r.get("work_item_ref") for rows in runs.values() for r in rows}
     keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
     return {
         "generated_at": _iso(now),
@@ -86,10 +85,9 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "runs": runs,
         "hitl": hitl_items,
         "notices": notices,
-        "intake": (section("intake", lambda: _intake(db, project, full, keep), empty_intake)
-                   if db else empty_intake),
-        "iterations": section("iterations", lambda: _iterations(db, project), []) if db else [],
-        "session_issues": section("session_issues", lambda: stops.work_rows(sr, project=project), []),
+        "work_items": (section("work_items", lambda: _work_items(db, project, full, keep), empty_work_items)
+                       if db else empty_work_items),
+        "session_work_items": section("session_work_items", lambda: stops.work_rows(sr, project=project), []),
         "worktrees": section("worktrees", lambda: worktree_bind.list_bindings(sr), []),
         "branch_sync": section("branch_sync", lambda: branch_sync.read_status(sr), None),
         "lease_dir": str(lease_dir) if lease_dir and lease_dir != sr / "runtime" / "leases" else None,
@@ -109,7 +107,7 @@ def _callbacks_pending(sr: Path) -> dict[str, list[dict]]:
             "target_kind": d.get("target_kind"),
             "target": d.get("target"),
             "title": d.get("title"),
-            "intake_id": d.get("intake_id"),
+            "work_item_id": d.get("work_item_id"),
             "event_name": d.get("event_name"),
             "status": d.get("status"),
             "g1_clean": bool((d.get("g1_scan") or {}).get("clean", True)),
@@ -126,8 +124,7 @@ def _callbacks_pending(sr: Path) -> dict[str, list[dict]]:
             "target_kind": r.get("target_kind"),
             "target": r.get("target"),
             "title": r.get("title"),
-            "intake_id": r.get("intake_id"),
-            "iteration_id": r.get("iteration_id"),
+            "work_item_id": r.get("work_item_id"),
             "event_name": r.get("event_name"),
             "mode": r.get("mode"),
             "status": r.get("status"),
@@ -159,10 +156,10 @@ def _notices(sr: Path) -> list[dict]:
             for item in hitl.list_items(sr, status="open") if hitl.is_notice(item)]
 
 
-def _intake_brief(item: dict) -> dict:
-    """`intake.brief(item)` plus compact `prep` summary/confidence/digest/questions when `prep` is fresh."""
-    row = intake.brief(item)
-    if intake.prep_state(item) == "fresh":
+def _work_item_brief(item: dict) -> dict:
+    """`work_items.brief(item)` plus compact `prep` summary/confidence/digest/questions when `prep` is fresh."""
+    row = work_items.brief(item)
+    if work_items.prep_state(item) == "fresh":
         prep = item.get("prep") or {}
         compact_prep: dict[str, Any] = {
             k: prep[k] for k in ("type", "summary", "confidence", "path", "questions")
@@ -171,7 +168,7 @@ def _intake_brief(item: dict) -> dict:
         digest = prep.get("digest")
         if isinstance(digest, dict):
             compact_digest = {
-                k: digest[k] for k in intake.DIGEST_KEYS
+                k: digest[k] for k in work_items.DIGEST_KEYS
                 if digest.get(k) not in (None, [], "")
             }
             if compact_digest:
@@ -181,12 +178,12 @@ def _intake_brief(item: dict) -> dict:
     return row
 
 
-def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
-    items = intake.Intake(db, project, None).all()
+def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
+    items = work_items.WorkItems(db, project, None).all()
     counts: dict[str, int] = {}
     for item in items:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
-    live = sorted((i for i in items if i["status"] in (*intake.OPEN_STATES, LINKED_STATE)), key=intake.sort_key)
+    live = sorted((i for i in items if i["status"] not in CLOSED_WORK_ITEMS), key=work_items.sort_key)
     shown: list[dict] = []
     per_state: dict[str, int] = {}
     keep_refs = {k for k in keep if k}
@@ -194,50 +191,44 @@ def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
         per_state[item["status"]] = per_state.get(item["status"], 0) + 1
         keys = {item.get("_id"), item.get("_alias"), (item.get("_numbers") or {}).get("number"),
                 (item.get("_numbers") or {}).get("full_number")} - {None}
-        if full or per_state[item["status"]] <= INTAKE_PER_STATE or bool(keys & keep_refs):
+        if full or per_state[item["status"]] <= WORK_ITEMS_PER_STATE or bool(keys & keep_refs):
             shown.append(item)
     shown_ids = {i["_id"] for i in shown}
     referenced = [
-        _intake_brief(i) for i in items
+        _work_item_brief(i) for i in items
         if i["_id"] not in shown_ids
         and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
                    (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
     ]
-    return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
-            "open": [_intake_brief(i) for i in shown],
-            **({"referenced": referenced} if referenced else {}),
-            # Bugs declined because the autopilot could not reproduce them, newest first.
-            "auto_declined": [intake.brief(i) for i in sorted(
-                (i for i in items if intake.auto_declined(i)), key=lambda i: i.get("decided_at") or "", reverse=True)]}
-
-
-def _iterations(db: Any, project: str | None) -> list[dict]:
-    open_recs = []
-    for rec in db.q(kind="iteration"):
-        data = rec.get("data") or {}
-        if data.get("status") in CLOSED_ITERATIONS or (project and data.get("project") not in (None, project)):
-            continue
-        open_recs.append(rec)
-    pre_by_iter = intake.collect_pre_release_for_iterations(db, open_recs) if open_recs else {}
-    out = []
-    for rec in open_recs:
-        data = rec.get("data") or {}
-        row = {"id": rec["id"], "alias": rec.get("alias"), "number": rec.get("number"),
-               "title": data.get("title"), "status": data.get("status"), "phase": data.get("phase")}
-        pre = pre_by_iter.get(rec["id"])
+    open_recs = [
+        rec for rec in (db.q(kind="work_item") or [])
+        if (rec.get("data") or {}).get("status") not in CLOSED_WORK_ITEMS
+        and (not project or (rec.get("data") or {}).get("project") in (None, project))
+    ]
+    pre_fn = getattr(work_items, "collect_pre_release_for_work_items", None)
+    pre_by_wi = pre_fn(db, open_recs) if (open_recs and callable(pre_fn)) else {}
+    open_briefs = []
+    for i in shown:
+        row = _work_item_brief(i)
+        pre = pre_by_wi.get(i.get("_id"))
         if pre and (pre["open_hard"] or pre["open_soft"]):
             row["pre_release"] = {
                 "hard_open": len(pre["open_hard"]),
                 "soft_open": len(pre["open_soft"]),
                 "unconfirmed": len(pre["unconfirmed"]),
                 "items": [
-                    {k: i[k] for k in ("number", "full_number", "alias", "id", "title", "status", "mode",
-                                       "confirmed", "trigger") if k in i}
-                    for i in (*pre["open_hard"], *pre["open_soft"])
+                    {k: p[k] for k in ("number", "full_number", "alias", "id", "title", "status", "mode",
+                                       "confirmed", "trigger") if k in p}
+                    for p in (*pre["open_hard"], *pre["open_soft"])
                 ],
             }
-        out.append(row)
-    return out
+        open_briefs.append(row)
+    return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
+            "open": open_briefs,
+            **({"referenced": referenced} if referenced else {}),
+            # Bugs declined because the autopilot could not reproduce them, newest first.
+            "auto_declined": [work_items.brief(i) for i in sorted(
+                (i for i in items if work_items.auto_declined(i)), key=lambda i: i.get("decided_at") or "", reverse=True)]}
 
 
 def _leases(lease_dir: Path | None) -> list[dict]:

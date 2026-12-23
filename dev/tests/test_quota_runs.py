@@ -1458,7 +1458,7 @@ class CliTest(Base):
         self.assertEqual(self.store().count("background"), 1)
         self.assertTrue(row["start_args"]["dev_run"])
         self.assertEqual(len(self.calls()), 1)
-        for conflict in (("--task-type", "implement"), ("--intake", "IN-fixture")):
+        for conflict in (("--task-type", "implement"), ("--work-item", "WI-fixture")):
             self.assertNotEqual(self.cli(*args, *conflict)[0], 0)
         self.assertEqual(len(self.calls()), 1)
 
@@ -1803,7 +1803,7 @@ class BackgroundWorkspaceTest(Base):
         self.detach()
         result = self.start(pool="pa")
         self.assertEqual(result["run"]["status"], "ready")
-        self.assertEqual(self.start(intake="IN-1")["run"]["status"], "manual")
+        self.assertEqual(self.start(work_item="WI-1")["run"]["status"], "manual")
         self.assertEqual(len(self.calls()), 1)
 
     def test_detached_launch_must_still_target_the_same_commit(self):
@@ -2133,7 +2133,7 @@ class AdoptionTest(Base):
             entries.append({"name": name, "repo": str(r), "clone": str(c), "base": "HEAD", "branch": "autopilot/IN-M"})
 
         self.store().create_run(
-            "run-multi", kind="background", status="running", task_type="implement", intake_ref="IN-M",
+            "run-multi", kind="background", status="running", task_type="implement", work_item_ref="WI-M",
             worktree=str(parent), branch="autopilot/IN-M",
             start_args={"autopilot": {"nonce": "nm", "repos": entries}, "cwd": str(parent),
                         "directory_id": autopilot._directory_id(parent),
@@ -2142,7 +2142,7 @@ class AdoptionTest(Base):
         self.set_plan([{"out": {"text": "done", "session_id": "s-multi"}}])
         out = quota_runs.start_run(
             self.state, self.cfg, task_type="implement", cwd=str(parent), prompt_file=str(self.prompt),
-            run_id="run-multi", nonce="nm", intake="IN-M", now=NOW, rng=random.Random(1), root=self.adapters,
+            run_id="run-multi", nonce="nm", work_item="WI-M", now=NOW, rng=random.Random(1), root=self.adapters,
         )
         self.assertTrue(out["started"])
         row = self.store().get_run("run-multi")

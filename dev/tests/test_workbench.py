@@ -22,7 +22,7 @@ sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 sys.path.insert(0, str(REPO))
 
 import data as data_mod  # noqa: E402
-import intake_sync  # noqa: E402
+import work_item_sync  # noqa: E402
 import landscape  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
@@ -71,11 +71,11 @@ class WorkbenchCase(DeliveryTestCase):
         self.lease_dir = self.sr / "runtime" / "leases"
 
     def seed(self):
-        """One intake item with a run and a decision, an iteration, a manual run and an expired lease."""
+        """One work item with a run and a decision, a ready work item, a manual run and an expired lease."""
         item = self.add("m1", "export fails")
         store = RunStore(default_db_path(self.sr))
-        store.create_run("run-20261208000000-aaaaaa", kind="background", status="ready", intake_ref=item["id"],
-                         branch="autopilot/IN-1", host="claude-code", session_id="sess-1",
+        store.create_run("run-20261208000000-aaaaaa", kind="background", status="ready", work_item_ref=item["id"],
+                         branch="autopilot/WI-1", host="claude-code", session_id="sess-1",
                          worktree=str(self.tmp / "wt dir"), start_args={})
         store.create_run("run-20261208000001-bbbbbb", kind="background", status="manual", error_code="runner",
                          host="codex", start_args={})
@@ -88,14 +88,14 @@ class WorkbenchCase(DeliveryTestCase):
             "resource": "port-web", "holder": "someone", "task": "t", "priority": "normal", "reason": "",
             "acquired_at": "2026-01-01T00:00:00+00:00", "renewed_at": "2026-01-01T00:00:00+00:00",
             "ttl_min": 30, "max_hold_min": 60, "restore": ""}), encoding="utf-8")
-        self.data_cli("add", "iteration", "--data", "-", "--key", "it-one",
-                      stdin=json.dumps({"title": "Iteration one", "status": "ready", "phase": "selected"}))
-        self.data_cli("add", "iteration", "--data", "-", "--key", "it-done",
-                      stdin=json.dumps({"title": "Old", "status": "done"}))
-        self.data_cli("add", "iteration", "--data", "-", "--key", "it-rel",
-                      stdin=json.dumps({"title": "Shipped", "status": "released"}))
-        self.data_cli("add", "iteration", "--data", "-", "--key", "it-other",
-                      stdin=json.dumps({"title": "Other project", "status": "ready", "project": "elsewhere"}))
+        self.data_cli("add", "work_item", "--data", "-", "--key", "it-one",
+                      stdin=json.dumps({"title": "Iteration one", "type": "epic", "status": "ready", "visibility": "shared", "phase": "selected"}))
+        self.data_cli("add", "work_item", "--data", "-", "--key", "it-done",
+                      stdin=json.dumps({"title": "Old", "type": "epic", "status": "done", "visibility": "shared"}))
+        self.data_cli("add", "work_item", "--data", "-", "--key", "it-rel",
+                      stdin=json.dumps({"title": "Shipped", "type": "epic", "status": "released", "visibility": "shared"}))
+        self.data_cli("add", "work_item", "--data", "-", "--key", "it-other",
+                      stdin=json.dumps({"title": "Other project", "type": "epic", "status": "ready", "visibility": "shared", "project": "elsewhere"}))
         return item
 
 
@@ -108,8 +108,8 @@ class StatusTests(WorkbenchCase):
         self.assertEqual(data["slots"]["background"], {"used": 0, "limit": 1})
         self.assertEqual({k: len(v) for k, v in data["runs"].items()}, {"ready": 1, "manual": 1, "done": 1})
         ready = data["runs"]["ready"][0]
-        self.assertEqual({k: ready[k] for k in ("intake_ref", "host", "branch", "session_id")},
-                         {"intake_ref": item["id"], "host": "claude-code", "branch": "autopilot/IN-1",
+        self.assertEqual({k: ready[k] for k in ("work_item_ref", "host", "branch", "session_id")},
+                         {"work_item_ref": item["id"], "host": "claude-code", "branch": "autopilot/WI-1",
                           "session_id": "sess-1"})
         self.assertEqual(ready["worktree"], str(self.tmp / "wt dir"))
         self.assertIn("wait_reason", ready)
@@ -118,10 +118,9 @@ class StatusTests(WorkbenchCase):
                          {"hitl_type": "acceptance_release", "urgency": "blocking", "recommended": "accept"})
         self.assertEqual(h["origin"]["run_id"], "run-20261208000000-aaaaaa")
         self.assertIn("deadline", h)
-        self.assertEqual(data["intake"]["counts"], {"new": 1})
-        self.assertEqual([i["id"] for i in data["intake"]["open"]], [item["id"]])
-        # done and released ones are left out, and so is another project's, as for intake
-        self.assertEqual([i["title"] for i in data["iterations"]], ["Iteration one"])
+        self.assertEqual(data["work_items"]["counts"], {"intake": 1, "ready": 1, "done": 1, "released": 1})
+        self.assertIn(item["id"], [i["id"] for i in data["work_items"]["open"]])
+        self.assertIn("Iteration one", [i["title"] for i in data["work_items"]["open"]])
         self.assertIsNone(data["lease_dir"])
         [lease] = data["leases"]
         self.assertEqual((lease["resource"], lease["holder"], lease["expired"]), ("port-web", "someone", True))
@@ -141,16 +140,16 @@ class StatusTests(WorkbenchCase):
         """[WB.AC3] no exit flush and none of the intake cross-machine sync entry points."""
         self.seed()
         boom = AssertionError("status must not sync or flush")
-        with mock.patch.object(intake_sync, "pull_if_stale", side_effect=boom), \
-                mock.patch.object(intake_sync, "after_write", side_effect=boom), \
-                mock.patch.object(intake_sync, "claim_start", side_effect=boom), \
+        with mock.patch.object(work_item_sync, "pull_if_stale", side_effect=boom), \
+                mock.patch.object(work_item_sync, "after_write", side_effect=boom), \
+                mock.patch.object(work_item_sync, "claim_start", side_effect=boom), \
                 mock.patch.object(hitl, "flush", side_effect=boom), \
                 mock.patch.dict(os.environ, {k: self.env[k] for k in (
                     "HOME", "LOOME_DATA_CLI", "LOOME_DATA_DB", "LOOME_ADMISSION_READER")}):
             snap = landscape.snapshot(self.sr, db=data_mod.Data(self.env["LOOME_DATA_DB"]), project="demo",
                                       lease_dir=self.lease_dir)
         self.assertEqual(snap["warnings"], [])
-        self.assertEqual(snap["intake"]["counts"], {"new": 1})
+        self.assertEqual(snap["work_items"]["counts"]["intake"], 1)
 
     def test_wb_ac4_an_unreadable_section_is_a_warning_not_a_failure(self):
         """[WB.AC4] a broken run database loses its own section only."""
@@ -171,15 +170,15 @@ class StatusTests(WorkbenchCase):
     def test_status_surfaces_open_pre_release_items_and_dashboard_compat(self):
         """[IN-4ad0a35f] `status` surfaces open pre-release counts/items on iterations without breaking dashboard/render."""
         self.seed()
-        it = [i for i in self.ok("status")["iterations"] if i["title"] == "Iteration one"][0]
+        it = [i for i in self.ok("status")["work_items"]["open"] if i["title"] == "Iteration one"][0]
         hard = self.add("pr-h1", "Run prod migration", "manual", "--priority", "P1", "--blocks-release", it["alias"])
         soft = self.add("pr-s1", "Add CLS dashboard", "manual", "--priority", "P2", "--pre-release", it["alias"])
-        closed = self.add("pr-h2", "Done check", "manual", "--kind", "chore", "--blocks-release", it["alias"])
-        self.ok("intake", "decide", closed["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        self.ok("intake", "complete", closed["alias"], "--by", "alice", "--result", "ok")
+        closed = self.add("pr-h2", "Done check", "manual", "--type", "chore", "--blocks-release", it["alias"])
+        self.ok("work-item", "decide", closed["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "complete", closed["alias"], "--by", "alice", "--result", "ok")
 
         snap = self.ok("status")
-        [it_row] = snap["iterations"]
+        it_row = [i for i in snap["work_items"]["open"] if i["title"] == "Iteration one"][0]
         pre = it_row["pre_release"]
         self.assertEqual((pre["hard_open"], pre["soft_open"], pre["unconfirmed"]), (1, 1, 1))
         self.assertEqual([i["alias"] for i in pre["items"]], [hard["alias"], soft["alias"]])
@@ -197,12 +196,13 @@ class StatusTests(WorkbenchCase):
         for n in range(27):
             self.add(f"bulk{n}", f"bulk {n}")
         data = self.ok("status")
-        self.assertEqual(data["intake"]["counts"], {"new": 28})
-        self.assertEqual((data["intake"]["open_total"], len(data["intake"]["open"]), data["intake"]["truncated"]),
-                         (28, 25, True))
-        self.assertIn(item["id"], [i["id"] for i in data["intake"]["open"]])  # a run names it
+        self.assertEqual(data["work_items"]["counts"]["intake"], 28)
+        self.assertEqual(data["work_items"]["open_total"], 29)  # 28 intake + 1 ready epic
+        self.assertEqual(len(data["work_items"]["open"]), 26)   # 25 intake + 1 ready epic
+        self.assertTrue(data["work_items"]["truncated"])
+        self.assertIn(item["id"], [i["id"] for i in data["work_items"]["open"]])  # a run names it
         full = self.ok("status", "--full")
-        self.assertEqual((len(full["intake"]["open"]), full["intake"]["truncated"]), (28, False))
+        self.assertEqual((len(full["work_items"]["open"]), full["work_items"]["truncated"]), (29, False))
 
 
 def snapshot_fixture() -> dict:

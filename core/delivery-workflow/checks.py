@@ -29,7 +29,7 @@ ALLOWED_TRANSITIONS = {
     "suspect": ("active", "retired"),
     "retired": (),
 }
-PRIVATE_SOURCE_KINDS = ("intake", "note")
+PRIVATE_SOURCE_KINDS = ("feedback", "note")
 
 PROBATION_MIN_HITS = 10
 PROBATION_IGNORED_RATIO = 0.10
@@ -412,7 +412,9 @@ def add(
                 resolved_refs.append(base)
             continue
         rec = db.get(base)
-        if rec["kind"] in PRIVATE_SOURCE_KINDS:
+        if rec["kind"] in PRIVATE_SOURCE_KINDS or (
+            rec["kind"] == "work_item" and (rec.get("data") or {}).get("visibility") != "shared"
+        ):
             raise ChecksError(
                 f"{label(rec)} is a private {rec['kind']} record and cannot be a shared check source (§4.2)",
                 "invalid",
@@ -422,9 +424,9 @@ def add(
                 f"{label(rec)} has scope='person' and cannot be a check source (§4.2)",
                 "invalid",
             )
-        if rtype == "criterion" and rec["kind"] not in ("iteration", "task"):
+        if rtype == "criterion" and rec["kind"] != "work_item":
             raise ChecksError(
-                f"{raw!r}: acceptance criterion reference must name an iteration or task",
+                f"{raw!r}: acceptance criterion reference must name a work item",
                 "usage",
             )
         norm_ref = f"{rec['alias']}.{crit}" if rtype == "criterion" else rec["alias"]
@@ -628,7 +630,7 @@ def _upstream_suspect_reasons(db, rec: dict) -> tuple[list[str], list[str]]:
             raise
         up_status = up["data"].get("status")
         if (up["kind"] == "decision" and up_status == "rejected") or (
-            up["kind"] in ("iteration", "task") and up_status == "cancelled"
+            up["kind"] == "work_item" and up_status in ("cancelled", "declined", "duplicate")
         ):
             orphans.append(f"upstream {label(up)} is {up_status}")
 
@@ -800,14 +802,13 @@ def _item_related_tokens(db, item_ref: str) -> tuple[dict, set[str]]:
     for leg in rec["data"].get("legacy") or []:
         if isinstance(leg, str):
             tokens.add(leg.upper())
-    if rec["kind"] == "iteration":
-        for t in db.q(kind="task"):
-            if t["data"].get("parent") == rec["id"]:
-                tokens.add(t["id"])
-                tokens.add(t["alias"].upper())
-                for leg in t["data"].get("legacy") or []:
-                    if isinstance(leg, str):
-                        tokens.add(leg.upper())
+    if rec["kind"] == "work_item":
+        for child in db.q(kind="work_item", parent=rec["id"]):
+            tokens.add(child["id"])
+            tokens.add(child["alias"].upper())
+            for leg in child["data"].get("legacy") or []:
+                if isinstance(leg, str):
+                    tokens.add(leg.upper())
     return rec, tokens
 
 
@@ -1492,7 +1493,7 @@ def verify(
     violations: list[dict] = []
     check_results_out: dict[str, dict] = {}
     probation_list: list[dict] = []
-    is_bug = bool(item_rec and item_rec["data"].get("work_type") == "bug")
+    is_bug = bool(item_rec and (item_rec["data"].get("type") or item_rec["data"].get("work_type")) == "bug")
 
     for ck in sel["checks"]:
         alias = ck["alias"]

@@ -13,7 +13,7 @@ from typing import Any
 
 SCHEMA_VERSION = 2
 
-# v2 (autopilot design, section 5): chat columns nullable for scheduled runs; kind, intake
+# v2 (autopilot design, section 5): chat columns nullable for scheduled runs; kind, work item
 # link, worktree, process identity, wait and resume fields, plus host, pool and task type.
 RUNS_COLUMNS = """
     run_id TEXT PRIMARY KEY,
@@ -34,7 +34,7 @@ RUNS_COLUMNS = """
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     kind TEXT NOT NULL DEFAULT 'chat',
-    intake_ref TEXT,
+    work_item_ref TEXT,
     worktree TEXT,
     branch TEXT,
     pid INTEGER,
@@ -97,7 +97,8 @@ def migrate(conn: sqlite3.Connection) -> None:
             old = [r[1] for r in conn.execute("PRAGMA table_info(runs)")]
             if old:
                 conn.execute(f"CREATE TABLE runs_v2 ({RUNS_COLUMNS})")
-                keep = ", ".join(c for c in old if c != "kind")
+                # Existing v2 DBs using `intake_ref` are migrated in Track 5 (`migrate_work_items.py`).
+                keep = ", ".join(c for c in old if c not in ("kind", "intake_ref"))
                 conn.execute(f"INSERT INTO runs_v2 ({keep}) SELECT {keep} FROM runs")
                 conn.execute("DROP TABLE runs")
                 conn.execute("ALTER TABLE runs_v2 RENAME TO runs")
@@ -118,7 +119,7 @@ def default_db_path(state_root: Path | str) -> Path:
 
 # Columns create_run may set at insert time (status and kind are explicit arguments).
 CREATE_FIELDS = (MUTABLE_FIELDS - {"status"}) | {
-    "channel", "conversation_id", "actor_id", "mode", "intake_ref",
+    "channel", "conversation_id", "actor_id", "mode", "work_item_ref",
 }
 
 
@@ -332,12 +333,12 @@ class RunStore:
                 )
 
     def session_run(self, session_id: str) -> dict[str, Any] | None:
-        """Look up scheduler ownership, including runs without an intake. Hooks must not wait on writers."""
+        """Look up scheduler ownership, including runs without a work item. Hooks must not wait on writers."""
         with self._connect() as conn:
             conn.execute("PRAGMA busy_timeout=200")
             row = conn.execute(
-                "SELECT intake_ref FROM runs WHERE session_id = ? "
-                "ORDER BY intake_ref IS NULL, created_at DESC LIMIT 1", (session_id,)).fetchone()
+                "SELECT work_item_ref FROM runs WHERE session_id = ? "
+                "ORDER BY work_item_ref IS NULL, created_at DESC LIMIT 1", (session_id,)).fetchone()
             return dict(row) if row else None
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -391,7 +392,7 @@ class RunStore:
         host: str | None = None,
         pool: str | None = None,
         model: str | None = None,
-        intake_ref: str | None = None,
+        work_item_ref: str | None = None,
         worktree: str | None = None,
         start_args: dict[str, Any] | None = None,
         wait_reason: str | None = None,
@@ -404,12 +405,12 @@ class RunStore:
             conn.execute(
                 """
                 INSERT INTO runs (run_id, channel, mode, model, status, current_step, created_at,
-                                  updated_at, kind, intake_ref, worktree, wait_reason, resume_after,
+                                  updated_at, kind, work_item_ref, worktree, wait_reason, resume_after,
                                   start_args, host, pool, task_type, branch, error_code, error_detail)
                 VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (run_id, model, status, now, now, "scheduled" if scheduled else "background",
-                 intake_ref, worktree, wait_reason, resume_after,
+                 work_item_ref, worktree, wait_reason, resume_after,
                  json.dumps(start_args) if start_args is not None else None, host, pool, task_type, branch,
                  error_code, error_detail),
             )

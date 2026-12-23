@@ -278,7 +278,8 @@ def _resolve_recipients(
     role: str,
     roles_cfg: dict[str, Any],
     *,
-    intake: dict[str, Any] | None,
+    work_item: dict[str, Any] | None,
+    feedback: dict[str, Any] | None = None,
     repo: str | None,
     identities: dict[str, dict[str, Any]],
 ) -> list[str]:
@@ -290,8 +291,12 @@ def _resolve_recipients(
     reviewers = reviewer_raw if isinstance(reviewer_raw, list) else ([reviewer_raw] if reviewer_raw else [])
     oncall = canonical_user(roles_cfg.get("oncall") or owner, identities)
 
-    origin = (intake or {}).get("channel_origin") if isinstance((intake or {}).get("channel_origin"), dict) else {}
-    reporter = canonical_user((intake or {}).get("requester") or origin.get("actor_slug"), identities)
+    origin_src = feedback if isinstance(feedback, dict) and isinstance(feedback.get("channel_origin"), dict) else (work_item or {})
+    origin = origin_src.get("channel_origin") if isinstance(origin_src.get("channel_origin"), dict) else {}
+    reporter = canonical_user(
+        (work_item or {}).get("requester") or (feedback or {}).get("requester") or origin.get("actor_slug"),
+        identities,
+    )
 
     raw_list: list[str | None]
     if role == "owner":
@@ -318,7 +323,8 @@ def resolve_hitl_route(
     delivery_cfg: dict[str, Any] | None,
     hitl_type: str,
     *,
-    intake: dict[str, Any] | None = None,
+    work_item: dict[str, Any] | None = None,
+    feedback: dict[str, Any] | None = None,
     repo: str | None = None,
     priority: str | None = None,
     identities: dict[str, dict[str, Any]] | None = None,
@@ -346,8 +352,8 @@ def resolve_hitl_route(
                 base[k] = override[k]
 
     id_map = identities if identities is not None else load_identities(state_root)
-    effective_repo = repo or ((intake or {}).get("repos") or [None])[0]
-    effective_prio = priority or (intake or {}).get("priority") or "P2"
+    effective_repo = repo or ((work_item or {}).get("repos") or [None])[0]
+    effective_prio = priority or (work_item or {}).get("priority") or "P2"
 
     # Hard trust-zone invariant: local confirmation and permission admin NEVER route to external group.
     trust_zone = base.get("trust_zone") if base.get("trust_zone") in TRUST_ZONES else "internal_im"
@@ -369,13 +375,15 @@ def resolve_hitl_route(
         base["fallback"] = raw_fallback
 
     recipients = _resolve_recipients(
-        str(base["role"]), roles_cfg, intake=intake, repo=effective_repo, identities=id_map,
+        str(base["role"]), roles_cfg, work_item=work_item, feedback=feedback,
+        repo=effective_repo, identities=id_map,
     )
     owner = canonical_user(roles_cfg.get("owner"), id_map)
     default_adapter = hitl_cfg.get("default_adapter") if isinstance(hitl_cfg.get("default_adapter"), str) else None
     owner_channel = resolve_channel_actor(owner, default_adapter, id_map)
 
-    origin = (intake or {}).get("channel_origin") if isinstance((intake or {}).get("channel_origin"), dict) else None
+    origin_src = feedback if isinstance(feedback, dict) and isinstance(feedback.get("channel_origin"), dict) else (work_item or {})
+    origin = origin_src.get("channel_origin") if isinstance(origin_src.get("channel_origin"), dict) else None
     has_origin = bool(
         origin and origin.get("adapter") and (origin.get("conversation_id") or origin.get("actor_id"))
     )
@@ -485,9 +493,9 @@ def resolve_hitl_route(
             delivery_mode = "digest"
         else:
             cd_minutes = int(hitl_cfg.get("cooldown_minutes") or 0)
-            intake_key = (intake or {}).get("_id") or (intake or {}).get("id") or "global"
+            work_item_key = (work_item or {}).get("_id") or (work_item or {}).get("id") or "global"
             recip_key = ",".join(recipients) or "none"
-            cd_key = f"{intake_key}:{hitl_type}:{recip_key}"
+            cd_key = f"{work_item_key}:{hitl_type}:{recip_key}"
             cd_map = cooldown_state if cooldown_state is not None else load_cooldowns(state_root)
             cooldown_info = _cooldown_active(cd_map, cd_key, cd_minutes, now_dt)
             if cooldown_info is not None:

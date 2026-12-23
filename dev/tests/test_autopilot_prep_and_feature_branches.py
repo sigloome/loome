@@ -20,8 +20,8 @@ sys.path.insert(0, str(REPO))
 import autopilot  # noqa: E402
 import data as data_mod  # noqa: E402
 import delivery  # noqa: E402
-import intake  # noqa: E402
-import intake_sync  # noqa: E402
+import work_items  # noqa: E402
+import work_item_sync  # noqa: E402
 import landscape  # noqa: E402
 import quota_runs  # noqa: E402
 import run_outcome  # noqa: E402
@@ -125,15 +125,15 @@ class PrepAndBranchBase(DeliveryTestCase):
 class AutoPrepTests(PrepAndBranchBase):
     def test_colleague_items_selected_for_prep_but_decide_and_push_remain_owner_gated(self):
         colleague = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "msg-1",
-            "--title", "colleague bug", "--requester", "bob", "--kind", "bug",
+            "work-item", "add", "--source", "bot", "--ref", "msg-1",
+            "--title", "colleague bug", "--requester", "bob", "--type", "bug",
         )
         owner_item = self.ok(
-            "intake", "add", "--source", "chat", "--ref", "msg-2",
-            "--title", "owner feature", "--requester", "alice", "--kind", "feature",
+            "work-item", "add", "--source", "chat", "--ref", "msg-2",
+            "--title", "owner feature", "--requester", "alice", "--type", "feature",
         )
         # Default --view prep stays owner-only.
-        owner_prep = self.ok("intake", "list", "--view", "prep")
+        owner_prep = self.ok("work-item", "list", "--view", "prep")
         self.assertEqual([r["id"] for r in owner_prep], [owner_item["id"]])
 
         # autopilot_hooks intake_prep_pending selects BOTH colleague and owner items.
@@ -141,22 +141,22 @@ class AutoPrepTests(PrepAndBranchBase):
         pending = hooks["intake_prep_pending"]()
         self.assertEqual({r["id"] for r in pending}, {colleague["id"], owner_item["id"]})
 
-        # Even if colleague item is prepped, --view decide and intake push remain owner-only.
+        # Even if colleague item is prepped, --view decide and work-item push remain owner-only.
         hooks["intake_prep_record"](colleague["id"], {
             "type": "bug",
             "summary": "colleague bug summary",
             "confidence": "medium",
             "digest": {"decision": "defer", "reason": "wait"},
         })
-        decide = self.ok("intake", "list", "--view", "decide")
+        decide = self.ok("work-item", "list", "--view", "decide")
         self.assertEqual(decide, [])
-        push_out = self.ok("intake", "push", "--by", "agent:prep", "--dry-run")
+        push_out = self.ok("work-item", "push", "--by", "agent:prep", "--dry-run")
         self.assertEqual(push_out["pending"], 0)
 
     def test_wake_dropped_on_add_collect_and_edit_for_eligible_work_items(self):
-        # 1. intake add (work bucket, new, unprepped) -> drops intake-prep-<id>
+        # 1. work-item add (work bucket, intake, unprepped) -> drops intake-prep-<id>
         item = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "w1",
+            "work-item", "add", "--source", "bot", "--ref", "w1",
             "--title", "needs prep", "--requester", "bob",
         )
         wake_dir = wake.wake_dir(self.sr)
@@ -165,7 +165,7 @@ class AutoPrepTests(PrepAndBranchBase):
 
         # Telemetry item does NOT drop prep wake.
         tel = self.ok(
-            "intake", "add", "--source", "telemetry", "--ref", "t1",
+            "work-item", "add", "--source", "telemetry", "--ref", "t1",
             "--title", "tel noise", "--bucket", "telemetry",
         )
         self.assertFalse((wake_dir / f"intake-prep-{tel['id']}").exists())
@@ -174,13 +174,13 @@ class AutoPrepTests(PrepAndBranchBase):
         hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
         hooks["intake_prep_record"](item["id"], {"type": "feature", "summary": "initial summary"})
         self.assertFalse((wake_dir / f"intake-prep-{item['id']}").exists())
-        self.ok("intake", "edit", item["alias"], "--note", "extra detail", "--by", "bob")
+        self.ok("work-item", "edit", item["alias"], "--note", "extra detail", "--by", "bob")
         self.assertTrue((wake_dir / f"intake-prep-{item['id']}").is_file())
         wake.consume(self.sr)
 
-        # intake collect event emission drops prep wake for newly collected work items.
+        # collect event emission drops prep wake for newly collected work items.
         item2 = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "w2",
+            "work-item", "add", "--source", "bot", "--ref", "w2",
             "--title", "collected item", "--requester", "carol",
         )
         wake.consume(self.sr)
@@ -188,7 +188,7 @@ class AutoPrepTests(PrepAndBranchBase):
             delivery.cfg.load(str(self.config_path)),
             data_mod.Data(self.env["LOOME_DATA_DB"]),
             self.sr,
-            intake.Intake(data_mod.Data(self.env["LOOME_DATA_DB"]), "demo", None),
+            work_items.WorkItems(data_mod.Data(self.env["LOOME_DATA_DB"]), "demo", None),
             [{"id": item2["id"], "status": item2["status"]}],
         )
         self.assertTrue((wake_dir / f"intake-prep-{item2['id']}").is_file())
@@ -196,13 +196,13 @@ class AutoPrepTests(PrepAndBranchBase):
     def test_new_prep_priority_concurrency_cap_and_busy_exclusion(self):
         self.set_ap_config(enabled=True, slots={"background": 4}, prep_max_concurrent=2)
         repo, _origin, _m, _f = self.make_repo_with_feature_branch("r1")
-        ready_items = [{"id": "i-ready", "alias": "IN-R", "title": "ready", "kind": "feature", "summary": "s", "repos": ["r1"]}]
-        repro_items = [{"id": "i-repro", "alias": "IN-B", "title": "bug", "kind": "bug", "summary": "s", "repos": ["r1"], "basis": "b1"}]
+        ready_items = [{"id": "i-ready", "alias": "WI-R", "title": "ready", "type": "feature", "summary": "s", "repos": ["r1"]}]
+        repro_items = [{"id": "i-repro", "alias": "WI-B", "title": "bug", "type": "bug", "summary": "s", "repos": ["r1"], "basis": "b1"}]
         prep_items = [
-            {"id": "i-ready", "alias": "IN-R", "title": "ready", "kind": "feature", "summary": "s", "repos": ["r1"], "status": "accepted", "prep_kind": "feature", "basis": "p0"},
-            {"id": "i-p1", "alias": "IN-1", "title": "p1", "kind": "feature", "summary": "s1", "repos": ["r1"], "status": "new", "prep_kind": "feature", "basis": "p1"},
-            {"id": "i-p2", "alias": "IN-2", "title": "p2", "kind": "bug", "summary": "s2", "repos": [], "status": "new", "prep_kind": "bug", "basis": "p2"},
-            {"id": "i-p3", "alias": "IN-3", "title": "p3", "kind": "chore", "summary": "s3", "repos": ["missing"], "status": "new", "prep_kind": "digest_only", "basis": "p3"},
+            {"id": "i-ready", "alias": "WI-R", "title": "ready", "type": "feature", "summary": "s", "repos": ["r1"], "status": "ready", "prep_kind": "feature", "basis": "p0"},
+            {"id": "i-p1", "alias": "WI-1", "title": "p1", "type": "feature", "summary": "s1", "repos": ["r1"], "status": "intake", "prep_kind": "feature", "basis": "p1"},
+            {"id": "i-p2", "alias": "WI-2", "title": "p2", "type": "bug", "summary": "s2", "repos": [], "status": "intake", "prep_kind": "bug", "basis": "p2"},
+            {"id": "i-p3", "alias": "WI-3", "title": "p3", "type": "chore", "summary": "s3", "repos": ["missing"], "status": "intake", "prep_kind": "digest_only", "basis": "p3"},
         ]
         started: list[tuple[str, str]] = []
         out = autopilot.tick(
@@ -216,7 +216,7 @@ class AutoPrepTests(PrepAndBranchBase):
             intake_prep_pending=lambda: prep_items,
             resolve_repo=lambda name: repo if name == "r1" else None,
         )
-        rows = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         # i-ready took implement, i-repro took repro, and ONLY 2 prep runs started (prep_max_concurrent=2);
         # i-ready was NOT duplicated by prep because _busy held it!
         self.assertEqual(set(rows), {"i-ready", "i-repro", "i-p1", "i-p2"})
@@ -306,8 +306,8 @@ class AutoPrepTests(PrepAndBranchBase):
     def test_prep_finished_writes_prep_md_records_prep_and_updates_landscape(self):
         self.set_ap_config(enabled=True, slots={"background": 2})
         item = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "colleague-1",
-            "--title", "Fix pagination", "--requester", "bob", "--kind", "bug",
+            "work-item", "add", "--source", "bot", "--ref", "colleague-1",
+            "--title", "Fix pagination", "--requester", "bob", "--type", "bug",
         )
         hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
         autopilot.tick(
@@ -355,7 +355,7 @@ class AutoPrepTests(PrepAndBranchBase):
         self.assertEqual(self.store().get_run(row["run_id"])["status"], "done")
         self.assertEqual(hitl.list_items(self.sr), [])
 
-        shown = self.ok("intake", "show", item["alias"])
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual(shown["prep_state"], "fresh")
         self.assertEqual(shown["prep"]["summary"], "Pagination skips page 2 when filter changes.")
         self.assertEqual(shown["prep"]["digest"]["decision"], "accept")
@@ -363,9 +363,9 @@ class AutoPrepTests(PrepAndBranchBase):
         self.assertTrue(prep_file.is_file())
         self.assertIn("Offset is preserved across filter reset.", prep_file.read_text(encoding="utf-8"))
 
-        # Landscape snapshot exposes compact prep on intake.open when fresh!
+        # Landscape snapshot exposes compact prep on work_items.open when fresh!
         snap = landscape.snapshot(self.sr, db=data_mod.Data(self.env["LOOME_DATA_DB"]), project="demo")
-        [open_row] = snap["intake"]["open"]
+        [open_row] = snap["work_items"]["open"]
         self.assertEqual(open_row["prep"]["summary"], "Pagination skips page 2 when filter changes.")
         self.assertEqual(open_row["prep"]["confidence"], "high")
         self.assertEqual(open_row["prep"]["questions"], ["Should reset go to page 1?"])
@@ -389,7 +389,7 @@ class AutoPrepTests(PrepAndBranchBase):
         store = self.store()
         big_json = json.dumps({"type": "feature", "summary": "ok", "detail_markdown": "x" * 5000})
         store.create_run(
-            "run-prep-1", kind="background", status="running", intake_ref="i1", task_type="research",
+            "run-prep-1", kind="background", status="running", work_item_ref="i1", task_type="research",
             start_args={"autopilot": {"prep": {"id": "i1", "basis": "b1"}, "nonce": "n1"}},
         )
         quota_runs._record_result(
@@ -496,7 +496,7 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
             resolve_repo=lambda name: repo if name == "DemoWebApp" else None,
             repo_branches=lambda name, it: ["feature/demo-shop"],
         )
-        row2 = [r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "i-other"][0]
+        row2 = [r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "i-other"][0]
         clone2 = Path(row2["worktree"])
         self.assertEqual(row2["start_args"]["autopilot"]["base"], master_sha)
         self.assertFalse((clone2 / "DashboardPanel.tsx").exists())
@@ -558,9 +558,9 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         prep_item = {
             "id": "i-acc",
             "alias": "../../etc/passwd",
-            "title": "accepted item",
-            "kind": "feature",
-            "status": "accepted",
+            "title": "ready item",
+            "type": "feature",
+            "status": "ready",
             "summary": "s",
             "repos": [],
             "prep_kind": "feature",
@@ -596,8 +596,8 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         data = recorded[0][1]
         # Accepted item must not keep digest.decision or digest.priority.
         self.assertEqual(data["digest"], {"group": "g1"})
-        # Path stays strictly inside research/intake/.
-        self.assertTrue(data["path"].startswith("research/intake/"))
+        # Path stays strictly inside research/work-items/.
+        self.assertTrue(data["path"].startswith("research/work-items/"))
         self.assertNotIn("..", Path(data["path"]).parts)
         self.assertTrue((self.sr / data["path"]).is_file())
 
@@ -680,33 +680,33 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         proj_cfg["delivery"]["branches"] = {"requirements": {"1.1.2": ["feature/demo-shop"]}}
         self.config_path.write_text(json.dumps(proj_cfg), encoding="utf-8")
 
-        # Create iteration 1.1.2 and link an intake item to it (testing ready, repro_pending, prep_pending hooks!).
+        # Create parent work_item 1.1.2 and link work items to it (testing ready, repro_pending, prep_pending hooks!).
         data_mod.Data(self.env["LOOME_DATA_DB"]).ensure()
         self.data_cli(
-            "add", "iteration", "--data", "-", "--key", "1.1.2",
-            stdin=json.dumps({"title": "Course Mall", "status": "in_progress", "legacy": ["1.1.2"]}),
+            "add", "work_item", "--data", "-", "--key", "1.1.2",
+            stdin=json.dumps({"title": "Course Mall", "type": "epic", "status": "in_progress", "visibility": "shared", "legacy": ["1.1.2"]}),
         )
         # 1) prep_pending + prep preserves item["branch"] and requirement_branches
         prep_item = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "linked-prep",
+            "work-item", "add", "--source", "bot", "--ref", "linked-prep",
             "--title", "Fix card", "--requester", "bob", "--repo", "DemoWebApp",
         )
-        self.ok("intake", "link", prep_item["alias"], "relates", "1.1.2")
+        self.ok("work-item", "link", prep_item["alias"], "relates", "1.1.2")
 
         # 2) repro_pending (auto-start owner bug linked to 1.1.2)
         bug_item = self.ok(
-            "intake", "add", "--source", "chat", "--ref", "linked-bug",
-            "--title", "Mall bug", "--requester", "alice", "--kind", "bug", "--repo", "DemoWebApp",
+            "work-item", "add", "--source", "chat", "--ref", "linked-bug",
+            "--title", "Mall bug", "--requester", "alice", "--type", "bug", "--repo", "DemoWebApp",
         )
-        self.ok("intake", "link", bug_item["alias"], "relates", "1.1.2")
+        self.ok("work-item", "link", bug_item["alias"], "relates", "1.1.2")
 
-        # 3) ready (accepted auto-start feature linked to 1.1.2)
+        # 3) ready (auto-start feature linked to 1.1.2)
         feat_item = self.ok(
-            "intake", "add", "--source", "chat", "--ref", "linked-feat",
-            "--title", "Mall feat", "--requester", "alice", "--kind", "feature", "--repo", "DemoWebApp",
+            "work-item", "add", "--source", "chat", "--ref", "linked-feat",
+            "--title", "Mall feat", "--requester", "alice", "--type", "feature", "--repo", "DemoWebApp",
         )
-        self.ok("intake", "link", feat_item["alias"], "relates", "1.1.2")
-        self.ok("intake", "decide", feat_item["alias"], "--decision", "accept", "--priority", "P1", "--auto-start", "--by", "alice")
+        self.ok("work-item", "link", feat_item["alias"], "relates", "1.1.2")
+        self.ok("work-item", "decide", feat_item["alias"], "--decision", "accept", "--priority", "P1", "--auto-start", "--by", "alice")
 
         hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
         ready_rows = {r["id"]: r for r in hooks["intake_ready"]()}
@@ -735,7 +735,7 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
             resolve_repo=lambda name: repo if name == "DemoWebApp" else None,
             repo_branches=hooks["repo_branches"],
         )
-        runs = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
+        runs = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(set(runs), {feat_item["id"], bug_item["id"], prep_item["id"]})
         for iid, run in runs.items():
             clone = Path(run["worktree"])
@@ -766,8 +766,8 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
                 "repos": ["DemoWebApp", "HallucinatedRepo", "DemoWebApp"],
                 "branch": "feature/demo-shop",
             },
-            {"id": "x1", "kind": "bug", "status": "new", "prep_kind": "bug"},
-            "research/intake/x1/prep.md",
+            {"id": "x1", "type": "bug", "status": "intake", "prep_kind": "bug"},
+            "research/work-items/x1/prep.md",
             None,
             resolve_repo=resolve,
             sr=self.sr,
@@ -779,16 +779,16 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
 
         bad_branch = autopilot._sanitize_prep_data(
             {"type": "feature", "summary": "ok", "branch": "bad branch\nname"},
-            {"id": "x2", "kind": "feature", "status": "new", "prep_kind": "feature"},
-            "research/intake/x2/prep.md",
+            {"id": "x2", "type": "feature", "status": "intake", "prep_kind": "feature"},
+            "research/work-items/x2/prep.md",
             None,
         )
         self.assertNotIn("branch", bad_branch)
 
         # End-to-end: 0-repo item gets prepped, discovers repos + branch, stays prep_state == "fresh".
         item = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "discover-1",
-            "--title", "Unknown repo bug", "--requester", "bob", "--kind", "bug",
+            "work-item", "add", "--source", "bot", "--ref", "discover-1",
+            "--title", "Unknown repo bug", "--requester", "bob", "--type", "bug",
         )
         hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
         autopilot.tick(
@@ -824,7 +824,7 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         )
         self.assertEqual(len(out["prepped"]), 1)
         self.assertTrue(any("FakeRepo" in w for w in out["warnings"]))
-        shown = self.ok("intake", "show", item["alias"])
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual(shown["repos"], ["DemoWebApp"])
         self.assertEqual(shown["branch"], "feature/demo-shop")
         self.assertEqual(shown["prep_state"], "fresh")

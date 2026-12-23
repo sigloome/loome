@@ -395,26 +395,26 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
         pr = self._delivery("signals", "prune", "--days", "90")["data"]
         self.assertEqual(pr["removed_events"], 0)
 
-        # Intake telemetry + fixed_in + regression reopen rules.
+        # Work item telemetry + fixed_in + regression reopen rules.
         self._delivery("data", "init")
         added = self._delivery(
-            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
-            "--title", "npm test fails repeatedly", "--kind", "bug", "--subject-version", "v1.0.0",
+            "work-item", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "--title", "npm test fails repeatedly", "--type", "bug", "--subject-version", "v1.0.0",
         )["data"]
-        self.assertEqual(added["status"], "new")
+        self.assertEqual(added["status"], "intake")
 
         # Decline with fixed_in=v1.0.1.
         self._delivery(
-            "intake", "decide", added["alias"], "--decision", "decline",
+            "work-item", "decide", added["alias"], "--decision", "decline",
             "--by", "alice", "--reason", "fixed upstream", "--fixed-in", "v1.0.1",
         )
         # Non-fixed_in edit on closed item is rejected.
-        self._delivery("intake", "edit", added["alias"], "--by", "alice", "--title", "new title", expect=1)
+        self._delivery("work-item", "edit", added["alias"], "--by", "alice", "--title", "new title", expect=1)
 
         # Older version (v1.0.0) and same version (v1.0.1) do NOT reopen.
         for non_reg_ver in ("v1.0.0", "v1.0.1"):
             res = self._delivery(
-                "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+                "work-item", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
                 "--title", "npm test fails repeatedly", "--subject-version", non_reg_ver,
             )["data"]
             self.assertEqual(res["status"], "declined")
@@ -422,62 +422,62 @@ class TranscriptReadersAndCliTests(unittest.TestCase):
 
         # Older received_at timestamp does NOT reopen even with newer version string.
         old_ts = self._delivery(
-            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "work-item", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
             "--title", "npm test fails repeatedly", "--subject-version", "v1.0.2",
             "--received-at", "2020-01-01T00:00:00+00:00",
         )["data"]
         self.assertEqual(old_ts["status"], "declined")
 
-        # Newer version v1.0.2 reopens back to `new` and clears fixed_in so a later re-decline won't loop.
+        # Newer version v1.0.2 reopens back to `intake` and clears fixed_in so a later re-decline won't loop.
         reg = self._delivery(
-            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "work-item", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
             "--title", "npm test fails repeatedly", "--subject-version", "v1.0.2",
         )["data"]
-        self.assertEqual(reg["status"], "new")
+        self.assertEqual(reg["status"], "intake")
         self.assertTrue(reg["regressed"])
-        reopened = self._delivery("intake", "show", added["alias"])["data"]
+        reopened = self._delivery("work-item", "show", added["alias"])["data"]
         self.assertNotIn("fixed_in", reopened)
         self.assertEqual(reopened["regressed_from"], "v1.0.1")
 
         # Re-decline without --fixed-in -> subsequent event does NOT reopen again.
-        self._delivery("intake", "decide", added["alias"], "--decision", "decline",
+        self._delivery("work-item", "decide", added["alias"], "--decision", "decline",
                        "--by", "alice", "--reason", "wontfix")
         no_loop = self._delivery(
-            "intake", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
+            "work-item", "add", "--source", "telemetry", "--ref", f"fp:{fp}",
             "--title", "npm test fails repeatedly", "--subject-version", "v1.0.9",
         )["data"]
         self.assertEqual(no_loop["status"], "declined")
 
         # Duplicate item with fixed_in also reopens on newer version.
-        other = self._delivery("intake", "add", "--source", "manual", "--ref", "m-1",
+        other = self._delivery("work-item", "add", "--source", "manual", "--ref", "m-1",
                                "--title", "keeper")["data"]
-        dup_item = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+        dup_item = self._delivery("work-item", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
                                   "--title", "dup issue", "--subject-version", "commit-a")["data"]
-        self._delivery("intake", "decide", dup_item["alias"], "--decision", "duplicate",
+        self._delivery("work-item", "decide", dup_item["alias"], "--decision", "duplicate",
                        "--duplicate-of", other["alias"], "--by", "alice", "--reason", "same",
                        "--fixed-in", "commit-b")
         # Prior opaque version commit-a does not reopen; new commit-c DOES reopen.
-        r_old = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+        r_old = self._delivery("work-item", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
                                "--title", "dup issue", "--subject-version", "commit-a")["data"]
         self.assertEqual(r_old["status"], "duplicate")
-        r_new = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+        r_new = self._delivery("work-item", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
                                "--title", "dup issue", "--subject-version", "commit-c")["data"]
-        self.assertEqual(r_new["status"], "new")
+        self.assertEqual(r_new["status"], "intake")
         self.assertTrue(r_new["regressed"])
 
-        # Linked item: does NOT reopen while linked iteration is open, DOES reopen once done.
-        self._delivery("intake", "decide", dup_item["alias"], "--decision", "accept",
+        # In-progress item: does NOT reopen while in progress, DOES reopen once done.
+        self._delivery("work-item", "decide", dup_item["alias"], "--decision", "accept",
                        "--priority", "P1", "--by", "alice")
-        started = self._delivery("intake", "start", dup_item["alias"], "--by", "alice", "--key", "REQ-REG")["data"]
-        self._delivery("intake", "edit", dup_item["alias"], "--by", "alice", "--fixed-in", "v2.0.0")
-        still_linked = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+        started = self._delivery("work-item", "start", dup_item["alias"], "--by", "alice", "--key", "REQ-REG")["data"]
+        self._delivery("work-item", "edit", dup_item["alias"], "--by", "alice", "--fixed-in", "v2.0.0")
+        still_active = self._delivery("work-item", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
                                       "--title", "dup issue", "--subject-version", "v2.0.1")["data"]
-        self.assertEqual(still_linked["status"], "linked")
-        self._delivery("data", "update", started["iteration"]["id"], "--status", "done")
-        reg_linked = self._delivery("intake", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
-                                    "--title", "dup issue", "--subject-version", "v2.0.1")["data"]
-        self.assertEqual(reg_linked["status"], "new")
-        self.assertTrue(reg_linked["regressed"])
+        self.assertEqual(still_active["status"], "in_progress")
+        self._delivery("data", "update", started["work_item"]["id"], "--status", "done")
+        reg_done = self._delivery("work-item", "add", "--source", "telemetry", "--ref", "fp:dup111111111",
+                                  "--title", "dup issue", "--subject-version", "v2.0.1")["data"]
+        self.assertEqual(reg_done["status"], "intake")
+        self.assertTrue(reg_done["regressed"])
 
     def test_signal_hook_privacy_modes_provider_and_all_event_modes(self):
         proj = self.tmp / "proj"

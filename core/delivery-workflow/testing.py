@@ -1,8 +1,8 @@
 """Tests as the definition of done (docs/tests.md): select, run and record a work item's tests.
 
 A test names the work item it proves in its own text: the item's alias in the test's name
-or tag, e.g. `[T-1a2b3c4d]` or `[IT-1a2b3c4d.AC2]` for acceptance criterion AC2. Selection
-works at file level: by item (files that carry the item's or its tasks' aliases), by diff
+or tag, e.g. `[WI-1a2b3c4d]` or `[WI-1a2b3c4d.AC2]` for acceptance criterion AC2. Selection
+works at file level: by item (files that carry the item's or its children's aliases), by diff
 (changed test files, source files mapped to tests, and tests of items whose `scopes` match
 the change), or the full suite. Runs are `testrun` records linked `verifies` to the items.
 
@@ -177,8 +177,8 @@ def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
     if mode == "agent-cron":
         out["prompt"] = (
             f"Run the scheduled ({schedule}) full test suite for {repo} in {where}: `{command}`. "
-            "If any test fails or a newly skipped test appears, record a follow-up item in loome intake "
-            "(`delivery.py intake add --source manual ...`) with the failing or skipped test names and "
+            "If any test fails or a newly skipped test appears, record a follow-up item in loome work items "
+            "(`delivery.py work-item add --source manual ...`) with the failing or skipped test names and "
             "error summary, and report the failure details."
         )
         out["instructions"] = (
@@ -245,7 +245,7 @@ def trigger_setup(conf, repo: str, mode: str = DEFAULT_TEST_TRIGGER,
         return out
     out["instructions"] = (
         f"Run on demand in {where}: `{command}`. "
-        "If any test fails or a newly skipped test appears, record it in loome intake and investigate."
+        "If any test fails or a newly skipped test appears, record it in loome work items and investigate."
     )
     return out
 
@@ -345,19 +345,18 @@ def head_commit(root: Path) -> tuple[str | None, bool]:
 
 # -- items and tokens
 
-TESTABLE_KINDS = ("iteration", "task", "decision", "check")
+TESTABLE_KINDS = ("work_item", "decision", "check")
 
 
 def item_tokens(db, ref: str) -> tuple[dict, dict]:
-    """The item and {ALIAS (upper case): record} for it and, for an iteration, its tasks."""
+    """The item and {ALIAS (upper case): record} for it and, for a work_item, its direct children."""
     rec = db.get(ref)
     if rec["kind"] not in TESTABLE_KINDS:
-        raise TestsError(f"{label(rec)} is a {rec['kind']}; tests prove iterations, tasks, decisions or checks", "usage")
+        raise TestsError(f"{label(rec)} is a {rec['kind']}; tests prove work items, decisions or checks", "usage")
     found = {rec["alias"].upper(): rec}
-    if rec["kind"] == "iteration":
-        for task in db.q(kind="task"):
-            if task["data"].get("parent") == rec["id"]:
-                found[task["alias"].upper()] = task
+    if rec["kind"] == "work_item":
+        for child in db.q(kind="work_item", parent=rec["id"]):
+            found[child["alias"].upper()] = child
     return rec, found
 
 
@@ -449,8 +448,8 @@ def scope_matches(scopes: list[str], repo: str, rel: str) -> bool:
 
 
 def scope_aliases(db, repo: str, paths: list[str], *,
-                  kinds: tuple[str, ...] = ("iteration", "task"),
-                  closed_statuses: tuple[str, ...] = ("done", "cancelled")) -> dict:
+                  kinds: tuple[str, ...] = ("work_item",),
+                  closed_statuses: tuple[str, ...] = ("done", "cancelled", "declined", "duplicate", "archived")) -> dict:
     """{ALIAS: (record, [paths])} for records of `kinds` whose scopes (`<repo>:<glob>`) match a path."""
     unique_paths = list(dict.fromkeys(paths))
     if not repo or not unique_paths:
@@ -694,7 +693,7 @@ def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcr
     targets = [db.get(ref) for ref in verifies]
     for t in targets:
         if t["kind"] not in TESTABLE_KINDS:
-            raise TestsError(f"{label(t)} is a {t['kind']}; a run verifies iterations, tasks, decisions or checks", "usage")
+            raise TestsError(f"{label(t)} is a {t['kind']}; a run verifies work items, decisions or checks", "usage")
     total = data.get("counts", {}).get("total")
     data = {**data, "title": f"{data['mode']} tests of {data['repo']}: {data['outcome']}"
                              + (f" ({total})" if total is not None else ""),
@@ -793,7 +792,7 @@ class RunLookup:
         return next(iter(tests)) if isinstance(tests, dict) and len(tests) == 1 else None
 
     def verifies(self, data: dict, requirement_id: str) -> bool | None:
-        """Does the run verify the requirement or an item under it (its tasks)? None: not in the store."""
+        """Does the run verify the work item or one of its children? None: not in the store."""
         from data import DataError
         try:
             _, tokens = item_tokens(self.db, requirement_id)
@@ -813,7 +812,8 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
                    if {v.upper() for v in r["data"].get("verifies", [])} & set(tokens)),
                   key=lambda r: r["id"])
     out = {"item": {**numbers(rec), "id": rec["id"], "alias": rec["alias"], "kind": rec["kind"], "title": d.get("title"),
-                    "work_type": d.get("work_type")},
+                    "type": d.get("type") or d.get("work_type"),
+                    "work_type": d.get("work_type") or d.get("type")},
            "aliases": sorted(r["alias"] for r in tokens.values()),
            "item_names": item_names(tokens.values()), "runs": [summary(r) for r in runs], "missing": []}
     # Criteria are numbered by position; a {"id": "ACn"} entry names its own number.
@@ -834,7 +834,7 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
             named.add(criteria[0])  # one criterion: the plain alias is enough
         out["criteria"] = {c: c in named for c in criteria}
         if not files:
-            out["missing"].append("no test names this item or its tasks")
+            out["missing"].append("no test names this item or its children")
         owner = f" of {label(rec)}" if numbers(rec) else ""
         out["missing"] += [f"acceptance criterion {c}{owner} has no test naming {rec['alias']}.{c}"
                            for c, ok in out["criteria"].items() if not ok]
@@ -857,7 +857,7 @@ def status(conf, db, ref: str, repo: str | None = None, root: Path | None = None
             if head and head != last["data"]["commit"]:
                 out["missing"].append(f"latest run {last['alias']} is on {last['data']['commit'][:12]}, "
                                       f"not HEAD {head[:12]}; rerun")
-    if d.get("work_type") == "bug":
+    if (d.get("type") or d.get("work_type")) == "bug":
         reds = [i for i, r in enumerate(runs) if r["data"].get("expect") == "fail" and met(r["data"])]
         greens_after = [r for i, r in enumerate(runs)
                         if reds and i > reds[0] and r["data"].get("expect") != "fail" and met(r["data"])]

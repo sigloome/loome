@@ -21,7 +21,7 @@ flowchart TD
 
 | Phase | Evidence needed to enter it | Work-item status |
 | --- | --- | --- |
-| `prototype` | optional, only for work that starts as a product prototype: the iteration is created in it (`data update <iteration> --set phase=prototype --status draft`); a product manager builds the prototype on its own `proto/<name>` branch and records product and technical decisions and acceptance cases ([prototype-flow.md](prototype-flow.md)) | `draft` |
+| `prototype` | optional, only for work that starts as a product prototype: the work item is created in it (`data update <WI-ref> --set phase=prototype --status ready`); a product manager builds the prototype on its own `proto/<name>` branch and records product and technical decisions and acceptance cases ([prototype-flow.md](prototype-flow.md)) | `ready` |
 | `selected` | the iteration and task identities and scope; it does not mean development started. Coming from `prototype`, also `handoff`: `prototype_branch` (`proto/<name>`), `acceptance_cases` (more than 0) and `open_product_decisions: 0`; `gate advance` also refuses while the iteration has no `acceptance` criteria or a product decision linked to it is still `proposed` | `ready` |
 | `prepared` | `readiness`: repos, toolchain, isolated worktree and interface boundaries checked | `in_progress` |
 | `planned` | `plan`: task graph, acceptance, owned files and dependencies settled; needed design and plan confirmations obtained. `ui_basis`: each page's design basis. after a prototype handoff, `gate advance` also refuses while a `technical` decision linked to the iteration is still `proposed` | `in_progress` |
@@ -47,10 +47,10 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 `delivery.policies.review_gate` decides per iteration whether a person accepts the work (`required`) or loome does (`auto`). It changes only who accepts: tests, review, the other evidence and the authorization to merge into a shared main, deploy or release stay as they are.
 
 ```json
-"review_gate": {"default": "auto", "rules": [{"when": {"iteration": ["1.1.2"]}, "gate": "required"}]}
+"review_gate": {"default": "auto", "rules": [{"when": {"work_item": ["1.1.2"]}, "gate": "required"}]}
 ```
 
-- Order: the iteration's own `review_gate` field, else the first rule with a glob in `when.iteration` that matches its number, alias or requirement ids, else `default`.
+- Order: the work item's own `review_gate` field, else the first rule with a glob in `when.work_item` (or legacy `when.iteration`) that matches its number, alias or requirement ids, else `default`.
 - A large business iteration that no rule matches gets the field when it is created: `delivery.py data update <iteration> --set review_gate=required`. The same field set to `auto` exempts one requirement; only the user decides that.
 - An intake item linked to several iterations needs a person when any of them does, also for the iteration started from it. A `review_gate` field on that own iteration decides alone.
 - Without a policy, or when the requirement is not in the store, a person accepts. A malformed policy blocks. The older `human_acceptance_before_merge` is read only when `review_gate` is absent (`true`: `required`; `false`: `auto`).
@@ -62,9 +62,9 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 Before advancing a phase, and before reporting "reached phase X", run the check and include its output:
 
 ```bash
-python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>] [--iteration <ref>]
-python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <iteration> --phase <phase> --evidence <gate-evidence.json> --by <who>
-python3 -B <loome>/core/delivery-workflow/delivery.py gate pre-release <iteration>
+python3 -B <loome>/core/delivery-workflow/delivery.py gate check --evidence <gate-evidence.json> [--phase <phase>] [--work-item <WI-ref>]
+python3 -B <loome>/core/delivery-workflow/delivery.py gate advance <WI-ref> --phase <phase> --evidence <gate-evidence.json> --by <who>
+python3 -B <loome>/core/delivery-workflow/delivery.py gate pre-release <WI-ref>
 ```
 
 `check` writes nothing and prints `PASS …` or `BLOCK …` (what is missing), plus any `WARN pre-release …` lines on `merged`/`released`/`completed`. `pre-release` is read-only and lists all `blocks_release` (hard) and `warns_release` (soft) intake items linked to `<iteration>` with open/closed and confirmation status. `advance` first checks that the file's `requirement_id` is the iteration (its requirement ID, alias or ID), runs the same check, then records `phase`, the work-item `status`, `verifying_stage` and a `phase_history` entry on the iteration. Phases advance one at a time; going back to `implementing` from later needs `--rework-reason` and no evidence. Advance only on `PASS`.
@@ -75,7 +75,7 @@ Private `intake` items can attach to an iteration as hard blockers (`blocks_rele
 
 - **`merged`:** never blocks on pre-release items, but prints `WARN` reminders (stderr, JSON `warnings`, `notes`, and `pre_release` payload) for every open `blocks_release` and `warns_release` item so the agent sees them before merging.
 - **`released` and `completed`:** any open `blocks_release` item blocks the gate (`BLOCK released` / `BLOCK completed`, exit 1, with `error.pre_release` details); open `warns_release` items emit `WARN` reminders without blocking. Any open item whose mode is unconfirmed (`pre_release_mode_confirmed: false` from `--pre-release-mode auto`) also emits a reminder to confirm hard vs soft mode.
-- **Open vs closed:** closed when intake status is `done`, `declined`, `duplicate`, `archived`, or `linked` with all linked work items in `released`/`done`; open otherwise (`new`, `needs_info`, `accepted`, `deferred`, or `linked` with any unresolved work item). `delivery.py status` also surfaces open pre-release counts and items on each open iteration.
+- **Open vs closed:** closed when the work item's status is `done`, `released`, `declined`, `duplicate`, `cancelled`, or `archived` (or `in_progress` with all child/linked work items in `released`/`done`); open otherwise (`intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`). `delivery.py status` also surfaces open pre-release counts and items on each open work item.
 
 The evidence file `gate-evidence.json` is `{"requirement_id", "scope", "phase", "kind", "branches": [business repo branch names], "evidence": {key: item}}`. **One branch belongs to exactly one evidence file:**
 

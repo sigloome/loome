@@ -73,7 +73,7 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
     """Counts per issue and per cause from the stop records. Never prints message text (none is stored)."""
     now = now or dt.datetime.now(dt.timezone.utc)
     known = store.load_issues(sr)
-    labels = {alias: ref for ref, row in known.items() for alias in store.issue_refs(row) if alias not in known}
+    labels = {alias: ref for ref, row in known.items() for alias in store.work_item_refs(row) if alias not in known}
     issue = labels.get(issue, issue)
     per_issue: dict[str, dict[str, Any]] = {}
     per_cause: Counter = Counter()
@@ -356,7 +356,7 @@ def watchdog(sr: Path, sessions: list[str], *, mark: bool = False, adapters_root
                     continue
                 if open_items is None:
                     open_items = store.open_items_for(sr, issue)
-                refs = store.issue_refs(issue)
+                refs = store.work_item_refs(issue)
                 mine = [r for r in records if r.get("issue") in refs and r.get("session") in ids]
                 last_stop = next((r for r in reversed(mine) if r.get("channel") not in ("resume", "bind")), None)
                 last_cls = str((last_stop or {}).get("class") or "")
@@ -415,12 +415,10 @@ def precheck(sr: Path, *, db: str | None = None, adapters_root: Path | None = No
 
 
 def index_entries(records: list[dict]) -> list[dict]:
-    """Index entries from the record store's iteration records: the keys a branch or worktree can
-    carry (number, alias, requirement ids), the work folder, the record's own acceptance criteria."""
+    """Index entries from the record store's work_item records: the keys a branch or worktree can
+    carry (number, alias, legacy refs), the work folder, the record's own acceptance criteria."""
     merged: dict[str, dict] = {}
-    closed = {r["id"]: r["data"]["status"] for r in records or []
-              if r.get("id") and r.get("kind") == "iteration"
-              and (r.get("data") or {}).get("status") in store.CLOSED_STATUSES}
+    by_id = {r["id"]: r for r in records or [] if r.get("id") and r.get("kind") == "work_item"}
     for rec in records or []:
         data = rec.get("data") if isinstance(rec.get("data"), dict) else {}
         ref = rec.get("full_number") or rec.get("number") or rec.get("alias")
@@ -430,32 +428,35 @@ def index_entries(records: list[dict]) -> list[dict]:
         keys = [k for k in [ref, rec.get("alias"), *(data.get("legacy") or [])]
                 if isinstance(k, str) and k]
         status = data.get("status")
-        if rec.get("kind") == "task" and status not in store.CLOSED_STATUSES:
-            status = closed.get(data.get("parent"), status)
+        if status not in store.CLOSED_STATUSES:
+            seen: set[str] = {rec["id"]} if rec.get("id") else set()
+            pid = data.get("parent")
+            while pid and pid not in seen:
+                seen.add(pid)
+                prec = by_id.get(pid)
+                if not prec:
+                    break
+                pdata = prec.get("data") or {}
+                pstatus = pdata.get("status")
+                if pstatus in store.CLOSED_STATUSES:
+                    status = pstatus
+                    break
+                pid = pdata.get("parent")
         entry = {"ref": ref, "id": rec.get("id"), "keys": sorted(set(keys)), "workdir": data.get("workdir"),
                  "acceptance": data.get("acceptance") or [], "status": status, "kind": rec.get("kind")}
         first = merged.get(ref)
         if first is None:
             merged[ref] = entry
             continue
-        # An intake item and the iteration it led to share one ref: one entry, the iteration's
-        # criteria, work folder and status (closed when the iteration is closed).
-        main, other = (entry, first) if entry.get("kind") == "iteration" else (first, entry)
-        merged[ref] = {**main, "keys": sorted(set(main["keys"]) | set(other["keys"])),
-                       "workdir": main.get("workdir") or other.get("workdir"),
-                       "acceptance": main.get("acceptance") or other.get("acceptance") or []}
+        merged[ref] = {**first, "keys": sorted(set(first["keys"]) | set(entry["keys"])),
+                       "workdir": first.get("workdir") or entry.get("workdir"),
+                       "acceptance": first.get("acceptance") or entry.get("acceptance") or []}
     return list(merged.values())
 
 
 def index_records(db) -> list[dict]:
-    """The records the index is built from: iterations, tasks and intake items."""
-    out = list(db.q(kind="iteration", limit=2000) or [])
-    out += list(db.q(kind="task", limit=2000) or [])
-    try:
-        out += list(db.q(kind="intake", limit=2000) or [])
-    except Exception:  # noqa: BLE001 - a store without intake items indexes its iterations
-        pass
-    return out
+    """The records the index is built from: unified work_item records."""
+    return list(db.q(kind="work_item", limit=2000) or [])
 
 
 def refresh_index(sr: Path, records: list[dict]) -> dict:
@@ -518,8 +519,8 @@ def declare(sr: Path, key: str, *, adapters_root: Path | None = None, env: dict 
 def _work_item(db, ref, project, *, parent=False):
     record = db.get(ref)
     fields = record["data"]
-    if record["kind"] not in (("iteration",) if parent else ("iteration", "task")):
-        raise StopsError("track an iteration or task; for accepted intake use intake start first", "usage")
+    if record["kind"] != "work_item":
+        raise StopsError("track a work item (kind=work_item)", "usage")
     if fields.get("status") in store.CLOSED_STATUSES or record.get("conflicts"):
         raise StopsError(f"{ref} is closed or in conflict; check its current record")
     if project and fields.get("project") not in (None, project):
@@ -578,7 +579,7 @@ def session_work(sr, db, project, args):
         if store.managed_run(sr, session, held):
             raise StopsError("the scheduler owns this run; use its existing issue")
         if args.stcmd == "progress":
-            item = _work_item(db, args.issue, project)
+            item = _work_item(db, args.work_item, project)
             _reconcile(issues, item, project)
             if item["data"].get("parent"):
                 _work_item(db, item["data"]["parent"], project, parent=True)
@@ -597,9 +598,9 @@ def session_work(sr, db, project, args):
 
 
 def _register(db, project, session, held, issues, args):
-    if (args.parent and args.issue) or (args.role == "worker" and not args.issue):
-        raise StopsError("use --parent only with --title and --role worker only with --issue", "usage")
-    item = _work_item(db, args.issue, project) if args.issue else None
+    if (args.parent and args.work_item) or (args.role == "worker" and not args.work_item):
+        raise StopsError("use --parent only with --title and --role worker only with --work-item", "usage")
+    item = _work_item(db, args.work_item, project) if args.work_item else None
     if held and (not item or (label(item) != held["issue"]["ref"]
                               and item["id"] != held["issue"].get("work", {}).get("id"))):
         old = held["issue"]
@@ -610,7 +611,7 @@ def _register(db, project, session, held, issues, args):
                 item = _work_item(db, work["id"], project)
                 parent = _work_item(db, args.parent, project, parent=True) if args.parent else None
                 if item["data"].get("parent") != (parent and parent["id"]):
-                    raise StopsError("this title belongs to another task; use --issue with its exact ref")
+                    raise StopsError("this title belongs to another task; use --work-item with its exact ref")
             else:
                 raise StopsError(f"this session already owns {old['ref']}; finish it or use a separate session")
     parent_ref = args.parent or (item and item["data"].get("parent"))
@@ -620,23 +621,29 @@ def _register(db, project, session, held, issues, args):
     supplied = store.normalize_criteria(args.criterion)
     criteria = store.normalize_criteria(existing) if isinstance(existing, list) else []
     if supplied and criteria and supplied != criteria:
-        raise StopsError("the record has different criteria; use --issue alone or create a child with --parent")
+        raise StopsError("the record has different criteria; use --work-item alone or create a child with --parent")
     criteria = criteria or supplied
     if not criteria or len(supplied) != len(args.criterion):
-        raise StopsError("use --criterion for each acceptance check when the issue has none", "usage")
+        raise StopsError("use --criterion for each acceptance check when the work item has none", "usage")
     if not item:
         title = args.title.strip()
         if not title or len(title) > 240:
             raise StopsError("give a nonempty --title of at most 240 characters", "usage")
-        fields = {"title": title, "status": "in_progress", "acceptance": [c["text"] for c in criteria]}
+        wi_type = "task" if parent else "feature"
+        fields = {
+            "title": title,
+            "type": wi_type,
+            "status": "in_progress",
+            "visibility": "shared",
+            "acceptance": [c["text"] for c in criteria],
+        }
         if parent:
             fields["parent"] = parent["id"]
             project = parent["data"].get("project") or project
         if project:
             fields["project"] = project
-        kind = "task" if parent else "iteration"
         if args.dry_run:
-            return None, {"dry_run": True, "create": kind, "data": fields}
+            return None, {"dry_run": True, "create": "work_item", "data": fields}
         # Deterministic on retry, without exporting a raw session ID to the project.
         # A new cycle can repeat a completed title. Preserve the key across retries of this cycle.
         completed = [w["id"] for i in issues.values() if (w := i.get("work")) and w["owner"] == session
@@ -644,7 +651,7 @@ def _register(db, project, session, held, issues, args):
         identity = json.dumps([session, project, fields.get("parent"), title, sorted(completed)], ensure_ascii=False)
         key = "session-work-" + hashlib.sha256(identity.encode()).hexdigest()
         db.ensure()
-        rec = db.add(kind, fields, op_id=key, key=key)["record"]
+        rec = db.add("work_item", fields, op_id=key, key=key)["record"]
         item = _work_item(db, rec["id"], project)
         _reconcile(issues, item, project)
     return item, store.track(issues, label(item), item, label(parent) if parent else None, session,
@@ -756,7 +763,7 @@ def ask(sr: Path, ref: str, *, gate: str, title: str, body: str = "", choices: l
     item = hitl.open_item(
         sr, hitl_type=GATE_HITL_TYPE.get(gate, "permission_admin"), title=title, body=body, choices=choices or [],
         recommended=recommended, urgency="normal", gate=gate, hard_gate=True,
-        origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "issue", "ref": ref})
+        origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "work_item", "ref": ref})
     if notify_ctx is not None:
         try:
             hitl.notify(sr, item["id"], **notify_ctx)

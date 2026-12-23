@@ -1,10 +1,10 @@
-"""Worktree <-> issue/intake binding and external manual task adoption.
+"""Worktree <-> work item binding and external manual task adoption.
 
 Standard library only; zero hardcoded tool names.
 - Stores canonical worktree bindings under `<state-root>/data/worktree_bindings.json` (0600, flocked).
 - Dynamically invokes optional adapter metadata sync hooks at `adapters/*/worktree/sync.py` (best-effort).
 - Lets the owner adopt any manually created git worktree from any external agent/terminal into
-  loome's tracking store (`worktree_bindings.json` + `stops` + optional `intake` record) so it
+  loome's tracking store (`worktree_bindings.json` + `stops` + optional `work_item` record) so it
   appears alongside autopilot runs in `status`, `branches overview`, and Workbench.
 """
 
@@ -209,9 +209,7 @@ def bind_worktree(
     state_root: Path | str,
     path: Path | str,
     *,
-    issue_ref: str | None = None,
-    intake_ref: str | None = None,
-    iteration_ref: str | None = None,
+    work_item_ref: str | None = None,
     run_id: str | None = None,
     session_id: str | None = None,
     host: str | None = None,
@@ -221,11 +219,11 @@ def bind_worktree(
     adapters_root: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Persist a worktree <-> issue/intake/iteration binding and run optional adapter sync."""
+    """Persist a worktree <-> work_item binding and run optional adapter sync."""
     sr = Path(state_root)
-    primary_ref = issue_ref or iteration_ref or intake_ref
+    primary_ref = work_item_ref
     if not primary_ref:
-        raise WorktreeBindError("at least one of issue_ref, intake_ref, or iteration_ref is required", "usage")
+        raise WorktreeBindError("work_item_ref is required", "usage")
 
     info = inspect_worktree(path)
     resolved = info["path"]
@@ -235,9 +233,7 @@ def bind_worktree(
         "repo_name": info["repo_name"],
         "branch": info["branch"],
         "head": info["head"],
-        "issue_ref": primary_ref,
-        "intake_ref": intake_ref,
-        "iteration_ref": iteration_ref,
+        "work_item_ref": primary_ref,
         "run_id": run_id,
         "session_id": session_id,
         "host": host,
@@ -282,9 +278,7 @@ def adopt_worktree(
     state_root: Path | str,
     path: Path | str,
     *,
-    issue: str | None = None,
-    intake_ref: str | None = None,
-    iteration: str | None = None,
+    work_item: str | None = None,
     title: str | None = None,
     session: str | None = None,
     host: str | None = None,
@@ -294,53 +288,30 @@ def adopt_worktree(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Adopt a manually created external-agent worktree into loome's tracking store."""
-    if not (issue or intake_ref or iteration or title):
-        raise WorktreeBindError("pass --issue, --intake, --iteration, or --title to adopt a worktree", "usage")
+    if not (work_item or title):
+        raise WorktreeBindError("pass --work-item or --title to adopt a worktree", "usage")
 
     sr = Path(state_root)
     info = inspect_worktree(path)
 
-    resolved_issue = issue
-    resolved_intake = intake_ref
-    resolved_iteration = iteration
+    resolved_ref = work_item
     resolved_title = title
-    intake_created: dict[str, Any] | None = None
+    work_item_created: dict[str, Any] | None = None
 
-    if resolved_issue and db is not None:
-        rec = _lookup_record(db, resolved_issue)
-        if rec is not None:
+    if resolved_ref and db is not None:
+        rec = _lookup_record(db, resolved_ref)
+        if rec is not None and rec.get("kind") == "work_item":
             data = rec.get("data") or {}
             resolved_title = resolved_title or data.get("title")
-            if rec.get("kind") == "iteration":
-                resolved_iteration = resolved_iteration or rec.get("number") or rec.get("alias") or rec.get("id")
-            elif rec.get("kind") == "intake":
-                resolved_intake = resolved_intake or rec.get("id")
-                for wi in data.get("work_items") or []:
-                    key = wi.get("id") or wi.get("ref") if isinstance(wi, dict) else wi
-                    if key:
-                        resolved_iteration = resolved_iteration or str(key)
-                        break
+            resolved_ref = rec.get("number") or rec.get("alias") or rec.get("id") or resolved_ref
 
-    if resolved_intake and db is not None:
-        rec = _lookup_record(db, resolved_intake)
-        if rec is not None:
-            data = rec.get("data") or {}
-            resolved_intake = rec.get("id") or resolved_intake
-            resolved_issue = resolved_issue or rec.get("number") or rec.get("alias") or rec.get("id")
-            resolved_title = resolved_title or data.get("title")
-            for wi in data.get("work_items") or []:
-                key = wi.get("id") or wi.get("ref") if isinstance(wi, dict) else wi
-                if key:
-                    resolved_iteration = resolved_iteration or str(key)
-                    break
-
-    if not (resolved_issue or resolved_intake or resolved_iteration):
-        # Create an intake item when a data store is available; otherwise mint a local tracking ref.
+    if not resolved_ref:
+        # Create a work item when a data store is available; otherwise mint a local tracking ref.
         if db is not None:
             try:
                 from types import SimpleNamespace
-                import intake as intake_mod
-                q = intake_mod.Intake(db, project, None)
+                import work_items as work_items_mod
+                q = work_items_mod.WorkItems(db, project, None)
                 created = q.add(SimpleNamespace(
                     title=resolved_title or info["branch"] or Path(info["path"]).name,
                     summary=f"Adopted external worktree at {info['path']} (branch: {info['branch'] or 'detached'})",
@@ -364,24 +335,21 @@ def adopt_worktree(
                     derived_from=[],
                     depends_on=[],
                 ))
-                intake_created = created
-                resolved_intake = created.get("id")
-                resolved_issue = created.get("number") or created.get("alias") or created.get("id")
+                work_item_created = created
+                resolved_ref = created.get("number") or created.get("alias") or created.get("id")
             except Exception:  # noqa: BLE001 - fall back to local ref when store is uninitialized
-                intake_created = None
-        if not resolved_issue:
+                work_item_created = None
+        if not resolved_ref:
             digest = hashlib.sha256(info["path"].encode("utf-8")).hexdigest()[:8]
-            resolved_issue = f"WT-{digest}"
+            resolved_ref = f"WT-{digest}"
 
     result = bind_worktree(
         sr,
         info["path"],
-        issue_ref=resolved_issue or resolved_iteration or resolved_intake,
-        intake_ref=resolved_intake,
-        iteration_ref=resolved_iteration,
+        work_item_ref=resolved_ref,
         session_id=session,
         host=host,
-        title=resolved_title or resolved_issue or info["branch"] or Path(info["path"]).name,
+        title=resolved_title or resolved_ref or info["branch"] or Path(info["path"]).name,
         source="adopt",
         bind_stops=True,
         adapters_root=adapters_root,
@@ -391,7 +359,7 @@ def adopt_worktree(
         "adopted": True,
         "binding": result["binding"],
         "stops_bound": result["stops_bound"],
-        "intake_created": intake_created,
+        "work_item_created": work_item_created,
         "sync": result["sync"],
     }
 

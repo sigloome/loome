@@ -139,7 +139,7 @@ class SessionFlowTests(Case):
         """[IT-2a6c1456.AC2] Owner returns now, retains failures and resumes on the next work turn."""
         self.enforce()
         ref = self.track()["ref"]
-        self.cli("track", "--session", "tester", "--issue", ref, "--role", "worker")
+        self.cli("track", "--session", "tester", "--work-item", ref, "--role", "worker")
         self.step(ref, "failed", session="tester")
         for stage in ("delegated", "pending_dispatch"):
             self.step(ref, stage, session="tester", ok=False)
@@ -152,8 +152,8 @@ class SessionFlowTests(Case):
             self.assertEqual(self.records()[-1]["class"], "uncertain:handed_off")
             watch = self.cli("watchdog", "--session", "owner=idle")
             self.assertEqual((watch["resume"], watch["skipped"][0]["reason"]), ([], "handed_off"))
-            self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"default": "fix"})
-            self.cli("track", "--session", "owner", "--issue", ref)
+            self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {"default": "fix"})
+            self.cli("track", "--session", "owner", "--work-item", ref)
             self.assertFalse(stops.awaiting_work(self.sr, "owner"))
         self.assertEqual(json.loads(self.hook("stop", event).stdout)["decision"], "block")
         self.step(ref, "done", "--met", "AC1", ok=False)
@@ -172,7 +172,7 @@ class SessionFlowTests(Case):
         ref = self.track()["ref"]
         later = stops_cli.dt.datetime.now(stops_cli.dt.timezone.utc) + stops_cli.dt.timedelta(hours=3)
         for stage in ("delegated", "pending_dispatch"):
-            self.cli("track", "--session", "owner", "--issue", ref)
+            self.cli("track", "--session", "owner", "--work-item", ref)
             self.step(ref, stage)
             self.hook("stop", self.stop("Dispatched.", session="owner", hook_event_name="Stop"))
             for chat in (False, True):
@@ -189,7 +189,7 @@ class SessionFlowTests(Case):
         """[IT-2e6c51a1.AC3] A worker records a failure and dies: the owner still gets the task back."""
         self.enforce()
         ref = self.track()["ref"]
-        self.cli("track", "--session", "tester", "--issue", ref, "--role", "worker")
+        self.cli("track", "--session", "tester", "--work-item", ref, "--role", "worker")
         self.step(ref, "delegated")
         self.hook("stop", self.stop("Dispatched.", session="owner", hook_event_name="Stop"))
         self.step(ref, "failed", session="tester")
@@ -227,8 +227,8 @@ class SessionFlowTests(Case):
         self.enforce()
         ref = self.track()["ref"]
         self.assertEqual(self.track()["ref"], ref)
-        self.assertEqual(len(self.delivery("data", "q", "--kind", "iteration")), 1)
-        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], ref)
+        self.assertEqual(len(self.delivery("data", "q", "--kind", "work_item")), 1)
+        self.assertEqual(self.cli("lookup", "--session", "owner")["work_item"], ref)
         self.step(ref, "failed", "--case", "tablet")
         reply = self.hook("stop", self.stop("Report attached.", session="owner", turn_id="t1"))
         self.assertEqual(json.loads(reply.stdout)["decision"], "block")
@@ -241,11 +241,11 @@ class SessionFlowTests(Case):
         self.assertIn("retest the same cases", self.step(ref, "done", "--met", "AC1", ok=False)["message"])
         self.assertIn("evidence", self.cli("criteria", ref, "--met", "AC1", ok=False)["message"])
         self.assertIn("owner", self.cli("done", ref, ok=False)["message"])
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"tablet": "retest"})
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {"tablet": "retest"})
         self.step(ref, "passed", "--case", "tablet")
         self.step(ref, "done", "--met", "AC1")
         self.assertEqual(self.hook("stop", self.stop(session="owner")).stdout, "")
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["stage"], "done")
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["stage"], "done")
         stored = self.delivery("data", "get", ref)["data"]
         self.assertEqual(stored["session_progress"]["stage"], "done")
         self.assertNotIn("proof-", json.dumps(stored))
@@ -256,13 +256,13 @@ class SessionFlowTests(Case):
         """[IT-5088f73b.AC2] [IT-5088f73b.AC4] Tasks in one release do not borrow another session's authority."""
         self.enforce()
         self.delivery("data", "init")
-        parent = self.delivery("data", "add", "iteration", "--title", "Release", "--status", "in_progress",
+        parent = self.delivery("data", "add", "work_item", "--title", "Release", "--status", "in_progress",
                                "--set", 'legacy=["1.1.2"]')["record"]
         child = self.cli("track", "--parent", "1.1.2", "--session", "owner", "--title", "Tablet",
                          "--criterion", "Retest")["ref"]
-        self.assertTrue(child.startswith("T-"))
+        self.assertTrue(child.startswith("WI-"))
         self.assertEqual(self.delivery("data", "get", child)["data"]["parent"], parent["id"])
-        worker = self.cli("track", "--issue", child, "--session", "tester", "--role", "worker")
+        worker = self.cli("track", "--work-item", child, "--session", "tester", "--role", "worker")
         self.assertIn("--stage failed", worker["next"])
         self.assertIn("before returning", worker["next"])
         self.step(child, "failed", session="tester")
@@ -272,8 +272,8 @@ class SessionFlowTests(Case):
         self.assertEqual(self.delivery("data", "get", "1.1.2")["data"], parent["data"])
         self.cli("index")
         self.hook("prompt", {"session_id": "helper", "prompt": child})
-        self.assertEqual(self.cli("lookup", "--session", "helper")["issue"], child)
-        row = next(row for row in self.delivery("status")["session_issues"] if row["ref"] == child)
+        self.assertEqual(self.cli("lookup", "--session", "helper")["work_item"], child)
+        row = next(row for row in self.delivery("status")["session_work_items"] if row["ref"] == child)
         self.assertEqual((row["parent"], row["stage"], row["pending"]), ("1.1.2", "failed", {"default": "fix"}))
         self.assertEqual(self.delivery("data", "get", child)["data"]["session_progress"]["needs_fix"], 1)
         path = Path(self.delivery("workbench", "render")["path"])
@@ -293,17 +293,17 @@ class SessionFlowTests(Case):
     def test_reuse_local_checks_and_protect_active_owner(self):
         """[IT-5088f73b.AC2] Registration must resume local acceptance without changing the project release."""
         self.delivery("data", "init")
-        ref = self.delivery("data", "add", "iteration", "--title", "Regression")["record"]["alias"]
-        self.cli("track", "--session", "owner", "--issue", ref, "--criterion", "Retest")
-        self.cli("track", "--session", "tester", "--issue", ref, "--role", "worker")
-        self.cli("track", "--session", "owner", "--issue", ref)
+        ref = self.delivery("data", "add", "work_item", "--title", "Regression")["record"]["alias"]
+        self.cli("track", "--session", "owner", "--work-item", ref, "--criterion", "Retest")
+        self.cli("track", "--session", "tester", "--work-item", ref, "--role", "worker")
+        self.cli("track", "--session", "owner", "--work-item", ref)
         self.step(ref, "blocked", "--gate", "credentials")
         err = self.cli("track", "--session", "owner", "--title", "Elsewhere", "--criterion", "New", ok=False)
         self.assertIn("already owns", err["message"])
-        self.assertEqual(len(self.delivery("data", "q", "--kind", "iteration")), 1)
+        self.assertEqual(len(self.delivery("data", "q", "--kind", "work_item")), 1)
         self.assertIn("existing criteria", self.cli("ready", ref, "--criterion", "Replacement", ok=False)["message"])
         self.assertIn("already tracking", self.cli("bind", "misplaced", "--session", "owner", ok=False)["message"])
-        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], ref)
+        self.assertEqual(self.cli("lookup", "--session", "owner")["work_item"], ref)
 
     def test_work_turn_requires_renewal_after_another_prompt(self):
         """[IT-5088f73b.AC4] A new informational turn must not restart a previous regression."""
@@ -315,7 +315,7 @@ class SessionFlowTests(Case):
         self.assertEqual(self.hook("stop", self.stop("Here is the summary.", session="owner",
                                                      hook_event_name="Stop")).stdout, "")
         self.hook("prompt", prompt)
-        self.cli("track", "--session", "owner", "--issue", ref)
+        self.cli("track", "--session", "owner", "--work-item", ref)
         self.assertEqual(json.loads(self.hook("stop", self.stop(session="owner")).stdout)["decision"], "block")
 
     def test_prompt_key_is_a_link_not_authority(self):
@@ -337,7 +337,7 @@ class SessionFlowTests(Case):
         def activate(turn):
             self.judge("prompt", {"session_id": "owner", "hook_event_name": "UserPromptSubmit",
                                   "prompt": MARK, "turn_id": turn})
-            self.cli("track", "--session", "owner", "--issue", ref)
+            self.cli("track", "--session", "owner", "--work-item", ref)
 
         def stop(turn):
             return self.hook("stop", self.stop(session="owner", hook_event_name="Stop", turn_id=turn)).stdout
@@ -382,7 +382,7 @@ class SessionFlowTests(Case):
         self.assertEqual(locked["resume"], [])
         self.assertEqual(locked["skipped"][0]["reason"], "scheduler_unknown")
         self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["resume"], [])
-        self.cli("track", "--session", "owner", "--issue", ref)
+        self.cli("track", "--session", "owner", "--work-item", ref)
         self.assertIn("block", self.hook("stop", self.stop(session="owner", hook_event_name="Stop")).stdout)
 
     def test_watchdog_checks_both_ids_of_a_managed_session(self):
@@ -414,7 +414,7 @@ class SessionFlowTests(Case):
             for turn in ("first", "second"):
                 self.judge("prompt", {"session_id": mode, "hook_event_name": "UserPromptSubmit",
                                       "prompt": MARK, "turn_id": turn})
-                self.cli("track", "--session", mode, "--issue", ref)
+                self.cli("track", "--session", mode, "--work-item", ref)
             gate = self.stop("[hitl:credentials] Waiting.", session=mode, hook_event_name="Stop", turn_id="second")
             self.assertIsNone(self.judge("stop", gate))
             records = self.records()
@@ -426,8 +426,8 @@ class SessionFlowTests(Case):
     def test_existing_record_with_full_number_does_not_bind_other_releases(self):
         """[IT-5088f73b.AC2] A short number must not place a child of a different iteration."""
         self.delivery("data", "init")
-        parent = self.delivery("data", "add", "iteration", "--title", "Release")["record"]["id"]
-        child = self.delivery("data", "add", "task", "--parent", parent, "--title", "Panel",
+        parent = self.delivery("data", "add", "work_item", "--title", "Release")["record"]["id"]
+        child = self.delivery("data", "add", "work_item", "--type", "task", "--parent", parent, "--title", "Panel",
                               "--set", 'legacy=["1.2.3/T-123456"]')["record"]
         self.cli("index")
         self.assertIsNone(stops.prompt_key(self.sr, "T-123456")["ref"])
@@ -439,10 +439,10 @@ class SessionFlowTests(Case):
         ref = self.track()["ref"]
         self.step(ref, "failed", "--case", "panel")
         self.delivery("data", "update", ref, "--set", 'legacy=["2.3.4"]')
-        err = self.cli("track", "--session", "other", "--issue", "2.3.4", ok=False)
+        err = self.cli("track", "--session", "other", "--work-item", "2.3.4", ok=False)
         self.assertIn("owns", err["message"])
-        self.assertEqual(self.cli("track", "--session", "owner", "--issue", ref)["ref"], "2.3.4")
-        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], "2.3.4")
+        self.assertEqual(self.cli("track", "--session", "owner", "--work-item", ref)["ref"], "2.3.4")
+        self.assertEqual(self.cli("lookup", "--session", "owner")["work_item"], "2.3.4")
         self.assertEqual(self.step(ref, "fixed", "--case", "panel")["pending"], {"panel": "retest"})
         self.assertEqual(len(self.cli("report")["work"]), 1)
 
@@ -451,7 +451,7 @@ class SessionFlowTests(Case):
         self.enforce()
         self.delivery("data", "init")
         for session in ("parent", "child"):
-            parent = self.delivery("data", "add", "iteration", "--title", session)["record"]["alias"]
+            parent = self.delivery("data", "add", "work_item", "--title", session)["record"]["alias"]
             ref = self.cli("track", "--parent", parent, "--session", session, "--title", "Panel",
                            "--criterion", "Retest")["ref"]
             self.step(ref, "failed", session=session)
@@ -460,8 +460,8 @@ class SessionFlowTests(Case):
             self.assertIn("closed", self.step(ref, "fixed", session=session, ok=False)["message"])
             self.assertIsNone(self.judge("stop", self.stop(session=session, hook_event_name="Stop")))
             self.assertEqual(self.cli("watchdog", "--session", session + "=idle")["resume"], [])
-            self.assertEqual(self.delivery("status")["session_issues"], [])
-            self.assertIn("failed", self.cli("report", "--issue", ref)["work"][0]["evidence"]["default"])
+            self.assertEqual(self.delivery("status")["session_work_items"], [])
+            self.assertIn("failed", self.cli("report", "--work-item", ref)["work"][0]["evidence"]["default"])
 
     def test_numbering_and_passive_reader_do_not_split_work_or_remove_gates(self):
         """[IT-5088f73b.AC2] [IT-5088f73b.AC4] Preserve controls and aliases across numbering."""
@@ -472,14 +472,14 @@ class SessionFlowTests(Case):
         self.delivery("data", "update", ref, "--set", 'legacy=["2.3.4"]')
         self.cli("index")
         self.judge("prompt", {"session_id": "reader", "prompt": "Status " + ref, "hook_event_name": "UserPromptSubmit"})
-        self.assertEqual(self.cli("lookup", "--session", "reader")["issue"], "2.3.4")
-        self.assertEqual(self.cli("track", "--issue", ref, "--session", "owner")["ref"], "2.3.4")
+        self.assertEqual(self.cli("lookup", "--session", "reader")["work_item"], "2.3.4")
+        self.assertEqual(self.cli("track", "--work-item", ref, "--session", "owner")["ref"], "2.3.4")
         self.assertIsNone(self.judge("stop", self.stop(session="owner", hook_event_name="Stop")))
         self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["skipped"][0]["reason"], "open_hitl_item")
         hitl.close_item(self.sr, gate["item"], reason="test")
         self.assertEqual(self.step(ref, "fixed")["pending"], {"default": "retest"})
         self.assertEqual(len(self.cli("report")["work"]), 1)
-        by_alias = self.cli("report", "--issue", ref)
+        by_alias = self.cli("report", "--work-item", ref)
         self.assertEqual(by_alias["work"][0]["ref"], "2.3.4")
         self.assertEqual(by_alias["issues"]["2.3.4"]["hitl"], 1)
 
@@ -488,21 +488,21 @@ class SessionFlowTests(Case):
         for n, session in enumerate(("gated", "capped"), 1):
             ref = self.track(session)["ref"]
             self.delivery("data", "update", ref, "--set", f'legacy=["1.1.{n}"]')
-            self.cli("track", "--issue", ref, "--session", session)
+            self.cli("track", "--work-item", ref, "--session", session)
             if session == "gated":
                 self.judge("stop", self.stop("[hitl:credentials] Waiting.", session=session, hook_event_name="Stop"))
             else:
                 for _ in range(stops_cli.RESUME_CAP):
                     self.assertEqual(len(stops_cli.watchdog(self.sr, [session + "=idle"], mark=True)["resume"]), 1)
             self.delivery("data", "update", ref, "--set", f'legacy=["1.2.{n}"]')
-            self.cli("track", "--issue", ref, "--session", session)
+            self.cli("track", "--work-item", ref, "--session", session)
             watch = stops_cli.watchdog(self.sr, [session + "=idle"])
             self.assertEqual(watch["resume"], [])
             reason = "waiting_on_user" if session == "gated" else "resume_cap"
             self.assertIn({"issue": f"1.2.{n}", "session": session, "reason": reason}, watch["skipped"])
             if session == "gated":
-                self.assertEqual(self.cli("report", "--issue", "1.2.1")["issues"]["1.2.1"]["hitl"], 1)
-                self.assertEqual(self.cli("report", "--issue", "1.1.1")["issues"]["1.2.1"]["hitl"], 1)
+                self.assertEqual(self.cli("report", "--work-item", "1.2.1")["issues"]["1.2.1"]["hitl"], 1)
+                self.assertEqual(self.cli("report", "--work-item", "1.1.1")["issues"]["1.2.1"]["hitl"], 1)
 
     def test_removed_record_criteria_do_not_become_local_checks(self):
         """[IT-5088f73b.AC3] Checks removed from a shared record cannot authorize completion."""
@@ -510,27 +510,27 @@ class SessionFlowTests(Case):
         self.step(ref, "passed", "--met", "AC1")
         for value in ("[]", "null"):
             self.delivery("data", "update", ref, "--set", "acceptance=" + value)
-            self.assertIn("criteria", self.cli("track", "--issue", ref, "--session", "owner", ok=False)["message"])
+            self.assertIn("criteria", self.cli("track", "--work-item", ref, "--session", "owner", ok=False)["message"])
             self.assertIn("criteria", self.step(ref, "done", ok=False)["message"])
             self.assertEqual(self.delivery("data", "get", ref)["data"]["session_progress"]["stage"], "passed")
-            self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["stage"], "passed")
+            self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["stage"], "passed")
 
     def test_exported_worker_cannot_claim_owner_progress(self):
         """[IT-5088f73b.AC4] An explicit ID must not substitute for a worker's host identity."""
         ref = self.track()["ref"]
         self.env["CODEX_THREAD_ID"] = "worker"
-        self.cli("track", "--issue", ref, "--role", "worker")
+        self.cli("track", "--work-item", ref, "--role", "worker")
         self.step(ref, "failed", session="worker")
-        self.assertIn("session", self.cli("track", "--issue", ref, "--session", "owner", ok=False)["message"])
+        self.assertIn("session", self.cli("track", "--work-item", ref, "--session", "owner", ok=False)["message"])
         self.assertIn("session", self.step(ref, "fixed", ok=False)["message"])
         self.env["CLAUDE_CODE_SESSION_ID"] = "owner"
         err = self.cli("progress", ref, "--stage", "fixed", "--evidence", "proof", ok=False)
         self.assertIn("session", err["message"])
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {"default": "fix"})
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {"default": "fix"})
         # A nested host can inherit unrelated IDs in its shell. Its own hook identifies its session.
         prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
         self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
-        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.cli("track", "--session", "nested", "--work-item", ref, "--role", "worker")
         self.step(ref, "failed", "--case", "secondary", session="nested")
         self.assertIn("session", self.step(ref, "fixed", ok=False)["message"])
 
@@ -546,7 +546,7 @@ class SessionFlowTests(Case):
         self.assertEqual(self.records()[-1]["class"], "hitl:credentials")
         self.assertEqual(self.cli("watchdog", "--session", "owner=idle")["resume"], [])
         self.judge("prompt", {**prompt, "turn_id": "b"})
-        self.cli("track", "--session", "owner", "--issue", ref)
+        self.cli("track", "--session", "owner", "--work-item", ref)
         self.assertEqual(self.judge("stop", {**event, "turn_id": "b"})["decision"], "block")
 
     def test_inherited_id_alone_cannot_implicitly_advance_a_parent(self):
@@ -555,7 +555,7 @@ class SessionFlowTests(Case):
         self.env["CODEX_THREAD_ID"] = "owner"
         prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
         self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
-        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.cli("track", "--session", "nested", "--work-item", ref, "--role", "worker")
         self.step(ref, "failed", session="nested")
         err = self.cli("progress", ref, "--stage", "fixed", "--evidence", "copied", ok=False)
         self.assertIn("session", err["message"])
@@ -564,7 +564,7 @@ class SessionFlowTests(Case):
     def test_private_work_state_uses_data_root_preserving_legacy_bindings(self):
         """[IT-5088f73b.AC1] [IT-5088f73b.AC5] No broader sandbox writes for interactive work."""
         self.delivery("data", "init")
-        ref = self.delivery("data", "add", "iteration", "--title", "Panel")["record"]["alias"]
+        ref = self.delivery("data", "add", "work_item", "--title", "Panel")["record"]["alias"]
         old = self.sr / "stops"
         old.mkdir(parents=True, exist_ok=True)
         row = {"ref": ref, "status": "ready", "criteria": stops.normalize_criteria(["Retest"]),
@@ -572,9 +572,9 @@ class SessionFlowTests(Case):
         (old / "issues.json").write_text(json.dumps({"schema": 1, "issues": {ref: row}}))
         (old / "turns.json").write_text(json.dumps({"owner": {"at": stops.now_iso(), "awaiting_work": True}}))
         before = tree(old)
-        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], ref)
+        self.assertEqual(self.cli("lookup", "--session", "owner")["work_item"], ref)
         self.assertTrue(stops.awaiting_work(self.sr, "owner"))
-        self.cli("track", "--session", "owner", "--issue", ref)
+        self.cli("track", "--session", "owner", "--work-item", ref)
         self.step(ref, "failed")
         self.assertFalse(stops.awaiting_work(self.sr, "owner"))
         self.assertEqual(tree(old), before)
@@ -590,7 +590,7 @@ class SessionFlowTests(Case):
         self.env["CODEX_THREAD_ID"] = "owner"
         prompt = {"session_id": "nested", "hook_event_name": "UserPromptSubmit", "prompt": MARK}
         self.assertIn("--session nested", self.hook("prompt", prompt).stdout)
-        self.cli("track", "--session", "nested", "--issue", ref, "--role", "worker")
+        self.cli("track", "--session", "nested", "--work-item", ref, "--role", "worker")
         self.step(ref, "failed", session="nested")
         legacy = self.sr / "stops" / "turns.json"
         legacy.parent.mkdir(parents=True, exist_ok=True)
@@ -613,14 +613,14 @@ class SessionFlowTests(Case):
         refs = set()
         for title in ("Panel", "Panel", "Other", "Panel"):
             args = ("track", "--session", "owner", "--title", title, "--criterion", "Retest")
-            self.assertEqual(self.cli(*args, "--dry-run")["create"], "iteration")
+            self.assertEqual(self.cli(*args, "--dry-run")["create"], "work_item")
             ref = self.cli(*args)["ref"]
             self.assertNotIn(ref, refs)
             refs.add(ref)
             self.assertEqual(self.cli(*args)["ref"], ref)
             self.step(ref, "passed", "--met", "AC1")
             self.step(ref, "done")
-        self.assertEqual(len(self.delivery("data", "q", "--kind", "iteration")), 4)
+        self.assertEqual(len(self.delivery("data", "q", "--kind", "work_item")), 4)
 
     def test_shared_summary_and_changed_criteria_constrain_later_progress(self):
         """[IT-5088f73b.AC3] A restored or stale session cannot erase an unmet case or pass stale checks."""
@@ -629,7 +629,7 @@ class SessionFlowTests(Case):
         self.step(ref, "blocked", "--gate", "credentials")
         self.assertIn("gate", self.step(ref, "fixed", "--case", "panel", ok=False)["message"])
         with mock.patch.dict(self.env, LOOME_STATE_ROOT=str(self.tmp / "other-state")):
-            err = self.cli("track", "--issue", ref, "--session", "other", ok=False)
+            err = self.cli("track", "--work-item", ref, "--session", "other", ok=False)
             self.assertIn("progress", err["message"])
         summary = self.delivery("data", "get", ref)["data"]["session_progress"]
         self.assertEqual((summary["gate"], summary["needs_fix"]), ("credentials", 1))
@@ -638,7 +638,7 @@ class SessionFlowTests(Case):
         self.step(ref, "passed", "--case", "panel", "--met", "AC1")
         self.delivery("data", "update", ref, "--set", 'acceptance=["Same surface passes","Other"]')
         self.assertIn("criteria", self.step(ref, "done", ok=False)["message"])
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["stage"], "passed")
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["stage"], "passed")
 
     def test_corrupt_state_and_locked_scheduler_prevent_registration(self):
         """[IT-5088f73b.AC4] Unknown ownership must not be treated as an empty store."""
@@ -668,20 +668,20 @@ class SessionFlowTests(Case):
         file = self.sr / "data" / "stops" / "issues.json"
         for damaged in ("{", '{"issues":[]}', '{"schema":1,"issues":{"bad":null}}'):
             file.write_text(damaged)
-            self.assertIn("state", self.cli("track", "--session", "owner", "--issue", ref, ok=False)["message"])
+            self.assertIn("state", self.cli("track", "--session", "owner", "--work-item", ref, ok=False)["message"])
             self.assertEqual(file.read_text(), damaged)
         self.assertEqual(self.delivery("data", "get", ref)["data"]["session_progress"]["needs_fix"], 1)
 
     def test_untagged_record_visible_on_project_workbench_only(self):
         """[IT-5088f73b.AC2] Existing untagged work tracked in this project reaches its real page."""
         self.delivery("data", "init")
-        ref = self.delivery("data", "add", "iteration", "--title", "Existing panel")["record"]["alias"]
+        ref = self.delivery("data", "add", "work_item", "--title", "Existing panel")["record"]["alias"]
         root = self.work / ".loome" / "config"
         root.mkdir(parents=True)
         config = root / "project.json"
         config.write_text(json.dumps({"schema": 1, "project": "one", "delivery": {"project": "one"}}))
         self.env["LOOME_PROJECT_CONFIG"] = str(config)
-        self.cli("track", "--session", "owner", "--issue", ref, "--criterion", "Retest")
+        self.cli("track", "--session", "owner", "--work-item", ref, "--criterion", "Retest")
         self.assertEqual(stops.work_rows(self.sr, project="one")[0]["ref"], ref)
         self.assertFalse(stops.work_rows(self.sr, project="two"))
         self.step(ref, "failed", "--case", "panel")
@@ -696,24 +696,24 @@ class SessionFlowTests(Case):
         config = self.work / "config.json"
         config.write_text('{"delivery":{"project":"one"}}')
         self.env["LOOME_PROJECT_CONFIG"] = str(config)
-        other = self.delivery("data", "add", "iteration", "--title", "Other", "--set", "project=two")["record"]
-        closed = self.delivery("data", "add", "iteration", "--title", "Done", "--status", "done")["record"]
-        item = self.delivery("data", "add", "iteration", "--title", "Panel", "--set", 'acceptance=["Pass"]')["record"]
-        child = self.delivery("data", "add", "task", "--parent", item["id"], "--title", "Test")["record"]
+        other = self.delivery("data", "add", "work_item", "--title", "Other", "--set", "project=two")["record"]
+        closed = self.delivery("data", "add", "work_item", "--title", "Done", "--status", "done")["record"]
+        item = self.delivery("data", "add", "work_item", "--title", "Panel", "--set", 'acceptance=["Pass"]')["record"]
+        child = self.delivery("data", "add", "work_item", "--type", "task", "--parent", item["id"], "--title", "Test")["record"]
         for extra, code, fragment in (
-            (["--issue", other["alias"]], "invalid", "another project"),
-            (["--issue", closed["alias"]], "invalid", "closed"),
-            (["--issue", item["alias"], "--criterion", "Different"], "invalid", "different criteria"),
+            (["--work-item", other["alias"]], "invalid", "another project"),
+            (["--work-item", closed["alias"]], "invalid", "closed"),
+            (["--work-item", item["alias"], "--criterion", "Different"], "invalid", "different criteria"),
             (["--title", "Work", "--role", "worker"], "usage", "worker"),
-            (["--title", "Work", "--parent", child["alias"]], "usage", "iteration"),
-            (["--issue", item["alias"], "--role", "worker"], "invalid", "separate owner"),
+            (["--title", "Work", "--parent", child["alias"]], "usage", "criterion"),
+            (["--work-item", item["alias"], "--role", "worker"], "invalid", "separate owner"),
         ):
             with self.subTest(extra=extra):
                 err = self.cli("track", "--session", "current", *extra, ok=False)
                 self.assertEqual(err["code"], code)
                 self.assertIn(fragment, err["message"])
         self.assertEqual(stops.load_issues(self.sr), {})
-        self.assertEqual(len(self.delivery("data", "q", "--kind", "iteration")), 3)
+        self.assertEqual(len(self.delivery("data", "q", "--kind", "work_item")), 4)
         self.assertEqual(self.delivery("data", "get", item["id"])["data"], item["data"])
 
     def test_session_and_evidence_boundaries(self):
@@ -731,7 +731,7 @@ class SessionFlowTests(Case):
                 valid = bool(value.strip()) and len(value) <= limit
                 result = self.step(ref, "failed", arg, value, "--dry-run", ok=valid)
                 self.assertTrue(result["dry_run"] if valid else result["code"] == "usage")
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {})
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {})
 
     def test_concurrent_revision_change_keeps_local_evidence_intact(self):
         """[IT-5088f73b.AC3] A racing update wins. An explicit retry records the failure just once."""
@@ -746,16 +746,16 @@ class SessionFlowTests(Case):
             real_update(record_id, {"summary": "Newer item"})
             return real_update(record_id, changes, expect_rev)
 
-        args = Namespace(session="owner", stcmd="progress", issue=ref, stage="failed", case="panel",
+        args = Namespace(session="owner", stcmd="progress", work_item=ref, stage="failed", case="panel",
                          evidence="red", met=[], gate=None, dry_run=False)
         with mock.patch.dict(os.environ, self.env), mock.patch.object(db, "update", side_effect=raced):
             with self.assertRaises(DataError) as failure:
                 stops_cli.session_work(self.sr, db, None, args)
         self.assertEqual(failure.exception.code, "conflict")
         self.assertEqual(db.get(ref)["data"]["session_progress"], old["data"]["session_progress"])
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {})
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {})
         self.assertEqual(self.step(ref, "failed", "--case", "panel")["pending"], {"panel": "fix"})
-        self.assertEqual(len(db.q(kind="iteration")), 1)
+        self.assertEqual(len(db.q(kind="work_item")), 1)
 
     def test_gate_dry_run_identity_and_report_only(self):
         """[IT-5088f73b.AC4] No guessed, unbound, cross-task, restricted or paused work."""
@@ -770,20 +770,20 @@ class SessionFlowTests(Case):
         self.step(ref, "blocked", "--gate", "credentials")
         self.assertEqual(self.hook("stop", self.stop(session="owner")).stdout, "")
         self.step(ref, "working")
-        self.assertEqual(self.cli("report", "--issue", ref)["work"][0]["pending"], {})
-        self.assertEqual(self.cli("track", "--session", "owner", "--issue", "missing", ok=False)["code"], "not_found")
-        self.assertEqual(self.cli("lookup", "--session", "owner")["issue"], ref)
+        self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["pending"], {})
+        self.assertEqual(self.cli("track", "--session", "owner", "--work-item", "missing", ok=False)["code"], "not_found")
+        self.assertEqual(self.cli("lookup", "--session", "owner")["work_item"], ref)
         self.cli("track", "--session", "test-only", "--title", "Report", "--criterion", "Document failures",
                  "--role", "report")
         self.assertEqual(self.hook("stop", self.stop(session="test-only")).stdout, "")
-        report = self.cli("lookup", "--session", "test-only")["issue"]
+        report = self.cli("lookup", "--session", "test-only")["work_item"]
         watchdog = self.cli("watchdog", "--session", "test-only=idle")
         self.assertIn({"issue": report, "session": "test-only", "reason": "not_owner"}, watchdog["skipped"])
         for stage in ("failed", "fixed", "passed"):
             self.assertIn("report scope only", self.step(report, stage, session="test-only", ok=False)["message"])
         self.step(report, "done", "--met", "AC1", session="test-only")
         self.assertEqual(self.delivery("data", "get", report)["data"]["session_progress"]["stage"], "done")
-        self.assertEqual(self.cli("report", "--issue", report)["work"][0]["stage"], "done")
+        self.assertEqual(self.cli("report", "--work-item", report)["work"][0]["stage"], "done")
         self.assertFalse(self.cli("lookup", "--session", "unbound")["bound"])
 
     def test_host_prompt_injects_safe_session_identity(self):
@@ -799,7 +799,7 @@ class SessionFlowTests(Case):
                                                           "hook_event_name": "UserPromptSubmit"}).stdout)
         self.env["CODEX_THREAD_ID"] = "thread-1"
         self.assertEqual(self.cli("track", "--title", "Example", "--criterion", "Test")["ref"],
-                         self.cli("lookup", "--session", "thread-1")["issue"])
+                         self.cli("lookup", "--session", "thread-1")["work_item"])
 
     def test_claude_cli_identity_on_prompt_progress_and_stop(self):
         """[IT-5088f73b.AC6] Match the CLI environment to the actual session rather than a desktop listing."""
@@ -809,7 +809,7 @@ class SessionFlowTests(Case):
         self.assertIn("stops track --session cli-1", prompt.stdout)
         ref = self.cli("track", "--title", "Panel", "--criterion", "Passed")["ref"]
         self.cli("progress", ref, "--stage", "failed", "--case", "panel", "--evidence", "fixture")
-        self.assertEqual(self.cli("lookup", "--session", "cli-1")["issue"], ref)
+        self.assertEqual(self.cli("lookup", "--session", "cli-1")["work_item"], ref)
         self.assertFalse(self.cli("lookup", "--session", "local_listing")["bound"])
         event = self.stop("Failure recorded.", session="cli-1", hook_event_name="Stop")
         self.assertIn("block", self.hook("stop", event).stdout)
@@ -841,8 +841,8 @@ class BindingTests(Case):
         self.cli("bind", "IT-1", "--session", "s1", "--desktop-session", "local_a")
         self.assertEqual(stops.lookup(self.sr, "s1")["issue"]["ref"], "IT-1")
         self.assertIsNone(stops.lookup(self.sr, "other"))
-        self.assertEqual(self.cli("lookup", "--session", "s1"), {"bound": True, "issue": "IT-1", "via": "session"})
-        self.assertEqual(self.cli("lookup", "--session", "other"), {"bound": False, "issue": None, "via": None})
+        self.assertEqual(self.cli("lookup", "--session", "s1"), {"bound": True, "via": "session", "work_item": "IT-1"})
+        self.assertEqual(self.cli("lookup", "--session", "other"), {"bound": False, "via": None, "work_item": None})
 
     def test_ac1_directory_binding_learns_the_session_and_rebinding_moves_it(self):
         """[stop-control-phase1.AC1] [IT-59bb0e3a.AC1] a directory binding covers sessions started inside it and
@@ -866,9 +866,9 @@ class BindingTests(Case):
         store's row (no second binding store for those runs)."""
         from core.workflow.run_store import RunStore, default_db_path
         store = RunStore(default_db_path(self.sr))
-        store.create_run("run-1", kind="background", status="running", intake_ref="IN-7", session_id="bg-1")
+        store.create_run("run-1", kind="background", status="running", work_item_ref="WI-7", session_id="bg-1")
         found = stops.lookup(self.sr, "bg-1")
-        self.assertEqual((found["issue"]["ref"], found["via"]), ("IN-7", "run_store"))
+        self.assertEqual((found["issue"]["ref"], found["via"]), ("WI-7", "run_store"))
         self.assertIsNone(stops.lookup(self.sr, "bg-2"))
 
 
@@ -1210,10 +1210,10 @@ class UnboundTests(Case):
         with its issue but not bounced (its stops belong to the tick)."""
         from core.workflow.run_store import RunStore, default_db_path
         RunStore(default_db_path(self.sr)).create_run("run-1", kind="background", status="running",
-                                                      intake_ref="IN-7", session_id="bg-1")
+                                                      work_item_ref="WI-7", session_id="bg-1")
         self.enforce()
         self.assertIsNone(self.judge("ask", self.wrap_up("Continue?", session="bg-1")))
-        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("IN-7", "unbound"))
+        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("WI-7", "unbound"))
 
 
 class FailOpenTests(Case):
@@ -1308,7 +1308,7 @@ class ReportTests(Case):
         self.assertEqual(out["issues"]["(unbound)"]["uncertain"], 1)
         self.assertEqual(out["by_cause"]["avoidable:idle"], 1)
         self.assertIn("IT-1\t0\t1\t2", out["text"])
-        self.assertEqual(self.cli("report", "--issue", "IT-2")["stops"], 2)
+        self.assertEqual(self.cli("report", "--work-item", "IT-2")["stops"], 2)
         self.assertEqual(self.cli("report", "--days", "1")["stops"], 6)
         # The Stop of a turn whose ask already reached the user is that same stop: not counted twice.
         self.judge("stop", self.stop(f"Recap {MARK}."))
@@ -1611,7 +1611,7 @@ class WatchdogPrecheckTests(Case):
 
     def test_a_stale_index_is_refreshed_before_the_check(self):
         """The blocked run was the periodic index refresh: criteria a record gained still count."""
-        ref = self.store_cli("add", "iteration", "--data", json.dumps(
+        ref = self.store_cli("add", "work_item", "--data", json.dumps(
             {"title": "Gained criteria", "status": "in_progress", "acceptance": CRITERIA}))["record"]["alias"]
         stops.bind(self.sr, ref, session="s-new", desktop_session="local_new", auto="prompt_key")
         self.judge("stop", self.stop(session="s-new"))  # seen stopping: the watchdog may wake it
@@ -1754,22 +1754,22 @@ class AutoBindTests(AutoBindCase):
         from core.workflow.run_store import RunStore, default_db_path
         wt = self.checkout("auto-wt", "auto/IN-77-fix")
         store = RunStore(default_db_path(self.sr))
-        store.create_run("run-1", kind="background", status="running", intake_ref="IN-77")
+        store.create_run("run-1", kind="background", status="running", work_item_ref="WI-77")
         store.set_fields("run-1", worktree=str(wt), branch="auto/IN-77-fix")
         (wt / "src").mkdir()
         self.assertIsNone(self.judge("stop", self.stop(session="s-in-wt", cwd=str(wt / "src"))))
-        self.assertEqual(self.bound("s-in-wt"), ("IN-77", "run_worktree"))
+        self.assertEqual(self.bound("s-in-wt"), ("WI-77", "run_worktree"))
         elsewhere = self.checkout("copy", "auto/IN-77-fix")
         self.start("s-same-branch", elsewhere)
-        self.assertEqual(self.bound("s-same-branch"), ("IN-77", "run_branch"))
+        self.assertEqual(self.bound("s-same-branch"), ("WI-77", "run_branch"))
         # Such a session is the tick's: recorded with its issue, never bounced.
         self.enforce()
         self.assertIsNone(self.judge("ask", self.wrap_up("Continue?", session="s-in-wt")))
-        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("IN-77", "unbound"))
+        self.assertEqual((self.records()[-1]["issue"], self.records()[-1]["guard"]), ("WI-77", "unbound"))
         # A run started in a shared checkout places nothing below it, and a finished run places nothing.
         shared = self.checkout("shared", "main", linked=False)
         nested = self.checkout("shared/wts/other-work", "feat/other-work")
-        store.create_run("run-2", kind="background", status="running", intake_ref="IN-88")
+        store.create_run("run-2", kind="background", status="running", work_item_ref="WI-88")
         store.set_fields("run-2", worktree=str(shared))
         self.start("s-nested", nested)
         self.assertIsNone(self.bound("s-nested"))
@@ -1795,9 +1795,9 @@ class AutoBindTests(AutoBindCase):
         wt = self.checkout("wt-new", "feat/coupon-stacking")
         self.assertIsNone(self.judge("stop", self.stop(session="s-early", cwd=str(wt))))
         self.assertEqual(self.records()[-1]["class"], "uncertain:unbound")
-        item = delivery("intake", "add", "--source", "chat", "--ref", "msg:1", "--title", "Stack coupons", "--requester", "li")
-        delivery("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        delivery("intake", "start", item["id"], "--key", "coupon-stacking", "--by", "alice")
+        item = delivery("work-item", "add", "--source", "chat", "--ref", "msg:1", "--title", "Stack coupons", "--requester", "li")
+        delivery("work-item", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        delivery("work-item", "start", item["id"], "--key", "coupon-stacking", "--by", "alice")
         self.assertIn("coupon-stacking", [k for e in stops.load_index(self.sr)["issues"] for k in e["keys"]])
         self.start("s-new", wt)
         self.assertEqual(self.bound("s-new")[1], "branch")
@@ -1914,9 +1914,9 @@ class AutoBindTests(AutoBindCase):
             return json.loads(proc.stdout)["data"]
 
         delivery("data", "init")
-        delivery("data", "add", "iteration", "--title", "Retry payments", "--project", "demo", "--status", "in_progress",
+        delivery("data", "add", "work_item", "--title", "Retry payments", "--project", "demo", "--status", "in_progress",
                  "--data", json.dumps({"legacy": ["payments-retry"], "acceptance": CRITERIA}))
-        delivery("data", "add", "iteration", "--title", "Filters", "--project", "demo", "--status", "in_progress",
+        delivery("data", "add", "work_item", "--title", "Filters", "--project", "demo", "--status", "in_progress",
                  "--data", json.dumps({"legacy": ["search-filters"]}))
         # t-3's checkout has moved on to another branch since: the transcript's own branch places it.
         places = {"t-1": (self.checkout("wt-pay", "feat/payments-retry"), "feat/payments-retry"),
@@ -2136,9 +2136,8 @@ class CoverageTests(AutoBindCase):
         """[stop-control-phase1.AC18] [IT-59bb0e3a.AC18] an intake item and the iteration it led to share a
         ref: the index holds one entry with both records' keys, the iteration's criteria, and closed
         when the iteration is closed."""
-        recs = [{"kind": "iteration", "number": "IN-5ad5e989", "alias": "IT-0a1b2c3d",
-                 "data": {"status": "ready", "acceptance": CRITERIA, "legacy": ["IN-5ad5e989"]}},
-                {"kind": "intake", "alias": "IN-5ad5e989", "data": {"status": "linked"}}]
+        recs = [{"kind": "work_item", "id": "wi-1", "number": "IN-5ad5e989", "alias": "IT-0a1b2c3d",
+                 "data": {"status": "ready", "acceptance": CRITERIA, "legacy": ["IN-5ad5e989"]}}]
         for order in (recs, recs[::-1]):
             entries = stops_cli.index_entries(order)
             self.assertEqual(len(entries), 1)
@@ -2187,7 +2186,7 @@ class CoverageTests(AutoBindCase):
             return json.loads(proc.stdout)["data"]
 
         delivery("data", "init")
-        made = delivery("data", "add", "iteration", "--title", "Retry payments", "--project", "demo", "--status",
+        made = delivery("data", "add", "work_item", "--title", "Retry payments", "--project", "demo", "--status",
                         "in_progress", "--data", json.dumps({"legacy": ["payments-retry"]}))
         alias = (made.get("record") or made)["alias"]
         proj = self.home / ".claude" / "projects" / "p1"

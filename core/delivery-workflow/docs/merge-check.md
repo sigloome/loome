@@ -25,7 +25,7 @@ Modes:
 2. **Accelerator (hooks):**
    - `core/hooks/commit_gate.py` inspects `git merge` into a main branch and `git push` to a main branch and blocks when `merge_check` is `enforce` and `checks verify` fails.
    - Repo-level installs include `adapters/git/hooks/pre-push` (via `core.hooksPath`), which runs the same check before pushing to a main branch when `merge_check` is `enforce`.
-3. **Backstop:** `delivery.py feedback reconcile` flags any iteration that reached `merged` without a passing `evidence.checks` verdict under `merge_check: enforce`.
+3. **Backstop:** `delivery.py feedback reconcile` flags any work item that reached `merged` without a passing `evidence.checks` verdict under `merge_check: enforce`.
 4. **CI (opt-in only):** add a CI job only on explicit user request or into an existing pipeline.
 
 ## Opt-in CI job templates (documentation only)

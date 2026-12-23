@@ -34,7 +34,7 @@ import config as cfg_mod  # noqa: E402
 import data as data_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
-import intake as intake_mod  # noqa: E402
+import work_items as work_items_mod  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
 import signals as signals_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
@@ -170,17 +170,17 @@ class TestAC1InputLedger(DeliveryWorktreeTestBase):
         self.assertEqual(len(queried), 1)
         self.assertEqual(queried[0]["input_id"], added["input_id"])
 
-        # Promote to new intake.
-        promo = self.ok("inputs", "promote", added["input_id"], "--title", "Study time display bug", "--kind", "bug", "--by", "alice")
+        # Promote to new work item.
+        promo = self.ok("inputs", "promote", added["input_id"], "--title", "Study time display bug", "--type", "bug", "--by", "alice")
         self.assertEqual(promo["action"], "promoted")
-        intake_alias = promo["intake"]["alias"]
-        self.assertEqual(promo["input"]["disposition"], f"promoted_to:{intake_alias}")
+        wi_alias = promo["work_item"]["alias"]
+        self.assertEqual(promo["input"]["disposition"], f"promoted_to:{wi_alias}")
 
-        shown = self.ok("intake", "show", intake_alias)
+        shown = self.ok("work-item", "show", wi_alias)
         self.assertEqual(shown["channel_origin"]["conversation_id"], "cid-100")
         self.assertIn(added["input_id"], shown["input_ids"])
 
-        # Second input attached as N:1 report onto the same intake.
+        # Second input attached as N:1 report onto the same work item.
         origin2 = json.dumps({
             "adapter": "im",
             "conversation_type": "group",
@@ -197,10 +197,10 @@ class TestAC1InputLedger(DeliveryWorktreeTestBase):
             "--channel-origin", origin2,
             "--received-at", "2026-11-30T11:00:00Z",
         )
-        att = self.ok("inputs", "promote", added2["input_id"], "--to", intake_alias, "--by", "alice")
+        att = self.ok("inputs", "promote", added2["input_id"], "--to", wi_alias, "--by", "alice")
         self.assertEqual(att["action"], "attached")
-        self.assertEqual(att["input"]["disposition"], f"attached_to:{intake_alias}")
-        shown2 = self.ok("intake", "show", intake_alias)
+        self.assertEqual(att["input"]["disposition"], f"attached_to:{wi_alias}")
+        shown2 = self.ok("work-item", "show", wi_alias)
         self.assertEqual(len(shown2["reports"]), 1)
         self.assertEqual(shown2["reports"][0]["input_id"], added2["input_id"])
 
@@ -235,99 +235,104 @@ class TestAC2BucketsViewsReportsAndPrivacy(DeliveryWorktreeTestBase):
     """[IN-e7bed4ee.AC2] Work vs telemetry buckets, curated views, N:1 reports, privacy isolation."""
 
     def test_ac2_buckets_views_legacy_migration_and_privacy(self):
-        """[IN-e7bed4ee.AC2] Default list isolates telemetry; views filter accurately; iteration.origin stays private-clean."""
+        """[IN-e7bed4ee.AC2] Default list isolates telemetry; views filter accurately; shared work_item stays private-clean."""
         # Create work items across states + telemetry items.
         w_new = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "r-work-1", "--title", "Fix login",
-            "--requester", "xiongzhaoyang", "--kind", "chore", "--repo", "app",
+            "work-item", "add", "--source", "bot", "--ref", "r-work-1", "--title", "Fix login",
+            "--requester", "xiongzhaoyang", "--type", "chore", "--repo", "app",
             "--channel-origin", json.dumps({"adapter": "im", "conversation_type": "group", "conversation_id": "cid-1", "actor_slug": "xiongzhaoyang"}),
         )
-        w_ready = self.ok("intake", "add", "--source", "manual", "--ref", "r-work-2", "--title", "Ready chore", "--kind", "chore")
-        self.ok("intake", "decide", w_ready["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        w_ready = self.ok("work-item", "add", "--source", "manual", "--ref", "r-work-2", "--title", "Ready chore", "--type", "chore")
+        self.ok("work-item", "decide", w_ready["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
 
-        w_wait = self.ok("intake", "add", "--source", "manual", "--ref", "r-work-3", "--title", "Waiting item")
-        self.ok("intake", "decide", w_wait["id"], "--decision", "needs_info", "--by", "alice",
+        w_wait = self.ok("work-item", "add", "--source", "manual", "--ref", "r-work-3", "--title", "Waiting item")
+        self.ok("work-item", "decide", w_wait["id"], "--decision", "needs_info", "--by", "alice",
                 "--waiting-on", "bob", "--revisit-at", "2099-01-01T10:00:00+08:00")
 
-        w_snooze = self.ok("intake", "add", "--source", "manual", "--ref", "r-work-4", "--title", "Snoozed item")
-        self.ok("intake", "decide", w_snooze["id"], "--decision", "defer", "--by", "alice",
+        w_snooze = self.ok("work-item", "add", "--source", "manual", "--ref", "r-work-4", "--title", "Snoozed item")
+        self.ok("work-item", "decide", w_snooze["id"], "--decision", "defer", "--by", "alice",
                 "--reason", "later", "--revisit-at", "2099-01-01T10:00:00+08:00")
 
-        w_overdue = self.ok("intake", "add", "--source", "manual", "--ref", "r-work-5", "--title", "Overdue deferred")
-        self.ok("intake", "decide", w_overdue["id"], "--decision", "defer", "--by", "alice",
+        w_overdue = self.ok("work-item", "add", "--source", "manual", "--ref", "r-work-5", "--title", "Overdue deferred")
+        self.ok("work-item", "decide", w_overdue["id"], "--decision", "defer", "--by", "alice",
                 "--reason", "revisit soon", "--revisit-at", "2020-01-01T10:00:00+08:00")
 
-        tel = self.ok("intake", "add", "--source", "telemetry", "--ref", "fp:abc123", "--title", "[tool_error] noise")
+        tel = self.ok("work-item", "add", "--source", "telemetry", "--ref", "fp:abc123", "--title", "[tool_error] noise")
         self.assertEqual(tel["bucket"], "telemetry")
 
         # Legacy record inserted directly without `bucket` field.
         db = data_mod.Data(str(self.db_path))
-        legacy_tel = db.add("intake", {
+        legacy_tel = db.add("work_item", {
             "title": "Legacy telemetry", "project": "demo", "source": "telemetry", "ref": "fp:legacy1",
-            "status": "new", "history": [], "work_items": [], "repos": [], "links": [],
+            "status": "intake", "visibility": "private", "history": [], "repos": [], "links": [],
         })["record"]
-        legacy_work = db.add("intake", {
+        legacy_work = db.add("work_item", {
             "title": "Legacy manual", "project": "demo", "source": "manual", "ref": "legacy-m1",
-            "status": "new", "history": [], "work_items": [], "repos": [], "links": [],
+            "status": "intake", "visibility": "private", "history": [], "repos": [], "links": [],
         })["record"]
 
         # Default list returns ONLY work items (no telemetry!).
-        default_ids = {i["id"] for i in self.ok("intake", "list")}
+        default_ids = {i["id"] for i in self.ok("work-item", "list")}
         self.assertIn(w_new["id"], default_ids)
         self.assertIn(legacy_work["id"], default_ids)
         self.assertNotIn(tel["id"], default_ids)
         self.assertNotIn(legacy_tel["id"], default_ids)
 
         # Telemetry view returns telemetry items.
-        tel_ids = {i["id"] for i in self.ok("intake", "list", "--view", "telemetry")}
+        tel_ids = {i["id"] for i in self.ok("work-item", "list", "--view", "telemetry")}
         self.assertEqual(tel_ids, {tel["id"], legacy_tel["id"]})
 
         # All bucket includes both.
-        all_ids = {i["id"] for i in self.ok("intake", "list", "--bucket", "all")}
+        all_ids = {i["id"] for i in self.ok("work-item", "list", "--bucket", "all")}
         self.assertTrue({w_new["id"], tel["id"], legacy_tel["id"]}.issubset(all_ids))
 
-        # Curated views: triage includes new + overdue deferred, excludes non-overdue waiting/snoozed.
-        triage_ids = {i["id"] for i in self.ok("intake", "list", "--view", "triage")}
+        # Curated views: triage includes intake + overdue deferred, excludes non-overdue waiting/snoozed.
+        triage_ids = {i["id"] for i in self.ok("work-item", "list", "--view", "triage")}
         self.assertIn(w_new["id"], triage_ids)
         self.assertIn(w_overdue["id"], triage_ids)
         self.assertNotIn(w_snooze["id"], triage_ids)
         self.assertNotIn(w_wait["id"], triage_ids)
         self.assertNotIn(w_ready["id"], triage_ids)
 
-        self.assertEqual([i["id"] for i in self.ok("intake", "list", "--view", "ready")], [w_ready["id"]])
-        self.assertEqual([i["id"] for i in self.ok("intake", "list", "--view", "waiting")], [w_wait["id"]])
-        self.assertEqual([i["id"] for i in self.ok("intake", "list", "--view", "snoozed")], [w_snooze["id"]])
+        self.assertEqual([i["id"] for i in self.ok("work-item", "list", "--view", "ready")], [w_ready["id"]])
+        self.assertEqual([i["id"] for i in self.ok("work-item", "list", "--view", "waiting")], [w_wait["id"]])
+        self.assertEqual([i["id"] for i in self.ok("work-item", "list", "--view", "snoozed")], [w_snooze["id"]])
 
-        # N:1 attach-report idempotency + duplicate merge copies channel_origin.
+        # N:1 attach-report idempotency + duplicate merge copies channel_origin onto private feedback sidecar.
         r1 = self.ok(
-            "intake", "attach-report", w_new["id"], "--source", "chat", "--ref", "msg:9",
+            "work-item", "attach-report", w_new["id"], "--source", "chat", "--ref", "msg:9",
             "--requester", "zhangsan",
             "--channel-origin", json.dumps({"adapter": "im", "conversation_type": "direct", "conversation_id": "dm-zs", "actor_slug": "zhangsan"}),
         )
         self.assertFalse(r1["duplicate_report"])
         self.assertEqual(r1["report_count"], 1)
-        r2 = self.ok("intake", "attach-report", w_new["id"], "--source", "chat", "--ref", "msg:9", "--requester", "zhangsan")
+        r2 = self.ok("work-item", "attach-report", w_new["id"], "--source", "chat", "--ref", "msg:9", "--requester", "zhangsan")
         self.assertTrue(r2["duplicate_report"])
         self.assertEqual(r2["report_count"], 1)
 
         dup = self.ok(
-            "intake", "add", "--source", "chat", "--ref", "msg:dup", "--title", "Dup login bug",
+            "work-item", "add", "--source", "chat", "--ref", "msg:dup", "--title", "Dup login bug",
             "--requester", "wangwu",
             "--channel-origin", json.dumps({"adapter": "im", "conversation_type": "group", "conversation_id": "cid-2", "actor_slug": "wangwu"}),
         )
-        self.ok("intake", "decide", dup["id"], "--decision", "duplicate", "--duplicate-of", w_new["id"],
+        self.ok("work-item", "decide", dup["id"], "--decision", "duplicate", "--duplicate-of", w_new["id"],
                 "--by", "alice", "--reason", "same root cause")
-        kept = self.ok("intake", "show", w_new["id"])
+        kept = self.ok("work-item", "show", w_new["id"])
         self.assertEqual(len(kept["reports"]), 2)
         self.assertEqual(kept["reports"][1]["requester"], "wangwu")
 
-        # Privacy boundary: start() must NEVER copy channel_origin, reports, requester, or callbacks into iteration.origin.
-        self.ok("intake", "decide", w_new["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        started = self.ok("intake", "start", w_new["id"], "--key", "fix-login", "--by", "alice")
-        it_rec = db.get(started["iteration"]["id"])
-        origin = it_rec["data"]["origin"]
-        for forbidden in ("channel_origin", "reports", "requester", "callbacks", "summary"):
-            self.assertNotIn(forbidden, origin)
+        # Privacy boundary: promoted shared work_item record must NEVER hold PRIVATE_ONLY_FIELDS.
+        self.ok("work-item", "decide", w_new["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        started = self.ok("work-item", "start", w_new["id"], "--key", "fix-login", "--by", "alice")
+        wi_rec = db.get(started["work_item"]["id"])
+        self.assertEqual(wi_rec["data"]["visibility"], "shared")
+        for forbidden in ("channel_origin", "reports", "prep", "callbacks", "rule_match", "repro_attempt"):
+            self.assertNotIn(forbidden, wi_rec["data"])
+        # Private feedback sidecar keeps provenance linked via `sources`.
+        fb = work_items_mod.load_feedback_for(db, wi_rec["id"])
+        self.assertIsNotNone(fb)
+        self.assertEqual(fb["data"]["channel_origin"]["conversation_id"], "cid-1")
+        self.assertEqual(len(fb["data"]["reports"]), 2)
 
 
 class TestAC3ThresholdsAndTranscripts(DeliveryWorktreeTestBase):
@@ -395,27 +400,27 @@ class TestAC4ArchiveHygieneAndReopen(DeliveryWorktreeTestBase):
 
         db = data_mod.Data(str(self.db_path))
         db.ensure()
-        q = intake_mod.Intake(db, "demo", None)
+        q = work_items_mod.WorkItems(db, "demo", None)
 
-        # Insert old telemetry new, fresh telemetry new, old accepted telemetry, and old work new.
-        def _raw_intake(source, ref, title, status, ts, bucket=None):
+        # Insert old telemetry intake, fresh telemetry intake, old ready telemetry, and old work intake.
+        def _raw_wi(source, ref, title, status, ts, bucket=None):
             d = {
                 "title": title, "project": "demo", "source": source, "ref": ref,
-                "status": status, "received_at": ts, "created_at": ts, "updated_at": ts,
+                "status": status, "visibility": "private", "received_at": ts, "created_at": ts, "updated_at": ts,
                 "history": [{"at": ts, "by": "test", "state": status}],
-                "work_items": [], "repos": [], "links": [],
+                "repos": [], "links": [],
             }
             if bucket:
                 d["bucket"] = bucket
-            return db.add("intake", d)["record"]
+            return db.add("work_item", d)["record"]
 
-        old_tel = _raw_intake("telemetry", "fp:oldtel1", "[tool_error] old", "new", old_ts)
-        fresh_tel = _raw_intake("telemetry", "fp:freshtel1", "[tool_error] fresh", "new", fresh_ts)
-        acc_tel = _raw_intake("telemetry", "fp:acctel1", "[tool_error] accepted", "accepted", old_ts)
-        old_work = _raw_intake("manual", "work-old-1", "Old human request", "new", old_ts)
+        old_tel = _raw_wi("telemetry", "fp:oldtel1", "[tool_error] old", "intake", old_ts, bucket="telemetry")
+        fresh_tel = _raw_wi("telemetry", "fp:freshtel1", "[tool_error] fresh", "intake", fresh_ts, bucket="telemetry")
+        acc_tel = _raw_wi("telemetry", "fp:acctel1", "[tool_error] accepted", "ready", old_ts, bucket="telemetry")
+        old_work = _raw_wi("manual", "work-old-1", "Old human request", "intake", old_ts, bucket="work")
 
         # Work archive-stale without --include-work and --confirm MUST fail.
-        rc, payload, _ = self.run_cli("intake", "archive-stale", "--bucket", "work", "--days", "30")
+        rc, payload, _ = self.run_cli("work-item", "archive-stale", "--bucket", "work", "--days", "30")
         self.assertEqual(rc, 1)
         self.assertEqual(payload["error"]["code"], "confirm_required")
 
@@ -423,18 +428,18 @@ class TestAC4ArchiveHygieneAndReopen(DeliveryWorktreeTestBase):
         dry = q.archive_stale(bucket="telemetry", days=30, dry_run=True, now_dt=now_dt)
         self.assertEqual(dry["count"], 1)
         self.assertEqual(dry["archived"][0]["id"], old_tel["id"])
-        self.assertEqual(q.load(old_tel["id"])[0]["status"], "new")
+        self.assertEqual(q.load(old_tel["id"])[0]["status"], "intake")
 
-        # Reconcile auto-archives old telemetry, keeps fresh & accepted telemetry, and ONLY surfaces stale work!
+        # Reconcile auto-archives old telemetry, keeps fresh & ready telemetry, and ONLY surfaces stale work!
         conf = cfg_mod.load(str(self.cfg_path))
         empty_user = self.root / "empty-user"
         empty_user.mkdir()
         rec = feedback_mod.reconcile(conf, db, self.state_root, user_root=empty_user, now_dt=now_dt)
         self.assertEqual([a["id"] for a in rec["intake"]["archived"]], [old_tel["id"]])
         self.assertEqual(q.load(old_tel["id"])[0]["status"], "archived")
-        self.assertEqual(q.load(fresh_tel["id"])[0]["status"], "new")
-        self.assertEqual(q.load(acc_tel["id"])[0]["status"], "accepted")
-        self.assertEqual(q.load(old_work["id"])[0]["status"], "new")  # NEVER auto-archived!
+        self.assertEqual(q.load(fresh_tel["id"])[0]["status"], "intake")
+        self.assertEqual(q.load(acc_tel["id"])[0]["status"], "ready")
+        self.assertEqual(q.load(old_work["id"])[0]["status"], "intake")  # NEVER auto-archived!
 
         stale_ids = [s["id"] for s in rec["intake"]["stale_work_candidates"]]
         self.assertEqual(stale_ids, [old_work["id"]])
@@ -451,7 +456,7 @@ class TestAC4ArchiveHygieneAndReopen(DeliveryWorktreeTestBase):
         new_again = q.add(feedback_mod._add_intake_args(
             "telemetry", "fp:oldtel1", "[tool_error] old", "new recurrence", received_at="2026-12-05T00:00:00Z",
         ))
-        self.assertEqual(new_again["status"], "new")
+        self.assertEqual(new_again["status"], "intake")
         self.assertTrue(new_again.get("reopened"))
 
 
@@ -475,34 +480,34 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
             "actor_slug": "wangwu", "display_name": "王五",
         })
         item = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "run:8697", "--title", "Parent study time wrong",
-            "--requester", "xiongzhaoyang", "--kind", "chore", "--repo", "wx-parent",
+            "work-item", "add", "--source", "bot", "--ref", "run:8697", "--title", "Parent study time wrong",
+            "--requester", "xiongzhaoyang", "--type", "chore", "--repo", "wx-parent",
             "--channel-origin", origin_a,
         )
-        self.ok("intake", "attach-report", item["id"], "--source", "chat", "--ref", "msg:b", "--channel-origin", origin_b)
-        self.ok("intake", "attach-report", item["id"], "--source", "chat", "--ref", "msg:c", "--channel-origin", origin_c)
-        self.ok("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        started = self.ok("intake", "start", item["id"], "--key", "wx-parent-fix", "--by", "alice")
-        it_id = started["iteration"]["id"]
+        self.ok("work-item", "attach-report", item["id"], "--source", "chat", "--ref", "msg:b", "--channel-origin", origin_b)
+        self.ok("work-item", "attach-report", item["id"], "--source", "chat", "--ref", "msg:c", "--channel-origin", origin_c)
+        self.ok("work-item", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        started = self.ok("work-item", "start", item["id"], "--key", "wx-parent-fix", "--by", "alice")
+        wi_id = started["work_item"]["id"]
 
-        # Link a dev decided decision to the iteration to verify promote_decisions_preview loop.
+        # Link a dev decided decision to the work item to verify promote_decisions_preview loop.
         db = data_mod.Data(str(self.db_path))
         dec = db.add("decision", {
             "title": "Use local date for study stats", "status": "decided", "stage": "dev", "type": "technical",
             "question": "tz?", "decision": "local", "decided_by": "human:alice", "user_words": "ok",
         })["record"]
-        db.link(dec["id"], "applies_to", it_id)
+        db.link(dec["id"], "applies_to", wi_id)
 
-        # Emit iteration.test_deployed -> whole-task-completion-only default must NOT fire origin notify mid-flight.
-        mid_emitted = self.ok("callbacks", "emit", "--event", "iteration.test_deployed", "--iteration", it_id)
+        # Emit work_item.test_deployed -> whole-task-completion-only default must NOT fire origin notify mid-flight.
+        mid_emitted = self.ok("callbacks", "emit", "--event", "work_item.test_deployed", "--parent", wi_id)
         self.assertEqual([f for f in mid_emitted["fired"] if f["kind"] == "notify"], [])
 
-        # Emit iteration.released -> should create 1 coalesced group draft (A+B) + 1 DM draft (C).
-        emitted = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it_id)
+        # Emit work_item.released -> should create 1 coalesced group draft (A+B) + 1 DM draft (C).
+        emitted = self.ok("callbacks", "emit", "--event", "work_item.released", "--parent", wi_id)
         notify_entries = [f for f in emitted["fired"] if f["kind"] == "notify"]
         self.assertEqual(len(notify_entries), 2)
 
-        drafts = self.ok("handoff", "list", "--status", "pending", "--intake-id", item["id"])
+        drafts = self.ok("handoff", "list", "--status", "pending", "--work-item-id", item["id"])
         self.assertEqual(len(drafts), 2)
         grp_draft = next(d for d in drafts if d["target"] == "cid-grp-1")
         self.assertEqual(set(grp_draft["mention"]), {"熊朝洋", "李四"})
@@ -510,37 +515,43 @@ class TestAC5CallbacksAndLoops(DeliveryWorktreeTestBase):
         self.assertEqual(dm_draft["mention"], ["王五"])
 
         # Re-emitting same event is strictly idempotent (zero new drafts or outbox entries).
-        emitted2 = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it_id)
+        emitted2 = self.ok("callbacks", "emit", "--event", "work_item.released", "--parent", wi_id)
         self.assertEqual(emitted2["fired"], [])
-        self.assertEqual(len(self.ok("handoff", "list", "--intake-id", item["id"])), 2)
+        self.assertEqual(len(self.ok("handoff", "list", "--work-item-id", item["id"])), 2)
 
-        # Emit iteration.merged -> internal loop surfaces promote_decision_candidates & checks_sync_recommended.
-        merged_ev = self.ok("callbacks", "emit", "--event", "iteration.merged", "--iteration", it_id)
+        # Emit work_item.merged -> internal loop surfaces promote_decision_candidates & checks_sync_recommended.
+        merged_ev = self.ok("callbacks", "emit", "--event", "work_item.merged", "--parent", wi_id)
         loop_entries = [f for f in merged_ev["fired"] if f["kind"] == "loop"]
         self.assertEqual(len(loop_entries), 1)
         self.assertEqual(loop_entries[0]["result"]["promote_decision_candidates"][0]["id"], dec["id"])
         self.assertTrue(loop_entries[0]["result"]["checks_sync_recommended"])
 
-        # Second iteration for the same intake MUST NOT collide on idempotency key with the first iteration.
-        started2 = self.ok("intake", "start", item["id"], "--key", "wx-parent-fix-part2", "--by", "alice")
-        it2_id = started2["iteration"]["id"]
-        emitted_it2 = self.ok("callbacks", "emit", "--event", "iteration.released", "--iteration", it2_id)
-        notify_it2 = [f for f in emitted_it2["fired"] if f["kind"] == "notify"]
-        self.assertEqual(len(notify_it2), 2)
-        self.assertEqual(len(self.ok("handoff", "list", "--intake-id", item["id"])), 4)
+        # A distinct second work item (child under parent) MUST NOT collide on idempotency key with the first.
+        part2 = self.ok(
+            "work-item", "add", "--source", "bot", "--ref", "run:8698", "--title", "Parent study time part 2",
+            "--type", "task", "--parent", wi_id, "--repo", "wx-parent",
+            "--channel-origin", origin_a,
+        )
+        self.ok("work-item", "attach-report", part2["id"], "--source", "chat", "--ref", "msg:b2", "--channel-origin", origin_b)
+        self.ok("work-item", "attach-report", part2["id"], "--source", "chat", "--ref", "msg:c2", "--channel-origin", origin_c)
+        emitted_p2 = self.ok("callbacks", "emit", "--event", "work_item.released", "--parent", part2["id"])
+        notify_p2 = [f for f in emitted_p2["fired"] if f["kind"] == "notify"]
+        self.assertEqual(len(notify_p2), 2)
+        self.assertEqual(len(self.ok("handoff", "list", "--work-item-id", item["id"])), 2)
+        self.assertEqual(len(self.ok("handoff", "list", "--work-item-id", part2["id"])), 2)
 
     def test_ac5_complete_unblocks_dependent_intake(self):
         """[IN-e7bed4ee.AC5] Completing item A triggers unblock callback surfacing ready dependent B."""
-        a = self.ok("intake", "add", "--source", "manual", "--ref", "dep-a", "--title", "Prereq A", "--kind", "chore")
-        self.ok("intake", "decide", a["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        b = self.ok("intake", "add", "--source", "manual", "--ref", "dep-b", "--title", "Followup B",
-                    "--kind", "chore", "--depends-on", a["id"])
-        self.ok("intake", "decide", b["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        a = self.ok("work-item", "add", "--source", "manual", "--ref", "dep-a", "--title", "Prereq A", "--type", "chore")
+        self.ok("work-item", "decide", a["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        b = self.ok("work-item", "add", "--source", "manual", "--ref", "dep-b", "--title", "Followup B",
+                    "--type", "chore", "--depends-on", a["id"])
+        self.ok("work-item", "decide", b["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
 
         # Before A completes, B is not ready.
-        self.assertEqual([i["id"] for i in self.ok("intake", "list", "--ready")], [a["id"]])
+        self.assertEqual([i["id"] for i in self.ok("work-item", "list", "--ready")], [a["id"]])
 
-        done_res = self.ok("intake", "complete", a["id"], "--by", "alice", "--result", "done in commit 123")
+        done_res = self.ok("work-item", "complete", a["id"], "--by", "alice", "--result", "done in commit 123")
         unblock_cbs = [c for c in done_res.get("callbacks", []) if c["kind"] == "unblock"]
         self.assertEqual(len(unblock_cbs), 1)
         self.assertEqual([u["id"] for u in unblock_cbs[0]["unblocked"]], [b["id"]])
@@ -561,15 +572,15 @@ class TestAC6HitlRoutingAndHandoffGates(DeliveryWorktreeTestBase):
         self.assertEqual(handoff_routing.canonical_user("zhaoyangxiong", identities), "xiongzhaoyang")
 
         # Clarification with origin -> routes to origin_channel, normalizes alias.
-        intake_with_origin = {
-            "_id": "in-1", "requester": "zhaoyangxiong", "priority": "P2", "repos": ["web"],
+        wi_with_origin = {
+            "_id": "wi-1", "requester": "zhaoyangxiong", "priority": "P2", "repos": ["web"],
             "channel_origin": {"adapter": "im", "conversation_type": "group", "conversation_id": "cid-grp"},
         }
         day_dt = dt.datetime(2026, 12, 1, 14, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         night_dt = dt.datetime(2026, 12, 1, 22, 30, tzinfo=dt.timezone(dt.timedelta(hours=8)))
 
         r_day = handoff_routing.resolve_hitl_route(
-            conf.delivery, "clarification", intake=intake_with_origin, identities=identities, now_dt=day_dt,
+            conf.delivery, "clarification", work_item=wi_with_origin, identities=identities, now_dt=day_dt,
         )
         self.assertEqual(r_day["recipients"], ["xiongzhaoyang"])
         self.assertEqual(r_day["primary_surface"], "origin_channel")
@@ -578,29 +589,29 @@ class TestAC6HitlRoutingAndHandoffGates(DeliveryWorktreeTestBase):
 
         # Quiet hours defer P2 to digest, but P0 goes immediate!
         r_night_p2 = handoff_routing.resolve_hitl_route(
-            conf.delivery, "clarification", intake=intake_with_origin, identities=identities, now_dt=night_dt,
+            conf.delivery, "clarification", work_item=wi_with_origin, identities=identities, now_dt=night_dt,
         )
         self.assertEqual(r_night_p2["deferred_reason"], "quiet_hours")
         self.assertEqual(r_night_p2["delivery_mode"], "digest")
 
         r_night_p0 = handoff_routing.resolve_hitl_route(
-            conf.delivery, "clarification", intake=intake_with_origin, priority="P0", identities=identities, now_dt=night_dt,
+            conf.delivery, "clarification", work_item=wi_with_origin, priority="P0", identities=identities, now_dt=night_dt,
         )
         self.assertEqual(r_night_p0["urgency"], "immediate")
         self.assertIsNone(r_night_p0["deferred_reason"])
         self.assertEqual(r_night_p0["delivery_mode"], "ready")
 
         # Cooldown suppresses repeated pings within 60 minutes.
-        cd_key = "in-1:clarification:xiongzhaoyang"
+        cd_key = "wi-1:clarification:xiongzhaoyang"
         r_cool = handoff_routing.resolve_hitl_route(
-            conf.delivery, "clarification", intake=intake_with_origin, identities=identities,
+            conf.delivery, "clarification", work_item=wi_with_origin, identities=identities,
             now_dt=day_dt, cooldown_state={cd_key: "2026-12-01T05:30:00Z"},
         )
         self.assertEqual(r_cool["deferred_reason"], "cooldown")
 
         # Missing channel_origin falls back to owner_dm.
         r_fb = handoff_routing.resolve_hitl_route(
-            conf.delivery, "clarification", intake={"_id": "in-2", "requester": "zhaoyangxiong"},
+            conf.delivery, "clarification", work_item={"_id": "wi-2", "requester": "zhaoyangxiong"},
             identities=identities, now_dt=day_dt,
         )
         self.assertEqual(r_fb["primary_surface"], "owner_dm")
@@ -608,7 +619,7 @@ class TestAC6HitlRoutingAndHandoffGates(DeliveryWorktreeTestBase):
 
         # Code review picks repo-specific reviewer (carol for web).
         r_rev = handoff_routing.resolve_hitl_route(
-            conf.delivery, "code_review", intake=intake_with_origin, identities=identities, now_dt=day_dt,
+            conf.delivery, "code_review", work_item=wi_with_origin, identities=identities, now_dt=day_dt,
         )
         self.assertEqual(r_rev["recipients"], ["carol"])
         self.assertEqual(r_rev["primary_surface"], "git_review")
@@ -622,7 +633,7 @@ class TestAC6HitlRoutingAndHandoffGates(DeliveryWorktreeTestBase):
             },
         }
         r_sec = handoff_routing.resolve_hitl_route(
-            misconf, "outbound_confirm", intake=intake_with_origin, identities=identities,
+            misconf, "outbound_confirm", work_item=wi_with_origin, identities=identities,
             interactive_active=True, now_dt=day_dt,
         )
         self.assertEqual(r_sec["primary_surface"], "local_interactive")
