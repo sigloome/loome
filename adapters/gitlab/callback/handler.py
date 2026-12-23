@@ -94,12 +94,19 @@ def evaluate_status_check(
     status_reason = "No issue status change needed; post update comment."
 
     if event in ("intake.done", "iteration.released", "iteration.completed"):
-        suggested_status = "closed"
-        if current_status != "closed":
-            proposed_updates["state_event"] = "close"
-            status_reason = f"Work reached `{event}`; propose closing the GitLab issue."
+        if event == "intake.done" and ctx.get("nothing_to_do") and not ctx.get("test_deployed"):
+            suggested_status = current_status
+            status_reason = (
+                "Run found nothing to do and work is not yet deployed to test environment; "
+                "post status update only and wait for deployment."
+            )
         else:
-            status_reason = f"Issue is already closed on `{event}`; post completion summary only."
+            suggested_status = "closed"
+            if current_status != "closed":
+                proposed_updates["state_event"] = "close"
+                status_reason = f"Work reached `{event}`; propose closing the GitLab issue."
+            else:
+                status_reason = f"Issue is already closed on `{event}`; post completion summary only."
     elif event == "iteration.merged":
         if ctx.get("verified") is True and not ctx.get("needs_regression"):
             suggested_status = "closed"
@@ -123,18 +130,26 @@ def evaluate_status_check(
             proposed_updates["assignee_usernames"] = [tester]
         status_reason = "Deployed to test environment; keep issue open with `待回测` and assign verifier."
     elif event in ("iteration.mr_ready", "iteration.accepted"):
-        suggested_status = "opened"
-        reviewer = _username(ctx.get("reviewer")) or tester
-        suggested_assignee = reviewer
-        target_label = "待评审" if event == "iteration.mr_ready" else "待回测"
-        if target_label not in current_labels:
-            proposed_updates["add_labels"] = [target_label]
-        if reviewer and reviewer not in assignees:
-            proposed_updates["assignee_usernames"] = [reviewer]
-        if event == "iteration.mr_ready":
-            status_reason = "MR is ready for review; keep issue open until merged and verified."
+        if ctx.get("nothing_to_do") and not ctx.get("test_deployed"):
+            suggested_status = current_status
+            suggested_assignee = None
+            status_reason = (
+                "Run found nothing to do and work is not yet deployed to test environment; "
+                "post status update only and wait for deployment."
+            )
         else:
-            status_reason = "Implementation verified and accepted; keep issue open until merged/released or close after confirmation."
+            suggested_status = "opened"
+            reviewer = _username(ctx.get("reviewer")) or tester
+            suggested_assignee = reviewer
+            target_label = "待评审" if event == "iteration.mr_ready" else "待回测"
+            if target_label not in current_labels:
+                proposed_updates["add_labels"] = [target_label]
+            if reviewer and reviewer not in assignees:
+                proposed_updates["assignee_usernames"] = [reviewer]
+            if event == "iteration.mr_ready":
+                status_reason = "MR is ready for review; keep issue open until merged and verified."
+            else:
+                status_reason = "Implementation verified and accepted; keep issue open until merged/released or close after confirmation."
 
     extra_add = [str(x).strip() for x in (ctx.get("add_labels") or []) if str(x).strip()]
     if extra_add:
@@ -166,6 +181,7 @@ def render_comment(
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
 
+    ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
     project = target_meta.get("project") or ""
     iid = target_meta.get("iid")
     ref_display = f"{project}#{iid}" if project and iid is not None else (item.get("ref") or item.get("label") or "")
@@ -177,6 +193,8 @@ def render_comment(
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
         f"- **Summary**: {payload.get('summary') or 'Completed.'}",
     ]
+    if ctx.get("evidence"):
+        lines.append(f"- **Evidence**: {ctx['evidence']}")
     if it_info:
         lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
 

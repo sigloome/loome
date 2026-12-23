@@ -239,6 +239,21 @@ class ShowTests(OutcomeBase):
         self.assertTrue(dirty_wt.exists())
         self.assertIn("commit abc on main", self.h6("r2")["body"])
 
+    def test_ro_ac6_nothing_to_do_empty_worktree_auto_cleans_and_fires_callback(self):
+        """[IN-dcc29917] nothing_to_do with clean worktree auto-removes clone without H6 and fires callback."""
+        path = self.stopped({"outcome": "nothing_to_do", "summary": "Already fixed on dev.", "evidence": "commit abc on dev"})
+        calls = []
+        out = self.tick(on_completed=lambda item_id, ev, ctx: calls.append((item_id, ev, ctx)))
+        self.assertFalse(path.exists())
+        self.assertEqual(out["cleaned"], ["r1"])
+        self.assertEqual(self.open_items("H6"), [])
+        row = self.row("r1")
+        self.assertEqual((row["status"], row["error_code"]), ("done", "nothing_to_do"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "iteration.accepted")
+        self.assertTrue(calls[0][2]["nothing_to_do"])
+        self.assertEqual(calls[0][2]["evidence"], "commit abc on dev")
+
 
 class AnswerTests(OutcomeBase):
     def ask(self, **fields):

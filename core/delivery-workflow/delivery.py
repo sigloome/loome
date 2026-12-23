@@ -2837,9 +2837,26 @@ def autopilot_hooks(a) -> dict:
                 it_rec = db_cb.get(work_items[-1])
             except data_mod.DataError:
                 it_rec = None
+        eff_event = event_name
+        eff_ctx = dict(ctx) if isinstance(ctx, dict) else {}
+        if eff_ctx.get("nothing_to_do"):
+            # Gate status transitions on actual deployment phase (D-acbc2106).
+            it_data = (it_rec.get("data") or {}) if isinstance(it_rec, dict) else {}
+            it_phase = it_data.get("phase")
+            it_status = it_data.get("status")
+            if it_phase in ("released", "completed") or it_status == "released" or eff_ctx.get("released") is True:
+                eff_event = "iteration.released"
+                eff_ctx["test_deployed"] = True
+                eff_ctx["released"] = True
+            elif it_phase in ("test_deployed", "accepted", "merged") or eff_ctx.get("test_deployed") is True:
+                eff_event = "iteration.test_deployed"
+                eff_ctx["test_deployed"] = True
+            else:
+                eff_event = "iteration.accepted"
+                eff_ctx["test_deployed"] = False
         return callbacks_mod.emit_event(
-            p["conf"], db_cb, sr_cb, event_name,
-            intake_item=item, iteration_rec=it_rec, context=ctx,
+            p["conf"], db_cb, sr_cb, eff_event,
+            intake_item=item, iteration_rec=it_rec, context=eff_ctx,
         )
 
     def collect_intake() -> dict:

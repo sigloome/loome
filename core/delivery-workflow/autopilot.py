@@ -4062,6 +4062,29 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     opened.append(_nothing_to_do_notice(
                                         items, row, ap["outcome"], removed_worktree=had_dir,
                                     )["id"])
+                                    if on_completed is not None:
+                                        entries = _repo_entries(row, ap)
+                                        cb_repo = (
+                                            entries[0].get("name") or entries[0].get("repo")
+                                            if len(entries) == 1
+                                            else (", ".join(e.get("name") or str(e.get("repo") or "") for e in entries)
+                                                  if entries else ap.get("repo"))
+                                        )
+                                        cb_base = entries[0].get("base") if entries else ap.get("base")
+                                        try:
+                                            on_completed(ap["item"]["id"], "iteration.accepted", {
+                                                "run_id": row["run_id"],
+                                                "repo": cb_repo,
+                                                "branch": row.get("branch"),
+                                                "base": cb_base,
+                                                "summary": (ap.get("outcome") or {}).get("summary"),
+                                                "evidence": (ap.get("outcome") or {}).get("evidence"),
+                                                "nothing_to_do": True,
+                                                "verified": False,
+                                            })
+                                        except Exception as exc:  # noqa: BLE001 - a callback issue never blocks completion
+                                            _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                                 event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
                                     code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,

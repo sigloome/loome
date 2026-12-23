@@ -618,6 +618,34 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         self.assertIn("Fixed off-by-one page offset", draft["body"])
         self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
 
+    def test_nothing_to_do_undeployed_does_not_transition_to_retest(self) -> None:
+        """[IN-dcc29917 / D-acbc2106] nothing_to_do before test deployment comments only without 待回测/status change."""
+        gl_payload = {
+            "event": "iteration.accepted",
+            "item": {"label": "IN-1", "title": "Already fixed bug"},
+            "summary": "Already fixed on dev branch.",
+            "context": {"nothing_to_do": True, "test_deployed": False, "evidence": "commit deadbeef on dev"},
+        }
+        gl_sc = gitlab_handler.evaluate_status_check(gl_payload)
+        self.assertFalse(gl_sc["needs_status_change"])
+        self.assertEqual(gl_sc["proposed_updates"], {})
+        _, gl_body = gitlab_handler.render_comment(gl_payload, gl_sc, {"project": "group/proj", "iid": 9})
+        self.assertIn("commit deadbeef on dev", gl_body)
+
+        tp_sc = tapd_handler.evaluate_status_check(gl_payload, entity_type="bug")
+        self.assertFalse(tp_sc["needs_status_change"])
+        self.assertEqual(tp_sc["proposed_updates"], {})
+        _, tp_body = tapd_handler.render_comment(gl_payload, tp_sc, {"workspace_id": "123", "entity_type": "bug", "entity_id": "9"})
+        self.assertIn("commit deadbeef on dev", tp_body)
+
+        # Once deployed to test environment, iteration.test_deployed transitions to 待回测 / resolved.
+        gl_deployed_sc = gitlab_handler.evaluate_status_check({
+            **gl_payload,
+            "event": "iteration.test_deployed",
+            "context": {**gl_payload["context"], "test_deployed": True},
+        })
+        self.assertEqual(gl_deployed_sc["proposed_updates"].get("add_labels"), ["待回测"])
+
     def test_isolated_user_install_copies_callback_adapters(self) -> None:
         env = {
             k: v

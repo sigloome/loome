@@ -85,7 +85,14 @@ def evaluate_status_check(
     proposed_updates: dict[str, Any] = {}
     status_reason = "No TAPD status change needed; post update comment."
 
-    if etype == "bug":
+    if ctx.get("nothing_to_do") and not ctx.get("test_deployed") and event in (
+        "iteration.mr_ready", "iteration.accepted", "intake.done"
+    ):
+        status_reason = (
+            "Run found nothing to do and work is not yet deployed to test environment; "
+            "post status update only and wait for deployment."
+        )
+    elif etype == "bug":
         if event in ("iteration.released", "iteration.completed") and ctx.get("verified") is True:
             suggested_status = "closed"
             if current_status != "closed":
@@ -184,6 +191,7 @@ def render_comment(
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
 
+    ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
     etype = target_meta.get("entity_type") or "story"
     eid = target_meta.get("entity_id") or ""
     ws = target_meta.get("workspace_id")
@@ -197,6 +205,8 @@ def render_comment(
         f"- **TAPD Entity**: `{ref_display}`",
         f"- **Summary**: {payload.get('summary') or 'Completed.'}",
     ]
+    if ctx.get("evidence"):
+        lines.append(f"- **Evidence**: {ctx['evidence']}")
     if it_info:
         lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
 
