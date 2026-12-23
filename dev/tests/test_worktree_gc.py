@@ -1302,6 +1302,63 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertEqual(res3["counts"]["reclaimed"], 0)
         self.assertTrue(any(s.get("skip_reason") == "simulated_save_err" for s in res3["skipped"]))
 
+    def test_dirty_merged_unsettled_bound_worktree_proceeds_to_pass2_and_pass3(self):
+        """[IT-582ef677] [D-4ce2ebca] Pass 1 dirty_unsettled deferment lets Pass 2 (>7d) and Pass 3 (>21d) run."""
+        wt_root = self.tmp / "dirty-merged-unsettled-wt"
+        wt_root.mkdir()
+
+        # Case 1: Idle 10 days (>7d, <=21d) -> Pass 2 strips node_modules, no duplicate dirty_unsettled skip
+        wt7 = wt_root / "wt-idle-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/dirty-merged-10d", str(wt7), "main")
+        (wt7 / "dirty.txt").write_text("uncommitted work\n", encoding="utf-8")
+        nm = wt7 / "node_modules"
+        nm.mkdir()
+        (nm / "pkg.js").write_text("module.exports = 1;\n", encoding="utf-8")
+        worktree_bind.bind_worktree(
+            self.sr, wt7, work_item_ref="WI-OPEN-10D", bind_stops=False, adapters_root=self.adapters,
+        )
+        t10 = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)).timestamp()
+        t10_iso = dt.datetime.fromtimestamp(t10, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.git(
+            self.repo, "commit", "--allow-empty", "-q", "-m", "old 10d commit",
+            env_extra={"GIT_AUTHOR_DATE": t10_iso, "GIT_COMMITTER_DATE": t10_iso},
+        )
+        self.git(wt7, "reset", "--soft", "main")
+        gd7 = Path(self.git(wt7, "rev-parse", "--path-format=absolute", "--git-dir"))
+        for p in (wt7 / "README.md", wt7 / "dirty.txt", nm / "pkg.js", nm, gd7 / "index", gd7 / "HEAD", wt7):
+            os.utime(p, (t10, t10))
+
+        res10 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[wt_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res10["counts"]["artifacts_stripped"], 1)
+        self.assertFalse(nm.exists())
+        self.assertTrue(wt7.exists())
+        self.assertFalse(any(s.get("path") == str(wt7.resolve()) for s in res10["skipped"]))
+
+        # Case 2: Age same worktree to 25 days (>21d) -> Pass 3 reclaims via save_and_trash, no duplicate skip
+        t25 = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=25)).timestamp()
+        t25_iso = dt.datetime.fromtimestamp(t25, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.git(
+            self.repo, "commit", "--allow-empty", "-q", "-m", "old 25d commit",
+            env_extra={"GIT_AUTHOR_DATE": t25_iso, "GIT_COMMITTER_DATE": t25_iso},
+        )
+        self.git(wt7, "reset", "--soft", "main")
+        for p in (wt7 / "README.md", wt7 / "dirty.txt", gd7 / "index", gd7 / "HEAD", wt7):
+            os.utime(p, (t25, t25))
+
+        res25 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[wt_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res25["counts"]["reclaimed"], 1)
+        self.assertFalse(wt7.exists())
+        self.assertEqual(res25["reclaimed"][0]["action"], "save_and_trash")
+        saved_ref = res25["reclaimed"][0]["saved_ref"]
+        self.assertEqual(self.git(self.repo, "show", f"{saved_ref}:dirty.txt"), "uncommitted work")
+        self.assertFalse(any(s.get("path") == str(wt7.resolve()) for s in res25["skipped"]))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1163,6 +1163,7 @@ def gc(
     skipped: list[dict[str, Any]] = []
 
     handled_paths: set[str] = set()
+    deferred_dirty_unsettled: dict[str, dict[str, Any]] = {}
     affected_repos: set[Path] = set()
     planned_removed: set[str] = set()
 
@@ -1241,7 +1242,6 @@ def gc(
         if not is_settled and not is_merged:
             continue
 
-        handled_paths.add(wt_res)
         reason = f"settled:{settled_status}" if is_settled else "merged"
         slug = _slug(str(primary_ref or wt_path.name))
         bucket, entry = _reclaim_worktree(
@@ -1260,9 +1260,13 @@ def gc(
             work_item_ref=primary_ref,
         )
         if bucket == "reclaimed":
+            handled_paths.add(wt_res)
             reclaimed.append(entry)
             planned_removed.add(wt_res)
+        elif entry.get("skip_reason") == "dirty_unsettled":
+            deferred_dirty_unsettled[wt_res] = entry
         else:
+            handled_paths.add(wt_res)
             skipped.append(entry)
 
     # Pre-compute and deduplicate root candidates and group dirs before Pass 2 mutations.
@@ -1315,6 +1319,7 @@ def gc(
             None,
             active_paths,
             active_branches,
+            extra_branches=(bound_rec.get("branch"),),
             issue_refs=_binding_refs(bound_rec),
             active_issue_refs=active_issue_refs,
         ):
@@ -1468,6 +1473,11 @@ def gc(
         else:
             if _group_dir_becomes_empty(group_dir, planned_removed):
                 empty_removed.append({"path": group_res, "applied": False})
+
+    stripped_worktrees = {a.get("worktree") for a in artifacts_stripped}
+    for wt_res, entry in deferred_dirty_unsettled.items():
+        if wt_res not in handled_paths and wt_res not in planned_removed and wt_res not in stripped_worktrees:
+            skipped.append(entry)
 
     if apply and affected_repos:
         for repo in sorted(affected_repos):
