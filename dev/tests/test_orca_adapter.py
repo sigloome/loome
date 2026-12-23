@@ -264,16 +264,52 @@ assert.ok(preview.text.includes('AI 排队'));
 assert.ok(preview.text.includes('手动开工'));
 assert.ok(!preview.text.includes('extra'));
 
-// Label filter dynamically recomputes counts & preview
+// Label filter dynamically recomputes funnel counts & preview while keeping top KPI strip global
 const appChip = root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app');
 appChip.onclick();
 assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 3'));
+assert.ok(root.byTestId('funnel-summary').text.includes('仅筛选漏斗与明细'));
 const revStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
 assert.ok(revStage.text.includes('待验收 0 · 待合码 1 · 卡住 0'));
 const accStage = root.all.find(e => e.dataset && e.dataset.stage === 'accepted');
 assert.ok(accStage.text.includes('AI 排队 0 · 手动 1'));
+const kpiTodoFiltered = root.all.find(e => e.dataset && e.dataset.kpi === 'todo');
+assert.ok(kpiTodoFiltered.text.includes('应该要做3'));
+assert.ok(kpiTodoFiltered.text.includes('待分拣 1 · 待开工 2'));
+const kpiDoingFiltered = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(kpiDoingFiltered.text.includes('AI 执行中0'));
+assert.ok(kpiDoingFiltered.text.includes('待验收/待收尾 3 · ready 分支 2'));
 
-// 2. Legacy snapshot fallback (only `doing`, no `executing`/`review`/`labels`)
+// Toggle telemetry while label filter is active: global KPI todo stays consistent (3+1=4, triage 1+1=2 + accepted 2)
+root.byTestId('tel-toggle').onclick();
+const kpiTodoTel = root.all.find(e => e.dataset && e.dataset.kpi === 'todo');
+assert.ok(kpiTodoTel.text.includes('应该要做4'));
+assert.ok(kpiTodoTel.text.includes('待分拣 2 · 待开工 2'));
+
+// Explicit item.labels must NOT leak title-inferred item.repo
+watcher({ overview: {
+  captured_at: '2026-12-23 17:05',
+  buckets: { todo: 1, executing: 0, review: 0, done: 0, future: 0, excluded: 0, work_total: 3, all_total: 3 },
+  funnel: { triage: 1, accepted: 0, executing: 0, review: 0, done: 2, future: 0, excluded: 0 },
+  repos: [],
+  items: [
+    { ref: 'IN-L1', pri: 'P2', title: 'Explicit app 1', stage: 'done', labels: ['app'], repo: 'loome' },
+    { ref: 'IN-L2', pri: 'P2', title: 'Explicit app 2', stage: 'done', labels: ['app'], repo: 'other' },
+    { ref: 'IN-L3', pri: 'P2', title: 'Explicit loome with app repo', stage: 'triage', labels: ['loome'], repo: 'app' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const barExplicit = root.byTestId('label-filter-bar');
+const appChipExp = barExplicit.children.find(e => e.dataset && e.dataset.label === 'app');
+assert.ok(appChipExp.text.includes('app · 2'));
+// state.label is still 'app' from above, so clicking once toggles it off; clicking again selects it
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 2'));
+appChipExp.onclick();
+assert.ok(!root.byTestId('funnel-summary').text.includes('标签 app'));
+root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app').onclick();
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 2'));
+
+// 2. Legacy snapshot fallback (only `doing`, no `executing`/`review`/`labels`, partial `items` array)
 watcher({ overview: {
   captured_at: '2026-12-20 12:00',
   buckets: { todo: 1, doing: 2, done: 1, future: 0, excluded: 0, work_total: 4, all_total: 4 },
@@ -285,6 +321,9 @@ watcher({ overview: {
   series_14d: { days: [], commits: [], deliveries: [] },
 }});
 assert.equal(root.all.filter(e => e.className && e.className.includes('funnel-stage')).length, 5);
+const legacyExecStage = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(legacyExecStage.text.includes('3. AI 执行中'));
+assert.ok(legacyExecStage.text.includes('2'));
 console.log('OK');
 """
         proc = subprocess.run(

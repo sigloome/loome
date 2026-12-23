@@ -4366,7 +4366,7 @@ def _sync_completed_phase(
     sr: Path, store: RunStore, now: dt.datetime, out: dict,
     ready_reconcile_db: Any = None,
 ) -> None:
-    if ready_reconcile_db is None:
+    if ready_reconcile_db is None or out.get("ready_reconcile") is not None:
         return
     synced = ready_reconcile.sync_completed_work(sr, store=store, db=ready_reconcile_db, now=now)
     if synced["iterations"] or synced["intakes"]:

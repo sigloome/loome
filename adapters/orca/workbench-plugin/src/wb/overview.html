@@ -677,17 +677,18 @@
   };
 
   function itemLabels(item) {
-    const out = [];
-    if (Array.isArray(item && item.labels)) {
+    if (item && Array.isArray(item.labels)) {
+      const out = [];
       for (const raw of item.labels) {
         const s = typeof raw === 'string' ? raw.trim() : '';
         if (s && !out.includes(s)) out.push(s);
       }
+      return out;
     }
-    if (item && typeof item.repo === 'string' && item.repo.trim() && !out.includes(item.repo.trim())) {
-      out.push(item.repo.trim());
+    if (item && typeof item.repo === 'string' && item.repo.trim()) {
+      return [item.repo.trim()];
     }
-    return out;
+    return [];
   }
 
   function itemSubStatus(item) {
@@ -1051,33 +1052,32 @@
         };
 
     const legacyDoingCnt = Number(funnel.doing) || 0;
-    const useLegacyDoing = !hasSplitStages && legacyDoingCnt > 0 && (scoped.counts.executing + scoped.counts.review) === 0;
-    const triageCnt = activeLabel
-      ? scoped.counts.triage
-      : ((Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0));
-    const acceptedCnt = activeLabel ? scoped.counts.accepted : (Number(funnel.accepted) || 0);
-    const executingCnt = activeLabel
-      ? scoped.counts.executing
-      : (hasSplitStages ? (Number(funnel.executing) || 0) : (useLegacyDoing ? legacyDoingCnt : scoped.counts.executing));
-    const reviewCnt = activeLabel
-      ? scoped.counts.review
-      : (hasSplitStages ? (Number(funnel.review) || 0) : (useLegacyDoing ? 0 : scoped.counts.review));
-    const doneCnt = activeLabel ? scoped.counts.done : (Number(funnel.done) || 0);
-    const futureCnt = activeLabel ? scoped.counts.future : (Number(funnel.future) || 0);
-    const excludedCnt = activeLabel
-      ? scoped.counts.excluded
-      : ((Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0));
+    const globalTriageCnt = (Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0);
+    const globalAcceptedCnt = Number(funnel.accepted) || 0;
+    const globalExecutingCnt = hasSplitStages ? (Number(funnel.executing) || 0) : legacyDoingCnt;
+    const globalReviewCnt = hasSplitStages ? (Number(funnel.review) || 0) : 0;
+    const globalDoneCnt = Number(funnel.done) || 0;
+    const globalFutureCnt = Number(funnel.future) || 0;
+    const globalExcludedCnt = (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0);
+
+    const triageCnt = activeLabel ? scoped.counts.triage : globalTriageCnt;
+    const acceptedCnt = activeLabel ? scoped.counts.accepted : globalAcceptedCnt;
+    const executingCnt = activeLabel ? scoped.counts.executing : globalExecutingCnt;
+    const reviewCnt = activeLabel ? scoped.counts.review : globalReviewCnt;
+    const doneCnt = activeLabel ? scoped.counts.done : globalDoneCnt;
+    const futureCnt = activeLabel ? scoped.counts.future : globalFutureCnt;
+    const excludedCnt = activeLabel ? scoped.counts.excluded : globalExcludedCnt;
     const activeStage = state.funnelStage === 'doing'
       ? (executingCnt === 0 && reviewCnt > 0 ? 'review' : 'executing')
       : state.funnelStage;
     const bk = {
       todo: state.includeTel ? ((Number(bucketsRaw.todo) || 0) + telNew) : (Number(bucketsRaw.todo) || 0),
-      executing: hasSplitStages ? (Number(bucketsRaw.executing ?? funnel.executing) || 0) : executingCnt,
-      review: hasSplitStages ? (Number(bucketsRaw.review ?? funnel.review) || 0) : reviewCnt,
-      doing: Number(bucketsRaw.doing) || (executingCnt + reviewCnt),
+      executing: hasSplitStages ? (Number(bucketsRaw.executing ?? funnel.executing) || 0) : globalExecutingCnt,
+      review: hasSplitStages ? (Number(bucketsRaw.review ?? funnel.review) || 0) : globalReviewCnt,
+      doing: Number(bucketsRaw.doing) || (globalExecutingCnt + globalReviewCnt),
       done: Number(bucketsRaw.done) || 0,
       future: Number(bucketsRaw.future) || 0,
-      excluded: (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0),
+      excluded: globalExcludedCnt,
     };
     const wData = (ov.done_by_win && ov.done_by_win[state.win]) || { done_intakes: 0, done_iters: 0, done_runs: 0, commits: 0, sync_commits: 0 };
     const isAll = state.win === 'all';
@@ -1124,15 +1124,15 @@
     const kpiDefs = [
       {
         key: 'todo', label: '应该要做', val: bk.todo,
-        delta: '待分拣 ' + triageCnt + ' · 待开工 ' + acceptedCnt,
+        delta: '待分拣 ' + globalTriageCnt + ' · 待开工 ' + globalAcceptedCnt,
         foot: '工作项 P1 ' + (todoPri.P1 || 0) + ' · P2 ' + (todoPri.P2 || 0) + ' · P3 ' + (todoPri.P3 || 0),
         dot: 'todo', stage: 'triage',
       },
       {
-        key: 'doing', label: 'AI 执行中', val: executingCnt,
-        delta: '待验收/待收尾 ' + reviewCnt + ' · ready 分支 ' + (runs.ready || 0),
+        key: 'doing', label: 'AI 执行中', val: globalExecutingCnt,
+        delta: '待验收/待收尾 ' + globalReviewCnt + ' · ready 分支 ' + (runs.ready || 0),
         foot: (iters.in_progress || 0) + ' 活跃迭代 · ' + (runs.waiting || 0) + ' waiting',
-        dot: 'doing', stage: (executingCnt === 0 && reviewCnt > 0) ? 'review' : 'executing',
+        dot: 'doing', stage: (globalExecutingCnt === 0 && globalReviewCnt > 0) ? 'review' : 'executing',
       },
       {
         key: 'done', label: '已做（' + WIN_LABELS[state.win] + '）', val: isAll ? bk.done : (wData.done_intakes || 0),
@@ -1181,7 +1181,7 @@
     const fhd = el('div', 'lin-card-hd');
     const mainFlowSum = triageCnt + acceptedCnt + executingCnt + reviewCnt + doneCnt;
     const scopeLabel = activeLabel
-      ? ('标签 ' + activeLabel + ' ' + scopedItems.length)
+      ? ('标签 ' + activeLabel + ' ' + scopedItems.length + ' · 仅筛选漏斗与明细')
       : (state.includeTel ? ('全部 ' + allTotal) : ('工作项 ' + workTotal));
     const fhdSub = el('div', 'lin-card-sub mono', '主流程 ' + mainFlowSum + ' / ' + scopeLabel);
     fhdSub.dataset.testid = 'funnel-summary';
