@@ -90,7 +90,7 @@ def _resolve_configured_bin(configured: str) -> Path | None:
     return Path(configured).expanduser()
 
 
-_WILDCARD_CHARS = frozenset("*?[]")
+_FORBIDDEN_ALLOW_CHARS = frozenset("*?[])\x00\r\n")
 
 
 def _user_permission_rules(key: str) -> list[str]:
@@ -119,21 +119,24 @@ def _user_permission_rules(key: str) -> list[str]:
 def _safe_read_only_allow_rule(rule: str, raw_home: Path, resolved_home: Path) -> str | None:
     """Return a normalized `read_file(<resolved-abs-dir>)` allow rule, or None if unsafe.
 
-    Rejects non-`read_file(...)` rules, wildcards/regex, relative paths (including `~`), `/`,
-    `$HOME`, and ancestors of `$HOME` so read-only runs only read explicitly allowed subtrees.
+    Rejects non-`read_file(...)` rules, wildcards/regex, delimiter/control chars (`)`, NUL, CR/LF)
+    on both raw and resolved paths, relative paths (including `~`), `/`, `$HOME`, and ancestors of
+    `$HOME` so read-only runs only read explicitly allowed subtrees.
     """
     text = rule.strip()
     if not (text.startswith("read_file(") and text.endswith(")")):
         return None
     raw_path = text[len("read_file("):-1].strip()
-    if not raw_path or raw_path.startswith("regex:") or any(ch in _WILDCARD_CHARS for ch in raw_path):
+    if not raw_path or raw_path.startswith("regex:") or any(ch in _FORBIDDEN_ALLOW_CHARS for ch in raw_path):
         return None
     path = Path(raw_path)
     if not path.is_absolute():
         return None
     try:
         resolved = path.resolve()
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if any(ch in _FORBIDDEN_ALLOW_CHARS for ch in str(resolved)):
         return None
     if resolved == Path("/") or resolved == resolved_home or resolved == raw_home:
         return None

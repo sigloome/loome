@@ -182,6 +182,14 @@ class AgyRunnerTest(unittest.TestCase):
             link_to_home.symlink_to(fake_home)
             link_to_ancestor = root / "ancestor-link"
             link_to_ancestor.symlink_to(fake_home.parent)
+            dirty_target = root / "dirty)dir"
+            dirty_target.mkdir()
+            link_to_dirty = root / "dirty-link"
+            link_to_dirty.symlink_to(dirty_target)
+            wildcard_target = root / "wild*dir"
+            wildcard_target.mkdir()
+            link_to_wildcard = root / "wild-link"
+            link_to_wildcard.symlink_to(wildcard_target)
 
             cli_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
             cli_settings.parent.mkdir(parents=True)
@@ -210,6 +218,12 @@ class AgyRunnerTest(unittest.TestCase):
                         f"read_file({proj_dir}/?)",
                         f"read_file({proj_dir}/[ab])",
                         "read_file(regex:.*)",
+                        "read_file(/tmp/a)command(sh)",
+                        "read_file(/tmp/a\x00b)",
+                        "read_file(/tmp/a\rb)",
+                        "read_file(/tmp/a\nb)",
+                        f"read_file({link_to_dirty})",
+                        f"read_file({link_to_wildcard})",
                         f"read_file({loome_dir})",
                         f"read_file({link_to_proj})",
                     ],
