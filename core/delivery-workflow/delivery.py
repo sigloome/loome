@@ -2245,7 +2245,7 @@ def run(a):
                 fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
-        if res.get("status") == "accepted":
+        if res.get("status") == "accepted" or res.get("queued_for_repro"):
             wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
         warnings.extend(q.notes)
         if do_sync:
@@ -2296,7 +2296,7 @@ def run(a):
     if a.icmd == "decide":
         res = q.decide(a)
         ev_name = f"intake.{res['status']}"
-        if res.get("status") == "accepted":
+        if res.get("status") == "accepted" or res.get("queued_for_repro"):
             wake_files.drop(sr, f"intake-{res.get('id')}")
         if sr is not None and ev_name in callbacks_mod.EVENTS:
             item, _ = q.load(res["id"])
@@ -2567,7 +2567,7 @@ def autopilot_hooks(a) -> dict:
         out = []
         for item in q.all():
             match = item.get("rule_match") or {}
-            rule = item["status"] == "new" and match.get("auto_start") is True
+            rule = item["status"] == "new" and (match.get("auto_start") is True or bool(match.get("by")))
             if not intake.awaiting_repro(item) or not (rule or item["_id"] in asked or item.get("repro_released")):
                 continue
             priority = (match.get("priority") if rule else None) or intake.fresh_digest(item).get("priority")

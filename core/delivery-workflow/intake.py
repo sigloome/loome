@@ -1881,9 +1881,13 @@ class Intake:
                     item["status"] = "new"
                     item.pop("waiting_on", None)
                     item.pop("revisit_at", None)
+                    item.pop("decided_at", None)
+                if item.get("bucket") != DEFAULT_BUCKET:
+                    item["bucket"] = DEFAULT_BUCKET
+                cleared_trigger = False
+                if clear_trigger and "trigger" in item:
                     item.pop("trigger", None)
-                if clear_trigger:
-                    item.pop("trigger", None)
+                    cleared_trigger = True
                 if due is not None:
                     item["due"] = due
                 if fixed_in:
@@ -1906,6 +1910,8 @@ class Intake:
                     "priority": a.priority,
                     "auto_start": bool(a.auto_start),
                     **({"reason": a.reason} if a.reason else {}),
+                    **({"cleared_trigger": True} if cleared_trigger else {}),
+                    **({"repro_attempt": attempt} if isinstance(attempt, dict) else {}),
                 })
                 item["updated_at"] = ts
                 return {
@@ -2195,7 +2201,7 @@ class Intake:
                 item.pop("rule_match", None)
                 transition(item, "accepted", pending["by"], priority=pending["priority"],
                            auto_start=bool(pending.get("auto_start")),
-                           reason=pending.get("reason") or "owner confirmed; auto-accepted after reproduction")
+                           reason=pending.get("reason"))
                 return pending.get("rule") or "owner-confirmed"
             rule = apply_rules(item, self.rules)
             if rule is None and pending and not self.rules:

@@ -241,7 +241,7 @@ class IntakeTests(DeliveryTestCase):
         self.assertEqual(rep_out["status"], "accepted")
         self.assertNotIn("queued_for_repro", rep_out)
 
-        # needs_info / deferred un-reproduced bug with --queue-repro reopens to new and clears waiting fields
+        # needs_info / deferred un-reproduced bug with --queue-repro reopens to new and clears waiting fields & decided_at
         ni = self.add("qr4", "slow query", "chat", "--requester", "bob", "--kind", "bug")
         self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob",
                 "--revisit-at", "2026-12-30", "--by", "alice")
@@ -252,7 +252,9 @@ class IntakeTests(DeliveryTestCase):
         ni_item = self.ok("intake", "show", ni["alias"])
         self.assertNotIn("waiting_on", ni_item)
         self.assertNotIn("revisit_at", ni_item)
+        self.assertNotIn("decided_at", ni_item)
 
+        # deferred preserves trigger without --clear-trigger, and clears it with --clear-trigger
         df = self.add("qr5", "flaky job", "chat", "--requester", "bob", "--kind", "bug")
         self.ok("intake", "decide", df["alias"], "--decision", "defer", "--reason", "later",
                 "--trigger", "after release", "--revisit-at", "2026-12-30", "--by", "alice")
@@ -261,8 +263,61 @@ class IntakeTests(DeliveryTestCase):
         self.assertTrue(df_q["queued_for_repro"])
         self.assertEqual(df_q["status"], "new")
         df_item = self.ok("intake", "show", df["alias"])
-        self.assertNotIn("trigger", df_item)
+        self.assertEqual(df_item["trigger"], "after release")
         self.assertNotIn("revisit_at", df_item)
+        self.assertNotIn("decided_at", df_item)
+
+        df2 = self.add("qr5b", "flaky job 2", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", df2["alias"], "--decision", "defer", "--reason", "later",
+                "--trigger", "after release", "--by", "alice")
+        self.ok("intake", "decide", df2["alias"], "--decision", "accept", "--priority", "P2",
+                "--by", "alice", "--queue-repro", "--clear-trigger")
+        df2_item = self.ok("intake", "show", df2["alias"])
+        self.assertNotIn("trigger", df2_item)
+        self.assertTrue(df2_item["history"][-1]["cleared_trigger"])
+
+        # telemetry bucket bug confirmed with --queue-repro is promoted to work
+        tel = self.add("qr-tel", "telemetry crash", "telemetry", "--kind", "bug")
+        self.assertEqual(tel["bucket"], "telemetry")
+        self.ok("intake", "decide", tel["alias"], "--decision", "accept", "--priority", "P1",
+                "--by", "alice", "--queue-repro")
+        self.assertEqual(self.ok("intake", "show", tel["alias"])["bucket"], "work")
+
+        # owner-submitted bug where owner-bug matches: explicit --queue-repro override is preserved by apply-rules
+        own = self.add("qr-own", "owner override", "chat", "--requester", "alice", "--kind", "bug")
+        self.assertEqual(own["rule_match"]["rule"], "owner-bug")
+        self.ok("intake", "decide", own["alias"], "--decision", "accept", "--priority", "P0",
+                "--by", "alice", "--queue-repro")
+        self.assertEqual(self.ok("intake", "apply-rules"), [])
+        own_item = self.ok("intake", "show", own["alias"])
+        self.assertEqual((own_item["rule_match"]["priority"], own_item["rule_match"]["auto_start"]), ("P0", False))
+
+        # _reproduced without --reason does not inject a synthetic reason, and works with rules=None
+        if str(REPO) not in sys.path:
+            sys.path.insert(0, str(REPO))
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        from core.workflow import wake as wake_mod
+        import intake as intake_mod
+        from data import Data
+        state_root = self.tmp / "state-wake"
+        self.env["LOOME_STATE_ROOT"] = str(state_root)
+        try:
+            wk = self.add("qr-wake", "wake bug", "chat", "--requester", "bob", "--kind", "bug")
+            self.ok("intake", "decide", wk["alias"], "--decision", "accept", "--priority", "P1",
+                    "--by", "alice", "--queue-repro")
+            wakes = list(wake_mod.wake_dir(state_root).iterdir())
+            self.assertTrue(any(wk["id"] in p.name for p in wakes), wakes)
+        finally:
+            self.env.pop("LOOME_STATE_ROOT", None)
+
+        from types import SimpleNamespace
+        q_no_rules = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q_no_rules.repro(SimpleNamespace(id=wk["alias"], evidence="repro.sh", by="agent"))
+        wk_item = self.ok("intake", "show", wk["alias"])
+        self.assertEqual(wk_item["status"], "accepted")
+        wk_acc = [h for h in wk_item["history"] if h.get("state") == "accepted"][-1]
+        self.assertNotIn("reason", wk_acc)
 
     def test_decide_rules(self):
         a = self.add("d1", "one")
