@@ -77,6 +77,7 @@ from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # no
 BIG = 100000
 DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
 PREP_TIMEOUT = 900              # seconds a read-only prep run may take
+PREP_MAX_CONTEXT_REPOS = 8      # max registered business repos auto-mounted when item.repos is empty
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
 REPO_UNRESOLVABLE_NOTICE_THRESHOLD = 3  # consecutive ticks before a deduped notice is opened
@@ -142,6 +143,10 @@ Rules for this run:
   "evidence": "<what you tried and saw>"}}
   (`kind` is decision, info, access or permission; one entry for each missing thing)
   Optional fields when discovered during reproduction: "repos": ["<repo-name>"], "branch": "<branch-name>".
+- If `repos` was empty and business repositories were auto-mounted in this workspace, inspect those
+  repositories and workspace PRD/docs first, run your reproduction inside the implicated repository
+  directory, and report the actual `"repos"` and `"branch"` in `{result}`. Do not report `blocked`
+  merely because the item did not pre-populate `repos` when the relevant repository is present here.
 - `not_reproduced` triggers AI evidence verification before any decline. Use it only when you ran the reported steps, or a test
   that creates the reported condition, to the end and the fault did not appear. Reading the code is not a
   run. A stub that cannot show the reported condition proves nothing.
@@ -214,6 +219,10 @@ Rules for this run:
 - If the item status is already `ready`, leave `digest.decision`, `digest.priority`,
   `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
   genuine blocking ambiguity prevents implementation.
+- When `repos` was initially empty and business repositories were auto-mounted in this workspace,
+  inspect the relevant business repository code and workspace PRD/docs first, populate `"repos"` and
+  `"branch"` with the implicated repository and active branch, and record explicit current behavior,
+  trigger conditions, and file/line evidence in `detail_markdown` before raising any question for the owner.
 """
 
 
@@ -2223,7 +2232,7 @@ class _Ctx:
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
                  sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None,
-                 intake_prep_pending=None, repo_branches=None):
+                 intake_prep_pending=None, repo_branches=None, available_repos=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
@@ -2232,6 +2241,7 @@ class _Ctx:
         self.project_root = project_root
         self.intake_prep_pending = intake_prep_pending
         self.repo_branches = repo_branches
+        self.available_repos = available_repos
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
@@ -2685,13 +2695,261 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
         sa.setdefault("task_type", "implement")
 
 
+def _get_available_repos(c: _Ctx) -> list[dict]:
+    """Return normalized registered business repositories from `c.available_repos`, or `[]`."""
+    raw = c.available_repos() if callable(c.available_repos) else None
+    if not isinstance(raw, list):
+        return []
+    seen: set[str] = set()
+    out: list[dict] = []
+    for entry in raw:
+        if isinstance(entry, str):
+            name = entry.strip()
+            meta = {"name": name, "rel": None, "url": None, "available": True}
+        elif isinstance(entry, dict) and isinstance(entry.get("name"), str):
+            name = entry["name"].strip()
+            meta = {
+                "name": name,
+                "rel": entry.get("rel"),
+                "url": entry.get("url"),
+                "available": bool(entry.get("available", True)),
+            }
+        else:
+            continue
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(meta)
+    return out
+
+
+def _match_item_repos(
+    item: dict | None,
+    available: list[dict],
+    resolve_repo: Callable[[str], Path | None] | None,
+) -> list[str]:
+    """Structurally match exact registered repo names verbatim in title/summary/ref/links."""
+    if not isinstance(item, dict) or not available:
+        return []
+    parts = [str(item.get(k) or "") for k in ("title", "summary", "ref") if item.get(k)]
+    links = item.get("links")
+    if isinstance(links, list):
+        parts.extend(str(x) for x in links if isinstance(x, str) and x.strip())
+    text = "\n".join(parts)
+    if not text:
+        return []
+    matched: list[str] = []
+    for entry in available:
+        name = entry["name"]
+        if not re.search(rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9._-])", text, re.IGNORECASE):
+            continue
+        if resolve_repo is not None and resolve_repo(name) is None:
+            continue
+        if name not in matched:
+            matched.append(name)
+    return matched
+
+
+def _resolve_context_repos(c: _Ctx, item: dict, *, max_repos: int) -> tuple[list[str], list[str], list[dict]]:
+    """Select business repos to auto-mount for a 0-repo prep/repro run.
+
+    Returns `(matched, selected, available)` where `matched` are verbatim registry-name hits
+    and `selected` falls back to locally resolvable registered business repos (capped at `max_repos`).
+    """
+    try:
+        available = _get_available_repos(c)
+    except Exception:  # noqa: BLE001 - registry lookup never blocks prep/repro
+        return [], [], []
+    if not available or max_repos <= 0:
+        return [], [], available
+    matched = _match_item_repos(item, available, c.resolve_repo)
+    if matched:
+        return matched, matched[:max_repos], available
+    root = c.get_project_root()
+    root_resolved = root.resolve() if root is not None else None
+    resolvable: list[str] = []
+    for entry in available:
+        if not entry.get("available", True):
+            continue
+        name = entry["name"]
+        p = c.resolve_repo(name) if c.resolve_repo else None
+        if p is None:
+            continue
+        if root_resolved is not None and p.resolve() == root_resolved:
+            continue
+        resolvable.append(name)
+        if len(resolvable) >= max_repos:
+            break
+    return [], resolvable, available
+
+
+def _prepare_context_workspace(
+    c: _Ctx,
+    row: dict,
+    sa: dict,
+    context_repos: list[str],
+    key: str,
+    *,
+    repro: bool,
+    item: dict | None = None,
+    include_project_root: bool = True,
+    project_connectors: bool = True,
+) -> dict:
+    """Prepare a workspace containing `project_root` (if git) plus auto-mounted business repos.
+
+    Clone failures on individual optional context repos are isolated as warnings so one offline
+    repository does not block collecting context from the remaining repositories.
+    """
+    ap = _ap(sa)
+    wt_root = ensure_worktrees_dir(c.sr)
+    suffix = f"repro-{key}" if repro else key
+    branch = f"autopilot/{suffix}"
+
+    target_pairs: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+    root = c.get_project_root() if include_project_root else None
+    if root is not None and (root / ".git").exists():
+        rp = root.resolve()
+        seen_paths.add(rp)
+        target_pairs.append((root.name or "workspace", root))
+    for name in dict.fromkeys(context_repos):
+        p = c.resolve_repo(name) if c.resolve_repo else None
+        if p is None:
+            continue
+        rp = p.resolve()
+        if rp in seen_paths:
+            continue
+        seen_paths.add(rp)
+        target_pairs.append((name, p))
+
+    if len(target_pairs) <= 1:
+        only = [target_pairs[0][0]] if (target_pairs and (root is None or target_pairs[0][1].resolve() != root.resolve())) else []
+        prep = _prepare_workspace(
+            c, row, sa, only, key, repro=repro, item=item,
+            allow_project_root=include_project_root, project_connectors=project_connectors,
+        )
+        prep["skipped_repos"] = []
+        return prep
+
+    def _repo_extra_branches(repo_name: str) -> list[str]:
+        branches = list(c.repo_branches(repo_name, item) or []) if c.repo_branches else []
+        for b in _extract_item_branches(item, branches):
+            if b not in branches:
+                branches.append(b)
+        for b in (item or {}).get("requirement_branches") or []:
+            if b not in branches:
+                branches.append(b)
+        return branches
+
+    cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
+    cwd.mkdir(parents=True, exist_ok=True)
+    entries: list[dict] = []
+    skipped_repos: list[tuple[str, str]] = []
+    used_slugs: set[str] = set()
+    try:
+        for name, real_repo in target_pairs:
+            clone_dir = cwd / _unique_slug(name, used_slugs)
+            binfo: dict[str, Any] = {}
+            try:
+                base = _clone_checked(
+                    c, real_repo, clone_dir, branch,
+                    extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
+                )
+            except AutopilotError as exc:
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                skipped_repos.append((name, exc.code))
+                c.out["warnings"].append(f"{row['run_id']}: context repo {name} skipped ({exc.code})")
+                continue
+            if not repro:
+                _ignore_result(clone_dir)
+            entry = {
+                "name": name,
+                "repo": str(real_repo),
+                "clone": str(clone_dir),
+                "base": base,
+                "branch": branch,
+            }
+            if binfo.get("branches"):
+                entry["branches"] = binfo["branches"]
+            if binfo.get("base_branch"):
+                entry["base_branch"] = binfo["base_branch"]
+            entries.append(entry)
+        if not entries:
+            shutil.rmtree(cwd, ignore_errors=True)
+            prep = _prepare_workspace(
+                c, row, sa, [], key, repro=repro, item=item,
+                allow_project_root=False, project_connectors=project_connectors,
+            )
+            prep["skipped_repos"] = skipped_repos
+            return prep
+        dir_id = _directory_id(cwd)
+        if not dir_id:
+            raise AutopilotError("cannot identify the new run directory", "head_unreadable")
+    except Exception:
+        shutil.rmtree(cwd, ignore_errors=True)
+        raise
+    sa["directory_id"] = dir_id
+    ap["repos"] = entries
+    prep = {"cwd": cwd, "branch": branch, "entries": entries, "plain": False, "skipped_repos": skipped_repos}
+    if project_connectors:
+        _project_workspace_connectors(c, prep)
+    return prep
+
+
+def _context_repos_prompt_block(
+    entries: list[dict],
+    matched: list[str],
+    skipped_repos: list[tuple[str, str]],
+    available: list[dict],
+) -> str:
+    """Summarize auto-mounted business repositories and unmounted registry entries."""
+    mounted_names = {e["name"] for e in entries}
+    reason_label = "matched by name in item" if matched else "auto-mounted from project registry (item repos was empty)"
+    lines = [f"Business repositories {reason_label}:"]
+    for e in entries:
+        lines.append(f"- {e['name']}: {e['clone']}")
+    skipped_names = {n for n, _code in skipped_repos}
+    for name, code in skipped_repos:
+        lines.append(f"- {name}: not mounted ({code})")
+    other_unmounted = [
+        a["name"] for a in available
+        if a["name"] not in mounted_names and a["name"] not in skipped_names
+    ]
+    if other_unmounted:
+        lines.append(f"- Not mounted (unavailable or over context cap): {', '.join(other_unmounted)}")
+    return "\n".join(lines) + "\n"
+
+
 def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     """Clone and branch (or workspace) for a repro run, and its prompt. No `work-item start`: the item is still `intake`."""
     ap = _ap(sa)
     item = ap["repro"]
     key = _slug(str(item.get("alias") or item["id"]))
-    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=True, item=item)
+    raw_repos = [r for r in (item.get("repos") or []) if isinstance(r, str) and r.strip()]
+    auto_matched: list[str] = []
+    auto_context: list[str] = []
+    available_repos: list[dict] = []
+    skipped_repos: list[tuple[str, str]] = []
+    if not raw_repos:
+        max_ctx = max(0, int((c.cfg or {}).get(
+            "repro_max_context_repos",
+            (c.cfg or {}).get("prep_max_context_repos", PREP_MAX_CONTEXT_REPOS),
+        )))
+        if max_ctx > 0:
+            auto_matched, auto_context, available_repos = _resolve_context_repos(c, item, max_repos=max_ctx)
+    if auto_context:
+        prep = _prepare_context_workspace(
+            c, row, sa, auto_context, key, repro=True, item=item,
+            include_project_root=True, project_connectors=True,
+        )
+        skipped_repos = prep.get("skipped_repos") or []
+    else:
+        prep = _prepare_workspace(c, row, sa, raw_repos, key, repro=True, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
+    if auto_context:
+        root = c.get_project_root()
+        root_name = root.name if root is not None else None
+        ap["context_repos"] = [e["name"] for e in entries if e["name"] != root_name]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     guidance = _pop_repro_guidance(c.sr, item["id"])
@@ -2701,6 +2959,8 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         summary += f"Workspace note: this directory is not a git repository; write {REPRO_RESULT} in this directory.\n"
     elif len(entries) >= 2:
         summary += _multi_repo_prompt_block(entries, REPRO_RESULT)
+    if auto_context:
+        summary += _context_repos_prompt_block(entries, auto_matched, skipped_repos, available_repos)
     summary += _branch_prompt_block(entries)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
@@ -2730,28 +2990,47 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
 
 
 def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Lightweight read-only workspace (clones for resolvable repos, else plain dir) and prompt for `prep`."""
+    """Lightweight read-only workspace (clones for resolvable/context repos, else plain dir) and prompt for `prep`."""
     ap = _ap(sa)
     item = ap["prep"]
     key = _slug(str(item.get("alias") or item["id"]))
     raw_repos = [r for r in (item.get("repos") or []) if isinstance(r, str) and r.strip()]
     resolvable = [r for r in raw_repos if c.resolve_repo and c.resolve_repo(r) is not None]
     unresolvable = [r for r in raw_repos if r not in resolvable]
-    try:
-        prep = _prepare_workspace(
-            c, row, sa, resolvable, f"prep-{key}", repro=False, item=item,
-            allow_project_root=(not raw_repos), project_connectors=False,
+    auto_matched: list[str] = []
+    auto_context: list[str] = []
+    available_repos: list[dict] = []
+    skipped_repos: list[tuple[str, str]] = []
+    if not raw_repos:
+        max_ctx = max(0, int((c.cfg or {}).get("prep_max_context_repos", PREP_MAX_CONTEXT_REPOS)))
+        if max_ctx > 0:
+            auto_matched, auto_context, available_repos = _resolve_context_repos(c, item, max_repos=max_ctx)
+    if auto_context:
+        prep = _prepare_context_workspace(
+            c, row, sa, auto_context, f"prep-{key}", repro=False, item=item,
+            include_project_root=True, project_connectors=False,
         )
-    except AutopilotError as exc:
-        if resolvable:
-            raise
-        if exc.code != "no_remote_branch":
-            c.out["warnings"].append(f"{row['run_id']}: project workspace clone skipped ({exc.code}); using plain dir")
-        prep = _prepare_workspace(
-            c, row, sa, [], f"prep-{key}", repro=False, item=item,
-            allow_project_root=False, project_connectors=False,
-        )
+        skipped_repos = prep.get("skipped_repos") or []
+    else:
+        try:
+            prep = _prepare_workspace(
+                c, row, sa, resolvable, f"prep-{key}", repro=False, item=item,
+                allow_project_root=(not raw_repos), project_connectors=False,
+            )
+        except AutopilotError as exc:
+            if resolvable:
+                raise
+            if exc.code != "no_remote_branch":
+                c.out["warnings"].append(f"{row['run_id']}: project workspace clone skipped ({exc.code}); using plain dir")
+            prep = _prepare_workspace(
+                c, row, sa, [], f"prep-{key}", repro=False, item=item,
+                allow_project_root=False, project_connectors=False,
+            )
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
+    if auto_context:
+        root = c.get_project_root()
+        root_name = root.name if root is not None else None
+        ap["context_repos"] = [e["name"] for e in entries if e["name"] != root_name]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     commits: dict[str, str] = {}
     for entry in entries:
@@ -2766,6 +3045,8 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
         summary += "Cloned repositories in this workspace:\n" + "\n".join(
             f"- {e['name']}: {e['clone']}" for e in entries
         ) + "\n"
+    if auto_context:
+        summary += _context_repos_prompt_block(entries, auto_matched, skipped_repos, available_repos)
     summary += _branch_prompt_block(entries)
     ctx_data = item.get("context")
     ctx_lines: list[str] = []
@@ -3488,7 +3769,7 @@ def _new_repro(c: _Ctx) -> None:
         c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
                            task_type="repro", start_args={"autopilot": {"repro": {
                                k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                                          "branch", "requirement_branches", "basis")
+                                                          "branch", "ref", "links", "requirement_branches", "basis")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
         if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
@@ -3585,7 +3866,7 @@ def _new_prep(c: _Ctx) -> None:
         prep_meta = {
             k: picked.get(k) for k in (
                 "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
-                "summary", "repos", "branch", "requester", "source", "ref", "prep_kind", "basis",
+                "summary", "repos", "branch", "requester", "source", "ref", "links", "prep_kind", "basis",
                 "requirement_branches", "context",
             ) if picked.get(k) is not None
         }
@@ -6108,7 +6389,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          repo_branches: Callable[[str, dict | None], list[str]] | None = None,
          intake_auto_dedup: Callable[..., Any] | None = None,
          intake_archive_stale: Callable[..., dict | None] | None = None,
-         intake_split: Callable[[str, list[dict]], list[dict]] | None = None) -> dict:
+         intake_split: Callable[[str, list[dict]], list[dict]] | None = None,
+         available_repos: Callable[[], list[dict]] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -6125,7 +6407,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
                      intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup,
-                     intake_archive_stale, intake_split)
+                     intake_archive_stale, intake_split, available_repos)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -6346,7 +6628,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
           intake_collect=None, project_root=None,
           intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
-          intake_auto_dedup=None, intake_archive_stale=None, intake_split=None) -> dict:
+          intake_auto_dedup=None, intake_archive_stale=None, intake_split=None,
+          available_repos=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -6430,7 +6713,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
-                     intake_prep_pending, repo_branches)
+                     intake_prep_pending, repo_branches, available_repos)
             c.readings = sizing_readings
             c.quota_cap = quota_cap
             _phase(out, sr, "quota_resume", _quota_resume, c)

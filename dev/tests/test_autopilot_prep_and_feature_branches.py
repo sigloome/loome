@@ -1096,5 +1096,224 @@ class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
         self.assertTrue(refreshed["start_args"]["autopilot"]["already_linked"])
 
 
+class AutoContextRepoMountingTests(PrepAndBranchBase):
+    """[WI-03da4399] Auto-mount registered business repo context for 0-repo prep/repro runs."""
+
+    def _register_repos(self, rows: list[tuple[str, str, str]]) -> None:
+        reg_dir = self.repo / "project"
+        reg_dir.mkdir(exist_ok=True)
+        lines = [
+            "# Repositories",
+            "",
+            "| Name | Path | Repo |",
+            "| --- | --- | --- |",
+        ]
+        for label, rel, note in rows:
+            url = f"https://gitlab.example.test/team/{Path(rel).name}.git"
+            lines.append(f"| {label} | `{rel}` | [{Path(rel).name}]({url}) {note} |")
+        (reg_dir / "repositories.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def _init_project_git(self) -> None:
+        if not (self.repo / ".git").exists():
+            git("init", "-q", "-b", "main", cwd=self.repo)
+        (self.repo / "PRD.md").write_text("# PRD\nCampus isolation rules.\n", encoding="utf-8")
+        git("add", ".", cwd=self.repo)
+        git("commit", "-q", "-m", "init workspace with PRD", cwd=self.repo)
+        origin = self.tmp / "workspace-origin.git"
+        if not origin.exists():
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+            git("remote", "add", "origin", str(origin), cwd=self.repo)
+        branch_name = git("rev-parse", "--abbrev-ref", "HEAD", cwd=self.repo).stdout.strip() or "main"
+        git("push", "-q", "-u", "origin", branch_name, cwd=self.repo)
+
+    def test_project_repos_reads_registry_and_honors_clone_opt_out(self):
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("demo_service", "feature/campus-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        self._register_repos([
+            ("demo_service", f"../{repo_a.name}", ""),
+            ("DemoWebApp", f"../{repo_b.name}", ""),
+            ("skipped_repo", "../skipped_repo", "loome-clone: off"),
+            ("missing_repo", "../missing_repo", ""),
+        ])
+        listed = delivery.project_repos(self.repo, {})
+        by_name = {e["name"]: e for e in listed}
+        self.assertEqual(set(by_name), {"demo_service", "DemoWebApp", "missing_repo"})
+        self.assertTrue(by_name["demo_service"]["available"])
+        self.assertTrue(by_name["DemoWebApp"]["available"])
+        self.assertFalse(by_name["missing_repo"]["available"])
+
+    def test_prep_auto_mounts_registered_repos_when_item_repos_empty_no_name_match(self):
+        self._init_project_git()
+        repo_a, _oa, _ma, feat_a = self.make_repo_with_feature_branch("demo_service", "feature/campus-fix")
+        repo_b, _ob, _mb, feat_b = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        self._register_repos([
+            ("demo_service", f"../{repo_a.name}", ""),
+            ("DemoWebApp", f"../{repo_b.name}", ""),
+        ])
+        proj_cfg = json.loads(self.config_path.read_text(encoding="utf-8"))
+        proj_cfg["delivery"]["branches"] = {
+            "requirements": {
+                "campus": ["demo_service:feature/campus-fix", "DemoWebApp:feature/demo-shop"],
+            }
+        }
+        self.config_path.write_text(json.dumps(proj_cfg), encoding="utf-8")
+
+        # Mirror IN-72230d2b (#239): 0 explicit repos, Chinese title with no repo name verbatim.
+        item = self.ok(
+            "work-item", "add", "--source", "gitlab", "--ref", "demo-org/prd-docs#239",
+            "--title", "【课程版教师端—教务】班级详情添加学员显示其他1个班",
+            "--summary", "DEV 18600000000 校区：dxm的校区",
+            "--requester", "xiaomeidan", "--type", "bug",
+        )
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+            repo_branches=hooks["repo_branches"],
+            available_repos=hooks["available_repos"],
+        )
+        self.assertEqual(out["errors"], [])
+        row = self.store().list_runs(kind="background")[0]
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(set(ap["context_repos"]), {"demo_service", "DemoWebApp"})
+        wt = Path(row["worktree"])
+        self.assertTrue((wt / self.repo.name / "PRD.md").is_file())
+        self.assertTrue((wt / "demo_service" / "README.md").is_file())
+        self.assertTrue((wt / "DemoWebApp" / "README.md").is_file())
+        # Active requirement branches are materialized as local heads even when HEAD stays on default branch.
+        self.assertEqual(
+            git("rev-parse", "refs/heads/feature/campus-fix", cwd=wt / "demo_service").stdout.strip(),
+            feat_a,
+        )
+        self.assertEqual(
+            git("rev-parse", "refs/heads/feature/demo-shop", cwd=wt / "DemoWebApp").stdout.strip(),
+            feat_b,
+        )
+        self.assertEqual(len(ap["commits"]["demo_service"]), 12)
+        self.assertEqual(len(ap["commits"]["DemoWebApp"]), 12)
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("auto-mounted from project registry", prompt)
+        self.assertIn("demo_service", prompt)
+        self.assertIn("DemoWebApp", prompt)
+        self.assertIn("feature/campus-fix", prompt)
+
+    def test_prep_matches_repo_name_verbatim_and_skips_unrelated_and_broken_context_repo(self):
+        self._init_project_git()
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("demo_service", "feature/campus-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        # Create a broken repo (no commits / no remote branch) to verify per-repo fault isolation.
+        broken = self.tmp / "broken_repo"
+        broken.mkdir()
+        git("init", "-q", "-b", "main", cwd=broken)
+        self._register_repos([
+            ("demo_service", f"../{repo_a.name}", ""),
+            ("DemoWebApp", f"../{repo_b.name}", ""),
+            ("broken_repo", "../broken_repo", ""),
+        ])
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+
+        # Case 1: Title mentions demo_service verbatim -> only demo_service (+ workspace) is mounted.
+        item_named = self.ok(
+            "work-item", "add", "--source", "bot", "--ref", "named-1",
+            "--title", "demo_service cross-campus query leaks class",
+            "--requester", "bob", "--type", "bug",
+        )
+        autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+            repo_branches=hooks["repo_branches"],
+            available_repos=hooks["available_repos"],
+        )
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(rows[item_named["id"]]["start_args"]["autopilot"]["context_repos"], ["demo_service"])
+        prompt = Path(rows[item_named["id"]]["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("matched by name in item", prompt)
+
+        # Case 2: Unnamed item with broken_repo in registry -> broken_repo skipped with warning, healthy repos mount!
+        self.set_ap_config(enabled=True, slots={"background": 4}, prep_max_context_repos=4)
+        item_unnamed = self.ok(
+            "work-item", "add", "--source", "gitlab", "--ref", "demo-org/prd-docs#240",
+            "--title", "教务班型筛选问题", "--requester", "carol", "--type", "bug",
+        )
+        out2 = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+            repo_branches=hooks["repo_branches"],
+            available_repos=hooks["available_repos"],
+        )
+        rows2 = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(
+            set(rows2[item_unnamed["id"]]["start_args"]["autopilot"]["context_repos"]),
+            {"demo_service", "DemoWebApp"},
+        )
+        self.assertTrue(any("broken_repo" in w for w in out2["warnings"]))
+
+    def test_repro_auto_mounts_registered_repos_when_item_repos_empty(self):
+        self._init_project_git()
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("demo_service", "feature/campus-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        self._register_repos([
+            ("demo_service", f"../{repo_a.name}", ""),
+            ("DemoWebApp", f"../{repo_b.name}", ""),
+        ])
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        repro_items = [{
+            "id": "i-repro-0",
+            "alias": "IN-72230d2b",
+            "title": "【课程版教师端—教务】班级详情添加学员显示其他1个班",
+            "type": "bug",
+            "summary": "DEV 18600000000 校区：dxm的校区",
+            "repos": [],
+            "ref": "demo-org/prd-docs#239",
+            "basis": "b-239",
+        }]
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_repro_pending=lambda: repro_items,
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+            repo_branches=hooks["repo_branches"],
+            available_repos=hooks["available_repos"],
+        )
+        self.assertEqual(out["errors"], [])
+        row = self.store().list_runs(kind="background")[0]
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(row["task_type"], "repro")
+        self.assertEqual(set(ap["context_repos"]), {"demo_service", "DemoWebApp"})
+        wt = Path(row["worktree"])
+        self.assertTrue((wt / self.repo.name / "PRD.md").is_file())
+        self.assertTrue((wt / "demo_service").is_dir())
+        self.assertTrue((wt / "DemoWebApp").is_dir())
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Do not report `blocked`", prompt)
+        self.assertIn("auto-mounted from project registry", prompt)
+        self.assertIn("demo_service", prompt)
+        self.assertIn("DemoWebApp", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

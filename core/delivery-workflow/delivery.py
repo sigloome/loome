@@ -1485,6 +1485,44 @@ def resolve_repo(root: Path, name: str) -> Path | None:
     return sibling.resolve() if sibling.is_dir() else None
 
 
+def project_repos(root: Path, delivery_cfg: dict | None = None) -> list[dict]:
+    """List business repositories registered in the project, with local availability."""
+    sys.path.insert(0, str(LOOME_ROOT / "install"))
+    try:
+        from loome_install import repos as repos_mod
+        entries = repos_mod.registry_entries(root)
+    except Exception:  # noqa: BLE001 - unreadable registry degrades gracefully
+        entries = []
+    finally:
+        sys.path.pop(0)
+    seen: set[str] = set()
+    root_resolved = root.resolve()
+    out: list[dict] = []
+    for url, rel, _rules_off, clone_off in entries:
+        if clone_off:
+            continue
+        name = Path(rel).name
+        if not name or name in seen:
+            continue
+        local = resolve_repo(root, name)
+        if local is not None and local.resolve() == root_resolved:
+            continue
+        seen.add(name)
+        out.append({"name": name, "rel": rel, "url": url, "available": local is not None})
+    if not out and isinstance(delivery_cfg, dict):
+        repo_cfg = delivery_cfg.get("repositories")
+        if isinstance(repo_cfg, dict):
+            for name in repo_cfg:
+                if not isinstance(name, str) or not name or name in seen:
+                    continue
+                local = resolve_repo(root, name)
+                if local is None or local.resolve() == root_resolved:
+                    continue
+                seen.add(name)
+                out.append({"name": name, "rel": None, "url": None, "available": True})
+    return out
+
+
 TICK_STALE_S = 24 * 3600  # an autopilot that has not ticked for a day holds no bug back
 
 
@@ -2736,6 +2774,10 @@ def autopilot_hooks(a) -> dict:
     def project_root() -> Path:
         return project()["conf"].root
 
+    def available_repos() -> list[dict]:
+        p = project()
+        return project_repos(p["conf"].root, p["conf"].delivery)
+
     def repro_pending() -> list[dict]:
         q = project()["q"]
         asked = {r["id"] for r in q.list(None, None, view="decide")}
@@ -2752,6 +2794,8 @@ def autopilot_hooks(a) -> dict:
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "type": "bug", "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
+                        **({"ref": item["ref"]} if item.get("ref") else {}),
+                        **({"links": list(item["links"])} if item.get("links") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "released": list(item.get("repro_released") or []), "basis": work_items.repro_basis(item),
@@ -2971,7 +3015,7 @@ def autopilot_hooks(a) -> dict:
     collect_intake.project_key = _collect_project or "default"
 
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
-            "project_root": project_root, "repo_branches": repo_branches,
+            "project_root": project_root, "available_repos": available_repos, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
             "intake_auto_dedup": auto_dedup, "intake_label": label,
