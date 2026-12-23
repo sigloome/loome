@@ -1694,26 +1694,35 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(accepted_entry["by"], "alice")
         self.assertEqual(hooks["intake_repro_pending"](), [])
 
-        # Deferred/needs_info bug with an earlier failed repro_attempt reopens, records attempt in history, and enters repro_pending.
+        # Deferred/needs_info bug with an earlier failed repro_attempt reopens, preserves repro_attempt, and does NOT enter repro_pending without edit --review --note.
         ni = self.add("qr-tick-2", "deferred colleague bug", "chat", "--requester", "bob", "--kind", "bug",
                       "--repo", "svc")
         self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
         hooks["intake_repro"](ni["id"], {"outcome": "blocked", "run_id": "run-qr-old", "needs": "sample"})
         self.assertEqual(hooks["intake_repro_pending"](), [])
         self.ok("intake", "decide", ni["alias"], "--decision", "accept", "--by", "alice",
-                "--priority", "P0", "--queue-repro")  # no --auto-start: still eligible for repro_pending!
-        pending2 = hooks["intake_repro_pending"]()
-        self.assertEqual([(i["alias"], i["released"]) for i in pending2], [(ni["alias"], ["run-qr-old"])])
+                "--priority", "P0", "--queue-repro")
+        self.assertEqual(hooks["intake_repro_pending"](), [])
         ni_item = self.ok("intake", "show", ni["alias"])
-        self.assertEqual(ni_item["history"][-1]["repro_attempt"]["run_id"], "run-qr-old")
+        self.assertEqual(ni_item["status"], "new")
+        self.assertEqual(ni_item["repro_attempt"]["run_id"], "run-qr-old")
+        self.assertNotIn("repro_released", ni_item)
 
-        # repro_result(not_reproduced) with basis after --queue-repro declines with cannot_reproduce.
+        # Fresh needs_info bug confirmed with --queue-repro (no --auto-start) enters repro_pending,
+        # and repro_result(not_reproduced) with basis declines with cannot_reproduce.
+        ni2 = self.add("qr-tick-2b", "needs_info colleague bug", "chat", "--requester", "bob", "--kind", "bug",
+                       "--repo", "svc")
+        self.ok("intake", "decide", ni2["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("intake", "decide", ni2["alias"], "--decision", "accept", "--by", "alice",
+                "--priority", "P0", "--queue-repro")
+        pending2 = hooks["intake_repro_pending"]()
+        self.assertEqual([i["alias"] for i in pending2], [ni2["alias"]])
         dec = hooks["intake_repro"](pending2[0]["id"], {
             "outcome": "not_reproduced", "run_id": "run-qr-2", "evidence": "cannot repro",
             "basis": pending2[0]["basis"],
         })
         self.assertEqual(dec["status"], "declined")
-        self.assertEqual(self.ok("intake", "show", ni["alias"])["reason_code"], "cannot_reproduce")
+        self.assertEqual(self.ok("intake", "show", ni2["alias"])["reason_code"], "cannot_reproduce")
 
         # telemetry bug confirmed with --queue-repro is promoted to work and picked up by repro_pending.
         tel = self.add("qr-tick-tel", "tel bug", "telemetry", "--kind", "bug", "--repo", "svc")

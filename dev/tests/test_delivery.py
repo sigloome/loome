@@ -319,8 +319,90 @@ class IntakeTests(DeliveryTestCase):
         wk_acc = [h for h in wk_item["history"] if h.get("state") == "accepted"][-1]
         self.assertNotIn("reason", wk_acc)
 
+    def test_queue_repro_invariants_and_open_questions(self):
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import intake as intake_mod
+        from data import Data
+
+        # 1. --queue-repro BEFORE prep-record (with questions and no digest.decision): open_questions stays non-empty after repro
+        b1 = self.add("qr-oq1", "hangs on load", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", b1["alias"], "--decision", "accept", "--priority", "P1",
+                "--auto-start", "--by", "alice", "--queue-repro")
+        self.prep(b1["alias"], {"type": "bug", "summary": "needs env", "confidence": "medium",
+                                "questions": ["which env?"]})
+        self.ok("intake", "repro", b1["alias"], "--evidence", "repro.sh", "--by", "agent")
+        b1_item = self.ok("intake", "show", b1["alias"])
+        self.assertEqual(b1_item["status"], "accepted")
+        self.assertEqual(intake_mod.open_questions(b1_item), ["which env?"])
+        self.assertNotIn("from_queue_repro", b1_item)
+
+        # 2. --queue-repro AFTER prep-record (with questions and no digest.decision): open_questions is empty after repro
+        b2 = self.add("qr-oq2", "hangs on save", "chat", "--requester", "bob", "--kind", "bug")
+        self.prep(b2["alias"], {"type": "bug", "summary": "needs env", "confidence": "medium",
+                                "questions": ["which env?"]})
+        self.ok("intake", "decide", b2["alias"], "--decision", "accept", "--priority", "P1",
+                "--auto-start", "--by", "alice", "--queue-repro", "--reason", "prod env")
+        self.ok("intake", "repro", b2["alias"], "--evidence", "repro.sh", "--by", "agent")
+        b2_item = self.ok("intake", "show", b2["alias"])
+        self.assertEqual(b2_item["status"], "accepted")
+        self.assertEqual(intake_mod.open_questions(b2_item), [])
+
+        # 3. feature with fresh_digest.kind == "bug" confirmed with --queue-repro accepts immediately
+        feat = self.add("qr-feat-bug", "looks like bug", "chat", "--requester", "bob", "--kind", "feature")
+        self.prep(feat["alias"], {"type": "bug", "summary": "actually bug", "confidence": "medium",
+                                  "digest": {"kind": "bug"}})
+        feat_out = self.ok("intake", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
+                           "--by", "alice", "--queue-repro")
+        self.assertEqual(feat_out["status"], "accepted")
+        self.assertNotIn("queued_for_repro", feat_out)
+
+        # 4. --queue-repro combined with --repro accepts immediately
+        b3 = self.add("qr-with-repro", "immediate repro", "chat", "--requester", "bob", "--kind", "bug")
+        b3_out = self.ok("intake", "decide", b3["alias"], "--decision", "accept", "--priority", "P1",
+                         "--by", "alice", "--repro", "manual.sh", "--queue-repro")
+        self.assertEqual(b3_out["status"], "accepted")
+        self.assertNotIn("queued_for_repro", b3_out)
+
+        # 5. --queue-repro with --due and --fixed-in (including blank --fixed-in raising usage)
+        b4 = self.add("qr-fields", "due and fixed-in", "chat", "--requester", "bob", "--kind", "bug")
+        self.fails("intake", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
+                   "--by", "alice", "--queue-repro", "--fixed-in", "   ", error="usage")
+        self.ok("intake", "decide", b4["alias"], "--decision", "accept", "--priority", "P1",
+                "--by", "alice", "--queue-repro", "--due", "2026-12-31", "--fixed-in", "v2.1.0")
+        b4_item = self.ok("intake", "show", b4["alias"])
+        self.assertTrue(b4_item["due"].startswith("2026-12-31"))
+        self.assertEqual(b4_item["fixed_in"], "v2.1.0")
+
+        # 6. --queue-repro on an already-accepted bug (without repro) is rejected with state
+        b_acc = self.add("qr-already-acc", "already accepted", "chat", "--requester", "bob", "--kind", "bug")
+        q = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q.mutate(b_acc["id"], lambda it: (it.update({"status": "accepted", "priority": "P1"}), {})[1])
+        self.fails("intake", "decide", b_acc["alias"], "--decision", "accept", "--priority", "P0",
+                   "--by", "alice", "--queue-repro", error="state")
+
+        # 7. repeated --queue-repro calls update priority and auto_start
+        b5 = self.add("qr-repeat", "repeated queue", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", b5["alias"], "--decision", "accept", "--priority", "P2",
+                "--by", "alice", "--queue-repro")
+        self.ok("intake", "decide", b5["alias"], "--decision", "accept", "--priority", "P0",
+                "--auto-start", "--by", "alice", "--queue-repro")
+        b5_item = self.ok("intake", "show", b5["alias"])
+        self.assertEqual((b5_item["rule_match"]["priority"], b5_item["rule_match"]["auto_start"]), ("P0", True))
+
+        # 8. prior repro_attempt is preserved (not cleared/released) on --queue-repro
+        b6 = self.add("qr-keep-attempt", "keep attempt", "chat", "--requester", "bob", "--kind", "bug")
+        q.repro_result(b6["id"], {"outcome": "blocked", "run_id": "run-old", "needs": "logs"}, by="autopilot")
+        self.ok("intake", "decide", b6["alias"], "--decision", "accept", "--priority", "P1",
+                "--by", "alice", "--queue-repro")
+        b6_item = self.ok("intake", "show", b6["alias"])
+        self.assertEqual(b6_item["repro_attempt"]["run_id"], "run-old")
+        self.assertNotIn("repro_released", b6_item)
+
     def test_decide_rules(self):
         a = self.add("d1", "one")
+        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "", error="usage")
+        self.fails("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P2", "--by", "   ", error="usage")
         self.fails("intake", "decide", a["alias"], "--decision", "accept", "--by", "alice", error="usage")
         self.fails("intake", "decide", a["alias"], "--decision", "defer", "--by", "alice", error="usage")
         self.fails("intake", "decide", a["alias"], "--decision", "decline", "--by", "alice", error="usage")

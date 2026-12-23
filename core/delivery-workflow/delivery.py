@@ -2245,7 +2245,7 @@ def run(a):
                 fired.extend(callbacks_mod.emit_event(conf, db, sr, "intake.accepted", intake_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
-        if res.get("status") == "accepted" or res.get("queued_for_repro"):
+        if res.get("status") == "accepted":
             wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
         warnings.extend(q.notes)
         if do_sync:
@@ -2560,8 +2560,9 @@ def autopilot_hooks(a) -> dict:
         return project()["conf"].root
 
     def repro_pending() -> list[dict]:
-        """Bugs waiting for their one repro attempt: a rule will accept and start them once reproduced, their
-        question would otherwise go to the owner now, or new information allowed another attempt."""
+        """Bugs waiting for their one repro attempt: a rule or owner-confirmed `--queue-repro` (`match.get("by")`)
+        will accept them once reproduced, their question would otherwise go to the owner now, or new information
+        allowed another attempt."""
         q = project()["q"]
         asked = {r["id"] for r in q.list(None, None, view="decide")}
         out = []

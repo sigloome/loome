@@ -309,7 +309,7 @@ def transition(item: dict, state: str, by: str, *, at: str | None = None, **fiel
     for k, v in fields.items():
         if v is not None:
             entry[k] = v
-            if k not in ("reason", "cleared_trigger"):
+            if k not in ("reason", "cleared_trigger", "from_queue_repro"):
                 item[k] = v
     item["status"] = state
     item["updated_at"] = entry["at"]
@@ -576,8 +576,10 @@ def open_questions(item: dict) -> list[str]:
 def _answer_entry(item: dict) -> dict | None:
     """The latest decision a person took after the latest prep."""
     later = (item.get("history") or [])[_last_prep(item) + 1:]
+    queued_after_prep = any(h.get("event") == "queued_for_repro" for h in later)
     return next((h for h in reversed(later) if h.get("state") == "accepted" and _decides(h)
-                 and not str(h.get("by")).startswith(("rule:", "agent:"))), None)
+                 and not str(h.get("by")).startswith(("rule:", "agent:"))
+                 and (not h.get("from_queue_repro") or queued_after_prep)), None)
 
 
 def owner_answers(item: dict) -> str | None:
@@ -1835,6 +1837,9 @@ class Intake:
         return res
 
     def decide(self, a) -> dict:
+        by = (getattr(a, "by", None) or "").strip()
+        if not by:
+            raise IntakeError("--by must be non-empty", "usage")
         if a.decision == "accept" and not a.priority:
             raise IntakeError("accept needs --priority", "usage")
         if a.decision == "duplicate" and not a.duplicate_of:
@@ -1872,7 +1877,7 @@ class Intake:
             if raw_fixed is not None and not str(raw_fixed).strip():
                 raise IntakeError("--fixed-in must be non-empty", "usage")
             fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
-            if a.decision == "accept" and queue_repro and not a.repro and needs_repro(item):
+            if a.decision == "accept" and queue_repro and not a.repro and item.get("kind") == "bug" and not item.get("repro"):
                 if item["status"] not in ("new", "needs_info", "deferred"):
                     raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}",
                                       "state", {"blocked": "state"})
@@ -1893,25 +1898,21 @@ class Intake:
                 if fixed_in:
                     item["fixed_in"] = fixed_in
                     item["fixed_in_at"] = ts
-                attempt = item.pop("repro_attempt", None)
-                if isinstance(attempt, dict) and attempt.get("run_id"):
-                    item["repro_released"] = [*(item.get("repro_released") or []), attempt["run_id"]]
                 item["rule_match"] = {
                     "rule": "owner-confirmed",
-                    "by": a.by,
+                    "by": by,
                     "priority": a.priority,
                     "auto_start": bool(a.auto_start),
                     **({"reason": a.reason} if a.reason else {}),
                 }
                 item["history"].append({
                     "at": ts,
-                    "by": a.by,
+                    "by": by,
                     "event": "queued_for_repro",
                     "priority": a.priority,
                     "auto_start": bool(a.auto_start),
                     **({"reason": a.reason} if a.reason else {}),
                     **({"cleared_trigger": True} if cleared_trigger else {}),
-                    **({"repro_attempt": attempt} if isinstance(attempt, dict) else {}),
                 })
                 item["updated_at"] = ts
                 return {
@@ -1924,7 +1925,7 @@ class Intake:
             if target and target["id"] == item["_id"]:
                 raise IntakeError("an item cannot duplicate itself", "usage")
             if a.repro:
-                item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
+                item["repro"] = {"evidence": a.repro, "by": by, "at": now()}
             fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
                       "waiting_on": a.waiting_on, "trigger": trigger,
                       "duplicate_of": target["id"] if target else None}
@@ -1939,12 +1940,12 @@ class Intake:
                 if clear_trigger and "trigger" in item:
                     item.pop("trigger", None)
                     fields["cleared_trigger"] = True
-            transition(item, DECISIONS[a.decision], a.by, **fields)
+            transition(item, DECISIONS[a.decision], by, **fields)
             return {**ident(item), "status": item["status"]}
 
         out = self.mutate(a.id, fn)
         if target:
-            self._merge_into(out["id"], target, a.by)
+            self._merge_into(out["id"], target, by)
         return out
 
     def _merge_into(self, dup_id: str, target: dict, by: str) -> None:
@@ -2201,7 +2202,7 @@ class Intake:
                 item.pop("rule_match", None)
                 transition(item, "accepted", pending["by"], priority=pending["priority"],
                            auto_start=bool(pending.get("auto_start")),
-                           reason=pending.get("reason"))
+                           reason=pending.get("reason"), from_queue_repro=True)
                 return pending.get("rule") or "owner-confirmed"
             rule = apply_rules(item, self.rules)
             if rule is None and pending and not self.rules:
