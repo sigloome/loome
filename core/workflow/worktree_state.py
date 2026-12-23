@@ -284,7 +284,7 @@ def _validate_worktree_git_shallow(wt: Path) -> str | None:
         return "git_symlink"
     if not gd.is_dir():
         return "head_unreadable"
-    for name in ("HEAD", "index", "commondir"):
+    for name in ("HEAD", "index", "config", "objects", "refs", "commondir"):
         if (gd / name).is_symlink():
             return "git_symlink"
     cm_file = gd / "commondir"
@@ -304,38 +304,6 @@ def _validate_worktree_git_shallow(wt: Path) -> str | None:
             if (cd / name).is_symlink():
                 return "git_symlink"
     return None
-
-
-def _dirty_files_from_status(
-    wt: Path, neutral: list[str], git_env: dict[str, str], *, timeout: float = 5,
-) -> tuple[list[str], str | None]:
-    """Compute dirty paths via neutralized `git status --porcelain=v1 -z -uall`."""
-    proc = _run_git_bytes(
-        wt, [*neutral, "-c", "status.renames=false"], git_env,
-        "status", "--porcelain=v1", "-z", "-uall", timeout=timeout,
-    )
-    if proc is None or proc.returncode != 0:
-        return [], "status_failed"
-    dirty: set[str] = set()
-    tokens = proc.stdout.split(b"\0")
-    i = 0
-    while i < len(tokens):
-        rec = tokens[i]
-        i += 1
-        if not rec:
-            continue
-        if len(rec) < 4:
-            continue
-        xy = rec[:2].decode("utf-8", "replace")
-        rel = rec[3:].decode("utf-8", "surrogateescape").rstrip("/")
-        if xy[0] in ("R", "C") and i < len(tokens):
-            i += 1
-        if not rel:
-            continue
-        if xy == "??" and rel in _TRANSIENT_RESULT_FILES:
-            continue
-        dirty.add(rel)
-    return sorted(dirty), None
 
 
 def _dirty_digest(
@@ -419,7 +387,7 @@ def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
     br = _run_git_bytes(wt, neutral, git_env, "symbolic-ref", "--short", "-q", "HEAD", timeout=5)
     branch = br.stdout.decode("utf-8", "replace").strip() if br and br.returncode == 0 else None
     branch = branch or None
-    dirty_files, dirty_err = _dirty_files_from_status(wt, neutral, git_env, timeout=5)
+    dirty_files, dirty_err = _inspect_dirty_files(wt, head_sha, neutral, git_env, timeout=5)
     if dirty_err is not None:
         return {"repo": repo_path, "worktree": str(wt), "branch": branch, "head_sha": head_sha,
                 "dirty_files": [], "diff_stat_sha": None, "error": dirty_err}

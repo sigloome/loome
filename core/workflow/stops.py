@@ -52,7 +52,7 @@ CAUSES = ("continue", "adopt_recommendation", "idle")  # the avoidable causes; e
 ISSUE_STATUSES = ("draft", "ready", "done")
 HANDOFF_STAGES = ("delegated", "pending_dispatch")
 HANDOFF_SILENT_S = 2 * 3600  # no report for this long after a handoff: the owner must check the worker
-WORK_STAGES = ("working", *HANDOFF_STAGES, "failed", "fixed", "passed", "blocked", "checkpointed", "stalled", "done")
+WORK_STAGES = ("working", *HANDOFF_STAGES, "failed", "fixed", "passed", "blocked", "done")
 BOUNCE_TTL_S = 6 * 3600  # a bounce mark older than this belongs to a turn that never ended
 MAX_RECORDS_BYTES = 8 * 1024 * 1024
 CHECKPOINTS_DIR = "checkpoints"
@@ -519,6 +519,11 @@ def progress(issues, ref, record_id, session, args):
     queued_ref = getattr(args, "queued_ref", None)
     if stage not in HANDOFF_STAGES and any(v is not None for v in (handle, retry_condition, queued_ref)):
         raise StopsError("--handle, --retry-condition, and --queued-ref require --stage delegated or pending_dispatch", "usage")
+    for label_name, val, limit in (("handle", handle, 200), ("retry_condition", retry_condition, 300),
+                                   ("queued_ref", queued_ref, 120)):
+        if val is not None:
+            if not isinstance(val, str) or not val.strip() or len(val.strip()) > limit:
+                raise StopsError(f"--{label_name.replace('_', '-')} must be 1-{limit} characters", "usage")
     issue = _issue(issues, ref)
     work = issue.get("work")
     if not work or work["id"] != record_id or issue["paused"]:
@@ -555,17 +560,11 @@ def progress(issues, ref, record_id, session, args):
         if pending or unmet(issue) or (work["role"] != "report" and not tested):
             raise StopsError("finish repairs, retest the same cases and verify all criteria before completion")
         issue["status"] = "done"
-    handle = getattr(args, "handle", None)
-    retry_condition = getattr(args, "retry_condition", None)
-    queued_ref = getattr(args, "queued_ref", None)
-    for label_name, val, limit in (("handle", handle, 200), ("retry_condition", retry_condition, 300),
-                                   ("queued_ref", queued_ref, 120)):
-        if val is not None:
-            if not isinstance(val, str) or not val.strip() or len(val.strip()) > limit:
-                raise StopsError(f"--{label_name.replace('_', '-')} must be 1-{limit} characters", "usage")
     work.update(stage=stage, gate=args.gate)
     if owner:  # a worker's report changes the stage, not who holds the work
         work.pop("handed_off", None)
+        for key in ("handle", "retry_condition", "queued_ref", "structured_handoff"):
+            work.pop(key, None)
         if stage in HANDOFF_STAGES:
             work["handed_off"] = True
             if handle is not None:
@@ -576,9 +575,6 @@ def progress(issues, ref, record_id, session, args):
                 work["queued_ref"] = queued_ref.strip()
             if handle is not None or retry_condition is not None or queued_ref is not None:
                 work["structured_handoff"] = True
-        elif stage in ("working", "fixed", "passed", "done"):
-            for key in ("handle", "retry_condition", "queued_ref", "structured_handoff"):
-                work.pop(key, None)
     work["evidence"].setdefault(case, {})[stage] = proof
     issue["updated_at"] = now_iso()
     return {"ref": ref, "stage": stage, "pending": pending, "remaining": [c["id"] for c in unmet(issue)],
@@ -1383,9 +1379,10 @@ def stall_path(sr: Path | str, ref: str) -> Path:
     return stalls_dir(sr) / f"{safe_checkpoint_ref(ref)}.json"
 
 
-def _rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> None:
+def rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> None:
     """Rename checkpoint and stall files cleanly when an issue ref is renumbered via `move_work`."""
     sr_path = Path(sr)
+    safe_new = safe_checkpoint_ref(ref)
     old_cp = checkpoint_path(sr, previous)
     new_cp = checkpoint_path(sr, ref)
     if old_cp != new_cp and old_cp.exists() and not old_cp.is_symlink():
@@ -1404,12 +1401,16 @@ def _rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> Non
         st = _read_private_json(old_st, {}, stop_at=sr_path, fail_open=True)
         if isinstance(st, dict) and st:
             st["ref"] = ref
+            st["checkpoint"] = f"checkpoints/{safe_new}.json"
             st["updated_at"] = now_iso()
             _write_private(new_st, json.dumps(st, ensure_ascii=False, indent=2) + "\n", stop_at=sr_path)
             try:
                 old_st.unlink()
             except OSError:
                 pass
+
+
+_rename_checkpoint_and_stall = rename_checkpoint_and_stall
 
 
 def _redact_text(value: Any, limit: int = 1000) -> str:
@@ -1744,23 +1745,52 @@ def _resolve_norm_path(value: Any) -> Path | None:
         return None
 
 
+def _is_open_cp(cp: dict | None) -> bool:
+    return bool(cp) and (
+        cp.get("state") in OPEN_CHECKPOINT_STATES
+        or (cp.get("incomplete") is True and cp.get("state") != "resolved")
+    )
+
+
 def find_open_checkpoint(sr: Path | str, *, ref: str | None = None, session: str | None = None,
-                         cwd: str | None = None) -> dict | None:
-    """Find an open checkpoint (`active`, `stalled`, `replanning`, `escalated_hitl`, or `incomplete`)."""
+                         cwd: str | None = None, previous_refs: Any = None) -> dict | None:
+    """Find an open checkpoint (`active`, `stalled`, `replanning`, `escalated_hitl`, or `incomplete`).
+
+    When `ref` is given, strictly scope to `ref`, its `previous_refs`, and `session-<session>` (never
+    scan unrelated issues by `cwd`). When `ref` is None, match `cp["session"] == session` across all
+    open checkpoints before falling back to `cwd`.
+    """
     candidates: list[str] = []
     if ref:
         candidates.append(ref)
+        prevs = list(previous_refs) if previous_refs is not None else []
+        if not prevs:
+            try:
+                iss = load_issues(sr).get(ref) or {}
+                prevs = list((iss.get("work") or {}).get("previous_refs") or [])
+            except StopsError:
+                prevs = []
+        for prev in prevs:
+            if isinstance(prev, str) and prev and prev not in candidates:
+                candidates.append(prev)
     if session and safe_session(session):
-        candidates.append(f"session-{session}")
+        sess_ref = f"session-{session}"
+        if sess_ref not in candidates:
+            candidates.append(sess_ref)
     for cand in candidates:
         cp = read_checkpoint(sr, cand, fail_open=True)
-        if cp and (cp.get("state") in OPEN_CHECKPOINT_STATES or (cp.get("incomplete") is True and cp.get("state") != "resolved")):
+        if _is_open_cp(cp):
             return cp
+    if ref:
+        return None
+    open_cps = list_checkpoints(sr, states=OPEN_CHECKPOINT_STATES)
+    if session:
+        for cp in open_cps:
+            if cp.get("session") == session:
+                return cp
     cwd_path = _resolve_norm_path(cwd)
     cwd_place_root = _resolve_norm_path(git_place(cwd).get("root")) if cwd else None
-    for cp in list_checkpoints(sr, states=OPEN_CHECKPOINT_STATES):
-        if session and cp.get("session") == session:
-            return cp
+    for cp in open_cps:
         g = cp.get("git") if isinstance(cp.get("git"), dict) else {}
         wt_raw = g.get("worktree") or g.get("repo")
         wt_path = _resolve_norm_path(wt_raw)
@@ -1774,6 +1804,10 @@ def find_open_checkpoint(sr: Path | str, *, ref: str | None = None, session: str
     return None
 
 
+def _collapse_ws(value: Any) -> str:
+    return " ".join(str(value or "").split())
+
+
 def format_checkpoint_banner(sr: Path | str, cp: dict, *, one_line: bool = False) -> str:
     """Compact recovery banner (<=3 lines, ~300 chars) or single-line pointer for prompt submit."""
     path = checkpoint_path(sr, cp["ref"])
@@ -1781,17 +1815,18 @@ def format_checkpoint_banner(sr: Path | str, cp: dict, *, one_line: bool = False
         disp = "~/" + str(path.relative_to(Path.home()))
     except ValueError:
         disp = str(path)
-    state = str(cp.get("state") or "active")
+    state = _collapse_ws(cp.get("state") or "active")
     rem_items = [r for r in (cp.get("remaining") or []) if isinstance(r, dict)]
-    rem_text = ", ".join(f"{r.get('id', '?')}: {str(r.get('action') or '')[:40]}" for r in rem_items[:2])
+    rem_text = ", ".join(f"{_collapse_ws(r.get('id', '?'))}: {_collapse_ws(r.get('action'))[:40]}"
+                         for r in rem_items[:2])
     pa = (cp.get("diagnosis") or {}).get("plan_adjustment") if isinstance(cp.get("diagnosis"), dict) else None
-    plan_text = str(pa.get("new_approach") or "").strip() if isinstance(pa, dict) else ""
-    next_text = str(cp.get("next_command_or_prompt") or "").strip()
+    plan_text = _collapse_ws(pa.get("new_approach")) if isinstance(pa, dict) else ""
+    next_text = _collapse_ws(cp.get("next_command_or_prompt"))
     if one_line:
-        tail = plan_text or rem_text or next_text or str(cp.get("summary") or "")
+        tail = plan_text or rem_text or next_text or _collapse_ws(cp.get("summary"))
         line = f"loome checkpoint ({state}) at {disp}" + (f" — {tail}" if tail else "")
         return line[:240]
-    lines = [f"loome checkpoint ({state}): {disp} [ref={cp['ref']}]"]
+    lines = [f"loome checkpoint ({state}): {disp} [ref={_collapse_ws(cp['ref'])}]"]
     if plan_text:
         second = f"Plan: {plan_text[:95]}" + (f" | Remaining: {rem_text[:60]}" if rem_text else "")
         lines.append(second[:140])
@@ -1948,7 +1983,7 @@ def begin_prompt(sr, session, turn_id, *, start_git_state: dict | None = None):
             "checkpoint_requested": False,
             "edited_files": [],
         }
-        if prior.get("checkpoint_banner_shown") and not prior.get("turn_id") and "awaiting_work" not in prior:
+        if prior.get("session_start_banner_shown"):
             entry["checkpoint_banner_shown"] = True
         if isinstance(start_git_state, dict) and not start_git_state.get("error"):
             if start_git_state.get("head_sha"):
@@ -1969,13 +2004,15 @@ def checkpoint_banner_shown(sr: Path | str, session: str) -> bool:
     return bool(_turns(sr).get(session, {}).get("checkpoint_banner_shown"))
 
 
-def mark_checkpoint_banner_shown(sr: Path | str, session: str) -> None:
+def mark_checkpoint_banner_shown(sr: Path | str, session: str, *, from_session_start: bool = False) -> None:
     if not safe_session(session):
         return
     with _Lock(sr):
         turns = _turns(sr)
         turn = dict(turns.get(session, {}))
         turn["checkpoint_banner_shown"] = True
+        if from_session_start:
+            turn["session_start_banner_shown"] = True
         turn.setdefault("at", now_iso())
         turns[session] = turn
         _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns), stop_at=Path(sr))
@@ -2144,7 +2181,7 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
                     pcfg=pcfg,
                 )
                 if ev["exhausted"]:
-                    record.update(decision="pass", would="pass", guard=ev["stall_reason"])
+                    record.update(decision="pass", would="escalate", guard=ev["stall_reason"])
                     detail.update(
                         exhausted=True,
                         escalate_now=True,

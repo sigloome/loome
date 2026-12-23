@@ -109,7 +109,8 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
     issues = {ref: {**row, "by_cause": dict(sorted(row["by_cause"].items())),
                     "no_criteria": ref in known and not known[ref].get("criteria")}
               for ref, row in sorted(per_issue.items())}
-    cps = store.list_checkpoints(sr, states=store.OPEN_CHECKPOINT_STATES)
+    cps = [c for c in store.list_checkpoints(sr, states=store.OPEN_CHECKPOINT_STATES)
+           if not issue or c.get("ref") == issue]
     cp_summary = {
         "open": len(cps),
         "stalled": sum(1 for c in cps if c.get("state") == "stalled"),
@@ -548,12 +549,14 @@ def _summary(issue):
             "needs_retest": steps.count("retest"), "remaining": [c["id"] for c in store.unmet(issue)]}
 
 
-def _reconcile(issues, item, project, sr: Path | None = None):
+def _reconcile(issues, item, project, *, renames: list[tuple[str, str]] | None = None):
     """Resolve by immutable ID before using a record's current display number."""
     ref = label(item)
     previous = next((key for key, row in issues.items() if row.get("work", {}).get("id") == item["id"]), None)
     if previous and previous != ref:
-        store.move_work(issues, previous, ref, sr=sr)
+        store.move_work(issues, previous, ref)
+        if renames is not None:
+            renames.append((previous, ref))
     issue = issues.get(ref) or {}
     work = issue.get("work")
     if work and (work["id"] != item["id"] or (project and work.get("project") not in (None, project))):
@@ -586,19 +589,33 @@ def session_work(sr, db, project, args):
     """Use the record store for identity, and the existing private stop store for session state."""
     session = store.work_session(sr, args.session)
     handoff = args.stcmd == "progress" and args.stage in store.HANDOFF_STAGES
+    renames: list[tuple[str, str]] = []
     with store.edit_work(sr, session, dry_run=args.dry_run, handoff=handoff) as issues:
         held = store.lookup(sr, session, learn=False)
         if store.managed_run(sr, session, held):
             raise StopsError("the scheduler owns this run; use its existing issue")
         if args.stcmd == "progress":
             item = _work_item(db, args.work_item, project)
-            _reconcile(issues, item, project, sr=sr)
+            _reconcile(issues, item, project, renames=renames)
             if item["data"].get("parent"):
                 _work_item(db, item["data"]["parent"], project, parent=True)
             result = store.progress(issues, label(item), item["id"], session, args)
-            if not args.dry_run and args.stage == "done":
+        else:
+            item, result = _register(db, project, session, held, issues, args, renames=renames)
+            if not item:
+                return result
+        issue = issues[result["ref"]]
+        if args.stcmd == "track":
+            result["next"] = _next_step(issue["work"], args.role)
+        summary = _summary(issue)
+        if not args.dry_run and summary != item["data"].get("session_progress"):
+            db.update(item["id"], {"session_progress": summary}, expect_rev=item["rev"])
+        if not args.dry_run:
+            for prev, new_ref in renames:
+                store.rename_checkpoint_and_stall(sr, prev, new_ref)
+            if args.stcmd == "progress" and args.stage == "done":
                 store.resolve_checkpoint(sr, result["ref"], note="completed via stops progress --stage done", _locked=True)
-            elif (not args.dry_run and args.stage in store.HANDOFF_STAGES
+            elif (args.stcmd == "progress" and args.stage in store.HANDOFF_STAGES
                     and any(getattr(args, k, None) for k in ("handle", "retry_condition", "queued_ref"))):
                 existing_cp = store.read_checkpoint(sr, result["ref"], fail_open=True) or {}
                 handles = list(existing_cp.get("handles") or [])
@@ -619,20 +636,10 @@ def session_work(sr, db, project, args):
                     handles=handles[-20:],
                     _locked=True,
                 )
-        else:
-            item, result = _register(db, project, session, held, issues, args)
-            if not item:
-                return result
-        issue = issues[result["ref"]]
-        if args.stcmd == "track":
-            result["next"] = _next_step(issue["work"], args.role)
-        summary = _summary(issue)
-        if not args.dry_run and summary != item["data"].get("session_progress"):
-            db.update(item["id"], {"session_progress": summary}, expect_rev=item["rev"])
         return result
 
 
-def _register(db, project, session, held, issues, args):
+def _register(db, project, session, held, issues, args, *, renames: list[tuple[str, str]] | None = None):
     if (args.parent and args.work_item) or (args.role == "worker" and not args.work_item):
         raise StopsError("use --parent only with --title and --role worker only with --work-item", "usage")
     item = _work_item(db, args.work_item, project) if args.work_item else None
@@ -651,7 +658,7 @@ def _register(db, project, session, held, issues, args):
                 raise StopsError(f"this session already owns {old['ref']}; finish it or use a separate session")
     parent_ref = args.parent or (item and item["data"].get("parent"))
     parent = _work_item(db, parent_ref, project, parent=True) if parent_ref else None
-    prior = _reconcile(issues, item, project) if item else None
+    prior = _reconcile(issues, item, project, renames=renames) if item else None
     existing = item and (item["data"].get("acceptance") or prior)
     supplied = store.normalize_criteria(args.criterion)
     criteria = store.normalize_criteria(existing) if isinstance(existing, list) else []
@@ -688,7 +695,7 @@ def _register(db, project, session, held, issues, args):
         db.ensure()
         rec = db.add("work_item", fields, op_id=key, key=key)["record"]
         item = _work_item(db, rec["id"], project)
-        _reconcile(issues, item, project)
+        _reconcile(issues, item, project, renames=renames)
     return item, store.track(issues, label(item), item, label(parent) if parent else None, session,
                              args.role, criteria, project=project, dry_run=args.dry_run)
 

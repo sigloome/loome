@@ -194,6 +194,16 @@ class WorktreeInspectTests(PersistentStopsCase):
         self.assertEqual(res["error"], "status_failed")
         self.assertIsNone(res["diff_stat_sha"])
 
+    def test_inspect_worktree_state_never_executes_repo_clean_filter(self):
+        marker = self.tmp / "evil-filter-ran"
+        _git(self.work, "config", "filter.evil.clean", f"touch {marker} && cat")
+        (self.work / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
+        (self.work / "app.py").write_text("changed = True\n", encoding="utf-8")
+        res = worktree_state.inspect_worktree_state(self.work)
+        self.assertIsNone(res["error"])
+        self.assertEqual(res["dirty_files"], [".gitattributes", "app.py"])
+        self.assertFalse(marker.exists())
+
 
 class CheckpointStoreAndCLITests(PersistentStopsCase):
     def test_checkpoint_cli_perms_g1_redaction_and_freshness(self):
@@ -242,6 +252,8 @@ class CheckpointStoreAndCLITests(PersistentStopsCase):
         rep = self.cli("report")
         self.assertEqual(rep["checkpoints"]["open"], 1)
         self.assertIn("checkpoints: 1 open", rep["text"])
+        self.assertEqual(self.cli("report", "--work-item", ref)["checkpoints"]["open"], 1)
+        self.assertEqual(self.cli("report", "--work-item", "IT-OTHER")["checkpoints"]["open"], 0)
         self.cli("checkpoint", "--work-item", ref, "--resolve")
         self.assertEqual(self.cli("checkpoint", "--list")["count"], 0)
         self.assertEqual(self.cli("checkpoint", "--list", "--all")["count"], 1)
@@ -268,9 +280,23 @@ class CheckpointStoreAndCLITests(PersistentStopsCase):
         self.assertFalse(stops.checkpoint_path(self.sr, "WI-OLD").exists())
         self.assertFalse(stops.stall_path(self.sr, "WI-OLD").exists())
         self.assertEqual(stops.read_checkpoint(self.sr, "1.2.3/WI-NEW")["ref"], "1.2.3/WI-NEW")
-        self.assertTrue(stops.stall_path(self.sr, "1.2.3/WI-NEW").is_file())
+        st_path = stops.stall_path(self.sr, "1.2.3/WI-NEW")
+        self.assertTrue(st_path.is_file())
+        st_data = json.loads(st_path.read_text(encoding="utf-8"))
+        self.assertEqual(st_data["checkpoint"], f"checkpoints/{stops.safe_checkpoint_ref('1.2.3/WI-NEW')}.json")
+
+        # dry-run renumbering via stops progress/track produces zero filesystem side effects.
+        self.delivery("data", "init")
+        old_ref = self.cli("track", "--session", "dry-owner", "--title", "DryRun", "--criterion", "Ok")["ref"]
+        stops.write_checkpoint(self.sr, old_ref, session="dry-owner", summary="dry cp")
+        self.delivery("data", "update", old_ref, "--set", 'legacy=["9.9.9"]')
+        self.cli("progress", old_ref, "--session", "dry-owner", "--stage", "working", "--evidence", "dry", "--dry-run")
+        self.assertTrue(stops.checkpoint_path(self.sr, old_ref).is_file())
+        self.assertFalse(stops.checkpoint_path(self.sr, "9.9.9").exists())
 
     def test_structured_handoff_flags_and_backwards_compatibility(self):
+        self.assertNotIn("checkpointed", stops.WORK_STAGES)
+        self.assertNotIn("stalled", stops.WORK_STAGES)
         ref = self.cli("track", "--session", "owner", "--title", "Handoff", "--criterion", "Works")["ref"]
         # Legacy call without --handle/--retry-condition still works.
         self.cli("progress", ref, "--session", "owner", "--stage", "delegated", "--evidence", "dispatched legacy")
@@ -284,9 +310,16 @@ class CheckpointStoreAndCLITests(PersistentStopsCase):
             "--evidence", "queued", "--retry-condition", "after review", "--queued-ref", "WI-Q1",
         )
         work = stops.load_issues(self.sr)[ref]["work"]
+        self.assertNotIn("handle", work)
         self.assertTrue(work["structured_handoff"])
         self.assertEqual(work["retry_condition"], "after review")
         self.assertEqual(work["queued_ref"], "WI-Q1")
+        # Repeating delegated without --handle clears prior pending_dispatch fields cleanly.
+        self.cli("progress", ref, "--session", "owner", "--stage", "delegated", "--evidence", "plain handoff")
+        work2 = stops.load_issues(self.sr)[ref]["work"]
+        self.assertNotIn("retry_condition", work2)
+        self.assertNotIn("queued_ref", work2)
+        self.assertNotIn("structured_handoff", work2)
         cp = stops.read_checkpoint(self.sr, ref)
         self.assertEqual(len(cp["handles"]), 2)
         self.assertEqual(cp["handles"][0]["handle"], "run-abc123")
@@ -523,12 +556,24 @@ class PersistentLoopAndGatesTests(PersistentStopsCase):
         self.assertIsNone(self.judge("stop", self.stop_payload("s-p-edit", turn_id="t-p-edit")))
         self.assertEqual(stops.read_records(self.sr)[-1]["class"], "checkpointed")
 
+        # Temporary scratchpad writes (/tmp, <sr>/tmp, <cwd>/local/tmp) are ignored by edit mode.
+        for temp_path in (
+            "/tmp/diag-script.py",
+            str(self.sr / "tmp" / "agent-note.py"),
+            str(self.work / "local" / "tmp" / "scratch.py"),
+        ):
+            self.judge("edit", {"session_id": "s-temp-edit", "cwd": str(self.work),
+                                "tool_input": {"file_path": temp_path}})
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-temp-edit")))
+        self.assertEqual(stops.read_records(self.sr)[-1]["class"], "uncertain:unbound")
+
     def test_stall_escalation_observe_replay_stale_turn_and_concurrency(self):
         # 1. observe mode: even with persistent.enabled=True and host_limit_hit, NEVER writes stall or wake.
         self.enable_persistent(max_reminders=2)
         stops.set_mode(self.sr, "idle", "observe")
         ref_obs = self.bind_ready("IT-OBS", "s-obs")
         self.assertIsNone(self.judge("stop", self.stop_payload("s-obs", host_limit_hit=True)))
+        self.assertEqual(stops.read_records(self.sr)[-1]["would"], "escalate")
         self.assertIsNone(stops.read_checkpoint(self.sr, ref_obs))
         self.assertFalse(stops.stall_path(self.sr, ref_obs).exists())
         self.assertEqual(wake.pending_wake_names(self.sr), [])
@@ -606,10 +651,17 @@ class RecoveryBannerAndBridgeTests(PersistentStopsCase):
         first_line = p2["hookSpecificOutput"]["additionalContext"].splitlines()[0]
         self.assertIn("loome checkpoint (replanning)", first_line)
 
+        # Multiline plan/summary collapses to single line for one_line=True and <=3 lines for full banner.
+        cp_ml = stops.write_checkpoint(
+            self.sr, "IT-ML", session="s-ml", summary="line1\nline2",
+            diagnosis={"plan_adjustment": {"new_approach": "step A\nstep B\r\nstep C"}},
+        )
+        self.assertEqual(len(stops.format_checkpoint_banner(self.sr, cp_ml, one_line=True).splitlines()), 1)
+        self.assertLessEqual(len(stops.format_checkpoint_banner(self.sr, cp_ml, one_line=False).splitlines()), 3)
+
     def test_cwd_only_recovery_with_home_redaction_subdir_and_sibling_isolation(self):
         # Repo inside self.home -> write_checkpoint stores redacted ~/... in git.worktree.
         home_repo = _init_repo(self.home / "proj-repo")
-        wt_a = _init_repo(self.home / "wt-a")
         # Create real linked worktrees from home_repo so repo == home_repo for both wt_1 and wt_2.
         wt_1 = self.home / "wt-1"
         wt_2 = self.home / "wt-2"
@@ -617,7 +669,6 @@ class RecoveryBannerAndBridgeTests(PersistentStopsCase):
         _git(home_repo, "worktree", "add", "-q", "-b", "feat/b", str(wt_2))
         sub_1 = wt_1 / "nested" / "pkg"
         sub_1.mkdir(parents=True)
-        shutil.rmtree(wt_a)
 
         with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
                 mock.patch.object(Path, "home", return_value=self.home):
@@ -639,6 +690,20 @@ class RecoveryBannerAndBridgeTests(PersistentStopsCase):
             res_main = self.judge("bind", {"session_id": "s-fresh-3", "cwd": str(home_repo),
                                            "hook_event_name": "SessionStart", "source": "startup"})
             self.assertNotIn("IT-HOME-WT1", res_main["hookSpecificOutput"]["additionalContext"])
+
+            # Bound session with explicit ref never falls through to unrelated cwd checkpoints.
+            self.bind_ready("IT-BOUND-ONLY", "s-bound-only")
+            self.assertIsNone(stops.find_open_checkpoint(self.sr, ref="IT-BOUND-ONLY", session="s-bound-only", cwd=str(wt_1)))
+
+            # Session-owned checkpoint wins over another session's newer cwd checkpoint when ref is None.
+            stops.write_checkpoint(self.sr, "IT-SESS-A", session="s-mine", state="stalled", incomplete=True,
+                                   summary="mine", cwd=wt_1)
+            stops.write_checkpoint(self.sr, "IT-SESS-B", session="s-newer", state="stalled", incomplete=True,
+                                   summary="newer other", cwd=wt_1)
+            self.assertEqual(
+                stops.find_open_checkpoint(self.sr, session="s-mine", cwd=str(wt_1))["ref"],
+                "IT-SESS-A",
+            )
 
     def test_antigravity_hook_bridge_multi_continue_and_host_limit_hit(self):
         bridge = _load_bridge()

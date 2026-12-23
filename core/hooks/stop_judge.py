@@ -13,13 +13,18 @@ Modes (argv[1]):
           context saying how its agent declares the issue (`stops bind <issue>`).
   prompt - user_prompt_submit hook: look for an issue key on the first prompt. Give the
           agent its own session ID and the registration rules on user turns. The scheduled
-          watchdog's prompt is blocked first when no bound session could be resumed.
+          watchdog's prompt is blocked first when no bound session could be resumed. Also
+          emits a concise checkpoint recovery pointer once per turn when needed.
+  edit   - post_tool_use hook (Write/Edit/MultiEdit): when optional `persistent.enabled` is
+          true in stop-control.json, records edited file paths per session for unbound-edit
+          detection (ignoring temporary scratchpad paths).
 
 Every stop becomes one line in `<state-root>/stops/records.jsonl` (private, no message text)
 with the class and what enforce mode would do. Each avoidable cause has a mode in
 `<state-root>/config/stop-control.json`: `observe` (default) only records; `enforce` bounces
-the stop once per turn (Stop: `decision: block`; PreToolUse: `permissionDecision: deny`).
-A hard gate, an unbound session and anything the rules cannot classify always pass.
+once per turn by default, or up to `max_reminders` when optional `persistent.enabled` is true
+(Stop: `decision: block`; PreToolUse: `permissionDecision: deny`).
+A hard gate, an unbound read-only session and anything the rules cannot classify always pass.
 
 No network, no model call, standard library only (one local `git rev-parse` through
 `session_rules`, to leave a repo install's sessions to that install's own hook; the watchdog
@@ -308,6 +313,43 @@ def _host_name(payload: dict) -> str:
     return _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown"
 
 
+def _is_temp_edit_path(path_str: str, cwd: str, sr: Path) -> bool:
+    """True when `path_str` targets a temporary scratchpad directory (excluded from unbound edit gating)."""
+    try:
+        raw = Path(path_str).expanduser()
+        target = (raw if raw.is_absolute() else Path(cwd) / raw).resolve()
+    except OSError:
+        return False
+    loome_temps = [Path(sr) / "tmp"]
+    if cwd:
+        loome_temps.append(Path(cwd) / "local" / "tmp")
+    for root in loome_temps:
+        try:
+            r = root.resolve()
+        except OSError:
+            continue
+        if target == r or target.is_relative_to(r):
+            return True
+    os_temps = [Path("/tmp"), Path("/private/tmp"), Path("/var/folders")]
+    tmpdir = os.environ.get("TMPDIR")
+    if tmpdir and tmpdir.strip():
+        os_temps.append(Path(tmpdir).expanduser())
+    os_resolved = []
+    for root in os_temps:
+        try:
+            os_resolved.append(root.resolve())
+        except OSError:
+            continue
+    if cwd:
+        try:
+            cwd_res = Path(cwd).resolve()
+            if cwd_res not in os_resolved and (target == cwd_res or target.is_relative_to(cwd_res)):
+                return False
+        except OSError:
+            pass
+    return any(target == r or target.is_relative_to(r) for r in os_resolved)
+
+
 def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
     """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
     if not isinstance(payload, dict):
@@ -331,7 +373,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
             return None
         session = _str(payload, "session_id", "sessionId") or "unknown"
         path = _edited_path(payload)
-        if path and stops.safe_session(session):
+        if path and not _is_temp_edit_path(path, cwd, sr) and stops.safe_session(session):
             stops.record_turn_edit(sr, session, path)
         return None
     if mode in ("bind", "prompt"):  # session start or a prompt: bind the session to its issue, judge nothing
@@ -373,7 +415,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
                 sr, ref=found["issue"]["ref"] if found else None, session=session, cwd=cwd
             )
             if cp is not None:
-                stops.mark_checkpoint_banner_shown(sr, session)
+                stops.mark_checkpoint_banner_shown(sr, session, from_session_start=True)
                 return {"hookSpecificOutput": {
                     "hookEventName": hook_event,
                     "additionalContext": stops.format_checkpoint_banner(sr, cp, one_line=False),
