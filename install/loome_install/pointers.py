@@ -688,26 +688,32 @@ def hook_selector(scope: Scope, trees: list[Path]):
 
 
 _SCRIPT_TOKEN = re.compile(r'([^\s"\';&|]+)')
-_EXT_HOOK_ARG = re.compile(r'\bext-hook\s+([^\s"\';&|]+)')
+_EXT_HOOK_ARG = re.compile(r'["\']?\s+ext-hook\s+([^\s"\';&|]+)')
 
 
 def _hook_identity(group: dict, pattern: re.Pattern) -> tuple[str, ...] | None:
     """Stable script-level identity of a loome hook group for matching edited commands."""
     ids = []
     for cmd in _commands(group):
-        m = pattern.search(cmd)
-        if not m:
+        first = None
+        ext_ident = None
+        for m in pattern.finditer(cmd):
+            rest = cmd[m.end():]
+            tok = _SCRIPT_TOKEN.match(rest)
+            if not tok:
+                continue
+            ident = tok.group(1)
+            if first is None:
+                first = ident
+            if ident == "install/loome.py":
+                ext = _EXT_HOOK_ARG.match(rest[tok.end():])
+                if ext:
+                    ext_ident = f"{ident}:ext-hook:{ext.group(1)}"
+                    break
+        chosen = ext_ident or first
+        if not chosen:
             return None
-        rest = cmd[m.end():]
-        tok = _SCRIPT_TOKEN.match(rest)
-        if not tok:
-            return None
-        ident = tok.group(1)
-        if ident == "install/loome.py":
-            ext = _EXT_HOOK_ARG.search(rest[tok.end():])
-            if ext:
-                ident = f"{ident}:ext-hook:{ext.group(1)}"
-        ids.append(ident)
+        ids.append(chosen)
     return tuple(ids) if ids else None
 
 
