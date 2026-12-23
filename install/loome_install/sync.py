@@ -268,6 +268,32 @@ def _record_count(text: str | None) -> int:
     return sum(1 for line in (text or "").splitlines() if line.startswith('{"') and '"type": "head"' in line)
 
 
+def _head_ids(text: str | None) -> list[str]:
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        if line.startswith('{"') and '"type": "head"' in line:
+            try:
+                item = json.loads(line)
+                if item.get("type") == "head" and isinstance(item.get("id"), str):
+                    out.append(item["id"])
+            except ValueError:
+                pass
+    return out
+
+
+def _all_promoted_to_shared(user: Scope, ids: list[str]) -> bool:
+    """True when every previously user-exported head ID still exists in the store as a shared work_item."""
+    if not ids:
+        return False
+    code, res = _store(user, "get", *ids, "--fields", "id,kind,visibility")
+    if code != 0 or not res.get("ok"):
+        return False
+    rows = res["data"] if isinstance(res.get("data"), list) else [res.get("data")]
+    return (len(rows) == len(ids)
+            and all(isinstance(r, dict) and r.get("kind") == "work_item" and r.get("visibility") == "shared"
+                    for r in rows))
+
+
 def is_project_repo(repo: Path) -> bool:
     """A config repo of the project kind: a committed .loome/config/ (or its config in the central
     place), no repo install of its own."""
@@ -679,10 +705,11 @@ def store_exists(user: Scope) -> bool:
 
 def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
                   export: bool = True, rel: str | None = None,
-                  pattern: str | None = None) -> tuple[bool, list[str], list[str]]:
-    """Merge the repo's records file into the store, then (export=True) write the store's part
-    back. Returns (file changed, info notes, errors). `rel` names another file for a project part
-    (the central repo's projects/<slug>/...) and `pattern` the merge driver's pattern for it."""
+                  pattern: str | None = None, merge: bool = True) -> tuple[bool, list[str], list[str]]:
+    """Merge the repo's records file into the store (merge=True), then (export=True) write the
+    store's part back. Returns (file changed, info notes, errors). `rel` names another file for a
+    project part (the central repo's projects/<slug>/...) and `pattern` the merge driver's pattern
+    for it."""
     rel = rel or (USER_RECORDS if part == "user" else PROJECT_RECORDS)
     path = repo / rel
     notes: list[str] = []
@@ -695,35 +722,37 @@ def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
         code, res = _store(user, "init")
         if code != 0:
             return False, notes, [f"cannot create the data store: {res.get('error')}"]
-    if path.is_file():
-        code, res = _store(user, "merge", str(path), *(["--include-private"] if part == "user" else []))
-        if code != 0 or not res.get("ok"):
-            return False, notes, [f"{path}: not merged ({(res.get('error') or {}).get('message')})"]
-        d = res["data"]
-        if d.get("added") or d.get("fast_forwarded"):
-            notes.append(f"{len(d.get('added', []))} record(s) added and "
-                         f"{len(d.get('fast_forwarded', []))} updated from {path}")
-        if d.get("conflicts"):
-            notes.append(f"{len(d['conflicts'])} record(s) changed on both sides: settle them with "
-                         "`loome data conflicts` and `loome data resolve`")
-    # The merge driver for this file, clone-local (store_merge.setup; tracked files untouched).
-    _store(user, "setup-merge", "--repo", str(repo), "--pattern", pattern or rel)
+    if merge:
+        if path.is_file():
+            code, res = _store(user, "merge", str(path), *(["--include-private"] if part == "user" else []))
+            if code != 0 or not res.get("ok"):
+                return False, notes, [f"{path}: not merged ({(res.get('error') or {}).get('message')})"]
+            d = res["data"]
+            if d.get("added") or d.get("fast_forwarded"):
+                notes.append(f"{len(d.get('added', []))} record(s) added and "
+                             f"{len(d.get('fast_forwarded', []))} updated from {path}")
+            if d.get("conflicts"):
+                notes.append(f"{len(d['conflicts'])} record(s) changed on both sides: settle them with "
+                             "`loome data conflicts` and `loome data resolve`")
+        # The merge driver for this file, clone-local (store_merge.setup; tracked files untouched).
+        _store(user, "setup-merge", "--repo", str(repo), "--pattern", pattern or rel)
     if not export:
         return False, notes, []
     slug = slug or project_slug(repo)
     flag = ["--user"] if part == "user" else ["--project", slug]
     before = path.read_text(encoding="utf-8") if path.is_file() else None
     if _record_count(before):
-        # Never empty a file that holds records: the store having none of this part means the
-        # slug or the store is wrong, not that the records are gone.
+        # Never empty a file that holds records unless (for --user) every prior record was
+        # promoted from private to shared in this store.
         p = subprocess.run([sys.executable, "-B", str(user.root / "core/store/loome_data.py"), "--db",
                             str(resolve_state_root(user)[0] / "data" / "loome.db"), "export", *flag,
                             "--stable"], capture_output=True, text=True, env=_clean_env(),
                            stdin=subprocess.DEVNULL)
         if p.returncode == 0 and not _record_count(p.stdout):
-            return False, notes, [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
-                                  "records, so the file was left as it is (check delivery.project in "
-                                  ".loome/config/project.json)"]
+            if not (part == "user" and _all_promoted_to_shared(user, _head_ids(before))):
+                return False, notes, [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
+                                      "records, so the file was left as it is (check delivery.project in "
+                                      ".loome/config/project.json)"]
     code, res = _store(user, "export", *flag, "--stable", "--out", str(path))
     if code != 0 or not res.get("ok"):
         return False, notes, [f"{path}: not exported ({(res.get('error') or {}).get('message')})"]
@@ -731,10 +760,10 @@ def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
 
 
 def records(user: Scope, repo: Path, part: str, slug: str | None = None,
-            export: bool = True) -> tuple[bool, list[str]]:
+            export: bool = True, merge: bool = True) -> tuple[bool, list[str]]:
     """Merge the repo's records file into the store, then (export=True) write the store's part
     back. Returns (file changed, notes)."""
-    changed, notes, errors = _records_core(user, repo, part, slug=slug, export=export)
+    changed, notes, errors = _records_core(user, repo, part, slug=slug, export=export, merge=merge)
     return changed, notes + errors
 
 
@@ -766,26 +795,47 @@ def central_slugs(user: Scope, central: Path) -> tuple[list[str], list[str]]:
     return [s for s in safe if s not in clash], errors
 
 
-def _central_core(user: Scope, central: Path, export: bool = True) -> tuple[bool, list[str], list[str]]:
-    """records core for every project slug of the central repo: merge each projects/<slug>/
-    records file into the store, then (export=True) write the slug's part back."""
+def _central_merge_only(user: Scope, central: Path) -> tuple[bool, list[str], list[str]]:
+    """Merge every safe project slug of the central repo into the store without exporting.
+
+    Returns (merge_failed, notes, errors). `errors` includes unsafe/case-clashing slug warnings
+    from `central_slugs`, while `merge_failed` is True only when merging a slug file failed.
+    """
     slugs, errors = central_slugs(user, central)
-    changed, notes = False, []
-    # Every file is merged before any slug is exported: a record naming several projects must
-    # reach each export complete.
+    notes: list[str] = []
     merge_failed = False
     for slug in slugs:
         _ch, n, e = _records_core(user, central, "project", slug=slug, export=False,
-                                  rel=central_rel(slug), pattern=CENTRAL_PATTERN)
+                                  rel=central_rel(slug), pattern=CENTRAL_PATTERN, merge=True)
         notes += [f"{slug}: {x}" for x in n]
         errors += e
         merge_failed |= bool(e)
+    return merge_failed, notes, errors
+
+
+def _central_export_only(user: Scope, central: Path) -> tuple[bool, list[str], list[str]]:
+    """Export every safe project slug of the central repo from the store."""
+    slugs, _slug_errors = central_slugs(user, central)
+    changed, errors = False, []
+    for slug in slugs:
+        ch, _n, e = _records_core(user, central, "project", slug=slug, export=True,
+                                  rel=central_rel(slug), pattern=CENTRAL_PATTERN, merge=False)
+        changed |= ch
+        errors += e
+    return changed, [], errors
+
+
+def _central_core(user: Scope, central: Path, export: bool = True,
+                  merge: bool = True) -> tuple[bool, list[str], list[str]]:
+    """records core for every project slug of the central repo: merge each projects/<slug>/
+    records file into the store (merge=True), then (export=True) write the slug's part back."""
+    changed, notes, errors = False, [], []
+    merge_failed = False
+    if merge:
+        merge_failed, notes, errors = _central_merge_only(user, central)
     if export and not merge_failed:
-        for slug in slugs:
-            ch, _n, e = _records_core(user, central, "project", slug=slug, export=True,
-                                      rel=central_rel(slug), pattern=CENTRAL_PATTERN)
-            changed |= ch
-            errors += e
+        changed, _en, exp_errors = _central_export_only(user, central)
+        errors += exp_errors
     return changed, notes, errors
 
 
@@ -1788,9 +1838,8 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         if not problems:
             write_records_sync_state(user, last_error=None, **fields)
 
-    def one(repo: Path, label: str, pattern: str, core, files, conflicts, kw=None) -> None:
-        """One repo's records-only pass: pull, merge and export, commit, push. `core(export)` is
-        the repo's merge-and-export, `files()` the records files it commits."""
+    def pull_and_merge(repo: Path, label: str, pattern: str, core, conflicts, kw=None) -> bool:
+        """Phase A of one repo's records-only pass: setup-merge, pull, and merge into store."""
         has_up = bool(upstream(repo))
         do_pull = pull_only or not no_push
 
@@ -1802,7 +1851,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                 msg = f"{repo}: cannot register merge driver ({(sm_res.get('error') or {}).get('message')})"
                 problems.append(msg)
                 write_records_sync_state(user, last_error=msg)
-                return
+                return False
 
         pulled_ok = False
         if do_pull and has_up:
@@ -1810,16 +1859,43 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             if why:
                 problems.append(f"{repo}: {why}")
                 write_records_sync_state(user, last_error=why)
-                return
+                return False
             pulled_ok = True
 
         if _busy(repo):
             msg = f"{repo}: has a rebase or merge in progress; skipped"
             problems.append(msg)
             write_records_sync_state(user, last_error=msg)
-            return
+            return False
 
-        changed, rec_notes, rec_errors = core(not pull_only)
+        _ch, rec_notes, rec_errors = core(merge=True, export=False)
+        notes.extend(rec_notes)
+        for note in rec_notes:
+            say(f"records {note}")
+        if rec_errors:
+            problems.extend(rec_errors)
+            write_records_sync_state(user, last_error="; ".join(rec_errors))
+            return False
+
+        if pulled_ok:
+            res["pulled"] = True
+            ok_state(last_pull_at=time.time())
+
+        if pull_only:
+            n_conflicts = conflicts()
+            if store_exists(user):
+                code, c_res = _store(user, "conflicts")
+                if code == 0 and c_res.get("ok") and isinstance(c_res.get("data"), list):
+                    n_conflicts = max(n_conflicts, len(c_res["data"]))
+            res["conflicts"] += n_conflicts
+            if n_conflicts:
+                needs.append(f"{repo}: {n_conflicts} record(s) have unresolved merge conflicts; "
+                             "settle them with `loome data conflicts` and `loome data resolve`")
+        return True
+
+    def export_and_push(repo: Path, label: str, core, files, conflicts, kw=None) -> None:
+        """Phase B of one repo's records-only pass: export, commit, and push."""
+        changed, rec_notes, rec_errors = core(merge=False, export=True)
         notes.extend(rec_notes)
         res["changed"] = res["changed"] or changed
         for note in rec_notes:
@@ -1831,22 +1907,11 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             write_records_sync_state(user, last_error="; ".join(rec_errors))
             return
 
-        if pulled_ok:
-            res["pulled"] = True
-            ok_state(last_pull_at=time.time())
-
         n_conflicts = conflicts()
-        if pull_only and store_exists(user):
-            code, c_res = _store(user, "conflicts")
-            if code == 0 and c_res.get("ok") and isinstance(c_res.get("data"), list):
-                n_conflicts = max(n_conflicts, len(c_res["data"]))
         res["conflicts"] += n_conflicts
         if n_conflicts:
             needs.append(f"{repo}: {n_conflicts} record(s) have unresolved merge conflicts; "
                          "settle them with `loome data conflicts` and `loome data resolve`")
-
-        if pull_only:
-            return
 
         ok_c, err = commit(repo, files(), "loome sync: records", describe=_records_message if kw else None)
         if err:
@@ -1867,7 +1932,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                     res["pushed"] = True
                     # If push() rebased onto new remote commits before succeeding, merge those into DB.
                     if git(repo, "rev-parse", "HEAD").stdout.strip() != head_before_push:
-                        _ch, extra_notes, extra_errors = core(False)
+                        _ch, extra_notes, extra_errors = core(merge=True, export=False)
                         notes.extend(extra_notes)
                         if extra_errors:
                             problems.extend(extra_errors)
@@ -1878,7 +1943,7 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
                 elif note.startswith("push to "):
                     if conflicts():
                         res["race_conflict"] = True
-                        _ch, c_notes, c_errors = core(True)
+                        _ch, c_notes, c_errors = core(merge=True, export=True)
                         notes.extend(c_notes)
                         problems.extend(c_errors)
                         res["conflicts"] += conflicts()
@@ -1899,29 +1964,37 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         if out is not None:
             mode = "pull-only" if pull_only else ("no push" if (no_push or not cfg["push"]) else "push")
             print(f"loome sync: records-only ({mode})", file=out)
+        # Merge every available repo into the local store before exporting any of them, so a
+        # work_item that flipped visibility (private <-> shared) on another machine converges
+        # cleanly without a spurious re-export to its old repo.
+        ready: list[tuple] = []
         if person is not None:
-            def _person_core(export: bool) -> tuple[bool, list[str], list[str]]:
-                ch, n, e = _records_core(user, person, "user", export=export)
-                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=export)
+            def _person_core(*, merge: bool = True, export: bool = True) -> tuple[bool, list[str], list[str]]:
+                ch, n, e = _records_core(user, person, "user", export=export, merge=merge)
+                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=export) if (merge or export) else (False, [], [])
                 return (ch or cb_ch), (n + cb_n), (e + cb_e)
 
             def _person_files() -> list[str]:
                 return [USER_RECORDS, *PERSON_CALLBACK_FILES]
 
-            one(person, USER_RECORDS, USER_RECORDS,
-                _person_core,
-                _person_files, lambda: _conflict_count(person / USER_RECORDS))
-            if restore_person and not pull_only and res["pulled"] and not problems and not needs:
-                ar = auto_restore_person(user.root, user, person, allow_dirty=False, out=out)
-                if ar["status"] == "restored":
-                    res["restored"] = True
-                notes.extend(ar["notes"])
-                needs.extend(ar["needs"])
+            p_conflicts = lambda: _conflict_count(person / USER_RECORDS)  # noqa: E731
+            if pull_and_merge(person, USER_RECORDS, USER_RECORDS, _person_core, p_conflicts):
+                ready.append(("person", person, USER_RECORDS, _person_core, _person_files, p_conflicts, None))
         if central is not None:
-            one(central, CENTRAL_PATTERN, CENTRAL_PATTERN,
-                lambda export: _central_core(user, central, export=export),
-                lambda: central_files(central), lambda: _central_conflicts(central),
-                kw={"central": True})
+            c_core = lambda *, merge=True, export=True: _central_core(user, central, export=export, merge=merge)  # noqa: E731
+            c_files = lambda: central_files(central)  # noqa: E731
+            c_conflicts = lambda: _central_conflicts(central)  # noqa: E731
+            if pull_and_merge(central, CENTRAL_PATTERN, CENTRAL_PATTERN, c_core, c_conflicts, kw={"central": True}):
+                ready.append(("central", central, CENTRAL_PATTERN, c_core, c_files, c_conflicts, {"central": True}))
+        if not pull_only:
+            for kind_tag, repo, label, core, files, conflicts, kw in ready:
+                export_and_push(repo, label, core, files, conflicts, kw=kw)
+                if kind_tag == "person" and restore_person and res["pulled"] and not problems and not needs:
+                    ar = auto_restore_person(user.root, user, person, allow_dirty=False, out=out)
+                    if ar["status"] == "restored":
+                        res["restored"] = True
+                    notes.extend(ar["notes"])
+                    needs.extend(ar["needs"])
 
     return finish()
 
@@ -2122,16 +2195,34 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
         if (r / PROJECT_RECORDS).is_file() and not hook:
             say(f"NOTE    {_superseded(r / PROJECT_RECORDS, central)}")
     conflicted_repos: set[Path] = set()
+    # Merge every target into the local store before exporting any target, so a work_item whose
+    # visibility flipped (private <-> shared) on another machine converges in one sync pass.
+    merge_failed: set[Path] = set()
     for r, part in targets:
         if r in blocked:
             continue
         if part == "central":
-            changed, notes, errors = _central_core(user, r)
+            failed, notes, errors = _central_merge_only(user, r)
+            if failed:
+                merge_failed.add(r)
+            for note in notes + errors:
+                say(f"records {note}")
+        else:
+            _ch, notes, errors = _records_core(user, r, part, export=False, merge=True)
+            if errors:
+                merge_failed.add(r)
+            for note in notes + errors:
+                say(f"records {note}")
+    for r, part in targets:
+        if r in blocked or r in merge_failed:
+            continue
+        if part == "central":
+            changed, notes, errors = _central_export_only(user, r)
             notes += errors
             n_conflicts = _central_conflicts(r)
             label = CENTRAL_PATTERN
         else:
-            changed, notes = records(user, r, part)
+            changed, notes = records(user, r, part, export=True, merge=False)
             label = USER_RECORDS if part == "user" else PROJECT_RECORDS
             n_conflicts = _conflict_count(r / label)
             if part == "user":

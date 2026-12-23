@@ -61,9 +61,9 @@ class SyncTestCase(InitTestCase):
     def records(self, path: Path) -> list[dict]:
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    def numbers(self, env: dict, kind: str, cwd: Path) -> list[str]:
+    def numbers(self, env: dict, kind: str, cwd: Path, *extra: str) -> list[str]:
         script = Path(env["HOME"]) / ".loome/core/store/loome_data.py"
-        p = sh(cwd, sys.executable, "-B", str(script), "q", "--kind", kind, "--brief", env=env)
+        p = sh(cwd, sys.executable, "-B", str(script), "q", "--kind", kind, *extra, "--brief", env=env)
         return sorted(str(r.get("number") or r.get("alias")) for r in json.loads(p.stdout)["data"])
 
     def first_machine(self):
@@ -80,13 +80,13 @@ class SyncTests(SyncTestCase):
     def test_init_puts_records_and_settings_into_both_repos(self):
         p = self.first_machine()
         self.assertIn("sync: records and settings are in the config repos", p.stdout)
-        # User data (the private intake) in the env repo, project data in the project repo.
+        # User data (the private work_item) in the env repo, shared project data in the project repo.
         user = self.records(self.env_repo / USER_RECORDS)
         project = self.records(self.target / PROJECT_RECORDS)
         self.assertEqual(user[0], {"type": "meta", "schema": 1})  # stable: no device, no time
         kinds = lambda lines: sorted({l["kind"] for l in lines if l["type"] == "head"})  # noqa: E731
-        self.assertEqual(kinds(user), ["intake"])
-        self.assertEqual(kinds(project), ["decision", "iteration"])
+        self.assertEqual(kinds(user), ["work_item"])
+        self.assertEqual(kinds(project), ["decision", "work_item"])
         for repo, rel in ((self.env_repo, USER_RECORDS), (self.target, PROJECT_RECORDS)):
             self.assertIn(rel, self.tracked(repo))
             self.assertEqual(self.g(repo, "status", "--porcelain").stdout, "")
@@ -112,7 +112,7 @@ class SyncTests(SyncTestCase):
         data = self.home / ".loome/core/store/loome_data.py"
         sh(self.target, sys.executable, "-B", str(data), "add", "decision", "--title", "new one",
            "--project", "team-x", env=self.env)
-        sh(self.target, sys.executable, "-B", str(data), "add", "intake", "--title", "a new request",
+        sh(self.target, sys.executable, "-B", str(data), "add", "work_item", "--title", "a new request",
            env=self.env)
         settings = json.loads(self.settings_file.read_text())
         settings["permissions"]["allow"].append("Bash(make lint *)")
@@ -153,7 +153,7 @@ class SyncTests(SyncTestCase):
                       json.dumps(json.loads(sh(target_b, sys.executable, "-B",
                                                str(home_b / ".loome/core/store/loome_data.py"),
                                                "q", "--kind", "decision", env=env_b).stdout)))
-        self.assertEqual(len(self.numbers(env_b, "intake", target_b)), 2)  # the user's own records
+        self.assertEqual(len(self.numbers(env_b, "work_item", target_b, "--visibility", "private")), 2)  # the user's own records
         b = json.loads((home_b / ".claude/settings.json").read_text())
         self.assertIn("Bash(curl:*)", b["permissions"]["allow"])
         self.assertIn("Bash(make lint:*)", b["permissions"]["allow"])
@@ -899,8 +899,8 @@ class OtherEnvironmentTests(SyncTestCase):
         self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
         envj = json.loads((home_c / ".loome/local/environment.json").read_text())
         self.assertEqual(envj["env"], "cloud")
-        self.assertEqual(self.numbers(env_c, "iteration", target), ["9.9.9"])
-        self.assertEqual(self.numbers(env_c, "intake", target), ["IN-20260101-001"])
+        self.assertEqual(self.numbers(env_c, "work_item", target, "--visibility", "shared"), ["9.9.9"])
+        self.assertEqual(self.numbers(env_c, "work_item", target, "--visibility", "private"), ["IN-20260101-001"])
         s = json.loads((home_c / ".claude/settings.json").read_text())
         self.assertNotIn("defaultMode", s.get("permissions", {}))  # the local posture is not loosened here
         self.assertNotIn("entry.mjs", json.dumps(s))  # hooks and host settings are local only
@@ -916,8 +916,8 @@ class OtherEnvironmentTests(SyncTestCase):
         p = self.loome("init", "--env", "bot", "--to", str(wt), "--person", f"file://{self.env_remote}",
                        "--yes", env=env_d)
         self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
-        self.assertEqual(self.numbers(env_d, "iteration", wt), ["9.9.9"])
-        self.assertEqual(self.numbers(env_d, "intake", wt), [])  # the owner's private records stay out
+        self.assertEqual(self.numbers(env_d, "work_item", wt, "--visibility", "shared"), ["9.9.9"])
+        self.assertEqual(self.numbers(env_d, "work_item", wt, "--visibility", "private"), [])  # the owner's private records stay out
         self.assertTrue((home_d / ".loome/local/owner-run.json").is_file())
         s = json.loads((home_d / ".claude/settings.json").read_text())
         self.assertNotIn("Bash(curl:*)", s["permissions"]["allow"])
@@ -935,8 +935,8 @@ class OtherEnvironmentTests(SyncTestCase):
                        "--person", str(mine), "--yes", env=env_e)
         self.assertIn(p.returncode, (0, 3), p.stdout + p.stderr)
         self.assertTrue((mine / ".git").is_dir())
-        self.assertEqual(self.numbers(env_e, "iteration", target), ["9.9.9"])
-        self.assertEqual(self.numbers(env_e, "intake", target), [])  # the owner's are not theirs
+        self.assertEqual(self.numbers(env_e, "work_item", target, "--visibility", "shared"), ["9.9.9"])
+        self.assertEqual(self.numbers(env_e, "work_item", target, "--visibility", "private"), [])  # the owner's are not theirs
         s = json.loads((home_e / ".claude/settings.json").read_text())
         self.assertNotIn("Bash(curl:*)", s["permissions"]["allow"])  # the owner's rules stay theirs
         self.assertEqual(s["permissions"]["allow"].count("Bash(their-tool *)"), 1)  # theirs untouched
@@ -1074,16 +1074,19 @@ class CentralRepoTests(SyncTestCase):
         self.with_central()
         self.add("decision", "central one", "--project", "team-x")
         self.add("decision", "other one", "--project", "other-y")
-        self.add("intake", "private request")
+        self.add("work_item", "private request")
+        self.add("feedback", "private chat excerpt", "--project", "team-x",
+                 "--set", 'channel_origin={"channel":"chat"}')
         self.ok(self.loome("sync"))
         for slug, own, foreign in (("team-x", "central one", "other one"), ("other-y", "other one", "central one")):
             text = (self.central / CENTRAL_RECORDS.format(slug)).read_text()
             self.assertIn(own, text)
             self.assertNotIn(foreign, text)
             self.assertNotIn("private request", text)
+            self.assertNotIn("private chat excerpt", text)
         self.assertEqual(self.g(self.central, "status", "--porcelain").stdout, "")
         self.assertRegex(self.g(self.central, "log", "-1", "--format=%s").stdout.strip(),
-                         r"^loome sync: records \+4 new ~0 updated \(decision 3, iteration 1\)$")
+                         r"^loome sync: records \+4 new ~0 updated \(decision 3, work_item 1\)$")
         self.assertEqual(sorted(self.g(self.central, "show", "--name-only", "--format=", "HEAD").stdout.split()),
                          sorted([CENTRAL_RECORDS.format("team-x"), CENTRAL_RECORDS.format("other-y")]))
         self.assertEqual(self.g(self.central, "rev-list", "--count", "@{u}..HEAD").stdout.strip(), "0")
@@ -1091,8 +1094,42 @@ class CentralRepoTests(SyncTestCase):
                             "info/attributes").stdout.strip()).read_text()
         self.assertIn(".loome/projects/*/records.loome.jsonl merge=loome-data", attrs)
         self.assertIn("a request", (self.env_repo / USER_RECORDS).read_text())
+        self.assertIn("private chat excerpt", (self.env_repo / USER_RECORDS).read_text())
         doc = self.ok(self.loome("doctor", "--user"))
         self.assertNotIn("not yet synced", doc.stdout)
+
+    def test_work_item_visibility_promotion_moves_from_user_to_central_cleanly(self):
+        self.with_central()
+        script = self.home / ".loome/core/store/loome_data.py"
+        wi = json.loads(sh(self.target, sys.executable, "-B", str(script), "add", "work_item",
+                           "--title", "promotable item", "--project", "team-x", env=self.env).stdout)["data"]["record"]
+        fb = json.loads(sh(self.target, sys.executable, "-B", str(script), "add", "feedback",
+                           "--title", "raw chat", "--project", "team-x",
+                           "--set", 'channel_origin={"channel":"dingtalk"}', env=self.env).stdout)["data"]["record"]
+        sh(self.target, sys.executable, "-B", str(script), "link", fb["alias"], "sources", wi["alias"], env=self.env)
+        self.ok(self.loome("sync"))
+        # Before promotion: work_item and feedback are both in env_repo; neither is in central.
+        self.assertIn(wi["id"], (self.env_repo / USER_RECORDS).read_text())
+        self.assertIn(fb["id"], (self.env_repo / USER_RECORDS).read_text())
+        self.assertNotIn(wi["id"], (self.central / CENTRAL_RECORDS.format("team-x")).read_text())
+        self.assertNotIn(fb["id"], (self.central / CENTRAL_RECORDS.format("team-x")).read_text())
+
+        # Promote work_item to shared: it moves to central; feedback + sources link stay in env_repo only.
+        sh(self.target, sys.executable, "-B", str(script), "update", wi["alias"],
+           "--status", "ready", "--visibility", "shared", env=self.env)
+        self.ok(self.loome("sync"))
+        central_text = (self.central / CENTRAL_RECORDS.format("team-x")).read_text()
+        user_text = (self.env_repo / USER_RECORDS).read_text()
+        self.assertIn(wi["id"], central_text)
+        self.assertNotIn(fb["id"], central_text)
+        self.assertNotIn("raw chat", central_text)
+        self.assertNotIn('"rel": "sources"', central_text)
+        self.assertIn(fb["id"], user_text)
+        self.assertIn('"rel": "sources"', user_text)
+        # wi head is no longer in user export (only referenced as dst of fb's sources link).
+        user_heads = {json.loads(l)["id"] for l in user_text.splitlines() if json.loads(l)["type"] == "head"}
+        self.assertNotIn(wi["id"], user_heads)
+        self.assertIn(fb["id"], user_heads)
 
     def test_a_remote_central_change_is_pulled_and_merged(self):
         self.with_central()
@@ -1334,13 +1371,13 @@ class CentralWorktreeTests(SyncTestCase):
         self.assertIn("exists", again.stdout)
         main_before = self.g(self.target, "rev-parse", "HEAD").stdout
         self.add("decision", "one", "--project", self.slug)
-        self.add("iteration", "two", "--project", self.slug)
+        self.add("work_item", "two", "--type", "epic", "--status", "ready", "--project", self.slug)
         self.ok(self.loome("sync"))
         rel = ".loome/projects/team-x/records.loome.jsonl"
         self.assertIn("one", self.g(self.project_remote, "show", f"main:{rel}").stdout)
         self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout, main_before)  # their checkout
         subject, body = (self.g(wt, "log", "-1", "--format=%s%n--%n%b").stdout.split("--\n", 1) + [""])[:2]
-        self.assertRegex(subject.strip(), r"^loome sync: records \+2 new ~0 updated \(decision 1, iteration 1\)$")
+        self.assertRegex(subject.strip(), r"^loome sync: records \+2 new ~0 updated \(decision 1, work_item 1\)$")
         self.assertLessEqual(len(subject.strip()), 72)
         self.assertIn("decision new: one", body)
         self.assertIn("device dev-", body)
@@ -1598,7 +1635,7 @@ class SandboxDeferralTests(SyncTestCase):
 
     def test_sd_3_env_repo_read_only_defers_and_a_failing_sync_keeps_the_marker(self):
         self.central_worktree()
-        self.add("intake", "a private request")  # the user part: the env repo must be written
+        self.add("work_item", "a private request")  # the user part: the env repo must be written
         self.read_only(self.env_repo, 0o555)
         c = self.commit_work()
         self.assertIn("loome sync: deferred (pre-commit", c.stdout + c.stderr)

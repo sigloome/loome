@@ -12,9 +12,10 @@ import json
 import re
 import uuid
 
-from model import (KINDS, PRIVATE_KINDS, PROMOTED_INTAKE_STATES, STAGE_ORDER, UNSTAGED, UNTYPED,
-                   ModelError, alias_of, canonical, deterministic_id, is_private, kind_of,
-                   make_version, new_id, now, user_number, uuid7, validate, validate_id, validate_rel)
+from model import (KINDS, PRIVATE_KINDS, PRIVATE_ONLY_WORK_ITEM_FIELDS, PROMOTED_WORK_ITEM_STATES,
+                   STAGE_ORDER, UNSTAGED, UNTYPED, ModelError, alias_of, canonical, deterministic_id,
+                   is_private, kind_of, make_version, new_id, now, user_number, uuid7, validate,
+                   validate_id, validate_rel)
 
 EXPORT_SCHEMA = 1
 
@@ -77,7 +78,6 @@ def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None =
         key: str | None = None) -> dict:
     def run():
         clean = validate(kind, data)
-        _check_parent(db, clean)
         nonlocal ident
         if key is not None and ident is not None:
             raise ModelError("invalid", "pass at most one of ident or key")
@@ -89,6 +89,7 @@ def add(db, kind: str, data: dict, op_id: str | None = None, ident: str | None =
             validate_id(kind, ident)
             if db.get_record(ident):
                 raise ModelError("conflict", f"{ident} already exists")
+        _check_parent(db, clean, ident=ident)
         v = make_version(ident, kind, [], [], clean, db.device_id(), context=True)
         db.put_version(v)
         db.set_head(ident, kind, alias_of(ident), v["hash"])
@@ -124,7 +125,8 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
                 f"cannot change decision stage from {old_stage!r} to {new_stage!r} in place; "
                 "create a new decision in the target stage and link it with promotes, supersedes, or revises",
             )
-        _check_parent(db, clean)
+        _check_shared_history(db, rec["kind"], ident, clean)
+        _check_parent(db, clean, ident=ident)
         if clean == cur["data"]:
             return {"changed": False, "record": view(db, rec)}
         v = make_version(ident, rec["kind"], [cur["hash"]], [cur["rev"]], clean, db.device_id(),
@@ -136,10 +138,50 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
                                    "expect_rev": expect_rev, "replace": replace}, run)
 
 
-def _check_parent(db, data: dict) -> None:
+def _check_shared_history(db, kind: str, ident: str, clean: dict) -> None:
+    """Prevent promoting a work_item to shared in place if any prior version carries private-only fields.
+
+    Exports emit the full version DAG (hashes bind historical data), so a prior version carrying
+    channel/raw provenance would leak into shared project exports.
+    """
+    if kind != "work_item" or clean.get("visibility") != "shared":
+        return
+    leaked: set[str] = set()
+    for ver in db.versions(ident):
+        vd = ver.get("data") or {}
+        for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS:
+            if vd.get(pkey) is not None:
+                leaked.add(pkey)
+    if leaked:
+        raise ModelError(
+            "invalid",
+            f"cannot set work_item {ident} visibility to 'shared' because an earlier version "
+            f"contains private-only field(s): {', '.join(sorted(leaked))}; "
+            "keep private fields on a linked feedback record and create a clean shared work_item",
+        )
+
+
+def _check_parent(db, data: dict, ident: str | None = None) -> None:
     parent = data.get("parent")
-    if parent and not db.get_record(parent):
-        raise ModelError("invalid", f"parent iteration {parent} does not exist")
+    if not parent:
+        return
+    if ident is not None and parent == ident:
+        raise ModelError("invalid", f"work_item {ident} cannot be its own parent")
+    rec = db.get_record(parent)
+    if not rec:
+        raise ModelError("invalid", f"parent work_item {parent} does not exist")
+    if rec["kind"] != "work_item":
+        raise ModelError("invalid", f"parent {parent} must be a work_item, not {rec['kind']}")
+    seen = {ident} if ident is not None else set()
+    cur = parent
+    while cur:
+        if cur in seen:
+            raise ModelError("invalid", f"parent cycle detected involving {ident or cur}")
+        seen.add(cur)
+        cur_rec = db.get_record(cur)
+        if not cur_rec:
+            break
+        cur = head_data(db, cur_rec).get("parent")
 
 
 # -- links -----------------------------------------------------------------
@@ -247,11 +289,15 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False, repo=None, decision_type=None,
-          decision_scope=None, type_=None, stage=None, branch=None) -> list[dict]:
-    # decision_type (alias type_): a decision label (model.DECISION_TYPES), or model.UNTYPED for records without one.
+          decision_scope=None, type_=None, stage=None, branch=None,
+          visibility=None, parent=None) -> list[dict]:
+    # type_ (alias decision_type): a decision label (model.DECISION_TYPES), a work_item type
+    # (model.WORK_ITEM_TYPES), or model.UNTYPED (`"none"`) for records without one.
     # stage: a lifecycle stage (model.STAGES), or model.UNSTAGED for records without one.
-    if decision_type is None and type_ is not None:
-        decision_type = type_
+    # visibility: a work_item visibility (`"private"` or `"shared"`).
+    # parent: a work_item ref (matches children), or `"none"` for top-level work_items.
+    if type_ is None and decision_type is not None:
+        type_ = decision_type
     # text: one word or a list of them; a record matches when it contains any.
     words = [w.lower() for w in ([text] if isinstance(text, str) else text or []) if w]
     links = present_links(db)
@@ -270,6 +316,9 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
                 linked_ids.add(e["dst"])
             if e["dst"] == target:
                 linked_ids.add(e["src"])
+    parent_id = None
+    if parent is not None and parent != UNTYPED:
+        parent_id = resolve(db, parent)
     out = []
     for rec in db.records(kind):
         if rec["id"] in superseded:
@@ -282,12 +331,25 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         if status and data.get("status") != status:
             continue
-        if decision_type and (rec["kind"] != "decision"
-                              or data.get("type") != (None if decision_type == UNTYPED else decision_type)):
-            continue
+        if type_:
+            if type_ == UNTYPED:
+                if rec["kind"] not in ("decision", "work_item") or data.get("type") is not None:
+                    continue
+            elif rec["kind"] not in ("decision", "work_item") or data.get("type") != type_:
+                continue
         if decision_scope and (rec["kind"] != "decision"
                                or data.get("scope") != (None if decision_scope == UNTYPED else decision_scope)):
             continue
+        if visibility and (rec["kind"] != "work_item" or data.get("visibility") != visibility):
+            continue
+        if parent is not None:
+            if rec["kind"] != "work_item":
+                continue
+            if parent == UNTYPED:
+                if data.get("parent") is not None:
+                    continue
+            elif data.get("parent") != parent_id:
+                continue
         if stage and data.get("stage") != (None if stage == UNSTAGED else stage):
             continue
         if path and not _matches_path(data.get("scopes", []), path):
@@ -352,7 +414,8 @@ def brief(item: dict, clip: int) -> dict:
         return text if len(text) <= clip else text[:clip] + "…"
 
     out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
-           "type": data.get("type") if item.get("kind") == "decision" else None,
+           "type": data.get("type") if item.get("kind") in ("decision", "work_item") else None,
+           "visibility": data.get("visibility") if item.get("kind") == "work_item" else None,
            "scope": data.get("scope") if item.get("kind") == "decision" else None,
            "stage": data.get("stage"),
            "repos": data.get("repos"),
@@ -450,6 +513,27 @@ def _ancestors(db, head: str) -> set[str]:
     return seen
 
 
+def _is_private_ref(db, ident: str, *, other_db=None, unknown_wi_private: bool = True) -> bool:
+    """Return True if record ID `ident` is private.
+
+    Always-private kinds (`feedback`, `note`) are private regardless of store contents.
+    For `work_item`, look up `visibility` in `db` (or `other_db`); if absent (e.g. a cross-project
+    link target in a single-project export), `unknown_wi_private` decides fail-closed vs preserve.
+    """
+    kind = kind_of(ident)
+    if kind in PRIVATE_KINDS:
+        return True
+    if kind != "work_item":
+        return False
+    for store in (db, other_db):
+        if store is None:
+            continue
+        rec = store.get_record(ident)
+        if rec is not None:
+            return is_private("work_item", head_data(store, rec))
+    return unknown_wi_private
+
+
 def merge(dst, src, include_private: bool = False) -> dict:
     """Merge every record, version, conflict and link event of `src` into `dst`.
 
@@ -460,7 +544,7 @@ def merge(dst, src, include_private: bool = False) -> dict:
               "skipped_private": 0, "versions": 0, "link_events": 0}
     at = now()
     for rec in src.records():
-        if rec["kind"] in PRIVATE_KINDS and not include_private:
+        if not include_private and is_private(rec["kind"], head_data(src, rec)):
             report["skipped_private"] += 1
             continue
         if (rec["kind"] not in KINDS or kind_of(rec["id"]) != rec["kind"]
@@ -497,7 +581,10 @@ def merge(dst, src, include_private: bool = False) -> dict:
             else:
                 report["unchanged"] += 1
     for e in src.link_events():
-        if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
+        if not include_private and (
+            _is_private_ref(src, e["src"], other_db=dst, unknown_wi_private=True)
+            or _is_private_ref(src, e["dst"], other_db=dst, unknown_wi_private=False)
+        ):
             continue
         report["link_events"] += int(dst.put_link_event(e))
     report["fast_forwarded"] = sorted(set(report["fast_forwarded"]))
@@ -507,7 +594,7 @@ def merge(dst, src, include_private: bool = False) -> dict:
     return report
 
 
-_INTAKE_ADDITIVE_KEYS = frozenset(("seen", "seen_versions", "updated_at"))
+_WORK_ITEM_ADDITIVE_KEYS = frozenset(("seen", "seen_versions", "updated_at"))
 
 
 def _ts_sort_key(ts: str) -> tuple[int, float, str]:
@@ -521,21 +608,21 @@ def _ts_sort_key(ts: str) -> tuple[int, float, str]:
         return (0, 0.0, ts)
 
 
-def _try_auto_merge_intake(dst, mine: dict, theirs: str) -> str | None:
-    """Auto-merge divergent intake heads when they differ only in additive seen metadata.
+def _try_auto_merge_work_item(dst, mine: dict, theirs: str) -> str | None:
+    """Auto-merge divergent work_item/feedback heads when they differ only in additive seen metadata.
 
     Sorting the union of `seen` and `seen_versions` and picking the chronologically latest
     `updated_at` makes the merged data commutative and deterministic across machines.
     """
-    if mine["kind"] != "intake" or dst.conflicts(mine["id"]):
+    if mine["kind"] not in ("work_item", "feedback") or dst.conflicts(mine["id"]):
         return None
     ours_v = dst.get_version(mine["head"])
     theirs_v = dst.get_version(theirs)
     if not ours_v or not theirs_v:
         return None
     ours_d, theirs_d = ours_v["data"], theirs_v["data"]
-    ours_base = {k: v for k, v in ours_d.items() if k not in _INTAKE_ADDITIVE_KEYS}
-    theirs_base = {k: v for k, v in theirs_d.items() if k not in _INTAKE_ADDITIVE_KEYS}
+    ours_base = {k: v for k, v in ours_d.items() if k not in _WORK_ITEM_ADDITIVE_KEYS}
+    theirs_base = {k: v for k, v in theirs_d.items() if k not in _WORK_ITEM_ADDITIVE_KEYS}
     if ours_base != theirs_base:
         return None
     for side in (ours_d, theirs_d):
@@ -563,13 +650,13 @@ def _try_auto_merge_intake(dst, mine: dict, theirs: str) -> str | None:
     if timestamps:
         merged["updated_at"] = max(timestamps, key=_ts_sort_key)
     v = make_version(
-        mine["id"], "intake",
+        mine["id"], mine["kind"],
         [ours_v["hash"], theirs_v["hash"]],
         [ours_v["rev"], theirs_v["rev"]],
         merged, dst.device_id(),
     )
     dst.put_version(v)
-    dst.set_head(mine["id"], "intake", mine["alias"], v["hash"])
+    dst.set_head(mine["id"], mine["kind"], mine["alias"], v["hash"])
     return "auto_merged"
 
 
@@ -587,7 +674,7 @@ def _merge_head(dst, mine: dict, theirs: str, at: str) -> str:
             for c in remaining:
                 dst.add_conflict(mine["id"], c["theirs"], c["detected_at"])
         return "fast_forward"
-    auto = _try_auto_merge_intake(dst, mine, theirs)
+    auto = _try_auto_merge_work_item(dst, mine, theirs)
     if auto is not None:
         return auto
     open_ = dst.conflicts(mine["id"])
@@ -646,7 +733,8 @@ def resolve_conflict(db, ref: str, take: str | None = None, data: dict | None = 
                     "invalid",
                     f"cannot change decision stage from {agreed!r} to {clean.get('stage')!r} during conflict resolution",
                 )
-    _check_parent(db, clean)
+    _check_shared_history(db, rec["kind"], ident, clean)
+    _check_parent(db, clean, ident=ident)
     v = make_version(ident, rec["kind"], heads, [x["rev"] for x in versions], clean, db.device_id())
     db.put_version(v)
     db.set_head(ident, rec["kind"], rec["alias"], v["hash"])
@@ -672,10 +760,11 @@ def projects_of(data: dict) -> set[str]:
 
 
 def part_of(db, rec: dict) -> str:
-    """Which synced part a record belongs to: "user" for the private kinds and records that name
-    no project (they go to the user's env repo), else "project" (they go to each project repo
-    they name in `project` or `projects`)."""
-    if rec["kind"] in PRIVATE_KINDS or not projects_of(head_data(db, rec)):
+    """Which synced part a record belongs to: "user" for private records (always-private kinds
+    and private work_items) and records that name no project (they go to the user's env repo),
+    else "project" (they go to each project repo they name in `project` or `projects`)."""
+    data = head_data(db, rec)
+    if is_private(rec["kind"], data) or not projects_of(data):
         return "user"
     return "project"
 
@@ -690,16 +779,18 @@ def project_slugs(db) -> list[str]:
 
 
 def is_local_only_telemetry(db, rec: dict) -> bool:
-    """Raw high-frequency telemetry intake stays local unless it was ever promoted or regressed."""
-    if rec["kind"] != "intake":
+    """Raw high-frequency telemetry work_items stay local unless promoted, shared, or regressed."""
+    if rec["kind"] != "work_item":
         return False
     d = head_data(db, rec)
-    if d.get("source") != "telemetry":
+    if d.get("bucket") != "telemetry" and d.get("source") != "telemetry":
+        return False
+    if d.get("visibility") == "shared":
         return False
     for v in db.versions(rec["id"]):
         vd = v.get("data") or {}
-        st = vd.get("status") or vd.get("state") or "new"
-        if st in PROMOTED_INTAKE_STATES or vd.get("regressed_from"):
+        st = vd.get("status") or "intake"
+        if st in PROMOTED_WORK_ITEM_STATES or vd.get("visibility") == "shared" or vd.get("regressed_from"):
             return False
     return True
 
@@ -726,7 +817,7 @@ def export_lines(db, include_private: bool = False, select=None, stable: bool = 
     yield meta
     kept = set()
     for rec in db.records():
-        if rec["kind"] in PRIVATE_KINDS and not include_private:
+        if not include_private and is_private(rec["kind"], head_data(db, rec)):
             continue
         if select is not None and not select(rec):
             continue
@@ -741,7 +832,10 @@ def export_lines(db, include_private: bool = False, select=None, stable: bool = 
             counts["conflict"] += 1
             yield {"type": "conflict", **c}
     for e in db.link_events():
-        if not include_private and (is_private(e["src"]) or is_private(e["dst"])):
+        if not include_private and (
+            _is_private_ref(db, e["src"], unknown_wi_private=True)
+            or _is_private_ref(db, e["dst"], unknown_wi_private=False)
+        ):
             continue
         if select is not None and e["src"] not in kept:
             continue

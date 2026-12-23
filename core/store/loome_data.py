@@ -105,7 +105,7 @@ def fields_from(args) -> dict:
             data[key] = json.loads(value)
         except ValueError:
             data[key] = value
-    for name in ("title", "status", "project", "parent", "type", "scope", "stage"):
+    for name in ("title", "status", "project", "parent", "type", "scope", "stage", "visibility"):
         value = getattr(args, name, None)
         if value is not None:
             data[name] = value
@@ -187,8 +187,8 @@ def query_records(db, args, warnings: list[str]):
     out = ops.query(db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
                     rel=args.rel, path=args.path, text=args.text,
                     include_superseded=args.include_superseded, repo=args.repo,
-                    decision_type=args.type, decision_scope=args.scope, stage=args.stage,
-                    branch=args.branch)
+                    type_=args.type, decision_scope=args.scope, stage=args.stage,
+                    branch=args.branch, visibility=args.visibility, parent=args.parent)
     total = len(out)
     out = out[args.offset:]
     if args.limit:
@@ -214,8 +214,12 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--title")
     a.add_argument("--status")
     a.add_argument("--project")
-    a.add_argument("--parent", help="iteration of a task")
-    a.add_argument("--type", choices=model.DECISION_TYPES, help="decision type: product, technical or process")
+    a.add_argument("--parent", help="parent work_item ID")
+    a.add_argument("--type", choices=(*model.DECISION_TYPES, *model.WORK_ITEM_TYPES),
+                   help="decision type (product, technical, process) or work_item type "
+                        "(epic, feature, bug, improvement, chore, task)")
+    a.add_argument("--visibility", choices=model.WORK_ITEM_VISIBILITIES,
+                   help="work_item visibility: private or shared")
     a.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
     a.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     a.add_argument("--stage", choices=model.STAGES, help="lifecycle stage (prototype, dev, online)")
@@ -233,8 +237,12 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--title")
     u.add_argument("--status")
     u.add_argument("--project")
-    u.add_argument("--parent")
-    u.add_argument("--type", choices=model.DECISION_TYPES, help="decision type: product, technical or process")
+    u.add_argument("--parent", help="parent work_item ID")
+    u.add_argument("--type", choices=(*model.DECISION_TYPES, *model.WORK_ITEM_TYPES),
+                   help="decision type (product, technical, process) or work_item type "
+                        "(epic, feature, bug, improvement, chore, task)")
+    u.add_argument("--visibility", choices=model.WORK_ITEM_VISIBILITIES,
+                   help="work_item visibility: private or shared")
     u.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
     u.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     u.add_argument("--stage", choices=model.STAGES, help="lifecycle stage (prototype, dev, online)")
@@ -253,8 +261,12 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--kind", choices=sorted(model.KINDS))
     q.add_argument("--project")
     q.add_argument("--status")
-    q.add_argument("--type", choices=(*model.DECISION_TYPES, model.UNTYPED),
-                   help=f"decisions with this type label; {model.UNTYPED!r}: those without one")
+    q.add_argument("--type", choices=(*model.DECISION_TYPES, *model.WORK_ITEM_TYPES, model.UNTYPED),
+                   help=f"decisions or work_items with this type; {model.UNTYPED!r}: unlabelled records")
+    q.add_argument("--visibility", choices=model.WORK_ITEM_VISIBILITIES,
+                   help="work_items with this visibility (private or shared)")
+    q.add_argument("--parent",
+                   help=f"work_items whose parent matches this ref ({model.UNTYPED!r}: top-level items)")
     q.add_argument("--scope", choices=model.DECISION_SCOPES, help="decisions with this scope")
     q.add_argument("--stage", choices=(*model.STAGES, model.UNSTAGED),
                    help=f"records in this lifecycle stage; {model.UNSTAGED!r}: those without one")
@@ -317,14 +329,14 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--include-private", action="store_true")
     part = e.add_mutually_exclusive_group()
     part.add_argument("--user", action="store_true",
-                      help="only user data: the private kinds and records naming no project "
-                           "(what the env repo keeps; implies --include-private)")
+                      help="only user data: private kinds (feedback, note), private work_items, "
+                           "and records naming no project (what the env repo keeps; implies --include-private)")
     part.add_argument("--project", metavar="SLUG",
-                      help="only this project's records (what its project repo keeps)")
+                      help="only this project's shared records (what its project repo keeps)")
     e.add_argument("--stable", action="store_true",
                    help="no device or time in the meta line: the same records give the same bytes")
     e.add_argument("--include-telemetry", action="store_true",
-                   help="with --user: also include raw unpromoted telemetry intake items")
+                   help="with --user: also include raw unpromoted telemetry work_items")
     return p
 
 
