@@ -514,28 +514,37 @@ class IntakeSyncTestCase(SyncTestCase):
                 )
             return orig_records_sync(user_scope, pull_only=pull_only, no_push=no_push, out=out)
 
-        old_env = dict(os.environ)
+        # Regression guard (WI-abba7f7f): simulate a caller environment with LOOME_STATE_ROOT /
+        # LOOME_DATA_DB / LOOME_PROJECT_CONFIG set and verify clear=True prevents any leak into it.
+        sentinel_state = self.tmp / "sentinel-state-root"
+        outer_env = {
+            **os.environ,
+            "LOOME_STATE_ROOT": str(sentinel_state),
+            "LOOME_DATA_DB": str(sentinel_state / "data" / "loome.db"),
+            "LOOME_PROJECT_CONFIG": str(sentinel_state / "project.json"),
+        }
+        inproc_env = {
+            **env_b,
+            "LOOME_DATA_CLI": str(home_b / ".loome" / "core" / "store" / "loome_data.py"),
+        }
         old_cwd = os.getcwd()
-        os.environ.clear()
-        os.environ.update(env_b)
-        os.environ["LOOME_DATA_CLI"] = str(home_b / ".loome" / "core" / "store" / "loome_data.py")
-        sync.records_sync = raced_sync
-        os.chdir(target_b)
-        try:
-            conf_b = delivery_cfg.load(str(target_b / ".loome" / "config" / "project.json"), cwd=target_b)
-            db_b = data_mod.Data(None)
-            q_b = work_items_mod.WorkItems(db_b, conf_b.project, None)
-            args_b = SimpleNamespace(
-                id=items[1]["alias"], by="bob", key="claim-feat-2-loser",
-                parent=None, title=None, status="in_progress", external_ref=None,
-            )
-            with self.assertRaises(work_items_mod.WorkItemError) as ctx:
-                work_item_sync.claim_start(q_b, args_b, conf_b.workdir, conf_b.root, None)
-        finally:
-            os.chdir(old_cwd)
-            sync.records_sync = orig_records_sync
-            os.environ.clear()
-            os.environ.update(old_env)
+        with mock.patch.dict(os.environ, outer_env, clear=True):
+            with mock.patch.dict(os.environ, inproc_env, clear=True), \
+                    mock.patch.object(sync, "records_sync", raced_sync):
+                os.chdir(target_b)
+                try:
+                    conf_b = delivery_cfg.load(str(target_b / ".loome" / "config" / "project.json"), cwd=target_b)
+                    db_b = data_mod.Data(None)
+                    q_b = work_items_mod.WorkItems(db_b, conf_b.project, None)
+                    args_b = SimpleNamespace(
+                        id=items[1]["alias"], by="bob", key="claim-feat-2-loser",
+                        parent=None, title=None, status="in_progress", external_ref=None,
+                    )
+                    with self.assertRaises(work_items_mod.WorkItemError) as ctx:
+                        work_item_sync.claim_start(q_b, args_b, conf_b.workdir, conf_b.root, None)
+                finally:
+                    os.chdir(old_cwd)
+        self.assertFalse(sentinel_state.exists(), f"in-process claim_start leaked into {sentinel_state}")
 
         self.assertEqual(ctx.exception.code, "claimed")
         self.assertEqual(ctx.exception.extra["next_item"]["id"], items[2]["id"])

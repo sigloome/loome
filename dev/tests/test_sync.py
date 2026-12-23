@@ -263,15 +263,8 @@ class SafetyTests(SyncTestCase):
         self.g(self.env_repo, "config", "push.default", "matching")
         (self.env_repo / "README.md").write_text("changed\n")
         self.g(self.env_repo, "commit", "-qam", "x")
-        import os  # noqa: PLC0415
-        old = dict(os.environ)
-        os.environ.clear()
-        os.environ.update(self.env)
-        try:
+        with mock.patch.dict(os.environ, self.env, clear=True):
             done, note = self.sync_mod.push(self.env_repo)
-        finally:
-            os.environ.clear()
-            os.environ.update(old)
         self.assertTrue(done, note)
         self.assertEqual(self.g(self.env_remote, "rev-parse", "main").stdout,
                          self.g(self.env_repo, "rev-parse", "HEAD").stdout)
@@ -468,17 +461,13 @@ class SafetyTests(SyncTestCase):
                 self.g(self.target, "push", "-q", "origin", "main")
             return res_pull
 
-        old_env = dict(os.environ)
-        os.environ.clear()
-        os.environ.update(env_b)
-        self.sync_mod.pull = pull_then_race
-        try:
-            code = self.sync_mod.run(home_b / ".loome", common.user_scope(), target_b.resolve(),
-                                     None, False, None, buf)
-        finally:
-            self.sync_mod.pull = orig_pull
-            os.environ.clear()
-            os.environ.update(old_env)
+        sentinel_state = self.tmp / "sentinel-state-root"
+        with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
+            with mock.patch.dict(os.environ, env_b, clear=True), \
+                    mock.patch.object(self.sync_mod, "pull", pull_then_race):
+                code = self.sync_mod.run(home_b / ".loome", common.user_scope(), target_b.resolve(),
+                                         None, False, None, buf)
+        self.assertFalse(sentinel_state.exists(), f"in-process sync.run leaked into {sentinel_state}")
         self.assertEqual(code, 3, buf.getvalue())
         self.assertIn("loome data conflicts", buf.getvalue())
         self.assertEqual(self.g(target_b, "status", "--porcelain", "--untracked-files=no",
@@ -666,7 +655,7 @@ class SafetyTests(SyncTestCase):
                 release.wait(10)
             return {"exit_code": 0, "restored": kwargs.get("restore_person")}
 
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(sync, "records_sync", pause_stop), \
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "records_sync", pause_stop), \
                 ThreadPoolExecutor(max_workers=2) as executor:
             user = common.user_scope()
             first = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
@@ -681,7 +670,7 @@ class SafetyTests(SyncTestCase):
 
     def test_auto_restore_fails_closed_on_status_error(self):
         """[IT-5d48a84c.AC3] An unreadable index cannot authorize a config write."""
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(sync, "_unapplied", return_value=["rule"]), \
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "_unapplied", return_value=["rule"]), \
                 mock.patch.object(sync, "git", return_value=subprocess.CompletedProcess([], 1, "", "")), \
                 mock.patch("loome_install.restore.apply_person", return_value=(0, [], [])) as apply:
             user = common.user_scope()
@@ -706,7 +695,7 @@ class SafetyTests(SyncTestCase):
             if rec["kind"] == "symlink" and rec["path"].endswith("/rollback"):
                 raise OSError("simulated host failure")
 
-        with mock.patch.dict(os.environ, self.env), mock.patch.object(pointers, "apply", fail_after_write):
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(pointers, "apply", fail_after_write):
             code, issues, _ = restore.apply_person(common.user_scope(), "local", self.env_repo)
             self.assertNotEqual(code, 0)
             self.assertIn("simulated host failure", str(issues))
@@ -1329,21 +1318,19 @@ class CentralRepoTests(SyncTestCase):
 
     def test_a_failing_project_listing_is_surfaced(self):
         self.with_central()
-        old_env = dict(__import__("os").environ)
-        __import__("os").environ.update(self.env)
-        user = common.user_scope()
         orig = sync._store
-        sync._store = lambda u, *a, **k: (1, {"ok": False, "error": {"message": "boom"}}) if a[:1] == ("projects",) \
-            else orig(u, *a, **k)
-        try:
-            self.add("decision", "x", "--project", "team-x")
-            slugs, errors = sync.central_slugs(user, self.central)
-            self.assertTrue(any("cannot list the store's projects (boom)" in e for e in errors), errors)
-            self.assertTrue(any("cannot list the store's projects" in m for m in sync.unsynced(user)))
-        finally:
-            sync._store = orig
-            __import__("os").environ.clear()
-            __import__("os").environ.update(old_env)
+        fake_store = lambda u, *a, **k: (1, {"ok": False, "error": {"message": "boom"}}) if a[:1] == ("projects",) \
+            else orig(u, *a, **k)  # noqa: E731
+        sentinel_state = self.tmp / "sentinel-state-root"
+        with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
+            with mock.patch.dict(os.environ, self.env, clear=True), \
+                    mock.patch.object(sync, "_store", fake_store):
+                user = common.user_scope()
+                self.add("decision", "x", "--project", "team-x")
+                slugs, errors = sync.central_slugs(user, self.central)
+                self.assertTrue(any("cannot list the store's projects (boom)" in e for e in errors), errors)
+                self.assertTrue(any("cannot list the store's projects" in m for m in sync.unsynced(user)))
+        self.assertFalse(sentinel_state.exists(), f"in-process central_slugs/unsynced leaked into {sentinel_state}")
 
 
 class CentralWorktreeTests(SyncTestCase):
