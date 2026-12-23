@@ -189,6 +189,60 @@ class CodexPointerTests(CodexTestCase):
         self.assertIs(rec["enabled"], False)
         self.ok(self.doctor())
 
+    def test_inserting_hook_does_not_inherit_disabled_from_shifted_or_user_hook(self):
+        """[CODEX-RM-RV1] Newly inserted hooks never inherit enabled=false from shifted loome or user hooks."""
+        pkg = self.source / HOOK_PKG
+        pkg.mkdir(parents=True)
+        for script in ("a.sh", "b.sh", "new.sh"):
+            (pkg / script).write_text("#!/bin/sh\necho ok\n")
+            (pkg / script).chmod(0o755)
+        h_a = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+               "command": f'"{{loome}}/{HOOK_PKG}/a.sh"'}
+        h_new = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+                 "command": f'"{{loome}}/{HOOK_PKG}/new.sh"'}
+        h_b = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+               "command": f'"{{loome}}/{HOOK_PKG}/b.sh"'}
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_b]}))
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        cfg = self.codex_home / "config.toml"
+        # Disable b.sh at index 1, then insert new.sh at index 1 between a.sh and b.sh.
+        key1 = f'[hooks.state."{hooks_file}:pre_tool_use:1:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key1, key1 + "enabled = false\n"))
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_new, h_b]}))
+        self.ok(self.install_user())
+        state = self.trust_state()
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:0:0"])
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:1:0"])
+        self.assertIs(state[f"{hooks_file}:pre_tool_use:2:0"]["enabled"], False)
+        self.ok(self.doctor())
+
+        # Trailing user hook previously occupying len(moved) + 1 with enabled=false:
+        # install moves user hooks to the front, and new.sh at len(moved)+1 stays enabled.
+        self.ok(self.loome("uninstall"))
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_b]}))
+        self.ok(self.install_user())
+        doc = json.loads(hooks_file.read_text())
+        doc["hooks"]["PreToolUse"].extend([
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "user-0"}]},
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "user-1"}]},
+        ])
+        hooks_file.write_text(json.dumps(doc))
+        cfg.write_text(cfg.read_text()
+                       + f'\n[hooks.state."{hooks_file}:pre_tool_use:2:0"]\n'
+                       'trusted_hash = "sha256:user-0"\n'
+                       f'\n[hooks.state."{hooks_file}:pre_tool_use:3:0"]\n'
+                       'trusted_hash = "sha256:user-1"\n'
+                       'enabled = false\n')
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_new, h_b]}))
+        self.ok(self.install_user())
+        state = self.trust_state()
+        self.assertEqual(state[f"{hooks_file}:pre_tool_use:0:0"], {"trusted_hash": "sha256:user-0"})
+        self.assertEqual(state[f"{hooks_file}:pre_tool_use:1:0"],
+                         {"trusted_hash": "sha256:user-1", "enabled": False})
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:3:0"])  # new.sh at len(moved)+1
+        self.ok(self.doctor())
+
     def test_user_hook_moved_by_install_keeps_its_trust(self):
         self.add_hooks()
         self.ok(self.install_user())

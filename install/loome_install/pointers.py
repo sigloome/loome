@@ -687,6 +687,30 @@ def hook_selector(scope: Scope, trees: list[Path]):
     return selected
 
 
+_SCRIPT_TOKEN = re.compile(r'([^\s"\';&|]+)')
+_EXT_HOOK_ARG = re.compile(r'\bext-hook\s+([^\s"\';&|]+)')
+
+
+def _hook_identity(group: dict, pattern: re.Pattern) -> tuple[str, ...] | None:
+    """Stable script-level identity of a loome hook group for matching edited commands."""
+    ids = []
+    for cmd in _commands(group):
+        m = pattern.search(cmd)
+        if not m:
+            return None
+        rest = cmd[m.end():]
+        tok = _SCRIPT_TOKEN.match(rest)
+        if not tok:
+            return None
+        ident = tok.group(1)
+        if ident == "install/loome.py":
+            ext = _EXT_HOOK_ARG.search(rest[tok.end():])
+            if ext:
+                ident = f"{ident}:ext-hook:{ext.group(1)}"
+        ids.append(ident)
+    return tuple(ids) if ids else None
+
+
 def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[dict]) -> list[dict]:
     """Trust records for the hook entries at the positions they will have.
 
@@ -714,13 +738,31 @@ def _trust_records(spec: dict, specs: list[dict], scope: Scope, records: list[di
                            state[old_key])
         mine = [r["value"] for r in records if r["kind"] == "json-list-item"
                 and r["file"] == host_file(host, scope) and r["path"] == [*host["path"], event]]
+        # Match existing loome groups first by exact content, then by script identity for
+        # in-place edits; brand-new hooks never inherit `enabled` from shifted or user slots.
+        prev_for: list[int | None] = [None] * len(mine)
+        claimed: set[int] = set()
         for i, group in enumerate(mine):
-            # The matching entry's current position, for its enabled setting.
-            prev = next((o for o in ours if lst[o] == group), None)
+            o = next((idx for idx in ours if idx not in claimed and lst[idx] == group), None)
+            if o is not None:
+                prev_for[i] = o
+                claimed.add(o)
+        our_ids = {idx: _hook_identity(lst[idx], pattern) for idx in ours if idx not in claimed}
+        for i, group in enumerate(mine):
+            if prev_for[i] is not None:
+                continue
+            ident = _hook_identity(group, pattern)
+            if ident is None:
+                continue
+            o = next((idx for idx in ours if idx not in claimed and our_ids.get(idx) == ident), None)
+            if o is not None:
+                prev_for[i] = o
+                claimed.add(o)
+        for i, group in enumerate(mine):
+            prev = prev_for[i]
             for h, _handler in enumerate(group["hooks"]):
                 state_key, table = mod.trust_entry(event, len(moved) + i, h, group, hooks_file)
-                old = state.get(mod.trust_entry(event, prev, h, group, hooks_file)[0]
-                                if prev is not None else state_key)
+                old = state.get(mod.trust_entry(event, prev, h, group, hooks_file)[0]) if prev is not None else None
                 if isinstance(old, dict) and "enabled" in old:
                     table = dict(table, enabled=old["enabled"])
                 record(state_key, table)
