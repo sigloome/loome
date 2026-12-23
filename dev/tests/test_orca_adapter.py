@@ -149,6 +149,7 @@ class OrcaWorkbenchPluginTests(unittest.TestCase):
         self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/node_modules/pkg/index.js")))
 
     def test_overview_html_five_stage_funnel_label_filter_and_legacy_fallback(self):
+        """[IT-0195d245] Verify 5-stage funnel, KPI consistency, label filter, and fallbacks."""
         html = (WORKBENCH_PLUGIN_DIR / "src" / "wb" / "overview.html").read_text(encoding="utf-8")
         self.assertNotIn("innerHTML", html)
         for token in (
@@ -324,6 +325,26 @@ assert.equal(root.all.filter(e => e.className && e.className.includes('funnel-st
 const legacyExecStage = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
 assert.ok(legacyExecStage.text.includes('3. AI 执行中'));
 assert.ok(legacyExecStage.text.includes('2'));
+
+// 3. Fallback to buckets.executing / buckets.review when funnel lacks those keys
+watcher({ overview: {
+  captured_at: '2026-12-23 18:00',
+  buckets: { todo: 1, executing: 4, review: 5, done: 1, future: 2, excluded: 0, work_total: 13, all_total: 13 },
+  funnel: { triage: 1, accepted: 0, done: 1, future: 2, excluded: 0 },
+  runs: { ready: 3, waiting: 1 },
+  repos: [],
+  items: [],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const bktKpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(bktKpiDoing.text.includes('AI 执行中4'));
+assert.ok(bktKpiDoing.text.includes('待验收/待收尾 5 · ready 分支 3'));
+const bktExecStage = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(bktExecStage.text.includes('4'));
+const bktRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(bktRevStage.text.includes('5'));
+const bktFutureKpi = root.all.find(e => e.dataset && e.dataset.kpi === 'future');
+assert.ok(bktFutureKpi.text.includes('未来/挂起2'));
 console.log('OK');
 """
         proc = subprocess.run(

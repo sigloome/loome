@@ -1055,8 +1055,8 @@
     const legacyDoingCnt = Number(funnel.doing) || 0;
     const globalTriageCnt = (Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0);
     const globalAcceptedCnt = Number(funnel.accepted) || 0;
-    const globalExecutingCnt = hasSplitStages ? (Number(funnel.executing) || 0) : legacyDoingCnt;
-    const globalReviewCnt = hasSplitStages ? (Number(funnel.review) || 0) : 0;
+    const globalExecutingCnt = hasSplitStages ? (Number(funnel.executing ?? bucketsRaw.executing) || 0) : legacyDoingCnt;
+    const globalReviewCnt = hasSplitStages ? (Number(funnel.review ?? bucketsRaw.review) || 0) : 0;
     const globalDoneCnt = Number(funnel.done) || 0;
     const globalFutureCnt = Number(funnel.future) || 0;
     const globalExcludedCnt = (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0);
@@ -1073,8 +1073,6 @@
       : state.funnelStage;
     const bk = {
       todo: state.includeTel ? ((Number(bucketsRaw.todo) || 0) + telNew) : (Number(bucketsRaw.todo) || 0),
-      executing: hasSplitStages ? (Number(bucketsRaw.executing ?? funnel.executing) || 0) : globalExecutingCnt,
-      review: hasSplitStages ? (Number(bucketsRaw.review ?? funnel.review) || 0) : globalReviewCnt,
       doing: Number(bucketsRaw.doing) || (globalExecutingCnt + globalReviewCnt),
       done: Number(bucketsRaw.done) || 0,
       future: Number(bucketsRaw.future) || 0,

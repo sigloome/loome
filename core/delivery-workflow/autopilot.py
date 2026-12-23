@@ -4366,10 +4366,11 @@ def _ready_reconcile_phase(
 
 
 def _sync_completed_phase(
-    sr: Path, store: RunStore, now: dt.datetime, out: dict,
+    sr: Path, cfg: dict, store: RunStore, now: dt.datetime, out: dict,
     ready_reconcile_db: Any = None,
 ) -> None:
-    if ready_reconcile_db is None or out.get("ready_reconcile") is not None:
+    enabled, _interval_s = _periodic_cfg(cfg, "ready_reconcile", ready_reconcile.DEFAULT_INTERVAL_S)
+    if not enabled or ready_reconcile_db is None or out.get("ready_reconcile") is not None:
         return
     synced = ready_reconcile.sync_completed_work(sr, store=store, db=ready_reconcile_db, now=now)
     if synced["iterations"] or synced["intakes"]:
@@ -4733,7 +4734,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
-        _phase(out, sr, "sync_completed", _sync_completed_phase, sr, store, now, out, ready_reconcile_db)
+        _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened

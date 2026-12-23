@@ -611,6 +611,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertTrue(marker.is_file())
 
     def test_zero_commit_branch_is_not_classified_as_merged(self):
+        """[IT-0195d245] Zero-commit branches are not classified as merged."""
         base_sha = self.git(self.repo, "rev-parse", "HEAD")
         wt_same = self._add_worktree("autopilot/zero-sha")
         self._store().create_run(
@@ -646,6 +647,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self._store().get_run("run-zero-obs")["status"], "ready")
 
     def test_merged_branch_auto_syncs_linked_iteration_and_intake_to_done(self):
+        """[IT-0195d245] Merged implement branch auto-syncs linked iteration and intake to done."""
         base_sha = self.git(self.repo, "rev-parse", "HEAD")
         it = self.db.add("iteration", {"title": "Deliver feature", "status": "in_progress", "project": "demo"}, key="IT-sync")["record"]
         inc = self.db.add("intake", {"title": "Sync intake", "status": "linked", "work_items": [it["id"]], "history": []}, key="IN-sync")["record"]
@@ -684,6 +686,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(inc_after["data"]["history"][-1]["state"], "done")
 
     def test_sync_completed_work_guards_multi_run_shared_iter_open_task_unmerged_and_cancelled(self):
+        """[IT-0195d245] Guards block premature closure for open/multi/shared/task/cancelled runs."""
         # 1. Unmerged ready run keeps iteration/intake open
         it_unm = self.db.add("iteration", {"title": "Unmerged", "status": "in_progress", "project": "demo"}, key="IT-unm")["record"]
         inc_unm = self.db.add("intake", {"title": "Unmerged intake", "status": "linked", "work_items": [it_unm["id"]]}, key="IN-unm")["record"]
@@ -733,6 +736,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(it_canc["id"])["data"]["status"], "in_progress")
 
     def test_autopilot_tick_syncs_already_done_run_without_waiting_for_periodic_reconcile(self):
+        """[IT-0195d245] Tick syncs already-done run without waiting for periodic ready_reconcile."""
         (self.sr / "config").mkdir(exist_ok=True)
         (self.sr / "config" / "autopilot.json").write_text(
             json.dumps({"enabled": True, "ready_reconcile": {"enabled": True, "interval_s": 3600}}),
@@ -756,6 +760,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(inc["id"])["data"]["status"], "done")
 
     def test_shared_iter_with_linked_intake_having_no_run_stays_open(self):
+        """[IT-0195d245] Shared iteration with an active sibling intake lacking a run stays open."""
         it_shared = self.db.add("iteration", {"title": "Shared no run", "status": "in_progress", "project": "demo"}, key="IT-sh-nr")["record"]
         inc_done = self.db.add("intake", {"title": "Done side", "status": "linked", "work_items": [it_shared["id"]]}, key="IN-sh-done")["record"]
         inc_norun = self.db.add("intake", {"title": "No run yet", "status": "linked", "work_items": [it_shared["id"]]}, key="IN-sh-norun")["record"]
@@ -769,6 +774,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(inc_norun["id"])["data"]["status"], "linked")
 
     def test_led_to_link_discovered_via_get_many(self):
+        """[IT-0195d245] Outgoing led_to link is discovered via db.get_many."""
         it_led = self.db.add("iteration", {"title": "Led-to iter", "status": "in_progress", "project": "demo"}, key="IT-led")["record"]
         inc_led = self.db.add("intake", {"title": "Led-to intake", "status": "linked", "work_items": []}, key="IN-led")["record"]
         self.db.link(inc_led["id"], "led_to", it_led["id"])
@@ -790,6 +796,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(inc_led["id"])["data"]["status"], "done")
 
     def test_open_record_origin_hitl_on_intake_or_iteration_blocks_closure(self):
+        """[IT-0195d245] Open record-origin HITL on intake or iteration blocks closure."""
         it_ih = self.db.add("iteration", {"title": "Intake HITL iter", "status": "in_progress", "project": "demo"}, key="IT-ih")["record"]
         inc_ih = self.db.add("intake", {"title": "Intake HITL", "status": "linked", "work_items": [it_ih["id"]]}, key="IN-ih")["record"]
         self._store().create_run(run_id="r-ih", kind="background", status="done", intake_ref=inc_ih["id"],
@@ -823,6 +830,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(inc_th["id"])["data"]["status"], "linked")
 
     def test_self_apply_merged_run_with_deleted_branch_classifies_merged_and_syncs(self):
+        """[IT-0195d245] self_apply run with deleted branch/worktree classifies merged and syncs."""
         it_sa = self.db.add("iteration", {"title": "Self-apply iter", "status": "in_progress", "project": "demo"}, key="IT-sa")["record"]
         inc_sa = self.db.add("intake", {"title": "Self-apply intake", "status": "linked", "work_items": [it_sa["id"]]}, key="IN-sa")["record"]
         self._store().create_run(
@@ -857,6 +865,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(synced["intakes"], [inc_sg["alias"]])
 
     def test_zero_commit_hex_base_precedence_over_stale_observed_git(self):
+        """[IT-0195d245] Hex base SHA takes precedence over stale observed_git.commits_ahead."""
         base_sha = self.git(self.repo, "rev-parse", "HEAD")
         wt = self._add_worktree("autopilot/stale-obs")
         self._commit(wt, "real.txt", "real commit\n", "real commit beyond base")
@@ -879,6 +888,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self._store().get_run("run-stale-obs")["status"], "done")
 
     def test_sync_completed_work_early_returns_without_iteration_or_task_queries(self):
+        """[IT-0195d245] Early-returns before iteration/task/link/HITL queries when unmatched."""
         calls: list[dict] = []
 
         class SpyDb:
@@ -907,6 +917,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(calls, [{"kind": "intake", "status": "linked", "limit": 0}])
 
     def test_autopilot_tick_skips_double_sync_when_ready_reconcile_runs(self):
+        """[IT-0195d245] Tick avoids running sync_completed_work twice when ready_reconcile runs."""
         (self.sr / "config").mkdir(exist_ok=True)
         (self.sr / "config" / "autopilot.json").write_text(
             json.dumps({"enabled": True, "ready_reconcile": {"enabled": True, "interval_s": 3600}}),
@@ -1019,6 +1030,84 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(synced["iterations"], [])
         self.assertEqual(synced["intakes"], [])
         self.assertEqual(self.db.get(inc_can["id"])["data"]["status"], "linked")
+
+    def test_pre_release_blocker_and_awaiting_release_and_error_fail_closed(self):
+        """[IT-0195d245] blocks_release, awaiting_release, and pre-release check errors block closure."""
+        # 1. Open blocks_release intake blocks closing the iteration and its linked intake.
+        it_blk = self.db.add("iteration", {"title": "Blocked release", "status": "verifying", "project": "demo"}, key="IT-pr-blk")["record"]
+        inc_blk = self.db.add("intake", {"title": "Main intake", "status": "linked", "work_items": [it_blk["id"]]}, key="IN-pr-main")["record"]
+        inc_hard = self.db.add("intake", {"title": "Hard blocker", "status": "new", "kind": "bug"}, key="IN-pr-hard")["record"]
+        self.db.link(inc_hard["id"], "blocks_release", it_blk["id"])
+        self._store().create_run(run_id="r-pr-blk", kind="background", status="done", intake_ref=inc_blk["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        # 2. verifying_stage == awaiting_release blocks closure even with no pre-release blockers.
+        it_aw = self.db.add("iteration", {"title": "Awaiting release", "status": "verifying",
+                                          "verifying_stage": "awaiting_release", "project": "demo"}, key="IT-aw")["record"]
+        inc_aw = self.db.add("intake", {"title": "Awaiting intake", "status": "linked", "work_items": [it_aw["id"]]}, key="IN-aw")["record"]
+        self._store().create_run(run_id="r-aw", kind="background", status="done", intake_ref=inc_aw["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+        self.assertEqual(self.db.get(it_blk["id"])["data"]["status"], "verifying")
+        self.assertEqual(self.db.get(inc_blk["id"])["data"]["status"], "linked")
+        self.assertEqual(self.db.get(it_aw["id"])["data"]["status"], "verifying")
+        self.assertEqual(self.db.get(inc_aw["id"])["data"]["status"], "linked")
+
+        # 3. collect_pre_release_for_iterations raising fails closed without mutating anything.
+        it_err = self.db.add("iteration", {"title": "PR error", "status": "in_progress", "project": "demo"}, key="IT-pr-err")["record"]
+        inc_err = self.db.add("intake", {"title": "PR err intake", "status": "linked", "work_items": [it_err["id"]]}, key="IN-pr-err")["record"]
+        self._store().create_run(run_id="r-pr-err", kind="background", status="done", intake_ref=inc_err["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        import intake as intake_mod
+        with mock.patch.object(intake_mod, "collect_pre_release_for_iterations", side_effect=RuntimeError("pr boom")):
+            synced_err = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced_err["iterations"], [])
+        self.assertEqual(synced_err["intakes"], [])
+        self.assertTrue(any("pre-release check failed" in w for w in synced_err["warnings"]))
+        self.assertEqual(self.db.get(it_err["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_err["id"])["data"]["status"], "linked")
+
+    def test_binding_issue_ref_and_task_type_exclusion_and_disabled_config(self):
+        """[IT-0195d245] binding.issue_ref intake blocks closure; non-impl task_type ignored; disabled config skips sync."""
+        it_i = self.db.add("iteration", {"title": "Issue bound", "status": "in_progress", "project": "demo"}, key="IT-iss")["record"]
+        inc_i = self.db.add("intake", {"title": "Issue bound intake", "status": "linked", "work_items": [it_i["id"]]}, key="IN-iss")["record"]
+        self._store().create_run(run_id="r-iss-done", kind="background", status="done", intake_ref=inc_i["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-iss-open", kind="background", status="running",
+                                 start_args={"binding": {"issue_ref": inc_i["alias"]}, "autopilot": {}})
+
+        # Done run with task_type=review should NOT make an intake eligible.
+        it_rev = self.db.add("iteration", {"title": "Review only", "status": "in_progress", "project": "demo"}, key="IT-rev")["record"]
+        inc_rev = self.db.add("intake", {"title": "Review only intake", "status": "linked", "work_items": [it_rev["id"]]}, key="IN-rev")["record"]
+        self._store().create_run(run_id="r-rev-done", kind="background", status="done", task_type="review",
+                                 intake_ref=inc_rev["id"], start_args={"autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+        self.assertEqual(self.db.get(it_i["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(it_rev["id"])["data"]["status"], "in_progress")
+
+        # When ready_reconcile.enabled is False, autopilot.tick skips _sync_completed_phase too.
+        it_dis = self.db.add("iteration", {"title": "Disabled sync", "status": "in_progress", "project": "demo"}, key="IT-dis")["record"]
+        inc_dis = self.db.add("intake", {"title": "Disabled sync intake", "status": "linked", "work_items": [it_dis["id"]]}, key="IN-dis")["record"]
+        self._store().create_run(run_id="r-dis-done", kind="background", status="done", intake_ref=inc_dis["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "ready_reconcile": {"enabled": False}}),
+            encoding="utf-8",
+        )
+        t0 = dt.datetime(2026, 12, 22, 12, 0, 0, tzinfo=dt.timezone.utc)
+        out = autopilot.tick(self.sr, now=t0, reader=_StubReader(), sched_cfg={"pools": {}, "task_types": {}},
+                             ready_reconcile_db=self.db)
+        self.assertIsNone(out["ready_reconcile"])
+        self.assertNotIn("synced_done", out)
+        self.assertEqual(self.db.get(it_dis["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_dis["id"])["data"]["status"], "linked")
 
 
 if __name__ == "__main__":

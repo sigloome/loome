@@ -1288,7 +1288,7 @@ class ReproTests(Base):
         self.assertEqual(hitl.list_items(self.sr), [])
 
     def test_finished_repro_runs_transition_to_done_not_ready_or_manual(self):
-        """Finished repro runs settle to `done` (never phantom `ready` or lingering `manual`)."""
+        """[IT-0195d245] Finished repro runs settle to `done` (never phantom `ready` or lingering `manual`)."""
         self.repro_row("r-ok", "ready", {"outcome": "reproduced", "evidence": "fails"})
         self.repro_row("r-no", "ready", {"outcome": "not_reproduced", "evidence": "passes"})
         self.repro_row("r-blk", "ready", {"outcome": "blocked", "needs": "db", "evidence": "missing"})

@@ -1220,6 +1220,8 @@ def _linked_iter_ids(intake_rec: dict, iter_by_key: dict[str, dict]) -> list[str
 
 
 def _is_eligible_done_run(row: dict) -> bool:
+    if row.get("task_type") in ("repro", "research", "review"):
+        return False
     ap = _ap(_sa(row))
     if ap.get("repro") or ap.get("prep"):
         return False
@@ -1385,11 +1387,12 @@ def sync_completed_work(
                 if it_direct is not None:
                     open_iter_ids.add(it_direct["id"])
             binding = sa.get("binding") if isinstance(sa.get("binding"), dict) else {}
-            b_intake = binding.get("intake_ref")
-            if b_intake:
-                rec = intake_by_key.get(str(b_intake))
-                if rec is not None:
-                    open_intake_ids.add(rec["id"])
+            for b_key in ("intake_ref", "issue_ref"):
+                b_in = binding.get(b_key)
+                if b_in:
+                    rec = intake_by_key.get(str(b_in))
+                    if rec is not None:
+                        open_intake_ids.add(rec["id"])
             for b_key in ("iteration_ref", "issue_ref"):
                 b_ref = binding.get(b_key)
                 if b_ref:
@@ -1426,6 +1429,7 @@ def sync_completed_work(
     for iid in eligible_intake_ids:
         candidate_iter_ids.update(intake_iters_map.get(iid, ()))
 
+    candidate_it_recs: list[dict] = []
     for it_id in sorted(candidate_iter_ids):
         it_rec = iter_by_id.get(it_id)
         if it_rec is None:
@@ -1433,6 +1437,8 @@ def sync_completed_work(
         idata = it_rec.get("data") or {}
         ist = str(idata.get("status") or "").lower()
         if ist not in ACTIVE_ITER_STATUSES:
+            continue
+        if idata.get("verifying_stage") == "awaiting_release":
             continue
         if it_id in iter_with_open_tasks or it_id in open_iter_ids_hitl or it_id in open_iter_ids:
             continue
@@ -1450,6 +1456,36 @@ def sync_completed_work(
                 break
         if blocked:
             continue
+        candidate_it_recs.append(it_rec)
+
+    pre_release_map: dict[str, dict] = {}
+    if candidate_it_recs and hasattr(db, "get_many"):
+        try:
+            import intake as intake_mod
+
+            collected = intake_mod.collect_pre_release_for_iterations(db, candidate_it_recs)
+        except Exception as exc:  # noqa: BLE001 - fail closed when blockers cannot be checked
+            out["warnings"].append(
+                f"sync_completed_work pre-release check failed: {type(exc).__name__}: {exc}; failing closed"
+            )
+            return out
+        if not isinstance(collected, dict):
+            out["warnings"].append("sync_completed_work pre-release check returned non-dict; failing closed")
+            return out
+        pre_release_map = collected
+
+    for it_rec in candidate_it_recs:
+        it_id = it_rec["id"]
+        if candidate_it_recs and hasattr(db, "get_many"):
+            entry = pre_release_map.get(it_id)
+            if not isinstance(entry, dict) or not isinstance(entry.get("open_hard"), list):
+                out["warnings"].append(
+                    f"sync_completed_work missing pre-release entry for {it_rec.get('alias') or it_id}; skipping"
+                )
+                continue
+            if entry["open_hard"]:
+                continue
+        idata = it_rec.get("data") or {}
         try:
             db.update(it_rec["id"], {"status": "done", "done_at": ts_iso}, expect_rev=it_rec.get("rev"))
         except Exception as exc:  # noqa: BLE001
