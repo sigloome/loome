@@ -108,10 +108,11 @@ The project gives a JSON rules file (config `paths.intake_rules`). Rules are tri
   "owner": "<username>",
   "default_priority": "P2",
   "trusted_requesters": ["$owner", "<trusted username>"],
-  "trusted_requesters_file": "<optional path to trusted requesters JSON>",
   "rules": [
-    {"id": "owner-bug", "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
-     "then": {"priority": "P1", "auto_start": true}}
+    {"id": "owner-bug", "when": {"requester": ["$owner"], "kind": ["bug"]},
+     "then": {"priority": "P1", "auto_start": true}},
+    {"id": "trusted-requesters", "when": {"requester": ["$trusted_requesters"]},
+     "then": {"auto_start": true}}
   ]
 }
 ```

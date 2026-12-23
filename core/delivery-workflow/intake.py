@@ -11,11 +11,14 @@ Python standard library only.
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
+import os
 import random
 import re
 import socket
+import stat
 import sys
 import time
 from pathlib import Path
@@ -245,23 +248,53 @@ def _validate_str_list(value, desc: str) -> list[str]:
     return list(value)
 
 
+def _resolve_trusted_requesters_path(raw_path: str, rules_dir: Path) -> Path:
+    p = Path(raw_path.strip()).expanduser()
+    if p.is_absolute():
+        if p.is_symlink():
+            raise IntakeError(f"trusted_requesters_file {p} must not be a symlink")
+        return p
+    cur = rules_dir
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if part != ".." and cur.is_symlink():
+            raise IntakeError(f"trusted_requesters_file {cur} must not be a symlink")
+    return cur
+
+
 def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise IntakeError(f"trusted_requesters_file in {rules_path} must be a non-empty string")
-    p = Path(raw_path.strip()).expanduser()
-    wl_path = p if p.is_absolute() else (rules_path.parent / p)
-    if wl_path.is_symlink():
-        raise IntakeError(f"trusted_requesters_file {wl_path} must not be a symlink")
+    wl_path = _resolve_trusted_requesters_path(raw_path, rules_path.parent)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        wl_data = json.loads(wl_path.read_text(encoding="utf-8"))
+        fd = os.open(wl_path, flags)
     except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise IntakeError(f"trusted_requesters_file {wl_path} must not be a symlink")
+        if exc.errno == errno.ENOENT:
+            raise IntakeError(f"trusted_requesters_file {wl_path} does not exist")
+        raise IntakeError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise IntakeError(f"trusted_requesters_file {wl_path} must be a regular file")
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            wl_data = json.loads(fh.read())
+    except (OSError, UnicodeDecodeError) as exc:
         raise IntakeError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
     except ValueError as exc:
         raise IntakeError(f"trusted_requesters_file {wl_path} is not valid JSON: {exc}")
     if not isinstance(wl_data, dict):
         raise IntakeError(f"trusted_requesters_file {wl_path} must be a JSON object")
     sv = wl_data.get("schema_version")
-    if isinstance(sv, bool) or sv != 1:
+    if type(sv) is not int or sv != 1:
         raise IntakeError(f"unsupported trusted_requesters_file schema_version in {wl_path}")
     return _validate_str_list(
         wl_data.get("requesters"),
@@ -282,7 +315,7 @@ def load_rules(path: Path | None) -> dict | None:
     if not isinstance(rules, dict):
         raise IntakeError(f"rules {path} must be a JSON object")
     sv = rules.get("schema_version")
-    if isinstance(sv, bool) or sv != 1:
+    if type(sv) is not int or sv != 1:
         raise IntakeError(f"unsupported rules schema_version in {path}")
     has_trusted = "trusted_requesters" in rules
     has_trusted_file = "trusted_requesters_file" in rules
@@ -321,12 +354,13 @@ def _expand_wanted(wanted: list[str], owner: str | None,
             if owner:
                 expanded.append(owner)
         elif w == "$trusted_requesters":
-            for entry in trusted_requesters or ():
-                if entry == "$owner":
-                    if owner:
-                        expanded.append(owner)
-                elif isinstance(entry, str) and entry:
-                    expanded.append(entry)
+            if isinstance(trusted_requesters, (list, tuple)):
+                for entry in trusted_requesters:
+                    if entry == "$owner":
+                        if owner:
+                            expanded.append(owner)
+                    elif isinstance(entry, str) and entry:
+                        expanded.append(entry)
         elif w:
             expanded.append(w)
     return expanded

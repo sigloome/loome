@@ -822,6 +822,24 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
         self.assertIn("must not be a symlink", d.stdout)
 
+        # Symlinked intermediate directory and non-regular directory target.
+        real_dir = ir_path.parent / "real-dir"
+        real_dir.mkdir()
+        (real_dir / "wl.json").write_text(json.dumps({"schema_version": 1, "requesters": ["bob"]}), encoding="utf-8")
+        sym_dir = ir_path.parent / "sym-dir"
+        sym_dir.symlink_to(real_dir)
+        ir["trusted_requesters_file"] = "sym-dir/wl.json"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("must not be a symlink", d.stdout)
+
+        ir["trusted_requesters_file"] = "real-dir"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("must be a regular file", d.stdout)
+
         bad_wl = ir_path.parent / "bad-trusted.json"
         ir["trusted_requesters_file"] = "bad-trusted.json"
         ir_path.write_text(json.dumps(ir), encoding="utf-8")
@@ -834,6 +852,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
             (["alice"], "must be a JSON object"),
             (None, "must be a JSON object"),
             ({"schema_version": True, "requesters": []}, "unsupported schema_version True"),
+            ({"schema_version": 1.0, "requesters": []}, "unsupported schema_version 1.0"),
             ({"schema_version": 2, "requesters": []}, "unsupported schema_version 2"),
             ({"schema_version": 1}, "'requesters' must be a list of non-empty strings"),
             ({"schema_version": 1, "requesters": "alice"}, "'requesters' must be a list of non-empty strings"),
@@ -843,6 +862,14 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
             d = run_doc()
             self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
             self.assertIn(needle, d.stdout)
+
+        # Float schema_version 1.0 on intake-rules.json is also rejected.
+        ir_float = json.loads(json.dumps(base_ir))
+        ir_float["schema_version"] = 1.0
+        ir_path.write_text(json.dumps(ir_float), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("unsupported schema_version 1.0", d.stdout)
 
 
 if __name__ == "__main__":

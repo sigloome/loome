@@ -2283,6 +2283,7 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
 
         for payload in (["alice"], None, {"schema_version": 2, "requesters": []},
                         {"schema_version": True, "requesters": []},
+                        {"schema_version": 1.0, "requesters": []},
                         {"requesters": ["alice"]},
                         {"schema_version": 1},
                         {"schema_version": 1, "requesters": "alice"},
@@ -2293,19 +2294,40 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
             with self.assertRaises(intake_mod.IntakeError):
                 intake_mod.load_rules(p_bad)
 
+        # Reject float schema_version 1.0 on intake-rules.json as well.
+        write_json(p_bad, {"schema_version": 1.0, "rules": []})
+        with self.assertRaises(intake_mod.IntakeError):
+            intake_mod.load_rules(p_bad)
+
+        # Direct symlink target, symlinked intermediate dir, and non-regular directory target.
         sym_wl = rules_dir / "sym-wl.json"
         sym_wl.symlink_to(rel_wl)
         write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "sym-wl.json", "rules": []})
         with self.assertRaises(intake_mod.IntakeError):
             intake_mod.load_rules(p_bad)
 
+        real_dir = rules_dir / "real-dir"
+        real_dir.mkdir()
+        write_json(real_dir / "wl.json", {"schema_version": 1, "requesters": ["bob"]})
+        sym_dir = rules_dir / "sym-dir"
+        sym_dir.symlink_to(real_dir)
+        write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "sym-dir/wl.json", "rules": []})
+        with self.assertRaises(intake_mod.IntakeError):
+            intake_mod.load_rules(p_bad)
+
+        write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "real-dir", "rules": []})
+        with self.assertRaises(intake_mod.IntakeError) as ctx:
+            intake_mod.load_rules(p_bad)
+        self.assertIn("regular file", str(ctx.exception))
+
     def test_rule_matches_and_apply_rules_with_trusted_requesters(self):
         intake_mod = self._intake_mod()
         rule_req = {"id": "trusted", "when": {"requester": ["$trusted_requesters"]},
                     "then": {"priority": "P1", "auto_start": True}}
 
-        # 3-arg backwards compatibility: $trusted_requesters without arg matches nothing.
+        # 3-arg backwards compatibility and guard against bare string trusted_requesters.
         self.assertFalse(intake_mod.rule_matches(rule_req, {"requester": "bob"}, "alice"))
+        self.assertFalse(intake_mod.rule_matches(rule_req, {"requester": "b"}, "alice", "bob"))
         self.assertTrue(intake_mod.rule_matches(
             {"id": "o", "when": {"requester": ["$owner"]}}, {"requester": "alice"}, "alice"))
 
@@ -2401,10 +2423,26 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         self.assertEqual(self.ok("intake", "show", other["alias"])["status"], "new")
         self.assertEqual(self.ok("intake", "apply-rules"), [])
 
-        # Repro later auto-accepts the bug using the persisted match.
+        # Updating rules to match a different rule/priority updates and persists rule_match on the existing new bug.
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "trusted_requesters": ["$owner", "bob"],
+            "trusted_requesters_file": "trusted-requesters.json",
+            "rules": [
+                {"id": "trusted-bug-p0", "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
+                 "then": {"priority": "P0", "auto_start": False}},
+            ],
+        })
+        updated = self.ok("intake", "apply-rules")
+        self.assertEqual([(u["id"], u["rule_match"]) for u in updated],
+                         [(b_bug["id"], {"rule": "trusted-bug-p0", "priority": "P0", "auto_start": False})])
+        self.assertEqual(self.ok("intake", "show", b_bug["alias"])["rule_match"],
+                         {"rule": "trusted-bug-p0", "priority": "P0", "auto_start": False})
+
+        # Repro later auto-accepts the bug using the updated persisted match.
         reproed = self.ok("intake", "repro", b_bug["alias"], "--evidence", "repro.sh", "--by", "agent")
         self.assertEqual(reproed["status"], "accepted")
-        self.assertEqual(reproed["rule"], "trusted-bug")
+        self.assertEqual(reproed["rule"], "trusted-bug-p0")
 
 
 if __name__ == "__main__":

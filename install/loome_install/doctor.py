@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
+import stat
 from pathlib import Path
 
 from . import ledger as ledger_mod
@@ -453,6 +455,22 @@ def _validate_intake_rule(rule: object, label: str) -> list[str]:
     return errors
 
 
+def _resolve_trusted_requesters_path(raw_path: str, rules_dir: Path, ir_path: Path) -> tuple[Path | None, str | None]:
+    p = Path(raw_path.strip()).expanduser()
+    if p.is_absolute():
+        if p.is_symlink():
+            return None, f"workflow ({ir_path}): trusted_requesters_file ({p}) must not be a symlink"
+        return p, None
+    cur = rules_dir
+    for part in p.parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        if part != ".." and cur.is_symlink():
+            return None, f"workflow ({ir_path}): trusted_requesters_file ({cur}) must not be a symlink"
+    return cur, None
+
+
 def _validate_trusted_requesters(ir_data: dict, ir_path: Path) -> list[str]:
     """Validate optional inline and file-backed trusted requester whitelists in intake-rules.json."""
     errors: list[str] = []
@@ -464,43 +482,55 @@ def _validate_trusted_requesters(ir_data: dict, ir_path: Path) -> list[str]:
         raw_trf = ir_data["trusted_requesters_file"]
         if not isinstance(raw_trf, str) or not raw_trf.strip():
             errors.append(f"workflow ({ir_path}): 'trusted_requesters_file' must be a non-empty string")
-        else:
-            p_trf = Path(raw_trf.strip()).expanduser()
-            trf_path = p_trf if p_trf.is_absolute() else (ir_path.parent / p_trf)
-            if trf_path.is_symlink():
-                errors.append(
-                    f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must not be a symlink"
-                )
-            elif not trf_path.is_file():
-                errors.append(
-                    f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) does not exist"
-                )
+            return errors
+        trf_path, sym_err = _resolve_trusted_requesters_path(raw_trf, ir_path.parent, ir_path)
+        if sym_err is not None or trf_path is None:
+            if sym_err:
+                errors.append(sym_err)
+            return errors
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(trf_path, flags)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                errors.append(f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must not be a symlink")
+            elif exc.errno == errno.ENOENT:
+                errors.append(f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) does not exist")
             else:
-                try:
-                    loaded_trf = json.loads(trf_path.read_text(encoding="utf-8"))
-                except (OSError, ValueError) as exc:
-                    errors.append(
-                        f"workflow ({ir_path}): invalid trusted_requesters_file {trf_path} ({exc})"
-                    )
-                else:
-                    if not isinstance(loaded_trf, dict):
-                        errors.append(
-                            f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must be a JSON object"
-                        )
-                    else:
-                        trf_sv = loaded_trf.get("schema_version")
-                        if isinstance(trf_sv, bool) or trf_sv != 1:
-                            errors.append(
-                                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
-                                f"unsupported schema_version {trf_sv!r} (expected 1)"
-                            )
-                        trf_reqs = loaded_trf.get("requesters")
-                        if (not isinstance(trf_reqs, list)
-                                or not all(isinstance(r, str) and r.strip() for r in trf_reqs)):
-                            errors.append(
-                                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
-                                "'requesters' must be a list of non-empty strings"
-                            )
+                errors.append(f"workflow ({ir_path}): cannot read trusted_requesters_file {trf_path} ({exc})")
+            return errors
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            os.close(fd)
+            errors.append(f"workflow ({ir_path}): cannot read trusted_requesters_file {trf_path} ({exc})")
+            return errors
+        if not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            errors.append(f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must be a regular file")
+            return errors
+        try:
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                loaded_trf = json.loads(fh.read())
+        except (OSError, ValueError) as exc:
+            errors.append(f"workflow ({ir_path}): invalid trusted_requesters_file {trf_path} ({exc})")
+            return errors
+        if not isinstance(loaded_trf, dict):
+            errors.append(f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must be a JSON object")
+            return errors
+        trf_sv = loaded_trf.get("schema_version")
+        if type(trf_sv) is not int or trf_sv != 1:
+            errors.append(
+                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
+                f"unsupported schema_version {trf_sv!r} (expected 1)"
+            )
+        trf_reqs = loaded_trf.get("requesters")
+        if (not isinstance(trf_reqs, list)
+                or not all(isinstance(r, str) and r.strip() for r in trf_reqs)):
+            errors.append(
+                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
+                "'requesters' must be a list of non-empty strings"
+            )
     return errors
 
 
@@ -726,7 +756,7 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                         )
                     else:
                         sv = ir_data.get("schema_version")
-                        if isinstance(sv, bool) or sv != 1:
+                        if type(sv) is not int or sv != 1:
                             problems.append(
                                 f"workflow ({ir_path}): unsupported schema_version {sv!r} (expected 1)"
                             )
