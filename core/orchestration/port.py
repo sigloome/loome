@@ -19,11 +19,15 @@ class OrchestrationError(RuntimeError):
         code: str = "orchestration_error",
         retryable: bool = False,
         detail: dict[str, Any] | None = None,
+        dispatch_id: str | None = None,
+        residual_resources: Sequence[dict[str, Any]] = (),
     ) -> None:
         super().__init__(message)
         self.code = code
         self.retryable = retryable
         self.detail = dict(detail) if detail is not None else {}
+        self.dispatch_id = dispatch_id
+        self.residual_resources = [dict(r) for r in residual_resources if isinstance(r, dict)]
 
 
 class UnsupportedRequest(OrchestrationError, ValueError):
@@ -58,6 +62,7 @@ class WorkerSpec:
     write_access: bool = True
     setup: str | None = None
     terminal: str | None = None
+    from_handle: str | None = None
     retry_of: str | None = None
     timeout_ms: int | None = None
     extra: dict[str, Any] = field(default_factory=dict)

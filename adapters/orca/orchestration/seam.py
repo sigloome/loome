@@ -57,6 +57,7 @@ class DispatchPointer:
     spec_path: Path | None = None
     agent: str = ""
     on_server: str | None = None
+    from_handle: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -190,12 +191,22 @@ def dispatch_item(
     spec_dir: Path | str | None = None,
     write_access: bool = True,
     timeout_ms: int | None = None,
+    from_handle: str | None = None,
+    ensure_coordinator: bool = False,
+    coordinator_worktree: Path | str | None = None,
+    cleanup_on_start_failure: bool = True,
 ) -> DispatchPointer:
     """Write a governance spec file and delegate run/task/worktree/worker creation to Orca."""
     if write_access is False:
         raise UnsupportedRequest(
             "Orca worker-start cannot enforce read_only_tools; route read-only reviews through core/runner"
         )
+
+    effective_from = from_handle.strip() if isinstance(from_handle, str) and from_handle.strip() else None
+    if not effective_from:
+        effective_from = getattr(executor, "from_handle", None)
+    if not effective_from and ensure_coordinator and hasattr(executor, "ensure_coordinator_terminal"):
+        effective_from = executor.ensure_coordinator_terminal(coordinator_worktree)
 
     effective_agent = _resolve_agent(executor, agent)
     spec_text = render_spec_markdown(
@@ -210,16 +221,17 @@ def dispatch_item(
 
     active_run_id = run_id
     if not active_run_id:
-        active_run_id = executor.create_run(f"{item_ref}: {objective}")["run_id"]
+        run_kwargs: dict[str, Any] = {}
+        if effective_from:
+            run_kwargs["from_handle"] = effective_from
+        active_run_id = executor.create_run(f"{item_ref}: {objective}", **run_kwargs)["run_id"]
 
     task_id: str | None = None
     if deps:
-        created_task = executor.create_task(
-            active_run_id,
-            spec_text,
-            deps=tuple(deps),
-            title=item_ref,
-        )
+        task_kwargs: dict[str, Any] = {"deps": tuple(deps), "title": item_ref}
+        if effective_from:
+            task_kwargs["from_handle"] = effective_from
+        created_task = executor.create_task(active_run_id, spec_text, **task_kwargs)
         task_id = created_task["task_id"]
 
     worker_spec = WorkerSpec(
@@ -239,9 +251,23 @@ def dispatch_item(
         keep_open=keep_open,
         write_access=write_access,
         setup=setup,
+        from_handle=effective_from,
         timeout_ms=timeout_ms,
     )
-    handle = executor.start_worker(worker_spec)
+    try:
+        handle = executor.start_worker(worker_spec)
+    except OrchestrationError as exc:
+        if (
+            cleanup_on_start_failure
+            and (exc.dispatch_id or exc.residual_resources)
+            and hasattr(executor, "cleanup_residual_resources")
+        ):
+            exc.detail["cleanup"] = executor.cleanup_residual_resources(
+                exc.dispatch_id,
+                exc.residual_resources,
+            )
+        raise
+
     return DispatchPointer(
         item_ref=item_ref,
         run_id=handle.run_id or active_run_id,
@@ -251,6 +277,7 @@ def dispatch_item(
         spec_path=spec_path,
         agent=effective_agent,
         on_server=on_server,
+        from_handle=effective_from,
     )
 
 
@@ -374,10 +401,15 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="orca-orchestration-seam")
     p.add_argument("--orca-bin", help="Override Orca CLI binary path")
     p.add_argument("--environment", default="local", help="Orca environment selector (default: local)")
+    p.add_argument("--from", dest="from_handle", help="Coordinator sender terminal/session handle")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     pf = sub.add_parser("preflight")
     pf.add_argument("--agent")
+
+    ec = sub.add_parser("ensure-coordinator")
+    ec.add_argument("--worktree")
+    ec.add_argument("--title", default="loome-coordinator")
 
     dp = sub.add_parser("dispatch")
     dp.add_argument("--item-ref", required=True)
@@ -399,6 +431,9 @@ def _build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--setup")
     dp.add_argument("--spec-dir")
     dp.add_argument("--timeout-ms", type=int)
+    dp.add_argument("--ensure-coordinator", action="store_true")
+    dp.add_argument("--coordinator-worktree")
+    dp.add_argument("--no-cleanup-on-start-failure", action="store_true")
     dp.add_argument("--read-only", action="store_true", help="Sets write_access=False (refused safely)")
 
     cl = sub.add_parser("collect")
@@ -422,7 +457,11 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
-    exec_impl = OrcaOrchestrationExecutor(orca_bin=args.orca_bin, environment=args.environment)
+    exec_impl = OrcaOrchestrationExecutor(
+        orca_bin=args.orca_bin,
+        environment=args.environment,
+        from_handle=args.from_handle,
+    )
 
     if args.cmd == "preflight":
         pre = exec_impl.preflight(agent=args.agent, environment=args.environment)
@@ -440,6 +479,11 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if pre.ok else 1
 
     try:
+        if args.cmd == "ensure-coordinator":
+            handle = exec_impl.ensure_coordinator_terminal(args.worktree, title=args.title)
+            print(json.dumps({"ok": True, "handle": handle}))
+            return 0
+
         if args.cmd == "dispatch":
             ptr = dispatch_item(
                 exec_impl,
@@ -463,6 +507,10 @@ def main(argv: list[str] | None = None) -> int:
                 spec_dir=args.spec_dir,
                 write_access=not args.read_only,
                 timeout_ms=args.timeout_ms,
+                from_handle=args.from_handle,
+                ensure_coordinator=args.ensure_coordinator,
+                coordinator_worktree=args.coordinator_worktree,
+                cleanup_on_start_failure=not args.no_cleanup_on_start_failure,
             )
             print(json.dumps({"ok": True, **ptr.to_dict()}))
             return 0

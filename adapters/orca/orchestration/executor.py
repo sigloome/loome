@@ -123,6 +123,14 @@ def _normalize_liveness(raw: Any, *, state_hint: str = "") -> str:
 
 
 def _extract_receipt_mode(result: dict[str, Any], *, default: str = "") -> str:
+    delivery = result.get("delivery")
+    if isinstance(delivery, str) and delivery.strip():
+        return delivery.strip()
+    if isinstance(delivery, dict):
+        for key in ("mode", "receiptMode", "deliveryMode", "kind"):
+            val = delivery.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
     for key in ("receiptMode", "deliveryMode", "delivery_mode"):
         val = result.get(key)
         if isinstance(val, str) and val.strip():
@@ -300,10 +308,12 @@ class OrcaOrchestrationExecutor:
         orca_bin: str | Path | None = None,
         environment: str = "local",
         timeout: int = DEFAULT_TIMEOUT,
+        from_handle: str | None = None,
     ) -> None:
         self.orca_bin = orca_bin
         self.environment = environment or "local"
         self.timeout = timeout
+        self.from_handle = from_handle.strip() if isinstance(from_handle, str) and from_handle.strip() else None
 
     def _bin(self) -> str:
         resolved = resolve_orca_bin(self.orca_bin)
@@ -355,18 +365,68 @@ class OrcaOrchestrationExecutor:
         if isinstance(parsed, dict):
             if proc.returncode == 0 and parsed.get("ok") is True:
                 res = parsed.get("result")
-                return res if isinstance(res, dict) else {"value": res}
-            err = parsed.get("error")
-            if isinstance(err, dict):
-                code = _as_str(err.get("code")) or f"exit_{proc.returncode}"
-                msg = _as_str(err.get("message")) or (proc.stderr or proc.stdout).strip() or code
-                data = err.get("data") if isinstance(err.get("data"), dict) else {}
-                raise OrchestrationError(
-                    msg,
-                    code=code,
-                    retryable=code in ("timeout", "runtime_unavailable", "connection_lost"),
-                    detail={**data, "command": cmd, "returncode": proc.returncode},
+                if not (isinstance(res, dict) and res.get("state") == "failed"):
+                    return res if isinstance(res, dict) else {"value": res}
+
+            err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
+            res = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
+            err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
+
+            dispatch_id = (
+                _as_str(res.get("dispatchId"))
+                or _as_str((res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}).get("id"))
+                or _as_str(err_data.get("dispatchId"))
+                or _as_str(parsed.get("dispatchId"))
+                or None
+            )
+            raw_residual = (
+                res.get("residualResources")
+                if isinstance(res.get("residualResources"), list)
+                else (
+                    err_data.get("residualResources")
+                    if isinstance(err_data.get("residualResources"), list)
+                    else (
+                        parsed.get("residualResources")
+                        if isinstance(parsed.get("residualResources"), list)
+                        else []
+                    )
                 )
+            )
+            residual_resources = [dict(item) for item in raw_residual if isinstance(item, dict)]
+
+            last_err = res.get("lastError") if isinstance(res.get("lastError"), dict) else {}
+            code = (
+                _as_str(err.get("code"))
+                or _as_str(last_err.get("code"))
+                or _as_str(res.get("failedStage"))
+                or _as_str(res.get("stage"))
+                or _as_str(res.get("state"))
+                or _as_str(parsed.get("state"))
+                or f"exit_{proc.returncode}"
+            )
+            msg = (
+                _as_str(err.get("message"))
+                or _as_str(last_err.get("message"))
+                or _as_str(res.get("message"))
+                or _as_str(parsed.get("message"))
+                or (proc.stderr or proc.stdout).strip()
+                or code
+            )
+            detail_payload = {**res, **err_data}
+            if not detail_payload and parsed.get("state") == "failed":
+                detail_payload = dict(parsed)
+            if dispatch_id:
+                detail_payload.setdefault("dispatchId", dispatch_id)
+            if residual_resources:
+                detail_payload.setdefault("residualResources", residual_resources)
+            raise OrchestrationError(
+                msg,
+                code=code,
+                retryable=code in ("timeout", "runtime_unavailable", "connection_lost"),
+                detail={**detail_payload, "command": cmd, "returncode": proc.returncode},
+                dispatch_id=dispatch_id,
+                residual_resources=residual_resources,
+            )
 
         detail = (proc.stderr or proc.stdout or f"exit status {proc.returncode}").strip()
         raise OrchestrationError(
@@ -492,10 +552,134 @@ class OrcaOrchestrationExecutor:
             detail=detail_base,
         )
 
-    def create_run(self, objective: str, environment: str = "local") -> dict[str, Any]:
+    def ensure_coordinator_terminal(
+        self,
+        worktree: Path | str | None = None,
+        *,
+        title: str = "loome-coordinator",
+        environment: str | None = None,
+        keep_open: bool = True,
+    ) -> str:
+        """Return an existing live Orca terminal handle matching `title`, or create one.
+
+        Allows headless CLI / launchd callers (with no active chat session) to pass `--from <handle>`
+        against `orcad` instead of failing with `no_active_sender_terminal`.
+        """
         env = environment or self.environment
+        wt_arg = _worktree_arg(worktree)
+
+        list_args = ["terminal", "list"]
+        if wt_arg:
+            list_args.extend(["--worktree", wt_arg])
+        try:
+            listed = self._run_json(list_args, environment=env, full=False)
+            for term in listed.get("terminals") or []:
+                if not isinstance(term, dict):
+                    continue
+                handle = _as_str(term.get("handle")) or _as_str(term.get("id"))
+                term_title = _as_str(term.get("title")) or _as_str(term.get("tabTitle")) or _as_str(term.get("name"))
+                if handle and title and term_title == title:
+                    return handle
+        except OrchestrationError:
+            pass
+
+        create_args = ["terminal", "create"]
+        if wt_arg:
+            create_args.extend(["--worktree", wt_arg])
+        if title:
+            create_args.extend(["--title", title])
+        if keep_open:
+            create_args.append("--keep-open")
+        created = self._run_json(create_args, environment=env, full=False)
+        term_obj = created.get("terminal") if isinstance(created.get("terminal"), dict) else created
+        handle = _as_str(term_obj.get("handle")) or _as_str(term_obj.get("id")) or _as_str(created.get("handle"))
+        if not handle:
+            raise OrchestrationError(
+                "terminal create response missing terminal handle",
+                code="invalid_response",
+                detail=created,
+            )
+        return handle
+
+    def cleanup_residual_resources(
+        self,
+        dispatch_id: str | None,
+        residual_resources: Sequence[dict[str, Any]] = (),
+        *,
+        environment: str | None = None,
+    ) -> dict[str, Any]:
+        """Best-effort release/removal of failed worker-start dispatch, terminal, and created worktrees."""
+        env = environment or self.environment
+        summary: dict[str, Any] = {
+            "stopped": False,
+            "released": False,
+            "removed_worktrees": [],
+            "closed_terminals": [],
+            "errors": [],
+        }
+        if dispatch_id:
+            try:
+                self._run_json(
+                    ["orchestration", "worker-stop", "--dispatch", dispatch_id],
+                    environment=env,
+                    full=True,
+                )
+                summary["stopped"] = True
+            except OrchestrationError as exc:
+                summary["errors"].append(f"worker-stop: {exc}")
+            try:
+                self._run_json(
+                    ["orchestration", "worker-release", "--dispatch", dispatch_id],
+                    environment=env,
+                    full=True,
+                )
+                summary["released"] = True
+            except OrchestrationError as exc:
+                summary["errors"].append(f"worker-release: {exc}")
+
+        for res in residual_resources:
+            if not isinstance(res, dict):
+                continue
+            kind = _as_str(res.get("kind"))
+            action = _as_str(res.get("action"))
+            res_id = _as_str(res.get("id"))
+            if kind == "worktree" and action in ("created_top_level", "created_child", "created") and res_id:
+                selector = res_id if res_id.startswith(SELECTOR_PREFIXES) else f"id:{res_id}"
+                try:
+                    self._run_json(
+                        ["worktree", "rm", "--worktree", selector, "--force", "--delete-branch"],
+                        environment=env,
+                        full=False,
+                    )
+                    summary["removed_worktrees"].append(selector)
+                except OrchestrationError as exc:
+                    summary["errors"].append(f"worktree-rm({selector}): {exc}")
+            elif kind == "terminal" and res_id.startswith("term_") and not dispatch_id:
+                try:
+                    self._run_json(
+                        ["terminal", "close", "--terminal", res_id],
+                        environment=env,
+                        full=False,
+                    )
+                    summary["closed_terminals"].append(res_id)
+                except OrchestrationError as exc:
+                    summary["errors"].append(f"terminal-close({res_id}): {exc}")
+        return summary
+
+    def create_run(
+        self,
+        objective: str,
+        environment: str = "local",
+        *,
+        from_handle: str | None = None,
+    ) -> dict[str, Any]:
+        env = environment or self.environment
+        args = ["orchestration", "run-create", "--objective", objective]
+        sender = from_handle or self.from_handle
+        if sender:
+            args.extend(["--from", sender])
         res = self._run_json(
-            ["orchestration", "run-create", "--objective", objective],
+            args,
             environment=env,
             full=True,
         )
@@ -521,6 +705,7 @@ class OrcaOrchestrationExecutor:
         display_name: str | None = None,
         parent_task_id: str | None = None,
         environment: str | None = None,
+        from_handle: str | None = None,
     ) -> dict[str, Any]:
         args = ["orchestration", "task-create", "--run", run_id]
         stdin_text = None
@@ -537,6 +722,9 @@ class OrcaOrchestrationExecutor:
             args.extend(["--deps", json.dumps(list(deps))])
         if parent_task_id:
             args.extend(["--parent", parent_task_id])
+        sender = from_handle or self.from_handle
+        if sender:
+            args.extend(["--from", sender])
 
         res = self._run_json(args, environment=environment, full=True, stdin_text=stdin_text)
         task_obj = res.get("task") if isinstance(res.get("task"), dict) else res
@@ -618,6 +806,9 @@ class OrcaOrchestrationExecutor:
             args.append("--keep-open")
         if spec.timeout_ms is not None:
             args.extend(["--timeout-ms", str(spec.timeout_ms)])
+        sender = spec.from_handle or self.from_handle
+        if sender:
+            args.extend(["--from", sender])
 
         env = spec.environment or self.environment
         req_timeout = None
@@ -755,6 +946,7 @@ class OrcaOrchestrationExecutor:
         delivery: str | None = None,
         run_id: str | None = None,
         for_message_id: str | None = None,
+        from_handle: str | None = None,
     ) -> dict[str, Any]:
         args = [
             "orchestration", "send",
@@ -770,6 +962,9 @@ class OrcaOrchestrationExecutor:
             args.extend(["--run", run_id])
         if for_message_id:
             args.extend(["--for", for_message_id])
+        sender = from_handle or self.from_handle
+        if sender:
+            args.extend(["--from", sender])
 
         res = self._run_json(args, full=True)
         msg = res.get("message") if isinstance(res.get("message"), dict) else {}

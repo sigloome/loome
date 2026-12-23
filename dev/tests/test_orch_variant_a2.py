@@ -31,6 +31,7 @@ from adapters.orca.orchestration.seam import (  # noqa: E402
 )
 from core.orchestration import (  # noqa: E402
     MailboxEvent,
+    OrchestrationError,
     OrchestrationExecutor,
     UnsupportedRequest,
     WorkerHandle,
@@ -85,6 +86,15 @@ elif cmd == "agent" and len(args) > 1 and args[1] == "installed":
     agents = [{{"id": a.strip(), "name": a.strip().title(), "default": a.strip() == "antigravity"}}
               for a in raw_agents.split(",") if a.strip()]
     emit_ok({{"agents": agents}})
+elif cmd == "terminal" and len(args) > 1 and args[1] == "list":
+    if os.environ.get("STUB_ORCA_EXISTING_TERM"):
+        emit_ok({{"terminals": [{{"handle": "term_coord_1", "title": "loome-coordinator"}}]}})
+    else:
+        emit_ok({{"terminals": []}})
+elif cmd == "terminal" and len(args) > 1 and args[1] == "create":
+    emit_ok({{"terminal": {{"handle": "term_coord_1", "title": "loome-coordinator"}}}})
+elif cmd == "worktree" and len(args) > 1 and args[1] == "rm":
+    emit_ok({{"removed": True, "branchDeleted": True}})
 elif sub == "run-create":
     obj = args[args.index("--objective") + 1]
     emit_ok({{"run": {{"id": "run_stub_001", "objective": obj, "consumer_generation": 1}}}})
@@ -93,6 +103,23 @@ elif sub == "task-create":
     title = args[args.index("--task-title") + 1] if "--task-title" in args else ""
     emit_ok({{"task": {{"id": "task_stub_001", "run_id": run_id, "task_title": title, "status": "ready"}}}})
 elif sub == "worker-start":
+    if os.environ.get("STUB_ORCA_START_RESIDUAL_FAIL"):
+        print(json.dumps({{
+            "id": "req-1",
+            "ok": False,
+            "result": {{
+                "state": "failed",
+                "stage": "dispatch_input",
+                "failedStage": "dispatch_input",
+                "dispatchId": "ctx_fail_99",
+                "lastError": {{"code": "dispatch_input_failed", "message": "worker input rejected"}},
+                "residualResources": [
+                    {{"kind": "worktree", "action": "created_top_level", "id": "repo-1::/tmp/leak-wt"}},
+                    {{"kind": "terminal", "role": "agent", "action": "created", "id": "structworker_leak_1"}},
+                ],
+            }},
+        }}))
+        sys.exit(1)
     wt_val = args[args.index("--worktree") + 1] if "--worktree" in args else "new-top-level"
     wt_out = os.environ.get("STUB_ORCA_WORKTREE_OUT") or (
         wt_val.split(":", 1)[1] if wt_val.startswith("path:") else f"/tmp/orca-wt/{{wt_val}}"
@@ -200,8 +227,9 @@ elif sub == "worker-list":
     }})
 elif sub == "send":
     mode = os.environ.get("STUB_ORCA_SEND_MODE", "follow_up")
+    key = os.environ.get("STUB_ORCA_SEND_KEY", "receiptMode")
     emit_ok({{
-        "receiptMode": mode,
+        key: mode,
         "message": {{
             "id": "msg_stub_1",
             "run_id": "run_stub_001",
@@ -613,6 +641,110 @@ class OrcaThinSeamTests(unittest.TestCase):
             p_act = run_cli(act, "--dispatch-id", "ctx_stub_001")
             self.assertEqual(p_act.returncode, 0, p_act.stderr)
             self.assertTrue(json.loads(p_act.stdout)["ok"])
+
+        p_ec = run_cli("ensure-coordinator", "--worktree", "name:loome")
+        self.assertEqual(p_ec.returncode, 0, p_ec.stderr)
+        self.assertEqual(json.loads(p_ec.stdout)["handle"], "term_coord_1")
+
+    def test_send_and_rework_read_delivery_field_accurately(self):
+        os.environ["STUB_ORCA_SEND_KEY"] = "delivery"
+        for mode in ("follow_up", "reopened", "started_fresh"):
+            os.environ["STUB_ORCA_SEND_MODE"] = mode
+            try:
+                res = request_rework(self.exec, "ctx_stub_001", feedback="please fix")
+            finally:
+                os.environ.pop("STUB_ORCA_SEND_MODE", None)
+            self.assertEqual(res["receipt_mode"], mode)
+        os.environ.pop("STUB_ORCA_SEND_KEY", None)
+
+    def test_failed_worker_start_parses_residual_and_cleans_up(self):
+        os.environ["STUB_ORCA_START_RESIDUAL_FAIL"] = "1"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx:
+                dispatch_item(
+                    self.exec,
+                    item_ref="IN-LEAK",
+                    objective="Fail start cleanly",
+                    repo="name:loome",
+                    agent="codex",
+                    spec_dir=self.tmp / "specs-fail",
+                    cleanup_on_start_failure=True,
+                )
+        finally:
+            os.environ.pop("STUB_ORCA_START_RESIDUAL_FAIL", None)
+
+        err = ctx.exception
+        self.assertEqual(err.code, "dispatch_input_failed")
+        self.assertEqual(err.dispatch_id, "ctx_fail_99")
+        self.assertEqual(len(err.residual_resources), 2)
+        cleanup = err.detail.get("cleanup", {})
+        self.assertTrue(cleanup.get("stopped"))
+        self.assertTrue(cleanup.get("released"))
+        self.assertEqual(cleanup.get("removed_worktrees"), ["id:repo-1::/tmp/leak-wt"])
+
+        calls = [c["args"][:3] for c in self._calls()]
+        self.assertIn(["orchestration", "worker-stop", "--dispatch"], calls)
+        self.assertIn(["orchestration", "worker-release", "--dispatch"], calls)
+        self.assertIn(["worktree", "rm", "--worktree"], calls)
+
+        # Opting out of cleanup preserves error metadata without calling stop/release/rm.
+        self.log.unlink()
+        os.environ["STUB_ORCA_START_RESIDUAL_FAIL"] = "1"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx_no_clean:
+                dispatch_item(
+                    self.exec,
+                    item_ref="IN-NOCLEAN",
+                    objective="No cleanup",
+                    repo="name:loome",
+                    agent="codex",
+                    spec_dir=self.tmp / "specs-noclean",
+                    cleanup_on_start_failure=False,
+                )
+        finally:
+            os.environ.pop("STUB_ORCA_START_RESIDUAL_FAIL", None)
+        self.assertEqual(ctx_no_clean.exception.dispatch_id, "ctx_fail_99")
+        self.assertNotIn("cleanup", ctx_no_clean.exception.detail)
+        cmds_only = [c["args"][:2] for c in self._calls()]
+        self.assertNotIn(["orchestration", "worker-stop"], cmds_only)
+
+    def test_ensure_coordinator_terminal_reuses_and_passes_from_handle(self):
+        h1 = self.exec.ensure_coordinator_terminal("name:loome")
+        self.assertEqual(h1, "term_coord_1")
+        calls1 = [c["args"][:2] for c in self._calls()]
+        self.assertEqual(calls1, [["terminal", "list"], ["terminal", "create"]])
+
+        self.log.unlink()
+        os.environ["STUB_ORCA_EXISTING_TERM"] = "1"
+        try:
+            h2 = self.exec.ensure_coordinator_terminal("name:loome")
+        finally:
+            os.environ.pop("STUB_ORCA_EXISTING_TERM", None)
+        self.assertEqual(h2, "term_coord_1")
+        calls2 = [c["args"][:2] for c in self._calls()]
+        self.assertEqual(calls2, [["terminal", "list"]])  # reused without create
+
+        self.log.unlink()
+        ptr = dispatch_item(
+            self.exec,
+            item_ref="IN-HEADLESS",
+            objective="Headless run",
+            repo="name:loome",
+            deps=("task_0",),
+            agent="codex",
+            ensure_coordinator=True,
+            coordinator_worktree="name:loome",
+            spec_dir=self.tmp / "specs-headless",
+        )
+        self.assertEqual(ptr.from_handle, "term_coord_1")
+        for call in self._calls():
+            sub_args = call["args"]
+            if sub_args[:2] in (
+                ["orchestration", "run-create"],
+                ["orchestration", "task-create"],
+                ["orchestration", "worker-start"],
+            ):
+                self.assertEqual(sub_args[sub_args.index("--from") + 1], "term_coord_1")
 
 
 if __name__ == "__main__":
