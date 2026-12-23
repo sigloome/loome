@@ -547,13 +547,16 @@ def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
     if root.is_symlink() or not root.is_dir():
         return []
     out: list[tuple[str, str, Path]] = []
-    for p in sorted(root.glob("*/*.jsonl")):
-        if p.is_symlink() or not p.is_file():
+    for proj in sorted(root.iterdir()):
+        if proj.is_symlink() or not proj.is_dir():
             continue
-        sid = p.stem
-        if not SESSION_ID.match(sid):
-            continue
-        out.append(("claude-code", sid, p))
+        for p in sorted(proj.glob("*.jsonl")):
+            if p.is_symlink() or not p.is_file():
+                continue
+            sid = p.stem
+            if not SESSION_ID.match(sid):
+                continue
+            out.append(("claude-code", sid, p))
     return out
 
 
@@ -624,7 +627,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             duration_ms = 0
             if isinstance(last_ts, int) and last_kind in ("human", "tool", "hook"):
                 delta = ts_ms - last_ts
-                if 0 < delta <= _TEL_MAX_API_MS:
+                if 0 <= delta <= _TEL_MAX_API_MS:
                     duration_ms = delta
                     if dedup_key:
                         turn_start_map[dedup_key] = last_ts

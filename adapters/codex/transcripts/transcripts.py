@@ -589,21 +589,29 @@ def _tel_int(val) -> int:
 
 def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
     """Return `(host, session_id, path)` for Codex rollout transcripts under `sessions/`."""
-    root = codex_home(env) / "sessions"
+    home = codex_home(env)
+    if home.is_symlink():
+        return []
+    root = home / "sessions"
     if root.is_symlink() or not root.is_dir():
         return []
     out: list[tuple[str, str, Path]] = []
-    for p in sorted(root.rglob("rollout-*.jsonl")):
-        if p.is_symlink() or not p.is_file():
-            continue
-        name = p.stem
-        # rollout-YYYY-MM-DDTHH-MM-SS-<session_id>
-        parts = name.split("-")
-        sid = "-".join(parts[6:]) if len(parts) > 6 else name
-        if not SESSION_ID.match(sid):
-            sid = name[:128]
-        out.append(("codex", sid, p))
-    return out
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not (Path(dirpath) / d).is_symlink())
+        for fname in sorted(filenames):
+            if not (fname.startswith("rollout-") and fname.endswith(".jsonl")):
+                continue
+            p = Path(dirpath) / fname
+            if p.is_symlink() or not p.is_file():
+                continue
+            name = p.stem
+            # rollout-YYYY-MM-DDTHH-MM-SS-<session_id>
+            parts = name.split("-")
+            sid = "-".join(parts[6:]) if len(parts) > 6 else name
+            if not SESSION_ID.match(sid):
+                sid = name[:128]
+            out.append(("codex", sid, p))
+    return sorted(out, key=lambda item: str(item[2]))
 
 
 def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
@@ -621,6 +629,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
         raw_model = p.get("model")
         if isinstance(raw_model, str) and raw_model.strip():
             state["last_model"] = raw_model.strip()
+        state["api_turn_start_ms"] = ts_ms
         state["last_kind"] = "turn_start"
         state["last_ts_ms"] = ts_ms
         return events
@@ -632,6 +641,20 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             last_usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
             total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else None
             prev_total = state.get("codex_prev_total") if isinstance(state.get("codex_prev_total"), dict) else {}
+            new_total = (
+                {
+                    "input_tokens": _tel_int(total_usage.get("input_tokens")),
+                    "output_tokens": _tel_int(total_usage.get("output_tokens")),
+                    "cached_input_tokens": _tel_int(total_usage.get("cached_input_tokens")),
+                    "cache_write_input_tokens": _tel_int(total_usage.get("cache_write_input_tokens")),
+                }
+                if total_usage
+                else None
+            )
+            if new_total is not None and prev_total and new_total == prev_total:
+                state["tail_seeked"] = False
+                state.pop("api_turn_start_ms", None)
+                return events
             raw_in = out_tok = cache_read = cache_write = 0
             if last_usage:
                 raw_in = _tel_int(last_usage.get("input_tokens"))
@@ -640,35 +663,27 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 cache_write = _tel_int(last_usage.get("cache_write_input_tokens"))
                 if state.get("tail_seeked"):
                     state["tail_seeked"] = False
-            elif total_usage:
+            elif new_total is not None:
                 if not prev_total and state.get("tail_seeked"):
-                    state["codex_prev_total"] = {
-                        "input_tokens": _tel_int(total_usage.get("input_tokens")),
-                        "output_tokens": _tel_int(total_usage.get("output_tokens")),
-                        "cached_input_tokens": _tel_int(total_usage.get("cached_input_tokens")),
-                        "cache_write_input_tokens": _tel_int(total_usage.get("cache_write_input_tokens")),
-                    }
+                    state["codex_prev_total"] = new_total
                     state["tail_seeked"] = False
+                    state.pop("api_turn_start_ms", None)
                     return events
-                raw_in = max(0, _tel_int(total_usage.get("input_tokens")) - _tel_int(prev_total.get("input_tokens")))
-                out_tok = max(0, _tel_int(total_usage.get("output_tokens")) - _tel_int(prev_total.get("output_tokens")))
-                cache_read = max(0, _tel_int(total_usage.get("cached_input_tokens")) - _tel_int(prev_total.get("cached_input_tokens")))
-                cache_write = max(0, _tel_int(total_usage.get("cache_write_input_tokens")) - _tel_int(prev_total.get("cache_write_input_tokens")))
-            if total_usage:
-                state["codex_prev_total"] = {
-                    "input_tokens": _tel_int(total_usage.get("input_tokens")),
-                    "output_tokens": _tel_int(total_usage.get("output_tokens")),
-                    "cached_input_tokens": _tel_int(total_usage.get("cached_input_tokens")),
-                    "cache_write_input_tokens": _tel_int(total_usage.get("cache_write_input_tokens")),
-                }
+                raw_in = max(0, new_total["input_tokens"] - _tel_int(prev_total.get("input_tokens")))
+                out_tok = max(0, new_total["output_tokens"] - _tel_int(prev_total.get("output_tokens")))
+                cache_read = max(0, new_total["cached_input_tokens"] - _tel_int(prev_total.get("cached_input_tokens")))
+                cache_write = max(0, new_total["cache_write_input_tokens"] - _tel_int(prev_total.get("cache_write_input_tokens")))
+            if new_total is not None:
+                state["codex_prev_total"] = new_total
             # OpenAI convention: cached_input_tokens is a subset of input_tokens.
             uncached_in = max(0, raw_in - cache_read)
             ctx_tok = raw_in + cache_write
             pending_tc = _tel_int(state.get("pending_turn_tool_calls"))
             state["pending_turn_tool_calls"] = 0
+            start_ms = state.pop("api_turn_start_ms", None)
             duration_ms = 0
-            if isinstance(last_ts, int) and last_kind in ("human", "tool", "turn_start"):
-                delta = ts_ms - last_ts
+            if isinstance(start_ms, int):
+                delta = ts_ms - start_ms
                 if 0 < delta <= _TEL_MAX_API_MS:
                     duration_ms = delta
             if uncached_in or out_tok or cache_read or cache_write:
@@ -688,6 +703,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 state["last_kind"] = "api"
                 state["last_ts_ms"] = ts_ms
         elif et == "task_started":
+            state["api_turn_start_ms"] = ts_ms
             state["last_kind"] = "turn_start"
             state["last_ts_ms"] = ts_ms
         return events
@@ -719,6 +735,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 "tool_name": tool_name,
                 "duration_ms": duration_ms,
             })
+            state["api_turn_start_ms"] = ts_ms
             state["last_kind"] = "tool"
             state["last_ts_ms"] = ts_ms
         elif pt == "message" and p.get("role") == "user":
@@ -733,6 +750,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                     "kind": "human",
                     "duration_ms": duration_ms,
                 })
+                state["api_turn_start_ms"] = ts_ms
                 state["last_kind"] = "human"
                 state["last_ts_ms"] = ts_ms
     return events

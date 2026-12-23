@@ -9,7 +9,10 @@ files with a single `stat()`. Standard library only; no tool names.
 
 from __future__ import annotations
 
+from collections import defaultdict
+from contextlib import contextmanager
 import datetime as dt
+import fcntl
 import importlib.util
 import json
 import math
@@ -17,7 +20,6 @@ import os
 import sqlite3
 import threading
 import time
-from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -85,18 +87,44 @@ def consent_status(
     iroot = Path(install_root) if install_root is not None else LOOME_ROOT
     person_pipe, env_name = signals.person_pipeline_state(install_root=iroot, user_root=uroot)
     if env_name in signals.NO_SESSION_ENVS:
-        return False, f"telemetry disabled in {env_name} environment (PV-6)"
+        return False, f"telemetry disabled in {env_name} environment"
     if person_pipe.get("sessions") is not True:
-        return False, "transcript consent disabled (set delivery.pipeline.sessions=true to enable, PV-1)"
+        return False, "transcript consent disabled (set delivery.pipeline.sessions=true to enable)"
     return True, None
 
 
-def _open_db(path: Path) -> sqlite3.Connection:
-    path.parent.mkdir(parents=True, exist_ok=True)
+@contextmanager
+def _sync_lock(target_db: Path, *, chmod_parent: bool = False):
+    existed = target_db.parent.exists()
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+    if chmod_parent or not existed:
+        try:
+            os.chmod(target_db.parent, 0o700)
+        except OSError:
+            pass
+    lock_file = target_db.with_name(f"{target_db.name}.lock")
+    if lock_file.is_symlink():
+        raise TelemetryError(f"telemetry lock path must not be a symlink: {lock_file}", "invalid")
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_file), flags, 0o600)
     try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _open_db(path: Path, *, chmod_parent: bool = False) -> sqlite3.Connection:
+    existed = path.parent.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if chmod_parent or not existed:
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
     conn = sqlite3.connect(str(path), timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -149,10 +177,9 @@ def _open_db(path: Path) -> sqlite3.Connection:
 
 
 def _open_db_readonly(path: Path) -> sqlite3.Connection:
-    wal = path.with_name(path.name + "-wal")
-    mode = "mode=ro" if wal.exists() else "immutable=1"
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?{mode}", uri=True, timeout=15)
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -299,144 +326,170 @@ def sync(
         else None
     )
     target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
+    is_default_db = db_path is None or target_db == default_db_path(state_root)
     mods, errors = discover_adapters(adapters_root)
     files_scanned = 0
     files_updated = 0
     events_ingested = 0
 
-    conn = _open_db(target_db)
-    try:
-        bookmarks = {
-            str(r["path"]): r
-            for r in conn.execute(
-                "SELECT path, inode, byte_offset, file_size, mtime_ns, state_json FROM bookmarks"
-            ).fetchall()
-        }
-        for adapter_name, mod in mods:
-            try:
-                discovered = list(mod.discover_telemetry_files(eff_env))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{adapter_name}: discover failed: {type(exc).__name__}: {exc}")
-                continue
-            for host, session_id, fpath in discovered:
-                path = Path(fpath)
-                files_scanned += 1
+    with _sync_lock(target_db, chmod_parent=is_default_db):
+        conn = _open_db(target_db, chmod_parent=is_default_db)
+        try:
+            bookmarks = {
+                str(r["path"]): r
+                for r in conn.execute(
+                    "SELECT path, inode, byte_offset, file_size, mtime_ns, state_json FROM bookmarks"
+                ).fetchall()
+            }
+            for adapter_name, mod in mods:
                 try:
-                    st = path.stat()
-                except OSError:
+                    discovered = list(mod.discover_telemetry_files(eff_env))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{adapter_name}: discover failed: {type(exc).__name__}: {exc}")
                     continue
-                if st.st_size == 0:
-                    continue
-                path_key = str(path)
-                row = bookmarks.get(path_key)
-                if row is None and since_mtime is not None and st.st_mtime < since_mtime:
-                    # Do not bookmark skipped ancient files so a wider future window can still scan them.
-                    continue
-                if (
-                    row is not None
-                    and int(row["inode"]) == st.st_ino
-                    and int(row["file_size"]) == st.st_size
-                    and int(row["mtime_ns"]) == st.st_mtime_ns
-                ):
-                    continue
-                if row is not None and int(row["inode"]) == st.st_ino and st.st_size >= int(row["byte_offset"]):
-                    offset = int(row["byte_offset"])
+                for host, session_id, fpath in discovered:
+                    path = Path(fpath)
+                    files_scanned += 1
                     try:
-                        state = json.loads(row["state_json"])
-                        if not isinstance(state, dict):
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    path_key = str(path)
+                    row = bookmarks.get(path_key)
+                    if st.st_size == 0:
+                        if row is not None and (int(row["file_size"]) != 0 or int(row["inode"]) != st.st_ino):
+                            with conn:
+                                conn.execute(
+                                    "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
+                                    (host, session_id, path_key),
+                                )
+                                conn.execute(
+                                    """
+                                    UPDATE bookmarks SET
+                                        inode = ?, byte_offset = 0, file_size = 0,
+                                        mtime_ns = ?, state_json = '{}', updated_at = ?
+                                    WHERE path = ?
+                                    """,
+                                    (int(st.st_ino), int(st.st_mtime_ns), now_val, path_key),
+                                )
+                            files_updated += 1
+                        continue
+                    if row is None and since_mtime is not None and st.st_mtime < since_mtime:
+                        # Do not bookmark skipped ancient files so a wider future window can still scan them.
+                        continue
+                    if (
+                        row is not None
+                        and int(row["inode"]) == st.st_ino
+                        and int(row["file_size"]) == st.st_size
+                        and int(row["mtime_ns"]) == st.st_mtime_ns
+                    ):
+                        continue
+                    if row is not None and int(row["inode"]) == st.st_ino and st.st_size >= int(row["byte_offset"]):
+                        offset = int(row["byte_offset"])
+                        try:
+                            state = json.loads(row["state_json"])
+                            if not isinstance(state, dict):
+                                state = {}
+                        except ValueError:
                             state = {}
-                    except ValueError:
+                        reset_events = False
+                    else:
+                        offset = 0
                         state = {}
-                    reset_events = False
-                else:
-                    offset = 0
-                    state = {}
-                    reset_events = row is not None
+                        reset_events = row is not None
 
-                # For brand-new very large historical files, read only the tail starting at a newline boundary.
-                if offset == 0 and st.st_size > MAX_FILE_READ_BYTES:
-                    offset = st.st_size - MAX_FILE_READ_BYTES
-                    seek_to_newline = True
-                    state["tail_seeked"] = True
-                else:
-                    seek_to_newline = False
+                    # For brand-new very large historical files, read only the tail starting at a newline boundary.
+                    if offset == 0 and st.st_size > MAX_FILE_READ_BYTES:
+                        offset = st.st_size - MAX_FILE_READ_BYTES
+                        seek_to_newline = True
+                        state["tail_seeked"] = True
+                    else:
+                        seek_to_newline = False
 
-                try:
-                    with open(path, "rb") as fh:
-                        fh.seek(offset)
-                        if seek_to_newline:
-                            fh.readline()
-                            offset = fh.tell()
-                        raw = fh.read()
-                except OSError as exc:
-                    errors.append(f"{adapter_name}: read {path.name}: {exc}")
-                    continue
-
-                if not raw:
-                    continue
-                last_nl = raw.rfind(b"\n")
-                if last_nl < 0:
-                    # Partial line without trailing newline; wait for next poll.
-                    continue
-                chunk = raw[: last_nl + 1]
-                new_offset = offset + len(chunk)
-                file_events: list[dict[str, Any]] = []
-                for bline in chunk.splitlines():
-                    if not bline.strip():
-                        continue
                     try:
-                        rec = json.loads(bline.decode("utf-8", errors="replace"))
-                    except ValueError:
+                        with open(path, "rb") as fh:
+                            fh.seek(offset)
+                            if seek_to_newline:
+                                fh.readline()
+                                offset = fh.tell()
+                            raw = fh.read()
+                    except OSError as exc:
+                        errors.append(f"{adapter_name}: read {path.name}: {exc}")
                         continue
-                    if not isinstance(rec, dict):
-                        continue
-                    try:
-                        parsed = mod.parse_telemetry_line(rec, state)
-                    except Exception:  # noqa: BLE001 - skip malformed line without halting sync
-                        continue
-                    if parsed:
-                        file_events.extend(parsed)
 
-                with conn:
-                    if reset_events:
+                    if not raw:
+                        continue
+                    last_nl = raw.rfind(b"\n")
+                    if last_nl < 0:
+                        # Partial line without trailing newline; wait for next poll.
+                        continue
+                    chunk = raw[: last_nl + 1]
+                    new_offset = offset + len(chunk)
+                    file_events: list[dict[str, Any]] = []
+                    line_offset = offset
+                    for bline in chunk.splitlines(keepends=True):
+                        cur_line_offset = line_offset
+                        line_offset += len(bline)
+                        if not bline.strip():
+                            continue
+                        try:
+                            rec = json.loads(bline.decode("utf-8", errors="replace"))
+                        except ValueError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        try:
+                            parsed = mod.parse_telemetry_line(rec, state)
+                        except Exception:  # noqa: BLE001 - skip malformed line without halting sync
+                            continue
+                        if parsed:
+                            for idx, ev in enumerate(parsed):
+                                if not isinstance(ev, dict):
+                                    continue
+                                if not ev.get("dedup_key"):
+                                    ev = {**ev, "dedup_key": f"ev:{path_key}:{cur_line_offset}:{idx}"}
+                                file_events.append(ev)
+
+                    with conn:
+                        if reset_events:
+                            conn.execute(
+                                "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
+                                (host, session_id, path_key),
+                            )
+                        for ev in file_events:
+                            _upsert_event(conn, host, session_id, ev, source_path=path_key)
                         conn.execute(
-                            "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
-                            (host, session_id, path_key),
+                            """
+                            INSERT INTO bookmarks (
+                                path, host, session_id, inode, byte_offset,
+                                file_size, mtime_ns, state_json, updated_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT(path) DO UPDATE SET
+                                host = excluded.host,
+                                session_id = excluded.session_id,
+                                inode = excluded.inode,
+                                byte_offset = excluded.byte_offset,
+                                file_size = excluded.file_size,
+                                mtime_ns = excluded.mtime_ns,
+                                state_json = excluded.state_json,
+                                updated_at = excluded.updated_at
+                            """,
+                            (
+                                path_key,
+                                host,
+                                session_id,
+                                int(st.st_ino),
+                                int(new_offset),
+                                int(st.st_size),
+                                int(st.st_mtime_ns),
+                                json.dumps(state, ensure_ascii=False),
+                                now_val,
+                            ),
                         )
-                    for ev in file_events:
-                        _upsert_event(conn, host, session_id, ev, source_path=path_key)
-                    conn.execute(
-                        """
-                        INSERT INTO bookmarks (
-                            path, host, session_id, inode, byte_offset,
-                            file_size, mtime_ns, state_json, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(path) DO UPDATE SET
-                            host = excluded.host,
-                            session_id = excluded.session_id,
-                            inode = excluded.inode,
-                            byte_offset = excluded.byte_offset,
-                            file_size = excluded.file_size,
-                            mtime_ns = excluded.mtime_ns,
-                            state_json = excluded.state_json,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            path_key,
-                            host,
-                            session_id,
-                            int(st.st_ino),
-                            int(new_offset),
-                            int(st.st_size),
-                            int(st.st_mtime_ns),
-                            json.dumps(state, ensure_ascii=False),
-                            now_val,
-                        ),
-                    )
-                files_updated += 1
-                events_ingested += len(file_events)
-    finally:
-        conn.close()
+                    files_updated += 1
+                    events_ingested += len(file_events)
+        finally:
+            conn.close()
 
     return {
         "files_scanned": files_scanned,
@@ -451,7 +504,7 @@ def sync(
 def _quota_summary(state_root: Path, now_ms: int) -> dict[str, Any]:
     snap = quota_runs.load_snapshot(state_root)
     if not isinstance(snap, dict):
-        return {"pools": {}, "refreshed_at": None, "stale": True}
+        return {"pools": {}, "refreshed_at": None, "stale": True, "errors": {}}
     pools_out: dict[str, dict[str, Any]] = {}
     for b in snap.get("buckets") or []:
         if not isinstance(b, dict):
@@ -558,7 +611,7 @@ def snapshot(
             adapters_root=adapters_root,
             db_path=target_db,
             now_ms=now_val,
-            window_min=window_min,
+            window_min=max(window_min, active_min),
             install_root=install_root,
             user_root=user_root,
         )
@@ -587,8 +640,9 @@ def snapshot(
     session_rows: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
 
     if target_db.is_file():
-        conn = _open_db_readonly(target_db)
+        conn = None
         try:
+            conn = _open_db_readonly(target_db)
             params: list[Any] = [min(win_cutoff, active_cutoff, tpm_5m_cutoff)]
             where = "ts_ms >= ? AND ts_ms <= ?"
             params.append(now_val)
@@ -606,8 +660,12 @@ def snapshot(
                 """,
                 params,
             ).fetchall()
+        except sqlite3.OperationalError:
+            # Handle initializing or concurrently created database cleanly.
+            rows = []
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
     else:
         rows = []
 
@@ -713,7 +771,11 @@ def snapshot(
         max_streak = 0
         api_calls = 0
         for r in srows:
-            if str(r["kind"]) != "api":
+            kind = str(r["kind"])
+            if kind == "human":
+                cur_streak = 0
+                continue
+            if kind != "api":
                 continue
             api_calls += 1
             ctx = max(0, int(r["context_tokens"] or 0))
@@ -730,7 +792,7 @@ def snapshot(
                 cur_streak += 1
                 if cur_streak > max_streak:
                     max_streak = cur_streak
-            elif tc > 1:
+            else:
                 cur_streak = 0
         flags: list[str] = []
         if max_ctx > CTX_ALERT_THRESHOLD:

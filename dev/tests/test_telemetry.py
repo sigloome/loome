@@ -12,8 +12,10 @@ import os
 import sqlite3
 import stat
 import sys
+import time
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -405,19 +407,22 @@ class TelemetryTests(WorkbenchCase):
         env = {"HOME": str(self.home)}
         db_file = telemetry.default_db_path(self.sr)
 
-        # Default (no consent): disabled, no DB created, zero events
+        # Default (no consent): disabled, no DB created, zero events, no internal rubric IDs
         snap_off = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
         self.assertTrue(snap_off["consent_disabled"])
         self.assertTrue(snap_off["disabled_reason"])
+        self.assertNotIn("PV-", snap_off["disabled_reason"])
         self.assertEqual(snap_off["models"], [])
+        self.assertEqual(snap_off["quota"]["errors"], {})
         self.assertFalse(db_file.exists())
 
-        # bot and cloud environments refused even with sessions=true (PV-6)
+        # bot and cloud environments refused even with sessions=true
         for env_name in ("bot", "cloud"):
             self._enable_consent(env_name=env_name, sessions=True)
             s = telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
             self.assertTrue(s["consent_disabled"])
             self.assertIn(env_name, s["disabled_reason"])
+            self.assertNotIn("PV-", s["disabled_reason"])
             self.assertFalse(db_file.exists())
 
         # local with sessions=true allowed
@@ -492,7 +497,8 @@ class TelemetryTests(WorkbenchCase):
         _write_jsonl(p_a, [{"type": "user", "sessionId": "shared-sid", "timestamp": _iso(self.base_ms - 5_000), "message": {"role": "user", "content": ""}}])
         telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
 
-        # Checkpoint & remove WAL/SHM to verify refresh=False creates no side files
+        # Checkpoint & remove WAL/SHM, then verify refresh=False performs zero DB writes
+        # (no immutable=1 race on live WAL DB; SQLite ?mode=ro may recreate a 0-byte -wal/-shm coordinator).
         db_file = telemetry.default_db_path(self.sr)
         conn = sqlite3.connect(str(db_file))
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -503,11 +509,14 @@ class TelemetryTests(WorkbenchCase):
             wal.unlink()
         if shm.exists():
             shm.unlink()
+        db_bytes_before = db_file.read_bytes()
+        db_mtime_before = db_file.stat().st_mtime_ns
 
         snap = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
         self.assertEqual(snap["tokens"]["output"], 200)
-        self.assertFalse(wal.exists())
-        self.assertFalse(shm.exists())
+        self.assertEqual(db_file.read_bytes(), db_bytes_before)
+        self.assertEqual(db_file.stat().st_mtime_ns, db_mtime_before)
+        self.assertEqual(wal.stat().st_size if wal.exists() else 0, 0)
 
     def test_claude_split_chunk_parallel_tools_hook_and_synthetic(self):
         self._enable_consent()
@@ -649,6 +658,327 @@ class TelemetryTests(WorkbenchCase):
         # Frontend template displays em-dash when remaining_fraction is null/undefined
         self.assertIn("remaining_fraction != null", workbench_server.INDEX_HTML)
         self.assertIn(": '—'", workbench_server.INDEX_HTML)
+        self.assertIn('class="tel-table"', workbench_server.INDEX_HTML)
+        self.assertNotIn('align="right"', workbench_server.INDEX_HTML)
+
+    def test_concurrent_sync_and_deterministic_dedup_keys(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p = self.home / ".claude" / "projects" / "demo" / "cc-conc.jsonl"
+        t = self.base_ms - 60_000
+        batch1 = [
+            {
+                "type": "user",
+                "sessionId": "cc-conc",
+                "timestamp": _iso(t),
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": "start"},
+            },
+            {
+                "type": "assistant",
+                "sessionId": "cc-conc",
+                "timestamp": _iso(t + 5_000),
+                "message": {
+                    "id": "m-conc-1",
+                    "model": "claude-conc",
+                    "content": [{"type": "tool_use", "id": "tu-c1", "name": "Read", "input": {}}],
+                    "usage": {"input_tokens": 100, "output_tokens": 50},
+                },
+            },
+            {
+                "type": "attachment",
+                "sessionId": "cc-conc",
+                "timestamp": _iso(t + 6_000),
+                "attachment": {"type": "hook_progress", "hookName": "PreToolUse", "durationMs": 250},
+            },
+        ]
+        batch2 = [
+            {
+                "type": "user",
+                "sessionId": "cc-conc",
+                "timestamp": _iso(t + 9_000),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu-c1", "content": "ok"}]},
+            },
+            {
+                "type": "user",
+                "sessionId": "cc-conc",
+                "timestamp": _iso(t + 19_000),
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": "next"},
+            },
+        ]
+        _write_jsonl(p, batch1)
+        errors: list[Exception] = []
+
+        def _worker(append_after: bool) -> None:
+            try:
+                if append_after:
+                    with open(p, "a", encoding="utf-8") as fh:
+                        for r in batch2:
+                            fh.write(json.dumps(r) + "\n")
+                telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=_worker, args=(False,))
+        t2 = threading.Thread(target=_worker, args=(True,))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        # Final sync ensures batch2 is ingested regardless of thread interleaving
+        telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(errors, [])
+
+        snap = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(snap["durations_ms"]["hook_ms"], 250)
+        self.assertEqual(snap["durations_ms"]["tool_ms"], 3_000)
+        self.assertEqual(snap["durations_ms"]["human_wait_ms"], 10_000)
+
+        # Every event row has a non-null deterministic dedup_key
+        conn = sqlite3.connect(str(telemetry.default_db_path(self.sr)))
+        null_keys = conn.execute("SELECT COUNT(*) FROM events WHERE dedup_key IS NULL").fetchone()[0]
+        conn.close()
+        self.assertEqual(null_keys, 0)
+
+    def test_truncate_to_zero_bytes_and_custom_db_parent_perms(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p = self.home / ".claude" / "projects" / "demo" / "trunc-zero.jsonl"
+        _write_jsonl(p, [{
+            "type": "assistant",
+            "sessionId": "trunc-zero",
+            "timestamp": _iso(self.base_ms - 5_000),
+            "message": {"id": "mz-1", "model": "claude-z", "usage": {"input_tokens": 100, "output_tokens": 80}},
+        }])
+        custom_dir = self.tmp / "custom-db-dir"
+        custom_dir.mkdir(mode=0o755)
+        os.chmod(custom_dir, 0o755)
+        custom_db = custom_dir / "metrics.db"
+
+        telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", db_path=custom_db, now_ms=self.base_ms)
+        # Existing custom parent dir permissions must not be silently changed to 0o700
+        self.assertEqual(stat.S_IMODE(custom_dir.stat().st_mode), 0o755)
+        self.assertEqual(stat.S_IMODE(custom_db.stat().st_mode), 0o600)
+
+        snap1 = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", db_path=custom_db, now_ms=self.base_ms)
+        self.assertEqual(snap1["tokens"]["output"], 80)
+
+        # Truncate file to 0 bytes -> stale events cleared and bookmark reset
+        p.write_bytes(b"")
+        s2 = telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", db_path=custom_db, now_ms=self.base_ms)
+        self.assertEqual(s2["files_updated"], 1)
+        snap2 = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", db_path=custom_db, now_ms=self.base_ms)
+        self.assertEqual(snap2["tokens"]["output"], 0)
+
+    def test_workbench_horizon_sync_and_invalid_params_and_missing_table(self):
+        self._enable_consent()
+        now_ms = int(time.time() * 1000)
+        old_p = self.home / ".claude" / "projects" / "demo" / "old-horizon.jsonl"
+        _write_jsonl(old_p, [{
+            "type": "assistant",
+            "sessionId": "old-horizon",
+            "timestamp": _iso(now_ms - 5 * 3600_000),
+            "message": {"id": "mh-1", "model": "claude-horizon", "usage": {"input_tokens": 100, "output_tokens": 321}},
+        }])
+        old_ts = (now_ms / 1000.0) - 5 * 3600
+        os.utime(old_p, (old_ts, old_ts))
+
+        # Initializing/empty SQLite without events table must not crash snapshot()
+        empty_db = self.tmp / "empty.db"
+        sqlite3.connect(str(empty_db)).close()
+        snap_empty = telemetry.snapshot(
+            self.sr, refresh=False, env={"HOME": str(self.home)}, adapters_root=REPO / "adapters", db_path=empty_db, now_ms=now_ms
+        )
+        self.assertEqual(snap_empty["models"], [])
+
+        srv = workbench_server.create_server(
+            state_root=self.sr,
+            host="127.0.0.1",
+            port=0,
+            adapters_root=REPO / "adapters",
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            base = f"http://127.0.0.1:{port}"
+            # Invalid query parameters return HTTP 400
+            for qs in ("window_min=0", "window_min=-5", "active_min=0", "window_min=abc"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(f"{base}/api/metrics?{qs}", timeout=5)
+                self.assertEqual(ctx.exception.code, 400)
+
+            # Default 60m window skips the 5h-old file
+            d60 = json.loads(urllib.request.urlopen(f"{base}/api/metrics?window_min=60", timeout=5).read().decode("utf-8"))
+            self.assertEqual([m["model"] for m in d60["models"]], [])
+
+            # Wider window triggers locked horizon sync and finds the 5h-old transcript
+            d600 = json.loads(urllib.request.urlopen(f"{base}/api/metrics?window_min=600", timeout=5).read().decode("utf-8"))
+            models = {m["model"]: m for m in d600["models"]}
+            self.assertIn("claude-horizon", models)
+            self.assertEqual(models["claude-horizon"]["output_tokens"], 321)
+
+            # Stale refresh=False fallback must never overwrite authoritative default snapshot
+            sentinel = {"sentinel": True}
+            with srv._metrics_lock:
+                srv._metrics_snap = sentinel
+                srv._metrics_snap_gen = 99
+            srv._store_metrics_cache((60, 15, None), {"stale": True}, gen=1, authoritative_default=False)
+            with srv._metrics_lock:
+                self.assertIs(srv._metrics_snap, sentinel)
+        finally:
+            srv.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+
+    def test_serial_single_tool_resets_on_human_and_text_only_turns(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p = self.home / ".claude" / "projects" / "demo" / "cc-reset-streak.jsonl"
+        cur = self.base_ms - 120_000
+        recs = []
+        for turn in range(5):
+            recs.append({
+                "type": "user",
+                "sessionId": "cc-reset-streak",
+                "timestamp": _iso(cur),
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": f"ask {turn}"},
+            })
+            cur += 1_000
+            recs.append({
+                "type": "assistant",
+                "sessionId": "cc-reset-streak",
+                "timestamp": _iso(cur),
+                "message": {
+                    "id": f"m-t-{turn}",
+                    "model": "claude-reset",
+                    "content": [{"type": "tool_use", "id": f"tu-r-{turn}", "name": "Read", "input": {}}],
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                },
+            })
+            cur += 1_000
+            recs.append({
+                "type": "user",
+                "sessionId": "cc-reset-streak",
+                "timestamp": _iso(cur),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"tu-r-{turn}", "content": "ok"}]},
+            })
+            cur += 1_000
+            # Text-only assistant reply (tool_calls == 0)
+            recs.append({
+                "type": "assistant",
+                "sessionId": "cc-reset-streak",
+                "timestamp": _iso(cur),
+                "message": {
+                    "id": f"m-txt-{turn}",
+                    "model": "claude-reset",
+                    "content": [{"type": "text", "text": "done"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 30},
+                },
+            })
+            cur += 2_000
+        _write_jsonl(p, recs)
+        snap = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        sess = {s["session_id"]: s for s in snap["active_sessions"]}["cc-reset-streak"]
+        self.assertNotIn("serial_single_tool", sess["flags"])
+        self.assertEqual(sess["serial_single_tool_streak"], 1)
+
+    def test_codex_function_call_duration_and_repeated_token_count(self):
+        spec = importlib.util.spec_from_file_location("cx_tel2", REPO / "adapters" / "codex" / "transcripts" / "transcripts.py")
+        cx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cx)
+
+        t = self.base_ms - 60_000
+        state: dict = {}
+        self.assertEqual(cx.parse_telemetry_line({"type": "turn_context", "timestamp": _iso(t), "payload": {"model": "cx-m"}}, state), [])
+        cx.parse_telemetry_line({"type": "response_item", "timestamp": _iso(t + 1_000), "payload": {"type": "message", "role": "user", "content": "go"}}, state)
+        cx.parse_telemetry_line({"type": "response_item", "timestamp": _iso(t + 3_000), "payload": {"type": "function_call", "call_id": "c1", "name": "shell"}}, state)
+        evs = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 1,
+            "timestamp": _iso(t + 6_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                },
+            },
+        }, state)
+        self.assertEqual(len(evs), 1)
+        self.assertEqual(evs[0]["duration_ms"], 5_000)
+        self.assertEqual(evs[0]["tool_calls"], 1)
+
+        # Repeated unchanged cumulative total_token_usage must NOT emit a duplicate even with last_token_usage + new ordinal
+        dup = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 2,
+            "timestamp": _iso(t + 7_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                },
+            },
+        }, state)
+        self.assertEqual(dup, [])
+
+        out_evs = cx.parse_telemetry_line({"type": "response_item", "timestamp": _iso(t + 9_000), "payload": {"type": "function_call_output", "call_id": "c1", "output": "ok"}}, state)
+        self.assertEqual(len(out_evs), 1)
+        self.assertGreater(out_evs[0]["duration_ms"], 0)
+
+    def test_symlink_boundaries_all_three_adapters(self):
+        outside = self.tmp / "outside"
+        outside.mkdir(parents=True, exist_ok=True)
+        outside_jsonl = outside / "secret.jsonl"
+        outside_jsonl.write_text("{}\n", encoding="utf-8")
+
+        # Claude Code: symlinked project dir and symlinked jsonl file
+        cc_projects = self.home / ".claude" / "projects"
+        (cc_projects / "real-proj").mkdir(parents=True, exist_ok=True)
+        (cc_projects / "sym-proj").symlink_to(outside)
+        (cc_projects / "real-proj" / "sym-file.jsonl").symlink_to(outside_jsonl)
+        _write_jsonl(cc_projects / "real-proj" / "ok-sess.jsonl", [])
+
+        # Antigravity: symlinked root skipped
+        agy_root = self.home / ".gemini" / "antigravity"
+        agy_root.parent.mkdir(parents=True, exist_ok=True)
+        agy_target = outside / "agy-target"
+        (agy_target / "brain" / "agy-sym" / ".system_generated" / "logs").mkdir(parents=True, exist_ok=True)
+        (agy_target / "brain" / "agy-sym" / ".system_generated" / "logs" / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+        agy_root.symlink_to(agy_target)
+
+        # Codex: symlinked subdir and symlinked rollout file skipped; symlinked CODEX_HOME skipped
+        cx_sessions = self.home / ".codex" / "sessions" / "2026"
+        cx_sessions.mkdir(parents=True, exist_ok=True)
+        cx_target = outside / "cx-target"
+        cx_target.mkdir(parents=True, exist_ok=True)
+        (cx_target / "rollout-2026-12-23T08-00-00-sym-dir.jsonl").write_text("{}\n", encoding="utf-8")
+        (cx_sessions / "sym-sub").symlink_to(cx_target)
+        (cx_sessions / "rollout-2026-12-23T08-00-00-sym-file.jsonl").symlink_to(outside_jsonl)
+        _write_jsonl(cx_sessions / "rollout-2026-12-23T08-00-00-ok-cx.jsonl", [])
+
+        mods, errs = telemetry.discover_adapters(REPO / "adapters")
+        self.assertEqual(errs, [])
+        by_name = dict(mods)
+        env = {"HOME": str(self.home)}
+
+        cc_sids = [sid for _h, sid, _p in by_name["claude-code"].discover_telemetry_files(env)]
+        self.assertEqual(cc_sids, ["ok-sess"])
+
+        agy_sids = [sid for _h, sid, _p in by_name["antigravity"].discover_telemetry_files(env)]
+        self.assertEqual(agy_sids, [])
+
+        cx_sids = [sid for _h, sid, _p in by_name["codex"].discover_telemetry_files(env)]
+        self.assertEqual(cx_sids, ["ok-cx"])
+
+        sym_cx_home = self.tmp / "sym-codex-home"
+        sym_cx_home.symlink_to(self.home / ".codex")
+        self.assertEqual(by_name["codex"].discover_telemetry_files({"HOME": str(self.home), "CODEX_HOME": str(sym_cx_home)}), [])
 
 
 if __name__ == "__main__":

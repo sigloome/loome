@@ -31,6 +31,7 @@ DEFAULT_PORT = 7742
 HEARTBEAT_SEC = 15.0
 POLL_SEC = 1.0
 METRICS_POLL_SEC = 5.0
+METRICS_CACHE_MAX_KEYS = 32
 MAX_BODY_BYTES = 65536
 
 
@@ -203,6 +204,11 @@ details.notices summary { cursor: pointer; color: var(--muted); font-weight: 500
   display: none; z-index: 20; max-width: 360px;
 }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.tel-row { gap: 16px; }
+.tel-quota { margin-top: 6px; }
+.tel-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.tel-table th, .tel-table td { padding: 3px 6px; text-align: left; }
+.tel-table th.num, .tel-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
 </head>
 <body>
@@ -268,7 +274,15 @@ async function postAction(payload) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || 'action failed');
   toast('Action succeeded');
-  await refresh();
+  await renderTelemetry(state.metrics);
+refresh();
+}
+function renderTelemetryError(msg) {
+  if (state.metrics) return;
+  const el = document.getElementById('view-telemetry');
+  if (el) {
+    el.innerHTML = `<div class="card"><div class="card-title">Telemetry Unavailable</div><div class="muted">${esc(msg)}</div></div>`;
+  }
 }
 function refresh() {
   const headers = tokenParam ? { 'Authorization': 'Bearer ' + tokenParam } : {};
@@ -276,8 +290,11 @@ function refresh() {
     .then(async res => { if (res.ok) { state.data = await res.json(); render(); } })
     .catch(() => {});
   fetch('/api/metrics', { headers })
-    .then(async res => { if (res.ok) { state.metrics = await res.json(); renderTelemetry(state.metrics); } })
-    .catch(() => {});
+    .then(async res => {
+      if (res.ok) { state.metrics = await res.json(); renderTelemetry(state.metrics); }
+      else { renderTelemetryError(`Failed to load telemetry (HTTP ${res.status}).`); }
+    })
+    .catch(() => renderTelemetryError('Failed to load telemetry.'));
   return dPromise;
 }
 function renderFleet(d) {
@@ -441,21 +458,21 @@ function renderTelemetry(m) {
   const tok = m.tokens || {}, tpm = m.tpm || {};
   const quotaPools = ((m.quota || {}).pools) || {};
   const durHtml = `<div class="card"><div class="card-title">Duration Breakdown (${esc(m.window_minutes)}m window)</div>` +
-    `<div class="row" style="gap:16px">` +
+    `<div class="row tel-row">` +
     `<span>API: <strong>${fmtMs(dur.api_ms)}</strong> (${Math.round((sh.api || 0) * 100)}%)</span>` +
     `<span>Tool: <strong>${fmtMs(dur.tool_ms)}</strong> (${Math.round((sh.tool || 0) * 100)}%)</span>` +
     `<span>Hook: <strong>${fmtMs(dur.hook_ms)}</strong> (${Math.round((sh.hook || 0) * 100)}%)</span>` +
     `<span>Human wait: <strong>${fmtMs(dur.human_wait_ms)}</strong> (${Math.round((sh.human_wait || 0) * 100)}%)</span>` +
     `</div></div>`;
   const tpmHtml = `<div class="card"><div class="card-title">Token Rate &amp; Cache</div>` +
-    `<div class="row" style="gap:16px">` +
+    `<div class="row tel-row">` +
     `<span>1m TPM: <strong>${fmtNum(tpm.window_1m)}</strong></span>` +
     `<span>5m avg TPM: <strong>${fmtNum(tpm.window_5m)}</strong></span>` +
     `<span>Cache hit: <strong>${Math.round((tok.cache_hit_rate || 0) * 1000) / 10}%</strong></span>` +
     `<span>Total tokens: <strong>${fmtNum(tok.total)}</strong></span>` +
     `</div>` +
     (Object.keys(quotaPools).length
-      ? `<div class="muted" style="margin-top:6px">Quota: ` + Object.entries(quotaPools).map(([pid, wins]) =>
+      ? `<div class="muted tel-quota">Quota: ` + Object.entries(quotaPools).map(([pid, wins]) =>
           `${esc(pid)} [` + Object.entries(wins).map(([w, info]) =>
             `${esc(w)} ${(info && info.remaining_fraction != null) ? Math.round(info.remaining_fraction * 100) + '%' : '—'}`
           ).join(', ') + `]`).join(' · ') + `</div>`
@@ -469,15 +486,15 @@ function renderTelemetry(m) {
   const anomaliesCard = `<div class="card"><div class="card-title">Active Session Alerts (${alerts.length})</div>${alertHtml}</div>`;
   const models = m.models || [];
   const modelsHtml = models.length
-    ? `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>` +
-      `<th align="left">Host</th><th align="left">Model</th><th align="right">Calls</th>` +
-      `<th align="right">tok/s</th><th align="right">p50</th><th align="right">p95</th>` +
-      `<th align="right">Cache %</th><th align="right">Output</th></tr></thead><tbody>` +
+    ? `<table class="tel-table"><thead><tr>` +
+      `<th>Host</th><th>Model</th><th class="num">Calls</th>` +
+      `<th class="num">tok/s</th><th class="num">p50</th><th class="num">p95</th>` +
+      `<th class="num">Cache %</th><th class="num">Output</th></tr></thead><tbody>` +
       models.map(r => `<tr><td>${esc(r.host)}</td><td><code>${esc(r.model)}</code></td>` +
-        `<td align="right">${esc(r.calls)}</td><td align="right">${esc(r.tok_s)}</td>` +
-        `<td align="right">${fmtMs(r.p50_latency_ms)}</td><td align="right">${fmtMs(r.p95_latency_ms)}</td>` +
-        `<td align="right">${Math.round((r.cache_hit_rate || 0) * 1000) / 10}%</td>` +
-        `<td align="right">${fmtNum(r.output_tokens)}</td></tr>`).join('') +
+        `<td class="num">${esc(r.calls)}</td><td class="num">${esc(r.tok_s)}</td>` +
+        `<td class="num">${fmtMs(r.p50_latency_ms)}</td><td class="num">${fmtMs(r.p95_latency_ms)}</td>` +
+        `<td class="num">${Math.round((r.cache_hit_rate || 0) * 1000) / 10}%</td>` +
+        `<td class="num">${fmtNum(r.output_tokens)}</td></tr>`).join('') +
       `</tbody></table>`
     : '<div class="muted">No model calls in window.</div>';
   const modelsCard = `<div class="card"><div class="card-title">Models</div>${modelsHtml}</div>`;
@@ -545,6 +562,7 @@ es.addEventListener('dashboard', ev => {
 es.addEventListener('metrics', ev => {
   try { state.metrics = JSON.parse(ev.data); renderTelemetry(state.metrics); } catch (_) {}
 });
+renderTelemetry(state.metrics);
 refresh();
 </script>
 </body>
@@ -582,10 +600,43 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         self.stop_event = threading.Event()
         self._metrics_lock = threading.Lock()
         self._metrics_sync_lock = threading.Lock()
-        self._metrics_cache: dict[tuple[int, int, str | None], tuple[float, dict[str, Any]]] = {}
+        self._metrics_cache: dict[tuple[int, int, str | None], tuple[float, int, dict[str, Any]]] = {}
         self._metrics_snap: dict[str, Any] | None = None
+        self._metrics_snap_gen = -1
+        self._metrics_gen = 0
+        self._metrics_synced_window = 0
         self._metrics_thread: threading.Thread | None = None
         super().__init__(server_address, WorkbenchHandler)
+
+    def _store_metrics_cache(
+        self,
+        key: tuple[int, int, str | None],
+        snap: dict[str, Any],
+        *,
+        gen: int,
+        authoritative_default: bool = False,
+    ) -> None:
+        now = time.monotonic()
+        with self._metrics_lock:
+            if key == (60, 15, None) and self._metrics_snap is not None and not authoritative_default:
+                return
+            if key == (60, 15, None) and authoritative_default:
+                if gen < self._metrics_snap_gen:
+                    return
+                self._metrics_snap = snap
+                self._metrics_snap_gen = gen
+            self._metrics_cache[key] = (now, gen, snap)
+            if len(self._metrics_cache) > METRICS_CACHE_MAX_KEYS:
+                expired = [k for k, (ts, _g, _s) in self._metrics_cache.items() if k != (60, 15, None) and now - ts >= METRICS_POLL_SEC]
+                for k in expired:
+                    self._metrics_cache.pop(k, None)
+            if len(self._metrics_cache) > METRICS_CACHE_MAX_KEYS:
+                oldest = sorted(
+                    ((ts, k) for k, (ts, _g, _s) in self._metrics_cache.items() if k != (60, 15, None)),
+                    key=lambda item: item[0],
+                )
+                for _ts, k in oldest[: len(self._metrics_cache) - METRICS_CACHE_MAX_KEYS]:
+                    self._metrics_cache.pop(k, None)
 
     def _ensure_metrics_thread(self) -> None:
         with self._metrics_lock:
@@ -597,20 +648,34 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
 
     def _refresh_default_metrics(self) -> None:
         with self._metrics_sync_lock:
+            target_win = max(60, self._metrics_synced_window)
             try:
                 snap = telemetry.snapshot(
                     self.state_root,
-                    window_min=60,
+                    window_min=target_win,
                     active_min=15,
                     host=None,
                     refresh=True,
                     adapters_root=self.adapters_root,
                 )
+                if not snap.get("consent_disabled"):
+                    self._metrics_synced_window = max(self._metrics_synced_window, target_win)
+                if target_win == 60:
+                    default_snap = snap
+                else:
+                    default_snap = telemetry.snapshot(
+                        self.state_root,
+                        window_min=60,
+                        active_min=15,
+                        host=None,
+                        refresh=False,
+                        adapters_root=self.adapters_root,
+                    )
             except Exception:  # noqa: BLE001 - keep background refresher alive
                 return
-        with self._metrics_lock:
-            self._metrics_snap = snap
-            self._metrics_cache[(60, 15, None)] = (time.monotonic(), snap)
+            self._metrics_gen += 1
+            gen = self._metrics_gen
+        self._store_metrics_cache((60, 15, None), default_snap, gen=gen, authoritative_default=True)
 
     def _metrics_loop(self) -> None:
         while not self.stop_event.is_set():
@@ -640,14 +705,27 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         if active_min <= 0:
             raise telemetry.TelemetryError("active_min must be > 0", "usage")
         self._ensure_metrics_thread()
+        needed = max(window_min, active_min)
+        if needed > self._metrics_synced_window:
+            with self._metrics_sync_lock:
+                if needed > self._metrics_synced_window:
+                    sync_res = telemetry.sync(
+                        self.state_root,
+                        adapters_root=self.adapters_root,
+                        window_min=needed,
+                    )
+                    if not sync_res.get("consent_disabled"):
+                        self._metrics_synced_window = max(self._metrics_synced_window, needed)
+                        self._metrics_gen += 1
         key = (window_min, active_min, host)
         now = time.monotonic()
         with self._metrics_lock:
-            cached = self._metrics_cache.get(key)
-            if cached is not None and (now - cached[0] < METRICS_POLL_SEC or key == (60, 15, None)):
-                return cached[1]
+            cur_gen = self._metrics_gen
             if key == (60, 15, None) and self._metrics_snap is not None:
                 return self._metrics_snap
+            cached = self._metrics_cache.get(key)
+            if cached is not None and now - cached[0] < METRICS_POLL_SEC and cached[1] >= cur_gen:
+                return cached[2]
         # Serve cached SQLite read-only without blocking HTTP/SSE handlers on JSONL scans.
         snap = telemetry.snapshot(
             self.state_root,
@@ -657,8 +735,7 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             refresh=False,
             adapters_root=self.adapters_root,
         )
-        with self._metrics_lock:
-            self._metrics_cache[key] = (time.monotonic(), snap)
+        self._store_metrics_cache(key, snap, gen=cur_gen, authoritative_default=False)
         return snap
 
     def run_delivery_action(self, body: dict[str, Any]) -> dict:

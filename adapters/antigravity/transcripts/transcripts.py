@@ -649,6 +649,8 @@ def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
     out: list[tuple[str, str, Path]] = []
     seen: set[Path] = set()
     for _label, root in antigravity_roots(env):
+        if root.is_symlink():
+            continue
         brain = root / "brain"
         if brain.is_symlink() or not brain.is_dir():
             continue
