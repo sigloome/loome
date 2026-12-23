@@ -1254,7 +1254,7 @@ def open_items_for(sr: Path | str, issue: dict | str) -> list[dict]:
                 refs = work_item_refs(known)
         except StopsError:
             pass
-    for item in hitl.list_items(Path(sr), status="open"):
+    for item in hitl.list_items(Path(sr), status="open", include_notices=False):
         origin = item.get("origin") or {}
         if (origin.get("ref") in refs or origin.get("work_item") in refs
                 or origin.get("issue") in refs or origin.get("checkpoint_ref") in refs):

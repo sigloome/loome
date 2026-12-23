@@ -4752,7 +4752,7 @@ def _sweep_unhandled_failures(
                 continue  # never recursively diagnose a diagnostician run
             if ap.get("custody") in ("abandoned", "released", "stopped"):
                 continue
-            if ap.get("repro_done") or ap.get("prep_done") or ap.get("repro_superseded"):
+            if ap.get("repro") or ap.get("prep") or ap.get("repro_done") or ap.get("prep_done") or ap.get("repro_superseded") or ap.get("prep_superseded"):
                 continue
             save_reason = (ap.get("save") or {}).get("reason")
             if ap.get("cleaned") or save_reason == "keep_chosen":
@@ -4808,7 +4808,7 @@ def _sweep_unhandled_failures(
             r = store.get_run(pa["run_id"])
             if r is not None and r.get("status") != "failed":
                 continue
-            if r is not None and _ap(_sa(r)).get("prep_done"):
+            if r is not None and (_ap(_sa(r)).get("prep_done") or _ap(_sa(r)).get("prep_superseded")):
                 continue
             if r is None and intake_prep_pending is not None:
                 try:
@@ -4871,7 +4871,7 @@ def _sweep_unhandled_failures(
 
 
 def _set_repro_option_a_settled(store: RunStore, rec: dict, verdict: str) -> None:
-    """Record Option A outcome (`hitl` or `replan`) on a repro run so `_settle_repro` never auto-declines it."""
+    """Record Option A outcome (`hitl`, `replan`, or `confirmed`) on a repro run so `_settle_repro` never auto-declines it."""
     if rec.get("source") not in ("repro_not_reproduced", "repro_failed") or not rec.get("run_id"):
         return
     src_row = store.get_run(rec["run_id"])
@@ -4883,6 +4883,20 @@ def _set_repro_option_a_settled(store: RunStore, rec: dict, verdict: str) -> Non
     s_ap["repro_option_a_settled"] = verdict
     if verdict == "replan":
         s_ap["repro_superseded"] = True
+    store.set_fields(src_row["run_id"], start_args=s_sa)
+
+
+def _set_prep_settled(store: RunStore | None, rec: dict, verdict: str) -> None:
+    """Mark a failed prep run as `prep_superseded` once settled by replan/split/HITL so it is not re-swept."""
+    if store is None or rec.get("source") != "prep_failed" or not rec.get("run_id"):
+        return
+    src_row = store.get_run(rec["run_id"])
+    if src_row is None:
+        return
+    s_sa = _sa(src_row)
+    s_ap = _ap(s_sa)
+    s_ap["prep_superseded"] = True
+    s_ap["prep_triage_settled"] = verdict
     store.set_fields(src_row["run_id"], start_args=s_sa)
 
 
@@ -4904,6 +4918,7 @@ def _advance_diagnose_wait_cap(
             if bypass:
                 if store is not None:
                     _set_repro_option_a_settled(store, rec, "hitl")
+                    _set_prep_settled(store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     sr, rec, reason=f"Escalated directly ({bypass}): {rec.get('error_detail') or rec.get('error_code')}",
                     notify_ctx=notify_ctx, now=now,
@@ -4915,6 +4930,7 @@ def _advance_diagnose_wait_cap(
             if wt >= wait_cap:
                 if store is not None:
                     _set_repro_option_a_settled(store, rec, "hitl")
+                    _set_prep_settled(store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     sr, rec,
                     reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {reason_prefix}) exceeded",
@@ -4923,12 +4939,12 @@ def _advance_diagnose_wait_cap(
                 if item["id"] not in out["failure_hitl_opened"]:
                     out["failure_hitl_opened"].append(item["id"])
             else:
-                failure_triage.update_failure(c_sr := sr, rec["failure_key"], wait_ticks=wt, now=now)
-                del c_sr
+                failure_triage.update_failure(sr, rec["failure_key"], wait_ticks=wt, now=now)
         except Exception as exc:  # noqa: BLE001
             if store is not None:
                 try:
                     _set_repro_option_a_settled(store, rec, "hitl")
+                    _set_prep_settled(store, rec, "hitl")
                 except Exception:  # noqa: BLE001
                     pass
             item = failure_triage.open_escalation_hitl(
@@ -5051,6 +5067,7 @@ def _new_diagnose(c: _Ctx) -> None:
             bypass = _failure_bypass_reason(c.sr, rec, c.cfg or {})
             if bypass:
                 _set_repro_option_a_settled(c.store, rec, "hitl")
+                _set_prep_settled(c.store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     c.sr, rec,
                     reason=f"Bypassed auto-replan ({bypass}): {rec.get('error_detail') or rec.get('error_code')}",
@@ -5062,6 +5079,7 @@ def _new_diagnose(c: _Ctx) -> None:
 
             if diag_cap <= 0:
                 _set_repro_option_a_settled(c.store, rec, "hitl")
+                _set_prep_settled(c.store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     c.sr, rec, reason="diagnose_max_concurrent=0; escalating directly to HITL.",
                     notify_ctx=c.hitl_ctx, now=c.now,
@@ -5073,6 +5091,7 @@ def _new_diagnose(c: _Ctx) -> None:
             q_state, q_reason = _diagnose_quota_check(c)
             if q_state == "fail":
                 _set_repro_option_a_settled(c.store, rec, "hitl")
+                _set_prep_settled(c.store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     c.sr, rec, reason=f"Diagnostician pool unavailable ({q_reason}).",
                     notify_ctx=c.hitl_ctx, now=c.now,
@@ -5086,6 +5105,7 @@ def _new_diagnose(c: _Ctx) -> None:
                 if wt >= wait_cap:
                     why = q_reason if q_state == "wait" else "no_slot"
                     _set_repro_option_a_settled(c.store, rec, "hitl")
+                    _set_prep_settled(c.store, rec, "hitl")
                     item = failure_triage.open_escalation_hitl(
                         c.sr, rec, reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {why}) exceeded.",
                         notify_ctx=c.hitl_ctx, now=c.now,
@@ -5150,6 +5170,7 @@ def _new_diagnose(c: _Ctx) -> None:
                 wt = int(rec.get("wait_ticks") or 0) + 1
                 if wt >= wait_cap:
                     _set_repro_option_a_settled(c.store, rec, "hitl")
+                    _set_prep_settled(c.store, rec, "hitl")
                     item = failure_triage.open_escalation_hitl(
                         c.sr, rec, reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {res}) exceeded.",
                         notify_ctx=c.hitl_ctx, now=c.now,
@@ -5169,6 +5190,7 @@ def _new_diagnose(c: _Ctx) -> None:
                 if cleanup_cwd and _inside_diagnose_dir(c.sr, str(diag_cwd)):
                     shutil.rmtree(diag_cwd, ignore_errors=True)
                 _set_repro_option_a_settled(c.store, rec, "hitl")
+                _set_prep_settled(c.store, rec, "hitl")
                 item = failure_triage.open_escalation_hitl(
                     c.sr, rec,
                     reason=f"Diagnostician launch failed ({res}, error_code={err_code}).",
@@ -5178,6 +5200,7 @@ def _new_diagnose(c: _Ctx) -> None:
                     c.out["failure_hitl_opened"].append(item["id"])
         except Exception as exc:  # noqa: BLE001 - meta-failure guarantee
             _set_repro_option_a_settled(c.store, rec, "hitl")
+            _set_prep_settled(c.store, rec, "hitl")
             item = failure_triage.open_escalation_hitl(
                 c.sr, rec, reason=f"Diagnostician launch exception: {type(exc).__name__}: {exc}",
                 notify_ctx=c.hitl_ctx, now=c.now,
@@ -5300,6 +5323,7 @@ def _diagnose_finished(
 
             if status != "ready":
                 _set_repro_option_a_settled(store, rec, "hitl")
+                _set_prep_settled(store, rec, "hitl")
                 err_code = row.get("error_code") or status
                 err_msg = ((sa.get("last_result") or {}).get("error") or {}).get("message") or row.get("error_detail") or err_code
                 hitl_item = failure_triage.open_escalation_hitl(
@@ -5391,6 +5415,7 @@ def _diagnose_finished(
                     if isinstance(attempts, dict) and rec["work_item"] in attempts:
                         attempts.pop(rec["work_item"], None)
                         _write_private(_prep_attempts_path(sr), json.dumps(attempts))
+                    _set_prep_settled(store, rec, "replan")
                     applied_replan = True
                 elif rec.get("source") in ("repro_failed", "repro_not_reproduced") and rec.get("work_item"):
                     attempts = _load_attempts(sr)
@@ -5414,6 +5439,7 @@ def _diagnose_finished(
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "replan"})
                 else:
                     _set_repro_option_a_settled(store, rec, "hitl")
+                    _set_prep_settled(store, rec, "hitl")
                     hitl_item = failure_triage.open_escalation_hitl(
                         sr, rec,
                         reason=f"Replan could not be applied automatically: {diagnosis.get('root_cause') or 'no target'}",
@@ -5428,6 +5454,7 @@ def _diagnose_finished(
 
             if action == "split":
                 if intake_split is not None and rec.get("work_item"):
+                    _set_prep_settled(store, rec, "split")
                     created = intake_split(rec["work_item"], diagnosis.get("subtasks") or [])
                     if failure_triage.load_failure(sr, rec["failure_key"], fail_open=True) is not None:
                         meta = dict(rec.get("meta") or {})
@@ -5453,6 +5480,7 @@ def _diagnose_finished(
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "split", "children": len(created)})
                 else:
                     _set_repro_option_a_settled(store, rec, "hitl")
+                    _set_prep_settled(store, rec, "hitl")
                     hitl_item = failure_triage.open_escalation_hitl(
                         sr, rec,
                         reason=f"Split requested but split hook unavailable: {diagnosis.get('root_cause') or ''}",
@@ -5471,12 +5499,7 @@ def _diagnose_finished(
                 if intake_repro is not None and wi_id and isinstance(repro_res, dict):
                     res = intake_repro(wi_id, repro_res) or {}
                     src_run = rec.get("run_id") or row["run_id"]
-                    if rec.get("run_id"):
-                        src_row = store.get_run(rec["run_id"])
-                        if src_row is not None:
-                            s_sa = _sa(src_row)
-                            _ap(s_sa).pop("repro_option_a_pending", None)
-                            store.set_fields(src_row["run_id"], start_args=s_sa)
+                    _set_repro_option_a_settled(store, rec, "confirmed")
                     _repro_out(out, src_run, wi_id, repro_res, res)
                     if res.get("status") == "declined":
                         notice = _emit_cannot_reproduce_notice(sr, rec, diagnosis, repro_res, now=now, ctx=items.ctx)
@@ -5514,6 +5537,7 @@ def _diagnose_finished(
 
             # action == "hitl" (explicit or rail-downgraded)
             _set_repro_option_a_settled(store, rec, "hitl")
+            _set_prep_settled(store, rec, "hitl")
             reason = (
                 f"Diagnosis safety rail ({rail_res['rail_reason']}): {diagnosis.get('root_cause') or 'escalated'}"
                 if rail_res.get("downgraded")
@@ -5539,6 +5563,7 @@ def _diagnose_finished(
             })
         except Exception as exc:  # noqa: BLE001 - meta-failure guarantee
             _set_repro_option_a_settled(store, rec, "hitl")
+            _set_prep_settled(store, rec, "hitl")
             hitl_item = failure_triage.open_escalation_hitl(
                 sr, rec, reason=f"Diagnostician finish exception: {type(exc).__name__}: {exc}",
                 notify_ctx=items.ctx, now=now,

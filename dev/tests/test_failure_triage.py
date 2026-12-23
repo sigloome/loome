@@ -1121,6 +1121,95 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
         self.assertEqual(len(t_out["diagnose_started"]), 1)
         self.assertEqual(t_out["diagnose_started"][0]["failure_key"], rec["failure_key"])
 
+        # Nit #3: diagnose_cmd also resets 'replanning' state back to 'pending'
+        failure_triage.update_failure(self.sr, rec["failure_key"], state="replanning", diagnose_attempts=1)
+        rq = self.cli("stops", "diagnose", ref)
+        self.assertEqual(rq["failure"]["state"], "pending")
+        self.assertEqual(rq["failure"]["diagnose_attempts"], 0)
+
+    def test_failed_repro_and_prep_no_duplicate_triage_and_prep_superseded(self):
+        """PR3-FT-PRO1 #1: failed repro/prep runs yield exactly 1 triage record, 1 diag run, 1 HITL;
+        prep_superseded prevents re-sweep after replan."""
+        self.set_ap_config(enabled=True, slots={"background": 5}, diagnose_max_concurrent=5)
+        # 1. Failed repro run -> only repro_failed (NOT duplicate run_failed)
+        self.store().create_run(
+            "run-repro-f1", kind="background", status="failed", work_item_ref="WI-RF1",
+            error_code="crash", error_detail="segfault",
+            start_args={"cwd": str(self.work), "autopilot": {"repro": {"id": "WI-RF1", "alias": "IN-RF1"}}},
+        )
+        # 2. Failed prep run -> only prep_failed (NOT duplicate run_failed)
+        self.store().create_run(
+            "run-prep-f1", kind="background", status="failed", work_item_ref="WI-PF1",
+            error_code="crash", error_detail="oom",
+            start_args={"cwd": str(self.work), "autopilot": {"prep": {"id": "WI-PF1", "basis": "b1"}}},
+        )
+        autopilot._write_private(autopilot._prep_attempts_path(self.sr), json.dumps({
+            "WI-PF1": {"run_id": "run-prep-f1", "basis": "b1", "at": "2026-12-23T18:00:00Z"},
+        }))
+        out1 = self.tick()
+        rf_recs = failure_triage.list_failures(self.sr, work_item="WI-RF1", include_resolved=True)
+        pf_recs = failure_triage.list_failures(self.sr, work_item="WI-PF1", include_resolved=True)
+        self.assertEqual([r["source"] for r in rf_recs], ["repro_failed"])
+        self.assertEqual([r["source"] for r in pf_recs], ["prep_failed"])
+        self.assertEqual(len([d for d in out1["diagnose_started"] if d["work_item"] == "WI-RF1"]), 1)
+        self.assertEqual(len([d for d in out1["diagnose_started"] if d["work_item"] == "WI-PF1"]), 1)
+
+        # Finish repro diagnostician with hitl -> exactly 1 HITL item
+        dr_rf = next(r for r in self.store().list_runs(kind="background")
+                     if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose", {}).get("work_item") == "WI-RF1")
+        sa_rf = dict(dr_rf["start_args"])
+        sa_rf["last_result"] = {"text": json.dumps({"action": "hitl", "root_cause": "bad env", "confidence": "high"})}
+        self.store().set_fields(dr_rf["run_id"], start_args=sa_rf)
+        self.store().transition(dr_rf["run_id"], ["running"], "ready")
+
+        # Finish prep diagnostician with replan -> prep_superseded=True & never re-swept even if prep-attempts still exists
+        dr_pf = next(r for r in self.store().list_runs(kind="background")
+                     if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose", {}).get("work_item") == "WI-PF1")
+        sa_pf = dict(dr_pf["start_args"])
+        sa_pf["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "narrow files", "confidence": "high",
+            "plan_adjustment": {"new_approach": "Inspect smaller dir"},
+        })}
+        self.store().set_fields(dr_pf["run_id"], start_args=sa_pf)
+        self.store().transition(dr_pf["run_id"], ["running"], "ready")
+        out2 = self.tick()
+        self.assertEqual(len(out2["failure_hitl_opened"]), 1)
+        self.assertTrue(self.store().get_run("run-prep-f1")["start_args"]["autopilot"].get("prep_superseded"))
+        # Re-insert old prep-attempts entry pointing to superseded run -> Section 3 must NOT re-sweep it!
+        autopilot._write_private(autopilot._prep_attempts_path(self.sr), json.dumps({
+            "WI-PF1": {"run_id": "run-prep-f1", "basis": "b1", "at": "2026-12-23T18:00:00Z"},
+        }))
+        out3 = self.tick()
+        self.assertFalse(any(f["work_item"] == "WI-PF1" for f in out3["failures_swept"]))
+        self.assertEqual(failure_triage.list_failures(self.sr, work_item="WI-PF1", include_resolved=True)[0]["state"], "replanning")
+
+    def test_open_items_for_ignores_notices_but_matches_failure_escalation(self):
+        """PR3-FT-PRO1 #2: stops.open_items_for ignores zero-choice notices while matching failure_escalation."""
+        wi = "WI-NOT-1"
+        stops.mark_ready(self.sr, wi, stops.normalize_criteria(["AC1"]))
+        notice = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Bug declined notice",
+            body="cannot_reproduce notice",
+            choices=[],
+            origin={
+                "kind": hitl.ORIGIN_NOTICE,
+                "record_kind": "failure_triage",
+                "ref": "ft-notice-1",
+                "work_item": wi,
+                "purpose": "cannot_reproduce_notice",
+            },
+        )
+        self.assertTrue(hitl.is_notice(notice))
+        self.assertEqual(stops.open_items_for(self.sr, wi), [])
+
+        rec = failure_triage.upsert_failure(
+            self.sr, source="run_failed", primary_id="r-not", episode="e1", work_item=wi, run_id="r-not",
+        )
+        esc = failure_triage.open_escalation_hitl(self.sr, rec, reason="needs human")
+        self.assertEqual([i["id"] for i in stops.open_items_for(self.sr, wi)], [esc["id"]])
+
 
 if __name__ == "__main__":
     unittest.main()

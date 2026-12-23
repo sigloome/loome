@@ -1071,7 +1071,7 @@ def diagnose_cmd(sr: Path, a, *, db=None) -> dict:
     if rec is None:
         raise StopsError(f"no stalled checkpoint, failure record, or failed run found for {raw_ref}", "invalid")
 
-    if rec.get("state") in ("resolved", "escalated_hitl"):
+    if rec.get("state") in ("resolved", "escalated_hitl", "replanning"):
         prior_hitl = rec.get("hitl_id")
         if prior_hitl:
             try:
