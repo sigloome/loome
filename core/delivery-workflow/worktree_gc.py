@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import json
 import math
 import os
 import re
@@ -179,8 +180,31 @@ def _load_cfg(sr: Path, config: dict[str, Any] | None) -> dict[str, Any]:
         return config
     try:
         return autopilot_config.load(sr)
-    except autopilot_config.AutopilotConfigError:
+    except autopilot_config.AutopilotConfigError as exc:
+        raise WorktreeGcError(str(exc), "config") from exc
+
+
+def _load_bindings_strict(sr: Path) -> dict[str, dict[str, Any]]:
+    """Validate `<state-root>/data/worktree_bindings.json` fail-closed before loading."""
+    bpath = worktree_bind._bindings_path(sr)
+    if bpath.is_symlink() or bpath.parent.is_symlink():
+        raise WorktreeGcError(f"worktree bindings path is a symlink: {bpath}", "state")
+    if not os.path.lexists(bpath):
         return {}
+    if not bpath.is_file():
+        raise WorktreeGcError(f"worktree bindings path is not a regular file: {bpath}", "state")
+    try:
+        raw = json.loads(bpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise WorktreeGcError(f"cannot read worktree bindings {bpath}: {type(exc).__name__}: {exc}", "state") from exc
+    if (
+        not isinstance(raw, dict)
+        or raw.get("schema") != 1
+        or not isinstance(raw.get("bindings"), dict)
+        or any(not isinstance(k, str) or not isinstance(v, dict) for k, v in raw["bindings"].items())
+    ):
+        raise WorktreeGcError(f"invalid worktree bindings schema in {bpath}", "state")
+    return worktree_bind.load_bindings(sr)
 
 
 def discover_roots(
@@ -311,6 +335,7 @@ def _is_active(
     active_paths: set[str],
     active_branches: set[str],
     *,
+    extra_branches: tuple[str | None, ...] = (),
     issue_refs: tuple[str | None, ...] = (),
     active_issue_refs: set[str] | None = None,
 ) -> bool:
@@ -318,10 +343,15 @@ def _is_active(
         res = str(path.resolve())
     except OSError:
         return True  # fail closed if path cannot be resolved
-    if res in active_paths:
-        return True
-    if branch and branch in active_branches:
-        return True
+    res_norm = "/" if res == "/" else res.rstrip(os.sep)
+    prefix = "/" if res_norm == "/" else res_norm + os.sep
+    for ap in active_paths:
+        ap_norm = "/" if ap == "/" else ap.rstrip(os.sep)
+        if ap_norm == res_norm or ap_norm.startswith(prefix):
+            return True
+    for b in (branch, *extra_branches):
+        if b and b in active_branches:
+            return True
     if active_issue_refs and any(r and str(r) in active_issue_refs for r in issue_refs):
         return True
     return False
@@ -622,10 +652,9 @@ def _is_settled_in_db(binding: dict[str, Any], work_index: ready_reconcile._Work
 def _is_branch_merged(
     wt_path: Path,
     repo_path: Path | None,
-    branch: str | None,
     is_linked: bool,
 ) -> tuple[bool, str | None]:
-    """True when `wt_path`'s HEAD (and branch if non-protected) is an ancestor of trunk in `repo_path`."""
+    """True when `wt_path`'s HEAD is an ancestor of trunk in `repo_path`."""
     if repo_path is None:
         return False, None
     target_refs = ready_reconcile._default_refs(repo_path)
@@ -732,7 +761,7 @@ def _save_worktree_to_ref(
                 return {"ok": True, "state": "nothing"}
             return {"ok": False, "reason": "head_unreadable"}
         head_sha = hd_p.stdout.strip()
-        merged, _ = _is_branch_merged(wt_path, repo_path, branch, True)
+        merged, _ = _is_branch_merged(wt_path, repo_path, True)
         if not merged and not ready_reconcile._commit_reachable_in_repo(
             repo_path, head_sha, exclude_branch=branch
         ):
@@ -749,6 +778,26 @@ def _has_in_progress_or_unreadable(dirty_files: list[str]) -> bool:
         f in ("<unreadable>", "<gitdir_unreadable>") or f.startswith("<in_progress:")
         for f in dirty_files
     )
+
+
+def _is_linked_worktree_locked(wt_path: Path) -> bool:
+    """True (fail-closed) when a linked worktree has `<gitdir>/locked` or gitdir cannot be read."""
+    git_marker = wt_path / ".git"
+    if git_marker.is_symlink() or not git_marker.is_file():
+        return True
+    try:
+        raw = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return True
+    if not raw.startswith("gitdir:"):
+        return True
+    target_raw = raw[len("gitdir:"):].strip()
+    if not target_raw:
+        return True
+    gd = Path(target_raw) if os.path.isabs(target_raw) else (wt_path / target_raw)
+    if gd.is_symlink() or not gd.is_dir():
+        return True
+    return os.path.lexists(gd / "locked")
 
 
 def _reclaim_worktree(
@@ -786,7 +835,7 @@ def _reclaim_worktree(
             "dirty_files": dirty_files,
         }
 
-    is_merged, merged_into = _is_branch_merged(wt_path, repo_path, branch, is_linked)
+    is_merged, merged_into = _is_branch_merged(wt_path, repo_path, is_linked)
     is_clean_merged = (not is_dirty) and is_merged
 
     if not is_clean_merged and not allow_dirty_save:
@@ -794,6 +843,12 @@ def _reclaim_worktree(
             **base_entry,
             "skip_reason": "dirty_unsettled",
             "dirty_files": dirty_files,
+        }
+
+    if not is_clean_merged and is_linked and _is_linked_worktree_locked(wt_path):
+        return "skipped", {
+            **base_entry,
+            "skip_reason": "worktree_locked",
         }
 
     if not apply:
@@ -875,7 +930,9 @@ def _reclaim_worktree(
                     repo_path, branch, ancestor_ref=merged_into, force=False
                 )
             elif saved_ref is not None:
-                branch_deleted = ready_reconcile._delete_branch_safely(repo_path, branch, force=True)
+                anc = _git(repo_path, "merge-base", "--is-ancestor", f"refs/heads/{branch}", saved_ref, timeout=10)
+                if anc is not None and anc.returncode == 0:
+                    branch_deleted = ready_reconcile._delete_branch_safely(repo_path, branch, force=True)
 
     unbound = worktree_bind.unbind_worktree(sr, wt_path)["unbound"]
     return "reclaimed", {
@@ -985,7 +1042,7 @@ def gc(
         "artifact_strip_days",
     )
 
-    bindings = worktree_bind.load_bindings(sr)
+    bindings = _load_bindings_strict(sr)
     discovered_roots, main_repo_roots, registered_repos = discover_roots(
         sr,
         roots=roots,
@@ -1042,13 +1099,14 @@ def gc(
             continue
 
         repo_path, is_linked, live_branch = _resolve_repo_for_entry(wt_path, bindings, registered_repos)
-        branch = live_branch or binding.get("branch")
+        bound_branch = binding.get("branch")
 
         if _is_active(
             wt_path,
-            branch,
+            live_branch,
             active_paths,
             active_branches,
+            extra_branches=(bound_branch,),
             issue_refs=(binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref")),
             active_issue_refs=active_issue_refs,
         ):
@@ -1058,8 +1116,8 @@ def gc(
 
         is_settled, settled_status = _is_settled_in_db(binding, work_index, db)
         is_merged, _merged_into = (
-            _is_branch_merged(wt_path, repo_path, branch, is_linked)
-            if (branch and branch.lower() not in PROTECTED_BRANCHES)
+            _is_branch_merged(wt_path, repo_path, is_linked)
+            if (live_branch and live_branch.lower() not in PROTECTED_BRANCHES)
             else (False, None)
         )
 
@@ -1073,7 +1131,7 @@ def gc(
             sr,
             wt_path,
             repo_path,
-            branch,
+            live_branch,
             is_linked,
             slug=slug,
             allow_dirty_save=is_settled,
@@ -1167,10 +1225,13 @@ def gc(
 
         age_s = _idle_age_s(entry_path, ts)
         precomputed_ages[entry_res] = age_s
-        if age_s > eff_artifact_days * 86400.0:
+        if eff_artifact_days * 86400.0 < age_s <= eff_stale_days * 86400.0:
             for art_name in sorted(ARTIFACT_DIR_NAMES):
                 art_path = entry_path / art_name
                 if art_path.is_symlink() or not art_path.is_dir():
+                    continue
+                tracked = _git(entry_path, "ls-files", "-z", "--", art_name, timeout=10)
+                if tracked is None or tracked.returncode != 0 or tracked.stdout:
                     continue
                 if apply:
                     ok_tr, tr_err = _trash_path(art_path, trasher=trasher)
@@ -1250,6 +1311,8 @@ def gc(
         try:
             group_res = str(group_dir.resolve())
         except OSError:
+            continue
+        if _is_active(group_dir, None, active_paths, active_branches):
             continue
         if apply:
             if _is_empty_worktree_dir(group_dir):

@@ -365,11 +365,12 @@ def _validate_branch_name(repo_root: Path, branch: str) -> str:
 
 
 def _validate_worktrees_root(worktrees_root: Path | str | None, repo_root: Path) -> Path:
-    wt_root_raw = (
-        Path(worktrees_root).expanduser()
-        if worktrees_root is not None
-        else (repo_root.parent / f"{repo_root.name}-worktrees")
-    )
+    if worktrees_root is not None:
+        if not str(worktrees_root).strip():
+            raise WorktreeBindError("worktrees_root cannot be empty", "usage")
+        wt_root_raw = Path(worktrees_root).expanduser()
+    else:
+        wt_root_raw = repo_root.parent / f"{repo_root.name}-worktrees"
     if wt_root_raw.is_symlink():
         raise WorktreeBindError(f"refusing symlinked worktrees root: {wt_root_raw}", "security")
     if os.path.lexists(wt_root_raw) and not wt_root_raw.is_dir():
@@ -431,6 +432,7 @@ def ensure_worktree(
     resolved_base = _resolve_base_ref(repo_root, base)
 
     reused = False
+    used_base: str | None = None
     binding: dict[str, Any] | None = None
 
     with _lock(sr):
@@ -459,6 +461,11 @@ def ensure_worktree(
 
         if matched_valid is not None:
             b, info = matched_valid
+            if branch is not None and info.get("branch") != target_branch:
+                raise WorktreeBindError(
+                    f"existing worktree {info['path']} is on branch {info.get('branch')!r}, not {target_branch!r}",
+                    "conflict",
+                )
             for dk in dead_keys:
                 bindings.pop(dk, None)
             binding = _build_binding(
@@ -504,8 +511,10 @@ def ensure_worktree(
             existing_br = _git(repo_root, "rev-parse", "--verify", "-q", f"refs/heads/{target_branch}^{{commit}}")
             if existing_br is not None and existing_br.returncode == 0:
                 add = _git(repo_root, "worktree", "add", str(wt_dir), target_branch, timeout=60)
+                used_base = None
             else:
                 add = _git(repo_root, "worktree", "add", "-b", target_branch, str(wt_dir), resolved_base, timeout=60)
+                used_base = resolved_base
             if add is None or add.returncode != 0:
                 err = (add.stderr if add else "git worktree add failed").strip()[:300]
                 raise WorktreeBindError(f"git worktree add failed: {err}", "git")
@@ -534,7 +543,7 @@ def ensure_worktree(
         "sync": final["sync"],
     }
     if not reused:
-        out["base"] = resolved_base
+        out["base"] = used_base
     return out
 
 

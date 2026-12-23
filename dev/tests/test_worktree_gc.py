@@ -71,6 +71,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.env = {
             **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LOOME_"))},
             "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
             "LOOME_STATE_ROOT": str(self.sr),
             "LOOME_DATA_DB": str(self.sr / "data" / "loome.db"),
             "LOOME_ADAPTERS_ROOT": str(self.adapters),
@@ -78,11 +79,12 @@ class WorktreeGcTests(unittest.TestCase):
             "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
         }
+        self.env.pop("CLAUDE_CONFIG_DIR", None)
         (self.home / ".gitconfig").write_text(
             "[user]\n\tname = Test\n\temail = test@example.test\n[init]\n\tdefaultBranch = main\n",
             encoding="utf-8",
         )
-        patcher = mock.patch.dict(os.environ, self.env, clear=False)
+        patcher = mock.patch.dict(os.environ, self.env, clear=True)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -775,6 +777,260 @@ class WorktreeGcTests(unittest.TestCase):
         err = self.cli("worktree", "gc", "--stale-days", "0", rc=2)
         self.assertFalse(err["ok"])
         self.assertEqual(err["error"]["code"], "usage")
+
+    def test_detached_head_bound_worktree_does_not_falsely_merge_or_delete_branch(self):
+        """[IT-582ef677] [D-4ce2ebca] detached HEAD bound worktree never treats binding['branch'] as merged or deletes diverging branch."""
+        # 1) Detached HEAD at trunk while binding['branch'] has unmerged commits -> NOT merged, NOT reclaimed
+        ens1 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-DET-UNMERGED", adapters_root=self.adapters,
+        )
+        wt1 = Path(ens1["path"])
+        (wt1 / "unmerged.txt").write_text("keep me\n", encoding="utf-8")
+        self.git(wt1, "add", "unmerged.txt")
+        self.git(wt1, "commit", "-q", "-m", "unmerged on branch")
+        unmerged_sha = self.git(wt1, "rev-parse", "HEAD")
+        main_sha = self.git(self.repo, "rev-parse", "main")
+        self.git(wt1, "checkout", "--quiet", "--detach", main_sha)
+        self._finish_stops("IT-DET-UNMERGED")
+
+        res1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res1["counts"]["reclaimed"], 0)
+        self.assertTrue(wt1.exists())
+        self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/feat/IT-DET-UNMERGED"), unmerged_sha)
+
+        # 2) Settled detached HEAD at C1 (separate detached commit) does NOT delete binding['branch'] pointing at C2
+        created = self.cli("intake", "add", "--title", "Settled detached", "--source", "manual", "--ref", "ref-det-1")["data"]
+        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        ens2 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-DET-C1C2",
+            intake_ref=created["id"], adapters_root=self.adapters,
+        )
+        wt2 = Path(ens2["path"])
+        (wt2 / "c2.txt").write_text("c2\n", encoding="utf-8")
+        self.git(wt2, "add", "c2.txt")
+        self.git(wt2, "commit", "-q", "-m", "commit C2")
+        c2_sha = self.git(wt2, "rev-parse", "HEAD")
+        self.git(wt2, "checkout", "--quiet", "--detach", main_sha)
+        (wt2 / "c1.txt").write_text("c1\n", encoding="utf-8")
+        self.git(wt2, "add", "c1.txt")
+        self.git(wt2, "commit", "-q", "-m", "detached commit C1")
+        c1_sha = self.git(wt2, "rev-parse", "HEAD")
+        self._finish_stops("IT-DET-C1C2")
+
+        res2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res2["counts"]["reclaimed"], 1)
+        self.assertFalse(wt2.exists())
+        rec2 = res2["reclaimed"][0]
+        self.assertFalse(rec2["branch_deleted"])
+        self.assertEqual(self.git(self.repo, "show", f"{rec2['saved_ref']}:c1.txt"), "c1")
+        self.assertEqual(self.git(self.repo, "rev-parse", f"{rec2['saved_ref']}^"), c1_sha)
+        self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/feat/IT-DET-C1C2"), c2_sha)
+
+        # 3) Direct _reclaim_worktree force-delete guard: if branch is NOT an ancestor of saved_ref, skip branch -D
+        wt3 = self.tmp / "wt-anc-guard"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/anc-guard", str(wt3), c1_sha)
+        (wt3 / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+
+        orig_save = worktree_gc._save_worktree_to_ref
+
+        def _save_and_advance_branch(wt_p, rp, slug, **kw):
+            out = orig_save(wt_p, rp, slug, **kw)
+            # Simulate branch pointing to C2 (not an ancestor of saved_ref at C1 + dirty)
+            self.git(self.repo, "update-ref", "refs/heads/feat/anc-guard", c2_sha)
+            return out
+
+        with mock.patch.object(worktree_gc, "_save_worktree_to_ref", side_effect=_save_and_advance_branch):
+            bucket, rec3 = worktree_gc._reclaim_worktree(
+                self.sr, wt3, self.repo, "feat/anc-guard", True,
+                slug="anc-guard", allow_dirty_save=True, apply=True,
+                trasher=self._stub_trasher, reason="test", pass_name="bound",
+                affected_repos=set(),
+            )
+        self.assertEqual(bucket, "reclaimed")
+        self.assertFalse(rec3["branch_deleted"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/feat/anc-guard"), c2_sha)
+
+    def test_pass2_skips_tracked_artifacts_and_stale_worktrees(self):
+        """[IT-582ef677] [D-4ce2ebca] Pass 2 skips git-tracked dist/ and skips >21d worktrees before Pass 3."""
+        ext_root = self.home / ".codex" / "worktrees"
+        ext_root.mkdir(parents=True)
+
+        # 1) 10d worktree with git-tracked dist/bundle.js and untracked node_modules/pkg.js
+        wt_10d = ext_root / "tracked-dist-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/tracked-dist-10d", str(wt_10d), "main")
+        (wt_10d / "dist").mkdir()
+        (wt_10d / "dist" / "bundle.js").write_text("console.log('tracked');\n", encoding="utf-8")
+        self.git(wt_10d, "add", "dist/bundle.js")
+        self.git(wt_10d, "commit", "-q", "-m", "track dist")
+        self._age_worktree(wt_10d, 10)
+        (wt_10d / "node_modules").mkdir()
+        (wt_10d / "node_modules" / "pkg.js").write_text("1", encoding="utf-8")
+
+        # 2) >21d clean merged worktree with git-tracked dist/ AND gitignored node_modules/ -> Pass 2 skips, Pass 3 removes cleanly
+        wt_25d = ext_root / "tracked-dist-25d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/tracked-dist-25d", str(wt_25d), "main")
+        (wt_25d / ".gitignore").write_text("node_modules/\n", encoding="utf-8")
+        (wt_25d / "dist").mkdir()
+        (wt_25d / "dist" / "app.js").write_text("console.log('merged');\n", encoding="utf-8")
+        self.git(wt_25d, "add", ".gitignore", "dist/app.js")
+        self.git(wt_25d, "commit", "-q", "-m", "track dist 25d")
+        self._age_worktree(wt_25d, 25)
+        self.git(self.repo, "merge", "--ff-only", "-q", "feat/tracked-dist-25d")
+        (wt_25d / "node_modules").mkdir()
+        (wt_25d / "node_modules" / "dep.js").write_text("1", encoding="utf-8")
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=REPO / "adapters",
+            trasher=self._stub_trasher, home=self.home,
+        )
+        # Only wt_10d/node_modules was stripped; tracked dist/ and >21d wt_25d were untouched by Pass 2
+        self.assertEqual(res["counts"]["artifacts_stripped"], 1)
+        self.assertEqual(res["artifacts_stripped"][0]["path"], str(wt_10d / "node_modules"))
+        self.assertTrue((wt_10d / "dist" / "bundle.js").is_file())
+        self.assertEqual(self.git(wt_10d, "status", "--porcelain"), "")
+
+        # wt_25d was reclaimed directly by Pass 3 without being turned dirty
+        self.assertFalse(wt_25d.exists())
+        self.assertEqual(res["counts"]["reclaimed"], 1)
+        self.assertEqual(res["reclaimed"][0]["path"], str(wt_25d))
+        self.assertEqual(res["reclaimed"][0]["action"], "remove")
+
+    def test_fail_closed_on_corrupt_or_symlink_config_and_bindings(self):
+        """[IT-582ef677] [D-4ce2ebca] corrupt or symlinked autopilot.json / worktree_bindings.json raises WorktreeGcError with zero mutations."""
+        gc_root = self.tmp / "gc-failclosed-root"
+        empty_dir = gc_root / "should-stay"
+        empty_dir.mkdir(parents=True)
+
+        cfg_dir = self.sr / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        cfg_path = cfg_dir / "autopilot.json"
+
+        # 1) Corrupt autopilot.json
+        cfg_path.write_text("{corrupt json", encoding="utf-8")
+        with self.assertRaises(worktree_gc.WorktreeGcError) as ctx_cfg1:
+            worktree_gc.gc(self.sr, db=self.db, apply=True, roots=[gc_root], adapters_root=self.adapters, home=self.home)
+        self.assertEqual(ctx_cfg1.exception.code, "config")
+        self.assertTrue(empty_dir.exists())
+
+        # 2) Symlink autopilot.json
+        cfg_path.unlink()
+        outside_cfg = self.tmp / "outside_cfg.json"
+        outside_cfg.write_text("{}", encoding="utf-8")
+        cfg_path.symlink_to(outside_cfg)
+        with self.assertRaises(worktree_gc.WorktreeGcError) as ctx_cfg2:
+            worktree_gc.gc(self.sr, db=self.db, apply=True, roots=[gc_root], adapters_root=self.adapters, home=self.home)
+        self.assertEqual(ctx_cfg2.exception.code, "config")
+        self.assertTrue(empty_dir.exists())
+        cfg_path.unlink()
+
+        # 3) Corrupt / bad-schema / symlink worktree_bindings.json
+        bpath = worktree_bind._bindings_path(self.sr)
+        bpath.parent.mkdir(parents=True, exist_ok=True)
+        for bad_content in ("{not json", json.dumps({"schema": 2, "bindings": {}}), json.dumps({"schema": 1, "bindings": []})):
+            bpath.write_text(bad_content, encoding="utf-8")
+            with self.assertRaises(worktree_gc.WorktreeGcError) as ctx_b:
+                worktree_gc.gc(self.sr, db=self.db, apply=True, roots=[gc_root], adapters_root=self.adapters, home=self.home)
+            self.assertEqual(ctx_b.exception.code, "state")
+            self.assertTrue(empty_dir.exists())
+
+        bpath.unlink()
+        outside_b = self.tmp / "outside_bindings.json"
+        outside_b.write_text(json.dumps({"schema": 1, "bindings": {}}), encoding="utf-8")
+        bpath.symlink_to(outside_b)
+        with self.assertRaises(worktree_gc.WorktreeGcError) as ctx_b_sym:
+            worktree_gc.gc(self.sr, db=self.db, apply=True, roots=[gc_root], adapters_root=self.adapters, home=self.home)
+        self.assertEqual(ctx_b_sym.exception.code, "state")
+        self.assertTrue(empty_dir.exists())
+
+    def test_subdirectory_active_stops_session_protects_worktree_and_group_dir(self):
+        """[IT-582ef677] [D-4ce2ebca] active stops session on <wt>/apps/web (branch=None) protects <wt> from Pass 2 & Pass 3 and protects group_dir."""
+        root = self.tmp / "subcwd-root"
+        group_dir = root / "team-sub"
+        group_dir.mkdir(parents=True)
+        wt = group_dir / "wt-sub"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/subcwd-wt", str(wt), "main")
+        sub_cwd = wt / "apps" / "web"
+        sub_cwd.mkdir(parents=True)
+        (sub_cwd / "index.ts").write_text("export {};\n", encoding="utf-8")
+        self.git(wt, "add", "apps/web/index.ts")
+        self.git(wt, "commit", "-q", "-m", "add sub app")
+        self._age_worktree(wt, 25)
+        (wt / "node_modules").mkdir()
+        (wt / "node_modules" / "pkg.js").write_text("1", encoding="utf-8")
+
+        # Active stops session bound to <wt>/apps/web with branch=None
+        stops.bind(self.sr, "IT-SUBCWD", session="sess-subcwd", cwd=str(sub_cwd), branch=None)
+
+        # Also an empty group_dir that is itself an active stops cwd
+        active_group = root / "active-empty-group"
+        active_group.mkdir()
+        stops.bind(self.sr, "IT-GRP-ACTIVE", session="sess-grp", cwd=str(active_group), branch=None)
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(wt.exists())
+        self.assertTrue((wt / "node_modules").exists())
+        self.assertEqual(res["counts"]["artifacts_stripped"], 0)
+        self.assertEqual(res["counts"]["reclaimed"], 0)
+        self.assertTrue(active_group.exists())
+        self.assertTrue(any(s.get("skip_reason") == "active" and s.get("path") == str(wt) for s in res["skipped"]))
+
+    def test_ensure_worktree_validation_conflict_base_and_locked_guard(self):
+        """[IT-582ef677] [D-4ce2ebca] ensure_worktree edge guards & locked linked worktree fail-closed guard."""
+        # Empty / whitespace worktrees_root rejected
+        for bad_root in ("", "   "):
+            with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_r:
+                worktree_bind.ensure_worktree(
+                    self.sr, self.repo, issue_ref="IT-EMPTY-ROOT",
+                    worktrees_root=bad_root, adapters_root=self.adapters,
+                )
+            self.assertEqual(ctx_r.exception.code, "usage")
+
+        # Creating worktree from an existing local branch returns base=None
+        self.git(self.repo, "branch", "feat/preexisting-local", "main")
+        ens_existing = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-EXISTING-BR",
+            branch="feat/preexisting-local", adapters_root=self.adapters,
+        )
+        self.assertFalse(ens_existing["reused"])
+        self.assertIsNone(ens_existing["base"])
+        self.assertEqual(ens_existing["branch"], "feat/preexisting-local")
+
+        # Reusing existing worktree with a different explicit --branch raises conflict
+        with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_c:
+            worktree_bind.ensure_worktree(
+                self.sr, self.repo, issue_ref="IT-EXISTING-BR",
+                branch="feat/different-branch", adapters_root=self.adapters,
+            )
+        self.assertEqual(ctx_c.exception.code, "conflict")
+
+        # Locked linked worktree on save_and_trash path skips with skip_reason="worktree_locked"
+        created = self.cli("intake", "add", "--title", "Locked wt", "--source", "manual", "--ref", "ref-locked-1")["data"]
+        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        ens_locked = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-LOCKED",
+            intake_ref=created["id"], adapters_root=self.adapters,
+        )
+        wt_locked = Path(ens_locked["path"])
+        (wt_locked / "dirty.txt").write_text("do not lose\n", encoding="utf-8")
+        self._finish_stops("IT-LOCKED")
+        self.git(self.repo, "worktree", "lock", str(wt_locked))
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(wt_locked.exists())
+        self.assertEqual(res["counts"]["reclaimed"], 0)
+        self.assertTrue(any(s.get("skip_reason") == "worktree_locked" and s.get("path") == str(wt_locked) for s in res["skipped"]))
 
 
 if __name__ == "__main__":
