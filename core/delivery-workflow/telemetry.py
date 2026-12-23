@@ -18,6 +18,7 @@ import json
 import math
 import os
 import sqlite3
+import stat
 import threading
 import time
 from pathlib import Path
@@ -132,50 +133,56 @@ def _open_db(path: Path, *, chmod_parent: bool = False) -> sqlite3.Connection:
             os.chmod(path.parent, 0o700)
         except OSError:
             pass
-    conn = sqlite3.connect(str(path), timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA synchronous=NORMAL")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS bookmarks (
-            path TEXT PRIMARY KEY,
-            host TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            inode INTEGER NOT NULL,
-            byte_offset INTEGER NOT NULL,
-            file_size INTEGER NOT NULL,
-            mtime_ns INTEGER NOT NULL,
-            state_json TEXT NOT NULL,
-            updated_at INTEGER NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS events (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            host TEXT NOT NULL,
-            session_id TEXT NOT NULL,
-            source_path TEXT,
-            ts_ms INTEGER NOT NULL,
-            kind TEXT NOT NULL,
-            model TEXT,
-            dedup_key TEXT,
-            duration_ms INTEGER NOT NULL DEFAULT 0,
-            input_tokens INTEGER NOT NULL DEFAULT 0,
-            output_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
-            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
-            context_tokens INTEGER NOT NULL DEFAULT 0,
-            tool_calls INTEGER NOT NULL DEFAULT 0,
-            tool_name TEXT,
-            UNIQUE(host, session_id, dedup_key)
-        );
-        CREATE INDEX IF NOT EXISTS idx_events_ts_ms ON events(ts_ms);
-        CREATE INDEX IF NOT EXISTS idx_events_session ON events(host, session_id, ts_ms);
-        """
-    )
-    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
-    if "source_path" not in cols:
-        conn.execute("ALTER TABLE events ADD COLUMN source_path TEXT")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source_path ON events(host, session_id, source_path)")
+    conn = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=15)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS bookmarks (
+                path TEXT PRIMARY KEY,
+                host TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                inode INTEGER NOT NULL,
+                byte_offset INTEGER NOT NULL,
+                file_size INTEGER NOT NULL,
+                mtime_ns INTEGER NOT NULL,
+                state_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                host TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                source_path TEXT,
+                ts_ms INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                model TEXT,
+                dedup_key TEXT,
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+                context_tokens INTEGER NOT NULL DEFAULT 0,
+                tool_calls INTEGER NOT NULL DEFAULT 0,
+                tool_name TEXT,
+                UNIQUE(host, session_id, dedup_key)
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_ts_ms ON events(ts_ms);
+            CREATE INDEX IF NOT EXISTS idx_events_session ON events(host, session_id, ts_ms);
+            """
+        )
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "source_path" not in cols:
+            conn.execute("ALTER TABLE events ADD COLUMN source_path TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source_path ON events(host, session_id, source_path)")
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        raise TelemetryError(f"failed to open telemetry db: {exc}", code="invalid") from exc
     try:
         os.chmod(path, 0o600)
     except OSError:
@@ -397,6 +404,8 @@ def sync(
                     try:
                         with os.fdopen(fd, "rb") as fh:
                             fd_st = os.fstat(fh.fileno())
+                            if not stat.S_ISREG(fd_st.st_mode):
+                                continue
                             if fd_st.st_size == 0:
                                 if row is not None and (int(row["file_size"]) != 0 or int(row["inode"]) != fd_st.st_ino):
                                     with conn:
@@ -425,7 +434,12 @@ def sync(
                                 and int(row["mtime_ns"]) == fd_st.st_mtime_ns
                             ):
                                 continue
-                            if row is not None and int(row["inode"]) == fd_st.st_ino and fd_st.st_size >= int(row["byte_offset"]):
+                            if (
+                                row is not None
+                                and int(row["inode"]) == fd_st.st_ino
+                                and fd_st.st_size >= int(row["byte_offset"])
+                                and fd_st.st_size >= int(row["file_size"])
+                            ):
                                 offset = int(row["byte_offset"])
                                 try:
                                     state = json.loads(row["state_json"])
@@ -529,6 +543,8 @@ def sync(
                         )
                     files_updated += 1
                     events_ingested += len(file_events)
+        except sqlite3.Error as exc:
+            raise TelemetryError(f"failed to sync telemetry db: {exc}", code="invalid") from exc
         finally:
             conn.close()
 
@@ -677,6 +693,8 @@ def snapshot(
     model_buckets: dict[tuple[str, str], dict[str, Any]] = {}
     session_rows: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
 
+    if target_db.is_symlink():
+        raise TelemetryError("refusing symlinked telemetry db", code="invalid")
     if target_db.is_file():
         conn = None
         try:

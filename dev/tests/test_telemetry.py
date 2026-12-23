@@ -1248,7 +1248,22 @@ class TelemetryTests(WorkbenchCase):
                 telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
             self.assertEqual(ctx2.exception.code, "invalid")
 
-        # HTTP /api/metrics maps code='invalid' -> 500 (while usage errors stay 400)
+        # Real dangling symlink fails snapshot(refresh=False) instead of silently returning empty rows
+        dangling_sym = self.tmp / "dangling.db"
+        dangling_sym.symlink_to(self.tmp / "does-not-exist.db")
+        with self.assertRaises(telemetry.TelemetryError):
+            telemetry.snapshot(
+                self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", db_path=dangling_sym, now_ms=self.base_ms
+            )
+
+        # Real corrupt metrics.db raises TelemetryError(code='invalid') on refresh=True and returns HTTP 500 unmocked
+        default_db = telemetry.default_db_path(self.sr)
+        default_db.parent.mkdir(parents=True, exist_ok=True)
+        default_db.write_bytes(b"corrupt-metrics-db-garbage")
+        with self.assertRaises(telemetry.TelemetryError) as ctx3:
+            telemetry.snapshot(self.sr, refresh=True, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(ctx3.exception.code, "invalid")
+
         srv = workbench_server.create_server(
             state_root=self.sr,
             host="127.0.0.1",
@@ -1259,15 +1274,79 @@ class TelemetryTests(WorkbenchCase):
         t.start()
         try:
             port = srv.server_address[1]
-            with mock.patch.object(srv, "build_metrics", side_effect=telemetry.TelemetryError("db locked", "invalid")):
-                with self.assertRaises(urllib.error.HTTPError) as http_ctx:
-                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=5)
-                self.assertEqual(http_ctx.exception.code, 500)
+            with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=5)
+            self.assertEqual(http_ctx.exception.code, 500)
         finally:
             srv.stop_event.set()
             srv.shutdown()
             srv.server_close()
             t.join(timeout=3)
+
+        # Remove corrupt DB for subsequent clean tests
+        default_db.unlink()
+
+        # Server state transitions: (1) consent disabled -> enabled; (2) healthy -> corrupt DB surfaces HTTP 500
+        sr2 = self.tmp / "sr-transitions"
+        sr2.mkdir(parents=True, exist_ok=True)
+        self._enable_consent(env_name="local", sessions=False)
+        now_ms = int(time.time() * 1000)
+        live_p = self.home / ".claude" / "projects" / "demo" / "cc-live-flip.jsonl"
+        _write_jsonl(live_p, [{
+            "type": "assistant",
+            "sessionId": "cc-live-flip",
+            "timestamp": _iso(now_ms - 10_000),
+            "message": {"id": "flip-1", "model": "claude-flip", "usage": {"input_tokens": 50, "output_tokens": 77}},
+        }])
+        srv2 = workbench_server.create_server(
+            state_root=sr2,
+            host="127.0.0.1",
+            port=0,
+            adapters_root=REPO / "adapters",
+        )
+        t2 = threading.Thread(target=srv2.serve_forever, daemon=True)
+        t2.start()
+        try:
+            port2 = srv2.server_address[1]
+            # (1) Initially consent_disabled: True is cached
+            srv2._refresh_default_metrics()
+            d_off = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/metrics", timeout=5).read().decode("utf-8"))
+            self.assertTrue(d_off["consent_disabled"])
+            # Enable consent -> GET /api/metrics must immediately return live metrics (not stale disabled)
+            self._enable_consent(env_name="local", sessions=True)
+            d_on = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/metrics", timeout=5).read().decode("utf-8"))
+            self.assertFalse(d_on["consent_disabled"])
+            self.assertEqual(d_on["tokens"]["output"], 77)
+            # (2) Corrupt DB after healthy snapshot -> _refresh_default_metrics surfaces HTTP 500
+            srv2._refresh_default_metrics()
+            d_ok = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/metrics", timeout=5).read().decode("utf-8"))
+            self.assertEqual(d_ok["tokens"]["output"], 77)
+            db2 = telemetry.default_db_path(sr2)
+            db2.write_bytes(b"corrupt-after-healthy")
+            srv2._refresh_default_metrics()
+            with self.assertRaises(urllib.error.HTTPError) as http_ctx2:
+                urllib.request.urlopen(f"http://127.0.0.1:{port2}/api/metrics", timeout=5)
+            self.assertEqual(http_ctx2.exception.code, 500)
+        finally:
+            srv2.stop_event.set()
+            srv2.shutdown()
+            srv2.server_close()
+            t2.join(timeout=3)
+
+        # Codex boolean ordinal must not produce "ord:True"
+        mods, _errs = telemetry.discover_adapters(REPO / "adapters")
+        cx_mod = dict(mods)["codex"]
+        cx_evs = cx_mod.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": True,
+            "timestamp": _iso(self.base_ms),
+            "payload": {
+                "type": "token_count",
+                "info": {"last_token_usage": {"input_tokens": 100, "cached_input_tokens": 0, "output_tokens": 10}},
+            },
+        }, {})
+        self.assertEqual(len(cx_evs), 1)
+        self.assertTrue(cx_evs[0]["dedup_key"].startswith("tc:"))
 
         # 4) SSE backs off for METRICS_POLL_SEC when build_metrics() fails instead of retrying every 1s
         calls = {"n": 0}

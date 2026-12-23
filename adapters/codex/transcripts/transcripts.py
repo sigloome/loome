@@ -689,11 +689,12 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 delta = ts_ms - start_ms
                 if 0 < delta <= _TEL_MAX_API_MS:
                     duration_ms = delta
+            ordinal = rec.get("ordinal")
             events.append({
                 "ts_ms": ts_ms,
                 "kind": "api",
                 "model": state.get("last_model"),
-                "dedup_key": f"tc:{ts_ms}:{raw_in}:{out_tok}" if rec.get("ordinal") is None else f"ord:{rec.get('ordinal')}",
+                "dedup_key": f"ord:{ordinal}" if isinstance(ordinal, int) and not isinstance(ordinal, bool) else f"tc:{ts_ms}:{raw_in}:{out_tok}",
                 "duration_ms": duration_ms,
                 "input_tokens": uncached_in,
                 "output_tokens": out_tok,
