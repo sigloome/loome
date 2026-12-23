@@ -1182,6 +1182,78 @@ class FinishedTests(Base):
         self.assertEqual(len(items), 1)
         self.assertIn("quota_attempts", items[0]["title"])
 
+    def test_ap_tick_nothing_to_do_clean_auto_cleans_without_h6_or_notify(self):
+        """[WI-19a49345] clean nothing_to_do with evidence removes empty worktree, marks done, no H6, no queued notify."""
+        import run_outcome
+        path = self.item_row("r-ntd-clean", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({
+                "outcome": "nothing_to_do",
+                "summary": "Already completed on target branch.",
+                "evidence": "commit deadbeef on main; intake IN-66e97017 done",
+                "needs": [],
+            }),
+            encoding="utf-8",
+        )
+        out = self.tick()
+        self.assertFalse(path.exists())
+        self.assertIn("r-ntd-clean", out["cleaned"])
+        row = self.row("r-ntd-clean")
+        self.assertEqual((row["status"], row["error_code"]), ("done", "nothing_to_do"))
+        outcome = row["start_args"]["autopilot"]["outcome"]
+        self.assertEqual(outcome["summary"], "Already completed on target branch.")
+        self.assertEqual(outcome["evidence"], "commit deadbeef on main; intake IN-66e97017 done")
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertFalse(notices[0].get("queued"))
+        self.assertEqual(hitl.flush(self.sr), [])
+
+    def test_ap_tick_nothing_to_do_dirty_keeps_manual_and_h6(self):
+        """[WI-19a49345] nothing_to_do with unsaved file keeps worktree, stays manual, and opens H6."""
+        import run_outcome
+        path = self.item_row("r-ntd-dirty", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({
+                "outcome": "nothing_to_do",
+                "summary": "Already completed on target branch.",
+                "evidence": "commit deadbeef on main",
+                "needs": [],
+            }),
+            encoding="utf-8",
+        )
+        (path / "leftover.txt").write_text("unsaved work", encoding="utf-8")
+        out = self.tick()
+        self.assertTrue(path.exists())
+        self.assertNotIn("r-ntd-dirty", out["cleaned"])
+        self.assertEqual((self.row("r-ntd-dirty")["status"], self.row("r-ntd-dirty")["error_code"]),
+                         ("manual", "nothing_to_do"))
+        self.assertEqual(len(self.open_items("H6")), 1)
+
+    def test_ap_tick_nothing_to_do_missing_evidence_keeps_manual_and_h6(self):
+        """[WI-19a49345] nothing_to_do without evidence keeps worktree, stays manual, and opens H6."""
+        import run_outcome
+        path = self.item_row("r-ntd-noev", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({
+                "outcome": "nothing_to_do",
+                "summary": "Already done.",
+                "evidence": "",
+                "needs": [],
+            }),
+            encoding="utf-8",
+        )
+        out = self.tick()
+        self.assertTrue(path.exists())
+        self.assertNotIn("r-ntd-noev", out["cleaned"])
+        self.assertEqual((self.row("r-ntd-noev")["status"], self.row("r-ntd-noev")["error_code"]),
+                         ("manual", "nothing_to_do"))
+        self.assertEqual(len(self.open_items("H6")), 1)
+
 
 class ReproTests(Base):
     """[AP-TICK.AC34..AC36] a bug a rule will accept and start once it is reproduced gets one repro run

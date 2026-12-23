@@ -389,12 +389,13 @@ class _Items:
                 return label
         return row["run_id"]
 
-    def open(self, **kw: Any) -> dict:
+    def open(self, *, notify: bool = True, **kw: Any) -> dict:
         item = hitl.open_item(self.sr, now=self.now, **kw)
-        try:
-            hitl.notify(self.sr, item["id"], **self.ctx)
-        except Exception as exc:  # noqa: BLE001 - an outlet problem never stops the tick
-            _log(self.sr, "notify_failed", item=item["id"], error=f"{type(exc).__name__}: {exc}")
+        if notify:
+            try:
+                hitl.notify(self.sr, item["id"], **self.ctx)
+            except Exception as exc:  # noqa: BLE001 - an outlet problem never stops the tick
+                _log(self.sr, "notify_failed", item=item["id"], error=f"{type(exc).__name__}: {exc}")
         self.opened.append({"id": item["id"], "gate": kw.get("gate"), "run_id": (kw.get("origin") or {}).get("run_id")})
         return item
 
@@ -3853,6 +3854,7 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
         f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); {tail}"
     )
     return items.open(
+        notify=False,
         hitl_type="triage_decision",
         title=f"Run {ref} finished: nothing to do (cleaned)",
         body="\n\n".join(parts),
@@ -4631,8 +4633,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if not code and not changed:
                         code = "head_unreadable"
                     if code == "nothing_to_do" and ap.get("custody") not in ("releasing", "released"):
-                        report = _work_report(row, ap)
-                        if report is not None and report["commits"] == 0 and report["files"] == 0:
+                        evidence = str((ap.get("outcome") or {}).get("evidence") or "").strip()
+                        report = _work_report(row, ap) if evidence else None
+                        if evidence and report is not None and report["commits"] == 0 and report["files"] == 0:
                             had_dir = bool(_inside(sr, row.get("worktree")) and Path(row["worktree"]).exists())
                             removed = _remove_clone(sr, row, ap, out, lambda: None) if had_dir else True
                             if removed:
