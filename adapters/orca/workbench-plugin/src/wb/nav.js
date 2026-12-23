@@ -5,7 +5,7 @@
   const VIEWS = [
     { file: 'overview.html', ic: '◈', t: '大盘', key: 'o' },
     { file: 'decide.html', ic: '◆', t: '待决策', key: 'd', count: 'questions' },
-    { file: 'inbox.html', ic: '▤', t: '收件箱', key: 'i' },
+    { file: 'work-items.html', ic: '▤', t: '工作项', key: 'i' },
     { file: 'swarm.html', ic: '▦', t: '蜂群', key: 's', count: 'running' },
     { file: 'graph.html', ic: '◎', t: '关系图', key: 'r' },
   ];

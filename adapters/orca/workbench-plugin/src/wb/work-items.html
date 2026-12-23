@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>loome · 收件箱</title>
+<title>loome · 工作项</title>
 <link rel="stylesheet" href="linear.css">
 <link rel="stylesheet" href="questions.css">
 <link rel="stylesheet" href="actions.css">
@@ -312,7 +312,7 @@ html.dark .hb.A { color: #a5b4fc; }
 <script src="nav.js"></script>
 <script src="outline.js"></script>
 <div class="app">
-  <header class="top wbn-hide" id="top"><div class="brand"><span class="dot" id="live"></span>loome 收件箱</div><span class="spacer"></span><span class="updated" id="updated">加载中…</span></header>
+  <header class="top wbn-hide" id="top"><div class="brand"><span class="dot" id="live"></span>loome 工作项</div><span class="spacer"></span><span class="updated" id="updated">加载中…</span></header>
   <div class="bar" id="bar"><span class="dc" id="barA"></span><span class="searchwrap agent-only" id="barS"></span><span class="dc agent-only" id="barB"></span></div>
   <div class="main">
     <div class="list" id="list" tabindex="0"></div>
@@ -340,31 +340,34 @@ const STATE = {
 const HOSTS = { C: 'Claude Code', X: 'Codex', A: 'Antigravity', L: 'loome 记录' };
 const HITL_TYPE = { acceptance_release: '验收', triage_decision: '分诊', permission_admin: '人工处理' };
 const KINDS = [
-  { id: 'triage', label: '分拣', tip: '分拣（intake 要不要做）' },
+  { id: 'triage', label: '分拣', tip: '分拣（work_item 要不要做）' },
   { id: 'accept', label: '分支待验收', tip: 'H4 分支待验收' },
   { id: 'stuck', label: 'run 卡住', tip: 'H6 run 卡住，需人工处理' },
   { id: 'denied', label: '被拒请求', tip: 'GATE 被拒请求待确认' },
   { id: 'bug', label: 'Bug 未复现', tip: 'H1 Bug 未自动复现' },
   { id: 'other', label: '其他', tip: '其他问题' },
 ];
+const WI_TYPE_ZH = { epic: '史诗', feature: '功能', bug: 'Bug', improvement: '改进', chore: '杂务', task: '任务' };
+const WI_STATUS_ZH = { intake: '待分拣', needs_info: '待补充', deferred: '已推迟', ready: '待开工', in_progress: '进行中', verifying: '验收中', released: '已上线', done: '已完成', declined: '已拒绝', duplicate: '重复', cancelled: '已取消', archived: '已归档' };
 const STUCK = { runner: '运行器异常', no_session: '没有会话', no_commits: '没有提交' };
 const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
 const SUB_ORDER = ['triage', 'accept', 'stuck/runner', 'stuck/no_session', 'stuck/no_commits', 'stuck/x', 'denied', 'bug', 'other'];
 const HITL_RANK = { acceptance_release: 0, triage_decision: 1, permission_admin: 2 };
 
-let DATA = null, AGENTS = [], VISIBLE = [], lastOk = 0, fetchErr = null;
+let DATA = null, AGENTS = [], WORK_ITEMS = [], VISIBLE = [], VISIBLE_WI = [], lastOk = 0, fetchErr = null;
 const ui = load() || {};
-ui.f = Object.assign({ mine: false, hosts: [], repo: 'all', types: [], done: false, q: '' }, ui.f || {});
+ui.f = Object.assign({ mine: false, hosts: [], repo: 'all', types: [], done: false, q: '', project: 'all' }, ui.f || {});
 if (!Array.isArray(ui.f.hosts)) ui.f.hosts = [];
 if (!Array.isArray(ui.f.types)) ui.f.types = [];
 ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
 ui.collapsed = ui.collapsed || {};
-ui.sel = ui.sel || null; ui.open = !!ui.open; ui.mode = ui.mode === 'decide' ? 'decide' : 'agents';
+ui.sel = ui.sel || null; ui.open = !!ui.open;
+ui.mode = ['triage', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage';
 let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};
 
-function load() { try { return JSON.parse(localStorage.getItem('wb-inbox') || 'null'); } catch (e) { return null; } }
-function save() { try { localStorage.setItem('wb-inbox', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode })); } catch (e) {} }
+function load() { try { return JSON.parse(localStorage.getItem('wb-work-items') || 'null'); } catch (e) { return null; } }
+function save() { try { localStorage.setItem('wb-work-items', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode })); } catch (e) {} }
 
 /* ---------- DOM helpers (never innerHTML with data) ---------- */
 function h(tag, props, ...kids) {
@@ -426,16 +429,36 @@ function repoOf(path) {
   const wt = p.indexOf('/.claude/worktrees/');
   if (wt >= 0) p = p.slice(0, wt);
   let base = p.split('/').pop() || p;
-  const m = /^(.+?)-IN-[0-9a-f]{6,}-[0-9a-f]{4,}$/.exec(base);
+  const m = /^(.+?)-(?:WI|IN)-[0-9a-f]{6,}-[0-9a-f]{4,}$/.exec(base);
   if (m) base = m[1];
   return base;
 }
 
-/* ---------- model: unify runs, sessions, HITL into agents ---------- */
+/* ---------- model: unify work_items, runs, sessions, HITL ---------- */
+function buildWorkItems(d) {
+  const L = d.loome || {}, links = d.links || {};
+  const byId = new Map();
+  const src = Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []);
+  for (const wi of src) {
+    if (wi && wi.id) byId.set(wi.id, Object.assign({}, wi));
+  }
+  for (const [id, info] of Object.entries(links.work_item_by_id || {})) {
+    if (!id) continue;
+    byId.set(id, Object.assign({ id }, byId.get(id) || {}, info || {}));
+  }
+  const list = [...byId.values()];
+  list.sort((a, b) => {
+    const at = ts(a.updated_at || a.received_at || a.created_at);
+    const bt = ts(b.updated_at || b.received_at || b.created_at);
+    return bt - at || String(a.alias || a.id).localeCompare(String(b.alias || b.id));
+  });
+  return list;
+}
+
 function build(d) {
   const L = d.loome || {}, links = d.links || {}, act = d.activity || {};
-  const intakeOpen = new Map(((L.intake || {}).open || []).map(i => [i.id, i]));
-  const iters = new Map((L.iterations || []).map(i => [i.id, i]));
+  const wiSrc = Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []);
+  const wiOpen = new Map(wiSrc.filter(i => i && i.id).map(i => [i.id, i]));
   const sessions = new Map((d.sessions || []).map(s => [s.sessionId, s]));
   // a notice is a HITL item the decision panel does not offer an answer form for (same rule as questions.js)
   const normalized = WBQuestions.normalize(d);
@@ -448,17 +471,17 @@ function build(d) {
   const sessRun = Object.assign({}, links.session_run || {});
   for (const r of runs) if (r.session_id) sessRun[r.session_id] = r.run_id;
 
-  function intakeInfo(id) {
+  function wiInfo(id) {
     if (!id) return null;
-    const o = intakeOpen.get(id); const l = (links.intake_by_id || {})[id];
+    const o = wiOpen.get(id); const l = (links.work_item_by_id || {})[id];
     if (!o && !l) return { id, alias: null, number: null, title: null };
     return Object.assign({ id }, l || {}, o || {});
   }
-  function runIntake(r) {
-    if (r.intake_ref) return intakeInfo(r.intake_ref);
-    const v = (links.run_intake || {})[r.run_id];
+  function runWorkItem(r) {
+    if (r.work_item_ref) return wiInfo(r.work_item_ref);
+    const v = (links.run_work_item || {})[r.run_id];
     if (!v) return null;
-    return typeof v === 'string' ? intakeInfo(v) : Object.assign({ id: null }, v);
+    return typeof v === 'string' ? wiInfo(v) : Object.assign({ id: null }, v);
   }
 
   const hitlByRun = new Map(), loose = [];
@@ -473,7 +496,7 @@ function build(d) {
   for (const r of runs) {
     const sid = r.session_id;
     agents.push(mk({ key: 'run:' + r.run_id, run: r, session: sid ? sessions.get(sid) : null, act: sid ? act[sid] : null,
-      hitl: hitlByRun.get(r.run_id) || [], intake: runIntake(r) }));
+      hitl: hitlByRun.get(r.run_id) || [], work_item: runWorkItem(r) }));
   }
   const seen = new Set(runs.map(r => r.session_id).filter(Boolean));
   for (const s of d.sessions || []) {
@@ -495,8 +518,8 @@ function build(d) {
   }
   for (const qs of looseBy.values()) {
     const o = qs[0].origin || {};
-    const intake = o.record_kind === 'intake' && o.ref ? intakeInfo(o.ref) : null;
-    agents.push(mk({ key: 'h:' + qs[0].id, hitl: qs, intake }));
+    const wi = o.record_kind === 'work_item' && o.ref ? wiInfo(o.ref) : null;
+    agents.push(mk({ key: 'h:' + qs[0].id, hitl: qs, work_item: wi }));
   }
 
   function mk(a) {
@@ -504,13 +527,13 @@ function build(d) {
     a.sid = a.sid || (r && r.session_id) || (s && s.sessionId) || null;
     a.host = hostCode(r, !!(s || ac));
     a.hitl.sort((x, y) => (HITL_RANK[x.hitl_type] ?? 9) - (HITL_RANK[y.hitl_type] ?? 9) || ts(y.created_at) - ts(x.created_at));
-    if (a.intake && a.intake.work_items) a.iterations = a.intake.work_items.map(id => iters.get(id)).filter(Boolean);
+    a.parent_wi = a.work_item && a.work_item.parent ? wiInfo(a.work_item.parent) : null;
     a.cwd = (s && s.cwd) || (ac && ac.cwd) || (r && r.worktree) || null;
     a.repo = repoOf((r && r.worktree) || a.cwd) || null;
     // name
-    const ref = a.intake ? (a.intake.number || a.intake.alias) : null;
-    const itTitle = a.intake && a.intake.title;
-    if (ref || itTitle) { a.ref = ref; a.name = itTitle || (s && s.name) || (ac && ac.title) || ''; }
+    const ref = a.work_item ? (a.work_item.number || a.work_item.alias) : null;
+    const wiTitle = a.work_item && a.work_item.title;
+    if (ref || wiTitle) { a.ref = ref; a.name = wiTitle || (s && s.name) || (ac && ac.title) || ''; }
     else if (s && s.name) a.name = s.name;
     else if (ac && (ac.title || ac.first_prompt)) a.name = clip(ac.title || ac.first_prompt, 80);
     else if (a.hitl.length && !r) a.name = a.hitl[0].title;
@@ -544,7 +567,7 @@ function build(d) {
     a.summary = brief ? {text:brief.note || brief.decision || '背景资料核查中'} :
       closed && !ask.length ? {text:'旧提醒已归档，原目录保留'} :
       st === 'idle' && r?.status === 'manual' ? {text:'任务已暂停，暂无待答问题'} : summarize(a);
-    a.search = [a.name, a.ref, a.intake && a.intake.alias, a.intake && a.intake.number, a.intake && a.intake.title, s && s.name, ac && ac.title,
+    a.search = [a.name, a.ref, a.work_item && a.work_item.alias, a.work_item && a.work_item.number, a.work_item && a.work_item.title, s && s.name, ac && ac.title,
       a.summary.text, r && r.run_id, r && r.branch, a.sid, a.repo, ...a.hitl.map(q => q.id + ' ' + q.title)].filter(Boolean).join(' ').toLowerCase();
     return a;
   }
@@ -650,7 +673,7 @@ function renderTop() {
   const L = DATA.loome || {};
   const kids = [];
   const dotCls = fetchErr ? 'dot err' : (Date.now() - lastOk > POLL_MS * 2.5 ? 'dot stale' : 'dot');
-  kids.push(h('div', { class: 'brand' }, h('span', { class: dotCls, id: 'live', title: fetchErr ? '拉取失败：' + fetchErr : '实时' }), 'loome 收件箱'));
+  kids.push(h('div', { class: 'brand' }, h('span', { class: dotCls, id: 'live', title: fetchErr ? '拉取失败：' + fetchErr : '实时' }), 'loome 工作项'));
   kids.push(h('span', { class: 'sep' }));
   const cnt = s => AGENTS.filter(a => a.state === s).length;
   const nNeeds = cnt('needs');
@@ -712,7 +735,7 @@ function tickUpdated() {
 
 
 /* ---------- toolbar ---------- */
-const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 IN 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderList(); } });
+const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 WI 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderList(); } });
 document.getElementById('barS').append(icon('search'), SEARCH);
 function toggleIn(k, v) { const arr = ui.f[k], i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); save(); renderBar(); renderList(); }
 function renderBar() {
@@ -720,12 +743,29 @@ function renderBar() {
   const f = ui.f;
   bar.classList.toggle('decide', ui.mode === 'decide');
   const nDec = DATA ? WBQuestions.count(DATA) : 0;
+  const nTriage = WORK_ITEMS.filter(wi => wi.status === 'intake').length;
   const modeSeg = h('span', { class: 'seg', title: '切换视图（t）' },
+    h('button', { class: ui.mode === 'triage' ? 'on' : '', onclick: () => setMode('triage') }, '待分拣', h('b', { text: nTriage })),
+    h('button', { class: ui.mode === 'all' ? 'on' : '', onclick: () => setMode('all') }, '全部工作项', h('b', { text: WORK_ITEMS.length })),
     h('button', { class: ui.mode === 'agents' ? 'on' : '', onclick: () => setMode('agents') }, 'Agent'),
     h('button', { class: ui.mode === 'decide' ? 'on' : '', onclick: () => setMode('decide') }, h('span', { style: 'color:var(--amber)', text: '◆' }), '待决策', h('b', { text: nDec })));
   const keyHint = (...pairs) => h('span', { class: 'keys' }, pairs.map(([k, t]) => h('span', null, h('kbd', { text: k }), ' ' + t)));
   if (ui.mode === 'decide') {
     document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['1-4', '选'], ['Enter', '复查'], ['t', '切换']));
+    return;
+  }
+  if (ui.mode === 'triage' || ui.mode === 'all') {
+    const projs = [...new Set(WORK_ITEMS.map(wi => wi.project).filter(Boolean))].sort();
+    const psel = h('select', { class: f.project !== 'all' ? 'on' : '', title: '按项目筛选', onchange: e => setF('project', e.target.value) },
+      h('option', { value: 'all', text: '全部项目' }),
+      projs.map(p => h('option', { value: p, text: p })));
+    psel.value = projs.includes(f.project) || f.project === 'all' ? f.project : 'all';
+    document.getElementById('barA').replaceChildren(modeSeg);
+    document.getElementById('barB').replaceChildren(
+      projs.length ? h('span', { class: 'selwrap' }, psel) : '',
+      h('span', { class: 'spacer', style: 'flex:1 1 auto' }),
+      keyHint(['j/k', '移动'], ['Enter', '打开'], ['/', '搜索'], ['t', '切换'])
+    );
     return;
   }
   const hostN = {}, typeN = {}, repoN = {};
@@ -755,13 +795,72 @@ function setMode(m) {
   ui.mode = m; save();
   document.querySelector('.app').classList.toggle('mode-decide', m === 'decide');
   if (m === 'decide' && !DECIDE && DATA) DECIDE = WBQuestions.mount(document.getElementById('decide'), DATA, { mode: 'inline', keyboard: true });
-  renderBar();
+  renderBar(); renderList(); renderDetail(true);
 }
 function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderList(); }
 
 /* ---------- list ---------- */
-const OL = WBOutline.mount(document.querySelector('.main'), { id: 'inbox', title: '分组' });
+const OL = WBOutline.mount(document.querySelector('.main'), { id: 'work-items', title: '分组' });
 let olInit = false, spyRaf = 0;
+function wiMatches(wi) {
+  if (ui.mode === 'triage' && wi.status !== 'intake') return false;
+  if (ui.f.project !== 'all' && (wi.project || '') !== ui.f.project) return false;
+  const q = ui.f.q.trim().toLowerCase();
+  if (q) {
+    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent].filter(Boolean).join(' ').toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
+function wiRow(wi) {
+  const key = 'wi:' + wi.id;
+  const ref = wi.number || wi.alias || wi.id;
+  const st = wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' ? 'queued' : 'idle')));
+  const badge = (wi.type || wi.kind || 'F')[0].toUpperCase();
+  return h('div', { class: 'row' + (ui.sel === key ? ' sel' : ''), 'data-key': key, onclick: () => select(key, true) },
+    h('span', { class: 'g' }, glyph(st)),
+    h('span', { class: 'hb L', title: WI_TYPE_ZH[wi.type] || wi.type || '工作项', text: badge }),
+    h('div', { class: 'body' },
+      h('div', { class: 'name', title: wi.title || ref }, h('span', { class: 'ref', text: ref }), wi.title || '（无标题）'),
+      h('div', { class: 'sum', title: wi.summary || '' }, [wi.project, WI_STATUS_ZH[wi.status] || wi.status, wi.priority, wi.summary ? clip(wi.summary, 80) : ''].filter(Boolean).join(' · '))),
+    h('div', { class: 'meta' },
+      h('span', { text: wi.updated_at || wi.received_at ? rel(ts(wi.updated_at || wi.received_at)) : '' })));
+}
+function renderWorkItemList() {
+  const list = document.getElementById('list');
+  const scroll = list.scrollTop;
+  VISIBLE_WI = WORK_ITEMS.filter(wiMatches);
+  const frag = document.createDocumentFragment();
+  if (!VISIBLE_WI.length) {
+    frag.append(h('div', { class: 'noresult', text: ui.mode === 'triage' ? '当前没有待分拣（intake）的工作项' : '没有符合筛选条件的工作项' }));
+    list.replaceChildren(frag);
+    OL.set([]);
+    return;
+  }
+  const byGroup = new Map();
+  for (const wi of VISIBLE_WI) {
+    const gk = ui.mode === 'triage' ? (wi.project || '未分配项目') : (wi.status || 'intake');
+    if (!byGroup.has(gk)) byGroup.set(gk, []);
+    byGroup.get(gk).push(wi);
+  }
+  const outline = [];
+  for (const [gk, items] of byGroup.entries()) {
+    const label = ui.mode === 'triage' ? gk : (WI_STATUS_ZH[gk] || gk);
+    const dataGk = 'wi-g:' + gk;
+    const g = h('section', { class: 'group' + (gk === 'intake' ? ' g-needs' : '') + (ui.collapsed[dataGk] ? ' collapsed' : ''), 'data-gk': dataGk });
+    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[dataGk] = !ui.collapsed[dataGk]; save(); renderList(); } },
+      h('span', { class: 'caret', text: '▾' }), label, h('span', { class: 'n', text: items.length })));
+    const rows = h('div', { class: 'rows' });
+    for (const wi of items) rows.append(wiRow(wi));
+    g.append(rows);
+    frag.append(g);
+    outline.push({ key: dataGk, label, count: items.length });
+  }
+  list.replaceChildren(frag);
+  list.scrollTop = scroll;
+  OL.set(outline);
+  spy();
+}
 function subGroups(s, items) {
   if (ui.sub === 'none') return [];
   const map = new Map();
@@ -775,6 +874,7 @@ function subGroups(s, items) {
   return arr;
 }
 function renderList() {
+  if (ui.mode === 'triage' || ui.mode === 'all') { renderWorkItemList(); return; }
   const list = document.getElementById('list');
   const scroll = list.scrollTop;
   VISIBLE = visible();
@@ -858,8 +958,44 @@ function select(key, open) {
 let toastT; function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1200); }
 function card(title, right, ...body) { return h('section', { class: 'card' }, h('div', { class: 'ch' }, title, right != null ? h('span', { class: 'r' }, right) : null), h('div', { class: 'cb' }, body)); }
 
+function renderWorkItemDetail(box, wi) {
+  const w = h('div', { class: 'dwrap' });
+  const ref = wi.number || wi.alias || wi.id;
+  const st = wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'));
+  w.append(h('div', { class: 'dhead' },
+    h('span', { class: 'spill ' + st }, glyph(st), WI_STATUS_ZH[wi.status] || wi.status || 'intake'),
+    wi.type ? h('span', { class: 'tag', text: WI_TYPE_ZH[wi.type] || wi.type }) : null,
+    wi.priority ? h('span', { class: 'tag ' + String(wi.priority).toLowerCase(), text: wi.priority }) : null,
+    wi.visibility ? h('span', { class: 'tag', text: wi.visibility }) : null,
+    h('button', { class: 'close', title: '关闭（Esc）', onclick: closeDetail }, h('kbd', { class: 'mono', style: 'font-size:10.5px', text: 'Esc' }), '关闭')));
+  w.append(h('h1', { class: 'dtitle' }, wi.title || ref));
+  const kv = h('div', { class: 'kv' });
+  const add = (k, v) => v != null && v !== '' && kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
+  add('编号', h('span', { class: 'mono', text: ref }));
+  add('项目', wi.project);
+  add('父工作项', wi.parent);
+  add('阶段', wi.phase);
+  add('仓库', Array.isArray(wi.repos) && wi.repos.length ? wi.repos.join(', ') : null);
+  add('提出人', wi.requester);
+  add('收到', wi.received_at ? h('span', { title: abs(ts(wi.received_at)), text: rel(ts(wi.received_at)) }) : null);
+  add('更新', wi.updated_at ? h('span', { title: abs(ts(wi.updated_at)), text: rel(ts(wi.updated_at)) }) : null);
+  w.append(card('详情', null, kv));
+  if (wi.summary) w.append(card('摘要', null, h('div', { class: 'quote', text: wi.summary })));
+  if (wi.prep && wi.prep.summary) w.append(card('预处理摘要', wi.prep.confidence || null, h('div', { class: 'quote', text: wi.prep.summary })));
+  const abox = WBActions.buttons(null, { work_item: wi });
+  if (abox.querySelector('button')) w.append(card('操作', null, abox));
+  box.replaceChildren(w);
+  box.dataset.key = 'wi:' + wi.id;
+  box.scrollTop = 0;
+}
+
 function renderDetail(reset) {
   const box = document.getElementById('detail');
+  if (ui.open && ui.sel && ui.sel.startsWith('wi:')) {
+    const wi = WORK_ITEMS.find(x => 'wi:' + x.id === ui.sel);
+    document.querySelector('.app').classList.toggle('detail-open', !!wi);
+    if (wi) { renderWorkItemDetail(box, wi); return; }
+  }
   const a = ui.open && AGENTS.find(x => x.key === ui.sel);
   document.querySelector('.app').classList.toggle('detail-open', !!a);
   const prevKey = box.dataset.key, scroll = box.scrollTop;
@@ -904,16 +1040,19 @@ function renderDetail(reset) {
       h('span', { title: abs(ts(q.created_at)), text: '提出于 ' + rel(ts(q.created_at)) }))))));
 
   // links
-  if (a.intake || (a.iterations && a.iterations.length)) {
+  if (a.work_item || a.parent_wi) {
     const rows = [];
-    if (a.intake) {
-      const i = a.intake;
-      rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '需求' }), h('div', { class: 'lv' },
-        h('span', { class: 'ref', text: i.number || i.alias || '—' }), i.title || '',
-        h('span', { class: 'tags' }, i.priority ? h('span', { class: 'tag ' + String(i.priority).toLowerCase(), text: i.priority }) : null, i.kind ? h('span', { class: 'tag', text: i.kind }) : null, i.status ? h('span', { class: 'tag', text: i.status }) : null))));
+    if (a.parent_wi) {
+      const p = a.parent_wi;
+      rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '父工作项' }), h('div', { class: 'lv' },
+        h('span', { class: 'ref', text: p.number || p.alias || p.id }), p.title || '', h('span', { class: 'tags' }, p.phase ? h('span', { class: 'tag', text: p.phase }) : null, p.status ? h('span', { class: 'tag', text: p.status }) : null))));
     }
-    for (const it of a.iterations || []) rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '迭代' }), h('div', { class: 'lv' },
-      h('span', { class: 'ref', text: it.number || it.alias }), it.title || '', h('span', { class: 'tags' }, it.phase ? h('span', { class: 'tag', text: it.phase }) : null, it.status ? h('span', { class: 'tag', text: it.status }) : null))));
+    if (a.work_item) {
+      const i = a.work_item;
+      rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '工作项' }), h('div', { class: 'lv' },
+        h('span', { class: 'ref', text: i.number || i.alias || '—' }), i.title || '',
+        h('span', { class: 'tags' }, i.priority ? h('span', { class: 'tag ' + String(i.priority).toLowerCase(), text: i.priority }) : null, (i.type || i.kind) ? h('span', { class: 'tag', text: i.type || i.kind }) : null, i.status ? h('span', { class: 'tag', text: i.status }) : null))));
+    }
     w.append(card('关联', null, h('div', { class: 'links' }, rows)));
   }
 
@@ -981,7 +1120,7 @@ function renderDetail(reset) {
 
   // actions (buttons; the server performs them through loome's CLI / the agent host)
   const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
-  const abox = WBActions.buttons(null, { run: r, session: ses, intake: a.intake });
+  const abox = WBActions.buttons(null, { run: r, session: ses, work_item: a.work_item });
   if (abox.querySelector('button')) w.append(card('操作', null, abox));
 
   box.replaceChildren(w);
@@ -1015,6 +1154,7 @@ document.addEventListener('keydown', e => {
 function poll(snapshot) {
   try {
     DATA = snapshot;
+    WORK_ITEMS = buildWorkItems(DATA);
     AGENTS = build(DATA);
     lastOk = Date.now(); fetchErr = null;
     WBQuestions.update(DATA);

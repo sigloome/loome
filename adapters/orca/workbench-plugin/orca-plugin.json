@@ -3,7 +3,7 @@
   "id": "orca-loome-workbench",
   "name": "loome Workbench",
   "version": "0.1.0",
-  "description": "Live loome delivery cockpit: blocking HITL decisions, active issues & runs, fleet health, and self-upgrades.",
+  "description": "Live loome delivery cockpit: blocking HITL decisions, active work items & runs, fleet health, and self-upgrades.",
   "engines": {
     "orca": ">=1.4.248"
   },

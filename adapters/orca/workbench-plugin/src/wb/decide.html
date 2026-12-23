@@ -44,7 +44,7 @@
 <script>
 'use strict';
 const qs = location.search;
-for (const [f, t] of [['inbox.html', '收件箱'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
+for (const [f, t] of [['work-items.html', '工作项'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
   const a = document.createElement('a'); a.href = f + qs; a.textContent = t; document.getElementById('nav').append(a);
 }
 let inst = null, gen = 0, err = null;

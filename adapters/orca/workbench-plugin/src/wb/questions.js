@@ -7,7 +7,7 @@
  *   WBQuestions.count(data, filter)    // -> number of answerable open questions
  *   WBQuestions.panel(data, opts)      // slide-over side panel hosting an instance
  *
- * filter: a function(q) or { run_id, run_ids, ids, intake_ref }.
+ * filter: a function(q) or { run_id, run_ids, ids, work_item_ref }.
  * Security: every string from data.json is untrusted; DOM is built with textContent only.
  * `?mock=1` in the page URL fakes /api/token and /api/answer client-side (nothing is submitted).
  */
@@ -70,7 +70,7 @@
     resume_attempts: '多次续接仍失败', head_unreadable: '读不到分支 HEAD', fetch_back_failed: '取回分支失败',
     clone_failed: '克隆仓库失败', no_remote_branch: '远端没有该分支', interrupted: '运行被中断', not_adopted: '未被接管',
     prepare_failed: '准备运行目录失败', item_not_ready: '条目未就绪', no_repo: '没有仓库' };
-  const KIND_ZH = { bug: 'Bug', feature: '功能', work: '工作', chore: '杂务', question: '问题', research: '调研' };
+  const KIND_ZH = { epic: '史诗', feature: '功能', bug: 'Bug', improvement: '改进', chore: '杂务', task: '任务', work: '工作', question: '问题', research: '调研' };
   const REV = { safe: { t: '可撤销', c: 'safe', tip: '无副作用：只记录回答' }, rev: { t: '可撤销', c: 'rev', tip: '之后可以再改' },
     irrev: { t: '不可撤销', c: 'irrev', tip: '提交前需要逐项确认' }, unknown: { t: '后果看 agent', c: 'unk', tip: '由 agent 读答案决定' } };
   const FIELD = {
@@ -80,9 +80,9 @@
     reason: { label: '原因', kind: 'text', ph: '写给记录和提问人看的理由' },
     waiting_on: { label: '向谁补充信息', kind: 'input', ph: '提出人或负责补充信息的人（如钉钉名）' },
     revisit_at: { label: '再看日期', kind: 'date', ph: 'YYYY-MM-DD' },
-    duplicate_of: { label: '重复于', kind: 'input', ph: '保留条目的编号，如 IN-20261127-003' },
+    duplicate_of: { label: '重复于', kind: 'input', ph: '保留条目的编号，如 WI-20261127-003' },
     requester: { label: '向谁要信息', kind: 'input', ph: '提问人（如钉钉名）', note: 'loome 暂不支持此参数，只作备注' },
-    target: { label: '重复于', kind: 'input', ph: '保留条目的编号，如 IN-20261127-003', note: 'loome 暂不支持此参数，只作备注；默认用预处理的 duplicate_of' },
+    target: { label: '重复于', kind: 'input', ph: '保留条目的编号，如 WI-20261127-003', note: 'loome 暂不支持此参数，只作备注；默认用预处理的 duplicate_of' },
     text: { label: '说明', kind: 'text', ph: '要返工什么、为什么' },
   };
 
@@ -91,7 +91,7 @@
     H4: {
       accept: { effect: '只关闭这个问题并记下「接受」。不会合并、推送或部署分支——合并要你另行操作。', rev: 'safe', next: '无：只写 wake 文件，不恢复也不启动 run',
         pros: ['清掉待验收提醒'], cons: ['分支仍未合并，容易被遗忘'] },
-      rework: { effect: '只记录「返工」和你的说明，不会重开 run。真要返工需另行 run retry 或 autopilot tick --intake。', rev: 'safe', next: '无：需要你手动重试',
+      rework: { effect: '只记录「返工」和你的说明，不会重开 run。真要返工需另行 run retry 或 autopilot tick --work-item。', rev: 'safe', next: '无：需要你手动重试',
         needs: ['text'], pros: ['说明留在记录里'], cons: ['不会自动返工'] },
     },
     H6: {
@@ -102,27 +102,27 @@
         next: '下一次 tick：保存、核对、删除目录', pros: ['释放磁盘，提交和改动可恢复'] },
     },
     'H6:prepare': {
-      'keep waiting': { effect: '关闭后 autopilot 清零失败计数，下一次 tick 重新尝试准备这条 intake。', rev: 'rev', next: '下一次 tick：重新 prepare',
+      'keep waiting': { effect: '关闭后 autopilot 清零失败计数，下一次 tick 重新尝试准备这条工作项。', rev: 'rev', next: '下一次 tick：重新 prepare',
         cons: ['原因没解决的话，再失败 3 次会再问你'] },
     },
     'GATE:notice': { noted: { effect: '仅确认已知晓。不改权限，不改 run。', rev: 'safe', next: '无' } },
     'GATE:hard': { 'do not': { effect: '记录「不要绕过」。不改权限，不改 run。', rev: 'safe', next: '无' } },
-    H1: { noted: { effect: '仅确认。真正的分拣决定（needs_info 或自己 intake repro）要另做。', rev: 'safe', next: '无：需另行 intake decide' } },
-    intake: {
-      accept: { effect: '先校验预处理，再接受：建链接、按优先级入队，触发 intake.accepted 回调；之后 intake next/start 才开工。', rev: 'rev',
-        next: '回调 + intake 同步', needs: ['priority'], optional: ['reason'], pros: ['按建议推进'], cons: ['bug 必须已有复现，否则校验失败'] },
-      decline: { effect: '拒绝这条 intake。declined 不在可再决定的状态里，之后改回要走其他命令。', rev: 'irrev', next: '回调 intake.declined', needs: ['reason'] },
+    H1: { noted: { effect: '仅确认。真正的分拣决定（needs_info 或自己 work-item repro）要另做。', rev: 'safe', next: '无：需另行 work-item decide' } },
+    work_item: {
+      accept: { effect: '先校验预处理，再接受：建链接、按优先级入队，触发 work_item.accepted 回调；之后 work-item next/start 才开工。', rev: 'rev',
+        next: '回调 + 工作项同步', needs: ['priority'], optional: ['reason'], pros: ['按建议推进'], cons: ['bug 必须已有复现，否则校验失败'] },
+      decline: { effect: '拒绝这条工作项。declined 不在可再决定的状态里，之后改回要走其他命令。', rev: 'irrev', next: '回调 work_item.declined', needs: ['reason'] },
       defer: { effect: '推迟，之后可以再决定。', rev: 'rev', next: '回调', needs: ['reason'] },
       needs_info: { effect: '转为等待提问人补充信息。', rev: 'rev', next: '回调；等提问人回复', needs: ['reason'], optional: ['requester'] },
       duplicate: { effect: '标为重复，必要时把报告附到保留的条目。难以撤销。', rev: 'irrev', next: '回调', optional: ['target'] },
     },
-    intake_unpushed: {
-      accept: { effect: '接受并入队。可选优先级及是否自动开工；未复现 Bug 需填写复现证据。', rev: 'rev',
-        next: 'intake 同步；勾选自动开工后由 autopilot 调度', needs: ['priority'], optional: ['auto_start', 'reason'] },
-      defer: { effect: '推迟，之后可以再决定，可选填再看日期。', rev: 'rev', next: 'intake 同步', needs: ['reason'], optional: ['revisit_at'] },
-      decline: { effect: '拒绝这条 intake。declined 不在可再决定的状态里，之后改回要走其他命令。', rev: 'irrev', next: '回调 intake.declined', needs: ['reason'] },
+    work_item_unpushed: {
+      accept: { effect: '接受并入队（状态转为 ready）。可选优先级及是否自动开工；未复现 Bug 需填写复现证据。', rev: 'rev',
+        next: '工作项同步；勾选自动开工后由 autopilot 调度', needs: ['priority'], optional: ['auto_start', 'reason'] },
+      defer: { effect: '推迟，之后可以再决定，可选填再看日期。', rev: 'rev', next: '工作项同步', needs: ['reason'], optional: ['revisit_at'] },
+      decline: { effect: '拒绝这条工作项。declined 不在可再决定的状态里，之后改回要走其他命令。', rev: 'irrev', next: '回调 work_item.declined', needs: ['reason'] },
       needs_info: { effect: '转为等待指定人员补充信息。', rev: 'rev', next: '回调；等回复或到期再分拣', needs: ['waiting_on'], optional: ['reason'] },
-      duplicate: { effect: '标为重复，合并报告与链接到保留的条目。难以撤销。', rev: 'irrev', next: 'intake 同步', needs: ['duplicate_of', 'reason'] },
+      duplicate: { effect: '标为重复，合并报告与链接到保留的条目。难以撤销。', rev: 'irrev', next: '工作项同步', needs: ['duplicate_of', 'reason'] },
     },
     chat: { '*': { effect: '答复原样发回聊天线程。已发出的回复无法撤回。', rev: 'irrev', next: 'outlet 回复' } },
     stops: { '*': { effect: '关闭停靠请求并把答案交给 agent，由 agent 读答案决定怎么做。', rev: 'unknown', next: '无自动动作' },
@@ -130,7 +130,7 @@
     free: { '*': { effect: '把你写的文字作为答案交回。', rev: 'unknown', next: '由来源处理', needs: ['text'] } },
     generic: { '*': { effect: '仅记录你的回答。', rev: 'safe', next: '无' } },
   };
-  const GROUP_ORDER = ['intake', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
+  const GROUP_ORDER = ['work_item', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
 
   function inferGate(q) {
     if (q.gate) return q.gate;
@@ -144,7 +144,7 @@
   function opener(q) {
     const o = q.origin, g = inferGate(q), t = str(q.title);
     if (o.kind === 'notice' || !ANSWERABLE_ORIGINS[o.kind]) return { key: 'notice', table: null, gate: g, notice: true };
-    if (o.kind === 'record' && o.record_kind === 'intake') return { key: 'intake', table: 'intake', gate: g };
+    if (o.kind === 'record' && o.record_kind === 'work_item') return { key: 'work_item', table: 'work_item', gate: g };
     if (g === 'H4') return { key: 'H4', table: 'H4', gate: g };
     if (g === 'H6') {
       const p = t.match(/cannot be prepared \(([\w-]+)\)/);
@@ -155,21 +155,21 @@
     }
     if (g === 'GATE') return (q.hard_gate || q.choices.includes('do not')) ? { key: 'GATE:hard', table: 'GATE:hard', gate: g } : { key: 'GATE:notice', table: 'GATE:notice', gate: g };
     if (g === 'H1') return { key: 'H1', table: 'H1', gate: g };
-    if (o.kind === 'record' && o.record_kind === 'issue') return { key: 'stops:' + (g || '?'), table: 'stops', gate: g };
+    if (o.kind === 'record' && o.record_kind === 'work_item_stop') return { key: 'stops:' + (g || '?'), table: 'stops', gate: g };
     if (o.kind === 'chat_thread') return { key: 'chat', table: 'chat', gate: g };
     if (!q.choices.length) return { key: 'free', table: 'free', gate: g };
     return { key: 'generic:' + (q.hitl_type || '?'), table: 'generic', gate: g };
   }
   function baseKey(key) { return key.startsWith('H6:') && key !== 'H6:prepare' ? 'H6' : key.split(':')[0] === 'stops' ? 'stops' : key.split(':')[0] === 'generic' ? 'generic' : key; }
   function effectOf(q, choice) {
-    const tbl = q.unpushed ? EFFECTS.intake_unpushed : (EFFECTS[q.op.table] || EFFECTS.generic);
+    const tbl = q.unpushed ? EFFECTS.work_item_unpushed : (EFFECTS[q.op.table] || EFFECTS.generic);
     const e = tbl[choice] || tbl['*'] || (choice === 'do not' ? EFFECTS['GATE:hard']['do not'] : EFFECTS.generic['*']);
-    if (q.unpushed && choice === 'accept' && q.context.intake) {
-      const it = q.context.intake;
+    if (q.unpushed && choice === 'accept' && q.context.work_item) {
+      const wi = q.context.work_item;
       const needs = ['priority'];
       const opt = ['auto_start'];
-      if (it.kind === 'bug' && !it.repro) needs.push('repro');
-      if (it.status === 'accepted' && it.questions_open) needs.push('reason');
+      if ((wi.type || wi.kind) === 'bug' && !wi.repro) needs.push('repro');
+      if (wi.status === 'ready' && wi.questions_open) needs.push('reason');
       else opt.push('reason');
       return Object.assign({}, e, { needs, optional: opt });
     }
@@ -194,7 +194,7 @@
     }
     return out;
   }
-  function parseIntakeBody(body) {
+  function parseWorkItemBody(body) {
     const r = {}; const lines = str(body).split('\n');
     for (let i = 0; i < lines.length; i++) {
       const l = lines[i].trim();
@@ -207,8 +207,8 @@
     }
     return r;
   }
-  function prepOf(it) { // context.intake.prep from feed.py: {summary, questions, confidence, path, digest{decision, priority, reason, duplicate_of, attach_to}}
-    const p = it && it.prep; if (!p) return {};
+  function prepOf(wi) { // context.work_item.prep from feed.py: {summary, questions, confidence, path, digest{decision, priority, reason, duplicate_of, attach_to}}
+    const p = wi && wi.prep; if (!p) return {};
     const d = p.digest || {}; const r = {};
     const dec = d.decision || d.suggestion; if (dec) { r.choice = String(dec); r.suggest = C_LABEL[dec] || dec; }
     if (d.priority) r.priority = d.priority; if (d.reason) r.reason = d.reason;
@@ -222,31 +222,32 @@
   function runContext(r, d) {
     const act = (d.activity || {})[r.session_id] || null;
     const links = d.links || {};
-    const iid = (links.run_intake || {})[r.run_id] || r.intake_ref;
-    const it = iid && (links.intake_by_id || {})[iid];
+    const wid = (links.run_work_item || {})[r.run_id] || r.work_item_ref;
+    const wi = wid && (links.work_item_by_id || {})[wid];
     return Object.assign({}, r, {
-      intake_label: it ? (it.number || it.alias) : null, intake_title: it ? it.title : null,
+      work_item_label: wi ? (wi.number || wi.alias) : null, work_item_title: wi ? wi.title : null,
       last_activity: act ? { last_tool: act.last_tool, last_assistant_text: act.last_assistant_text, todos: act.todos, last_event_at: act.last_event_at } : null,
     });
   }
   const BLOCK_ZH = { state: '条目现在的状态不允许。', needs_repro: '这个 bug 还没有复现记录，现在不能接受；要先复现。', no_one_to_ask: '这条没有登记诉求人，没有人可以补充信息。',
     no_duplicate_target: '预处理没有找到重复的条目。', duplicate_target_closed: '重复的那条已经关闭。' };
   function blockedChoices(q) {
-    const it = q.context.intake; const out = {};
+    const wi = q.context.work_item; const out = {};
     // Current loome sends only workable choices and the reason for each one left out; older questions fall through to the checks below.
-    if (it && it.blocked) { for (const [c, code] of Object.entries(it.blocked)) out[c] = BLOCK_ZH[code] || '原因：' + code; return out; }
-    if (q.op.table !== 'intake' || !it || it.has_repro === undefined) return out;
+    if (wi && wi.blocked) { for (const [c, code] of Object.entries(wi.blocked)) out[c] = BLOCK_ZH[code] || '原因：' + code; return out; }
+    if (q.op.table !== 'work_item' || !wi || wi.has_repro === undefined) return out;
     const has = c => q.choices.includes(c);
-    if (it.kind === 'bug' && !it.has_repro && has('accept')) out.accept = '这个 bug 还没有复现记录，现在不能接受；要先复现。';
-    if (!it.requester && has('needs_info')) out.needs_info = '这条没有登记诉求人，没有人可以补充信息。';
-    const dg = (it.prep && it.prep.digest) || {};
+    if ((wi.type || wi.kind) === 'bug' && !wi.has_repro && has('accept')) out.accept = '这个 bug 还没有复现记录，现在不能接受；要先复现。';
+    if (!wi.requester && has('needs_info')) out.needs_info = '这条没有登记诉求人，没有人可以补充信息。';
+    const dg = (wi.prep && wi.prep.digest) || {};
     if (!dg.duplicate_of && !dg.attach_to && has('duplicate')) out.duplicate = '预处理没有找到重复的条目。';
     return out;
   }
-  function intakeContext(ref, d) {
+  function workItemContext(ref, d) {
     const L = d.loome || {}; const links = d.links || {};
-    const it = ((L.intake && L.intake.open) || []).find(x => x.id === ref) || (links.intake_by_id || {})[ref];
-    return it ? Object.assign({ id: ref }, it) : null;
+    const wiList = Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []);
+    const wi = wiList.find(x => x.id === ref) || (links.work_item_by_id || {})[ref];
+    return wi ? Object.assign({ id: ref }, wi) : null;
   }
 
   let mockClosed = {};
@@ -259,7 +260,7 @@
     for (const arr of Object.values(L.runs || {})) for (const r of arr || []) runs.set(r.run_id, r);
     const src = Array.isArray(d.questions) ? d.questions : (L.hitl || []);
     const out = [];
-    let mockIntake = 0;
+    let mockWi = 0;
     for (const raw of src) {
       if (!raw || !raw.id || (raw.status && raw.status !== 'open') || (MOCK && mockClosed[raw.id])) continue;
       const q = Object.assign({}, raw);
@@ -269,19 +270,19 @@
       q.run_id = q.origin.run_id || (links.hitl_run || {})[q.id] || null;
       const ctx = Object.assign({}, raw.context || {});
       if (!ctx.run && q.run_id && runs.has(q.run_id)) ctx.run = runContext(runs.get(q.run_id), d);
-      if (!ctx.intake && q.origin.record_kind === 'intake' && q.origin.ref) ctx.intake = intakeContext(q.origin.ref, d);
+      if (!ctx.work_item && q.origin.record_kind === 'work_item' && q.origin.ref) ctx.work_item = workItemContext(q.origin.ref, d);
       q.context = ctx;
-      if (MOCK) mockEnrich(q, () => mockIntake++);
+      if (MOCK) mockEnrich(q, () => mockWi++);
       if (!Array.isArray(ctx.denials) || !ctx.denials.length) ctx.denials = parseDenials(q.body);
       q.op = opener(q);
-      q.parsed = q.op.table === 'intake' ? Object.assign(parseIntakeBody(q.body), prepOf(ctx.intake)) : {};
+      q.parsed = q.op.table === 'work_item' ? Object.assign(parseWorkItemBody(q.body), prepOf(ctx.work_item)) : {};
       // Never offer a choice the command is sure to refuse (D-52037868). Stopgap until loome itself only sends workable choices.
       q.blocked = blockedChoices(q);
       q.choices = q.choices.filter(c => !q.blocked[c]);
       // recommendation (+ reason when known)
       let rc = q.recommended && (q.choices.includes(q.recommended) || q.recommended === 'do not') ? q.recommended : null;
       let why = null;
-      if (q.op.table === 'intake') { if (!rc && q.parsed.choice && q.choices.includes(q.parsed.choice)) rc = q.parsed.choice; if (rc) why = q.parsed.reason || (q.parsed.suggest ? '预处理建议「' + q.parsed.suggest + (q.parsed.priority ? ' ' + q.parsed.priority : '') + '」' : null); }
+      if (q.op.table === 'work_item') { if (!rc && q.parsed.choice && q.choices.includes(q.parsed.choice)) rc = q.parsed.choice; if (rc) why = q.parsed.reason || (q.parsed.suggest ? '预处理建议「' + q.parsed.suggest + (q.parsed.priority ? ' ' + q.parsed.priority : '') + '」' : null); }
       else if (rc && q.choices.length === 1) why = '唯一选项';
       else if (rc === 'do not') why = '硬门默认';
       if (q.op.table === 'H6' && ctx.review && q.choices.includes('keep folder')) {
@@ -295,40 +296,40 @@
       q.t = ts(q.created_at);
       out.push(q);
     }
-    const coveredIntake = new Set();
+    const coveredWorkItem = new Set();
     for (const q of out) {
-      if (q.origin && q.origin.record_kind === 'intake' && q.origin.ref) coveredIntake.add(q.origin.ref);
+      if (q.origin && q.origin.record_kind === 'work_item' && q.origin.ref) coveredWorkItem.add(q.origin.ref);
     }
-    for (const rawItem of (Array.isArray(d.intake_triage) ? d.intake_triage : [])) {
+    for (const rawItem of (Array.isArray(d.work_item_triage) ? d.work_item_triage : [])) {
       if (!rawItem || !rawItem.id) continue;
       const refs = [rawItem.id, rawItem.alias, rawItem.number, rawItem.full_number].filter(Boolean);
-      if (refs.some(r => coveredIntake.has(r))) continue;
-      const qid = 'INTAKE:' + rawItem.id;
+      if (refs.some(r => coveredWorkItem.has(r))) continue;
+      const qid = 'WORK_ITEM:' + rawItem.id;
       if (MOCK && mockClosed[qid]) continue;
-      const it = Object.assign({ has_repro: !!rawItem.repro }, rawItem);
-      const choices = rawItem.status === 'accepted'
+      const wi = Object.assign({ has_repro: !!rawItem.repro }, rawItem);
+      const choices = rawItem.status === 'ready'
         ? ['accept', 'defer']
         : ['accept', 'defer', 'decline', 'needs_info', 'duplicate'];
-      const parsed = prepOf(it);
+      const parsed = prepOf(wi);
       const rc = parsed.choice && choices.includes(parsed.choice) ? parsed.choice : null;
       const why = rc ? (parsed.reason || (parsed.suggest ? '预处理建议「' + parsed.suggest + (parsed.priority ? ' ' + parsed.priority : '') + '」' : null)) : null;
       const q = {
         id: qid,
         unpushed: true,
-        intake_ref: rawItem.alias || rawItem.number || rawItem.id,
-        table: 'intake',
+        work_item_ref: rawItem.alias || rawItem.number || rawItem.id,
+        table: 'work_item',
         status: 'open',
         hitl_type: 'triage_decision',
         title: str(rawItem.title || rawItem.alias || rawItem.number || rawItem.id),
         body: str(rawItem.summary || ''),
         created_at: rawItem.received_at || rawItem.created_at || rawItem.updated_at || '',
         updated_at: rawItem.updated_at || rawItem.created_at || rawItem.received_at || '',
-        origin: { kind: 'record', record_kind: 'intake', ref: rawItem.id },
+        origin: { kind: 'record', record_kind: 'work_item', ref: rawItem.id },
         choices,
         recommended: rc,
         run_id: null,
-        context: { intake: it, denials: [] },
-        op: { key: 'intake', table: 'intake', gate: null },
+        context: { work_item: wi, denials: [] },
+        op: { key: 'work_item', table: 'work_item', gate: null },
         parsed,
         blocked: {},
         rec: rc ? { choice: rc, why } : null,
@@ -341,16 +342,16 @@
     }
     return out;
   }
-  function mockEnrich(q, nextIntake) { // only with ?mock=1: give fallback items bodies so evidence renders
+  function mockEnrich(q, nextWi) { // only with ?mock=1: give fallback items bodies so evidence renders
     const r = q.context.run || {};
     if (!q.body) {
       if (/needs a person/.test(q.title)) { const m = q.title.match(/\(([\w-]+)\)/); q.body = `Run ${q.run_id} is \`manual\`: ${m ? m[1] : 'runner'}. It will not be resumed automatically. Worktree: ${tilde(r.worktree) || '-'}; branch: ${r.branch || '-'}.`; }
       else if (/denied request/.test(q.title)) q.body = 'The host denied these requests; none could be classified, so the owner is told:\n- Bash (class UNKNOWN, source policy): command prefix python3\n- Write (class UNKNOWN, source policy): path class outside_worktree';
       else if (/^Branch ready/.test(q.title)) q.body = `Run ${q.run_id} finished: branch ${r.branch || '-'} in ~/code/loome, base 2d63cf6. It has commits and nothing was pushed, merged or deployed; the run directory was removed.`;
-      else if (q.origin.record_kind === 'intake') q.body = q.recommended ? `建议 接受 P2\n理由：（mock）影响面小，修法清楚\n摘要：（mock）预处理摘要文本。\n待你回答：\n1. （mock）是否同时修复同类调用方？\n2. （mock）对外错误码保持不变？` : '（mock）没有预处理建议。';
+      else if (q.origin.record_kind === 'work_item') q.body = q.recommended ? `建议 接受 P2\n理由：（mock）影响面小，修法清楚\n摘要：（mock）预处理摘要文本。\n待你回答：\n1. （mock）是否同时修复同类调用方？\n2. （mock）对外错误码保持不变？` : '（mock）没有预处理建议。';
     }
     if (!q.updated_at) q.updated_at = q.created_at;
-    if (q.origin.record_kind === 'intake' && !q.recommended && nextIntake() === 0 && !q.choices.includes('duplicate')) { q.choices = q.choices.concat('duplicate'); q.body += '\n重复于 IN-20261127-003'; }
+    if (q.origin.record_kind === 'work_item' && !q.recommended && nextWi() === 0 && !q.choices.includes('duplicate')) { q.choices = q.choices.concat('duplicate'); q.body += '\n重复于 WI-20261127-003'; }
   }
 
   /* ---------------- drafts (shared by all instances) ---------------- */
@@ -395,7 +396,7 @@
   // Questions one answer also applies to (D-4c3eba10): same opener and choice set, still open,
   // the choice is offered, and the owner has not picked something else for it. Triage, chat and
   // free-form questions are judged per item, so they are only suggested, never sent automatically.
-  const PER_ITEM = new Set(['intake', 'chat', 'free', 'generic', 'stops', 'H6']);
+  const PER_ITEM = new Set(['work_item', 'chat', 'free', 'generic', 'stops', 'H6']);
   const sameKind = q => q.op.key + '|' + choicesOf(q).slice().sort().join('/');
   function similarTo(q, s) {
     const k = sameKind(q);
@@ -414,15 +415,15 @@
     saveDrafts();
   }
   function fieldDefault(q, name) {
-    const it = q.context.intake || {}; const p = q.parsed || {};
-    if (name === 'priority') return p.priority || it.priority || (q.unpushed ? 'P2' : '');
-    if (name === 'auto_start') return !!it.auto_start;
+    const wi = q.context.work_item || {}; const p = q.parsed || {};
+    if (name === 'priority') return p.priority || wi.priority || (q.unpushed ? 'P2' : '');
+    if (name === 'auto_start') return !!wi.auto_start;
     if (name === 'reason') return '';
-    if (name === 'waiting_on') return it.waiting_on || it.requester || '';
+    if (name === 'waiting_on') return wi.waiting_on || wi.requester || '';
     if (name === 'duplicate_of') return p.target || '';
     if (name === 'revisit_at') return '';
     if (name === 'repro') return '';
-    if (name === 'requester') return it.requester || '';
+    if (name === 'requester') return wi.requester || '';
     if (name === 'target') return p.target || '';
     return '';
   }
@@ -441,13 +442,13 @@
 
   /* ---------------- texts ---------------- */
   function runOf(q) { return q.context.run || null; }
-  function runLabel(r) { return r.intake_label || (r.intake && (r.intake.number || r.intake.alias)) || null; }
-  function runTitle(r) { return r.task_title || r.intake_title || (r.intake && r.intake.title) || ''; }
+  function runLabel(r) { return r.work_item_label || (r.work_item && (r.work_item.number || r.work_item.alias)) || null; }
+  function runTitle(r) { return r.task_title || r.work_item_title || (r.work_item && r.work_item.title) || ''; }
   function refOf(q) {
-    const r = runOf(q); const it = q.context.intake;
-    if (it) return it.number || it.alias || '';
+    const r = runOf(q); const wi = q.context.work_item;
+    if (wi) return wi.number || wi.alias || '';
     if (r && runLabel(r)) return runLabel(r);
-    const m = q.title.match(/\b(IN-[\w-]+)/); if (m) return m[1];
+    const m = q.title.match(/\b((?:WI|IN)-[\w-]+)/); if (m) return m[1];
     return q.run_id ? 'run ' + shortRun(q.run_id) : '';
   }
   function gitOf(r) { return r && (r.git || r.git_summary) || null; }
@@ -530,7 +531,7 @@
       case 'GATE:notice': return `确认知晓：${ref} 有 ${n || '若干'} 个请求被拒绝`;
       case 'GATE:hard': return q.context.review?.title || (r && runTitle(r)) || (ref + ' · 操作被拒绝');
       case 'H1': return `Bug ${ref} 未能自动复现，确认知晓`;
-      case 'intake': { const it = q.context.intake; const t = (it && it.title) || q.title.replace(/^IN-\S+\s*/, ''); return `分拣：${t}`; }
+      case 'work_item': { const wi = q.context.work_item; const t = (wi && wi.title) || q.title.replace(/^(?:WI|IN)-\S+\s*/, ''); return `分拣：${t}`; }
       default: return q.title || q.id;
     }
   }
@@ -547,10 +548,10 @@
       case 'GATE:notice': return `宿主拒绝了 ${q.context.denials.length || '若干'} 个请求，无法自动归类，所以告诉你一声。`;
       case 'GATE:hard': return `宿主拒绝了 ${q.context.denials.length || '若干'} 个请求，run 不得绕过；不回答时默认「不要绕过」。`;
       case 'H1': return '自动复现没有复现这个 Bug，autopilot 不会再试。' + (/NOT RUN/.test(q.body) ? '复现脚本没有运行，这不是阴性结果。' : '') + '真正的分拣决定需要另做。';
-      case 'intake': {
-        const it = q.context.intake || {}; const p = q.parsed;
-        const kind = KIND_ZH[it.kind] || it.kind || '';
-        return `新的${kind ? kind + '' : ''}请求等你分拣。` + (p.suggest ? `预处理建议：${p.suggest}${p.priority ? ' ' + p.priority : ''}${p.reason ? '——' + p.reason : ''}` : '没有预处理建议，需要逐条看。');
+      case 'work_item': {
+        const wi = q.context.work_item || {}; const p = q.parsed;
+        const kind = KIND_ZH[wi.type || wi.kind] || wi.type || wi.kind || '';
+        return `新的${kind ? kind + '' : ''}工作项等你分拣。` + (p.suggest ? `预处理建议：${p.suggest}${p.priority ? ' ' + p.priority : ''}${p.reason ? '——' + p.reason : ''}` : '没有预处理建议，需要逐条看。');
       }
       case 'notice': return `通知${q.origin.record_kind ? '（' + q.origin.record_kind + '）' : ''}，没有可选项。` + (q.origin.kind === 'notice' ? '目前无法用 hitl answer 关闭（origin=notice）。' : '');
       case 'stops': return `agent 在停靠点（${o.gate || '?'}）请你决定。` + (q.body ? clip(q.body.split('\n')[0], 160) : '');
@@ -559,7 +560,7 @@
       default: return q.body ? clip(q.body.split('\n')[0], 200) : '（没有说明）';
     }
   }
-  const KIND_BADGE = { H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', intake: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
+  const KIND_BADGE = { H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', work_item: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
   function groupInfo(q) {
     const b = baseKey(q.op.key);
     switch (b) {
@@ -568,8 +569,8 @@
       case 'GATE:notice': return { label: '被拒请求（无法归类）', expl: '「知道了」无副作用，可以整批确认。' };
       case 'GATE:hard': return { label: routes.blocked, expl: '' };
       case 'H1': return { label: 'Bug 未自动复现', expl: '「知道了」只确认；分拣决定要另做。' };
-      case 'intake': return { label: (!q.unpushed && q.choices.includes('duplicate')) || (q.parsed && q.parsed.target) ? '需求分拣（可能重复）' : '需求分拣', expl: '' };
-      case 'H6:prepare': return { label: 'intake 准备失败', expl: '关闭后 autopilot 重新尝试准备。' };
+      case 'work_item': return { label: (!q.unpushed && q.choices.includes('duplicate')) || (q.parsed && q.parsed.target) ? '需求分拣（可能重复）' : '需求分拣', expl: '' };
+      case 'H6:prepare': return { label: '工作项准备失败', expl: '关闭后 autopilot 重新尝试准备。' };
       case 'notice': return { label: '仅通知', expl: '没有可选项，无需回答。' };
       default: return { label: KIND_BADGE[b] || q.hitl_type || '问题', expl: '' };
     }
@@ -583,11 +584,11 @@
     if (!res.ok || !j || !Array.isArray(j.results)) throw new Error((j && (j.error || j.message)) || 'HTTP ' + res.status);
     return j.results;
   }
-  async function postIntakeDecide(q, s) {
+  async function postWorkItemDecide(q, s) {
     const e = effectOf(q, s.choice);
     const payload = {
-      action: 'intake_decide',
-      intake: q.intake_ref,
+      action: 'work_item_decide',
+      work_item: q.work_item_ref,
       decision: s.choice,
       expect_updated_at: q.updated_at,
     };
@@ -627,7 +628,7 @@
     return answers.map(a => {
       if (/a$/.test(a.id)) return { id: a.id, ok: false, status: 'stale', message: '（mock）条目已更新，updated_at 不一致' };
       if (/d$/.test(a.id)) return { id: a.id, ok: false, status: 'conflict', message: '（mock）already closed with answer "noted"' };
-      if (a.choice === 'accept' && /^H-/.test(a.id) && a.priority === undefined && QIDX.get(a.id) && QIDX.get(a.id).op.table === 'intake') return { id: a.id, ok: false, status: 'invalid', message: '（mock）accept 需要 priority' };
+      if (a.choice === 'accept' && /^H-/.test(a.id) && a.priority === undefined && QIDX.get(a.id) && QIDX.get(a.id).op.table === 'work_item') return { id: a.id, ok: false, status: 'invalid', message: '（mock）accept 需要 priority' };
       mockClosed[a.id] = true;
       try { sessionStorage.setItem(MOCK_KEY, JSON.stringify(mockClosed)); } catch (e) { /* ignore */ }
       return { id: a.id, ok: true, status: 'answered', message: '', applied: '（mock）hitl answer ' + a.id + ' ' + a.choice };
@@ -640,7 +641,7 @@
   let ALL = [], QIDX = new Map(), lastData = null, droppedNote = 0;
 
   const DECL = new Map(); // per declined bug: typed note, busy, last message (survives re-rendering)
-  const REPRO_RUN = new Map(); // per un-reproduced intake bug: { busy, ok, msg } (survives re-rendering)
+  const REPRO_RUN = new Map(); // per un-reproduced work_item bug: { busy, ok, msg } (survives re-rendering)
   let staleQuestions = false;
   function ingest(data) {
     staleQuestions = !!(data?.errors?.questions || data?.errors?.loome || data?.errors?.state_root);
@@ -657,7 +658,7 @@
     if (filter.ids && !filter.ids.includes(q.id)) return false;
     if (filter.run_id && q.run_id !== filter.run_id) return false;
     if (filter.run_ids && !filter.run_ids.includes(q.run_id)) return false;
-    if (filter.intake_ref && q.origin.ref !== filter.intake_ref && !(runOf(q) && (runOf(q).intake_ref === filter.intake_ref))) return false;
+    if (filter.work_item_ref && q.origin.ref !== filter.work_item_ref && !(runOf(q) && (runOf(q).work_item_ref === filter.work_item_ref))) return false;
     return true;
   }
 
@@ -878,7 +879,7 @@
     sections(lane) {
       const state = lastData?.triage || {};
       const history = Array.isArray(state.history) ? state.history : [];
-      const declined = lastData?.loome?.intake?.auto_declined;
+      const declined = lastData?.loome?.work_items?.auto_declined;
       const managed = ALL.filter(q => q.managed).sort((a,b) => b.t - a.t);
       const groups = lane === 'archive' ? [
         ['history', '已关闭的旧提醒', [...history].reverse()],
@@ -992,7 +993,7 @@
         const note = h('input', { type: 'text', placeholder: '新的线索，如复现步骤、账号类型、出现时间', value: st.text || '', oninput: () => { st.text = note.value; btn.disabled = !note.value.trim(); } });
         const btn = h('button', { class: 'wbq-btn one', disabled: !(st.text || '').trim() || st.busy, onclick: async () => {
           btn.disabled = true; st.busy = true;
-          const res = MOCK ? { ok: true, message: '模拟：已重开' } : await window.WBActions.post('intake_reopen', ref, note.value.trim());
+          const res = MOCK ? { ok: true, message: '模拟：已重开' } : await window.WBActions.post('work_item_reopen', ref, note.value.trim());
           st.busy = false; st.msg = res.ok ? res.message : '没有重开：' + (res.message || res.status); if (res.ok) st.text = '';
           this.render();
         } }, '重开并再试一次');
@@ -1033,7 +1034,7 @@
           put('run:' + q.run_id, () => { const r = runOf(q); return { kind: 'run', order: -1, label: `同一 run 的 ${runCount.get(q.run_id)} 个问题`, sub: [r && runLabel(r), r && r.branch, q.run_id].filter(Boolean).join(' · '), expl: '这些问题来自同一个 run，通常是同一故障的几次提醒，可以一起回答。' }; }, q);
         } else {
           const k = q.op.table === 'H6' ? 'task:' + runRoute(q)
-            : (q.unpushed && q.op.table === 'intake') ? 'type:intake|unpushed'
+            : (q.unpushed && q.op.table === 'work_item') ? 'type:work_item|unpushed'
             : 'type:' + q.op.key + '|' + choicesOf(q).slice().sort().join('/');
           put(k, () => { const gi = groupInfo(q); const b = baseKey(q.op.key); const i = GROUP_ORDER.indexOf(b); return { kind: 'type', order: i < 0 ? 50 : i, label: gi.label, expl: gi.expl, sub: '' }; }, q);
         }
@@ -1214,18 +1215,18 @@
           title: !q.answerable ? '只是通知，没有要选的' : s && s.choice ? '已选好，还没提交；在底部「提交」后才生效' : '还没选',
           text: !q.answerable ? '仅通知' : s && s.choice ? '已选「' + choiceLabel(s.choice) + '」· 未提交' : '待选择' }),
         h('span', { class: 'wbq-wait', title: '提出于 ' + abs(q.t), text: q.answerable ? '等了 ' + dur(Date.now() - q.t) : rel(q.t) }));
-      const itMeta = q.unpushed ? q.context.intake : null;
+      const wiMeta = q.unpushed ? q.context.work_item : null;
       const meta = h('div', { class: 'wbq-meta' },
-        h('span', { class: 'mono', text: q.unpushed ? q.intake_ref : q.id }),
+        h('span', { class: 'mono', text: q.unpushed ? q.work_item_ref : q.id }),
         !q.unpushed && refOf(q) ? h('span', { text: refOf(q) }) : null,
-        itMeta && itMeta.source ? h('span', { class: 'wbq-chip', text: itMeta.source }) : null,
-        itMeta && itMeta.kind ? h('span', { class: 'wbq-chip', text: KIND_ZH[itMeta.kind] || itMeta.kind }) : null,
-        itMeta && itMeta.priority ? h('span', { class: 'wbq-chip', text: itMeta.priority }) : null,
-        itMeta && itMeta.requester ? h('span', { text: '提出人 ' + itMeta.requester }) : null,
-        itMeta && (itMeta.repos?.length || itMeta.project) ? h('span', { class: 'mono', text: [itMeta.project, ...(itMeta.repos || [])].filter((v, i, a) => v && a.indexOf(v) === i).join(' · ') }) : null,
-        itMeta && itMeta.due ? h('span', { text: '截止 ' + abs(ts(itMeta.due)) }) : null,
-        itMeta && itMeta.overdue ? h('span', { class: 'wbq-chip own', text: itMeta.status === 'needs_info' ? '待补充已超时' : '推迟已到期' }) : null,
-        itMeta && itMeta.status === 'accepted' && itMeta.questions_open ? h('span', { class: 'wbq-chip own', text: '待回答开工问题' }) : null,
+        wiMeta && wiMeta.source ? h('span', { class: 'wbq-chip', text: wiMeta.source }) : null,
+        wiMeta && (wiMeta.type || wiMeta.kind) ? h('span', { class: 'wbq-chip', text: KIND_ZH[wiMeta.type || wiMeta.kind] || wiMeta.type || wiMeta.kind }) : null,
+        wiMeta && wiMeta.priority ? h('span', { class: 'wbq-chip', text: wiMeta.priority }) : null,
+        wiMeta && wiMeta.requester ? h('span', { text: '提出人 ' + wiMeta.requester }) : null,
+        wiMeta && (wiMeta.repos?.length || wiMeta.project) ? h('span', { class: 'mono', text: [wiMeta.project, ...(wiMeta.repos || [])].filter((v, i, a) => v && a.indexOf(v) === i).join(' · ') }) : null,
+        wiMeta && wiMeta.due ? h('span', { text: '截止 ' + abs(ts(wiMeta.due)) }) : null,
+        wiMeta && wiMeta.overdue ? h('span', { class: 'wbq-chip own', text: wiMeta.status === 'needs_info' ? '待补充已超时' : '推迟已到期' }) : null,
+        wiMeta && wiMeta.status === 'ready' && wiMeta.questions_open ? h('span', { class: 'wbq-chip own', text: '待回答开工问题' }) : null,
         stopped ? h('span', { text: [runOf(q)?.host, CODE_ZH[q.op.code]].filter(Boolean).join(' · ') }) :
           q.op.gate ? h('span', { class: 'mono', text: q.op.gate }) : null,
         sameRun > 1 && !(g && g.kind === 'run') ? h('button', { class: 'wbq-chip run', title: '切换到按 run 分组', onclick: e => { e.stopPropagation(); this.groupBy = 'run'; this.render(); const el = this.list.querySelector(`[data-g="run:${CSS.escape(q.run_id)}"]`); if (el) el.scrollIntoView({ block: 'start' }); } }, `同一 run 的 ${sameRun} 个问题`) : null,
@@ -1240,7 +1241,7 @@
         if (tri.sufficient) b.append(fact('当前进展',tri.blocker),fact('影响',tri.impact),
           fact('需要你决定',tri.decision,'decide'),fact('建议',tri.advice));
         else {
-          const decision = q.op.table === 'H4' ? '验收或退回这次交付' : q.op.table === 'intake' ? '确定是否立项' :
+          const decision = q.op.table === 'H4' ? '验收或退回这次交付' : q.op.table === 'work_item' ? '确定是否立项' :
             q.hard_gate ? '核实受限操作的必要性' : '核对原始问题';
           b.append(fact('资料不足','尚未核实任务背景或实际影响。已保留原问题，请先查看依据，暂不建议提交。','risk'),
             fact('待核实',decision));
@@ -1248,10 +1249,10 @@
         if(tri.related?.length) b.append(fact('相关决定',tri.related.join(' · ')));
         card.append(top,b,h('details',{class:'wbq-rep'},h('summary',{text:'查看任务来源'}),meta,h('div',{text:q.title}),h('div',{text:q.body})));
       } else if (q.unpushed) {
-        const it = q.context.intake || {};
+        const wi = q.context.work_item || {};
         const p = q.parsed || {};
         const detail = h('div', { class: 'wbq-intake-detail' });
-        if (it.summary) detail.append(h('div', { class: 'wbq-intake-summary', text: it.summary }));
+        if (wi.summary) detail.append(h('div', { class: 'wbq-intake-summary', text: wi.summary }));
         else detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待分拣' }), whyText(q)));
         if (p.summary || p.suggest) {
           detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '预处理' }),
@@ -1260,17 +1261,17 @@
         if (Array.isArray(p.asks) && p.asks.length) {
           detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待你回答' }), p.asks.join('；')));
         }
-        if (it.kind === 'bug') {
-          if (it.repro) {
-            const evText = typeof it.repro === 'string' ? it.repro : (it.repro.evidence || JSON.stringify(it.repro));
+        if ((wi.type || wi.kind) === 'bug') {
+          if (wi.repro) {
+            const evText = typeof wi.repro === 'string' ? wi.repro : (wi.repro.evidence || JSON.stringify(wi.repro));
             detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '复现记录' }), clip(evText, 240)));
           } else {
             const rst = REPRO_RUN.get(q.id) || {};
             const activeRepro = ['running', 'queued', 'waiting'].flatMap(st => ((lastData?.loome?.runs || {})[st] || []))
-              .find(r => r.intake_ref === it.id && r.task_type === 'repro');
+              .find(r => r.work_item_ref === wi.id && r.task_type === 'repro');
             const rbar = h('div', { class: 'wbq-repro-bar' });
-            if (it.repro_attempt) {
-              const ra = it.repro_attempt;
+            if (wi.repro_attempt) {
+              const ra = wi.repro_attempt;
               rbar.append(h('span', { class: 'wbq-muted', text: `自动复现结果：${ra.outcome || '未复现'}${ra.code ? ' (' + ra.code + ')' : ''}${ra.evidence ? ' · ' + clip(ra.evidence, 160) : ''}；可在下方「接受」里填写复现证据` }));
             } else if (activeRepro) {
               rbar.append(h('span', { class: 'wbq-chip run', text: `自动复现运行中 (${activeRepro.run_id})` }));
@@ -1287,7 +1288,7 @@
                     this.render();
                     const r = MOCK
                       ? { ok: true, message: '模拟：已触发自动复现' }
-                      : await window.WBActions.post('intake_repro_run', q.intake_ref);
+                      : await window.WBActions.post('work_item_repro_run', q.work_item_ref);
                     REPRO_RUN.set(q.id, { busy: false, ok: !!r.ok, msg: r.ok ? (r.message || '已触发自动复现') : ('触发失败：' + (r.message || r.status || '未知错误')) });
                     this.render();
                   },
@@ -1328,7 +1329,7 @@
           h('div', { class: 'wbq-next' }, h('span', { class: 'wbq-k', text: '之后运行' }), e.next || '无'),
           (e.pros || e.cons) && this.o.mode !== 'panel-compact' ? h('div', { class: 'wbq-pc' }, (e.pros || []).map(p => h('span', { class: 'pro', text: '+ ' + p })), (e.cons || []).map(p => h('span', { class: 'con', text: '− ' + p }))) : null);
         const shortEffect = {H4: {accept:'记录认可，关闭提醒。不会合并或发布。',rework:'说明需要修改的内容。记录意见，不自动重跑。'},
-          intake:{accept:'选择优先级后排队，触发接受回调。',defer:'填写原因，保留以后再决定的机会。',decline:'填写原因后关闭，不能直接撤销。'}}[q.op.table]?.[c];
+          work_item:{accept:'选择优先级后排队，触发接受回调。',defer:'填写原因，保留以后再决定的机会。',decline:'填写原因后关闭，不能直接撤销。'}}[q.op.table]?.[c];
         if (tri && shortEffect) {
           o.querySelector('.wbq-raw')?.remove();
           o.replaceChildren(o.firstElementChild,h('div',{class:'wbq-eff',text:shortEffect}));
@@ -1489,7 +1490,7 @@
         out.evidence ? h('div', null, h('span', { class: 'wbq-k', text: '依据' }), out.evidence) : null);
     }
     evidence(q) {
-      const r = runOf(q), it = q.context.intake, den = q.context.denials || [];
+      const r = runOf(q), it = q.context.work_item, den = q.context.denials || [];
       const rows = [];
       const kv = (k, v, mono) => { if (v == null || v === '') return; rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: k }), h('span', { class: mono ? 'mono' : '', text: v }))); };
       if (r) {
@@ -1521,7 +1522,7 @@
         h('ul', { class: 'wbq-den' }, den.map(d => h('li', null, h('b', { class: 'mono', text: d.tool }), ` ${d.class || ''} · 来源 ${d.source || '?'}`, d.detail || d.command_prefix || d.path_class || d.path ? h('span', { class: 'mono', text: ' · ' + (d.detail || [d.command_prefix && '命令前缀 ' + d.command_prefix, (d.path_class || d.path) && '路径 ' + (d.path_class || d.path)].filter(Boolean).join(' · ')) }) : null)))));
       if (it) {
         kv('条目', [it.number || it.alias, it.title].filter(Boolean).join(' '));
-        kv('类型 / 优先级', [KIND_ZH[it.kind] || it.kind, it.priority, it.status].filter(Boolean).join(' · '));
+        kv('类型 / 优先级', [KIND_ZH[it.type || it.kind] || it.type || it.kind, it.priority, it.status].filter(Boolean).join(' · '));
         kv('提出人', it.requester); if (it.received_at) kv('收到', rel(ts(it.received_at)) + '（' + abs(ts(it.received_at)) + '）');
         kv('备注', clip(pick(it, 'notes', 'summary', 'source_summary'), 400));
         if (it.repos && it.repos.length) kv('仓库', it.repos.join(', '), true);
@@ -1590,7 +1591,7 @@
         return h('li', { class: 'wbq-srow ' + kind },
           kind === 'irrev' && S.phase === 'review' ? h('input', { type: 'checkbox', checked: !!S.ticks[q.id], title: '确认这一项不可撤销', onchange: ev => { S.ticks[q.id] = ev.target.checked; this.renderSheet(); } }) : null,
           h('div', { class: 'wbq-sbody' },
-            h('div', null, h('span', { class: 'mono wbq-muted', text: (q.unpushed ? q.intake_ref : q.id) + ' ' }), h('b', { text: clip(whatTitle(q), 80) })),
+            h('div', null, h('span', { class: 'mono wbq-muted', text: (q.unpushed ? q.work_item_ref : q.id) + ' ' }), h('b', { text: clip(whatTitle(q), 80) })),
             h('div', null, '→ ', h('b', { text: choiceLabel(s.choice) }), C_LABEL[s.choice] ? h('span', { class: 'mono wbq-muted', text: ' ' + s.choice }) : null, s.src === 'default' ? h('span', { class: 'wbq-chip', text: '推荐预选' }) : s.src === 'group' ? h('span', { class: 'wbq-chip grp', text: '组选择' }) : null,
               flds.length ? h('span', { class: 'wbq-muted', text: ' · ' + flds.map(([k, v]) => FIELD[k].label + '：' + (typeof v === 'boolean' ? '是' : clip(v, 40))).join(' · ') }) : null),
             replies.length ? h('details', { open: items.length === 1 },
@@ -1686,7 +1687,7 @@
       for (const [q, s] of list) { S.ids.push(q.id); S.snap[q.id] = { q, s }; S.results[q.id] = { status: 'pending' }; results[q.id] = { status: 'pending' }; }
       this.renderSheet();
       const hitlList = list.filter(([q]) => !q.unpushed);
-      const intakeList = list.filter(([q]) => q.unpushed);
+      const workItemList = list.filter(([q]) => q.unpushed);
       const byId = new Map();
       if (hitlList.length) {
         const answers = hitlList.map(([q, s]) => {
@@ -1704,9 +1705,9 @@
           if (id) byId.set(id, r);
         });
       }
-      for (const [q, s] of intakeList) {
+      for (const [q, s] of workItemList) {
         try {
-          byId.set(q.id, await postIntakeDecide(q, s));
+          byId.set(q.id, await postWorkItemDecide(q, s));
         } catch (err) {
           byId.set(q.id, { id: q.id, ok: false, status: 'error', message: String(err.message || err) });
         }

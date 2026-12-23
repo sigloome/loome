@@ -70,11 +70,11 @@ test('formatWbStatusBar summarizes open questions and running sessions', () => {
 
   const barWithTriage = formatWbStatusBar({
     questions: [
-      { id: 'H-1', status: 'open', choices: ['accept'], origin: { record_kind: 'intake', ref: 'in-1' } }
+      { id: 'H-1', status: 'open', choices: ['accept'], origin: { record_kind: 'work_item', ref: 'wi-1' } }
     ],
-    intake_triage: [
-      { id: 'in-1', alias: 'IN-dup', status: 'new' },
-      { id: 'in-2', alias: 'IN-open', status: 'new' }
+    work_item_triage: [
+      { id: 'wi-1', alias: 'WI-dup', status: 'intake' },
+      { id: 'wi-2', alias: 'WI-open', status: 'intake' }
     ],
     sessions: []
   })
