@@ -14,6 +14,7 @@ Put here:
 - `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
 - `channel/`: messaging channel port and outbound pipeline (`polish` -> `sanitize`). See [channel/README.md](channel/README.md).
 - `runner/`: headless agent runner port (`RunnerRequest`, `RunnerResult`, `HeadlessRunner`). See [runner/README.md](runner/README.md).
+- `orchestration/`: host-neutral orchestration executor port (`WorkerSpec`, `WorkerHandle`, `WorkerStatus`, `OrchestrationExecutor`). See [orchestration/README.md](orchestration/README.md).
 - `connectors/`: outside-sandbox connector proxy port (project `connectors.json`, secret resolution, read-only tool filtering). See [connectors/README.md](connectors/README.md).
 - `workflow/`: channel-driven request workflow (`receive` -> `authorize` -> `route` -> `prepare` -> `run` -> `polish` -> `sanitize` -> `send` -> `record`) and local SQLite `RunStore`. See [workflow/README.md](workflow/README.md).
 - `handoff/`: channel-agnostic outbound handoff drafts, G1–G4 safety gates (trust-zone redaction, allowlist, SHA-256 + `--confirm`, idempotent receipts), and typed HITL routing (`clarification`, `triage_decision`, `code_review`, `permission_admin`, `outbound_confirm`, `acceptance_release`). See [handoff/README.md](handoff/README.md).

@@ -56,7 +56,7 @@ class WorkerSpec:
     name: str | None = None
     display_name: str | None = None
     comment: str | None = None
-    environment: str = "local"
+    environment: str | None = None
     placement: str | None = None  # optional remote worker placement selector
     keep_open: bool = False
     write_access: bool = True
@@ -65,7 +65,6 @@ class WorkerSpec:
     from_handle: str | None = None
     retry_of: str | None = None
     timeout_ms: int | None = None
-    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -152,12 +151,12 @@ class OrchestrationExecutor(Protocol):
 
     host: str
 
-    def preflight(self, agent: str | None = None, environment: str = "local") -> ExecutorPreflight: ...
+    def preflight(self, agent: str | None = None, environment: str | None = None) -> ExecutorPreflight: ...
 
     def create_run(
         self,
         objective: str,
-        environment: str = "local",
+        environment: str | None = None,
         *,
         from_handle: str | None = None,
     ) -> dict[str, Any]: ...

@@ -12,11 +12,12 @@ import os
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
+if (_REPO_ROOT / "core").is_dir() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.orchestration.port import (  # noqa: E402
@@ -330,6 +331,7 @@ class OrcaOrchestrationExecutor:
         full: bool = True,
         stdin_text: str | None = None,
         timeout: int | None = None,
+        fail_on_failed_state: bool = False,
     ) -> dict[str, Any]:
         exe = self._bin()
         cmd = [exe, *args, *self._env_flag(environment), "--json"]
@@ -360,7 +362,7 @@ class OrcaOrchestrationExecutor:
         if isinstance(parsed, dict):
             if proc.returncode == 0 and parsed.get("ok") is True:
                 res = parsed.get("result")
-                if not (isinstance(res, dict) and res.get("state") == "failed"):
+                if not (fail_on_failed_state and isinstance(res, dict) and res.get("state") == "failed"):
                     return res if isinstance(res, dict) else {"value": res}
 
             err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
@@ -433,7 +435,7 @@ class OrcaOrchestrationExecutor:
             detail={"command": cmd, "returncode": proc.returncode},
         )
 
-    def preflight(self, agent: str | None = None, environment: str = "local") -> ExecutorPreflight:
+    def preflight(self, agent: str | None = None, environment: str | None = None) -> ExecutorPreflight:
         env = environment or self.environment
         resolved = resolve_orca_bin(self.orca_bin)
         if not resolved:
@@ -446,8 +448,8 @@ class OrcaOrchestrationExecutor:
             )
 
         serve_runtime = os.environ.get("ORCA_SERVE_RUNTIME", "").strip() or None
-        ambient_env = {
-            k: os.environ.get(k, "").strip()
+        ambient_env_set = {
+            k: True
             for k in ("ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_SERVE_RUNTIME")
             if os.environ.get(k, "").strip()
         }
@@ -460,7 +462,7 @@ class OrcaOrchestrationExecutor:
                 cause=exc.code or "orca_status_failed",
                 agent=agent,
                 environment=env,
-                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env": ambient_env},
+                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env_set": ambient_env_set},
             )
 
         runtime = status.get("runtime") if isinstance(status.get("runtime"), dict) else {}
@@ -476,7 +478,12 @@ class OrcaOrchestrationExecutor:
                 agent=agent,
                 environment=env,
                 runtime_state=runtime_state or graph_state,
-                detail={"runtime": runtime, "graph": graph, "serve_runtime": serve_runtime, "ambient_env": ambient_env},
+                detail={
+                    "runtime": runtime,
+                    "graph": graph,
+                    "serve_runtime": serve_runtime,
+                    "ambient_env_set": ambient_env_set,
+                },
             )
 
         try:
@@ -489,7 +496,7 @@ class OrcaOrchestrationExecutor:
                 agent=agent,
                 environment=env,
                 runtime_state=runtime_state,
-                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env": ambient_env},
+                detail={"message": str(exc), "serve_runtime": serve_runtime, "ambient_env_set": ambient_env_set},
             )
 
         agents_raw = installed_res.get("agents") if isinstance(installed_res.get("agents"), list) else []
@@ -508,7 +515,7 @@ class OrcaOrchestrationExecutor:
         )
         detail_base = {
             "serve_runtime": serve_runtime,
-            "ambient_env": ambient_env,
+            "ambient_env_set": ambient_env_set,
             "default_agent": default_agent,
         }
         if agent is not None and agent.strip():
@@ -688,7 +695,7 @@ class OrcaOrchestrationExecutor:
     def create_run(
         self,
         objective: str,
-        environment: str = "local",
+        environment: str | None = None,
         *,
         from_handle: str | None = None,
     ) -> dict[str, Any]:
@@ -839,6 +846,7 @@ class OrcaOrchestrationExecutor:
             full=True,
             stdin_text=stdin_text,
             timeout=req_timeout,
+            fail_on_failed_state=True,
         )
 
         dispatch_obj = res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}
@@ -1032,6 +1040,12 @@ class OrcaOrchestrationExecutor:
             if not isinstance(item, dict):
                 continue
             payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
+            raw_from = _as_str(item.get("from_handle"))
+            from_dispatch = (
+                raw_from[len("dispatch:"):].strip()
+                if raw_from.startswith("dispatch:")
+                else ""
+            )
             events.append(
                 MailboxEvent(
                     event_id=_as_str(item.get("id")) or _as_str(item.get("messageId")),
@@ -1041,13 +1055,13 @@ class OrcaOrchestrationExecutor:
                     dispatch_id=(
                         _as_str(item.get("dispatch_id"))
                         or _as_str(payload.get("dispatchId"))
-                        or _as_str(item.get("from_handle"))
+                        or from_dispatch
                         or None
                     ),
                     subject=_as_str(item.get("subject")),
                     body=_as_str(item.get("body")),
                     outcome=_as_str(item.get("outcome")) or _as_str(payload.get("outcome")),
-                    sender=_as_str(item.get("from_handle")) or _as_str(item.get("sender")),
+                    sender=raw_from or _as_str(item.get("sender")),
                     created_at=_as_str(item.get("created_at")) or _as_str(item.get("createdAt")),
                     payload=payload,
                     raw=item,
@@ -1063,20 +1077,11 @@ class OrcaOrchestrationExecutor:
         res = self._run_json(["orchestration", "worker-abandon", "--dispatch", dispatch_id], full=True)
         status = _parse_worker_status(res, dispatch_id=dispatch_id)
         if status.liveness != "unverifiable":
-            return WorkerStatus(
-                dispatch_id=status.dispatch_id,
+            return replace(
+                status,
                 liveness="unverifiable",
-                os_pid=status.os_pid,
                 state=status.state or "abandoned",
-                error_code=status.error_code,
-                run_id=status.run_id,
-                task_id=status.task_id,
-                terminal=status.terminal,
-                terminal_state=status.terminal_state,
                 stop_reason=status.stop_reason or "abandoned",
-                next=status.next,
-                agent_wait=status.agent_wait,
-                raw=status.raw,
             )
         return status
 

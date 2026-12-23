@@ -73,7 +73,7 @@ Core owns three things: the step order (`STEPS`), the context object (`WorkflowC
 
 **Providers** implement an existing port. There are two kinds:
 
-- **Exclusive:** `channel` and `runner`. Exactly one provider is active for a run. Config selects it, for example `"providers": {"channel": "dingtalk"}`. If two enabled plugins provide the same exclusive port and config selects neither, `doctor` reports an error.
+- **Exclusive:** `channel`, `runner` and `orchestration`. Exactly one provider is active for a run. Config selects it, for example `"providers": {"channel": "dingtalk"}`. If two enabled plugins provide the same exclusive port and config selects neither, `doctor` reports an error.
 - **Collect:** `intake_source`, `transcripts` and `quota_reader`. Every enabled provider is used, because several adapters provide them at once today (claude-code, codex and antigravity each read their own quota and transcripts; tapd and dingtalk are both intake sources).
 
 The name `providers` avoids a clash with the run-concurrency `slots` in `autopilot.json` and `core/workflow/slots.py`.

@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
-if str(_REPO_ROOT) not in sys.path:
+if (_REPO_ROOT / "core").is_dir() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from core.orchestration.port import (  # noqa: E402
@@ -283,18 +283,29 @@ def dispatch_item(
     )
 
 
+_SAFE_GIT_ARGS = (
+    "-c", "core.fsmonitor=false",
+    "-c", "core.hooksPath=/dev/null",
+    "-c", "diff.external=",
+    "-c", "core.pager=cat",
+)
+
+
 def _git_out(wt: Path, *args: str) -> tuple[int, str, str]:
-    proc = subprocess.run(
-        ["git", "-C", str(wt), *args],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        stdin=subprocess.DEVNULL,
-    )
-    return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+    try:
+        proc = subprocess.run(
+            ["git", *_SAFE_GIT_ARGS, "-C", str(wt), *args],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return 1, "", str(exc)
+    return proc.returncode, proc.stdout.rstrip("\r\n"), proc.stderr.strip()
 
 
-def observe_git(worktree_path: Path | str, *, base_ref: str | None = "HEAD~0") -> dict[str, Any] | None:
+def observe_git(worktree_path: Path | str, *, base_ref: str | None = None) -> dict[str, Any] | None:
     """Inspect real git repository state in `worktree_path` without trusting worker prose."""
     wt = Path(worktree_path)
     if not wt.is_dir():
@@ -303,24 +314,28 @@ def observe_git(worktree_path: Path | str, *, base_ref: str | None = "HEAD~0") -
     if rc_top != 0:
         return None
 
-    _, head_sha, _ = _git_out(wt, "rev-parse", "HEAD")
-    _, branch, _ = _git_out(wt, "rev-parse", "--abbrev-ref", "HEAD")
+    _, head_raw, _ = _git_out(wt, "rev-parse", "HEAD")
+    _, branch_raw, _ = _git_out(wt, "rev-parse", "--abbrev-ref", "HEAD")
     _, porcelain_raw, _ = _git_out(wt, "status", "--porcelain")
     dirty_files = [line for line in porcelain_raw.splitlines() if line.strip()]
 
     commits_ahead: int | None = None
     base_error: str | None = None
-    if base_ref:
-        rc_cnt, cnt_out, cnt_err = _git_out(wt, "rev-list", "--count", f"{base_ref}..HEAD")
-        if rc_cnt == 0 and cnt_out.isdigit():
-            commits_ahead = int(cnt_out)
+    if base_ref is not None:
+        if not isinstance(base_ref, str) or not base_ref.strip() or base_ref.lstrip().startswith("-"):
+            base_error = f"invalid base_ref {base_ref!r}"
         else:
-            base_error = cnt_err or f"unresolvable base_ref {base_ref!r}"
+            rc_cnt, cnt_out, cnt_err = _git_out(wt, "rev-list", "--count", f"{base_ref}..HEAD")
+            cnt_text = cnt_out.strip()
+            if rc_cnt == 0 and cnt_text.isdigit():
+                commits_ahead = int(cnt_text)
+            else:
+                base_error = cnt_err or f"unresolvable base_ref {base_ref!r}"
 
     out: dict[str, Any] = {
         "path": str(wt),
-        "head": head_sha,
-        "branch": branch,
+        "head": head_raw.strip(),
+        "branch": branch_raw.strip(),
         "dirty": bool(dirty_files),
         "status_porcelain": dirty_files,
         "commits_ahead": commits_ahead,
@@ -336,7 +351,7 @@ def collect_outcome(
     pointer_or_dispatch_id: DispatchPointer | str,
     *,
     worktree_path: Path | str | None = None,
-    base_ref: str | None = "HEAD~0",
+    base_ref: str | None = None,
     read_limit: int = 80,
 ) -> HandoffOutcome:
     """Query Orca worker status/transcript and verify local git artifacts when present."""
@@ -441,7 +456,7 @@ def _build_parser() -> argparse.ArgumentParser:
     cl = sub.add_parser("collect")
     cl.add_argument("--dispatch-id", required=True)
     cl.add_argument("--worktree-path")
-    cl.add_argument("--base-ref", default="HEAD~0")
+    cl.add_argument("--base-ref", default=None)
     cl.add_argument("--read-limit", type=int, default=80)
 
     rw = sub.add_parser("rework")
