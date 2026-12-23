@@ -198,6 +198,17 @@
   .tag.info { background: var(--lin-info-bg); color: var(--lin-info); }
   .tag.accent { background: var(--lin-accent-soft); color: var(--lin-accent); }
   .tag.violet { background: var(--lin-violet-bg); color: var(--lin-violet); }
+  .tag.proj { background: var(--lin-accent-soft); color: var(--lin-accent); font-family: var(--lin-mono); font-size: 10px; }
+  .ov-proj-select {
+    height: 26px;
+    padding: 0 8px;
+    border-radius: var(--lin-r-md);
+    border: 1px solid var(--lin-line);
+    background: var(--lin-panel);
+    color: var(--lin-ink);
+    font-size: 11.5px;
+    cursor: pointer;
+  }
 
   .dot {
     width: 6px;
@@ -617,7 +628,7 @@
   const qs = location.search;
   const fallbackNav = document.getElementById('nav');
   if (fallbackNav) {
-    for (const [f, t] of [['decide.html', '待决策'], ['inbox.html', '收件箱'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
+    for (const [f, t] of [['decide.html', '待决策'], ['work-items.html', '工作项'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
       const a = document.createElement('a');
       a.href = f + qs;
       a.textContent = t;
@@ -627,6 +638,7 @@
 
   const state = {
     win: '7d',
+    project: 'all',
     includeTel: false,
     funnelStage: 'doing',
     chartHoverIdx: -1,
@@ -702,9 +714,10 @@
       return;
     }
     const i = Math.max(0, Math.min(days.length - 1, idx));
+    const doneWi = Array.isArray(series.done_wi) ? series.done_wi : series.done_in;
     tip.append(
       el('span', 'mono', (days[i] || '-') + ' · 代码提交 ' + numAt(series.commits, i)),
-      el('span', 'mono', '交付 ' + numAt(series.deliveries, i) + '（Intake ' + numAt(series.done_in, i) + ' / 迭代 ' + numAt(series.done_it, i) + ' / Run ' + numAt(series.done_run, i) + '）')
+      el('span', 'mono', '交付 ' + numAt(series.deliveries, i) + '（工作项 ' + numAt(doneWi, i) + ' / Run ' + numAt(series.done_run, i) + '）')
     );
   }
 
@@ -879,18 +892,100 @@
       return;
     }
 
-    const bucketsRaw = ov.buckets || {};
-    const funnel = ov.funnel || {};
-    const futureSplit = ov.future_split || {};
-    const iters = ov.iterations || {};
+    const itemsAll = Array.isArray(ov.items) ? ov.items : [];
+    const projSummaries = Array.isArray(ov.projects) ? ov.projects : [];
+    const projMap = new Map();
+    for (const p of projSummaries) {
+      if (p && typeof p === 'object' && p.project) projMap.set(p.project, p);
+    }
+    const projNames = [];
+    for (const p of projSummaries) {
+      if (p && p.project && !projNames.includes(p.project)) projNames.push(p.project);
+    }
+    for (const it of itemsAll) {
+      const pn = it && it.project;
+      if (pn && !projNames.includes(pn)) projNames.push(pn);
+    }
+    if (state.project !== 'all' && !projNames.includes(state.project)) {
+      state.project = 'all';
+    }
+    const isProjFiltered = state.project !== 'all';
+    const items = isProjFiltered
+      ? itemsAll.filter(x => x && (x.project || '') === state.project)
+      : itemsAll;
+    const projEntry = isProjFiltered ? (projMap.get(state.project) || null) : null;
+
+    const bucketsBase = ov.buckets || {};
+    const funnelBase = ov.funnel || {};
+    const futureSplitBase = ov.future_split || {};
+    const todoPriBase = ov.todo_pri || {};
+    const wiStats = ov.work_items || ov.iterations || {};
     const runs = ov.runs || {};
-    const todoPri = ov.todo_pri || {};
     const repos = Array.isArray(ov.repos) ? ov.repos : [];
-    const items = Array.isArray(ov.items) ? ov.items : [];
-    const series = ov.series_14d || { days: [], commits: [], deliveries: [], done_in: [], done_it: [], done_run: [] };
+    const series = ov.series_14d || { days: [], commits: [], deliveries: [], done_wi: [], done_run: [] };
     const daysLen = Array.isArray(series.days) ? series.days.length : 0;
     if (daysLen > 0 && (state.chartHoverIdx < 0 || state.chartHoverIdx >= daysLen)) {
       state.chartHoverIdx = daysLen - 1;
+    }
+
+    let bucketsRaw = bucketsBase;
+    let funnel = funnelBase;
+    let futureSplit = futureSplitBase;
+    let todoPri = todoPriBase;
+    let doneByWin = ov.done_by_win || {};
+
+    if (isProjFiltered) {
+      if (projEntry && projEntry.buckets && projEntry.funnel) {
+        bucketsRaw = projEntry.buckets;
+        funnel = projEntry.funnel;
+        futureSplit = projEntry.future_split || { deferred: 0, gated: 0 };
+        todoPri = projEntry.todo_pri || { P1: 0, P2: 0, P3: 0, 'P?': 0 };
+      } else {
+        const b = { todo: 0, doing: 0, done: 0, future: 0, excluded: 0, work_total: 0, telemetry_total: 0, telemetry_new: 0, telemetry_archived: 0, all_total: 0 };
+        const fn = { triage: 0, accepted: 0, doing: 0, done: 0, future: 0, excluded: 0 };
+        const fs = { deferred: 0, gated: 0 };
+        const tp = { P1: 0, P2: 0, P3: 0, 'P?': 0 };
+        for (const it of items) {
+          b.work_total++;
+          b.all_total++;
+          if (it.bucket && Object.hasOwn(b, it.bucket)) b[it.bucket]++;
+          if (it.stage && Object.hasOwn(fn, it.stage)) fn[it.stage]++;
+          if (it.bucket === 'future') {
+            if (it.future_why === 'trigger' || it.future_why === 'revisit') fs.gated++;
+            else fs.deferred++;
+          }
+          if (it.bucket === 'todo') {
+            const pk = it.pri || 'P?';
+            tp[pk] = (tp[pk] || 0) + 1;
+          }
+        }
+        if (projEntry) {
+          b.telemetry_total = Number(projEntry.telemetry_total) || 0;
+          b.telemetry_new = Number(projEntry.telemetry_new) || 0;
+          b.telemetry_archived = Number(projEntry.telemetry_archived) || 0;
+          b.all_total = b.work_total + b.telemetry_total;
+        }
+        bucketsRaw = b;
+        funnel = fn;
+        futureSplit = fs;
+        todoPri = tp;
+      }
+      if (projEntry && projEntry.done_by_win) {
+        doneByWin = projEntry.done_by_win;
+      } else {
+        const todayStr = ov.today || '';
+        const tMs = todayStr ? Date.parse(todayStr + 'T00:00:00') : Date.now();
+        const d7 = new Date(tMs - 6 * 86400000).toISOString().slice(0, 10);
+        const d30 = new Date(tMs - 29 * 86400000).toISOString().slice(0, 10);
+        const cntWin = (pred) => items.filter(it => it.bucket === 'done' && pred(it.upd_day || '')).length;
+        const baseW = ov.done_by_win || {};
+        doneByWin = {
+          today: Object.assign({}, baseW.today, { done_wi: cntWin(d => d === todayStr), done_runs: 0 }),
+          '7d': Object.assign({}, baseW['7d'], { done_wi: cntWin(d => d >= d7), done_runs: 0 }),
+          '30d': Object.assign({}, baseW['30d'], { done_wi: cntWin(d => d >= d30), done_runs: 0 }),
+          all: Object.assign({}, baseW.all, { done_wi: cntWin(() => true), done_runs: 0 }),
+        };
+      }
     }
 
     const telTotal = Number(bucketsRaw.telemetry_total) || 0;
@@ -911,16 +1006,57 @@
       future: Number(bucketsRaw.future) || 0,
       excluded: excludedCnt,
     };
-    const wData = (ov.done_by_win && ov.done_by_win[state.win]) || { done_intakes: 0, done_iters: 0, done_runs: 0, commits: 0, sync_commits: 0 };
+    const wData = (doneByWin && doneByWin[state.win]) || { done_wi: 0, done_runs: 0, commits: 0, sync_commits: 0 };
+    const doneWiVal = wData.done_wi != null ? wData.done_wi : (wData.done_work_items != null ? wData.done_work_items : (wData.done_intakes || 0));
     const isAll = state.win === 'all';
+    const activeWiCount = isProjFiltered
+      ? (Number(funnel.doing) || 0)
+      : (Number(wiStats.active != null ? wiStats.active : wiStats.in_progress) || doingCnt);
 
     // 1. Toolbar
     const tb = el('div', 'ov-toolbar');
     const hd = el('div', 'ov-heading');
     hd.append(el('h1', 'ov-h1', '交付漏斗与吞吐大盘'));
-    hd.append(el('span', 'ov-sub', '快照 ' + (ov.captured_at || '-') + ' · ' + repos.length + ' 仓库 · ' + (iters.total || 0) + ' 迭代'));
+    hd.append(el('span', 'ov-sub', '快照 ' + (ov.captured_at || '-') + ' · ' + repos.length + ' 仓库 · ' + activeWiCount + ' 活跃工作项'));
 
     const controls = el('div', 'ov-controls');
+    if (projNames.length > 0) {
+      if (projNames.length <= 4) {
+        const projSeg = el('div', 'seg-group');
+        projSeg.setAttribute('role', 'group');
+        projSeg.setAttribute('aria-label', '项目筛选');
+        projSeg.dataset.testid = 'project-filter';
+        const allBtn = el('button', 'seg-btn' + (state.project === 'all' ? ' on' : ''), '全部项目');
+        allBtn.type = 'button';
+        allBtn.dataset.project = 'all';
+        allBtn.onclick = () => { state.project = 'all'; render(); };
+        projSeg.append(allBtn);
+        for (const pn of projNames) {
+          const b = el('button', 'seg-btn' + (state.project === pn ? ' on' : ''), pn);
+          b.type = 'button';
+          b.dataset.project = pn;
+          b.onclick = () => { state.project = pn; render(); };
+          projSeg.append(b);
+        }
+        controls.append(projSeg);
+      } else {
+        const sel = el('select', 'ov-proj-select');
+        sel.setAttribute('aria-label', '项目筛选');
+        sel.dataset.testid = 'project-filter';
+        const optAll = el('option', null, '全部项目');
+        optAll.value = 'all';
+        sel.append(optAll);
+        for (const pn of projNames) {
+          const o = el('option', null, pn);
+          o.value = pn;
+          sel.append(o);
+        }
+        sel.value = state.project;
+        sel.onchange = () => { state.project = sel.value; render(); };
+        controls.append(sel);
+      }
+    }
+
     if (telTotal > 0) {
       const telBtn = el('button', 'pill-filter' + (state.includeTel ? ' on' : ''),
         state.includeTel
@@ -962,13 +1098,13 @@
       },
       {
         key: 'doing', label: '正在做', val: bk.doing,
-        delta: (iters.in_progress || 0) + ' 活跃迭代',
-        foot: (runs.ready || 0) + ' ready 分支 · ' + (runs.waiting || 0) + ' waiting',
+        delta: activeWiCount + ' 活跃工作项',
+        foot: isProjFiltered ? ('项目 ' + state.project) : ((runs.ready || 0) + ' ready 分支 · ' + (runs.waiting || 0) + ' waiting'),
         dot: 'doing', stage: 'doing',
       },
       {
-        key: 'done', label: '已做（' + WIN_LABELS[state.win] + '）', val: isAll ? bk.done : (wData.done_intakes || 0),
-        delta: isAll ? ('累计迭代 ' + (iters.done || 0)) : ('+' + (wData.done_iters || 0) + ' 迭代 · +' + (wData.done_runs || 0) + ' Run'),
+        key: 'done', label: '已做（' + WIN_LABELS[state.win] + '）', val: isAll ? bk.done : doneWiVal,
+        delta: isAll ? ('累计完成 ' + bk.done) : (isProjFiltered ? '本周期工作项' : ('+' + (wData.done_runs || 0) + ' Run')),
         deltaCls: 'ok',
         foot: '工作项完成率 ' + doneRate + '%（累计 ' + bk.done + '）',
         dot: 'done', stage: 'done',
@@ -984,8 +1120,8 @@
         delta: state.win === '7d' ? ('日均 ' + Math.round((wData.commits || 0) / 7) + '/d') : (state.win === 'today' ? '当日净代码' : '近 30d 净代码'),
         deltaCls: 'accent',
         foot: (wData.sync_commits || 0) > 0
-          ? ('另含自动 sync ' + wData.sync_commits + ' 次')
-          : ('活跃仓库 ' + activeReposCnt + '/' + repos.length),
+          ? ('另含自动 sync ' + wData.sync_commits + ' 次' + (isProjFiltered ? '（全仓）' : ''))
+          : ('活跃仓库 ' + activeReposCnt + '/' + repos.length + (isProjFiltered ? '（全仓）' : '')),
         dot: 'doing', stage: null,
       },
     ];
@@ -1008,21 +1144,21 @@
     }
     mount.append(kpis);
 
-    // 3. Interactive Horizontal Intake Lifecycle Funnel (synchronized with includeTel)
+    // 3. Interactive Horizontal Work Item Lifecycle Funnel (synchronized with project & includeTel)
     const funnelCard = el('div', 'lin-card');
     const fhd = el('div', 'lin-card-hd');
     const mainFlowSum = triageCnt + acceptedCnt + doingCnt + doneCnt;
     const scopeLabel = state.includeTel ? ('全部 ' + allTotal) : ('工作项 ' + workTotal);
-    const fhdSub = el('div', 'lin-card-sub mono', '主流程 ' + mainFlowSum + ' / ' + scopeLabel);
+    const fhdSub = el('div', 'lin-card-sub mono', (isProjFiltered ? (state.project + ' · ') : '') + '主流程 ' + mainFlowSum + ' / ' + scopeLabel);
     fhdSub.dataset.testid = 'funnel-summary';
-    fhd.append(el('div', 'lin-card-title', 'Intake 生命周期漏斗'), fhdSub);
+    fhd.append(el('div', 'lin-card-title', '工作项生命周期漏斗'), fhdSub);
     const fbd = el('div', 'lin-card-bd');
     const mainDenom = Math.max(1, mainFlowSum);
     const stages = [
-      { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: state.includeTel ? '含遥测 new' : 'new 待确认' },
-      { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: 'accepted / draft' },
-      { id: 'doing', label: '3. 进行中', count: doingCnt, color: 'var(--lin-accent)', desc: '活跃迭代 / ready' },
-      { id: 'done', label: '4. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: '已交付闭环' },
+      { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: state.includeTel ? '含遥测 intake' : 'intake 待确认' },
+      { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: 'ready 待开工' },
+      { id: 'doing', label: '3. 进行中', count: doingCnt, color: 'var(--lin-accent)', desc: 'in_progress / verifying' },
+      { id: 'done', label: '4. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: 'released / done' },
     ];
     const track = el('div', 'funnel-track');
     for (const st of stages) {
@@ -1058,7 +1194,7 @@
       ffoot.append(c);
     }
     if (telTotal > 0) {
-      ffoot.append(el('span', 'tag', '遥测噪声 ' + telTotal + '（new ' + telNew + ' / arch ' + telArch + '）'));
+      ffoot.append(el('span', 'tag', '遥测噪声 ' + telTotal + '（intake ' + telNew + ' / arch ' + telArch + '）'));
     }
     fbd.append(ffoot);
 
@@ -1067,14 +1203,14 @@
     const prev = el('div', 'preview-list');
     prev.dataset.testid = 'funnel-preview';
     const phd = el('div', 'preview-hd');
-    const goInbox = el('a', 'ov-go', '去收件箱查看全部 →');
-    goInbox.href = 'inbox.html' + qs;
+    const goWi = el('a', 'ov-go', '去工作项查看全部 →');
+    goWi.href = 'work-items.html' + qs;
     const telNote = state.includeTel && (state.funnelStage === 'triage' || state.funnelStage === 'excluded')
       ? ' · 明细仅列工作项'
       : '';
     phd.append(
-      el('span', null, '当前筛选：' + (STAGE_TITLES[state.funnelStage] || state.funnelStage) + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + telNote + '）'),
-      goInbox
+      el('span', null, '当前筛选：' + (STAGE_TITLES[state.funnelStage] || state.funnelStage) + (isProjFiltered ? ' · ' + state.project : '') + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + telNote + '）'),
+      goWi
     );
     prev.append(phd);
     if (!matched.length) {
@@ -1085,8 +1221,9 @@
         row.append(
           el('span', 'item-ref', item.ref || '-'),
           el('span', 'item-pri ' + (item.pri || 'P?'), item.pri || 'P?'),
+          item.project ? el('span', 'tag proj', item.project) : '',
           el('span', 'item-title', item.title || ''),
-          el('span', 'tag', item.kind || 'feature'),
+          el('span', 'tag', item.type || item.kind || 'feature'),
           el('span', 'item-day', item.upd_day || '')
         );
         prev.append(row);
@@ -1122,7 +1259,7 @@
     l1.append(sw1, el('span', null, '每日代码提交（不含 loome sync）'));
     const l2 = el('span', 'legend-item');
     const sw2 = el('span', 'legend-line'); sw2.style.background = 'var(--lin-ok)';
-    l2.append(sw2, el('span', null, '每日完成交付（Intake+迭代+Run）'));
+    l2.append(sw2, el('span', null, '每日完成交付（工作项+Run）'));
     leg.append(l1, l2);
     cbd.append(leg);
     chartCard.append(chd, cbd);
@@ -1147,7 +1284,7 @@
       const tbl = el('table', 'repo-table');
       const thead = el('thead');
       const htr = el('tr');
-      for (const [txt, cls] of [['仓库', ''], ['7d', 'num-col'], ['30d', 'num-col'], ['14d 走势', ''], ['同步状态', ''], ['迭代', 'num-col']]) {
+      for (const [txt, cls] of [['仓库', ''], ['7d', 'num-col'], ['30d', 'num-col'], ['14d 走势', ''], ['同步状态', ''], ['工作项', 'num-col']]) {
         htr.append(el('th', cls, txt));
       }
       thead.append(htr);
@@ -1172,7 +1309,7 @@
           el('td', 'num-col', r.c30 || 0),
           tdSpark,
           tdSync,
-          el('td', 'num-col', r.iters || '-')
+          el('td', 'num-col', r.work_items != null ? r.work_items : (r.iters || '-'))
         );
         tbody.append(tr);
       }

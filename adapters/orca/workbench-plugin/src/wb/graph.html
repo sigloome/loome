@@ -198,7 +198,7 @@ dl.kv dd { margin: 0; word-break: break-all; min-width: 0; }
     </div>
     <span class="lbl">分组</span>
     <div class="seg" id="segGroup">
-      <button data-v="iteration" class="on">迭代</button><button data-v="repo">仓库</button><button data-v="none">无</button>
+      <button data-v="parent" class="on">父项</button><button data-v="repo">仓库</button><button data-v="none">无</button>
     </div>
     <button class="btn" id="btnCollapse" title="折叠 / 展开所有分组">全部折叠</button>
   </div>
@@ -239,11 +239,11 @@ dl.kv dd { margin: 0; word-break: break-all; min-width: 0; }
 const POLL_MS = 15000;
 const RANK = { 'needs-you': 0, failed: 1, running: 2, ready: 3, queued: 4, idle: 5, done: 6, none: 7 };
 const STATE_ZH = { 'needs-you': '等你', running: '运行中', queued: '排队', ready: '已就绪', idle: '空闲', failed: '失败', done: '完成', none: '未开工' };
-const KIND_ZH = { iteration: '迭代', intake: 'Intake', agent: 'Agent', branch: '分支', hitl: '问题' };
+const KIND_ZH = { parent: '父工作项', work_item: '工作项', agent: 'Agent', branch: '分支', hitl: '问题' };
 const HITL_TYPE_ZH = { acceptance_release: '验收', permission_admin: '权限', triage_decision: '分诊' };
 const HOSTS = { C: { name: 'Claude Code', color: '#d97757' }, X: { name: 'Codex', color: '#202123' }, A: { name: 'Antigravity', color: '#3b78e7' } };
-const COL = { iteration: 0, intake: 260, agent: 550, branch: 880 };
-const W = { iteration: 214, intake: 244, agent: 274, branch: 250, hitl: 238, summary: 790 };
+const COL = { parent: 0, work_item: 260, agent: 550, branch: 880 };
+const W = { parent: 214, work_item: 244, agent: 274, branch: 250, hitl: 238, summary: 790 };
 const H = { card: 50, hitl: 28, summary: 46 };
 const ROW = 60, HROW = 34, BAND_GAP = 26, BAND_HEAD = 20;
 const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -299,7 +299,7 @@ function repoOf(path) {
   let m = path.match(/\/autopilot\/worktrees\/([^/]+)/);
   if (m) {
     const b = m[1];
-    const mm = b.match(/^(.*?)-(?:IN|repro|fb)-/);
+    const mm = b.match(/^(.*?)-(?:WI|IN|repro|fb)-/);
     return mm ? mm[1] : b.replace(/-[0-9a-f]{6}$/, '');
   }
   m = path.match(/\/code\/loome-worktrees\//); if (m) return 'loome';
@@ -322,40 +322,58 @@ function commitsLine(g) {
   return parts.join(', ');
 }
 function shortRun(id) { id = str(id); const m = id.match(/-([0-9a-f]{6})$/); return m ? m[1] : id.slice(0, 8); }
-function intakeName(it) { return it ? (it.number || it.alias || '') : ''; }
+function wiName(wi) { return wi ? (wi.number || wi.alias || wi.id || '') : ''; }
 function cssv(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
 
 /* =====================================================================
-   Model: unify loome runs and Claude sessions into agents
+   Model: unified Work Item tree + agents + HITL
    ===================================================================== */
 function buildModel(d) {
   const L = d.loome || {}, links = d.links || {}, act = d.activity || {};
   const now = Date.now();
   const runs = [];
   for (const [st, arr] of Object.entries(L.runs || {})) for (const r of (arr || [])) runs.push(Object.assign({ status: st }, r));
-  const iterations = new Map();
-  for (const it of (L.iterations || [])) iterations.set(it.id, { ent: 'it:' + it.id, type: 'iteration', raw: it });
-  const intakes = new Map();
-  for (const it of ((L.intake || {}).open || [])) intakes.set(it.id, { ent: 'in:' + it.id, type: 'intake', raw: it });
-  for (const [id, info] of Object.entries(links.intake_by_id || {})) {
-    if (!intakes.has(id)) intakes.set(id, { ent: 'in:' + id, type: 'intake', raw: Object.assign({ id }, info) });
+
+  // Collect all work items from loome.work_items (array or {open}) and links.work_item_by_id
+  const workItems = new Map();
+  const wiRefIndex = new Map();
+  const registerWi = (raw) => {
+    if (!raw || typeof raw !== 'object' || !raw.id) return;
+    const prev = workItems.get(raw.id);
+    const merged = prev ? Object.assign({}, prev.raw, raw) : Object.assign({}, raw);
+    const node = prev || { ent: 'wi:' + raw.id, type: 'work_item', raw: merged, children: [], parentNode: null, agents: [], hitls: [] };
+    node.raw = merged;
+    workItems.set(raw.id, node);
+    for (const k of [merged.id, merged.alias, merged.number]) if (k) wiRefIndex.set(k, node);
+  };
+  const wiSource = Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []);
+  for (const wi of wiSource) registerWi(wi);
+  for (const [id, info] of Object.entries(links.work_item_by_id || {})) {
+    registerWi(Object.assign({ id }, info));
   }
-  // intake -> iteration (work_items, or an iteration named after the intake alias)
-  const iterByNumber = new Map();
-  for (const it of iterations.values()) iterByNumber.set(it.raw.number, it);
-  for (const ik of intakes.values()) {
-    let p = null;
-    for (const w of (ik.raw.work_items || [])) if (iterations.has(w)) { p = iterations.get(w); break; }
-    if (!p && ik.raw.alias && iterByNumber.has(ik.raw.alias)) p = iterByNumber.get(ik.raw.alias);
-    ik.iter = p; ik.agents = []; ik.hitls = [];
+  const resolveWi = (ref) => ref ? (workItems.get(ref) || wiRefIndex.get(ref) || null) : null;
+
+  // Build parent -> child tree (cycle-safe)
+  const parents = new Map();
+  for (const wi of workItems.values()) {
+    const pRef = wi.raw.parent;
+    const p = pRef && pRef !== wi.raw.id ? resolveWi(pRef) : null;
+    if (p && p !== wi) {
+      wi.parentNode = p;
+      p.children.push(wi);
+      parents.set(p.raw.id, p);
+    }
   }
-  for (const it of iterations.values()) it.intakes = [];
-  for (const ik of intakes.values()) if (ik.iter) ik.iter.intakes.push(ik);
+  // Treat epic work items as parent-level even when they have no loaded children yet
+  for (const wi of workItems.values()) {
+    if ((wi.raw.type || wi.raw.kind) === 'epic') parents.set(wi.raw.id, wi);
+  }
 
   // agents
   const agents = new Map();
   const runBySession = new Map();
   const sessionRun = links.session_run || {};
+  const runWorkItem = links.run_work_item || {};
   for (const r of runs) {
     const a = { ent: 'run:' + r.run_id, type: 'agent', sub: 'run', run: r, hitls: [] };
     if (r.session_id) runBySession.set(r.session_id, a);
@@ -381,8 +399,10 @@ function buildModel(d) {
   for (const a of agents.values()) {
     const r = a.run, s = a.session, ac = a.act;
     a.sid = (r && r.session_id) || (s && s.sessionId) || null;
-    a.intake = r && r.intake_ref ? intakes.get(r.intake_ref) || null : null;
-    if (a.intake) a.intake.agents.push(a);
+    const rwi = r ? (r.work_item_ref || runWorkItem[r.run_id]) : null;
+    const wref = typeof rwi === 'string' ? rwi : (rwi && (rwi.id || rwi.alias || rwi.number));
+    a.wi = wref ? resolveWi(wref) : null;
+    if (a.wi) a.wi.agents.push(a);
     a.path = (r && r.worktree) || (ac && ac.cwd) || (s && s.cwd) || '';
     a.cwd = (r && r.worktree) || (s && s.cwd) || (ac && ac.cwd) || '';
     a.repo = repoOf(a.path);
@@ -404,7 +424,10 @@ function buildModel(d) {
     const rid = o.run_id || hitlRun[h.id];
     const x = { ent: 'h:' + h.id, type: 'hitl', raw: h, parent: null };
     if (rid && agents.has('run:' + rid)) { x.parent = agents.get('run:' + rid); x.parent.hitls.push(x); }
-    else if (o.record_kind === 'intake' && o.ref && intakes.has(o.ref)) { x.parent = intakes.get(o.ref); x.parent.hitls.push(x); }
+    else if (o.record_kind === 'work_item' && o.ref) {
+      const wi = resolveWi(o.ref);
+      if (wi) { x.parent = wi; wi.hitls.push(x); }
+    }
     hitls.push(x);
   }
   // states + summaries
@@ -421,13 +444,13 @@ function buildModel(d) {
     else st = 'idle';
     if (r && r.status === 'running' && st !== 'needs-you') st = 'running';
     a.state = st;
-    a.title = oneLine((s && s.name) || (ac && ac.title) || (ac && ac.first_prompt) || (a.intake ? a.intake.raw.title : '') || (r ? r.task_type || r.kind : '') || '会话');
+    a.title = oneLine((s && s.name) || (ac && ac.title) || (ac && ac.first_prompt) || (a.wi ? a.wi.raw.title : '') || (r ? r.task_type || r.kind : '') || '会话');
     a.label = r ? `${r.task_type || r.kind || 'run'} · ${shortRun(r.run_id)}` : oneLine((s && s.name) || (ac && ac.title) || (ac && ac.first_prompt) || ('会话 ' + str(a.sid).slice(0, 8)));
     a.summary = r?.status === 'manual' && !a.hitls.length ? '已暂停，暂无待答问题' : agentSummary(a);
     a.live = r ? r.status !== 'done' : (!a.ended && a.lastT && (now - a.lastT < 86400000));
     if (a.state === 'needs-you') a.live = true;
   }
-  return { iterations, intakes, agents, hitls, generated: d.generated_at, L, errors: d.errors || {}, raw: d };
+  return { workItems, parents, agents, hitls, generated: d.generated_at, L, errors: d.errors || {}, raw: d };
 }
 function currentTodo(ac) {
   const t = ac && Array.isArray(ac.todos) ? ac.todos : null;
@@ -464,89 +487,97 @@ function worst(states) {
 }
 
 /* =====================================================================
-   View: filter (live / all) + bands (iteration / repo / none) + layout
+   View: filter (live / all) + bands (parent / repo / none) + layout
    ===================================================================== */
-const opts = { live: true, group: 'iteration' };
+const opts = { live: true, group: 'parent' };
 const collapsed = new Map();      // bandKey -> bool (user choice)
 let M = null;                     // model
 let V = null;                     // current view
 function view() {
   const m = M;
-  const inc = { agents: new Set(), intakes: new Set(), iters: new Set(), hitls: new Set() };
-  const addAgent = (a) => { inc.agents.add(a); if (a.intake) { inc.intakes.add(a.intake); if (a.intake.iter) inc.iters.add(a.intake.iter); } };
+  const inc = { agents: new Set(), wis: new Set(), parents: new Set(), hitls: new Set() };
+  const addWi = (wi) => {
+    if (!wi) return;
+    if (m.parents.has(wi.raw.id) && !wi.parentNode) inc.parents.add(wi);
+    else {
+      inc.wis.add(wi);
+      if (wi.parentNode) inc.parents.add(wi.parentNode);
+    }
+  };
+  const addAgent = (a) => { inc.agents.add(a); if (a.wi) addWi(a.wi); };
   for (const a of m.agents.values()) if (!opts.live || a.live) addAgent(a);
   for (const h of m.hitls) {
     inc.hitls.add(h);
     if (h.parent && h.parent.type === 'agent') addAgent(h.parent);
-    if (h.parent && h.parent.type === 'intake') { inc.intakes.add(h.parent); if (h.parent.iter) inc.iters.add(h.parent.iter); }
+    if (h.parent && h.parent.type === 'work_item') addWi(h.parent);
   }
-  if (!opts.live) { for (const i of m.intakes.values()) { inc.intakes.add(i); if (i.iter) inc.iters.add(i.iter); } for (const it of m.iterations.values()) inc.iters.add(it); }
+  if (!opts.live) {
+    for (const wi of m.workItems.values()) addWi(wi);
+  }
 
   const agentState = (a) => a.state;
-  const intakeAgents = (ik) => ik.agents.filter((a) => inc.agents.has(a));
-  const intakeState = (ik, repo) => worst(intakeAgents(ik).filter((a) => !repo || a.repo === repo).map(agentState).concat(ik.hitls.length && !repo ? ['needs-you'] : []));
+  const wiAgents = (wi) => wi.agents.filter((a) => inc.agents.has(a));
   const agentOrder = (a, b) => (a.run ? 0 : 1) - (b.run ? 0 : 1) || (parseT(a.run && a.run.created_at) || 0) - (parseT(b.run && b.run.created_at) || 0) || (parseT(b.session && b.session.startedAt) || 0) - (parseT(a.session && a.session.startedAt) || 0) || (a.ent < b.ent ? -1 : 1);
-  const intakeOrder = (a, b) => (intakeAgents(b).length ? 1 : 0) - (intakeAgents(a).length ? 1 : 0) || (b.hitls.length ? 1 : 0) - (a.hitls.length ? 1 : 0) || (parseT(b.raw.received_at) || 0) - (parseT(a.raw.received_at) || 0);
-  const iterLive = (it) => it.intakes.some((ik) => intakeAgents(ik).length || ik.hitls.length);
-  const iterOrder = (a, b) => (iterLive(b) ? 1 : 0) - (iterLive(a) ? 1 : 0) || (b.raw.status === 'in_progress' ? 1 : 0) - (a.raw.status === 'in_progress' ? 1 : 0) || str(a.raw.number).localeCompare(str(b.raw.number));
+  const wiOrder = (a, b) => (wiAgents(b).length ? 1 : 0) - (wiAgents(a).length ? 1 : 0) || (b.hitls.length ? 1 : 0) - (a.hitls.length ? 1 : 0) || (parseT(b.raw.received_at || b.raw.updated_at) || 0) - (parseT(a.raw.received_at || a.raw.updated_at) || 0);
+  const parentLive = (p) => p.children.some((c) => wiAgents(c).length || c.hitls.length) || wiAgents(p).length || p.hitls.length;
+  const parentOrder = (a, b) => (parentLive(b) ? 1 : 0) - (parentLive(a) ? 1 : 0) || (b.raw.status === 'in_progress' ? 1 : 0) - (a.raw.status === 'in_progress' ? 1 : 0) || str(wiName(a.raw)).localeCompare(str(wiName(b.raw)));
 
-  // A band = { key, title, sub, trees: [ { iter, blocks: [ { intake, agents: [], ihitls: [] } ] } ], loose: [agents], orphans: [hitls] }
   const bands = [];
-  const blockFor = (ik, repo) => ({ intake: ik, agents: intakeAgents(ik).filter((a) => !repo || a.repo === repo).sort(agentOrder), ihitls: (repo ? [] : ik.hitls.filter((h) => inc.hitls.has(h))) });
-  const unparented = [...inc.agents].filter((a) => !a.intake).sort(agentOrder);
+  const blockFor = (wi, repo) => ({ wi, agents: wiAgents(wi).filter((a) => !repo || a.repo === repo).sort(agentOrder), ihitls: (repo ? [] : wi.hitls.filter((h) => inc.hitls.has(h))) });
+  const unparented = [...inc.agents].filter((a) => !a.wi).sort(agentOrder);
   const orphans = [...inc.hitls].filter((h) => !h.parent);
   if (opts.group !== 'repo') {
-    const its = [...inc.iters].sort(iterOrder);
-    for (const it of its) {
-      const blocks = it.intakes.filter((ik) => inc.intakes.has(ik)).sort(intakeOrder).map((ik) => blockFor(ik));
-      bands.push({ key: 'iter:' + it.raw.id, kind: 'iteration', title: '迭代 ' + str(it.raw.number), ent: it, trees: [{ iter: it, blocks }], loose: [], orphans: [] });
+    const ps = [...inc.parents].sort(parentOrder);
+    for (const p of ps) {
+      const blocks = p.children.filter((c) => inc.wis.has(c)).sort(wiOrder).map((c) => blockFor(c));
+      if (wiAgents(p).length || p.hitls.length) blocks.unshift(blockFor(p));
+      bands.push({ key: 'parent:' + p.raw.id, kind: 'parent', title: '父项 ' + wiName(p.raw), ent: p, trees: [{ parent: p, blocks }], loose: [], orphans: [] });
     }
-    const noIter = [...inc.intakes].filter((ik) => !ik.iter).sort(intakeOrder);
-    const live = noIter.filter((ik) => intakeAgents(ik).length || ik.hitls.length);
-    const rest = noIter.filter((ik) => !(intakeAgents(ik).length || ik.hitls.length));
-    if (live.length) bands.push({ key: 'noiter', kind: 'noiter', title: '无迭代的 intake', trees: [{ iter: null, blocks: live.map((ik) => blockFor(ik)) }], loose: [], orphans: [] });
-    if (rest.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的 intake', trees: [{ iter: null, blocks: rest.map((ik) => blockFor(ik)) }], loose: [], orphans: [], bigDefault: true });
-    if (unparented.length) bands.push({ key: 'solo', kind: 'solo', title: '独立会话与 run（未关联 intake）', trees: [], loose: unparented, orphans: [] });
+    const noParent = [...inc.wis].filter((wi) => !wi.parentNode).sort(wiOrder);
+    const live = noParent.filter((wi) => wiAgents(wi).length || wi.hitls.length);
+    const rest = noParent.filter((wi) => !(wiAgents(wi).length || wi.hitls.length));
+    if (live.length) bands.push({ key: 'noparent', kind: 'noparent', title: '独立工作项（活跃）', trees: [{ parent: null, blocks: live.map((wi) => blockFor(wi)) }], loose: [], orphans: [] });
+    if (rest.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的工作项', trees: [{ parent: null, blocks: rest.map((wi) => blockFor(wi)) }], loose: [], orphans: [], bigDefault: true });
+    if (unparented.length) bands.push({ key: 'solo', kind: 'solo', title: '独立会话与 run（未关联工作项）', trees: [], loose: unparented, orphans: [] });
   } else {
     const repos = new Map();
     for (const a of inc.agents) { const k = a.repo || '（未知仓库）'; if (!repos.has(k)) repos.set(k, []); repos.get(k).push(a); }
     const names = [...repos.keys()].sort((a, b) => {
       const sa = worst(repos.get(a).map(agentState)), sb = worst(repos.get(b).map(agentState));
-      return a.localeCompare(b) * 0 || (repos.get(b).length - repos.get(a).length) || a.localeCompare(b) || RANK[sa] - RANK[sb];
+      return (repos.get(b).length - repos.get(a).length) || a.localeCompare(b) || RANK[sa] - RANK[sb];
     });
     for (const name of names) {
       const ags = repos.get(name);
-      const iks = [...new Set(ags.filter((a) => a.intake).map((a) => a.intake))];
-      const its = [...new Set(iks.filter((ik) => ik.iter).map((ik) => ik.iter))].sort(iterOrder);
-      const trees = its.map((it) => ({ iter: it, blocks: iks.filter((ik) => ik.iter === it).sort(intakeOrder).map((ik) => blockFor(ik, name)) }));
-      const noIt = iks.filter((ik) => !ik.iter).sort(intakeOrder);
-      if (noIt.length) trees.push({ iter: null, blocks: noIt.map((ik) => blockFor(ik, name)) });
-      bands.push({ key: 'repo:' + name, kind: 'repo', title: '仓库 ' + name, repo: name, trees, loose: ags.filter((a) => !a.intake).sort(agentOrder), orphans: [] });
+      const wis = [...new Set(ags.filter((a) => a.wi).map((a) => a.wi))];
+      const ps = [...new Set(wis.filter((wi) => wi.parentNode).map((wi) => wi.parentNode))].sort(parentOrder);
+      const trees = ps.map((p) => ({ parent: p, blocks: wis.filter((wi) => wi.parentNode === p).sort(wiOrder).map((wi) => blockFor(wi, name)) }));
+      const noP = wis.filter((wi) => !wi.parentNode).sort(wiOrder);
+      if (noP.length) trees.push({ parent: null, blocks: noP.map((wi) => blockFor(wi, name)) });
+      bands.push({ key: 'repo:' + name, kind: 'repo', title: '仓库 ' + name, repo: name, trees, loose: ags.filter((a) => !a.wi).sort(agentOrder), orphans: [] });
     }
-    // intakes with only HITL (triage) or nothing
-    const rest = [...inc.intakes].filter((ik) => !intakeAgents(ik).length).sort(intakeOrder);
-    const withQ = rest.filter((ik) => ik.hitls.length), plain = rest.filter((ik) => !ik.hitls.length);
-    if (withQ.length) bands.push({ key: 'triage', kind: 'triage', title: '待分诊的 intake', trees: groupByIter(withQ, blockFor, iterOrder), loose: [], orphans: [] });
-    if (plain.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的 intake', trees: groupByIter(plain, blockFor, iterOrder), loose: [], orphans: [], bigDefault: true });
+    const rest = [...inc.wis].filter((wi) => !wiAgents(wi).length).sort(wiOrder);
+    const withQ = rest.filter((wi) => wi.hitls.length), plain = rest.filter((wi) => !wi.hitls.length);
+    if (withQ.length) bands.push({ key: 'triage', kind: 'triage', title: '待分拣的工作项', trees: groupByParent(withQ, blockFor, parentOrder), loose: [], orphans: [] });
+    if (plain.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的工作项', trees: groupByParent(plain, blockFor, parentOrder), loose: [], orphans: [], bigDefault: true });
   }
   if (orphans.length) bands.push({ key: 'orphans', kind: 'orphans', title: '其他待答问题（无所属 run）', trees: [], loose: [], orphans });
   return layout(bands, inc);
 }
-function groupByIter(iks, blockFor, iterOrder) {
-  const byIt = new Map();
-  for (const ik of iks) { const k = ik.iter || null; if (!byIt.has(k)) byIt.set(k, []); byIt.get(k).push(ik); }
-  const keys = [...byIt.keys()].sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || (a && b ? iterOrder(a, b) : 0));
-  return keys.map((k) => ({ iter: k, blocks: byIt.get(k).map((ik) => blockFor(ik)) }));
+function groupByParent(wis, blockFor, parentOrder) {
+  const byP = new Map();
+  for (const wi of wis) { const k = wi.parentNode || null; if (!byP.has(k)) byP.set(k, []); byP.get(k).push(wi); }
+  const keys = [...byP.keys()].sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || (a && b ? parentOrder(a, b) : 0));
+  return keys.map((k) => ({ parent: k, blocks: byP.get(k).map((wi) => blockFor(wi)) }));
 }
 
 function bandStats(b) {
-  const ags = new Set(), iks = new Set(), hs = new Set();
-  for (const t of b.trees) for (const bl of t.blocks) { iks.add(bl.intake); for (const a of bl.agents) { ags.add(a); a.hitls.forEach((h) => hs.add(h)); } bl.ihitls.forEach((h) => hs.add(h)); }
+  const ags = new Set(), wis = new Set(), hs = new Set();
+  for (const t of b.trees) for (const bl of t.blocks) { wis.add(bl.wi); for (const a of bl.agents) { ags.add(a); a.hitls.forEach((h) => hs.add(h)); } bl.ihitls.forEach((h) => hs.add(h)); }
   for (const a of b.loose) { ags.add(a); a.hitls.forEach((h) => hs.add(h)); }
   b.orphans.forEach((h) => hs.add(h));
   const cnt = {}; for (const a of ags) cnt[a.state] = (cnt[a.state] || 0) + 1;
-  const nodes = iks.size + ags.size + hs.size + b.trees.length;
-  return { intakes: iks.size, agents: ags.size, hitls: hs.size, cnt, nodes, state: worst([...ags].map((a) => a.state).concat(hs.size ? ['needs-you'] : [])) };
+  const nodes = wis.size + ags.size + hs.size + b.trees.length;
+  return { wis: wis.size, agents: ags.size, hitls: hs.size, cnt, nodes, state: worst([...ags].map((a) => a.state).concat(hs.size ? ['needs-you'] : [])) };
 }
 function isCollapsed(b, st) {
   if (opts.group === 'none') return false;
@@ -555,7 +586,7 @@ function isCollapsed(b, st) {
 }
 function statLine(st) {
   const p = [];
-  if (st.intakes) p.push(st.intakes + ' intake');
+  if (st.wis) p.push(st.wis + ' 工作项');
   if (st.agents) p.push(st.agents + ' agent');
   const c = st.cnt;
   const q = st.hitls ? st.hitls : 0;
@@ -586,7 +617,7 @@ function layout(bands, inc) {
     const isC = isCollapsed(b, st);
     b.y0 = y;
     if (isC) {
-      addNode(place({ id: 'band:' + b.key, ent: 'band:' + b.key, kind: 'summary', band: b, stats: st, state: st.state }, COL.iteration, y, W.summary, H.summary));
+      addNode(place({ id: 'band:' + b.key, ent: 'band:' + b.key, kind: 'summary', band: b, stats: st, state: st.state }, COL.parent, y, W.summary, H.summary));
       y += H.summary;
       b.y1 = y; b.collapsed = true;
       y += BAND_GAP;
@@ -594,7 +625,7 @@ function layout(bands, inc) {
     }
     if (grouped) {
       addNode({ id: parent, kind: 'band', band: b, stats: st, compound: true });
-      addNode({ id: 'hdr:' + b.key, kind: 'hdr', band: b, parent, x: COL.iteration + 1, y: y + 3, w: 2, h: 2, label: '▾ ' + (b.kind === 'iteration' ? '迭代：' + fit(b.ent.raw.title, F1, 360) : b.title) + (statLine(st) ? '   ' + statLine(st) : '') });
+      addNode({ id: 'hdr:' + b.key, kind: 'hdr', band: b, parent, x: COL.parent + 1, y: y + 3, w: 2, h: 2, label: '▾ ' + (b.kind === 'parent' ? '父项：' + fit(b.ent.raw.title, F1, 360) : b.title) + (statLine(st) ? '   ' + statLine(st) : '') });
       y += BAND_HEAD;
     }
     const putAgent = (a, top) => {
@@ -624,28 +655,42 @@ function layout(bands, inc) {
     };
     for (const t of b.trees) {
       const tTop = y;
-      let itId = null;
-      if (t.iter) {
-        itId = t.iter.ent + dup(b);
-        addNode(place({ id: itId, ent: t.iter.ent, kind: 'iteration', obj: t.iter, parent }, COL.iteration, tTop, W.iteration, H.card));
+      let pId = null;
+      if (t.parent) {
+        pId = 'p:' + t.parent.raw.id + dup(b);
+        addNode(place({ id: pId, ent: t.parent.ent, kind: 'parent', obj: t.parent, parent }, COL.parent, tTop, W.parent, H.card));
       }
       for (const bl of t.blocks) {
         const top = y;
-        const ikId = bl.intake.ent + dup(b);
-        addNode(place({ id: ikId, ent: bl.intake.ent, kind: 'intake', obj: bl.intake, parent, repo: b.repo }, COL.intake, top, W.intake, H.card));
-        if (itId) addEdge(itId, ikId);
+        const wiId = bl.wi.ent + dup(b);
+        if (t.parent && bl.wi === t.parent) {
+          // Direct runs/HITLs attached to the parent epic/item itself
+          let ay = top;
+          for (const a of bl.agents) { ay = putAgent(a, ay); addEdge(pId, a.ent + dup(b)); }
+          let iy = top + ROW;
+          for (const h of bl.ihitls) {
+            const hid = h.ent + dup(b);
+            addNode(place({ id: hid, ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.parent + 30, iy - 6, W.hitl, H.hitl));
+            addEdge(pId, hid, 'q');
+            iy += HROW;
+          }
+          y = Math.max(ay, iy, top + ROW);
+          continue;
+        }
+        addNode(place({ id: wiId, ent: bl.wi.ent, kind: 'work_item', obj: bl.wi, parent, repo: b.repo }, COL.work_item, top, W.work_item, H.card));
+        if (pId) addEdge(pId, wiId);
         let ay = top;
-        for (const a of bl.agents) { ay = putAgent(a, ay); addEdge(ikId, a.ent + dup(b)); }
+        for (const a of bl.agents) { ay = putAgent(a, ay); addEdge(wiId, a.ent + dup(b)); }
         let iy = top + ROW;
         for (const h of bl.ihitls) {
           const hid = h.ent + dup(b);
-          addNode(place({ id: hid, ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.intake + 30, iy - 6, W.hitl, H.hitl));
-          addEdge(ikId, hid, 'q');
+          addNode(place({ id: hid, ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.work_item + 30, iy - 6, W.hitl, H.hitl));
+          addEdge(wiId, hid, 'q');
           iy += HROW;
         }
         y = Math.max(ay, iy, top + ROW);
       }
-      if (!t.blocks.length && t.iter) y = tTop + ROW;
+      if (!t.blocks.length && t.parent) y = tTop + ROW;
     }
     for (const a of b.loose) y = putAgent(a, y);
     for (const h of b.orphans) {
@@ -655,18 +700,21 @@ function layout(bands, inc) {
     b.y1 = y; b.collapsed = false;
     y += BAND_GAP - (grouped ? 0 : 10);
   }
-  // derived states for iteration / intake / branch
+  // derived states for parent / work_item / branch
   for (const n of nodes) {
-    if (n.kind === 'intake') n.state = intakeStateFor(n.obj, inc, n.repo);
-    else if (n.kind === 'iteration') n.state = worst(n.obj.intakes.filter((ik) => inc.intakes.has(ik)).map((ik) => intakeStateFor(ik, inc)));
-    else if (n.kind === 'branch') n.state = worst(n.obj.agents.map((a) => a.state === 'needs-you' && a.run && a.run.status === 'ready' ? 'ready' : a.state));
+    if (n.kind === 'work_item') n.state = wiStateFor(n.obj, inc, n.repo);
+    else if (n.kind === 'parent') {
+      const childStates = n.obj.children.filter((c) => inc.wis.has(c)).map((c) => wiStateFor(c, inc));
+      childStates.push(wiStateFor(n.obj, inc));
+      n.state = worst(childStates);
+    } else if (n.kind === 'branch') n.state = worst(n.obj.agents.map((a) => a.state === 'needs-you' && a.run && a.run.status === 'ready' ? 'ready' : a.state));
   }
   return { nodes, edges, index, byEnt, bands, inc, height: y };
 }
-function intakeStateFor(ik, inc, repo) {
-  const ags = ik.agents.filter((a) => inc.agents.has(a) && (!repo || a.repo === repo));
+function wiStateFor(wi, inc, repo) {
+  const ags = wi.agents.filter((a) => inc.agents.has(a) && (!repo || a.repo === repo));
   const s = ags.map((a) => a.state);
-  if (!repo && ik.hitls.some((h) => inc.hitls.has(h))) s.push('needs-you');
+  if (!repo && wi.hitls.some((h) => inc.hitls.has(h))) s.push('needs-you');
   return worst(s);
 }
 
@@ -776,13 +824,13 @@ function cardImage(o) {
 function nodeFace(n, frame) {
   const o = n.obj;
   switch (n.kind) {
-    case 'iteration': {
+    case 'parent': {
       const r = o.raw;
-      return cardImage({ w: n.w, h: n.h, state: n.state, line1: str(r.number) || str(r.alias), right: [r.phase, r.status].filter(Boolean).join(' · '), line2: r.title });
+      return cardImage({ w: n.w, h: n.h, state: n.state, line1: wiName(r), right: [r.type || 'epic', r.phase || r.status].filter(Boolean).join(' · '), line2: r.title });
     }
-    case 'intake': {
+    case 'work_item': {
       const r = o.raw;
-      return cardImage({ w: n.w, h: n.h, state: n.state, line1: intakeName(r), right: [r.priority, r.kind].filter(Boolean).join(' · '), line2: r.title });
+      return cardImage({ w: n.w, h: n.h, state: n.state, line1: wiName(r), right: [r.priority, r.type || r.kind].filter(Boolean).join(' · '), line2: r.title });
     }
     case 'agent':
       return cardImage({ w: n.w, h: n.h, state: n.state, frame: n.state === 'running' ? frame || 0 : 0, line1: o.label, badge: o.host, right: o.lastT ? rel(o.lastT) : '', line2: o.summary, line2Color: n.state === 'needs-you' ? PAL.amber : (n.state === 'failed' ? PAL.red : PAL.muted) });
@@ -798,7 +846,7 @@ function nodeFace(n, frame) {
     }
     case 'summary': {
       const st = n.stats, b = n.band;
-      const t = b.kind === 'iteration' ? b.title + ' · ' + oneLine(b.ent.raw.title) : b.title;
+      const t = b.kind === 'parent' ? b.title + ' · ' + oneLine(b.ent.raw.title) : b.title;
       return cardImage({ w: n.w, h: n.h, state: st.state, line1: '▸ ' + t, right: '点击展开', line2: statLine(st) || '空' });
     }
   }
@@ -832,7 +880,7 @@ function cyStyle() {
     } },
     { selector: 'node[w]', style: { 'width': 'data(w)', 'height': 'data(h)' } },
     { selector: 'node[state="done"]', style: { 'opacity': .72 } },
-    { selector: 'node[kind="iteration"]', style: { 'border-width': 1.4, 'corner-radius': 6 } },
+    { selector: 'node[kind="parent"]', style: { 'border-width': 1.4, 'corner-radius': 6 } },
     { selector: 'node[kind="branch"]', style: { 'background-color': P.surface, 'corner-radius': 25 } },
     { selector: 'node[kind="hitl"]', style: { 'shape': 'cut-rectangle', 'background-color': P['amber-bg'], 'border-color': P['amber-line'], 'border-width': 1.3, 'corner-radius': 6 } },
     { selector: 'node[kind="summary"]', style: { 'border-style': 'dashed', 'border-width': 1.2, 'background-color': P.surface2, 'corner-radius': 10 } },
@@ -952,13 +1000,13 @@ function centerOn(n) {
   const z = Math.max(cy.zoom(), .8);
   const pos = n.position();
   const bb = cy.nodes('[w]').boundingBox({ includeLabels: false });
-  // keep the whole row (iteration → branch) in view when it fits; otherwise centre the node
+  // keep the whole row (parent → branch) in view when it fits; otherwise centre the node
   const x = bb.w * z + 48 <= cy.width() ? 24 - bb.x1 * z : cy.width() / 2 - pos.x * z;
   cy.animate({ zoom: z, pan: { x, y: cy.height() / 2 - pos.y * z }, duration: 320, easing: 'ease-in-out-cubic' });
 }
 function updateCols() {
   const box = $('#cols');
-  if (!box.childElementCount) for (const [k, zh] of [['iteration', '迭代'], ['intake', 'Intake'], ['agent', 'Agent · 问题'], ['branch', '分支 / worktree']]) { const s = el('span', null, zh); s.dataset.k = k; box.appendChild(s); }
+  if (!box.childElementCount) for (const [k, zh] of [['parent', '父工作项'], ['work_item', '工作项'], ['agent', 'Agent · 问题'], ['branch', '分支 / worktree']]) { const s = el('span', null, zh); s.dataset.k = k; box.appendChild(s); }
   const z = cy.zoom(), p = cy.pan();
   for (const s of box.children) s.style.left = (p.x + COL[s.dataset.k] * z + 6) + 'px';
   box.style.display = z < .3 ? 'none' : '';
@@ -978,7 +1026,7 @@ function buildRail() {
     d.style.top = ((b.y0 - top) / total * H2) + 'px';
     d.style.height = Math.max(3, (b.y1 - b.y0) / total * H2 - 2) + 'px';
     d.style.background = railColor(b.stats.state);
-    d.title = (b.kind === 'iteration' ? str(b.ent.raw.number) + ' · ' + oneLine(b.ent.raw.title) : b.title) + '\n' + (statLine(b.stats) || '') + (b.collapsed ? '（已折叠）' : '');
+    d.title = (b.kind === 'parent' ? wiName(b.ent.raw) + ' · ' + oneLine(b.ent.raw.title) : b.title) + '\n' + (statLine(b.stats) || '') + (b.collapsed ? '（已折叠）' : '');
     d.addEventListener('click', (e) => { e.stopPropagation(); scrollToModelY(b.y0 - 16); });
     rail.appendChild(d);
   }
@@ -1002,7 +1050,7 @@ function updateRailVp() {
 /* ---------- left outline (shared WBOutline): bands -> intakes / agents ---------- */
 let OL = null, olCur = null, olRaf = 0;
 const bandDup = (b) => opts.group === 'repo' ? '@' + b.key : '';
-function bandLabel(b) { return b.kind === 'iteration' ? oneLine(str(b.ent.raw.number) + ' ' + str(b.ent.raw.title)) : b.title; }
+function bandLabel(b) { return b.kind === 'parent' ? oneLine(wiName(b.ent.raw) + ' ' + str(b.ent.raw.title)) : b.title; }
 function outlineKids(b) {
   const kids = [], st = (s) => s === 'needs-you' ? 'needs' : s === 'running' ? 'running' : undefined;
   if (opts.group === 'repo' || !b.trees.length) {
@@ -1012,8 +1060,8 @@ function outlineKids(b) {
     for (const a of ags) kids.push({ key: 'n:' + a.ent + bandDup(b), label: oneLine(a.label || a.title || a.ent), state: st(a.state) });
   } else {
     for (const t of b.trees) for (const bl of t.blocks) {
-      const ik = bl.intake;
-      kids.push({ key: 'n:' + ik.ent + bandDup(b), label: oneLine(intakeName(ik) + ' ' + str(ik.raw.title)), state: st(intakeStateFor(ik, V.inc, b.repo)) });
+      const wi = bl.wi;
+      kids.push({ key: 'n:' + wi.ent + bandDup(b), label: oneLine(wiName(wi.raw) + ' ' + str(wi.raw.title)), state: st(wiStateFor(wi, V.inc, b.repo)) });
     }
   }
   return kids;
@@ -1080,8 +1128,8 @@ function showTip(n, ev) {
   if (!s) return;
   let t = '', d = '';
   if (k === 'agent') { t = s.obj.title; d = STATE_ZH[s.obj.state] + ' · ' + s.obj.summary; }
-  else if (k === 'intake') { t = intakeName(s.obj.raw) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.status, s.obj.raw.priority, s.obj.raw.kind].filter(Boolean).join(' · '); }
-  else if (k === 'iteration') { t = str(s.obj.raw.number) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.phase, s.obj.raw.status].filter(Boolean).join(' · '); }
+  else if (k === 'work_item') { t = wiName(s.obj.raw) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.status, s.obj.raw.priority, s.obj.raw.type || s.obj.raw.kind].filter(Boolean).join(' · '); }
+  else if (k === 'parent') { t = wiName(s.obj.raw) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.type || 'epic', s.obj.raw.phase, s.obj.raw.status].filter(Boolean).join(' · '); }
   else if (k === 'hitl') { t = oneLine(s.obj.raw.title); d = s.obj.raw.id + ' · 选项：' + (s.obj.raw.choices || []).join(' / '); }
   else if (k === 'branch') { t = s.obj.branch; d = s.obj.repo + ' · ' + s.obj.agents.length + ' 个 agent'; }
   else if (k === 'summary') { t = s.band.title; d = statLine(s.stats) + ' — 点击展开'; }
@@ -1167,8 +1215,8 @@ function chipFilter(st) {
 function haystack(n) {
   const o = n.obj;
   switch (n.kind) {
-    case 'iteration': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.status, o.raw.phase].join(' ');
-    case 'intake': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.kind, o.raw.priority, o.raw.status].join(' ');
+    case 'parent': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.status, o.raw.phase, o.raw.type].join(' ');
+    case 'work_item': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.type || o.raw.kind, o.raw.priority, o.raw.status, o.raw.project].join(' ');
     case 'agent': return [o.label, o.title, o.summary, o.run && o.run.run_id, o.sid, o.branch, o.repo, o.run && o.run.pool, o.run && o.run.task_type].join(' ');
     case 'branch': return [o.branch, o.repo].join(' ');
     case 'hitl': return [o.raw.id, o.raw.title, o.raw.hitl_type].join(' ');
@@ -1207,7 +1255,7 @@ function hiddenMatches(q) {
   if (!q) return false;
   const all = [];
   for (const a of M.agents.values()) if (!a.live) all.push((a.label + ' ' + a.title + ' ' + (a.run ? a.run.run_id : '') + ' ' + a.sid).toLowerCase());
-  for (const i of M.intakes.values()) all.push([i.raw.number, i.raw.alias, i.raw.title].join(' ').toLowerCase());
+  for (const wi of M.workItems.values()) all.push([wi.raw.number, wi.raw.alias, wi.raw.title].join(' ').toLowerCase());
   return all.some((s) => q.split(/\s+/).every((t) => s.includes(t)));
 }
 function fadeForSearch() {
@@ -1287,8 +1335,7 @@ function hostBadge(letter) {
 function findEnt(ent) {
   if (!M) return null;
   if (ent.startsWith('run:') || ent.startsWith('ses:')) return M.agents.get(ent) || null;
-  if (ent.startsWith('in:')) return M.intakes.get(ent.slice(3)) || null;
-  if (ent.startsWith('it:')) return M.iterations.get(ent.slice(3)) || null;
+  if (ent.startsWith('wi:')) return M.workItems.get(ent.slice(3)) || null;
   if (ent.startsWith('h:')) return M.hitls.find((h) => h.ent === ent) || null;
   if (ent.startsWith('br:')) {
     const key = ent.slice(3);
@@ -1331,8 +1378,7 @@ function renderPanel(ent, keepScroll) {
   tt.appendChild(kind);
   if (o.type === 'agent') panelAgent(o, kind, tt, pb);
   else if (o.type === 'hitl') panelHitl(o, kind, tt, pb);
-  else if (o.type === 'intake') panelIntake(o, kind, tt, pb, st);
-  else if (o.type === 'iteration') panelIteration(o, kind, tt, pb, st);
+  else if (o.type === 'work_item') panelWorkItem(o, kind, tt, pb, st);
   else if (o.type === 'branch') panelBranch(o, kind, tt, pb, st);
   if (V && !V.byEnt.has(ent)) pb.insertBefore(el('div', 'gone', '当前视图未显示该项（被过滤或所在分组已折叠）。'), pb.firstChild);
   if (keepScroll) pb.scrollTop = scroll;
@@ -1372,11 +1418,11 @@ function panelAgent(a, kind, tt, pb) {
     ['重试次数', r && r.attempts ? r.attempts : ''], ['续跑于', r && r.resume_after ? timeNode(r.resume_after) : ''],
     ['轮次', ac ? ac.assistant_turns + ' 轮 · ' + ac.tool_calls + ' 次工具' : ''],
   ]));
-  if (a.intake) {
+  if (a.wi) {
     const si = pb.appendChild(sec('所属'));
     const lk = el('div', 'links');
-    if (a.intake.iter) lk.appendChild(link(a.intake.iter.ent, str(a.intake.iter.raw.number), a.intake.iter.raw.title, '迭代'));
-    lk.appendChild(link(a.intake.ent, intakeName(a.intake.raw), a.intake.raw.title, 'intake'));
+    if (a.wi.parentNode) lk.appendChild(link(a.wi.parentNode.ent, wiName(a.wi.parentNode.raw), a.wi.parentNode.raw.title, '父工作项'));
+    lk.appendChild(link(a.wi.ent, wiName(a.wi.raw), a.wi.raw.title, '工作项'));
     si.appendChild(lk);
   }
   gitSection(pb, a);
@@ -1388,7 +1434,7 @@ function panelAgent(a, kind, tt, pb) {
     if (ac.last_assistant_text) { sa.appendChild(el('div', 'cmdlabel', '最近回复')); sa.appendChild(longText(ac.last_assistant_text)); }
   }
   const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: s && s.status } : null;
-  const box = WBActions.buttons(null, { run: r, session: ses, intake: a.intake && a.intake.raw });
+  const box = WBActions.buttons(null, { run: r, session: ses, work_item: a.wi && a.wi.raw });
   if (box.querySelector('button')) pb.appendChild(sec('操作')).appendChild(box);
 }
 function gitSection(pb, a) {
@@ -1436,46 +1482,40 @@ function panelHitl(h, kind, tt, pb) {
     const lk = el('div', 'links');
     const p = h.parent;
     if (p.type === 'agent') {
-      if (p.intake) lk.appendChild(link(p.intake.ent, intakeName(p.intake.raw), p.intake.raw.title, 'intake'));
+      if (p.wi) lk.appendChild(link(p.wi.ent, wiName(p.wi.raw), p.wi.raw.title, '工作项'));
       lk.appendChild(link(p.ent, p.label, p.summary, STATE_ZH[p.state], p.state));
-    } else lk.appendChild(link(p.ent, intakeName(p.raw), p.raw.title, 'intake'));
+    } else lk.appendChild(link(p.ent, wiName(p.raw), p.raw.title, '工作项'));
     sp.appendChild(lk);
   }
 }
-function panelIntake(ik, kind, tt, pb, st) {
-  const r = ik.raw;
-  if (st !== 'none') kind.appendChild(pill(st)); else kind.appendChild(pill('', r.status || '未开工'));
-  kind.appendChild(el('span', null, intakeName(r)));
+function panelWorkItem(wi, kind, tt, pb, st) {
+  const r = wi.raw;
+  if (st !== 'none') kind.appendChild(pill(st)); else kind.appendChild(pill('', r.status || 'intake'));
+  kind.appendChild(el('span', null, wiName(r)));
   tt.appendChild(el('h2', null, oneLine(r.title)));
   pb.appendChild(sec('详情')).appendChild(kv([
-    ['编号', r.number], ['别名', r.alias, true], ['状态', r.status], ['类型', r.kind], ['优先级', r.priority], ['分桶', r.bucket],
-    ['自动开工', r.auto_start === undefined ? '' : (r.auto_start ? '是' : '否')], ['准备', r.prep_state], ['提出人', r.requester], ['负责人', r.assignee],
+    ['编号', r.number], ['别名', r.alias, true], ['状态', r.status], ['阶段', r.phase], ['类型', r.type || r.kind], ['可见性', r.visibility],
+    ['优先级', r.priority], ['项目', r.project], ['分桶', r.bucket],
+    ['自动开工', r.auto_start === undefined ? '' : (r.auto_start ? '是' : '否')], ['提出人', r.requester], ['负责人', r.assignee],
     ['收到', r.received_at ? timeNode(r.received_at) : ''], ['截止', r.due ? timeNode(r.due) : ''],
   ]));
-  if (ik.iter) pb.appendChild(sec('迭代')).appendChild(link(ik.iter.ent, str(ik.iter.raw.number), ik.iter.raw.title, [ik.iter.raw.phase, ik.iter.raw.status].filter(Boolean).join(' · ')));
-  if (ik.agents.length) {
-    const sa = pb.appendChild(sec('Agent', ik.agents.length + ' 个'));
+  if (wi.parentNode) pb.appendChild(sec('父工作项')).appendChild(link(wi.parentNode.ent, wiName(wi.parentNode.raw), wi.parentNode.raw.title, [wi.parentNode.raw.type, wi.parentNode.raw.status].filter(Boolean).join(' · ')));
+  if (wi.children.length) {
+    const sc = pb.appendChild(sec('子工作项', wi.children.length + ' 项'));
     const lk = el('div', 'links');
-    for (const a of ik.agents) lk.appendChild(link(a.ent, a.label, a.summary, a.lastT ? rel(a.lastT) : '', a.state));
+    const ord = wi.children.slice().sort((a, b) => b.agents.length - a.agents.length);
+    for (const c of ord) { const s2 = wiStateFor(c, V.inc); lk.appendChild(link(c.ent, wiName(c.raw), c.raw.title, c.agents.length ? c.agents.length + ' agent' : (c.raw.status || ''), s2)); }
+    sc.appendChild(lk);
+  }
+  if (wi.agents.length) {
+    const sa = pb.appendChild(sec('Agent', wi.agents.length + ' 个'));
+    const lk = el('div', 'links');
+    for (const a of wi.agents) lk.appendChild(link(a.ent, a.label, a.summary, a.lastT ? rel(a.lastT) : '', a.state));
     sa.appendChild(lk);
   }
-  if (ik.hitls.length) { const sq = pb.appendChild(sec('待答问题', ik.hitls.length + ' 个')); for (const h of ik.hitls) hitlBlock(h, sq); }
-  const box = WBActions.buttons(null, { intake: r });
+  if (wi.hitls.length) { const sq = pb.appendChild(sec('待答问题', wi.hitls.length + ' 个')); for (const h of wi.hitls) hitlBlock(h, sq); }
+  const box = WBActions.buttons(null, { work_item: r });
   pb.appendChild(sec('操作')).appendChild(box);
-}
-function panelIteration(it, kind, tt, pb, st) {
-  const r = it.raw;
-  if (st !== 'none') kind.appendChild(pill(st));
-  kind.appendChild(el('span', null, str(r.number)));
-  tt.appendChild(el('h2', null, oneLine(r.title)));
-  pb.appendChild(sec('详情')).appendChild(kv([['编号', r.number], ['别名', r.alias, true], ['阶段', r.phase], ['状态', r.status], ['intake', it.intakes.length + ' 项']]));
-  if (it.intakes.length) {
-    const si = pb.appendChild(sec('Intake', it.intakes.length + ' 项'));
-    const lk = el('div', 'links');
-    const ord = it.intakes.slice().sort((a, b) => b.agents.length - a.agents.length);
-    for (const ik of ord) { const s2 = intakeStateFor(ik, V.inc); lk.appendChild(link(ik.ent, intakeName(ik.raw), ik.raw.title, ik.agents.length ? ik.agents.length + ' agent' : (ik.raw.status || ''), s2)); }
-    si.appendChild(lk);
-  }
 }
 function panelBranch(b, kind, tt, pb, st) {
   kind.appendChild(pill(st === 'none' ? 'idle' : st));
@@ -1513,7 +1553,7 @@ function closePanel() {
 function bandKeyOfEnt(ent) {
   // find a band in a fresh view where the entity lives (used to auto-expand)
   for (const b of view().bands) {
-    const hit = (b.trees || []).some((t) => (t.iter && t.iter.ent === ent) || t.blocks.some((bl) => bl.intake.ent === ent || bl.agents.some((a) => a.ent === ent || a.hitls.some((h) => h.ent === ent)) || bl.ihitls.some((h) => h.ent === ent)))
+    const hit = (b.trees || []).some((t) => (t.parent && t.parent.ent === ent) || t.blocks.some((bl) => bl.wi.ent === ent || bl.agents.some((a) => a.ent === ent || a.hitls.some((h) => h.ent === ent)) || bl.ihitls.some((h) => h.ent === ent)))
       || b.loose.some((a) => a.ent === ent || a.hitls.some((h) => h.ent === ent)) || b.orphans.some((h) => h.ent === ent);
     if (hit) return b.key;
   }

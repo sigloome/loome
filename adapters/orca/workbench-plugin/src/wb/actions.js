@@ -1,9 +1,9 @@
 /* WBActions + WBMd: the workbench's action buttons (D-f7f3c141: the page never asks the owner to run a command).
  *
- *   WBActions.buttons(target, { run, session, intake })  // fills `target` (a new <div> when null) and returns it
- *       run:     a loome run  { run_id, status }
- *       session: a Claude session { sessionId, status }   (status "idle" enables 继续对话)
- *       intake:  an intake record { alias, number, title, kind, priority, status, ... }
+ *   WBActions.buttons(target, { run, session, work_item })  // fills `target` (a new <div> when null) and returns it
+ *       run:       a loome run  { run_id, status }
+ *       session:   a Claude session { sessionId, status }   (status "idle" enables 继续对话)
+ *       work_item: a work_item record { alias, number, title, type, priority, status, ... }
  *   WBActions.setRefresh(fn)   // called after a successful action so the page reloads data.json
  *   WBMd.render(text)          // agent text -> DOM (paragraphs, **bold**, `code`, fences, lists); no links/HTML/images
  *
@@ -111,28 +111,29 @@
   function st(key) { let s = S.get(key); if (!s) S.set(key, s = { open: null, draft: {}, busy: null, chip: null, reply: null, view: false }); return s; }
 
   const LABEL = {
-    run_send: '发消息', run_stop: '停止', run_retry: '重试', intake_start: '开工', session_open: '在终端打开', session_send: '继续对话',
+    run_send: '发消息', run_stop: '停止', run_retry: '重试', work_item_start: '开工', session_open: '在终端打开', session_send: '继续对话',
   };
   const CONFIRM = {
     run_stop: ref => `确定停止 run ${ref}？会标记为 manual`,
-    intake_start: ref => `确定开工 ${ref}？会启动 agent、消耗额度`,
+    work_item_start: ref => `确定开工 ${ref}？会启动 agent、消耗额度`,
   };
   const SEND_STATUS = ['running', 'waiting', 'manual', 'interrupted', 'ready'];
   const STOP_STATUS = ['running', 'queued', 'waiting', 'interrupted'];
   const RETRY_STATUS = ['failed', 'manual', 'interrupted'];
   const START_STATUS = ['queued', 'waiting', 'interrupted'];
 
-  function intakeRef(it) { return it && (it.alias || it.number) || null; }
+  function workItemRef(wi) { return wi && (wi.alias || wi.number) || null; }
 
-  function intakeView(it) {
+  function workItemView(wi) {
     const box = node('div', null, 'wba-intake');
-    const rows = [['编号', it.number], ['别名', it.alias], ['类型', it.kind], ['优先级', it.priority], ['状态', it.status],
-      ['提出人', it.requester], ['收到', it.received_at]];
-    box.append(node('div', it.title || '（无标题）', 'wba-it'));
+    const rows = [['编号', wi.number], ['别名', wi.alias], ['类型', wi.type || wi.kind], ['优先级', wi.priority], ['状态', wi.status],
+      ['可见性', wi.visibility], ['父项', wi.parent], ['项目', wi.project],
+      ['提出人', wi.requester], ['收到', wi.received_at]];
+    box.append(node('div', wi.title || '（无标题）', 'wba-it'));
     const dl = node('dl');
     for (const [k, v] of rows) if (v != null && v !== '') { dl.append(node('dt', k), node('dd', String(v))); }
     box.append(dl);
-    const notes = it.notes || it.summary || (it.prep && it.prep.summary) || it.preprocessing_notes;
+    const notes = wi.notes || wi.summary || (wi.prep && wi.prep.summary) || wi.preprocessing_notes;
     if (notes) box.append(node('div', typeof notes === 'string' ? notes : JSON.stringify(notes), 'wba-notes'));
     return box;
   }
@@ -141,17 +142,17 @@
     opts = opts || {};
     const root = target || node('div');
     root.classList.add('wba');
-    const run = opts.run || null, session = opts.session || null, intake = opts.intake || null;
-    const rid = run && run.run_id, sid = session && session.sessionId, iref = intakeRef(intake);
-    const key = [rid, sid, iref].join('|');
+    const run = opts.run || null, session = opts.session || null, wi = opts.work_item || null;
+    const rid = run && run.run_id, sid = session && session.sessionId, wiref = workItemRef(wi);
+    const key = [rid, sid, wiref].join('|');
     const s = st(key);
 
     const acts = []; // {action, ref, confirm?, input?}
     if (rid && SEND_STATUS.includes(run.status)) acts.push({ action: 'run_send', ref: rid, input: '给 run 发一条消息…' });
     if (rid && STOP_STATUS.includes(run.status)) acts.push({ action: 'run_stop', ref: rid, danger: true });
     if (rid && RETRY_STATUS.includes(run.status)) acts.push({ action: 'run_retry', ref: rid });
-    if (iref && (!run || START_STATUS.includes(run.status)) && (run || !/^(done|closed|declined|new|deferred|needs_info)$/i.test(String(intake.status || ''))))
-      acts.push({ action: 'intake_start', ref: iref, danger: true });
+    if (wiref && (!run || START_STATUS.includes(run.status)) && (run || !/^(done|released|closed|declined|duplicate|cancelled|archived|intake|deferred|needs_info)$/i.test(String(wi.status || ''))))
+      acts.push({ action: 'work_item_start', ref: wiref, danger: true });
     if (sid) acts.push({ action: 'session_open', ref: sid });
     if (sid && session.status === 'idle') acts.push({ action: 'session_send', ref: sid, input: '对这个会话说点什么…' });
 
@@ -174,8 +175,8 @@
         });
         row.append(b);
       }
-      if (intake) {
-        const b = node('button', s.view ? '收起需求' : '查看需求', 'wba-btn' + (s.view ? ' on' : ''));
+      if (wi) {
+        const b = node('button', s.view ? '收起工作项' : '查看工作项', 'wba-btn' + (s.view ? ' on' : ''));
         b.type = 'button';
         b.addEventListener('click', e => { e.stopPropagation(); s.view = !s.view; render(); });
         row.append(b);
@@ -216,7 +217,7 @@
         r.append(node('div', '会话回复', 'wba-rl'), renderMd(s.reply));
         root.append(r);
       }
-      if (s.view && intake) root.append(intakeView(intake));
+      if (s.view && wi) root.append(workItemView(wi));
     }
 
     async function run1(a) {

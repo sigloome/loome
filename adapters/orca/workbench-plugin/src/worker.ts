@@ -133,20 +133,20 @@ export function formatWbStatusBar(data: unknown): {
   const rec = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
   const questions = Array.isArray(rec.questions) ? rec.questions : []
   const sessions = Array.isArray(rec.sessions) ? rec.sessions : []
-  const coveredIntakeRefs = new Set<string>()
+  const coveredWorkItemRefs = new Set<string>()
   const openQuestions = questions.filter((q) => {
     const qr = q && typeof q === 'object' ? (q as Record<string, unknown>) : null
     if (!qr || qr.status !== 'open' || !Array.isArray(qr.choices) || qr.choices.length === 0) {
       return false
     }
     const origin = qr.origin && typeof qr.origin === 'object' ? (qr.origin as Record<string, unknown>) : null
-    if (origin && origin.record_kind === 'intake' && typeof origin.ref === 'string' && origin.ref) {
-      coveredIntakeRefs.add(origin.ref)
+    if (origin && origin.record_kind === 'work_item' && typeof origin.ref === 'string' && origin.ref) {
+      coveredWorkItemRefs.add(origin.ref)
     }
     return true
   }).length
-  const intakeTriage = Array.isArray(rec.intake_triage) ? rec.intake_triage : []
-  const openIntakeTriage = intakeTriage.filter((item) => {
+  const workItemTriage = Array.isArray(rec.work_item_triage) ? rec.work_item_triage : []
+  const openWorkItemTriage = workItemTriage.filter((item) => {
     const ir = item && typeof item === 'object' ? (item as Record<string, unknown>) : null
     if (!ir) return false
     const id = typeof ir.id === 'string' ? ir.id : ''
@@ -154,16 +154,16 @@ export function formatWbStatusBar(data: unknown): {
     const num = typeof ir.number === 'string' ? ir.number : ''
     const fullNum = typeof ir.full_number === 'string' ? ir.full_number : ''
     if (
-      (id && coveredIntakeRefs.has(id)) ||
-      (alias && coveredIntakeRefs.has(alias)) ||
-      (num && coveredIntakeRefs.has(num)) ||
-      (fullNum && coveredIntakeRefs.has(fullNum))
+      (id && coveredWorkItemRefs.has(id)) ||
+      (alias && coveredWorkItemRefs.has(alias)) ||
+      (num && coveredWorkItemRefs.has(num)) ||
+      (fullNum && coveredWorkItemRefs.has(fullNum))
     ) {
       return false
     }
     return true
   }).length
-  const pendingCount = openQuestions + openIntakeTriage
+  const pendingCount = openQuestions + openWorkItemTriage
   const running = sessions.filter((s) => {
     const sr = s && typeof s === 'object' ? (s as Record<string, unknown>) : null
     const st = String(sr?.status || sr?.state || '')

@@ -190,7 +190,7 @@ html.dark .wbq, html.dark .wbq-back, html.dark .wbq-slide {
 }
 .wbq-kind.k-notice { background: var(--q-grey-bg); color: var(--q-ink2); }
 .wbq-kind.k-H4 { background: var(--q-green-bg); color: var(--q-green); }
-.wbq-kind.k-intake { background: var(--q-blue-bg); color: var(--q-blue); }
+.wbq-kind.k-work_item { background: var(--q-blue-bg); color: var(--q-blue); }
 .wbq-what { font-weight: 600; font-size: 13.5px; letter-spacing: -.01em; flex: 1; min-width: 0; word-break: break-word; }
 .wbq-wait { flex: none; font-size: 11px; font-family: var(--q-mono); font-variant-numeric: tabular-nums; color: var(--q-ink3); }
 .wbq-card.notice .wbq-wait { color: var(--q-ink3); }

@@ -117,7 +117,7 @@ main{padding:14px 20px 60px;max-width:1800px;margin:0 auto}
 .gh .rule{flex:1;height:1px;background:var(--line)}
 .gh .path{font-family:var(--mono);font-size:10.5px;color:var(--ink3);max-width:420px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .group.collapsed .grid{display:none}
-.group.inbox .gh h2{color:var(--amber)}
+.group.work-items .gh h2{color:var(--amber)}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:10px;align-items:start}
 .grid.quiet{grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:7px;margin-top:8px}
 .grid:empty{display:none}
@@ -349,7 +349,7 @@ function repoInfo(path, known){
   const p = homeTilde(path); let m;
   if ((m = p.match(/^~\/\.loome\/local\/autopilot\/worktrees\/([^/]+)/))){
     const wt = m[1];
-    const mm = wt.match(/^(.+?)-(?:repro-)?IN-[0-9a-f]{6,}/i);
+    const mm = wt.match(/^(.+?)-(?:repro-)?(?:WI|IN)-[0-9a-f]{6,}/i);
     if (mm) return {repo:mm[1], wt};
     let best = null;
     for (const k of known) if (wt.startsWith(k + "-") && (!best || k.length > best.length)) best = k;
@@ -367,7 +367,7 @@ function knownRepos(paths){
   for (const p of paths){
     const q = homeTilde(p); let m;
     if ((m = q.match(/^~\/code\/([^/]+)/))) s.add(m[1].replace(/-worktrees$/,""));
-    if ((m = q.match(/worktrees\/(.+?)-(?:repro-)?IN-[0-9a-f]{6,}/i))) s.add(m[1]);
+    if ((m = q.match(/worktrees\/(.+?)-(?:repro-)?(?:WI|IN)-[0-9a-f]{6,}/i))) s.add(m[1]);
   }
   return [...s];
 }
@@ -379,8 +379,8 @@ function build(D){
   const runs = []; for (const [st, rs] of Object.entries(L.runs || {})) for (const r of rs || []) runs.push({...r, status: r.status || st});
   const runById = new Map(runs.map(r=>[r.run_id, r]));
   const sessionRun = links.session_run || {};
-  const runIntake = links.run_intake || {};
-  const intakeById = links.intake_by_id || {};
+  const runWorkItem = links.run_work_item || {};
+  const workItemById = links.work_item_by_id || {};
   const hitlByRun = new Map(), orphan = [];
   for (const q of WBQuestions.pending(D)){
     const rid = (q.origin && q.origin.run_id) || (links.hitl_run || {})[q.id];
@@ -391,10 +391,10 @@ function build(D){
   const known = knownRepos(allPaths);
   const agents = [];
 
-  const intakeOf = r => {
-    let v = runIntake[r.run_id];
-    if (typeof v === "string") v = intakeById[v];
-    if (!v && r.intake_ref) v = intakeById[r.intake_ref];
+  const workItemOf = r => {
+    let v = runWorkItem[r.run_id];
+    if (typeof v === "string") v = workItemById[v];
+    if (!v && r.work_item_ref) v = workItemById[r.work_item_ref];
     return v || null;
   };
   const qPrio = q => q.hitl_type === "acceptance_release" ? 0 : q.hitl_type === "triage_decision" ? 1 :
@@ -419,8 +419,8 @@ function build(D){
   for (const r of runs){
     const a = r.session_id ? act[r.session_id] : null;
     const qs = (hitlByRun.get(r.run_id) || []).slice().sort((x,y)=>qPrio(x)-qPrio(y) || ts(y.created_at)-ts(x.created_at));
-    const it = intakeOf(r);
-    const label = it ? (it.number || it.alias) : null;
+    const wi = workItemOf(r);
+    const label = wi ? (wi.number || wi.alias) : null;
     let st = {running:"running",queued:"queued",waiting:"queued",interrupted:"queued",ready:"ready",manual:"idle",done:"done",failed:"failed"}[r.status] || "queued";
     if (qs.length) st = "needs";
     const hostL = HOSTS[r.host] || (a ? "C" : "Q");
@@ -439,7 +439,7 @@ function build(D){
       const rs = (L.admission && L.admission.reasons || []).join("、");
       now1 = {k: r.status === "interrupted" ? "中断" : "排队", text: r.wait_reason ? oneLine(r.wait_reason) : (r.resume_after ? "等待续跑 · " + rel(ts(r.resume_after)) : (rs || "等待空闲名额"))};
     } else if (r.status === "done") now1 = {k:"完成", text: nd ? (nd.tool ? nd.tool + " " : "") + nd.text : "已完成"};
-    const name = it ? it.title : (a && (a.title || oneLine(a.first_prompt).replace(/^#+\s*/,""))) || `${r.task_type || r.kind || "run"} ${r.run_id}`;
+    const name = wi ? wi.title : (a && (a.title || oneLine(a.first_prompt).replace(/^#+\s*/,""))) || `${r.task_type || r.kind || "run"} ${r.run_id}`;
     const fill = s => str(s).replace(/<id>/g, label || r.run_id);
     agents.push({
       key: "run:" + r.run_id, kind: "run", state: st, name: oneLine(name), tag: label, host: hostL,
@@ -448,7 +448,7 @@ function build(D){
       now: now1, todos: a && a.todos, said: a && a.last_assistant_text,
       branch, ahead, stat: git.shortstat ? stat : null,
       questions: qs.map(q=>({...q, title: fill(q.title)})),
-      run: r, act: a, intake: it, git, sessionId: r.session_id,
+      run: r, act: a, work_item: wi, git, sessionId: r.session_id,
       cwd: (a && a.cwd) || r.worktree,
     });
   }
@@ -486,7 +486,7 @@ function build(D){
   for (const q of orphan){
     agents.push({
       key: "hitl:" + q.id, kind: "hitl", state: "needs", name: oneLine(q.title), tag: q.id, host: null,
-      repo: "__inbox", lastAt: ts(q.created_at),
+      repo: "__work_items", lastAt: ts(q.created_at),
       now: {k: HITL_TYPE[q.hitl_type] || q.hitl_type || "问题", text: [q.origin && (q.origin.record_kind || q.origin.kind), q.origin && q.origin.source].filter(Boolean).join(" · ") || "无关联 run"},
       questions: [q], hitl: q,
     });
@@ -497,7 +497,7 @@ function build(D){
 /* ---------- action buttons per agent (WBActions) ---------- */
 function actionsFor(A){
   const ses = A.sessionId && A.host === "C" && A.cwd ? {sessionId: A.sessionId, status: A.session && A.session.status} : null;
-  const box = WBActions.buttons(null, {run: A.run, session: ses, intake: A.intake});
+  const box = WBActions.buttons(null, {run: A.run, session: ses, work_item: A.work_item});
   return box.querySelector("button") ? box : null;
 }
 
@@ -599,7 +599,7 @@ function detail(A){
   const add = (k,v) => { if (v != null && v !== "") kv.push(h("dt",null,k), h("dd",null,String(v))); };
   if (A.run){ const r = A.run;
     add("run", r.run_id); add("状态", r.status); add("宿主", [r.host, r.pool].filter(Boolean).join(" · ")); add("类型", [r.kind, r.task_type].filter(Boolean).join(" · "));
-    if (A.intake) add("需求", [A.intake.number || A.intake.alias, A.intake.title].join(" "));
+    if (A.work_item) add("工作项", [A.work_item.number || A.work_item.alias, A.work_item.title].join(" "));
     add("分支", r.branch); add("工作树", homeTilde(r.worktree)); add("会话", r.session_id); add("尝试", r.attempts || null);
     add("错误", [r.error_code, r.error_detail !== r.error_code ? r.error_detail : null].filter(Boolean).join(": "));
     add("创建", r.created_at && new Date(ts(r.created_at)).toLocaleString("zh-CN")); add("更新", r.updated_at && new Date(ts(r.updated_at)).toLocaleString("zh-CN"));
@@ -641,7 +641,7 @@ function visible(A){
   if (ui.filter.size && !ui.filter.has(A.state)) return false;
   if (ui.hideOld && QUIET.has(A.state) && !ui.filter.size && Date.now() - A.lastAt > 86400000 && !ui.open.has(A.key)) return false;
   if (ui.q){
-    const hay = [A.name, A.tag, A.branch, A.repo, A.run && A.run.run_id, A.sessionId, A.intake && A.intake.alias, A.intake && A.intake.number, A.now && A.now.text].join(" ").toLowerCase();
+    const hay = [A.name, A.tag, A.branch, A.repo, A.run && A.run.run_id, A.sessionId, A.work_item && A.work_item.alias, A.work_item && A.work_item.number, A.now && A.now.text].join(" ").toLowerCase();
     if (!hay.includes(ui.q)) return false;
   }
   return true;
@@ -681,7 +681,7 @@ function render(){
   const gl = [...groups.entries()].map(([k,list])=>{
     list.sort(cmp);
     return {k, list, needs: list.filter(a=>a.state==="needs").length, run: list.filter(a=>a.state==="running").length, last: Math.max(...list.map(a=>a.lastAt))};
-  }).sort((a,b)=> (b.needs>0)-(a.needs>0) || (b.run>0)-(a.run>0) || (a.k==="__inbox")-(b.k==="__inbox") || b.last-a.last);
+  }).sort((a,b)=> (b.needs>0)-(a.needs>0) || (b.run>0)-(a.run>0) || (a.k==="__work_items")-(b.k==="__work_items") || b.last-a.last);
 
   const main = $("main");
   const usedG = new Set();
@@ -718,7 +718,7 @@ function place(container, list){
   while (prev ? prev.nextSibling : container.firstChild){ (prev ? prev.nextSibling : container.firstChild).remove(); }
 }
 function makeGroup(k){
-  const el = h("section",{class:"group" + (k==="__inbox"?" inbox":"") + (ui.collapsed.has(k)?" collapsed":"")});
+  const el = h("section",{class:"group" + (k==="__work_items"?" work-items":"") + (ui.collapsed.has(k)?" collapsed":"")});
   const head = h("div",{class:"gh", onclick:()=>{
     ui.collapsed.has(k) ? ui.collapsed.delete(k) : ui.collapsed.add(k);
     el.classList.toggle("collapsed", ui.collapsed.has(k));
@@ -731,7 +731,7 @@ function makeGroup(k){
 }
 /* ---------- left outline (shared WBOutline) ---------- */
 let OL = null, olCur = null, olRaf = 0;
-const grpName = k => k === "__inbox" ? "待答问题 · 不属于任何 agent" : k;
+const grpName = k => k === "__work_items" ? "待答问题 · 不属于任何 agent" : k;
 function syncOffsets(){
   const nav = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--wbnav-h")) || 0;
   document.documentElement.style.setProperty("--swh", (nav + $("top").offsetHeight) + "px");
@@ -787,7 +787,7 @@ function updateGroupHead(G, g){
   const wts = new Set(g.list.map(a=>a.wt).filter(Boolean)).size;
   const sig = JSON.stringify([g.k, counts, wts, g.list.length]);
   if (sig === G.sig) return; G.sig = sig;
-  const name = g.k === "__inbox" ? "待答问题 · 不属于任何 agent（分拣、通知等）" : g.k;
+  const name = g.k === "__work_items" ? "待答问题 · 不属于任何 agent（分拣、通知等）" : g.k;
   G.head.replaceChildren(
     h("span",{class:"tw"},"▾"), h("h2",null,name), h("span",{class:"gc num"}, String(g.list.length)),
     h("span",{class:"gs"}, STATES.filter(s=>counts[s[0]]).map(s=>h("span",{style:`color:var(--${{needs:"amber",input:"ink2",running:"blue",queued:"grey",ready:"green",failed:"red",idle:"ink3",done:"ink3"}[s[0]]})`, title:s[1]}, s[2], " ", h("b",{class:"num"}, counts[s[0]])))),

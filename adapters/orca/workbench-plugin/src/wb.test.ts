@@ -7,7 +7,7 @@ import { assert, test } from 'orca/testing'
 const WB_FILES = [
   'overview.html',
   'decide.html',
-  'inbox.html',
+  'work-items.html',
   'swarm.html',
   'graph.html',
   'index.html',
@@ -71,7 +71,7 @@ test('src/wb assets, vendor/cytoscape.min.js, and orca-plugin.json entry points 
 
 test('zero external CDN script/link URLs exist in any of the 5 synced workbench HTML pages', async () => {
   const externalAssetRe = /<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["']\s*(?:https?:|\/\/)[^"']+["']/gi
-  for (const page of ['overview.html', 'decide.html', 'inbox.html', 'swarm.html', 'graph.html']) {
+  for (const page of ['overview.html', 'decide.html', 'work-items.html', 'swarm.html', 'graph.html']) {
     const html = await readFile(path.join('src', 'wb', page), 'utf8')
     const matches = html.match(externalAssetRe) || []
     assert.deepEqual(matches, [], `${page} contains external CDN asset reference(s): ${matches.join(', ')}`)
@@ -84,7 +84,7 @@ test('zero external CDN script/link URLs exist in any of the 5 synced workbench 
 })
 
 test('all 5 workbench HTML views load wb-bridge.js, linear.css and support html.dark + narrow breakpoints', async () => {
-  for (const page of ['overview.html', 'decide.html', 'inbox.html', 'swarm.html', 'graph.html']) {
+  for (const page of ['overview.html', 'decide.html', 'work-items.html', 'swarm.html', 'graph.html']) {
     const html = await readFile(path.join('src', 'wb', page), 'utf8')
     assert.ok(html.includes('<script src="wb-bridge.js"></script>'), `${page} missing wb-bridge.js`)
     assert.ok(html.includes('<link rel="stylesheet" href="linear.css">'), `${page} missing linear.css`)
@@ -216,17 +216,17 @@ test('wb-bridge.js sends strict JsonValue payloads and handles GET data.json + P
   assert.deepEqual(origCalls, ['https://example.com/ping'])
 })
 
-test('inbox.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {
-  const html = await readFile(path.join('src', 'wb', 'inbox.html'), 'utf8')
+test('work-items.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {
+  const html = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
   const ruleBody = (selectorRe: RegExp): string => {
     const m = html.match(new RegExp(`(?:^|[\\n}])\\s*${selectorRe.source}\\s*\\{([^}]*)\\}`, 'i'))
-    assert.ok(m, `inbox.html missing CSS rule matching ${selectorRe}`)
+    assert.ok(m, `work-items.html missing CSS rule matching ${selectorRe}`)
     return m[1]
   }
 
   assert.ok(
     !/\.app\s*\{[^}]*grid-template-rows:\s*auto\s+auto\s+1fr/i.test(html),
-    'inbox.html .app must not use grid-template-rows: auto auto 1fr (breaks when .top.wbn-hide is hidden)'
+    'work-items.html .app must not use grid-template-rows: auto auto 1fr (breaks when .top.wbn-hide is hidden)'
   )
 
   const bodyRule = ruleBody(/body/)
@@ -245,9 +245,37 @@ test('inbox.html uses flex-column viewport layout so hidden .top header never le
 
   assert.ok(
     !/\.main,\s*(?:\.app\s*>\s*)?\.decide\s*\{/i.test(html),
-    'inbox.html must exclude .bar from .decide flex-fill rule (use .app > .decide:not(.bar) or #decide)'
+    'work-items.html must exclude .bar from .decide flex-fill rule (use .app > .decide:not(.bar) or #decide)'
   )
   const fillRule = ruleBody(/\.main,\s*(?:\.app\s*>\s*\.decide:not\(\.bar\)|#decide)/)
   assert.match(fillRule, /flex:\s*1\s+1\s+auto\b/i)
   assert.match(fillRule, /min-height:\s*0\b/i)
+})
+
+test('Scheme B unified Work Item UI contracts hold across nav, overview, graph, work-items, questions, actions', async () => {
+  const nav = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  assert.ok(nav.includes("file: 'work-items.html'") && nav.includes("t: '工作项'"))
+  assert.ok(!nav.includes('inbox.html') && !nav.includes('收件箱'))
+
+  const overview = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
+  assert.ok(overview.includes('工作项生命周期漏斗'))
+  assert.ok(overview.includes('全部项目'))
+  assert.ok(overview.includes("project: 'all'"))
+  assert.ok(overview.includes('item.project'))
+  assert.ok(overview.includes('work-items.html'))
+
+  const graph = await readFile(path.join('src', 'wb', 'graph.html'), 'utf8')
+  assert.ok(graph.includes('父工作项') && graph.includes('工作项') && graph.includes('work_items'))
+  assert.ok(graph.includes("group: 'parent'"))
+
+  const wi = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  assert.ok(wi.includes("ui.mode = ['triage', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage'"))
+  assert.ok(wi.includes('待分拣') && wi.includes("wi.status !== 'intake'"))
+
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  assert.ok(qJs.includes("'WORK_ITEM:'") && qJs.includes("'work_item_decide'") && qJs.includes('work_item_triage'))
+  assert.ok(qJs.includes("record_kind === 'work_item'") && qJs.includes('WI-20261127-003'))
+
+  const actions = await readFile(path.join('src', 'wb', 'actions.js'), 'utf8')
+  assert.ok(actions.includes('work_item_start') && actions.includes('opts.work_item'))
 })
