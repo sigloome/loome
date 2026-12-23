@@ -171,6 +171,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--clear-trigger", action="store_true", help="with accept: clear an existing trigger condition")
     s.add_argument("--waiting-on", help="with needs_info: who has to answer")
     s.add_argument("--repro", help="with accept: the reproduction (path to a script or test, plus environment)")
+    s.add_argument("--queue-repro", action="store_true",
+                   help="with accept on an un-reproduced bug: confirm and queue for automatic reproduction before auto-accept")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
     s = _intake_sub("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")

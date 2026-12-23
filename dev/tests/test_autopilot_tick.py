@@ -1670,6 +1670,41 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(one["released"], ["run-1"])
         self.assertIn("300 classes", one["summary"])
 
+    def test_ap_tick_queue_repro_colleague_bug_repro_pending_and_auto_accept(self):
+        """[D-b769cb82] colleague-submitted bug confirmed with --queue-repro enters repro_pending and auto-accepts."""
+        bug = self.add("qr-tick-1", "colleague crash", "chat", "--requester", "bob", "--kind", "bug", "--repo", "svc")
+        hooks = self.hooks()
+        self.assertEqual(hooks["intake_repro_pending"](), [])
+
+        queued = self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
+                         "--priority", "P1", "--auto-start", "--queue-repro")
+        self.assertTrue(queued["queued_for_repro"])
+        pending = hooks["intake_repro_pending"]()
+        self.assertEqual([(i["alias"], i["repos"], i["kind"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
+
+        res = hooks["intake_repro"](pending[0]["id"], {
+            "outcome": "reproduced", "run_id": "run-qr-1", "evidence": "tests/test_colleague.py fails",
+        })
+        self.assertEqual(res["status"], "accepted")
+        item = self.ok("intake", "show", bug["alias"])
+        self.assertEqual((item["status"], item["priority"], item["auto_start"], item["repro"]["by"]),
+                         ("accepted", "P1", True, "autopilot"))
+        self.assertNotIn("rule_match", item)
+        accepted_entry = [h for h in item["history"] if h.get("state") == "accepted"][-1]
+        self.assertEqual(accepted_entry["by"], "alice")
+        self.assertEqual(hooks["intake_repro_pending"](), [])
+
+        # Deferred/needs_info bug with an earlier failed repro_attempt reopens and enters repro_pending again.
+        ni = self.add("qr-tick-2", "deferred colleague bug", "chat", "--requester", "bob", "--kind", "bug",
+                      "--repo", "svc")
+        self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        hooks["intake_repro"](ni["id"], {"outcome": "blocked", "run_id": "run-qr-old", "needs": "sample"})
+        self.assertEqual(hooks["intake_repro_pending"](), [])
+        self.ok("intake", "decide", ni["alias"], "--decision", "accept", "--by", "alice",
+                "--priority", "P0", "--auto-start", "--queue-repro")
+        pending2 = hooks["intake_repro_pending"]()
+        self.assertEqual([(i["alias"], i["released"]) for i in pending2], [(ni["alias"], ["run-qr-old"])])
+
 
 class RunnerPortTests(unittest.TestCase):
     def runner(self):

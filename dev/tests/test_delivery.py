@@ -184,6 +184,86 @@ class IntakeTests(DeliveryTestCase):
                 "--repro", "script.sh", "--by", "alice")
         self.assertEqual(self.ok("intake", "show", other["alias"])["repro"]["evidence"], "script.sh")
 
+    def test_queue_repro_on_owner_accept(self):
+        # 1. Colleague-submitted un-reproduced bug confirmed with --queue-repro
+        bug = self.add("qr1", "export hangs", "chat", "--requester", "bob", "--kind", "bug")
+        self.assertNotIn("rule_match", bug)
+        # Without --queue-repro, accept still fails with gate/needs_repro
+        err = self.fails("intake", "decide", bug["alias"], "--decision", "accept", "--priority", "P1",
+                         "--by", "alice", error="gate")
+        self.assertEqual(err["blocked"], "needs_repro")
+        # --queue-repro with non-accept decision fails with usage
+        self.fails("intake", "decide", bug["alias"], "--decision", "defer", "--reason", "later",
+                   "--by", "alice", "--queue-repro", error="usage")
+
+        queued = self.ok("intake", "decide", bug["alias"], "--decision", "accept", "--by", "alice",
+                         "--priority", "P1", "--auto-start", "--queue-repro", "--reason", "confirmed")
+        self.assertTrue(queued["queued_for_repro"])
+        self.assertEqual(queued["status"], "new")
+        self.assertEqual(queued["rule_match"], {
+            "rule": "owner-confirmed", "by": "alice", "priority": "P1",
+            "auto_start": True, "reason": "confirmed",
+        })
+
+        # apply-rules does NOT wipe an owner-confirmed rule_match
+        self.assertEqual(self.ok("intake", "apply-rules"), [])
+        shown = self.ok("intake", "show", bug["alias"])
+        self.assertEqual(shown["status"], "new")
+        self.assertEqual(shown["rule_match"]["by"], "alice")
+
+        # intake repro with rules loaded (owner-bug does NOT match bob) auto-accepts via owner-confirmed rule_match
+        rep = self.ok("intake", "repro", bug["alias"], "--evidence", "tests/test_export.py fails", "--by", "agent")
+        self.assertEqual(rep["status"], "accepted")
+        item = self.ok("intake", "show", bug["alias"])
+        self.assertEqual((item["priority"], item["auto_start"]), ("P1", True))
+        self.assertNotIn("rule_match", item)
+        accepted_entry = [h for h in item["history"] if h.get("state") == "accepted"][-1]
+        self.assertEqual(accepted_entry["by"], "alice")
+        self.assertEqual(accepted_entry["reason"], "confirmed")
+
+        # --queue-repro on a closed/declined un-reproduced bug fails with state
+        declined = self.add("qr-declined", "old bug", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "wontfix", "--by", "alice")
+        self.fails("intake", "decide", declined["alias"], "--decision", "accept", "--priority", "P0",
+                   "--by", "alice", "--queue-repro", error="state")
+
+        # --queue-repro on a non-bug or already-reproduced bug immediately accepts as normal
+        feat = self.add("qr2", "dark mode", "chat", "--requester", "bob", "--kind", "feature")
+        feat_out = self.ok("intake", "decide", feat["alias"], "--decision", "accept", "--priority", "P2",
+                           "--by", "alice", "--queue-repro")
+        self.assertEqual(feat_out["status"], "accepted")
+        self.assertNotIn("queued_for_repro", feat_out)
+
+        reproed = self.add("qr3", "crash on save", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "repro", reproed["alias"], "--evidence", "repro.sh", "--by", "agent")
+        rep_out = self.ok("intake", "decide", reproed["alias"], "--decision", "accept", "--priority", "P1",
+                          "--by", "alice", "--queue-repro")
+        self.assertEqual(rep_out["status"], "accepted")
+        self.assertNotIn("queued_for_repro", rep_out)
+
+        # needs_info / deferred un-reproduced bug with --queue-repro reopens to new and clears waiting fields
+        ni = self.add("qr4", "slow query", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", ni["alias"], "--decision", "needs_info", "--waiting-on", "bob",
+                "--revisit-at", "2026-12-30", "--by", "alice")
+        ni_q = self.ok("intake", "decide", ni["alias"], "--decision", "accept", "--priority", "P1",
+                       "--auto-start", "--by", "alice", "--queue-repro")
+        self.assertTrue(ni_q["queued_for_repro"])
+        self.assertEqual(ni_q["status"], "new")
+        ni_item = self.ok("intake", "show", ni["alias"])
+        self.assertNotIn("waiting_on", ni_item)
+        self.assertNotIn("revisit_at", ni_item)
+
+        df = self.add("qr5", "flaky job", "chat", "--requester", "bob", "--kind", "bug")
+        self.ok("intake", "decide", df["alias"], "--decision", "defer", "--reason", "later",
+                "--trigger", "after release", "--revisit-at", "2026-12-30", "--by", "alice")
+        df_q = self.ok("intake", "decide", df["alias"], "--decision", "accept", "--priority", "P2",
+                       "--by", "alice", "--queue-repro")
+        self.assertTrue(df_q["queued_for_repro"])
+        self.assertEqual(df_q["status"], "new")
+        df_item = self.ok("intake", "show", df["alias"])
+        self.assertNotIn("trigger", df_item)
+        self.assertNotIn("revisit_at", df_item)
+
     def test_decide_rules(self):
         a = self.add("d1", "one")
         self.fails("intake", "decide", a["alias"], "--decision", "accept", "--by", "alice", error="usage")

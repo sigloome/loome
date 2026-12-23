@@ -275,6 +275,8 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     """
     if not rules or item["status"] != "new":
         return None
+    if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
+        return None
     owner = rules.get("owner")
     for rule in rules.get("rules", []):
         if rule_matches(rule, item, owner):
@@ -1849,6 +1851,9 @@ class Intake:
             raise IntakeError("--revisit-at only goes with --decision defer or needs_info", "usage")
         if a.repro and a.decision != "accept":
             raise IntakeError("--repro only goes with --decision accept (or use `intake repro`)", "usage")
+        queue_repro = bool(getattr(a, "queue_repro", False))
+        if queue_repro and a.decision != "accept":
+            raise IntakeError("--queue-repro only goes with --decision accept", "usage")
         trigger = parse_trigger(getattr(a, "trigger", None))
         clear_trigger = bool(getattr(a, "clear_trigger", False))
         if trigger and a.decision != "defer":
@@ -1863,15 +1868,57 @@ class Intake:
             target = self.data.get(a.duplicate_of)
 
         def fn(item):
+            raw_fixed = getattr(a, "fixed_in", None)
+            if raw_fixed is not None and not str(raw_fixed).strip():
+                raise IntakeError("--fixed-in must be non-empty", "usage")
+            fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
+            if a.decision == "accept" and queue_repro and not a.repro and needs_repro(item):
+                if item["status"] not in ("new", "needs_info", "deferred"):
+                    raise IntakeError(f"{label(ident(item))} is {item['status']}; cannot {a.decision}",
+                                      "state", {"blocked": "state"})
+                ts = now()
+                if item["status"] != "new":
+                    item["status"] = "new"
+                    item.pop("waiting_on", None)
+                    item.pop("revisit_at", None)
+                    item.pop("trigger", None)
+                if clear_trigger:
+                    item.pop("trigger", None)
+                if due is not None:
+                    item["due"] = due
+                if fixed_in:
+                    item["fixed_in"] = fixed_in
+                    item["fixed_in_at"] = ts
+                attempt = item.pop("repro_attempt", None)
+                if isinstance(attempt, dict) and attempt.get("run_id"):
+                    item["repro_released"] = [*(item.get("repro_released") or []), attempt["run_id"]]
+                item["rule_match"] = {
+                    "rule": "owner-confirmed",
+                    "by": a.by,
+                    "priority": a.priority,
+                    "auto_start": bool(a.auto_start),
+                    **({"reason": a.reason} if a.reason else {}),
+                }
+                item["history"].append({
+                    "at": ts,
+                    "by": a.by,
+                    "event": "queued_for_repro",
+                    "priority": a.priority,
+                    "auto_start": bool(a.auto_start),
+                    **({"reason": a.reason} if a.reason else {}),
+                })
+                item["updated_at"] = ts
+                return {
+                    **ident(item),
+                    "status": item["status"],
+                    "queued_for_repro": True,
+                    "rule_match": dict(item["rule_match"]),
+                }
             check_decision(item, a.decision, repro=bool(a.repro), waiting_on=a.waiting_on, target=bool(target))
             if target and target["id"] == item["_id"]:
                 raise IntakeError("an item cannot duplicate itself", "usage")
             if a.repro:
                 item["repro"] = {"evidence": a.repro, "by": a.by, "at": now()}
-            raw_fixed = getattr(a, "fixed_in", None)
-            if raw_fixed is not None and not str(raw_fixed).strip():
-                raise IntakeError("--fixed-in must be non-empty", "usage")
-            fixed_in = str(raw_fixed).strip() if raw_fixed is not None else None
             fields = {"priority": a.priority, "reason": a.reason, "due": due, "revisit_at": revisit,
                       "waiting_on": a.waiting_on, "trigger": trigger,
                       "duplicate_of": target["id"] if target else None}
@@ -2144,6 +2191,12 @@ class Intake:
         rule = None
         if item["status"] == "new":
             pending = item.get("rule_match")
+            if isinstance(pending, dict) and pending.get("by"):
+                item.pop("rule_match", None)
+                transition(item, "accepted", pending["by"], priority=pending["priority"],
+                           auto_start=bool(pending.get("auto_start")),
+                           reason=pending.get("reason") or "owner confirmed; auto-accepted after reproduction")
+                return pending.get("rule") or "owner-confirmed"
             rule = apply_rules(item, self.rules)
             if rule is None and pending and not self.rules:
                 # No rules file given now: apply the match recorded earlier.
