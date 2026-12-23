@@ -215,3 +215,26 @@ test('wb-bridge.js sends strict JsonValue payloads and handles GET data.json + P
   assert.equal(await extRes.text(), 'external')
   assert.deepEqual(origCalls, ['https://example.com/ping'])
 })
+
+test('inbox.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {
+  const html = await readFile(path.join('src', 'wb', 'inbox.html'), 'utf8')
+  assert.ok(
+    !/\.app\s*\{[^}]*grid-template-rows:\s*auto\s+auto\s+1fr/i.test(html),
+    'inbox.html .app must not use grid-template-rows: auto auto 1fr (breaks when .top.wbn-hide is hidden)'
+  )
+  assert.match(
+    html,
+    /body\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;[^}]*overflow:\s*hidden;/i,
+    'inbox.html body must be a flex column with overflow: hidden'
+  )
+  assert.match(
+    html,
+    /\.app\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;\s*flex-direction:\s*column;/i,
+    'inbox.html .app must flex-fill remaining height with min-height: 0'
+  )
+  assert.match(
+    html,
+    /\.main,\s*\.app\s*>\s*\.decide\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/i,
+    'inbox.html .main and .app > .decide must flex-fill .app with min-height: 0'
+  )
+})
