@@ -42,7 +42,7 @@ LOOME_ROOT = HERE.parents[1]
 CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
 BUCKETS = ("work", "telemetry")
 DEFAULT_BUCKET = "work"
-VIEWS = ("triage", "ready", "waiting", "snoozed", "telemetry", "archived", "prep", "decide")
+VIEWS = ("triage", "ready", "waiting", "snoozed", "future", "telemetry", "archived", "prep", "decide")
 TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
 DEFAULT_TYPE = "feature"
 KINDS = TYPES
@@ -1090,6 +1090,80 @@ def auto_declined(item: dict) -> bool:
     return item["status"] == "declined" and item.get("reason_code") == CANNOT_REPRODUCE
 
 
+def _has_nonempty_trigger(item: dict) -> bool:
+    """True when `trigger` or `triggers` carries non-whitespace text."""
+    t = item.get("trigger")
+    if isinstance(t, str) and t.strip():
+        return True
+    if t and not isinstance(t, str):
+        return True
+    ts = item.get("triggers")
+    if isinstance(ts, str) and ts.strip():
+        return True
+    if isinstance(ts, list):
+        return any((isinstance(x, str) and bool(x.strip())) or (bool(x) and not isinstance(x, str)) for x in ts)
+    return bool(ts)
+
+
+def has_pre_release_gate(item: dict, pre_release_links: list[dict] | list[str] | None = None) -> bool:
+    """True when `item` is itself a pre-release gate targeting an open (unreleased) work item.
+
+    When `pre_release_links` is explicitly provided (even `[]`), it is authoritative for open targets
+    so items whose `blocks_release`/`warns_release` targets are all closed/released clear automatically.
+    Distinguishes source pre-release check items from target work items carrying an incoming
+    `pre_release` summary dict (e.g. `{"hard_open": ..., "soft_open": ...}`).
+    """
+    if pre_release_links is not None:
+        return bool(pre_release_links)
+    modes = item.get("pre_release_modes")
+    if isinstance(modes, dict) and bool(modes):
+        return True
+    if item.get("pre_release_mode_source"):
+        return True
+    if item.get("blocks_release") or item.get("warns_release"):
+        return True
+    return False
+
+
+def is_overdue_revisit(item: dict, now_iso: str | None = None) -> bool:
+    """True when a deferred/needs_info item's revisit_at timestamp has passed."""
+    rev_at = item.get("revisit_at")
+    if not rev_at or item.get("status") not in ("deferred", "needs_info"):
+        return False
+    cur = now_iso or now()
+    return _iso_epoch(rev_at, float("inf")) <= _iso_epoch(cur, float("-inf"))
+
+
+def gating_reasons(
+    item: dict,
+    blockers: list[dict] | None = None,
+    pre_release_links: list[dict] | list[str] | None = None,
+    *,
+    now_iso: str | None = None,
+) -> list[str]:
+    """Return ordered list of active gating reasons keeping `item` out of immediate triage/start.
+
+    Reasons:
+    - `pre_release`: outgoing `blocks_release`/`warns_release` link to an open target (even with no text trigger)
+    - `blocked`: unresolved `depends_on` blocker(s)
+    - `trigger`: non-empty `trigger` or `triggers` condition
+    - `revisit`: non-empty `revisit_at` still in the future (not overdue)
+    """
+    reasons: list[str] = []
+    if has_pre_release_gate(item, pre_release_links):
+        reasons.append("pre_release")
+    if blockers or item.get("blocked_by"):
+        reasons.append("blocked")
+    if _has_nonempty_trigger(item):
+        reasons.append("trigger")
+    rev_at = item.get("revisit_at")
+    if rev_at:
+        cur = now_iso or now()
+        if _iso_epoch(rev_at, float("inf")) > _iso_epoch(cur, float("-inf")):
+            reasons.append("revisit")
+    return reasons
+
+
 def brief(item: dict) -> dict:
     out = {
         **ident(item),
@@ -1100,7 +1174,8 @@ def brief(item: dict) -> dict:
     }
     for key in ("parent", "project", "phase", "priority", "auto_start", "source", "ref", "title",
                 "requester", "assignee", "received_at", "updated_at", "due", "revisit_at",
-                "waiting_on", "trigger", "blocked_by", "repos", "rule_match", "done_at",
+                "waiting_on", "trigger", "triggers", "blocked_by", "blocks_release", "warns_release",
+                "repos", "rule_match", "done_at",
                 "result", "fixed_in", "archived_at", "archived_reason", "reason_code"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
@@ -1136,6 +1211,12 @@ def brief(item: dict) -> dict:
     if (item["status"] in ("deferred", "needs_info") and item.get("revisit_at")
             and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now(), float("-inf"))):
         out["overdue"] = True
+    reasons = item.get("_gating_reasons")
+    if reasons is None:
+        reasons = gating_reasons(item)
+    out["gated"] = bool(reasons)
+    if reasons:
+        out["gating_reasons"] = list(reasons)
     return out
 
 
@@ -1398,16 +1479,22 @@ def parse_trigger(value: str | None) -> str | None:
     return cleaned
 
 
-def is_ready(item: dict, blockers: list[dict]) -> bool:
+def is_ready(
+    item: dict,
+    blockers: list[dict],
+    pre_release_links: list[dict] | list[str] | None = None,
+    *,
+    now_iso: str | None = None,
+) -> bool:
     if item["status"] != "ready":
         return False
-    if item.get("trigger"):
+    if gating_reasons(item, blockers, pre_release_links, now_iso=now_iso):
         return False
     if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
         return False
     if open_questions(item):
         return False
-    return not blockers
+    return True
 
 
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；：！？）】》」』、]+")
@@ -1724,6 +1811,44 @@ class WorkItems:
                     unresolved.append(b)
             blockers[item["_id"]] = unresolved
         return blockers
+
+    def _is_open_pre_release_target(self, rec: dict | None) -> bool:
+        """True when a `blocks_release`/`warns_release` target work_item is still open (not closed/released)."""
+        if not rec or "error" in rec:
+            return False
+        if rec.get("kind") != "work_item":
+            return True
+        st = (rec.get("data") or {}).get("status") or "intake"
+        st = LEGACY_STATE.get(st, st)
+        return st not in CLOSED_PRE_RELEASE_STATES
+
+    def _pre_release_links_from(self, rec_map: dict[str, dict], items: list[dict]) -> dict[str, dict[str, list[str]]]:
+        """Extract active outgoing `blocks_release` and `warns_release` open target IDs per item from `rec_map`."""
+        dst_ids = list(dict.fromkeys(
+            e["dst"]
+            for item in items
+            for e in rec_map.get(item["_id"], {}).get("links", {}).get("out", [])
+            if e.get("rel") in PRE_RELEASE_RELS and e.get("dst")
+        ))
+        targets = self._fetch_map(dst_ids) if dst_ids else {}
+        out: dict[str, dict[str, list[str]]] = {}
+        for item in items:
+            rec = rec_map.get(item["_id"], {})
+            blocks, warns = [], []
+            for e in rec.get("links", {}).get("out", []):
+                rel = e.get("rel")
+                dst = e.get("dst")
+                if not dst or rel not in PRE_RELEASE_RELS:
+                    continue
+                if not self._is_open_pre_release_target(targets.get(dst)):
+                    continue
+                if rel == "blocks_release" and dst not in blocks:
+                    blocks.append(dst)
+                elif rel == "warns_release" and dst not in warns:
+                    warns.append(dst)
+            if blocks or warns:
+                out[item["_id"]] = {"blocks_release": blocks, "warns_release": warns}
+        return out
 
     def _enrich_links(self, items: list[dict]) -> tuple[dict[str, dict], dict[str, list[dict]]]:
         """Batch-load link graphs and compute unresolved `blocked_by` lists for `items`."""
@@ -2118,12 +2243,15 @@ class WorkItems:
              repro_cannot: Callable[[dict], str | None] | None = None,
              pre_release: str | None = None, all_work: bool = False,
              parent: str | None = None, visibility: str | None = None,
-             types: list[str] | None = None) -> list[dict]:
+             types: list[str] | None = None, include_future: bool = False) -> list[dict]:
         """`open_hitl` maps the id of each open HITL item about a work_item to its `hitl_key`.
 
         `repro_cannot` says why the autopilot cannot reproduce a bug (None: it can). With it, the decide view
         leaves out the bugs still waiting for their reproduction and puts them in `self.held`.
-        `pre_release` filters to items linked to that work_item via `blocks_release` or `warns_release`."""
+        `pre_release` filters to items linked to that work_item via `blocks_release` or `warns_release`.
+        By default (`view is None` without explicit status/pre_release/parent/reason_code/`include_future`),
+        deferred/conditional/pre-release gated items are isolated into `--view future` / `--view snoozed`
+        (D-ca425b67 / D-ef6c5ebd)."""
         self.held = []
         if view is not None and view not in VIEWS:
             raise WorkItemError(f"unknown view {view!r}; expected: {', '.join(VIEWS)}", "usage")
@@ -2152,7 +2280,7 @@ class WorkItems:
         elif view == "waiting":
             eff_bucket = bucket or DEFAULT_BUCKET
             states = statuses or ["needs_info"]
-        elif view == "snoozed":
+        elif view in ("snoozed", "future"):
             eff_bucket = bucket or DEFAULT_BUCKET
             states = statuses or list(OPEN_STATES)
         elif view == "telemetry":
@@ -2204,8 +2332,21 @@ class WorkItems:
                  or (parent_id == "none" and not i.get("parent"))
                  or i.get("parent") == parent_id)
         ]
-        _, blockers = self._enrich_links(items)
+        rec_map, blockers = self._enrich_links(items)
+        pre_out_map = self._pre_release_links_from(rec_map, items)
         now_iso = now()
+        is_tel_source = bool(sources_filter) and all(s == "telemetry" for s in sources_filter)
+        isolate_default = (
+            view is None
+            and not include_future
+            and not statuses
+            and pre_map is None
+            and parent_id is None
+            and not reason_code
+            and not ready
+            and bucket in (None, DEFAULT_BUCKET)
+            and not is_tel_source
+        )
         out = []
         order_fn = (
             (lambda it: (0 if pre_map[it["_id"]]["open"] else 1,
@@ -2215,24 +2356,25 @@ class WorkItems:
         )
         for item in sorted(items, key=order_fn):
             b = blockers.get(item["_id"], [])
-            if effective_ready and not is_ready(item, b):
+            pre_out = pre_out_map.get(item["_id"]) or {}
+            pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+            reasons = gating_reasons(item, b, pre_links, now_iso=now_iso)
+            is_overdue = is_overdue_revisit(item, now_iso)
+            if effective_ready and not is_ready(item, b, pre_links, now_iso=now_iso):
                 continue
-            is_overdue = bool(
-                item["status"] in ("deferred", "needs_info")
-                and item.get("revisit_at")
-                and _iso_epoch(item["revisit_at"], float("inf")) <= _iso_epoch(now_iso, float("-inf"))
-            )
             if view == "triage":
                 if item["status"] in ("deferred", "needs_info") and not is_overdue:
                     continue
-                if item.get("trigger") or b:
+                if reasons:
                     continue
             elif view == "prep":
-                if item.get("trigger") or b or item.get("status") not in PREP_STATES:
+                if reasons or item.get("status") not in PREP_STATES:
                     continue
                 if (not all_work and not (owner_related(item, owner) or open_questions(item))) or prep_state(item) == "fresh":
                     continue
             elif view == "decide":
+                if reasons:
+                    continue
                 if prep_state(item) != "fresh":
                     continue
                 if item["status"] == "ready":  # only while it waits for answers, whoever asked for it:
@@ -2241,14 +2383,32 @@ class WorkItems:
                 elif not owner_related(item, owner) or decided_after_prep(item):
                     continue
             elif view == "snoozed":
+                non_revisit_gated = [r for r in reasons if r != "revisit"]
                 is_snoozed = (
                     (item["status"] == "deferred" and not is_overdue)
-                    or bool(item.get("trigger"))
-                    or bool(b)
+                    or bool(non_revisit_gated)
+                    or (item["status"] in ("intake", "ready") and "revisit" in reasons)
                 )
                 if not is_snoozed:
                     continue
-            view_item = dict(item, blocked_by=b) if b else item
+            elif view == "future":
+                is_future = (
+                    (item["status"] in ("deferred", "needs_info") and not is_overdue)
+                    or bool(reasons)
+                )
+                if not is_future:
+                    continue
+            elif isolate_default:
+                if (item["status"] in ("deferred", "needs_info") and not is_overdue) or bool(reasons):
+                    continue
+            view_item = dict(item)
+            if b:
+                view_item["blocked_by"] = b
+            if pre_out.get("blocks_release"):
+                view_item["blocks_release"] = pre_out["blocks_release"]
+            if pre_out.get("warns_release"):
+                view_item["warns_release"] = pre_out["warns_release"]
+            view_item["_gating_reasons"] = reasons
             row = brief(view_item)
             if pre_map is not None:
                 pe = pre_map[item["_id"]]
@@ -2280,15 +2440,16 @@ class WorkItems:
         return out
 
     def prep_eligible(self, ref: str) -> bool:
-        """True when `ref` is an unprepped/stale `work` item in PREP_STATES with no trigger/blockers."""
+        """True when `ref` is an unprepped/stale `work` item in PREP_STATES with no gating conditions."""
         item, _ = self.load(ref)
         if ((item.get("bucket") or DEFAULT_BUCKET) != DEFAULT_BUCKET
                 or item.get("status") not in PREP_STATES
-                or item.get("trigger")
                 or prep_state(item) == "fresh"):
             return False
-        _, blockers = self._enrich_links([item])
-        return not blockers.get(item["_id"])
+        rec_map, blockers = self._enrich_links([item])
+        pre_out = self._pre_release_links_from(rec_map, [item]).get(item["_id"]) or {}
+        pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+        return not gating_reasons(item, blockers.get(item["_id"]), pre_links)
 
     def prep_pending(self) -> list[dict]:
         """All `work` items awaiting automatic preprocessing regardless of requester/assignee."""
@@ -2358,10 +2519,14 @@ class WorkItems:
             and (not repos or any(r in i.get("repos", []) for r in repos))
         ]
         rec_map, blockers = self._enrich_links(items)
+        pre_out_map = self._pre_release_links_from(rec_map, items)
+        now_iso = now()
         for item in sorted(items, key=sort_key):
-            if not is_ready(item, blockers.get(item["_id"], [])):
+            pre_out = pre_out_map.get(item["_id"]) or {}
+            pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+            if not is_ready(item, blockers.get(item["_id"], []), pre_links, now_iso=now_iso):
                 continue
-            out = brief(item)
+            out = brief(dict(item, _gating_reasons=[]))
             out["mode"] = "immediate" if item.get("priority") in IMMEDIATE_PRIORITIES else "when_idle"
             if item.get("repos"):
                 out["repos"] = item["repos"]
@@ -2405,8 +2570,19 @@ class WorkItems:
         b = self._blockers_from({item["_id"]: rec}, [item], dep_targets).get(item["_id"], [])
         if b:
             res["blocked_by"] = b
+        open_pre_links = [
+            e["dst"] for e in out_edges
+            if e.get("rel") in PRE_RELEASE_RELS and self._is_open_pre_release_target(related.get(e.get("dst")))
+        ]
+        now_iso = now()
+        reasons = gating_reasons(item, b, open_pre_links, now_iso=now_iso)
+        if is_overdue_revisit(item, now_iso):
+            res["overdue"] = True
+        res["gated"] = bool(reasons)
+        if reasons:
+            res["gating_reasons"] = reasons
         if item["status"] == "ready":
-            res["ready"] = is_ready(item, b)
+            res["ready"] = is_ready(item, b, open_pre_links, now_iso=now_iso)
         return res
 
     def decide(self, a) -> dict:

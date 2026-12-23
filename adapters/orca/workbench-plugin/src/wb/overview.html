@@ -668,6 +668,14 @@
     accepted_unmerged: { text: '已接受待合码', cls: 'info' },
     stalled: { text: '已卡住', cls: 'bad' },
   };
+  const FUTURE_WHY_TAGS = {
+    pre_release: { text: '发版前门控', cls: 'violet' },
+    blocked: { text: '依赖阻塞', cls: 'warn' },
+    trigger: { text: '条件触发', cls: 'violet' },
+    revisit: { text: '到期回访', cls: 'info' },
+    deferred: { text: '已推迟', cls: '' },
+    needs_info: { text: '待补充', cls: '' },
+  };
 
   const qs = location.search;
   const fallbackNav = document.getElementById('nav');
@@ -1101,7 +1109,7 @@
           if (it.bucket && Object.hasOwn(b, it.bucket)) b[it.bucket]++;
           if (it.stage && Object.hasOwn(fn, it.stage)) fn[it.stage]++;
           if (it.bucket === 'future') {
-            if (it.future_why === 'trigger' || it.future_why === 'revisit') fs.gated++;
+            if (it.future_why === 'pre_release' || it.future_why === 'blocked' || it.future_why === 'trigger' || it.future_why === 'revisit') fs.gated++;
             else fs.deferred++;
           }
           if (it.bucket === 'todo') {
@@ -1300,7 +1308,7 @@
       {
         key: 'future', label: '未来/挂起', val: bk.future,
         delta: 'Deferred ' + (futureSplit.deferred || 0) + ' · 条件触发 ' + (futureSplit.gated || 0),
-        foot: '含 revisit_at / trigger / 依赖门控',
+        foot: '含 revisit_at / trigger / 依赖 / 发版前门控',
         dot: 'future', stage: 'future',
       },
       {
@@ -1454,6 +1462,9 @@
           if (meta) row.append(el('span', 'tag ' + meta.cls, meta.text));
         } else if (itemSt === 'accepted') {
           row.append(item.auto ? el('span', 'tag accent', 'AI 排队') : el('span', 'tag', '手动开工'));
+        } else if (itemSt === 'future' && item.future_why) {
+          const fm = FUTURE_WHY_TAGS[item.future_why];
+          if (fm) row.append(el('span', 'tag' + (fm.cls ? ' ' + fm.cls : ''), fm.text));
         }
         for (const lbl of itemLabels(item).slice(0, 2)) {
           row.append(el('span', 'tag', lbl));

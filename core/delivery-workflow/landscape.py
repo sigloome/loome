@@ -179,7 +179,8 @@ def _work_item_brief(item: dict) -> dict:
 
 
 def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
-    items = work_items.WorkItems(db, project, None).all()
+    q = work_items.WorkItems(db, project, None)
+    items = q.all()
     counts: dict[str, int] = {}
     for item in items:
         counts[item["status"]] = counts.get(item["status"], 0) + 1
@@ -194,8 +195,8 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
         if full or per_state[item["status"]] <= WORK_ITEMS_PER_STATE or bool(keys & keep_refs):
             shown.append(item)
     shown_ids = {i["_id"] for i in shown}
-    referenced = [
-        _work_item_brief(i) for i in items
+    referenced_raw = [
+        i for i in items
         if i["_id"] not in shown_ids
         and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
                    (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
@@ -207,9 +208,29 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
     ]
     pre_fn = getattr(work_items, "collect_pre_release_for_work_items", None)
     pre_by_wi = pre_fn(db, open_recs) if (open_recs and callable(pre_fn)) else {}
+    enrich_pool = [*shown, *referenced_raw]
+    rec_map, blockers = q._enrich_links(enrich_pool)
+    pre_out_map = q._pre_release_links_from(rec_map, enrich_pool)
+    now_iso = work_items.now()
+
+    def _enriched_brief(i: dict) -> dict:
+        b = blockers.get(i["_id"], [])
+        pre_out = pre_out_map.get(i["_id"]) or {}
+        pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+        view_item = dict(i)
+        if b:
+            view_item["blocked_by"] = b
+        if pre_out.get("blocks_release"):
+            view_item["blocks_release"] = pre_out["blocks_release"]
+        if pre_out.get("warns_release"):
+            view_item["warns_release"] = pre_out["warns_release"]
+        view_item["_gating_reasons"] = work_items.gating_reasons(i, b, pre_links, now_iso=now_iso)
+        return _work_item_brief(view_item)
+
+    referenced = [_enriched_brief(i) for i in referenced_raw]
     open_briefs = []
     for i in shown:
-        row = _work_item_brief(i)
+        row = _enriched_brief(i)
         pre = pre_by_wi.get(i.get("_id"))
         if pre and (pre["open_hard"] or pre["open_soft"]):
             row["pre_release"] = {

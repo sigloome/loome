@@ -141,7 +141,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"),
                    help="queue bucket (default: work unless --view or --source telemetry)")
     s.add_argument("--view", choices=work_items.VIEWS,
-                   help="curated view: triage, ready, waiting, snoozed, telemetry, archived, prep, decide")
+                   help="curated view: triage, ready, waiting, snoozed, future, telemetry, archived, prep, decide")
+    s.add_argument("--include-future", action="store_true",
+                   help="include deferred, waiting, conditional (trigger/revisit_at/blocked_by) and pre-release gated items in the default list")
     s.add_argument("--source", action="append", help="only items from this source (repeatable)")
     s.add_argument("--assignee", action="append", help="only items assigned to this username (repeatable)")
     s.add_argument("--repo", action="append", help="only items touching this repo (repeatable)")
@@ -2293,6 +2295,7 @@ def run(a):
             parent=getattr(a, "parent", None),
             visibility=getattr(a, "visibility", None),
             types=getattr(a, "type", None),
+            include_future=getattr(a, "include_future", False),
         )
         if q.held:
             warnings.append(f"{len(q.held)} bug(s) left out until the autopilot has tried to reproduce them: "
@@ -2704,7 +2707,7 @@ def autopilot_hooks(a) -> dict:
         pending = q.prep_pending()
         if not pending:
             return []
-        open_rows = q.list(None, None)
+        open_rows = q.list(None, None, include_future=True)
         all_wis = q.data.q(kind="work_item", text=None)
         recent_work_items = []
         for rec in all_wis:

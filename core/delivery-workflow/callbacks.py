@@ -963,10 +963,14 @@ def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
             loaded.append(item)
     if not loaded:
         return []
-    _, blockers = q._enrich_links(loaded)
+    rec_map, blockers = q._enrich_links(loaded)
+    pre_out_map = q._pre_release_links_from(rec_map, loaded)
+    now_iso = work_items_mod.now()
     unblocked = []
     for item in loaded:
-        if work_items_mod.is_ready(item, blockers.get(item["_id"], [])):
+        pre_out = pre_out_map.get(item["_id"]) or {}
+        pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+        if work_items_mod.is_ready(item, blockers.get(item["_id"], []), pre_links, now_iso=now_iso):
             unblocked.append({**item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"], "title": item.get("title")})
     return unblocked
 

@@ -1558,6 +1558,111 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertIn("blocks_release", user_text)
         self.assertIn("warns_release", user_text)
 
+    def test_conditional_and_pure_pre_release_isolation_across_cli_views(self):
+        """[D-ca425b67 / D-ef6c5ebd / WI-be931d7d] Isolate trigger/triggers/revisit_at/blocked_by and pure pre_release
+        (without text trigger) from default list, --view triage, --view decide, --view prep, and --ready."""
+        it = self.make_iteration("1.1.2")
+        plain = self.add("iso-plain", "Plain actionable triage item", "manual")
+        # Pure hard & soft pre-release items WITHOUT any text --trigger
+        pure_hard = self.add("iso-hard", "Pure hard pre-release gate", "manual",
+                             "--priority", "P1", "--blocks-release", "1.1.2")
+        pure_soft = self.add("iso-soft", "Pure soft pre-release gate", "manual",
+                             "--priority", "P2", "--warns-release", "1.1.2")
+        # Text trigger on intake
+        triggered = self.add("iso-trig", "Triggered item", "manual", "--trigger", "after deploy")
+        # Dependency blocked item
+        blocked = self.add("iso-blk", "Blocked by open epic", "manual", "--depends-on", it["alias"])
+        # Deferred (future) vs overdue deferred
+        deferred = self.add("iso-def", "Deferred future", "manual")
+        self.ok("work-item", "decide", deferred["alias"], "--decision", "defer", "--by", "alice",
+                "--reason", "later", "--revisit-at", "2099-01-01")
+        overdue = self.add("iso-due", "Overdue deferred", "manual")
+        self.ok("work-item", "decide", overdue["alias"], "--decision", "defer", "--by", "alice",
+                "--reason", "revisit now", "--revisit-at", "2020-01-01")
+
+        # 1. Default `work-item list` excludes all gated/deferred items; keeps plain, it (ready), and overdue.
+        default_ids = {r["id"] for r in self.ok("work-item", "list")}
+        self.assertTrue({plain["id"], it["id"], overdue["id"]}.issubset(default_ids))
+        for hidden in (pure_hard, pure_soft, triggered, blocked, deferred):
+            self.assertNotIn(hidden["id"], default_ids, f"default list leaked {hidden['alias']}")
+
+        # 2. `--include-future` returns all open items and marks gated ones with gated + gating_reasons.
+        all_open = {r["id"]: r for r in self.ok("work-item", "list", "--include-future")}
+        for item in (plain, pure_hard, pure_soft, triggered, blocked, deferred, overdue):
+            self.assertIn(item["id"], all_open)
+        self.assertTrue(all_open[pure_hard["id"]].get("gated"))
+        self.assertIn("pre_release", all_open[pure_hard["id"]].get("gating_reasons", []))
+        self.assertTrue(all_open[pure_soft["id"]].get("gated"))
+        self.assertIn("pre_release", all_open[pure_soft["id"]].get("gating_reasons", []))
+        self.assertIs(all_open[plain["id"]].get("gated"), False)
+
+        # `--bucket work` keeps default isolation identical to omitted `--bucket`.
+        bucket_work_ids = {r["id"] for r in self.ok("work-item", "list", "--bucket", "work")}
+        self.assertEqual(bucket_work_ids, default_ids)
+
+        # 3. `--view triage` includes ONLY plain + overdue; excludes pure pre_release, triggered, blocked, deferred.
+        triage_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertEqual(triage_ids, {plain["id"], overdue["id"]})
+
+        # 4. `--view future` and `--view snoozed` capture pure pre_release + triggered + blocked + deferred.
+        future_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "future")}
+        snoozed_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "snoozed")}
+        for gated_item in (pure_hard, pure_soft, triggered, blocked, deferred):
+            self.assertIn(gated_item["id"], future_ids)
+            self.assertIn(gated_item["id"], snoozed_ids)
+        self.assertNotIn(plain["id"], future_ids)
+        self.assertNotIn(overdue["id"], future_ids)
+
+        # 5. `--view prep` excludes pure pre_release, triggered, blocked; keeps plain.
+        prep_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "prep")}
+        self.assertIn(plain["id"], prep_ids)
+        for hidden in (pure_hard, pure_soft, triggered, blocked):
+            self.assertNotIn(hidden["id"], prep_ids)
+
+        # 6. `--view decide` excludes items that later receive a pure pre_release link even if freshly prepped.
+        prep_file = self.tmp / "prep_plain.json"
+        write_json(prep_file, {"type": "digest_only", "summary": "ready for decision",
+                               "digest": {"decision": "accept", "priority": "P2"}})
+        self.ok("work-item", "prep-record", plain["alias"], "--data", f"@{prep_file}", "--by", "agent")
+        self.assertIn(plain["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "decide")})
+        self.ok("work-item", "link", plain["alias"], "warns_release", "1.1.2")
+        self.assertNotIn(plain["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "decide")})
+        self.assertIn(plain["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "future")})
+
+        # 7. `--source manual` still isolates gated/deferred items; `--ready`, `next`, and `show` exclude link-only pre_release.
+        src_ids = {r["id"] for r in self.ok("work-item", "list", "--source", "manual")}
+        for hidden in (pure_hard, pure_soft, triggered, blocked, deferred, plain):
+            self.assertNotIn(hidden["id"], src_ids)
+        self.assertIn(overdue["id"], src_ids)
+
+        ready_pre = self.add("iso-rpre", "Ready auto-start with pure pre_release", "manual")
+        self.ok("work-item", "decide", ready_pre["alias"], "--decision", "accept",
+                "--priority", "P0", "--auto-start", "--by", "alice")
+        self.data_cli("link", ready_pre["id"], "warns_release", it["id"])  # link-only, no pre_release_modes
+        self.assertNotIn(ready_pre["id"], {r["id"] for r in self.ok("work-item", "list", "--ready")})
+        self.assertIsNone(self.ok("work-item", "next"))
+        shown_rp = self.ok("work-item", "show", ready_pre["alias"])
+        self.assertIs(shown_rp["ready"], False)
+        self.assertIs(shown_rp["gated"], True)
+        self.assertIn("pre_release", shown_rp["gating_reasons"])
+
+        # 8. Closing the pre-release target (`done`) automatically clears the pre_release gate on leftover reminders!
+        self.ok("work-item", "complete", it["alias"], "--by", "alice", "--result", "released 1.1.2")
+        shown_after = self.ok("work-item", "show", ready_pre["alias"])
+        self.assertIs(shown_after["ready"], True)
+        self.assertIs(shown_after["gated"], False)
+        self.assertEqual(self.ok("work-item", "next")["id"], ready_pre["id"])
+        self.assertIn(plain["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "triage")})
+        # landscape snapshot / brief() must emit explicit gated=False even when pre_release_mode_source remains.
+        all_after = {r["id"]: r for r in self.ok("work-item", "list", "--include-future")}
+        self.assertIs(all_after[pure_hard["id"]].get("gated"), False)
+        self.assertEqual(all_after[pure_hard["id"]].get("pre_release_mode_source"), "explicit")
+        self.env["LOOME_STATE_ROOT"] = str(self.tmp / "state")
+        land = self.ok("status", "--full")
+        land_by_id = {r["id"]: r for r in land["work_items"]["open"]}
+        self.assertIs(land_by_id[pure_hard["id"]].get("gated"), False)
+        self.assertEqual(land_by_id[pure_hard["id"]].get("pre_release_mode_source"), "explicit")
+
     def test_add_auto_mode_classification_and_confirmation(self):
         """[IN-4ad0a35f] --pre-release auto classifies structurally, emits pre_release_confirm + warning, and confirms via link."""
         it = self.make_iteration("1.1.2")

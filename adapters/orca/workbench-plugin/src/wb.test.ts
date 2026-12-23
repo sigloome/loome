@@ -269,8 +269,8 @@ test('Scheme B unified Work Item UI contracts hold across nav, overview, graph, 
   assert.ok(graph.includes("group: 'parent'"))
 
   const wi = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
-  assert.ok(wi.includes("ui.mode = ['triage', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage'"))
-  assert.ok(wi.includes('待分拣') && wi.includes("wi.status !== 'intake'"))
+  assert.ok(wi.includes("ui.mode = ['triage', 'future', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage'"))
+  assert.ok(wi.includes('待分拣') && wi.includes('未来/挂起') && wi.includes('!isWorkItemTriage(wi)'))
 
   const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
   assert.ok(qJs.includes("'WORK_ITEM:'") && qJs.includes("'work_item_decide'") && qJs.includes('work_item_triage'))
@@ -536,4 +536,71 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
     assert.equal(stopped, true, `${key} retry must call stopPropagation()`)
     assert.equal(upd.hidden, true, `${key} retry must hide .wbn-upd once recovered`)
   }
+})
+
+test('work-items.html isolates conditional, deferred, and pure pre_release items out of 待分拣 into 未来/挂起', async () => {
+  const html = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const ovHtml = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
+  assert.ok(html.includes('FUTURE_WHY_ZH') && html.includes('发版前门控'), 'work-items.html must label pre_release future items')
+  assert.ok(ovHtml.includes('FUTURE_WHY_TAGS') && ovHtml.includes('发版前门控'), 'overview.html must label pre_release future items')
+
+  const start = html.indexOf('const WI_STATUS_ZH')
+  const end = html.lastIndexOf('/* ---------- toolbar ---------- */')
+  assert.ok(start > 0 && end > start, 'unable to extract work-items.html classification helpers')
+  const helperBlock = html.slice(html.indexOf('const CLOSED_OR_ACTIVE_WI'), html.indexOf('const STUCK'))
+    + '\n'
+    + html.slice(html.indexOf('function ts(v)'), html.indexOf('function rel(t)'))
+    + '\n'
+    + html.slice(html.indexOf('function wiGatingReasons(wi)'), end)
+
+  const ctx: Record<string, unknown> = { Date, Set, Array, Object, Boolean }
+  vm.runInNewContext(helperBlock, ctx)
+  const isTriage = ctx.isWorkItemTriage as (wi: Record<string, unknown>) => boolean
+  const isFuture = ctx.isWorkItemFuture as (wi: Record<string, unknown>) => boolean
+  const reason = ctx.wiFutureReason as (wi: Record<string, unknown>) => string
+
+  // Plain actionable intake -> triage, not future
+  const plain = { id: 'wi-1', status: 'intake' }
+  assert.equal(isTriage(plain), true)
+  assert.equal(isFuture(plain), false)
+
+  // Pure pre_release (blocks_release / warns_release / pre_release_modes) WITHOUT text trigger -> future, NOT triage
+  for (const wi of [
+    { id: 'wi-p1', status: 'intake', blocks_release: ['wi-rel'] },
+    { id: 'wi-p2', status: 'intake', warns_release: ['wi-rel'] },
+    { id: 'wi-p3', status: 'intake', pre_release_modes: { 'wi-rel': { source: 'explicit', confirmed: true } } },
+    { id: 'wi-p4', status: 'ready', pre_release_mode_source: 'auto' }
+  ]) {
+    assert.equal(isTriage(wi), false, `pre_release ${wi.id} must not be in triage`)
+    assert.equal(isFuture(wi), true, `pre_release ${wi.id} must be in future`)
+    assert.equal(reason(wi), 'pre_release')
+  }
+
+  // Trigger / triggers / blocked_by / future revisit_at -> future, NOT triage
+  for (const [wi, expReason] of [
+    [{ id: 'wi-t1', status: 'intake', trigger: 'after release' }, 'trigger'],
+    [{ id: 'wi-t2', status: 'intake', triggers: ['after merge'] }, 'trigger'],
+    [{ id: 'wi-b1', status: 'intake', blocked_by: [{ id: 'wi-dep' }] }, 'blocked'],
+    [{ id: 'wi-r1', status: 'intake', revisit_at: '2099-01-01T10:00:00Z' }, 'revisit'],
+    [{ id: 'wi-d1', status: 'deferred' }, 'deferred']
+  ] as Array<[Record<string, unknown>, string]>) {
+    assert.equal(isTriage(wi), false, `${wi.id} must not be in triage`)
+    assert.equal(isFuture(wi), true, `${wi.id} must be in future`)
+    assert.equal(reason(wi), expReason)
+  }
+
+  // Overdue deferred -> surfaces in triage, NOT future
+  const overdue = { id: 'wi-ov', status: 'deferred', revisit_at: '2020-01-01T00:00:00Z', overdue: true }
+  assert.equal(isTriage(overdue), true)
+  assert.equal(isFuture(overdue), false)
+
+  // Target work item with incoming pre_release summary dict stays in triage if status === 'intake'
+  const target = { id: 'wi-tgt', status: 'intake', pre_release: { hard_open: 2, soft_open: 0 } }
+  assert.equal(isTriage(target), true)
+  assert.equal(isFuture(target), false)
+
+  // Cleared pre-release item (target closed -> backend emits gated: false even if pre_release_mode_source remains) -> triage, NOT future
+  const cleared = { id: 'wi-cleared', status: 'intake', gated: false, pre_release_mode_source: 'explicit' }
+  assert.equal(isTriage(cleared), true)
+  assert.equal(isFuture(cleared), false)
 })

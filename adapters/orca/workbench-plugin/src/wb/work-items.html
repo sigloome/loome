@@ -348,7 +348,9 @@ const KINDS = [
   { id: 'other', label: '其他', tip: '其他问题' },
 ];
 const WI_TYPE_ZH = { epic: '史诗', feature: '功能', bug: 'Bug', improvement: '改进', chore: '杂务', task: '任务' };
-const WI_STATUS_ZH = { intake: '待分拣', needs_info: '待补充', deferred: '已推迟', ready: '待开工', in_progress: '进行中', verifying: '验收中', released: '已上线', done: '已完成', declined: '已拒绝', duplicate: '重复', cancelled: '已取消', archived: '已归档' };
+const WI_STATUS_ZH = { intake: '待分拣', needs_info: '待补充', deferred: '已推迟', ready: '待开工', in_progress: '进行中', verifying: '验收中', released: '已上线', done: '已完成', declined: '已拒绝', duplicate: '重复', cancelled: '已取消', archived: '已归档', future: '未来/挂起（条件触发）' };
+const FUTURE_WHY_ZH = { pre_release: '发版前门控', blocked: '依赖阻塞', trigger: '条件触发', revisit: '到期回访', deferred: '已推迟', needs_info: '待补充' };
+const CLOSED_OR_ACTIVE_WI = new Set(['in_progress', 'verifying', 'released', 'done', 'declined', 'duplicate', 'cancelled', 'archived']);
 const STUCK = { runner: '运行器异常', no_session: '没有会话', no_commits: '没有提交' };
 const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
 const SUB_ORDER = ['triage', 'accept', 'stuck/runner', 'stuck/no_session', 'stuck/no_commits', 'stuck/x', 'denied', 'bug', 'other'];
@@ -362,7 +364,7 @@ if (!Array.isArray(ui.f.types)) ui.f.types = [];
 ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
 ui.collapsed = ui.collapsed || {};
 ui.sel = ui.sel || null; ui.open = !!ui.open;
-ui.mode = ['triage', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage';
+ui.mode = ['triage', 'future', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage';
 let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};
 
@@ -734,6 +736,49 @@ function tickUpdated() {
 }
 
 
+function wiGatingReasons(wi) {
+  if (!wi || typeof wi !== 'object') return [];
+  if (wi.gated === false) return [];
+  const reasons = [];
+  if (Array.isArray(wi.gating_reasons)) {
+    for (const r of wi.gating_reasons) if (r && !reasons.includes(r)) reasons.push(r);
+  }
+  const hasPre = (Array.isArray(wi.blocks_release) && wi.blocks_release.length > 0)
+    || (Array.isArray(wi.warns_release) && wi.warns_release.length > 0)
+    || (wi.pre_release_modes && typeof wi.pre_release_modes === 'object' && Object.keys(wi.pre_release_modes).length > 0)
+    || Boolean(wi.pre_release_mode_source);
+  if (hasPre && !reasons.includes('pre_release')) reasons.push('pre_release');
+  if (Array.isArray(wi.blocked_by) && wi.blocked_by.length > 0 && !reasons.includes('blocked')) reasons.push('blocked');
+  const hasTrig = (typeof wi.trigger === 'string' ? wi.trigger.trim().length > 0 : Boolean(wi.trigger))
+    || (Array.isArray(wi.triggers)
+      ? wi.triggers.some(x => typeof x === 'string' ? x.trim().length > 0 : Boolean(x))
+      : (typeof wi.triggers === 'string' ? wi.triggers.trim().length > 0 : Boolean(wi.triggers)));
+  if (hasTrig && !reasons.includes('trigger')) reasons.push('trigger');
+  if (wi.revisit_at && !wi.overdue) {
+    const revTs = ts(wi.revisit_at);
+    if ((!revTs || revTs > Date.now()) && !reasons.includes('revisit')) reasons.push('revisit');
+  }
+  if (wi.gated === true && !reasons.length) reasons.push('trigger');
+  return reasons;
+}
+function isWorkItemFuture(wi) {
+  if (!wi || wi.bucket === 'telemetry' || CLOSED_OR_ACTIVE_WI.has(wi.status)) return false;
+  if ((wi.status === 'deferred' || wi.status === 'needs_info') && !wi.overdue) return true;
+  return wiGatingReasons(wi).length > 0;
+}
+function isWorkItemTriage(wi) {
+  if (!wi || wi.bucket === 'telemetry' || isWorkItemFuture(wi)) return false;
+  if (wi.status === 'intake') return true;
+  if ((wi.status === 'deferred' || wi.status === 'needs_info') && wi.overdue) return true;
+  return false;
+}
+function wiFutureReason(wi) {
+  const reasons = wiGatingReasons(wi);
+  if (reasons.length) return reasons[0];
+  if (wi && (wi.status === 'deferred' || wi.status === 'needs_info')) return wi.status;
+  return 'deferred';
+}
+
 /* ---------- toolbar ---------- */
 const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 WI 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderList(); } });
 document.getElementById('barS').append(icon('search'), SEARCH);
@@ -743,9 +788,11 @@ function renderBar() {
   const f = ui.f;
   bar.classList.toggle('decide', ui.mode === 'decide');
   const nDec = DATA ? WBQuestions.count(DATA) : 0;
-  const nTriage = WORK_ITEMS.filter(wi => wi.status === 'intake').length;
+  const nTriage = WORK_ITEMS.filter(isWorkItemTriage).length;
+  const nFuture = WORK_ITEMS.filter(isWorkItemFuture).length;
   const modeSeg = h('span', { class: 'seg', title: '切换视图（t）' },
     h('button', { class: ui.mode === 'triage' ? 'on' : '', onclick: () => setMode('triage') }, '待分拣', h('b', { text: nTriage })),
+    h('button', { class: ui.mode === 'future' ? 'on' : '', onclick: () => setMode('future') }, '未来/挂起', h('b', { text: nFuture })),
     h('button', { class: ui.mode === 'all' ? 'on' : '', onclick: () => setMode('all') }, '全部工作项', h('b', { text: WORK_ITEMS.length })),
     h('button', { class: ui.mode === 'agents' ? 'on' : '', onclick: () => setMode('agents') }, 'Agent'),
     h('button', { class: ui.mode === 'decide' ? 'on' : '', onclick: () => setMode('decide') }, h('span', { style: 'color:var(--amber)', text: '◆' }), '待决策', h('b', { text: nDec })));
@@ -754,7 +801,7 @@ function renderBar() {
     document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['1-4', '选'], ['Enter', '复查'], ['t', '切换']));
     return;
   }
-  if (ui.mode === 'triage' || ui.mode === 'all') {
+  if (ui.mode === 'triage' || ui.mode === 'future' || ui.mode === 'all') {
     const projs = [...new Set(WORK_ITEMS.map(wi => wi.project).filter(Boolean))].sort();
     const psel = h('select', { class: f.project !== 'all' ? 'on' : '', title: '按项目筛选', onchange: e => setF('project', e.target.value) },
       h('option', { value: 'all', text: '全部项目' }),
@@ -803,11 +850,13 @@ function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderList(); }
 const OL = WBOutline.mount(document.querySelector('.main'), { id: 'work-items', title: '分组' });
 let olInit = false, spyRaf = 0;
 function wiMatches(wi) {
-  if (ui.mode === 'triage' && wi.status !== 'intake') return false;
+  if (ui.mode === 'triage' && !isWorkItemTriage(wi)) return false;
+  if (ui.mode === 'future' && !isWorkItemFuture(wi)) return false;
   if (ui.f.project !== 'all' && (wi.project || '') !== ui.f.project) return false;
   const q = ui.f.q.trim().toLowerCase();
   if (q) {
-    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent].filter(Boolean).join(' ').toLowerCase();
+    const trigText = Array.isArray(wi.triggers) ? wi.triggers.join(' ') : (wi.triggers || '');
+    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent, wi.trigger, trigText].filter(Boolean).join(' ').toLowerCase();
     if (!hay.includes(q)) return false;
   }
   return true;
@@ -815,14 +864,19 @@ function wiMatches(wi) {
 function wiRow(wi) {
   const key = 'wi:' + wi.id;
   const ref = wi.number || wi.alias || wi.id;
-  const st = wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' ? 'queued' : 'idle')));
+  const future = isWorkItemFuture(wi);
+  const st = !future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' && !future ? 'queued' : 'idle')));
   const badge = (wi.type || wi.kind || 'F')[0].toUpperCase();
+  const futureTag = future ? (FUTURE_WHY_ZH[wiFutureReason(wi)] || '未来/挂起') : '';
+  const trigDisplay = (typeof wi.trigger === 'string' && wi.trigger.trim())
+    ? wi.trigger.trim()
+    : (Array.isArray(wi.triggers) ? wi.triggers.map(x => String(x || '').trim()).filter(Boolean).join('；') : '');
   return h('div', { class: 'row' + (ui.sel === key ? ' sel' : ''), 'data-key': key, onclick: () => select(key, true) },
     h('span', { class: 'g' }, glyph(st)),
     h('span', { class: 'hb L', title: WI_TYPE_ZH[wi.type] || wi.type || '工作项', text: badge }),
     h('div', { class: 'body' },
       h('div', { class: 'name', title: wi.title || ref }, h('span', { class: 'ref', text: ref }), wi.title || '（无标题）'),
-      h('div', { class: 'sum', title: wi.summary || '' }, [wi.project, WI_STATUS_ZH[wi.status] || wi.status, wi.priority, wi.summary ? clip(wi.summary, 80) : ''].filter(Boolean).join(' · '))),
+      h('div', { class: 'sum', title: trigDisplay || wi.summary || '' }, [wi.project, futureTag || WI_STATUS_ZH[wi.status] || wi.status, wi.priority, trigDisplay ? '触发：' + clip(trigDisplay, 50) : (wi.summary ? clip(wi.summary, 80) : '')].filter(Boolean).join(' · '))),
     h('div', { class: 'meta' },
       h('span', { text: wi.updated_at || wi.received_at ? rel(ts(wi.updated_at || wi.received_at)) : '' })));
 }
@@ -832,20 +886,29 @@ function renderWorkItemList() {
   VISIBLE_WI = WORK_ITEMS.filter(wiMatches);
   const frag = document.createDocumentFragment();
   if (!VISIBLE_WI.length) {
-    frag.append(h('div', { class: 'noresult', text: ui.mode === 'triage' ? '当前没有待分拣（intake）的工作项' : '没有符合筛选条件的工作项' }));
+    const emptyMsg = ui.mode === 'triage'
+      ? '当前没有待分拣的工作项'
+      : (ui.mode === 'future' ? '当前没有未来/挂起（条件触发）的工作项' : '没有符合筛选条件的工作项');
+    frag.append(h('div', { class: 'noresult', text: emptyMsg }));
     list.replaceChildren(frag);
     OL.set([]);
     return;
   }
   const byGroup = new Map();
   for (const wi of VISIBLE_WI) {
-    const gk = ui.mode === 'triage' ? (wi.project || '未分配项目') : (wi.status || 'intake');
+    const gk = ui.mode === 'triage'
+      ? (wi.project || '未分配项目')
+      : (ui.mode === 'future'
+        ? wiFutureReason(wi)
+        : (isWorkItemFuture(wi) ? 'future' : (wi.status || 'intake')));
     if (!byGroup.has(gk)) byGroup.set(gk, []);
     byGroup.get(gk).push(wi);
   }
   const outline = [];
   for (const [gk, items] of byGroup.entries()) {
-    const label = ui.mode === 'triage' ? gk : (WI_STATUS_ZH[gk] || gk);
+    const label = ui.mode === 'triage'
+      ? gk
+      : (ui.mode === 'future' ? (FUTURE_WHY_ZH[gk] || gk) : (WI_STATUS_ZH[gk] || gk));
     const dataGk = 'wi-g:' + gk;
     const g = h('section', { class: 'group' + (gk === 'intake' ? ' g-needs' : '') + (ui.collapsed[dataGk] ? ' collapsed' : ''), 'data-gk': dataGk });
     g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[dataGk] = !ui.collapsed[dataGk]; save(); renderList(); } },
@@ -874,7 +937,7 @@ function subGroups(s, items) {
   return arr;
 }
 function renderList() {
-  if (ui.mode === 'triage' || ui.mode === 'all') { renderWorkItemList(); return; }
+  if (ui.mode === 'triage' || ui.mode === 'future' || ui.mode === 'all') { renderWorkItemList(); return; }
   const list = document.getElementById('list');
   const scroll = list.scrollTop;
   VISIBLE = visible();
@@ -961,9 +1024,12 @@ function card(title, right, ...body) { return h('section', { class: 'card' }, h(
 function renderWorkItemDetail(box, wi) {
   const w = h('div', { class: 'dwrap' });
   const ref = wi.number || wi.alias || wi.id;
-  const st = wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'));
+  const future = isWorkItemFuture(wi);
+  const reasons = wiGatingReasons(wi);
+  const st = !future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'));
   w.append(h('div', { class: 'dhead' },
-    h('span', { class: 'spill ' + st }, glyph(st), WI_STATUS_ZH[wi.status] || wi.status || 'intake'),
+    h('span', { class: 'spill ' + st }, glyph(st), future ? '未来/挂起' : (WI_STATUS_ZH[wi.status] || wi.status || 'intake')),
+    reasons.map(r => h('span', { class: 'tag', text: FUTURE_WHY_ZH[r] || r })),
     wi.type ? h('span', { class: 'tag', text: WI_TYPE_ZH[wi.type] || wi.type }) : null,
     wi.priority ? h('span', { class: 'tag ' + String(wi.priority).toLowerCase(), text: wi.priority }) : null,
     wi.visibility ? h('span', { class: 'tag', text: wi.visibility }) : null,
@@ -973,6 +1039,8 @@ function renderWorkItemDetail(box, wi) {
   const add = (k, v) => v != null && v !== '' && kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
   add('编号', h('span', { class: 'mono', text: ref }));
   add('项目', wi.project);
+  add('触发条件', wi.trigger || (Array.isArray(wi.triggers) && wi.triggers.length ? wi.triggers.join('；') : null));
+  add('回访时间', wi.revisit_at ? h('span', { title: abs(ts(wi.revisit_at)), text: abs(ts(wi.revisit_at)) }) : null);
   add('父工作项', wi.parent);
   add('阶段', wi.phase);
   add('仓库', Array.isArray(wi.repos) && wi.repos.length ? wi.repos.join(', ') : null);
