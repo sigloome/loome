@@ -369,6 +369,14 @@ class DoctorTests(LoomeTestCase):
         d = self.doctor()
         self.assertNotIn("codex-bench", d.stdout)
 
+    def test_metadata_never_index_is_not_unmanaged(self):
+        # [IN-c39cf783] macOS Spotlight exclusion marker must not make doctor report unmanaged.
+        (self.root / ".metadata_never_index").write_text("")
+        (self.root / "core/.metadata_never_index").write_text("")
+        d = self.doctor()
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+        self.assertNotIn(".metadata_never_index", d.stdout)
+
     def test_missing_and_unmanaged(self):
         (self.root / "practices/README.md").unlink()
         (self.root / "core/extra.md").write_text("x\n")

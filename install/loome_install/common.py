@@ -32,7 +32,7 @@ INSTALLED_GROUPS = ("core", "profiles", "practices", "install", "adapters")
 # install/templates/<rel> are copied to <root>/<rel> as user-owned files.
 TEMPLATES_DIR = "install/templates"
 
-EXCLUDED_NAMES = {"__pycache__", ".DS_Store", ".orca", "node_modules"}
+EXCLUDED_NAMES = {"__pycache__", ".DS_Store", ".metadata_never_index", ".orca", "node_modules"}
 EXCLUDED_SUFFIXES = (".pyc", ".pyo")
 
 
