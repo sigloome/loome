@@ -14,29 +14,58 @@ import uuid
 from datetime import datetime, timezone
 
 # kind -> (ID prefix, alias letter(s), private)
+# `work_item` privacy is per-record via data["visibility"] ("private" | "shared");
+# `feedback` and `note` are always private.
 KINDS = {
     "decision": ("dec", "D", False),
-    "iteration": ("it", "IT", False),
-    "task": ("task", "T", False),
+    "work_item": ("wi", "WI", False),
+    "feedback": ("fb", "FB", True),
     "release": ("rel", "R", False),
     "research": ("res", "RS", False),
     "testrun": ("tr", "TR", False),
     "check": ("ck", "CK", False),
-    "intake": ("in", "IN", True),
     "note": ("note", "N", True),
 }
 PREFIX_KIND = {prefix: kind for kind, (prefix, _, _) in KINDS.items()}
 PRIVATE_KINDS = frozenset(k for k, (_, _, private) in KINDS.items() if private)
 
-WORK_STATES = ("draft", "ready", "in_progress", "verifying", "released", "done", "cancelled")
-PROMOTED_INTAKE_STATES = frozenset(("accepted", "linked", "done"))
+WORK_ITEM_TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
+DEFAULT_WORK_ITEM_TYPE = "feature"
+WORK_ITEM_STATES = (
+    "intake",
+    "needs_info",
+    "deferred",
+    "ready",
+    "in_progress",
+    "verifying",
+    "released",
+    "done",
+    "declined",
+    "duplicate",
+    "cancelled",
+    "archived",
+)
+WORK_STATES = WORK_ITEM_STATES
+PROMOTED_WORK_ITEM_STATES = frozenset(("ready", "in_progress", "verifying", "released", "done"))
+WORK_ITEM_VISIBILITIES = ("private", "shared")
+PRIVATE_DEFAULT_WORK_ITEM_STATES = frozenset(("intake", "needs_info", "deferred", "declined", "duplicate"))
+WORK_ITEM_BUCKETS = ("work", "telemetry")
+# Private channel/raw provenance fields belong on a linked private `feedback` record (FB-)
+# and are rejected on any `work_item` whose visibility is `"shared"`.
+PRIVATE_ONLY_WORK_ITEM_FIELDS = (
+    "channel_origin",
+    "reports",
+    "prep",
+    "callbacks",
+    "rule_match",
+    "repro_attempt",
+)
 STATES = {
-    "iteration": WORK_STATES,
-    "task": WORK_STATES,
+    "work_item": WORK_ITEM_STATES,
     "decision": ("proposed", "decided", "rejected"),
     "check": ("draft", "active", "suspect", "retired"),
 }
-DEFAULT_STATE = {"iteration": "draft", "task": "draft", "decision": "proposed", "check": "draft"}
+DEFAULT_STATE = {"work_item": "intake", "decision": "proposed", "check": "draft"}
 
 # Decision labels (docs/decisions.md (loome decision records), "decision labels and the capture
 # loop"). Both are optional, so records written before the labels existed stay valid.
@@ -169,8 +198,21 @@ def alias_of(ident: str) -> str:
     return f"{KINDS[kind][1]}-{ident.replace('-', '')[-8:]}"
 
 
-def is_private(ident: str) -> bool:
-    return kind_of(ident) in PRIVATE_KINDS
+def is_private(kind_or_id: str, data: dict | None = None) -> bool:
+    """Return True when a record is private (user-only, never exported to shared project repos).
+
+    Accepts either a kind name (e.g. `"feedback"`, `"work_item"`) or a record ID (`"fb-..."`,
+    `"wi-..."`). For `work_item`, privacy is governed by `data["visibility"]`: only `"shared"`
+    is non-private; missing `data` or any other visibility fails closed as private.
+    """
+    kind = kind_or_id if kind_or_id in KINDS else kind_of(kind_or_id)
+    if kind in PRIVATE_KINDS:
+        return True
+    if kind == "work_item":
+        if not isinstance(data, dict):
+            return True
+        return data.get("visibility") != "shared"
+    return False
 
 
 def version_hash(ident: str, kind: str, parents: list[str], data: dict, rev: int) -> str:
@@ -326,6 +368,39 @@ def validate(
         out.setdefault("status", DEFAULT_STATE[kind])
         if out["status"] not in STATES[kind]:
             raise ModelError("invalid", f"{kind} status must be one of {', '.join(STATES[kind])}")
+    if kind == "work_item":
+        wtype = out.get("type")
+        if wtype is None:
+            out["type"] = DEFAULT_WORK_ITEM_TYPE
+        elif not isinstance(wtype, str) or wtype not in WORK_ITEM_TYPES:
+            raise ModelError("invalid", f"work_item type must be one of {', '.join(WORK_ITEM_TYPES)}")
+        if "bucket" in out:
+            if out["bucket"] is None:
+                del out["bucket"]
+            elif not isinstance(out["bucket"], str) or out["bucket"] not in WORK_ITEM_BUCKETS:
+                raise ModelError("invalid", f"work_item bucket must be one of {', '.join(WORK_ITEM_BUCKETS)}")
+        for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS:
+            if pkey in out and out[pkey] is None:
+                del out[pkey]
+        vis = out.get("visibility")
+        if vis is None:
+            has_private_fields = any(pkey in out for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS)
+            if (out["status"] in PRIVATE_DEFAULT_WORK_ITEM_STATES
+                    or out.get("bucket") == "telemetry"
+                    or has_private_fields):
+                out["visibility"] = "private"
+            else:
+                out["visibility"] = "shared"
+        elif not isinstance(vis, str) or vis not in WORK_ITEM_VISIBILITIES:
+            raise ModelError("invalid", f"work_item visibility must be one of {', '.join(WORK_ITEM_VISIBILITIES)}")
+        if out["visibility"] == "shared":
+            forbidden = [pkey for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS if pkey in out]
+            if forbidden:
+                raise ModelError(
+                    "invalid",
+                    f"shared work_item cannot contain private-only field(s): {', '.join(forbidden)}; "
+                    "move them to a linked private feedback record",
+                )
     if kind == "check":
         ckind = out.get("kind")
         if not isinstance(ckind, str) or ckind not in CHECK_KINDS:
@@ -443,12 +518,14 @@ def validate(
         )
     if explicit_stage is None and derived_stage is not None:
         out["stage"] = derived_stage
+    if "parent" in out and out["parent"] is None:
+        del out["parent"]
     parent = out.get("parent")
     if parent is not None:
-        if kind != "task":
-            raise ModelError("invalid", "only tasks have a parent iteration")
-        if not isinstance(parent, str) or kind_of(parent) != "iteration":
-            raise ModelError("invalid", "task parent must be an iteration ID")
+        if kind != "work_item":
+            raise ModelError("invalid", "only work_items have a parent")
+        if not isinstance(parent, str) or kind_of(parent) != "work_item":
+            raise ModelError("invalid", "work_item parent must be a work_item ID")
     return out
 
 

@@ -45,24 +45,28 @@ def infer_stage(db, rec: dict, links: list[dict], default_stage: str = "dev") ->
             if dst and dst["kind"] == "release":
                 return "online"
 
-    it_stages: set[str] = set()
+    wi_stages: set[str] = set()
     for e in linked_targets:
         if e["rel"] == "applies_to":
             dst = db.get_record(e["dst"])
-            if dst and dst["kind"] == "task":
-                parent_id = ops.head_data(db, dst).get("parent")
+            seen: set[str] = set()
+            stage_found = None
+            while dst and dst["kind"] == "work_item" and dst["id"] not in seen:
+                seen.add(dst["id"])
+                wi_data = ops.head_data(db, dst)
+                if wi_data.get("status") in ONLINE_STATUSES or wi_data.get("phase") in ONLINE_PHASES:
+                    stage_found = "online"
+                    break
+                if wi_data.get("phase") == "prototype":
+                    stage_found = "prototype"
+                    break
+                parent_id = wi_data.get("parent")
                 dst = db.get_record(parent_id) if parent_id else None
-            if dst and dst["kind"] == "iteration":
-                it_data = ops.head_data(db, dst)
-                if it_data.get("status") in ONLINE_STATUSES or it_data.get("phase") in ONLINE_PHASES:
-                    it_stages.add("online")
-                elif it_data.get("phase") == "prototype":
-                    it_stages.add("prototype")
-                else:
-                    it_stages.add(default_stage)
-    if "online" in it_stages:
+            if seen:
+                wi_stages.add(stage_found or default_stage)
+    if "online" in wi_stages:
         return "online"
-    if "prototype" in it_stages and len(it_stages) == 1:
+    if "prototype" in wi_stages and len(wi_stages) == 1:
         return "prototype"
     return default_stage
 

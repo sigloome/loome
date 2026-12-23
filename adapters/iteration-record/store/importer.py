@@ -2,10 +2,10 @@
 
 Pure parsing, Python standard library only; core/store/ops.py does the writes.
 Sources:
-- project/iterations/<code>-<name>/index.md        -> iteration (+ its TAPD stories and T-xx design items as tasks)
+- project/iterations/<code>-<name>/index.md        -> work_item (type=epic, shared) + child work_items (type=task, shared)
 - project/iterations/<code>-*/decisions/decided-*.md -> decisions (D-xx rows)
-- local/intake/items/*.json                          -> intake (private)
-- local/requirements/<id>/                           -> iteration per requirement folder (or metadata on a matching one)
+- local/intake/items/*.json                          -> work_item (visibility=private) + optional private feedback sidecar
+- local/requirements/<id>/                           -> work_item per requirement folder (or metadata on a matching one)
 - project/repositories.md                            -> repo IDs used to tag decisions that name a repo
 
 Each item: {"key", "kind", "data", "links": [{"rel", "dst_key"} | {"rel", "dst"}]}.
@@ -33,6 +33,26 @@ T_REF = re.compile(r"(?<![A-Za-z0-9])T-\d+")
 REPO_ROW = re.compile(r"^\|\s*\[([\w.-]+)/([\w.-]+)\]\(")
 TYPE_PREFIX = re.compile(r"^\s*\[(product|technical|process)\]\s*", re.I)
 VALID_TYPES = ("product", "technical", "process")
+VALID_WORK_ITEM_TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
+PRIVATE_FEEDBACK_FIELDS = ("channel_origin", "reports", "prep", "callbacks", "rule_match", "repro_attempt")
+LEGACY_STATE_MAP = {
+    "new": "intake",
+    "intake": "intake",
+    "needs_info": "needs_info",
+    "deferred": "deferred",
+    "accepted": "ready",
+    "draft": "ready",
+    "ready": "ready",
+    "linked": "in_progress",
+    "in_progress": "in_progress",
+    "verifying": "verifying",
+    "released": "released",
+    "done": "done",
+    "declined": "declined",
+    "duplicate": "duplicate",
+    "cancelled": "cancelled",
+    "archived": "archived",
+}
 
 
 def _split_row(line: str) -> list[str]:
@@ -87,8 +107,8 @@ def read(root: Path, project: str) -> dict:
         code = d.name.split("-", 1)[0]
         index = d / "index.md"
         text = index.read_text(encoding="utf-8")
-        it_key = f"iteration:{code}"
-        it_data = {"title": _title(index), "project": project,
+        it_key = f"work_item:{code}"
+        it_data = {"title": _title(index), "type": "epic", "visibility": "shared", "project": project,
                    "legacy": [code, d.name], "source": str(index.relative_to(root))}
         m = ITER_LINK.search(text)
         if m:
@@ -103,9 +123,9 @@ def read(root: Path, project: str) -> dict:
             it_data["tapd_story"] = parent
             iteration_by_story[parent] = it_key
         # Status is not in the source; it is only set when the record is first created.
-        items.append({"key": it_key, "kind": "iteration", "data": it_data, "links": [],
+        items.append({"key": it_key, "kind": "work_item", "data": it_data, "links": [],
                       "create_only": {"status": "in_progress"},
-                      "create_note": "iteration status is not in the source; set to in_progress"})
+                      "create_note": "work_item status is not in the source; set to in_progress"})
         seen_story = set()
         for line in text.splitlines():
             if not line.startswith("| ["):
@@ -114,20 +134,22 @@ def read(root: Path, project: str) -> dict:
                 if sid == parent or sid in seen_story:
                     continue
                 seen_story.add(sid)
-                items.append({"key": f"task:tapd:{sid}", "kind": "task",
-                              "data": {"title": name, "project": project, "parent_key": it_key,
+                items.append({"key": f"work_item:tapd:{sid}", "kind": "work_item",
+                              "data": {"title": name, "type": "task", "visibility": "shared",
+                                       "project": project, "parent_key": it_key,
                                        "legacy": [f"tapd:{sid}"], "tapd_story": sid},
-                              "links": [], "create_only": {"status": "draft"}})
+                              "links": [], "create_only": {"status": "ready"}})
         for line in text.splitlines():
             m = T_ROW.match(line)
             if m:
-                tkey = f"task:{code}/{m.group(1)}"
+                tkey = f"work_item:{code}/{m.group(1)}"
                 cells = _split_row(line)
-                items.append({"key": tkey, "kind": "task",
-                              "data": {"title": f"{m.group(1)} {m.group(2)}", "project": project,
+                items.append({"key": tkey, "kind": "work_item",
+                              "data": {"title": f"{m.group(1)} {m.group(2)}", "type": "task",
+                                       "visibility": "shared", "project": project,
                                        "parent_key": it_key, "legacy": [f"{code}/{m.group(1)}"],
                                        "body": " | ".join(cells[2:]), "task_type": "tech-design"},
-                              "links": [], "create_only": {"status": "draft"}})
+                              "links": [], "create_only": {"status": "ready"}})
         items.extend(_decisions(root, d, code, it_key, project, repos, issues))
 
     items.extend(_intake(root, project, iteration_by_story, issues))
@@ -229,7 +251,7 @@ def _decisions(root, d, code, it_key, project, repos, issues):
                 for r in D_REF.findall(m.group(1)):
                     links.append({"rel": "revises", "dst_key": f"decision:{code}/{_norm_d(r)}"})
             for t in sorted(set(T_REF.findall(text))):
-                links.append({"rel": "applies_to", "dst_key": f"task:{code}/{t}", "optional": True})
+                links.append({"rel": "applies_to", "dst_key": f"work_item:{code}/{t}", "optional": True})
             out.append({"key": key, "kind": "decision", "data": data, "links": links})
     return out
 
@@ -247,14 +269,27 @@ def _intake(root, project, iteration_by_story, issues):
         if not title:
             issues.append({"source": str(f.relative_to(root)), "reason": "no title; skipped"})
             continue
-        data = {k: v for k, v in raw.items() if k not in ("id", "project", "history") and v not in (None, [], "")}
-        data.update(title=title, project=project, legacy=[raw.get("id", f.stem)],
+        item_id = raw.get("id", f.stem)
+        wi_key = f"work_item:intake:{item_id}"
+        fb_fields = {k: raw[k] for k in PRIVATE_FEEDBACK_FIELDS if raw.get(k) not in (None, [], "", {})}
+        skip = {"id", "project", "history", "state", "status", "type", "visibility", *PRIVATE_FEEDBACK_FIELDS}
+        data = {k: v for k, v in raw.items() if k not in skip and v not in (None, [], "")}
+        raw_status = raw.get("status") or raw.get("state") or "new"
+        status = LEGACY_STATE_MAP.get(str(raw_status), "intake")
+        raw_type = raw.get("type")
+        wi_type = raw_type if raw_type in VALID_WORK_ITEM_TYPES else "feature"
+        data.update(title=title, type=wi_type, status=status, visibility="private",
+                    project=project, legacy=[item_id],
                     source=str(f.relative_to(root)), intake_history=raw.get("history", []))
         links = [{"rel": "source", "dst": u} for u in raw.get("links", []) if isinstance(u, str)]
         req = raw.get("requirement")
         if req and str(req) in iteration_by_story:
-            links.append({"rel": "led_to", "dst_key": iteration_by_story[str(req)]})
-        out.append({"key": f"intake:{raw.get('id', f.stem)}", "kind": "intake", "data": data, "links": links})
+            data["parent_key"] = iteration_by_story[str(req)]
+        out.append({"key": wi_key, "kind": "work_item", "data": data, "links": links})
+        if fb_fields:
+            fb_data = {"title": title, "project": project, "source": str(f.relative_to(root)), **fb_fields}
+            out.append({"key": f"feedback:intake:{item_id}", "kind": "feedback",
+                        "data": fb_data, "links": [{"rel": "sources", "dst_key": wi_key}]})
     return out
 
 
@@ -263,8 +298,8 @@ def _requirements(root, project, iteration_by_story, issues):
     folder = root / "local" / "requirements"
     for d in sorted(p for p in folder.iterdir() if p.is_dir()) if folder.is_dir() else []:
         if d.name in iteration_by_story:
-            # The iteration already exists: only note where its working files are.
-            out.append({"key": iteration_by_story[d.name], "kind": "iteration", "merge_only": True,
+            # The work_item already exists: only note where its working files are.
+            out.append({"key": iteration_by_story[d.name], "kind": "work_item", "merge_only": True,
                         "data": {"workdir": str(d.relative_to(root))}, "links": []})
             continue
         head = next((d / n for n in ("record.md", "plan.md", "index.md") if (d / n).is_file()), None)
@@ -274,12 +309,12 @@ def _requirements(root, project, iteration_by_story, issues):
         if head is None:
             issues.append({"source": str(d.relative_to(root)), "reason": "no Markdown file to name it; skipped"})
             continue
-        data = {"title": _title(head), "project": project, "status": "draft",
-                "status_note": "not known at import", "legacy": [d.name],
+        data = {"title": _title(head), "type": "feature", "visibility": "shared", "project": project,
+                "status": "ready", "status_note": "not known at import", "legacy": [d.name],
                 "workdir": str(d.relative_to(root)), "source": str(head.relative_to(root))}
         if d.name.isdigit():
             data["tapd_story"] = d.name
-        out.append({"key": f"iteration:req:{d.name}", "kind": "iteration", "data": data, "links": []})
-        issues.append({"source": str(d.relative_to(root)), "key": f"iteration:req:{d.name}",
-                       "reason": "requirement folder imported as an iteration with unknown status"})
+        out.append({"key": f"work_item:req:{d.name}", "kind": "work_item", "data": data, "links": []})
+        issues.append({"source": str(d.relative_to(root)), "key": f"work_item:req:{d.name}",
+                       "reason": "requirement folder imported as a work_item with unknown status"})
     return out

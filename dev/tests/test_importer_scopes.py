@@ -150,7 +150,8 @@ class Step2ImporterAndScopesTests(unittest.TestCase):
 
     def test_scope_aliases_generalised_to_decisions_and_dv11_path_matching(self):
         self._store("init")
-        it = self._store("add", "iteration", "--title", "req", "--set", 'legacy=["REQ-2"]')["data"]["record"]
+        it = self._store("add", "work_item", "--title", "req", "--type", "epic", "--status", "ready",
+                         "--set", 'legacy=["REQ-2"]')["data"]["record"]
         d_deep = self._store(
             "add", "decision", "--title", "deep glob", "--status", "decided",
             "--set", 'scopes=["web:src/**/*.py"]',

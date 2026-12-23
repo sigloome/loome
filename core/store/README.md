@@ -9,13 +9,12 @@ Python standard library only.
 | kind | ID prefix | alias | private |
 | --- | --- | --- | --- |
 | decision | `dec-` | `D-xxxxxxxx` | no |
-| iteration | `it-` | `IT-xxxxxxxx` | no |
-| task | `task-` | `T-xxxxxxxx` | no |
+| work_item | `wi-` | `WI-xxxxxxxx` | per-record (`data["visibility"]`: `"private"` or `"shared"`) |
+| feedback | `fb-` | `FB-xxxxxxxx` | yes |
 | release | `rel-` | `R-xxxxxxxx` | no |
 | research | `res-` | `RS-xxxxxxxx` | no |
 | testrun | `tr-` | `TR-xxxxxxxx` | no |
 | check | `ck-` | `CK-xxxxxxxx` | no |
-| intake | `in-` | `IN-xxxxxxxx` | yes |
 | note | `note-` | `N-xxxxxxxx` | yes |
 
 - **IDs and aliases:**
@@ -25,20 +24,20 @@ Python standard library only.
   - A reference may be the full ID, the alias (any case), a `legacy` value such as `9.9.9/D-501`, or a unique ID prefix of at least 6 characters.
   - An ambiguous reference fails with `ambiguous` and lists the candidates.
 - **Data:** a JSON object with a required `title`.
-  - Iterations and tasks have `status` in the 7 work-item states (`draft` by default). Decisions are `proposed`, `decided` or `rejected`. Checks are `draft`, `active`, `suspect` or `retired` (`draft` by default) and carry `kind` (`test`, `guard` or `rubric`), `statement`, `level` (`must-fix` or `suggestion`), `derived_from` (non-empty list of upstream references), `source_rev`, `scopes`, `impl`, `oracle_evidence` and `counts`.
+  - Work items (`work_item`) carry `type` (`epic`, `feature`, `bug`, `improvement`, `chore`, `task`; default `feature`), `status` in the 12 unified states (`intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`; default `intake`), optional `bucket` (`work` or `telemetry`), optional `parent` (another `work_item` ID; cycles and self-parents are refused), and `visibility` (`private` or `shared`). When `visibility` is omitted, items in `intake`/`needs_info`/`deferred`/`declined`/`duplicate`, items with `bucket == "telemetry"`, or items carrying private-only fields default to `private`; other items default to `shared`. Private-only channel/raw provenance fields (`channel_origin`, `reports`, `prep`, `callbacks`, `rule_match`, `repro_attempt`) are refused on `shared` work items and belong on a linked private `feedback` (`FB-`) record (`sources` → `WI-`). See [docs/design/work-item-unified-contract.md](../../docs/design/work-item-unified-contract.md).
+  - Decisions are `proposed`, `decided` or `rejected`. Checks are `draft`, `active`, `suspect` or `retired` (`draft` by default) and carry `kind` (`test`, `guard` or `rubric`), `statement`, `level` (`must-fix` or `suggestion`), `derived_from` (non-empty list of upstream references), `source_rev`, `scopes`, `impl`, `oracle_evidence` and `counts`.
   - Decisions carry optional labels: `type` (`product`, `technical` or `process`), `scope` (`loome`, `project` or `person`; one value, not the `scopes` list) and `repos` (affected business repos by registry name). Both `type` and `scope` are optional so older records stay valid; other values are refused and `--set type=null` clears one (`core/delivery-workflow/docs/iteration-record.md`, "Product and technical decisions"). Captured decisions also record `source` (`{host, session_id, turn_id, ts, ledger_id}`).
-  - A task's `parent` is its one iteration.
   - `projects`, `scopes` (`<repo>:<path glob>`, or `<repo>@<branch>:<path glob>`), `repos` (`<repo>` or `<repo>:<branch>`), `topics` and `legacy` are lists of strings.
   - Any record may carry a lifecycle `stage` (`prototype`, `dev` or `online`; optional for older records, `q --stage none` lists them). When `repos` or `scopes` include branches, `stage` is derived from or validated against them (`proto/<name>` → `prototype`, `main`/`master`/`prod`/`production`/`release/*`/`v<semver>` → `online`, other branches → `dev`); `release` records always derive `online`. Mixing branches from different stages in one record is refused. Once a decision has a `stage`, `update` refuses to change it in place; promote it by creating a new record in the later stage and linking it with `promotes`, `supersedes` or `revises`.
 - **Versions:** every change is a new version. A version is identified by a hash of its ID, kind, parent hashes and data, and its `rev` is the length of its longest chain. Old versions are never changed.
-- **Test runs** (`testrun`) record one run of a repo's tests: command, selection, counts, outcome, commit. They link `verifies` to the iterations and tasks they prove, and are written by `delivery.py test` (`core/delivery-workflow/docs/tests.md`).
-- **Links:** typed edges `src rel dst` (`supersedes`, `revises`, `promotes`, `applies_to`, `ships_in`, `led_to`, `relates`, `verifies`, …).
+- **Test runs** (`testrun`) record one run of a repo's tests: command, selection, counts, outcome, commit. They link `verifies` to the work items they prove, and are written by `delivery.py test` (`core/delivery-workflow/docs/tests.md`).
+- **Links:** typed edges `src rel dst` (`supersedes`, `revises`, `promotes`, `applies_to`, `ships_in`, `sources`, `blocks_release`, `warns_release`, `relates`, `verifies`, …).
   - They are stored as add and remove events, and a link is present unless a remove event names it.
   - `dst` may also be an external reference (a URL or `repo:…`).
   - A record that is the target of a present `supersedes` link drops out of queries unless `--include-superseded` is given; with it, the record carries `superseded_by`.
   - A record that is the target of a `revises` link stays in queries and carries `revised_by`: the revising records' numbers (in the full form also their aliases and `legacy` values) (just the `id` when the reviser isn't in this store). Its old text holds only where the revisers leave it standing.
   - A `promotes` link connects a record in a later stage to one in an earlier stage (`prototype` → `dev` → `online`); both endpoints must be store records with stages and `stage(src) > stage(dst)`. The promoted target stays queryable under its own stage and carries `promoted_by`.
-- **Private kinds** (`intake`, `note`) never go into a project repo. Export and merge leave them out, and their links too, unless `--include-private` (or `export --user`) is given; `loome sync` keeps them, with the records that name no project, in the user's private env repo (the user part).
+- **Private records** (`feedback`, `note`, and `work_item` with `visibility != "shared"`) never go into a project repo. Export and merge leave them out, and any link event whose source or target is private too, unless `--include-private` (or `export --user`) is given; `loome sync` keeps them, with records that name no project, in the user's private env repo (the user part).
 
 ## CLI
 
@@ -51,17 +50,17 @@ The database is `<state root>/data/loome.db`, using the state root of the instal
 | command | what it does |
 | --- | --- |
 | `init` | create the store (an existing one is left as it is) |
-| `add <kind> --title … [--status/--project/--parent/--type/--scope/--repo/--stage] [--id ID \| --key KEY] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. `--key` derives a deterministic UUIDv5 ID so machines converge; repeating the same `--op-id` returns the first result |
+| `add <kind> --title … [--status/--project/--parent/--type/--visibility/--scope/--repo/--stage] [--id ID \| --key KEY] [--data JSON\|-\|@file] [--set k=v] [--op-id ID] [--dry-run]` | add a record. `--key` derives a deterministic UUIDv5 ID so machines converge; repeating the same `--op-id` returns the first result |
 | `update <ref> [--expect-rev N] [fields…] [--replace]` | write a new version. A stale `--expect-rev` fails with exit 3 |
-| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `type`, `scope`, `stage`, `repos`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by`, `promoted_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
-| `q [--kind] [--project] [--status] [--type T] [--scope S] [--stage S] [--branch NAME] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--branch` keeps records with a version written on that git branch (each version records the writer's `branch` and `repo` beside its device and time, outside its hash; older versions have none) and adds `branch_versions`; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--type` (`none` for unlabelled) and `--scope` filter decisions by label; `--stage` keeps records in that stage (`prototype`, `dev`, `online`, or `none` for unstaged ones). `--repo` matches records that list the repo in `repos` (with or without `:branch`) or have a scope in it. `--text` searches `title`, `body`, `summary`, a check's `statement` and a decision's `question`, `recommendation`, `decision` and `user_words` |
+| `get <ref> [<ref> …] [--brief] [--clip N] [--fields a,b]` | one record with its links; several refs give a list, and a ref that matches nothing becomes an error entry plus a warning. `--brief` keeps `number` and `full_number` (`alias` only for a record without a number), `rev`, `status`, `type`, `visibility`, `scope`, `stage`, `repos`, `date`, `title`, `text` (the decision, else the next text field), `revised_by`, `superseded_by`, `promoted_by` and `conflicts`; `--clip N` implies it and cuts `title` and `text` (default 100, `0` keeps them whole) |
+| `q [--kind] [--project] [--status] [--type T] [--visibility V] [--parent REF] [--scope S] [--stage S] [--branch NAME] [--linked REF [--rel R]] [--path repo:path] [--repo NAME] [--text T] [--include-superseded] [--limit N] [--offset N] [--brief] [--clip N] [--fields]` | query records; `--branch` keeps records with a version written on that git branch (each version records the writer's `branch` and `repo` beside its device and time, outside its hash; older versions have none) and adds `branch_versions`; `--brief` and `--clip` work as for `get`, and a limited result warns how many matched. `--type` filters decisions or work items (`none` for unlabelled); `--visibility` (`private`, `shared`) and `--parent` (ref or `none` for top-level) filter work items; `--scope` filters decisions; `--stage` keeps records in that stage (`prototype`, `dev`, `online`, or `none` for unstaged ones). `--repo` matches records that list the repo in `repos` (with or without `:branch`) or have a scope in it. `--text` searches `title`, `body`, `summary`, a check's `statement` and a decision's `question`, `recommendation`, `decision` and `user_words` |
 | `history <ref>` | every version of a record |
 | `link` / `unlink <src> <rel> <dst>` | add or remove a link |
 | `merge <file.db\|export.jsonl> [--include-private] [--dry-run]` | merge another store or export into this one |
 | `projects` | list the project slugs the project part names (the slugs `export --project` can write) |
 | `conflicts` | list records changed on both sides, with both versions |
 | `resolve <ref> --take ours\|theirs` or `--data JSON` | settle a conflict with a version whose parents are both heads |
-| `export [--out FILE] [--include-private] [--user \| --project SLUG] [--include-telemetry] [--stable]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected. `--user` keeps the user part (the private kinds and records naming no project, excluding raw unpromoted `telemetry` intake unless `--include-telemetry` is passed; implies `--include-private`), `--project` one project's part (records naming it in `project` or `projects`; link events go with their source record). `--stable` leaves the device and time out of the meta line, so the same records give the same bytes; a rewritten `--out` file that would not change is left alone. `loome sync` keeps these parts in the env repo and the project repos |
+| `export [--out FILE] [--include-private] [--user \| --project SLUG] [--include-telemetry] [--stable]` | JSONL export: versions, heads, conflicts and link events, then an `end` line with counts so a truncated file is rejected. `--user` keeps the user part (private kinds `feedback`/`note`, private `work_item`s excluding raw unpromoted `telemetry` unless `--include-telemetry` is passed, and records naming no project; implies `--include-private`), `--project` one project's shared part (shared records naming it in `project` or `projects`; link events go with their source record and never include private endpoints). `--stable` leaves the device and time out of the meta line, so the same records give the same bytes; a rewritten `--out` file that would not change is left alone. `loome sync` keeps these parts in the env repo and the project repos |
 | `import --from <importer> --root DIR --project SLUG [--dry-run]` | read another format through an importer adapter (`adapters/<name>/store/importer.py`) and upsert it; see Import |
 | `setup-merge [--repo DIR] [--pattern P …] [--remove]` | register the git merge driver for this clone only |
 | `merge-driver %O %A %B` | git merge driver; merges `%B` into `%A` in place |
@@ -122,12 +121,12 @@ Anything the importer can't map cleanly is returned in `data.issues` with its so
 
 | Source | Becomes |
 | --- | --- |
-| `project/iterations/<code>-*/index.md` | an iteration |
-| TAPD child stories listed in that index | tasks under the iteration |
-| `T-xx` design rows in that index | tasks under the iteration |
-| `decisions/decided-*.md` rows | decisions, linked `applies_to` the iteration and any `T-xx` they mention, and tagged with `repos` from repo names found in `project/repositories.md`. Their status text gives the other links: "被 D-x 取代/推翻" and "取代/推翻 D-x" become `supersedes`; "取代 D-x 中/的…", "部分取代" and "修订 D-x" become `revises` |
-| `local/intake/items/*.json` | intake records (private) |
-| `local/requirements/<id>/` | metadata on the matching iteration; otherwise an iteration whose status isn't known |
+| `project/iterations/<code>-*/index.md` | a shared `work_item` (`type=epic`) |
+| TAPD child stories listed in that index | shared `work_item`s (`type=task`) under the epic |
+| `T-xx` design rows in that index | shared `work_item`s (`type=task`) under the epic |
+| `decisions/decided-*.md` rows | decisions, linked `applies_to` the epic and any `T-xx` they mention, and tagged with `repos` from repo names found in `project/repositories.md`. Their status text gives the other links: "被 D-x 取代/推翻" and "取代/推翻 D-x" become `supersedes`; "取代 D-x 中/的…", "部分取代" and "修订 D-x" become `revises` |
+| `local/intake/items/*.json` | private `work_item` records (with private-only provenance split into linked private `feedback` records when present) |
+| `local/requirements/<id>/` | metadata on the matching `work_item`; otherwise a shared `work_item` (`type=feature`) whose status isn't known |
 
 Issues it reports:
 - rows with the wrong column count;

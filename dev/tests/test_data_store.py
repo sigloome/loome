@@ -64,16 +64,52 @@ class TestModel(unittest.TestCase):
         self.assertTrue(ident.startswith("dec-"))
         self.assertEqual(model.kind_of(ident), "decision")
         self.assertRegex(model.alias_of(ident), r"^D-[0-9a-f]{8}$")
-        self.assertTrue(model.is_private(model.new_id("intake")))
+        fb = model.new_id("feedback")
+        self.assertTrue(fb.startswith("fb-"))
+        self.assertRegex(model.alias_of(fb), r"^FB-[0-9a-f]{8}$")
+        self.assertTrue(model.is_private(fb))
+        self.assertTrue(model.is_private("feedback"))
+        self.assertTrue(model.is_private("note"))
+        wi = model.new_id("work_item")
+        self.assertTrue(wi.startswith("wi-"))
+        self.assertRegex(model.alias_of(wi), r"^WI-[0-9a-f]{8}$")
+        self.assertTrue(model.is_private(wi))  # fails closed without data
+        self.assertTrue(model.is_private("work_item", {"visibility": "private"}))
+        self.assertFalse(model.is_private("work_item", {"visibility": "shared"}))
+        self.assertFalse(model.is_private(wi, {"visibility": "shared"}))
+        for removed in ("intake", "iteration", "task"):
+            self.assertNotIn(removed, model.KINDS)
 
     def test_validate(self):
         with self.assertRaises(model.ModelError):
             model.validate("decision", {})
         with self.assertRaises(model.ModelError):
-            model.validate("task", {"title": "x", "status": "nope"})
+            model.validate("work_item", {"title": "x", "status": "nope"})
         with self.assertRaises(model.ModelError):
-            model.validate("decision", {"title": "x", "parent": model.new_id("iteration")})
-        self.assertEqual(model.validate("task", {"title": "x"})["status"], "draft")
+            model.validate("work_item", {"title": "x", "type": "story"})
+        with self.assertRaises(model.ModelError):
+            model.validate("work_item", {"title": "x", "visibility": "public"})
+        with self.assertRaises(model.ModelError):
+            model.validate("work_item", {"title": "x", "bucket": "other"})
+        with self.assertRaises(model.ModelError):
+            model.validate("decision", {"title": "x", "parent": model.new_id("work_item")})
+        with self.assertRaises(model.ModelError):
+            model.validate("work_item", {"title": "x", "parent": model.new_id("decision")})
+        wi = model.validate("work_item", {"title": "x"})
+        self.assertEqual((wi["type"], wi["status"], wi["visibility"]), ("feature", "intake", "private"))
+        ready_wi = model.validate("work_item", {"title": "x", "status": "ready"})
+        self.assertEqual(ready_wi["visibility"], "shared")
+        tel_wi = model.validate("work_item", {"title": "x", "status": "ready", "bucket": "telemetry"})
+        self.assertEqual(tel_wi["visibility"], "private")
+        for pkey in model.PRIVATE_ONLY_WORK_ITEM_FIELDS:
+            with self.subTest(private_field=pkey):
+                with self.assertRaises(model.ModelError):
+                    model.validate("work_item", {"title": "x", "visibility": "shared", pkey: {"k": 1}})
+                # Allowed on private work_items; null is stripped cleanly even on shared.
+                priv = model.validate("work_item", {"title": "x", "visibility": "private", pkey: {"k": 1}})
+                self.assertIn(pkey, priv)
+                clean = model.validate("work_item", {"title": "x", "visibility": "shared", pkey: None})
+                self.assertNotIn(pkey, clean)
 
 
 class TestRecords(DataStoreCase):
@@ -99,12 +135,67 @@ class TestRecords(DataStoreCase):
         self.assertEqual(err["error"]["code"], "ambiguous")
         self.assertEqual(len(err["error"]["candidates"]), 2)
 
-    def test_task_needs_existing_iteration(self):
-        it = self.add(self.a, "iteration", "1.1.3")
-        self.add(self.a, "task", "t", "--parent", it["id"])
-        err = self.cli("add", "task", "--title", "t", "--parent", model.new_id("iteration"),
+    def test_work_item_parent_existence_and_cycle_rejection(self):
+        epic = self.add(self.a, "work_item", "1.1.3", "--type", "epic", "--status", "ready")
+        feat = self.add(self.a, "work_item", "feat", "--type", "feature", "--parent", epic["id"])
+        task = self.add(self.a, "work_item", "task", "--type", "task", "--parent", feat["id"])
+
+        # Missing parent is rejected.
+        err = self.cli("add", "work_item", "--title", "orphan", "--parent", model.new_id("work_item"),
                        db=self.a, expect=1)
         self.assertEqual(err["error"]["code"], "invalid")
+
+        # Self-parent on update and on add with explicit ID is rejected.
+        err = self.cli("update", epic["id"], "--parent", epic["id"], db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        self_id = model.new_id("work_item")
+        err = self.cli("add", "work_item", "--title", "self", "--id", self_id, "--parent", self_id,
+                       db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # 2-node cycle (epic -> feat -> epic) and 3-node cycle (epic -> task -> feat -> epic) rejected.
+        err = self.cli("update", epic["id"], "--parent", feat["id"], db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        self.assertIn("cycle", err["error"]["message"])
+        err = self.cli("update", epic["id"], "--parent", task["id"], db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        self.assertIn("cycle", err["error"]["message"])
+
+        # Querying by --parent, --type, and --visibility.
+        children = self.cli("q", "--kind", "work_item", "--parent", epic["alias"], db=self.a)["data"]
+        self.assertEqual([r["id"] for r in children], [feat["id"]])
+        roots = self.cli("q", "--kind", "work_item", "--parent", "none", db=self.a)["data"]
+        self.assertEqual([r["id"] for r in roots], [epic["id"]])
+        tasks = self.cli("q", "--kind", "work_item", "--type", "task", db=self.a)["data"]
+        self.assertEqual([r["id"] for r in tasks], [task["id"]])
+        shared = self.cli("q", "--kind", "work_item", "--visibility", "shared", db=self.a)["data"]
+        self.assertEqual([r["id"] for r in shared], [epic["id"]])
+        priv = self.cli("q", "--kind", "work_item", "--visibility", "private", db=self.a)["data"]
+        self.assertEqual({r["id"] for r in priv}, {feat["id"], task["id"]})
+
+    def test_work_item_shared_rejects_private_fields_and_dirty_history(self):
+        # Clean private work_item (with provenance on linked feedback) promotes to shared cleanly.
+        wi = self.add(self.a, "work_item", "clean item", "--project", "p")
+        self.assertEqual(wi["data"]["visibility"], "private")
+        fb = self.add(self.a, "feedback", "chat msg", "--project", "p",
+                      "--set", 'channel_origin={"channel":"chat"}')
+        self.cli("link", fb["alias"], "sources", wi["alias"], db=self.a)
+        promoted = self.cli("update", wi["alias"], "--status", "ready", "--visibility", "shared",
+                            db=self.a)["data"]["record"]
+        self.assertEqual((promoted["data"]["status"], promoted["data"]["visibility"]), ("ready", "shared"))
+
+        # Adding a shared work_item with any private-only field fails.
+        err = self.cli("add", "work_item", "--title", "bad", "--visibility", "shared",
+                       "--set", 'channel_origin={"c":"x"}', db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+
+        # Updating a private work_item whose rev 1 carried channel_origin to shared fails (history protection).
+        dirty = self.add(self.a, "work_item", "dirty item", "--project", "p",
+                         "--set", 'channel_origin={"c":"x"}')
+        err = self.cli("update", dirty["alias"], "--visibility", "shared",
+                       "--set", "channel_origin=null", db=self.a, expect=1)
+        self.assertEqual(err["error"]["code"], "invalid")
+        self.assertIn("earlier version", err["error"]["message"])
 
     def test_update_rev_check_and_history(self):
         rec = self.add(self.a, "decision", "d")
@@ -132,7 +223,7 @@ class TestRecords(DataStoreCase):
         self.assertEqual(self.cli("q", db=self.a)["data"], [])
 
     def test_links_supersede_and_queries(self):
-        it = self.add(self.a, "iteration", "1.1.3", "--project", "repo-a")
+        it = self.add(self.a, "work_item", "1.1.3", "--type", "epic", "--status", "ready", "--project", "repo-a")
         old = self.add(self.a, "decision", "old", "--set", 'scopes=["repo-a:src/pages/**"]')
         new = self.add(self.a, "decision", "new", "--set", 'scopes=["repo-a:src/pages/mall/*.ts"]')
         self.cli("link", new["alias"], "supersedes", old["alias"], db=self.a)
@@ -238,7 +329,7 @@ class TestCompactOutput(DataStoreCase):
 
     def test_output_leads_with_the_users_number(self):
         self.cli("link", self.old["alias"], "revises", self.new["alias"], db=self.a)
-        intake = self.add(self.a, "intake", "Ask", "--set", 'legacy=["IN-20261128-001"]')
+        intake = self.add(self.a, "work_item", "Ask", "--set", 'legacy=["IN-20261128-001"]')
         brief = self.cli("get", "x/D-1", "--brief", db=self.a)["data"]
         self.assertEqual(list(brief)[:2], ["number", "full_number"])
         self.assertNotIn(self.old["alias"], json.dumps(brief))  # nothing to report in its place
@@ -293,9 +384,9 @@ class TestDecisionLabels(DataStoreCase):
         self.assertEqual(aliases("--type", "product"), {product["alias"]})
         self.assertEqual(aliases("--type", "technical", "--status", "proposed"), {tech["alias"]})
         self.assertEqual(aliases("--type", "none"), {legacy["alias"]})
-        self.add(self.a, "iteration", "Not a decision")
+        self.add(self.a, "work_item", "Not a decision")
         self.assertEqual({r["alias"] for r in self.cli("q", "--type", "none", db=self.a)["data"]},
-                         {legacy["alias"]})  # the label is a decision's
+                         {legacy["alias"]})  # work_items always have a type; unlabelled decisions match none
         self.assertEqual(aliases("--type", "product", "--repo", "app"), {product["alias"]})
         self.assertEqual(len(aliases()), 3)  # no --type: labelled and unlabelled alike
         self.cli("q", "--type", "design", db=self.a, expect=2)
@@ -402,21 +493,100 @@ class TestMerge(DataStoreCase):
             out = self.cli("get", d1["alias"], db=db)["data"]["links"]["out"]
             self.assertEqual(out, [{"rel": "blocks", "dst": d2["id"]}], db)
 
-    def test_private_kinds_stay_local(self):
-        note = self.add(self.a, "intake", "chat request")
-        dec = self.add(self.a, "decision", "d")
-        self.cli("link", dec["alias"], "led_to", note["alias"], db=self.a)
+    def test_private_records_and_links_stay_isolated(self):
+        priv_wi = self.add(self.a, "work_item", "private request", "--project", "p")
+        shared_wi = self.add(self.a, "work_item", "shared feature", "--project", "p",
+                             "--status", "ready", "--visibility", "shared")
+        fb = self.add(self.a, "feedback", "raw chat excerpt", "--project", "p",
+                      "--set", 'channel_origin={"channel":"dingtalk"}')
+        dec = self.add(self.a, "decision", "d", "--project", "p")
+        self.cli("link", fb["alias"], "sources", shared_wi["alias"], db=self.a)
+        self.cli("link", priv_wi["alias"], "blocks_release", shared_wi["alias"], db=self.a)
+        self.cli("link", dec["alias"], "relates", priv_wi["alias"], db=self.a)
+        self.cli("link", dec["alias"], "applies_to", shared_wi["alias"], db=self.a)
+
+        # Merge without --include-private skips feedback, private work_item, and all links touching them.
         report = self.cli("merge", self.a, db=self.b)["data"]
-        self.assertEqual(report["skipped_private"], 1)
-        self.assertEqual([r["kind"] for r in self.cli("q", db=self.b)["data"]], ["decision"])
-        self.assertEqual(self.cli("get", dec["alias"], db=self.b)["data"]["links"]["out"], [])
+        self.assertEqual(report["skipped_private"], 2)
+        self.assertEqual({r["id"] for r in self.cli("q", db=self.b)["data"]}, {dec["id"], shared_wi["id"]})
+        self.assertEqual(self.cli("get", dec["alias"], db=self.b)["data"]["links"]["out"],
+                         [{"rel": "applies_to", "dst": shared_wi["id"]}])
+        self.assertEqual(self.cli("get", shared_wi["alias"], db=self.b)["data"]["links"]["in"],
+                         [{"rel": "applies_to", "src": dec["id"]}])
+
+        # export --project p never contains feedback, private work_item, or links with private src/dst.
+        proj_out = self.tmp / "proj.jsonl"
+        self.cli("export", "--project", "p", "--stable", "--out", proj_out, db=self.a)
+        proj_items = [json.loads(line) for line in proj_out.read_text(encoding="utf-8").splitlines()]
+        proj_heads = {x["id"] for x in proj_items if x["type"] == "head"}
+        self.assertEqual(proj_heads, {dec["id"], shared_wi["id"]})
+        proj_links = [(x["src"], x["rel"], x["dst"]) for x in proj_items if x["type"] == "link_event"]
+        self.assertEqual(proj_links, [(dec["id"], "applies_to", shared_wi["id"])])
+        proj_text = proj_out.read_text(encoding="utf-8")
+        self.assertNotIn("raw chat excerpt", proj_text)
+        self.assertNotIn("private request", proj_text)
+        self.assertNotIn(fb["id"], proj_text)
+        self.assertNotIn(priv_wi["id"], proj_text)
+
+        # export --user carries feedback, private work_item, and their outgoing links to shared WI-.
+        user_out = self.tmp / "user.jsonl"
+        self.cli("export", "--user", "--stable", "--out", user_out, db=self.a)
+        user_items = [json.loads(line) for line in user_out.read_text(encoding="utf-8").splitlines()]
+        user_heads = {x["id"] for x in user_items if x["type"] == "head"}
+        self.assertEqual(user_heads, {fb["id"], priv_wi["id"]})
+        user_links = {(x["src"], x["rel"], x["dst"]) for x in user_items if x["type"] == "link_event"}
+        self.assertEqual(user_links, {
+            (fb["id"], "sources", shared_wi["id"]),
+            (priv_wi["id"], "blocks_release", shared_wi["id"]),
+        })
+
+        # Merge with --include-private brings in everything.
         self.cli("merge", self.a, "--include-private", db=self.b)
-        self.assertEqual(len(self.cli("q", db=self.b)["data"]), 2)
+        self.assertEqual(len(self.cli("q", db=self.b)["data"]), 4)
+
+    def test_telemetry_work_item_locality_and_promotion(self):
+        raw_tel = self.add(self.a, "work_item", "raw noise", "--project", "p",
+                           "--set", "bucket=telemetry")
+        promoted_tel = self.add(self.a, "work_item", "promoted signal", "--project", "p",
+                                "--set", "bucket=telemetry")
+        self.cli("update", promoted_tel["alias"], "--status", "ready", db=self.a)
+        self.assertEqual(self.cli("get", promoted_tel["alias"], db=self.a)["data"]["data"]["visibility"], "private")
+
+        user_default = self.tmp / "user-default.jsonl"
+        self.cli("export", "--user", "--stable", "--out", user_default, db=self.a)
+        heads = {json.loads(l)["id"] for l in user_default.read_text().splitlines()
+                 if json.loads(l)["type"] == "head"}
+        self.assertEqual(heads, {promoted_tel["id"]})
+
+        user_with_tel = self.tmp / "user-tel.jsonl"
+        self.cli("export", "--user", "--include-telemetry", "--stable", "--out", user_with_tel, db=self.a)
+        heads_all = {json.loads(l)["id"] for l in user_with_tel.read_text().splitlines()
+                     if json.loads(l)["type"] == "head"}
+        self.assertEqual(heads_all, {raw_tel["id"], promoted_tel["id"]})
+
+    def test_work_item_and_feedback_auto_merge_additive_seen(self):
+        wi = self.add(self.a, "work_item", "dedup signal", "--set", 'seen=[{"at":"2026-01-01T00:00:00Z","n":1}]')
+        fb = self.add(self.a, "feedback", "dedup fb", "--set", 'seen_versions=["v1"]')
+        self.cli("merge", self.a, "--include-private", db=self.b)
+        self.cli("update", wi["alias"], "--set", 'seen=[{"at":"2026-01-01T00:00:00Z","n":1},{"at":"2026-01-02T00:00:00Z","n":2}]',
+                 "--set", "updated_at=2026-01-02T00:00:00Z", db=self.a)
+        self.cli("update", wi["alias"], "--set", 'seen=[{"at":"2026-01-01T00:00:00Z","n":1},{"at":"2026-01-03T00:00:00Z","n":3}]',
+                 "--set", "updated_at=2026-01-03T00:00:00Z", db=self.b)
+        self.cli("update", fb["alias"], "--set", 'seen_versions=["v1","v2"]', db=self.a)
+        self.cli("update", fb["alias"], "--set", 'seen_versions=["v1","v3"]', db=self.b)
+        rep = self.cli("merge", self.b, "--include-private", db=self.a)["data"]
+        self.assertEqual(rep["conflicts"], [])
+        self.assertEqual(set(rep["auto_merged"]), {wi["id"], fb["id"]})
+        merged_wi = self.cli("get", wi["alias"], db=self.a)["data"]["data"]
+        self.assertEqual(len(merged_wi["seen"]), 3)
+        self.assertEqual(merged_wi["updated_at"], "2026-01-03T00:00:00Z")
+        merged_fb = self.cli("get", fb["alias"], db=self.a)["data"]["data"]
+        self.assertEqual(merged_fb["seen_versions"], ["v1", "v2", "v3"])
 
     def test_export_and_import_round_trip(self):
         rec = self.add(self.a, "decision", "d")
         self.cli("update", rec["alias"], "--status", "decided", db=self.a)
-        it = self.add(self.a, "iteration", "1.1.3")
+        it = self.add(self.a, "work_item", "1.1.3", "--type", "epic", "--status", "ready")
         self.cli("link", rec["alias"], "applies_to", it["alias"], db=self.a)
         self.add(self.a, "note", "private")
         out = self.tmp / "x.jsonl"
@@ -432,9 +602,10 @@ class TestMerge(DataStoreCase):
     def test_projects_lists_the_slugs_of_the_project_part(self):
         self.add(self.a, "decision", "one", "--project", "beta")
         self.add(self.a, "decision", "two", "--project", "alpha")
-        self.add(self.a, "iteration", "three", "--set", 'projects=["alpha","gamma"]')
+        self.add(self.a, "work_item", "three", "--status", "ready", "--set", 'projects=["alpha","gamma"]')
         self.add(self.a, "decision", "no project")
-        self.add(self.a, "intake", "private", "--project", "secret")
+        self.add(self.a, "work_item", "private", "--project", "secret")
+        self.add(self.a, "feedback", "private fb", "--project", "secret-fb")
         self.assertEqual(self.cli("projects", db=self.a)["data"], ["alpha", "beta", "gamma"])
 
     def test_versions_keep_branch_and_repo_outside_the_hash(self):
@@ -875,9 +1046,10 @@ class TestImport(DataStoreCase):
         self.assertIn("推翻 or 作废 without a decision", reasons)
 
         it = self.cli("get", "9.9.9", db=self.a)["data"]
-        self.assertEqual((it["kind"], it["data"]["tapd_story"], it["data"]["workdir"]),
-                         ("iteration", "7770000", "local/requirements/7770000"))
-        tasks = self.cli("q", "--kind", "task", db=self.a)["data"]
+        self.assertEqual((it["kind"], it["data"]["type"], it["data"]["visibility"],
+                          it["data"]["tapd_story"], it["data"]["workdir"]),
+                         ("work_item", "epic", "shared", "7770000", "local/requirements/7770000"))
+        tasks = self.cli("q", "--kind", "work_item", "--type", "task", db=self.a)["data"]
         self.assertEqual(sorted(t["data"]["title"] for t in tasks), ["T-01 第一项", "子需求乙", "子需求甲"])
         self.assertTrue(all(t["data"]["parent"] == it["id"] for t in tasks))
 
@@ -898,11 +1070,35 @@ class TestImport(DataStoreCase):
         self.assertIn(("applies_to", it["id"]), rels)
 
         intake = self.cli("get", "IN-1", db=self.a)["data"]
+        self.assertEqual((intake["kind"], intake["data"]["visibility"], intake["data"]["status"],
+                          intake["data"]["parent"]),
+                         ("work_item", "private", "intake", it["id"]))
         out_links = {(l["rel"], l["dst"]) for l in intake["links"]["out"]}
-        self.assertIn(("led_to", it["id"]), out_links)
         self.assertIn(("source", "some/path.md#D-1"), out_links)
         other = self.cli("get", "other-req", db=self.a)["data"]
-        self.assertEqual((other["data"]["title"], other["data"]["status"]), ("另一个需求", "draft"))
+        self.assertEqual((other["data"]["title"], other["data"]["status"]), ("另一个需求", "ready"))
+
+    def test_import_splits_private_provenance_into_feedback_sidecar(self):
+        intake_dir = self.ws / "local" / "intake" / "items"
+        (intake_dir / "IN-2.json").write_text(json.dumps(
+            {"id": "IN-2", "title": "群聊反馈", "state": "accepted",
+             "channel_origin": {"channel": "dingtalk", "chat_id": "cid-1"},
+             "reports": [{"text": "raw quote"}], "history": []},
+            ensure_ascii=False), encoding="utf-8")
+        self.run_import()
+        wi = self.cli("get", "IN-2", db=self.a)["data"]
+        self.assertEqual((wi["kind"], wi["data"]["status"], wi["data"]["visibility"]),
+                         ("work_item", "ready", "private"))
+        for pkey in model.PRIVATE_ONLY_WORK_ITEM_FIELDS:
+            self.assertNotIn(pkey, wi["data"])
+        fbs = self.cli("q", "--kind", "feedback", db=self.a)["data"]
+        self.assertEqual(len(fbs), 1)
+        fb = self.cli("get", fbs[0]["alias"], db=self.a)["data"]
+        self.assertEqual(fb["data"]["channel_origin"], {"channel": "dingtalk", "chat_id": "cid-1"})
+        self.assertIn({"rel": "sources", "dst": wi["id"]}, fb["links"]["out"])
+        # Because private fields were split to FB-, promoting the imported WI to shared succeeds cleanly!
+        promoted = self.cli("update", wi["alias"], "--visibility", "shared", db=self.a)["data"]["record"]
+        self.assertEqual(promoted["data"]["visibility"], "shared")
 
     def test_import_is_idempotent_and_updates_changed_rows(self):
         first = self.run_import()["data"]
@@ -973,7 +1169,7 @@ class TestImport(DataStoreCase):
         self.assertTrue(any("duplicate import key" in i["reason"] for i in first["issues"]))
         again = self.run_import()["data"]
         self.assertEqual((again["created"], again["updated"]), (0, 0))
-        tasks = self.cli("q", "--kind", "task", db=self.a)["data"]
+        tasks = self.cli("q", "--kind", "work_item", "--type", "task", db=self.a)["data"]
         self.assertEqual(sorted(t["data"]["title"] for t in tasks), ["T-01 第一项", "子需求乙", "子需求甲"])
 
     def test_imports_on_two_machines_converge(self):
@@ -1288,11 +1484,13 @@ class TestDecisionStages(DataStoreCase):
         self.assertEqual(brief_rows[0]["promoted_by"], [{"alias": d["alias"]}])
 
     def test_migrate_stage_script_idempotent_on_jsonl(self):
-        # Create iterations in different phases and a release, plus unstaged decisions.
-        it_proto = self.add(self.a, "iteration", "proto-it", "--project", "p",
-                            "--set", "phase=prototype")
-        it_dev = self.add(self.a, "iteration", "dev-it", "--project", "p", "--status", "in_progress")
-        it_done = self.add(self.a, "iteration", "done-it", "--project", "p", "--status", "released")
+        # Create work_items in different phases and a release, plus unstaged decisions.
+        it_proto = self.add(self.a, "work_item", "proto-it", "--type", "epic", "--status", "ready",
+                            "--project", "p", "--set", "phase=prototype")
+        it_dev = self.add(self.a, "work_item", "dev-it", "--type", "epic", "--project", "p",
+                          "--status", "in_progress")
+        it_done = self.add(self.a, "work_item", "done-it", "--type", "epic", "--project", "p",
+                           "--status", "released")
         rel = self.add(self.a, "release", "v1.0", "--project", "p")
 
         d_proto = self.add(self.a, "decision", "p-dec", "--project", "p")
@@ -1355,9 +1553,10 @@ class TestDecisionStages(DataStoreCase):
                          "online")
 
     def test_migrate_stage_script_on_sqlite_db_and_errors(self):
-        it_proto = self.add(self.a, "iteration", "proto-it", "--project", "p",
-                            "--set", "phase=prototype")
-        task = self.add(self.a, "task", "proto-task", "--project", "p", "--parent", it_proto["id"])
+        it_proto = self.add(self.a, "work_item", "proto-it", "--type", "epic", "--status", "ready",
+                            "--project", "p", "--set", "phase=prototype")
+        task = self.add(self.a, "work_item", "proto-task", "--type", "task", "--status", "ready",
+                        "--project", "p", "--parent", it_proto["id"])
         d_task = self.add(self.a, "decision", "task-linked", "--project", "p")
         self.cli("link", d_task["alias"], "applies_to", task["alias"], db=self.a)
 
