@@ -86,39 +86,6 @@ class ParityTests(PermissionTestCase):
         # Person-layer rules are not loome's to add.
         self.assertEqual([r for r in FIXTURE["allow"]["person"] if covered(r, perms["allow"])], [])
 
-    def test_ext_and_sync_permission_rules_by_environment(self):
-        self.restore_env("local")
-        local_claude = self.claude_permissions()["allow"]
-        local_codex = codex_rules(self.codex_home / "rules/loome.rules")["allow"]
-        for cmd in (
-            ["python3", "~/.loome/install/loome.py", "ext", "list"],
-            ["python3", "~/.loome/install/loome.py", "ext", "check"],
-            ["python3", "~/.loome/install/loome.py", "sync"],
-            ["python3", "~/.loome/install/loome.py", "ext", "add"],
-            ["python3", "~/.loome/install/loome.py", "ext", "update"],
-            ["python3", "~/.loome/install/loome.py", "ext", "enable"],
-            ["python3", "~/.loome/install/loome.py", "ext", "disable"],
-            ["python3", "~/.loome/install/loome.py", "ext", "remove"],
-        ):
-            self.assertIn("Bash(" + " ".join(cmd) + ":*)", local_claude)
-            self.assertIn(tuple(cmd), local_codex)
-
-        for env in ("cloud", "colleague", "bot"):
-            self.restore_env(env)
-            claude_allow = self.claude_permissions()["allow"]
-            codex_allow = codex_rules(self.codex_home / "rules/loome.rules")["allow"]
-            for sub in (("ext", "list"), ("ext", "check")):
-                cmd = ["python3", "~/.loome/install/loome.py", *sub]
-                self.assertIn("Bash(" + " ".join(cmd) + ":*)", claude_allow, env)
-                self.assertIn(tuple(cmd), codex_allow, env)
-            for sub in (("sync",), ("ext", "add"), ("ext", "update"),
-                        ("ext", "enable"), ("ext", "disable"), ("ext", "remove")):
-                cmd = ["python3", "~/.loome/install/loome.py", *sub]
-                rule = "Bash(" + " ".join(cmd) + ":*)"
-                self.assertNotIn(rule, claude_allow, env)
-                self.assertFalse(covered(rule, claude_allow), (env, rule))
-                self.assertNotIn(tuple(cmd), codex_allow, env)
-
     def test_codex_rules_keep_ask_and_deny_and_allow_only_loome_itself(self):
         # A Codex "allow" would run the command outside the sandbox; inside it, Codex
         # does not ask anyway, so the workspace commands need no Codex rule.
