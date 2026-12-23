@@ -242,8 +242,10 @@ def _is_zero_commit_branch(
             tip_low = branch_sha.strip().lower()
             base_low = base_str.lower()
             return tip_low == base_low or tip_low.startswith(base_low) or base_low.startswith(tip_low)
-    if isinstance(observed_git, dict) and observed_git.get("commits_ahead") == 0:
-        return True
+    if isinstance(observed_git, dict):
+        ahead = observed_git.get("commits_ahead")
+        if not isinstance(ahead, bool) and ahead == 0:
+            return True
     return False
 
 
@@ -695,7 +697,10 @@ def _inspect_run(
     raw_repos = ap.get("repos")
     obs_git = ap.get("observed_git") if isinstance(ap.get("observed_git"), dict) else None
     obs_repos = obs_git.get("repos") if obs_git and isinstance(obs_git.get("repos"), list) else []
-    if isinstance(raw_repos, list) and any(isinstance(e, dict) for e in raw_repos):
+    dict_repos = [e for e in raw_repos if isinstance(e, dict)] if isinstance(raw_repos, list) else []
+    if dict_repos:
+        if not obs_repos and obs_git and len(dict_repos) == 1:
+            obs_repos = [obs_git]
         repo_infos = [
             _inspect_repo_entry(
                 e,
@@ -703,7 +708,7 @@ def _inspect_run(
                 resolve_repo,
                 obs_repos[i] if i < len(obs_repos) and isinstance(obs_repos[i], dict) else None,
             )
-            for i, e in enumerate(raw_repos) if isinstance(e, dict)
+            for i, e in enumerate(dict_repos)
         ]
         all_repos_resolved = bool(repo_infos) and all(ri["repo"] is not None for ri in repo_infos)
         all_branches_absent = all_repos_resolved and all(ri["branch_absent"] for ri in repo_infos)
@@ -883,8 +888,8 @@ def _inspect_run(
         "dirty_files": dirty_files,
         "target_refs": target_refs,
         "base_ref": base_ref,
-        "merge_reason": merge_reason,
-        "merged_into": merged_into,
+        "merge_reason": merge_reason if classification == "merged" else None,
+        "merged_into": merged_into if classification == "merged" else None,
         "work_info": work_info,
         "hitl_status": hitl_status,
         "hitl_ids": hitl_ids,
@@ -1226,24 +1231,33 @@ def _is_eligible_done_run(row: dict) -> bool:
     return bool(row.get("intake_ref"))
 
 
-def _enrich_links(db: Any, recs: list[dict], warnings: list[str]) -> list[dict]:
-    """Hydrate `links` on `db.q()` records via `db.get_many` (folds `link_events.removes`)."""
+def _enrich_links(db: Any, recs: list[dict], warnings: list[str]) -> list[dict] | None:
+    """Hydrate `links` on `db.q()` records via `db.get_many` (folds `link_events.removes`).
+
+    Returns `None` (fail closed) if `db.get_many` raises or omits/errors any requested record ID.
+    """
     if not recs or not hasattr(db, "get_many"):
         return recs
     ids = [str(r["id"]) for r in recs if r.get("id")]
     if not ids:
         return recs
     try:
-        full = db.get_many(ids) or []
+        full = db.get_many(ids)
     except Exception as exc:  # noqa: BLE001
         warnings.append(f"sync_completed_work get_many failed: {type(exc).__name__}: {exc}")
-        return recs
-    by_id = {
-        str(item["id"]): item
-        for item in full
-        if isinstance(item, dict) and item.get("id") and "error" not in item
-    }
-    return [by_id.get(str(r.get("id")), r) for r in recs]
+        return None
+    if not isinstance(full, list):
+        warnings.append("sync_completed_work get_many returned non-list payload; failing closed")
+        return None
+    by_id: dict[str, dict] = {}
+    for item in full:
+        if isinstance(item, dict) and item.get("id") and "error" not in item:
+            by_id[str(item["id"])] = item
+    missing = [rid for rid in ids if rid not in by_id]
+    if missing:
+        warnings.append(f"sync_completed_work get_many missing/errored record(s): {', '.join(missing[:5])}; failing closed")
+        return None
+    return [by_id[str(r["id"])] if r.get("id") else r for r in recs]
 
 
 def sync_completed_work(
@@ -1303,6 +1317,8 @@ def sync_completed_work(
         return out
 
     linked_recs = _enrich_links(db, linked_recs, out["warnings"])
+    if linked_recs is None:
+        return out
     try:
         iter_recs = [r for r in (db.q(kind="iteration", limit=0) or []) if isinstance(r, dict)]
         task_recs = [r for r in (db.q(kind="task", limit=0) or []) if isinstance(r, dict)]
@@ -1352,17 +1368,34 @@ def sync_completed_work(
             if any(k in open_iter_hitl_refs for k in _record_keys(it_rec)):
                 open_iter_ids_hitl.add(it_rec["id"])
 
+    open_iter_ids: set[str] = set()
     for st in OPEN_RUN_STATUSES:
         for row in store.list_runs(status=st, kind="background", limit=MAX_RUNS):
-            ap = _ap(_sa(row))
+            sa = _sa(row)
+            ap = _ap(sa)
             if ap.get("repro") or ap.get("prep"):
                 continue
             iref = row.get("intake_ref")
-            if not iref:
-                continue
-            rec = intake_by_key.get(str(iref))
-            if rec is not None:
-                open_intake_ids.add(rec["id"])
+            if iref:
+                iref_str = str(iref)
+                rec = intake_by_key.get(iref_str)
+                if rec is not None:
+                    open_intake_ids.add(rec["id"])
+                it_direct = iter_by_key.get(iref_str)
+                if it_direct is not None:
+                    open_iter_ids.add(it_direct["id"])
+            binding = sa.get("binding") if isinstance(sa.get("binding"), dict) else {}
+            b_intake = binding.get("intake_ref")
+            if b_intake:
+                rec = intake_by_key.get(str(b_intake))
+                if rec is not None:
+                    open_intake_ids.add(rec["id"])
+            for b_key in ("iteration_ref", "issue_ref"):
+                b_ref = binding.get(b_key)
+                if b_ref:
+                    it_bound = iter_by_key.get(str(b_ref))
+                    if it_bound is not None:
+                        open_iter_ids.add(it_bound["id"])
 
     eligible_intake_ids: set[str] = set()
     for row in done_rows:
@@ -1401,7 +1434,7 @@ def sync_completed_work(
         ist = str(idata.get("status") or "").lower()
         if ist not in ACTIVE_ITER_STATUSES:
             continue
-        if it_id in iter_with_open_tasks or it_id in open_iter_ids_hitl:
+        if it_id in iter_with_open_tasks or it_id in open_iter_ids_hitl or it_id in open_iter_ids:
             continue
         linked_intakes = iter_intakes_map.get(it_id, set())
         blocked = False

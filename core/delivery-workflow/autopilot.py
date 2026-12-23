@@ -4356,8 +4356,11 @@ def _ready_reconcile_phase(
         return
     res = ready_reconcile.reconcile(sr, db=ready_reconcile_db, apply=True, now=now, resolve_repo=resolve_repo)
     summary = {"counts": res["counts"], "archived": [a["run_id"] for a in res["archived"]]}
-    if res.get("synced_done"):
-        summary["synced_done"] = res["synced_done"]
+    synced = res.get("synced_done")
+    if synced:
+        summary["synced_done"] = synced
+        for warn in synced.get("warnings") or []:
+            out["warnings"].append(warn)
     _record_periodic(sr, "ready_reconcile", now, summary)
     out["ready_reconcile"] = summary
 

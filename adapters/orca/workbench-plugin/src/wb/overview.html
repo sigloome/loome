@@ -719,8 +719,9 @@
     if (Array.isArray(ovLabels)) {
       for (const entry of ovLabels) {
         if (typeof entry === 'string') {
-          const cnt = items.filter(x => x && itemLabels(x).includes(entry)).length;
-          push(entry, cnt);
+          const clean = entry.trim();
+          const cnt = clean ? items.filter(x => x && itemLabels(x).includes(clean)).length : 0;
+          push(clean, cnt);
         } else if (entry && typeof entry === 'object') {
           push(entry.name || entry.label || entry.id, entry.count);
         }
@@ -1142,7 +1143,7 @@
         dot: 'done', stage: 'done',
       },
       {
-        key: 'future', label: '未来要做', val: bk.future,
+        key: 'future', label: '未来/挂起', val: bk.future,
         delta: 'Deferred ' + (futureSplit.deferred || 0) + ' · 条件触发 ' + (futureSplit.gated || 0),
         foot: '含 revisit_at / trigger / 依赖门控',
         dot: 'future', stage: 'future',

@@ -919,6 +919,107 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertIsNotNone(out["ready_reconcile"])
         self.assertEqual(spy.call_count, 1)
 
+    def test_enrich_links_fails_closed_on_exception_or_error_or_missing(self):
+        """[IT-0195d245] get_many failure/error/missing fails closed without mutating any record."""
+        it = self.db.add("iteration", {"title": "Fail closed iter", "status": "in_progress", "project": "demo"}, key="IT-fc")["record"]
+        inc = self.db.add("intake", {"title": "Fail closed intake", "status": "linked", "work_items": [it["id"]]}, key="IN-fc")["record"]
+        self._store().create_run(run_id="r-fc-done", kind="background", status="done", intake_ref=inc["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        updates: list[tuple] = []
+
+        class FailingGetManyDb:
+            def __init__(self, real, mode):
+                self._real = real
+                self._mode = mode
+
+            def q(self, **kw):
+                return self._real.q(**kw)
+
+            def get_many(self, refs):
+                if self._mode == "raise":
+                    raise RuntimeError("boom")
+                if self._mode == "error_entry":
+                    return [{"ref": refs[0], "error": "not_found", "message": "gone"}]
+                return []
+
+            def update(self, *args, **kw):
+                updates.append((args, kw))
+                return self._real.update(*args, **kw)
+
+        for mode in ("raise", "error_entry", "missing"):
+            res = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=FailingGetManyDb(self.db, mode))
+            self.assertEqual(res["iterations"], [], mode)
+            self.assertEqual(res["intakes"], [], mode)
+            self.assertTrue(res["warnings"], mode)
+        self.assertEqual(updates, [])
+        self.assertEqual(self.db.get(it["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc["id"])["data"]["status"], "linked")
+
+    def test_open_run_bound_directly_to_iteration_blocks_closure(self):
+        """[IT-0195d245] open run bound via binding.iteration_ref or intake_ref==iteration blocks closure."""
+        # Case A: open run bound via start_args.binding.iteration_ref
+        it_a = self.db.add("iteration", {"title": "Bound iter A", "status": "in_progress", "project": "demo"}, key="IT-bnd-a")["record"]
+        inc_a = self.db.add("intake", {"title": "Bound intake A", "status": "linked", "work_items": [it_a["id"]]}, key="IN-bnd-a")["record"]
+        self._store().create_run(run_id="r-bnd-a-done", kind="background", status="done", intake_ref=inc_a["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-bnd-a-open", kind="background", status="running",
+                                 start_args={"binding": {"iteration_ref": it_a["alias"]}, "autopilot": {}})
+
+        # Case B: open run with row.intake_ref pointing directly to the iteration
+        it_b = self.db.add("iteration", {"title": "Bound iter B", "status": "in_progress", "project": "demo"}, key="IT-bnd-b")["record"]
+        inc_b = self.db.add("intake", {"title": "Bound intake B", "status": "linked", "work_items": [it_b["id"]]}, key="IN-bnd-b")["record"]
+        self._store().create_run(run_id="r-bnd-b-done", kind="background", status="done", intake_ref=inc_b["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-bnd-b-open", kind="background", status="ready", intake_ref=it_b["id"],
+                                 start_args={"autopilot": {}})
+
+        # Case C: open run bound via binding.issue_ref pointing to the iteration
+        it_c = self.db.add("iteration", {"title": "Bound iter C", "status": "in_progress", "project": "demo"}, key="IT-bnd-c")["record"]
+        inc_c = self.db.add("intake", {"title": "Bound intake C", "status": "linked", "work_items": [it_c["id"]]}, key="IN-bnd-c")["record"]
+        self._store().create_run(run_id="r-bnd-c-done", kind="background", status="done", intake_ref=inc_c["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-bnd-c-open", kind="background", status="waiting",
+                                 start_args={"binding": {"issue_ref": it_c["id"]}, "autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+        for it_rec, inc_rec in ((it_a, inc_a), (it_b, inc_b), (it_c, inc_c)):
+            self.assertEqual(self.db.get(it_rec["id"])["data"]["status"], "in_progress")
+            self.assertEqual(self.db.get(inc_rec["id"])["data"]["status"], "linked")
+
+    def test_self_apply_with_open_non_h4_hitl_and_all_cancelled_iterations(self):
+        """[IT-0195d245] self_apply with open non-H4 HITL stays undecided; all-cancelled intake stays linked."""
+        self._store().create_run(
+            run_id="run-sa-h6",
+            kind="background",
+            status="ready",
+            branch="autopilot/sa-h6",
+            worktree=str(self.tmp / "missing-sa-h6"),
+            start_args={"autopilot": {"repo": str(self.repo), "base": "origin/main", "applied": "abc9999"}},
+        )
+        hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title="Open H6 on self-applied run",
+            choices=["keep waiting"],
+            gate="H6",
+            origin={"kind": "run", "mode": "question", "run_id": "run-sa-h6"},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(res["counts"]["merged"], 0)
+        self.assertEqual(self._store().get_run("run-sa-h6")["status"], "ready")
+
+        it_can = self.db.add("iteration", {"title": "Cancelled only", "status": "cancelled", "project": "demo"}, key="IT-all-can")["record"]
+        inc_can = self.db.add("intake", {"title": "Intake all cancelled", "status": "linked", "work_items": [it_can["id"]]}, key="IN-all-can")["record"]
+        self._store().create_run(run_id="r-all-can", kind="background", status="done", intake_ref=inc_can["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+        self.assertEqual(self.db.get(inc_can["id"])["data"]["status"], "linked")
+
 
 if __name__ == "__main__":
     unittest.main()
