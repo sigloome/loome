@@ -1109,6 +1109,40 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(it_dis["id"])["data"]["status"], "in_progress")
         self.assertEqual(self.db.get(inc_dis["id"])["data"]["status"], "linked")
 
+    def test_open_stops_ask_issue_hitl_blocks_closure(self):
+        """[IT-0195d245] Open record_kind=issue HITL (via ref or issue field) blocks closure."""
+        it_ref = self.db.add("iteration", {"title": "Stop ref iter", "status": "in_progress", "project": "demo"}, key="IT-stop-ref")["record"]
+        inc_ref = self.db.add("intake", {"title": "Stop ref intake", "status": "linked", "work_items": [it_ref["id"]]}, key="IN-stop-ref")["record"]
+        self._store().create_run(run_id="r-stop-ref", kind="background", status="done", intake_ref=inc_ref["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Hard gate via ref",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "issue", "ref": it_ref["id"]},
+        )
+
+        it_iss = self.db.add("iteration", {"title": "Stop issue iter", "status": "in_progress", "project": "demo"}, key="IT-stop-iss")["record"]
+        inc_iss = self.db.add("intake", {"title": "Stop issue intake", "status": "linked", "work_items": [it_iss["id"]]}, key="IN-stop-iss")["record"]
+        self._store().create_run(run_id="r-stop-iss", kind="background", status="done", intake_ref=inc_iss["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Hard gate via issue field",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "issue", "ref": "other-ref", "issue": inc_iss["id"]},
+        )
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+        self.assertEqual(self.db.get(it_ref["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_ref["id"])["data"]["status"], "linked")
+        self.assertEqual(self.db.get(it_iss["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_iss["id"])["data"]["status"], "linked")
+
 
 if __name__ == "__main__":
     unittest.main()

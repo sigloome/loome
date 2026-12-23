@@ -3756,7 +3756,8 @@ def _repro_outcome(row: dict, status: str, result: dict | None, *,
                            "basis": (ap.get("repro") or {}).get("basis")}
     if status != "ready":
         error = ((_sa(row).get("last_result") or {}).get("error") or {}).get("message")
-        return {**out, "outcome": "failed", "code": row.get("error_code") or status,
+        code = row.get("error_code") or ("no_result" if status == "done" else status)
+        return {**out, "outcome": "failed", "code": code,
                 **({"evidence": error} if error else {})}
     result = result or {}
     repos, branch = _extract_discovered_repos_branch(

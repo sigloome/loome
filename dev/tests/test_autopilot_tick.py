@@ -1300,6 +1300,7 @@ class ReproTests(Base):
             row = self.store().get_run(rid)
             self.assertEqual(row["status"], "done", rid)
             self.assertTrue(row["start_args"]["autopilot"]["repro_done"], rid)
+        self.assertEqual(autopilot._repro_outcome({"run_id": "r-done-err", "start_args": {}}, "done", None)["code"], "no_result")
 
     def test_ap_tick_ac37_a_handled_repro_row_never_blocks_the_dev_run(self):
         """[AP-TICK.AC37] once a failed repro run is handled, the item starts when it becomes ready."""

@@ -392,9 +392,11 @@ def _hitl_index(sr: Path) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
             by_run.setdefault(str(rid), []).append(item)
         if item.get("status") == "open" and origin.get("kind") == "record":
             rkind = origin.get("record_kind")
-            rref = origin.get("ref")
-            if isinstance(rkind, str) and rkind and rref:
-                open_by_record.setdefault(rkind, set()).add(str(rref))
+            if isinstance(rkind, str) and rkind:
+                for key in ("ref", "issue"):
+                    val = origin.get(key)
+                    if isinstance(val, str) and val:
+                        open_by_record.setdefault(rkind, set()).add(val)
     return by_run, open_by_record
 
 
@@ -1356,15 +1358,16 @@ def sync_completed_work(
             if it_rec is not None:
                 iter_with_open_tasks.add(it_rec["id"])
 
+    open_issue_hitl_refs = open_hitl_by_record.get("issue", set())
     open_intake_ids: set[str] = set()
-    open_intake_hitl_refs = open_hitl_by_record.get("intake", set())
+    open_intake_hitl_refs = open_hitl_by_record.get("intake", set()) | open_issue_hitl_refs
     if open_intake_hitl_refs:
         for rec in linked_recs:
             if any(k in open_intake_hitl_refs for k in _record_keys(rec)):
                 open_intake_ids.add(rec["id"])
 
     open_iter_ids_hitl: set[str] = set()
-    open_iter_hitl_refs = open_hitl_by_record.get("iteration", set())
+    open_iter_hitl_refs = open_hitl_by_record.get("iteration", set()) | open_issue_hitl_refs
     if open_iter_hitl_refs:
         for it_rec in iter_recs:
             if any(k in open_iter_hitl_refs for k in _record_keys(it_rec)):
@@ -1476,7 +1479,7 @@ def sync_completed_work(
 
     for it_rec in candidate_it_recs:
         it_id = it_rec["id"]
-        if candidate_it_recs and hasattr(db, "get_many"):
+        if hasattr(db, "get_many"):
             entry = pre_release_map.get(it_id)
             if not isinstance(entry, dict) or not isinstance(entry.get("open_hard"), list):
                 out["warnings"].append(
