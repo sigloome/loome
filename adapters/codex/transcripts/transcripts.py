@@ -562,3 +562,166 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                         "detail": _redact_text(f"{tname}: {out_text}"),
                     })
     return events
+
+
+_TEL_MAX_API_MS = 600_000
+_TEL_MAX_TOOL_MS = 600_000
+_TEL_MAX_HUMAN_MS = 1_800_000
+
+
+def _tel_ts_ms(raw) -> int | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _tel_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
+    """Return `(host, session_id, path)` for Codex rollout transcripts under `sessions/`."""
+    root = codex_home(env) / "sessions"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    out: list[tuple[str, str, Path]] = []
+    for p in sorted(root.rglob("rollout-*.jsonl")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        name = p.stem
+        # rollout-YYYY-MM-DDTHH-MM-SS-<session_id>
+        parts = name.split("-")
+        sid = "-".join(parts[6:]) if len(parts) > 6 else name
+        if not SESSION_ID.match(sid):
+            sid = name[:128]
+        out.append(("codex", sid, p))
+    return out
+
+
+def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
+    """Parse one Codex rollout JSONL line into normalized telemetry events."""
+    ts_ms = _tel_ts_ms(rec.get("timestamp"))
+    if ts_ms is None:
+        return []
+    t = rec.get("type")
+    p = rec.get("payload") if isinstance(rec.get("payload"), dict) else {}
+    last_ts = state.get("last_ts_ms")
+    last_kind = state.get("last_kind")
+    events: list[dict] = []
+
+    if t == "turn_context":
+        raw_model = p.get("model")
+        if isinstance(raw_model, str) and raw_model.strip():
+            state["last_model"] = raw_model.strip()
+        state["last_kind"] = "turn_start"
+        state["last_ts_ms"] = ts_ms
+        return events
+
+    if t == "event_msg":
+        et = str(p.get("type") or "")
+        if et == "token_count":
+            info = p.get("info") if isinstance(p.get("info"), dict) else {}
+            last_usage = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+            total_usage = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else None
+            prev_total = state.get("codex_prev_total") if isinstance(state.get("codex_prev_total"), dict) else {}
+            raw_in = out_tok = cache_read = cache_write = 0
+            if last_usage:
+                raw_in = _tel_int(last_usage.get("input_tokens"))
+                out_tok = _tel_int(last_usage.get("output_tokens"))
+                cache_read = _tel_int(last_usage.get("cached_input_tokens"))
+                cache_write = _tel_int(last_usage.get("cache_write_input_tokens"))
+            elif total_usage:
+                raw_in = max(0, _tel_int(total_usage.get("input_tokens")) - _tel_int(prev_total.get("input_tokens")))
+                out_tok = max(0, _tel_int(total_usage.get("output_tokens")) - _tel_int(prev_total.get("output_tokens")))
+                cache_read = max(0, _tel_int(total_usage.get("cached_input_tokens")) - _tel_int(prev_total.get("cached_input_tokens")))
+                cache_write = max(0, _tel_int(total_usage.get("cache_write_input_tokens")) - _tel_int(prev_total.get("cache_write_input_tokens")))
+            if total_usage:
+                state["codex_prev_total"] = {
+                    "input_tokens": _tel_int(total_usage.get("input_tokens")),
+                    "output_tokens": _tel_int(total_usage.get("output_tokens")),
+                    "cached_input_tokens": _tel_int(total_usage.get("cached_input_tokens")),
+                    "cache_write_input_tokens": _tel_int(total_usage.get("cache_write_input_tokens")),
+                }
+            # OpenAI convention: cached_input_tokens is a subset of input_tokens.
+            uncached_in = max(0, raw_in - cache_read)
+            ctx_tok = raw_in + cache_write
+            pending_tc = _tel_int(state.get("pending_turn_tool_calls"))
+            state["pending_turn_tool_calls"] = 0
+            duration_ms = 0
+            if isinstance(last_ts, int) and last_kind in ("human", "tool", "turn_start"):
+                delta = ts_ms - last_ts
+                if 0 < delta <= _TEL_MAX_API_MS:
+                    duration_ms = delta
+            if uncached_in or out_tok or cache_read or cache_write:
+                events.append({
+                    "ts_ms": ts_ms,
+                    "kind": "api",
+                    "model": state.get("last_model"),
+                    "dedup_key": f"tc:{ts_ms}:{raw_in}:{out_tok}" if rec.get("ordinal") is None else f"ord:{rec.get('ordinal')}",
+                    "duration_ms": duration_ms,
+                    "input_tokens": uncached_in,
+                    "output_tokens": out_tok,
+                    "cache_read_tokens": cache_read,
+                    "cache_write_tokens": cache_write,
+                    "context_tokens": ctx_tok,
+                    "tool_calls": pending_tc,
+                })
+                state["last_kind"] = "api"
+                state["last_ts_ms"] = ts_ms
+        elif et == "task_started":
+            state["last_kind"] = "turn_start"
+            state["last_ts_ms"] = ts_ms
+        return events
+
+    if t == "response_item":
+        pt = str(p.get("type") or "")
+        if pt in ("function_call", "custom_tool_call"):
+            state["pending_turn_tool_calls"] = _tel_int(state.get("pending_turn_tool_calls")) + 1
+            cid = p.get("call_id") or p.get("id")
+            if cid:
+                call_map = state.setdefault("call_names", {})
+                call_map[str(cid)] = str(p.get("name") or "")
+                if len(call_map) > 256:
+                    keys = list(call_map.keys())[-128:]
+                    state["call_names"] = {k: call_map[k] for k in keys}
+            state["last_kind"] = "tool_call"
+            state["last_ts_ms"] = ts_ms
+        elif pt in ("function_call_output", "custom_tool_call_output"):
+            cid = str(p.get("call_id") or p.get("id") or "")
+            tool_name = (state.get("call_names") or {}).get(cid) or None
+            duration_ms = 0
+            if isinstance(last_ts, int) and last_kind in ("tool_call", "api", "tool"):
+                delta = ts_ms - last_ts
+                if 0 < delta <= _TEL_MAX_TOOL_MS:
+                    duration_ms = delta
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "tool",
+                "tool_name": tool_name,
+                "duration_ms": duration_ms,
+            })
+            state["last_kind"] = "tool"
+            state["last_ts_ms"] = ts_ms
+        elif pt == "message" and p.get("role") == "user":
+            if _user_text(p.get("content")):
+                duration_ms = 0
+                if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+                    delta = ts_ms - last_ts
+                    if 0 < delta <= _TEL_MAX_HUMAN_MS:
+                        duration_ms = delta
+                events.append({
+                    "ts_ms": ts_ms,
+                    "kind": "human",
+                    "duration_ms": duration_ms,
+                })
+                state["last_kind"] = "human"
+                state["last_ts_ms"] = ts_ms
+    return events

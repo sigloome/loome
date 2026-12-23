@@ -619,3 +619,146 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
                 })
 
     return events
+
+
+_TEL_MAX_API_MS = 600_000
+_TEL_MAX_TOOL_MS = 600_000
+_TEL_MAX_HUMAN_MS = 1_800_000
+
+
+def _tel_ts_ms(raw) -> int | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _tel_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
+    """Return `(host, session_id, path)` for Antigravity Desktop, CLI, and Orca session transcripts."""
+    out: list[tuple[str, str, Path]] = []
+    seen: set[Path] = set()
+    for _label, root in antigravity_roots(env):
+        brain = root / "brain"
+        if brain.is_symlink() or not brain.is_dir():
+            continue
+        try:
+            entries = sorted(brain.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for cdir in entries:
+            if cdir.is_symlink() or not cdir.is_dir():
+                continue
+            sid = cdir.name
+            if not SESSION_ID.match(sid):
+                continue
+            cand = cdir / ".system_generated" / "logs" / "transcript.jsonl"
+            if not _safe_transcript_path(brain, cand):
+                continue
+            try:
+                resolved = cand.resolve()
+            except OSError:
+                continue
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            out.append(("antigravity", sid, cand))
+    return out
+
+
+def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
+    """Parse one Antigravity `transcript.jsonl` step into normalized telemetry events."""
+    ts_ms = _tel_ts_ms(rec.get("created_at"))
+    if ts_ms is None:
+        return []
+    stype = rec.get("type")
+    source = rec.get("source")
+    last_ts = state.get("last_ts_ms")
+    last_kind = state.get("last_kind")
+    events: list[dict] = []
+
+    if stype == "PLANNER_RESPONSE" and source == "MODEL":
+        raw_model = rec.get("model") or rec.get("model_name")
+        model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else state.get("last_model")
+        if model:
+            state["last_model"] = model
+        in_tok = _tel_int(rec.get("input_tokens"))
+        out_tok = _tel_int(rec.get("output_tokens"))
+        cache_read = _tel_int(rec.get("cache_read_tokens"))
+        cache_write = _tel_int(rec.get("cache_write_tokens"))
+        ctx_tok = in_tok + cache_read + cache_write
+        tcs = rec.get("tool_calls")
+        tc_names = [
+            str(tc.get("name") or "")
+            for tc in (tcs if isinstance(tcs, list) else [])
+            if isinstance(tc, dict)
+        ]
+        duration_ms = 0
+        if isinstance(last_ts, int) and last_kind in ("human", "tool", "system", "hook"):
+            delta = ts_ms - last_ts
+            if 0 < delta <= _TEL_MAX_API_MS:
+                duration_ms = delta
+        step_idx = rec.get("step_index")
+        dedup_key = f"step:{step_idx}" if isinstance(step_idx, int) else None
+        events.append({
+            "ts_ms": ts_ms,
+            "kind": "api",
+            "model": model,
+            "dedup_key": dedup_key,
+            "duration_ms": duration_ms,
+            "input_tokens": in_tok,
+            "output_tokens": out_tok,
+            "cache_read_tokens": cache_read,
+            "cache_write_tokens": cache_write,
+            "context_tokens": ctx_tok,
+            "tool_calls": len(tc_names),
+        })
+        state["pending_tools"] = tc_names
+        state["last_kind"] = "api"
+        state["last_ts_ms"] = ts_ms
+    elif stype == "GENERIC" and source == "MODEL":
+        pending = state.get("pending_tools")
+        tool_name = None
+        if isinstance(pending, list) and pending:
+            tool_name = str(pending.pop(0) or "") or None
+        duration_ms = 0
+        if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+            delta = ts_ms - last_ts
+            if 0 < delta <= _TEL_MAX_TOOL_MS:
+                duration_ms = delta
+        events.append({
+            "ts_ms": ts_ms,
+            "kind": "tool",
+            "tool_name": tool_name,
+            "duration_ms": duration_ms,
+        })
+        state["last_kind"] = "tool"
+        state["last_ts_ms"] = ts_ms
+    elif stype == "USER_INPUT" and source == "USER_EXPLICIT":
+        duration_ms = 0
+        if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+            delta = ts_ms - last_ts
+            if 0 < delta <= _TEL_MAX_HUMAN_MS:
+                duration_ms = delta
+        events.append({
+            "ts_ms": ts_ms,
+            "kind": "human",
+            "duration_ms": duration_ms,
+        })
+        state["pending_tools"] = []
+        state["last_kind"] = "human"
+        state["last_ts_ms"] = ts_ms
+    elif stype == "SYSTEM_MESSAGE":
+        state["last_kind"] = "system"
+        state["last_ts_ms"] = ts_ms
+    return events

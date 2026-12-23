@@ -516,3 +516,162 @@ def emit_events(path: Path, *, repo: str | None = None, subject_version: str = "
     for sub in subagent_transcripts(path):
         _scan_file(sub, include_prompts=False)
     return events
+
+
+_TEL_MAX_API_MS = 600_000
+_TEL_MAX_TOOL_MS = 600_000
+_TEL_MAX_HUMAN_MS = 1_800_000
+
+
+def _tel_ts_ms(raw) -> int | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return int(parsed.timestamp() * 1000)
+
+
+def _tel_int(val) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return 0
+    return max(0, int(val))
+
+
+def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
+    """Return `(host, session_id, path)` for Claude Code session transcripts."""
+    root = config_dir(env) / "projects"
+    if root.is_symlink() or not root.is_dir():
+        return []
+    out: list[tuple[str, str, Path]] = []
+    for p in sorted(root.glob("*/*.jsonl")):
+        if p.is_symlink() or not p.is_file():
+            continue
+        sid = p.stem
+        if not SESSION_ID.match(sid):
+            continue
+        out.append(("claude-code", sid, p))
+    return out
+
+
+def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
+    """Parse one Claude Code JSONL record into normalized telemetry events."""
+    t = rec.get("type")
+    if rec.get("isSidechain"):
+        return []
+    ts_ms = _tel_ts_ms(rec.get("timestamp"))
+    last_ts = state.get("last_ts_ms")
+    last_kind = state.get("last_kind")
+    events: list[dict] = []
+
+    if t == "assistant" and ts_ms is not None:
+        msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+        usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+        content = msg.get("content")
+        tool_map = state.setdefault("tool_names", {})
+        tool_calls = 0
+        if isinstance(content, list):
+            for b in content:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    tool_calls += 1
+                    tid = b.get("id")
+                    if tid:
+                        tool_map[str(tid)] = str(b.get("name") or "")
+        if len(tool_map) > 256:
+            keys = list(tool_map.keys())[-128:]
+            state["tool_names"] = {k: tool_map[k] for k in keys}
+        raw_model = msg.get("model")
+        model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() and not raw_model.startswith("<") else state.get("last_model")
+        if model:
+            state["last_model"] = model
+        in_tok = _tel_int(usage.get("input_tokens"))
+        out_tok = _tel_int(usage.get("output_tokens"))
+        cache_read = _tel_int(usage.get("cache_read_input_tokens"))
+        cache_write = _tel_int(usage.get("cache_creation_input_tokens"))
+        ctx_tok = in_tok + cache_read + cache_write
+        msg_id = msg.get("id") or rec.get("uuid")
+        dedup_key = f"msg:{msg_id}" if isinstance(msg_id, str) and msg_id else None
+        # Keep API turn start timestamp consistent across streaming chunks of the same message.id
+        turn_start_map = state.setdefault("turn_starts", {})
+        if dedup_key and dedup_key in turn_start_map:
+            duration_ms = max(0, min(_TEL_MAX_API_MS, ts_ms - int(turn_start_map[dedup_key])))
+        else:
+            duration_ms = 0
+            if isinstance(last_ts, int) and last_kind in ("human", "tool", "hook"):
+                delta = ts_ms - last_ts
+                if 0 < delta <= _TEL_MAX_API_MS:
+                    duration_ms = delta
+                    if dedup_key:
+                        turn_start_map[dedup_key] = last_ts
+        if len(turn_start_map) > 128:
+            keys = list(turn_start_map.keys())[-64:]
+            state["turn_starts"] = {k: turn_start_map[k] for k in keys}
+        if usage or tool_calls:
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "api",
+                "model": model,
+                "dedup_key": dedup_key,
+                "duration_ms": duration_ms,
+                "input_tokens": in_tok,
+                "output_tokens": out_tok,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "context_tokens": ctx_tok,
+                "tool_calls": tool_calls,
+            })
+        state["last_kind"] = "api"
+        state["last_ts_ms"] = ts_ms
+    elif t == "user" and ts_ms is not None:
+        content = (rec.get("message") or {}).get("content")
+        results = _tool_results(content)
+        if results:
+            tool_map = state.get("tool_names") or {}
+            duration_ms = 0
+            if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+                delta = ts_ms - last_ts
+                if 0 < delta <= _TEL_MAX_TOOL_MS:
+                    duration_ms = delta
+            first_tid = str(results[0].get("tool_use_id") or "")
+            tool_name = tool_map.get(first_tid) or None
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "tool",
+                "tool_name": tool_name,
+                "duration_ms": duration_ms,
+            })
+            state["last_kind"] = "tool"
+            state["last_ts_ms"] = ts_ms
+        elif _is_human(rec):
+            duration_ms = 0
+            if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+                delta = ts_ms - last_ts
+                if 0 < delta <= _TEL_MAX_HUMAN_MS:
+                    duration_ms = delta
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "human",
+                "duration_ms": duration_ms,
+            })
+            state["last_kind"] = "human"
+            state["last_ts_ms"] = ts_ms
+    elif t == "attachment" and ts_ms is not None:
+        att = rec.get("attachment")
+        if isinstance(att, dict) and str(att.get("type") or "").startswith("hook"):
+            duration_ms = _tel_int(att.get("durationMs") or att.get("duration_ms"))
+            if duration_ms == 0 and isinstance(last_ts, int):
+                delta = ts_ms - last_ts
+                if 0 < delta <= 120_000:
+                    duration_ms = delta
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "hook",
+                "tool_name": str(att.get("hookName") or att.get("type") or "") or None,
+                "duration_ms": duration_ms,
+            })
+            state["last_kind"] = "hook"
+            state["last_ts_ms"] = ts_ms
+    return events

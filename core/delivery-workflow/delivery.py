@@ -55,6 +55,7 @@ import self_apply as self_apply_mod  # noqa: E402
 import acceptance  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
+import telemetry as telemetry_mod  # noqa: E402
 import testing  # noqa: E402
 import workbench_server  # noqa: E402
 import worktree_bind as worktree_bind_mod  # noqa: E402
@@ -652,6 +653,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--allow-non-loopback", action="store_true",
                    help="allow binding to a non-loopback host (requires --token or LOOME_WORKBENCH_TOKEN)")
     s.add_argument("--token", help="bearer token for HTTP/SSE/action auth (or set LOOME_WORKBENCH_TOKEN)")
+
+    mp = sub.add_parser("metrics", help="incremental transcript telemetry: duration breakdown, tok/s, p50/p95, TPM, anomalies")
+    mp.add_argument("--window-min", type=int, default=60, help="aggregation window in minutes (default: 60)")
+    mp.add_argument("--active-min", type=int, default=15, help="active session window in minutes (default: 15)")
+    mp.add_argument("--host", help="filter metrics to one host adapter name")
+    mp.add_argument("--no-refresh", action="store_true", help="skip incremental JSONL scan and read cached SQLite only")
+    mp.add_argument("--db-path", help="override SQLite telemetry cache path")
 
     stp = sub.add_parser("stops", help="stop control: a work item stops only at a hard HITL gate or when done "
                                        "(docs/design/stop-control.md)")
@@ -1782,6 +1790,18 @@ def run(a):
         return run_control(a)
     if a.cmd in ("status", "workbench"):
         return run_landscape(a)
+    if a.cmd == "metrics":
+        sr = cfg.state_root()
+        if sr is None:
+            raise telemetry_mod.TelemetryError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        return telemetry_mod.snapshot(
+            sr,
+            window_min=a.window_min,
+            active_min=a.active_min,
+            host=a.host,
+            refresh=not a.no_refresh,
+            db_path=Path(a.db_path).expanduser() if a.db_path else None,
+        ), warnings
     if a.cmd == "stops":
         return run_stops(a), warnings
     if a.cmd in ("quota", "run"):
@@ -3309,7 +3329,7 @@ def main(argv=None) -> int:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "busy": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (ports.PortsError, handoff_drafts.HandoffError, callback_relay.RelayError, quota_runs.QuotaRunsError,
-            autopilot_mod.AutopilotError, stops_mod.StopsError,
+            autopilot_mod.AutopilotError, stops_mod.StopsError, telemetry_mod.TelemetryError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
             worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError) as exc:
         extra = getattr(exc, "extra", None) or {}

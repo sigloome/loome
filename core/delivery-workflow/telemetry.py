@@ -1,0 +1,623 @@
+"""Host-neutral incremental transcript telemetry (SQLite offset bookmark cache).
+
+Discovers host transcript adapters through the existing `adapters/*/transcripts/transcripts.py`
+extension point (adapters implementing `discover_telemetry_files(env)` and
+`parse_telemetry_line(rec, state)`). Stores byte offsets, inodes, and parser continuity state in
+`<state-root>/telemetry/metrics.db` so repeated polls incur zero hook overhead and skip unchanged
+files with a single `stat()`. Standard library only; no tool names.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import importlib.util
+import json
+import math
+import os
+import sqlite3
+import time
+from collections import defaultdict
+from pathlib import Path
+from typing import Any, Mapping
+
+import quota_runs
+
+LOOME_ROOT = Path(__file__).resolve().parents[2]
+CTX_ALERT_THRESHOLD = 200_000
+API_SLOW_ALERT_MS = 60_000
+SERIAL_SINGLE_TOOL_STREAK = 5
+MAX_FILE_READ_BYTES = 16 * 1024 * 1024
+
+
+class TelemetryError(ValueError):
+    """Error raised for invalid telemetry CLI options or state."""
+
+    def __init__(self, message: str, code: str = "invalid") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def default_db_path(state_root: Path) -> Path:
+    return Path(state_root) / "telemetry" / "metrics.db"
+
+
+def _utc_iso(ts_ms: int) -> str:
+    return dt.datetime.fromtimestamp(ts_ms / 1000.0, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _percentile(values: list[int], pct: float) -> int:
+    if not values:
+        return 0
+    s = sorted(values)
+    idx = int(math.ceil((pct / 100.0) * len(s))) - 1
+    idx = max(0, min(len(s) - 1, idx))
+    return int(s[idx])
+
+
+def _cache_hit_rate(input_uncached: int, cache_read: int, cache_write: int) -> float:
+    denom = input_uncached + cache_read + cache_write
+    if denom <= 0:
+        return 0.0
+    return round(cache_read / denom, 4)
+
+
+def _open_db(path: Path) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=15)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS bookmarks (
+            path TEXT PRIMARY KEY,
+            host TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            inode INTEGER NOT NULL,
+            byte_offset INTEGER NOT NULL,
+            file_size INTEGER NOT NULL,
+            mtime_ns INTEGER NOT NULL,
+            state_json TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            host TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            ts_ms INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            model TEXT,
+            dedup_key TEXT,
+            duration_ms INTEGER NOT NULL DEFAULT 0,
+            input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+            context_tokens INTEGER NOT NULL DEFAULT 0,
+            tool_calls INTEGER NOT NULL DEFAULT 0,
+            tool_name TEXT,
+            UNIQUE(host, session_id, dedup_key)
+        );
+        CREATE INDEX IF NOT EXISTS idx_events_ts_ms ON events(ts_ms);
+        CREATE INDEX IF NOT EXISTS idx_events_session ON events(host, session_id, ts_ms);
+        """
+    )
+    return conn
+
+
+def discover_adapters(adapters_root: Path | None = None) -> tuple[list[tuple[str, Any]], list[str]]:
+    """Load `adapters/*/transcripts/transcripts.py` modules exposing telemetry hooks."""
+    root = Path(adapters_root) if adapters_root is not None else (LOOME_ROOT / "adapters")
+    mods: list[tuple[str, Any]] = []
+    errors: list[str] = []
+    if not root.is_dir():
+        return mods, errors
+    for mod_path in sorted(root.glob("*/transcripts/transcripts.py")):
+        adapter = mod_path.parents[1].name
+        mod_name = f"_loome_telemetry_{adapter.replace('-', '_')}"
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if spec is None or spec.loader is None:
+            errors.append(f"{adapter}: cannot load transcripts module")
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        try:
+            spec.loader.exec_module(mod)
+        except Exception as exc:  # noqa: BLE001 - isolate broken adapter
+            errors.append(f"{adapter}: {type(exc).__name__}: {exc}")
+            continue
+        if callable(getattr(mod, "discover_telemetry_files", None)) and callable(
+            getattr(mod, "parse_telemetry_line", None)
+        ):
+            mods.append((adapter, mod))
+    return mods, errors
+
+
+def _upsert_event(conn: sqlite3.Connection, host: str, session_id: str, ev: dict[str, Any]) -> None:
+    ts_ms = ev.get("ts_ms")
+    kind = ev.get("kind")
+    if not isinstance(ts_ms, int) or kind not in ("api", "tool", "hook", "human"):
+        return
+    dedup_key = ev.get("dedup_key")
+    if not isinstance(dedup_key, str) or not dedup_key:
+        dedup_key = None
+    vals = (
+        host,
+        session_id,
+        ts_ms,
+        kind,
+        str(ev.get("model")) if ev.get("model") else None,
+        dedup_key,
+        max(0, int(ev.get("duration_ms") or 0)),
+        max(0, int(ev.get("input_tokens") or 0)),
+        max(0, int(ev.get("output_tokens") or 0)),
+        max(0, int(ev.get("cache_read_tokens") or 0)),
+        max(0, int(ev.get("cache_write_tokens") or 0)),
+        max(0, int(ev.get("context_tokens") or 0)),
+        max(0, int(ev.get("tool_calls") or 0)),
+        str(ev.get("tool_name")) if ev.get("tool_name") else None,
+    )
+    if dedup_key is not None:
+        conn.execute(
+            """
+            INSERT INTO events (
+                host, session_id, ts_ms, kind, model, dedup_key,
+                duration_ms, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, context_tokens, tool_calls, tool_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(host, session_id, dedup_key) DO UPDATE SET
+                ts_ms = excluded.ts_ms,
+                kind = excluded.kind,
+                model = COALESCE(excluded.model, events.model),
+                duration_ms = MAX(events.duration_ms, excluded.duration_ms),
+                input_tokens = MAX(events.input_tokens, excluded.input_tokens),
+                output_tokens = MAX(events.output_tokens, excluded.output_tokens),
+                cache_read_tokens = MAX(events.cache_read_tokens, excluded.cache_read_tokens),
+                cache_write_tokens = MAX(events.cache_write_tokens, excluded.cache_write_tokens),
+                context_tokens = MAX(events.context_tokens, excluded.context_tokens),
+                tool_calls = MAX(events.tool_calls, excluded.tool_calls),
+                tool_name = COALESCE(excluded.tool_name, events.tool_name)
+            """,
+            vals,
+        )
+    else:
+        conn.execute(
+            """
+            INSERT INTO events (
+                host, session_id, ts_ms, kind, model, dedup_key,
+                duration_ms, input_tokens, output_tokens, cache_read_tokens,
+                cache_write_tokens, context_tokens, tool_calls, tool_name
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            vals,
+        )
+
+
+def sync(
+    state_root: Path,
+    *,
+    env: Mapping[str, str] | None = None,
+    adapters_root: Path | None = None,
+    db_path: Path | None = None,
+    now_ms: int | None = None,
+) -> dict[str, Any]:
+    """Incrementally ingest new JSONL lines from all discovered transcript adapters."""
+    eff_env = os.environ if env is None else env
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
+    mods, errors = discover_adapters(adapters_root)
+    files_scanned = 0
+    files_updated = 0
+    events_ingested = 0
+
+    conn = _open_db(target_db)
+    try:
+        for adapter_name, mod in mods:
+            try:
+                discovered = list(mod.discover_telemetry_files(eff_env))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(f"{adapter_name}: discover failed: {type(exc).__name__}: {exc}")
+                continue
+            for host, session_id, fpath in discovered:
+                path = Path(fpath)
+                files_scanned += 1
+                try:
+                    st = path.stat()
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                path_key = str(path)
+                row = conn.execute(
+                    "SELECT inode, byte_offset, file_size, mtime_ns, state_json FROM bookmarks WHERE path = ?",
+                    (path_key,),
+                ).fetchone()
+                if (
+                    row is not None
+                    and int(row["inode"]) == st.st_ino
+                    and int(row["file_size"]) == st.st_size
+                    and int(row["mtime_ns"]) == st.st_mtime_ns
+                ):
+                    continue
+                if row is not None and int(row["inode"]) == st.st_ino and st.st_size >= int(row["byte_offset"]):
+                    offset = int(row["byte_offset"])
+                    try:
+                        state = json.loads(row["state_json"])
+                        if not isinstance(state, dict):
+                            state = {}
+                    except ValueError:
+                        state = {}
+                    reset_events = False
+                else:
+                    offset = 0
+                    state = {}
+                    reset_events = row is not None
+
+                # For brand-new very large historical files, read only the tail starting at a newline boundary.
+                if offset == 0 and st.st_size > MAX_FILE_READ_BYTES:
+                    offset = st.st_size - MAX_FILE_READ_BYTES
+                    seek_to_newline = True
+                else:
+                    seek_to_newline = False
+
+                try:
+                    with open(path, "rb") as fh:
+                        fh.seek(offset)
+                        if seek_to_newline:
+                            fh.readline()
+                            offset = fh.tell()
+                        raw = fh.read()
+                except OSError as exc:
+                    errors.append(f"{adapter_name}: read {path.name}: {exc}")
+                    continue
+
+                if not raw:
+                    continue
+                last_nl = raw.rfind(b"\n")
+                if last_nl < 0:
+                    # Partial line without trailing newline; wait for next poll.
+                    continue
+                chunk = raw[: last_nl + 1]
+                new_offset = offset + len(chunk)
+                file_events: list[dict[str, Any]] = []
+                for bline in chunk.splitlines():
+                    if not bline.strip():
+                        continue
+                    try:
+                        rec = json.loads(bline.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    try:
+                        parsed = mod.parse_telemetry_line(rec, state)
+                    except Exception:  # noqa: BLE001 - skip malformed line without halting sync
+                        continue
+                    if parsed:
+                        file_events.extend(parsed)
+
+                with conn:
+                    if reset_events:
+                        conn.execute(
+                            "DELETE FROM events WHERE host = ? AND session_id = ?",
+                            (host, session_id),
+                        )
+                    for ev in file_events:
+                        _upsert_event(conn, host, session_id, ev)
+                    conn.execute(
+                        """
+                        INSERT INTO bookmarks (
+                            path, host, session_id, inode, byte_offset,
+                            file_size, mtime_ns, state_json, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(path) DO UPDATE SET
+                            host = excluded.host,
+                            session_id = excluded.session_id,
+                            inode = excluded.inode,
+                            byte_offset = excluded.byte_offset,
+                            file_size = excluded.file_size,
+                            mtime_ns = excluded.mtime_ns,
+                            state_json = excluded.state_json,
+                            updated_at = excluded.updated_at
+                        """,
+                        (
+                            path_key,
+                            host,
+                            session_id,
+                            int(st.st_ino),
+                            int(new_offset),
+                            int(st.st_size),
+                            int(st.st_mtime_ns),
+                            json.dumps(state, ensure_ascii=False),
+                            now_val,
+                        ),
+                    )
+                files_updated += 1
+                events_ingested += len(file_events)
+    finally:
+        conn.close()
+
+    return {
+        "files_scanned": files_scanned,
+        "files_updated": files_updated,
+        "events_ingested": events_ingested,
+        "errors": errors,
+    }
+
+
+def _quota_summary(state_root: Path, now_ms: int) -> dict[str, Any]:
+    snap = quota_runs.load_snapshot(state_root)
+    if not isinstance(snap, dict):
+        return {"pools": {}, "refreshed_at": None, "stale": True}
+    pools_out: dict[str, dict[str, Any]] = {}
+    for b in snap.get("buckets") or []:
+        if not isinstance(b, dict):
+            continue
+        pid = str(b.get("pool") or "")
+        win = str(b.get("window") or "")
+        if not pid or not win:
+            continue
+        entry = pools_out.setdefault(pid, {})
+        entry[win] = {
+            "remaining_fraction": b.get("remaining_fraction"),
+            "reset_at": b.get("reset_at"),
+            "source": b.get("source"),
+        }
+    refreshed_at = snap.get("refreshed_at")
+    stale = True
+    if isinstance(refreshed_at, str) and refreshed_at:
+        try:
+            dt_ref = dt.datetime.fromisoformat(refreshed_at.replace("Z", "+00:00"))
+            if dt_ref.tzinfo is None:
+                dt_ref = dt_ref.replace(tzinfo=dt.timezone.utc)
+            stale = (now_ms / 1000.0 - dt_ref.timestamp()) > 30 * 60
+        except ValueError:
+            stale = True
+    return {
+        "pools": pools_out,
+        "refreshed_at": refreshed_at,
+        "stale": stale,
+        "errors": snap.get("errors") or {},
+    }
+
+
+def snapshot(
+    state_root: Path,
+    *,
+    window_min: int = 60,
+    active_min: int = 15,
+    host: str | None = None,
+    refresh: bool = True,
+    now_ms: int | None = None,
+    env: Mapping[str, str] | None = None,
+    adapters_root: Path | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Build the telemetry snapshot with duration breakdown, TPM, model latency, quota, and anomalies."""
+    if window_min <= 0:
+        raise TelemetryError("window_min must be > 0", "usage")
+    if active_min <= 0:
+        raise TelemetryError("active_min must be > 0", "usage")
+    now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
+    sync_info = (
+        sync(state_root, env=env, adapters_root=adapters_root, db_path=target_db, now_ms=now_val)
+        if refresh
+        else {"files_scanned": 0, "files_updated": 0, "events_ingested": 0, "errors": []}
+    )
+
+    win_cutoff = now_val - int(window_min * 60 * 1000)
+    active_cutoff = now_val - int(active_min * 60 * 1000)
+    tpm_1m_cutoff = now_val - 60_000
+    tpm_5m_cutoff = now_val - 300_000
+
+    api_ms = tool_ms = hook_ms = human_wait_ms = 0
+    total_in = total_out = total_cr = total_cw = 0
+    tpm_1m_total = tpm_5m_total = 0
+    tpm_1m_by_host: dict[str, int] = defaultdict(int)
+    tpm_5m_by_host: dict[str, int] = defaultdict(int)
+    model_buckets: dict[tuple[str, str], dict[str, Any]] = {}
+    session_rows: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
+
+    if target_db.is_file():
+        conn = _open_db(target_db)
+        try:
+            params: list[Any] = [min(win_cutoff, active_cutoff, tpm_5m_cutoff)]
+            where = "ts_ms >= ? AND ts_ms <= ?"
+            params.append(now_val)
+            if host:
+                where += " AND host = ?"
+                params.append(host)
+            rows = conn.execute(
+                f"""
+                SELECT host, session_id, ts_ms, kind, model, duration_ms,
+                       input_tokens, output_tokens, cache_read_tokens,
+                       cache_write_tokens, context_tokens, tool_calls, tool_name
+                FROM events
+                WHERE {where}
+                ORDER BY ts_ms ASC, id ASC
+                """,
+                params,
+            ).fetchall()
+        finally:
+            conn.close()
+    else:
+        rows = []
+
+    for r in rows:
+        ts_ms = int(r["ts_ms"])
+        h = str(r["host"])
+        sid = str(r["session_id"])
+        kind = str(r["kind"])
+        dur = max(0, int(r["duration_ms"] or 0))
+        in_tok = max(0, int(r["input_tokens"] or 0))
+        out_tok = max(0, int(r["output_tokens"] or 0))
+        cr_tok = max(0, int(r["cache_read_tokens"] or 0))
+        cw_tok = max(0, int(r["cache_write_tokens"] or 0))
+        turn_tok = in_tok + out_tok + cr_tok + cw_tok
+
+        if ts_ms >= active_cutoff:
+            session_rows[(h, sid)].append(r)
+
+        if kind == "api":
+            if ts_ms >= tpm_5m_cutoff:
+                tpm_5m_total += turn_tok
+                tpm_5m_by_host[h] += turn_tok
+            if ts_ms >= tpm_1m_cutoff:
+                tpm_1m_total += turn_tok
+                tpm_1m_by_host[h] += turn_tok
+
+        if ts_ms < win_cutoff:
+            continue
+
+        if kind == "api":
+            api_ms += dur
+            total_in += in_tok
+            total_out += out_tok
+            total_cr += cr_tok
+            total_cw += cw_tok
+            model_name = str(r["model"] or "unknown")
+            mb = model_buckets.setdefault(
+                (h, model_name),
+                {
+                    "host": h,
+                    "model": model_name,
+                    "calls": 0,
+                    "input_tokens": 0,
+                    "output_tokens": 0,
+                    "cache_read_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "api_ms": 0,
+                    "latencies": [],
+                },
+            )
+            mb["calls"] += 1
+            mb["input_tokens"] += in_tok
+            mb["output_tokens"] += out_tok
+            mb["cache_read_tokens"] += cr_tok
+            mb["cache_write_tokens"] += cw_tok
+            mb["api_ms"] += dur
+            if dur > 0:
+                mb["latencies"].append(dur)
+        elif kind == "tool":
+            tool_ms += dur
+        elif kind == "hook":
+            hook_ms += dur
+        elif kind == "human":
+            human_wait_ms += dur
+
+    total_ms = api_ms + tool_ms + hook_ms + human_wait_ms
+    shares = {
+        "api": round(api_ms / total_ms, 4) if total_ms > 0 else 0.0,
+        "tool": round(tool_ms / total_ms, 4) if total_ms > 0 else 0.0,
+        "hook": round(hook_ms / total_ms, 4) if total_ms > 0 else 0.0,
+        "human_wait": round(human_wait_ms / total_ms, 4) if total_ms > 0 else 0.0,
+    }
+
+    models_out: list[dict[str, Any]] = []
+    for mb in sorted(model_buckets.values(), key=lambda x: (-x["output_tokens"], -x["calls"], x["model"])):
+        lats = mb["latencies"]
+        ms = mb["api_ms"]
+        tok_s = round(mb["output_tokens"] / (ms / 1000.0), 2) if ms > 0 else 0.0
+        models_out.append({
+            "host": mb["host"],
+            "model": mb["model"],
+            "calls": mb["calls"],
+            "input_tokens": mb["input_tokens"],
+            "output_tokens": mb["output_tokens"],
+            "cache_read_tokens": mb["cache_read_tokens"],
+            "cache_write_tokens": mb["cache_write_tokens"],
+            "cache_hit_rate": _cache_hit_rate(mb["input_tokens"], mb["cache_read_tokens"], mb["cache_write_tokens"]),
+            "api_ms": ms,
+            "tok_s": tok_s,
+            "p50_latency_ms": _percentile(lats, 50),
+            "p95_latency_ms": _percentile(lats, 95),
+        })
+
+    active_sessions: list[dict[str, Any]] = []
+    anomalies: list[dict[str, Any]] = []
+    for (h, sid), srows in sorted(session_rows.items(), key=lambda kv: -int(kv[1][-1]["ts_ms"])):
+        max_ctx = 0
+        last_ctx = 0
+        max_api = 0
+        last_model = None
+        last_ts = int(srows[-1]["ts_ms"])
+        cur_streak = 0
+        max_streak = 0
+        api_calls = 0
+        for r in srows:
+            if str(r["kind"]) != "api":
+                continue
+            api_calls += 1
+            ctx = max(0, int(r["context_tokens"] or 0))
+            dur = max(0, int(r["duration_ms"] or 0))
+            tc = max(0, int(r["tool_calls"] or 0))
+            if r["model"]:
+                last_model = str(r["model"])
+            last_ctx = ctx
+            if ctx > max_ctx:
+                max_ctx = ctx
+            if dur > max_api:
+                max_api = dur
+            if tc == 1:
+                cur_streak += 1
+                if cur_streak > max_streak:
+                    max_streak = cur_streak
+            elif tc > 1:
+                cur_streak = 0
+        flags: list[str] = []
+        if max_ctx > CTX_ALERT_THRESHOLD:
+            flags.append("ctx_over_200k")
+        if max_api > API_SLOW_ALERT_MS:
+            flags.append("api_over_60s")
+        if max_streak >= SERIAL_SINGLE_TOOL_STREAK:
+            flags.append("serial_single_tool")
+        entry = {
+            "host": h,
+            "session_id": sid,
+            "model": last_model,
+            "api_calls": api_calls,
+            "last_context_tokens": last_ctx,
+            "max_context_tokens": max_ctx,
+            "max_api_ms": max_api,
+            "serial_single_tool_streak": max_streak,
+            "last_ts_ms": last_ts,
+            "last_at": _utc_iso(last_ts),
+            "flags": flags,
+        }
+        active_sessions.append(entry)
+        if flags:
+            anomalies.append(entry)
+
+    return {
+        "generated_at": _utc_iso(now_val),
+        "window_minutes": int(window_min),
+        "active_minutes": int(active_min),
+        "sync": sync_info,
+        "durations_ms": {
+            "api_ms": api_ms,
+            "tool_ms": tool_ms,
+            "hook_ms": hook_ms,
+            "human_wait_ms": human_wait_ms,
+            "total_ms": total_ms,
+            "shares": shares,
+        },
+        "tokens": {
+            "input": total_in,
+            "output": total_out,
+            "cache_read": total_cr,
+            "cache_write": total_cw,
+            "total": total_in + total_out + total_cr + total_cw,
+            "cache_hit_rate": _cache_hit_rate(total_in, total_cr, total_cw),
+        },
+        "tpm": {
+            "window_1m": tpm_1m_total,
+            "window_5m": round(tpm_5m_total / 5.0, 1),
+            "tokens_5m_total": tpm_5m_total,
+            "by_host_1m": dict(sorted(tpm_1m_by_host.items())),
+            "by_host_5m": {k: round(v / 5.0, 1) for k, v in sorted(tpm_5m_by_host.items())},
+        },
+        "models": models_out,
+        "quota": _quota_summary(state_root, now_val),
+        "active_sessions": active_sessions,
+        "anomalies": anomalies,
+    }

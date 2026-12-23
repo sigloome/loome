@@ -21,6 +21,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import dashboard
+import telemetry
 
 HERE = Path(__file__).resolve().parent
 DELIVERY_PY = HERE / "delivery.py"
@@ -29,6 +30,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 7742
 HEARTBEAT_SEC = 15.0
 POLL_SEC = 1.0
+METRICS_POLL_SEC = 5.0
 MAX_BODY_BYTES = 65536
 
 
@@ -220,11 +222,13 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <button class="tab" data-tab="issues">Work Items &amp; Agents (<span id="cnt-issues">0</span>)</button>
     <button class="tab" data-tab="ready">Ready &amp; Upgrades (<span id="cnt-ready">0</span>)</button>
     <button class="tab" data-tab="archive">交付归档 (<span id="cnt-archive">0</span>)</button>
+    <button class="tab" data-tab="telemetry">Telemetry (<span id="cnt-alerts">0</span>)</button>
   </div>
   <section id="view-needs"></section>
   <section id="view-issues" hidden></section>
   <section id="view-ready" hidden></section>
   <section id="view-archive" hidden></section>
+  <section id="view-telemetry" hidden></section>
   <details class="notices">
     <summary>Activity &amp; Notices (<span id="cnt-notices">0</span>)</summary>
     <div id="view-notices"></div>
@@ -232,7 +236,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 </main>
 <div id="toast" class="toast"></div>
 <script>
-const state = { data: null, tab: 'needs' };
+const state = { data: null, metrics: null, tab: 'needs' };
 const tokenParam = new URLSearchParams(location.search).get('token');
 if (tokenParam && history.replaceState) {
   const cleanUrl = new URL(location.href);
@@ -268,8 +272,12 @@ async function postAction(payload) {
 }
 async function refresh() {
   const headers = tokenParam ? { 'Authorization': 'Bearer ' + tokenParam } : {};
-  const res = await fetch('/api/dashboard', { headers });
+  const [res, mres] = await Promise.all([
+    fetch('/api/dashboard', { headers }),
+    fetch('/api/metrics', { headers }),
+  ]);
   if (res.ok) { state.data = await res.json(); render(); }
+  if (mres.ok) { state.metrics = await mres.json(); renderTelemetry(state.metrics); }
 }
 function renderFleet(d) {
   const f = d.fleet || {}, adm = f.admission || {}, c = f.counts || {};
@@ -406,6 +414,69 @@ function renderNotices(d) {
     `<div class="card muted"><strong>${esc(n.title)}</strong> · ${esc(n.hitl_type)} · ${esc(n.created_at || '')}</div>`
   ).join('') : '<div class="muted">No notices.</div>';
 }
+function fmtMs(ms) {
+  const v = Number(ms || 0);
+  if (v >= 60000) return (v / 60000).toFixed(1) + 'm';
+  if (v >= 1000) return (v / 1000).toFixed(1) + 's';
+  return Math.round(v) + 'ms';
+}
+function fmtNum(n) {
+  const v = Number(n || 0);
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return String(Math.round(v));
+}
+function renderTelemetry(m) {
+  const el = document.getElementById('view-telemetry');
+  const alerts = (m && m.anomalies) || [];
+  document.getElementById('cnt-alerts').textContent = alerts.length;
+  if (!m) { el.innerHTML = '<div class="card muted">Telemetry loading…</div>'; return; }
+  const dur = m.durations_ms || {}, sh = dur.shares || {};
+  const tok = m.tokens || {}, tpm = m.tpm || {};
+  const quotaPools = ((m.quota || {}).pools) || {};
+  const durHtml = `<div class="card"><div class="card-title">Duration Breakdown (${esc(m.window_minutes)}m window)</div>` +
+    `<div class="row" style="gap:16px">` +
+    `<span>API: <strong>${fmtMs(dur.api_ms)}</strong> (${Math.round((sh.api || 0) * 100)}%)</span>` +
+    `<span>Tool: <strong>${fmtMs(dur.tool_ms)}</strong> (${Math.round((sh.tool || 0) * 100)}%)</span>` +
+    `<span>Hook: <strong>${fmtMs(dur.hook_ms)}</strong> (${Math.round((sh.hook || 0) * 100)}%)</span>` +
+    `<span>Human wait: <strong>${fmtMs(dur.human_wait_ms)}</strong> (${Math.round((sh.human_wait || 0) * 100)}%)</span>` +
+    `</div></div>`;
+  const tpmHtml = `<div class="card"><div class="card-title">Token Rate &amp; Cache</div>` +
+    `<div class="row" style="gap:16px">` +
+    `<span>1m TPM: <strong>${fmtNum(tpm.window_1m)}</strong></span>` +
+    `<span>5m avg TPM: <strong>${fmtNum(tpm.window_5m)}</strong></span>` +
+    `<span>Cache hit: <strong>${Math.round((tok.cache_hit_rate || 0) * 1000) / 10}%</strong></span>` +
+    `<span>Total tokens: <strong>${fmtNum(tok.total)}</strong></span>` +
+    `</div>` +
+    (Object.keys(quotaPools).length
+      ? `<div class="muted" style="margin-top:6px">Quota: ` + Object.entries(quotaPools).map(([pid, wins]) =>
+          `${esc(pid)} [` + Object.entries(wins).map(([w, info]) =>
+            `${esc(w)} ${Math.round(((info && info.remaining_fraction) || 0) * 100)}%`
+          ).join(', ') + `]`).join(' · ') + `</div>`
+      : '') +
+    `</div>`;
+  const alertHtml = alerts.length
+    ? alerts.map(a => `<div class="run-row"><div><strong>${esc(a.host)}</strong> <code>${esc(a.session_id)}</code>` +
+        ` <span class="muted">${esc(a.model || '-')} · ctx ${fmtNum(a.max_context_tokens)} · max API ${fmtMs(a.max_api_ms)} · serial ${esc(a.serial_single_tool_streak)}</span></div>` +
+        `<div class="row">${(a.flags || []).map(f => `<span class="badge bad">${esc(f)}</span>`).join('')}</div></div>`).join('')
+    : '<div class="muted">No active session anomalies.</div>';
+  const anomaliesCard = `<div class="card"><div class="card-title">Active Session Alerts (${alerts.length})</div>${alertHtml}</div>`;
+  const models = m.models || [];
+  const modelsHtml = models.length
+    ? `<table style="width:100%;border-collapse:collapse;font-size:12px"><thead><tr>` +
+      `<th align="left">Host</th><th align="left">Model</th><th align="right">Calls</th>` +
+      `<th align="right">tok/s</th><th align="right">p50</th><th align="right">p95</th>` +
+      `<th align="right">Cache %</th><th align="right">Output</th></tr></thead><tbody>` +
+      models.map(r => `<tr><td>${esc(r.host)}</td><td><code>${esc(r.model)}</code></td>` +
+        `<td align="right">${esc(r.calls)}</td><td align="right">${esc(r.tok_s)}</td>` +
+        `<td align="right">${fmtMs(r.p50_latency_ms)}</td><td align="right">${fmtMs(r.p95_latency_ms)}</td>` +
+        `<td align="right">${Math.round((r.cache_hit_rate || 0) * 1000) / 10}%</td>` +
+        `<td align="right">${fmtNum(r.output_tokens)}</td></tr>`).join('') +
+      `</tbody></table>`
+    : '<div class="muted">No model calls in window.</div>';
+  const modelsCard = `<div class="card"><div class="card-title">Models</div>${modelsHtml}</div>`;
+  el.innerHTML = anomaliesCard + durHtml + tpmHtml + modelsCard;
+}
 function render() {
   if (!state.data) return;
   renderFleet(state.data); renderNeeds(state.data); renderIssues(state.data);
@@ -418,6 +489,7 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
   document.getElementById('view-issues').hidden = state.tab !== 'issues';
   document.getElementById('view-ready').hidden = state.tab !== 'ready';
   document.getElementById('view-archive').hidden = state.tab !== 'archive';
+  document.getElementById('view-telemetry').hidden = state.tab !== 'telemetry';
 }));
 document.getElementById('btn-refresh').addEventListener('click', refresh);
 document.getElementById('btn-theme').addEventListener('click', () => {
@@ -464,6 +536,9 @@ es.onerror = () => document.getElementById('sse-dot').classList.remove('live');
 es.addEventListener('dashboard', ev => {
   try { state.data = JSON.parse(ev.data); render(); } catch (_) {}
 });
+es.addEventListener('metrics', ev => {
+  try { state.metrics = JSON.parse(ev.data); renderTelemetry(state.metrics); } catch (_) {}
+});
 refresh();
 </script>
 </body>
@@ -508,6 +583,15 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             project=self.project,
             lease_dir=self.lease_dir,
             reader=self.reader,
+            adapters_root=self.adapters_root,
+        )
+
+    def build_metrics(self, window_min: int = 60, active_min: int = 15, host: str | None = None) -> dict:
+        return telemetry.snapshot(
+            self.state_root,
+            window_min=window_min,
+            active_min=active_min,
+            host=host,
             adapters_root=self.adapters_root,
         )
 
@@ -619,6 +703,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/dashboard":
             self._send_json(HTTPStatus.OK, self.server.build_dashboard())
             return
+        if parsed.path == "/api/metrics":
+            qs = parse_qs(parsed.query)
+            try:
+                win_min = int((qs.get("window_min") or ["60"])[0])
+                act_min = int((qs.get("active_min") or ["15"])[0])
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid numeric query parameter"})
+                return
+            host_filter = (qs.get("host") or [None])[0]
+            try:
+                payload = self.server.build_metrics(window_min=win_min, active_min=act_min, host=host_filter)
+            except telemetry.TelemetryError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, payload)
+            return
         if parsed.path == "/api/events":
             self._serve_sse()
             return
@@ -670,6 +770,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.end_headers()
         last_payload = None
+        last_metrics = None
+        last_metrics_check = 0.0
         last_sent = 0.0
         try:
             while not self.server.stop_event.is_set():
@@ -678,13 +780,30 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 comparable = {k: v for k, v in snap.items() if k != "generated_at"}
                 key = json.dumps(comparable, sort_keys=True, ensure_ascii=False)
                 now = time.monotonic()
+                sent_any = False
                 if key != last_payload:
                     payload = json.dumps(snap, ensure_ascii=False)
                     self.wfile.write(f"event: dashboard\ndata: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
                     last_payload = key
                     last_sent = now
-                elif now - last_sent >= HEARTBEAT_SEC:
+                    sent_any = True
+                if last_metrics is None or now - last_metrics_check >= METRICS_POLL_SEC:
+                    last_metrics_check = now
+                    try:
+                        msnap = self.server.build_metrics()
+                        mcomp = {k: v for k, v in msnap.items() if k not in ("generated_at", "sync")}
+                        mkey = json.dumps(mcomp, sort_keys=True, ensure_ascii=False)
+                        if mkey != last_metrics:
+                            mpayload = json.dumps(msnap, ensure_ascii=False)
+                            self.wfile.write(f"event: metrics\ndata: {mpayload}\n\n".encode("utf-8"))
+                            self.wfile.flush()
+                            last_metrics = mkey
+                            last_sent = now
+                            sent_any = True
+                    except Exception:  # noqa: BLE001 - keep dashboard SSE healthy even if telemetry fails
+                        pass
+                if not sent_any and now - last_sent >= HEARTBEAT_SEC:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()
                     last_sent = now
