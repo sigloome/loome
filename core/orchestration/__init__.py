@@ -1,5 +1,6 @@
-"""Host-neutral orchestration executor port (standard library only; no host-specific logic)."""
+"""Host-neutral orchestration executor port, local default, and plugin resolver (stdlib only)."""
 
+from .local import LocalOrchestrationExecutor
 from .port import (
     LIVENESS_STATES,
     ExecutorPreflight,
@@ -11,10 +12,12 @@ from .port import (
     WorkerSpec,
     WorkerStatus,
 )
+from .resolver import resolve_backend_id, resolve_executor
 
 __all__ = [
     "LIVENESS_STATES",
     "ExecutorPreflight",
+    "LocalOrchestrationExecutor",
     "MailboxEvent",
     "OrchestrationError",
     "OrchestrationExecutor",
@@ -22,4 +25,6 @@ __all__ = [
     "WorkerHandle",
     "WorkerSpec",
     "WorkerStatus",
+    "resolve_backend_id",
+    "resolve_executor",
 ]

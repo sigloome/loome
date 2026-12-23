@@ -279,3 +279,261 @@ test('Scheme B unified Work Item UI contracts hold across nav, overview, graph, 
   const actions = await readFile(path.join('src', 'wb', 'actions.js'), 'utf8')
   assert.ok(actions.includes('work_item_start') && actions.includes('opts.work_item'))
 })
+
+test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd unless a fetch error occurs', async () => {
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
+
+  assert.equal(navJs.includes('更新于'), false, 'nav.js must not display 更新于 freshness text')
+  assert.equal(navJs.includes('加载中…'), false, 'nav.js must not display 加载中…')
+  assert.equal(navJs.includes('正在刷新状态…'), false, 'nav.js must not display 正在刷新状态…')
+  assert.equal(/setInterval\s*\(\s*tick\s*,\s*1000\s*\)/.test(navJs), false, 'nav.js must not run a 1s tick interval')
+  assert.match(navCss, /\.wbnav\s+\.wbn-upd\[hidden\]\s*\{\s*display:\s*none\b/i, 'nav.css must hide .wbn-upd[hidden]')
+
+  type MockEl = {
+    tagName: string
+    className: string
+    hidden: boolean
+    style: Record<string, string>
+    children: MockEl[]
+    _text: string
+    textContent: string
+    classList: {
+      add: (...cls: string[]) => void
+      remove: (...cls: string[]) => void
+      toggle: (cls: string, force?: boolean) => void
+      contains: (cls: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    append: (...nodes: MockEl[]) => void
+    replaceChildren: (...nodes: MockEl[]) => void
+    getBoundingClientRect: () => { height: number }
+    onclick?: () => unknown
+    onkeydown?: (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => unknown
+  }
+
+  const makeEl = (tag: string): MockEl => {
+    const el: MockEl = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      hidden: false,
+      style: {},
+      children: [],
+      _text: '',
+      get textContent() {
+        if (this.children.length) return this.children.map((c) => c.textContent).join('')
+        return this._text
+      },
+      set textContent(v: string) {
+        this.children = []
+        this._text = v == null ? '' : String(v)
+      },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) set.add(c)
+          el.className = Array.from(set).join(' ')
+        },
+        remove(...cls: string[]) {
+          const removeSet = new Set(cls)
+          el.className = el.className.split(/\s+/).filter((c) => c && !removeSet.has(c)).join(' ')
+        },
+        toggle(cls: string, force?: boolean) {
+          const has = el.classList.contains(cls)
+          const next = force === undefined ? !has : Boolean(force)
+          if (next) el.classList.add(cls)
+          else el.classList.remove(cls)
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls)
+        }
+      },
+      setAttribute() {},
+      append(...nodes: MockEl[]) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes: MockEl[]) {
+        this.children = [...nodes]
+      },
+      getBoundingClientRect() {
+        return { height: 40 }
+      }
+    }
+    return el
+  }
+
+  const findByClass = (root: MockEl, cls: string): MockEl | null => {
+    if (root.classList.contains(cls)) return root
+    for (const child of root.children) {
+      const hit = findByClass(child, cls)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  const okResponse = () => ({
+    ok: true,
+    json: async () => ({
+      generated_at: new Date().toISOString(),
+      questions: [],
+      sessions: [],
+      errors: {},
+      loome: { enabled: true, admission: { admit: true } }
+    })
+  })
+
+  let navBar: MockEl | null = null
+  let fetchImpl: () => Promise<unknown> = async () => okResponse()
+  let deferredResolve: ((val: unknown) => void) | null = null
+  let fetchCalls = 0
+  const takeResolve = (): ((val: unknown) => void) => {
+    assert.ok(deferredResolve)
+    const fn = deferredResolve
+    deferredResolve = null
+    return fn
+  }
+  const intervals: Array<number> = []
+  const mockWindow: Record<string, unknown> = {
+    addEventListener() {}
+  }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      activeElement: null,
+      documentElement: {
+        classList: { add() {}, toggle() {} },
+        style: { setProperty() {} }
+      },
+      body: {
+        prepend(node: MockEl) {
+          navBar = node
+        }
+      },
+      createElement: makeEl,
+      addEventListener() {}
+    },
+    location: { pathname: '/decide.html', search: '', href: '' },
+    fetch: () => {
+      fetchCalls += 1
+      return fetchImpl()
+    },
+    setInterval: (_fn: unknown, ms: number) => {
+      intervals.push(ms)
+      return intervals.length
+    },
+    setTimeout,
+    Date
+  }
+  sandbox.globalThis = sandbox
+
+  // Hold initial poll() in flight so we can assert initial hidden/empty state before completion.
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
+
+  vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' })
+  assert.ok(navBar, 'nav.js must prepend the nav bar')
+  const bar = navBar as MockEl
+  const upd = findByClass(bar, 'wbn-upd')
+  const dot = findByClass(bar, 'wbn-dot')
+  assert.ok(upd && dot, 'nav.js must create .wbn-upd and .wbn-dot')
+  assert.deepEqual(intervals, [15000], 'nav.js should only schedule the 15s poll interval')
+
+  const wbData = mockWindow.WBData as { poll: () => Promise<unknown>; changed: (broadcast?: boolean) => Promise<unknown> }
+
+  // 0. Initial state before first poll() completes -> hidden and empty
+  assert.equal(upd.hidden, true, '.wbn-upd must be hidden before initial poll completes')
+  assert.equal(upd.textContent, '')
+
+  // 1. Initial poll succeeds -> .wbn-upd remains hidden and has no freshness text
+  takeResolve()(okResponse())
+  await wbData.poll()
+  assert.equal(upd.hidden, true, '.wbn-upd must be hidden when fetch succeeds')
+  assert.equal(upd.textContent, '')
+  assert.equal(bar.textContent.includes('更新于'), false)
+
+  // Normal changed() without prior error keeps .wbn-upd hidden
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
+  const normalChangedP = wbData.changed(false)
+  assert.equal(upd.hidden, true, '.wbn-upd must stay hidden during normal changed()')
+  assert.equal(upd.textContent, '')
+  takeResolve()(okResponse())
+  await normalChangedP
+
+  // 2a. Fetch fails with !r.ok -> .wbn-upd becomes visible with retry prompt
+  fetchImpl = async () => ({ ok: false, json: async () => ({}) })
+  await wbData.poll()
+  assert.equal(upd.hidden, false, '.wbn-upd must be visible on !r.ok response')
+  assert.match(upd.textContent, /重试/)
+
+  // 2b. Fetch fails with d.errors.loome -> .wbn-upd becomes visible with retry prompt
+  fetchImpl = async () => okResponse()
+  await wbData.poll()
+  assert.equal(upd.hidden, true)
+  fetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ errors: { loome: 'timeout' } })
+  })
+  await wbData.poll()
+  assert.equal(upd.hidden, false, '.wbn-upd must be visible on d.errors.loome')
+  assert.match(upd.textContent, /重试/)
+
+  // 3. Clicking .wbn-upd shows '正在重试…' while in flight; second click & changed(false) keep it visible
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
+  assert.equal(typeof upd.onclick, 'function', '.wbn-upd must remain clickable for retry')
+  const callsBeforeRetry = fetchCalls
+  const retryP = (upd.onclick as () => Promise<unknown>)()
+  assert.equal(fetchCalls, callsBeforeRetry + 1)
+  assert.equal(upd.hidden, false, '.wbn-upd must remain visible during retry')
+  assert.equal(upd.textContent, '正在重试…')
+
+  // Second click during in-flight retry must be a no-op and keep '正在重试…' visible
+  ;(upd.onclick as () => unknown)()
+  assert.equal(fetchCalls, callsBeforeRetry + 1, 'second click during retry must not start an overlapping fetch')
+  assert.equal(upd.hidden, false)
+  assert.equal(upd.textContent, '正在重试…')
+
+  // Incoming changed(false) (e.g. BroadcastChannel) during in-flight retry must also keep '正在重试…' visible
+  const concurrentChangedP = wbData.changed(false)
+  assert.equal(upd.hidden, false, 'changed(false) during in-flight retry must keep .wbn-upd visible')
+  assert.equal(upd.textContent, '正在重试…')
+
+  takeResolve()(okResponse())
+  await Promise.all([retryP, concurrentChangedP])
+  assert.equal(upd.hidden, true, '.wbn-upd must hide again once retry succeeds')
+  assert.equal(upd.textContent, '')
+
+  // 4. Keyboard Enter and Space trigger retry on .wbn-upd after a fetch error
+  assert.equal(typeof upd.onkeydown, 'function', '.wbn-upd must support keyboard retry')
+  for (const key of ['Enter', ' ']) {
+    fetchImpl = async () => {
+      throw new Error('network down')
+    }
+    await wbData.poll()
+    assert.equal(upd.hidden, false)
+
+    fetchImpl = async () => okResponse()
+    let prevented = false
+    let stopped = false
+    ;(upd.onkeydown as (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => unknown)({
+      key,
+      preventDefault: () => {
+        prevented = true
+      },
+      stopPropagation: () => {
+        stopped = true
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(prevented, true, `${key} retry must call preventDefault()`)
+    assert.equal(stopped, true, `${key} retry must call stopPropagation()`)
+    assert.equal(upd.hidden, true, `${key} retry must hide .wbn-upd once recovered`)
+  }
+})

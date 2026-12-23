@@ -1,9 +1,7 @@
 # orchestration
 
-Host-neutral orchestration executor port (`D-1f62f793`; standard library only, no host-specific logic).
+Host-neutral orchestration executor port, local default, and plugin resolver (`D-1f62f793`; standard library only, no host-specific logic).
 
-- `WorkerSpec`, `WorkerHandle`: host-neutral specification and handle for starting a supervised orchestration worker.
-- `WorkerStatus`: tri-state liveness (`"live" | "exited" | "unverifiable"`), optional `os_pid`, `state`, `stage`, `error_code`, `worktree`, `stop_reason`, and `next`.
-- `MailboxEvent`, `ExecutorPreflight`: structured inter-agent mailbox event and read-only preflight result.
-- `OrchestrationExecutor`: protocol implemented by orchestration plugins under `adapters/<host>/orchestration/` (exclusive `orchestration` plugin port in `core/workflow/registry.py`).
-- `OrchestrationError`, `UnsupportedRequest`: structured failure and read-only constraint refusal (`write_access=False` stays on `core/runner`).
+- `port.py`: `OrchestrationExecutor` protocol, `WorkerSpec`, `WorkerHandle`, `WorkerStatus` (tri-state liveness `"live" | "exited" | "unverifiable"`), `MailboxEvent`, `ExecutorPreflight`, `OrchestrationError`, and `UnsupportedRequest` (`write_access=False` stays on `core/runner` when a launcher/plugin cannot enforce read-only tools).
+- `local.py`: `LocalOrchestrationExecutor` (`host = "local"`), pure-stdlib local executor built on `core/workflow` (`RunStore` at `<state-root>/orchestration/runs.db`, `liveness`, `wake`, `worktree_state`, intra-run task DAGs, and stop/abandon/release custody separation) with zero external host daemon dependency. Requires an explicit `launcher` to start workers (`no_launcher` otherwise) and explicit `supports_read_only=True` for `write_access=False`.
+- `resolver.py`: `resolve_backend_id(...)` and `resolve_executor(...)` resolve the active `"orchestration"` exclusive port provider via `plugins.providers.orchestration` (`core/workflow/plugins.py`), falling back to `LocalOrchestrationExecutor` when no external provider is selected or enabled.

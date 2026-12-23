@@ -1,5 +1,5 @@
 /* Shared workbench bar (Plan A · Linear 极简高密度): inserted as the first row of every view.
-   Reads data.json itself for counts, fleet vitals and freshness; text only (textContent), no data in markup. */
+   Reads data.json itself for counts, fleet vitals and fetch errors; text only (textContent), no data in markup. */
 (function () {
   'use strict';
   const VIEWS = [
@@ -34,7 +34,8 @@
 
   const meta = el('div', 'wbn-meta');
   const fleet = el('div', 'wbn-fleet');
-  const upd = el('span', 'wbn-upd'); const dot = el('span', 'wbn-dot'); const updT = el('span', null, '加载中…');
+  const upd = el('span', 'wbn-upd'); const dot = el('span', 'wbn-dot'); const updT = el('span');
+  upd.hidden = true;
   upd.append(dot, updT);
   meta.append(fleet, upd);
   bar.append(meta);
@@ -94,12 +95,12 @@
     syncNavHeight();
   }
 
-  let gen = 0, err = null;
+  let err = null, retrying = false;
   function countQuestions(d) {
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
   }
-  let latest, pending, revision = 0, updating = false;
+  let latest, pending, revision = 0;
   let consume;
   const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('loome-workbench-writes') : null;
   async function fetchSnapshot(version) {
@@ -111,7 +112,7 @@
       if (d.errors?.loome || d.errors?.questions || d.errors?.state_root) throw new Error('incomplete');
       latest = d;
       if (consume) consume(d);
-      gen = Date.parse(d.generated_at) || Date.now(); err = null;
+      err = null;
       const nq = countQuestions(d);
       if (nums.questions) { nums.questions.textContent = nq ? String(nq) : ''; nums.questions.classList.toggle('hot', nq > 0); }
       const running = (d.sessions || []).filter(s => /busy|running|working/.test(String(s.status || s.state || ''))).length;
@@ -121,7 +122,7 @@
     } catch (e) {
       if (version === revision) err = '状态未更新，保留上次结果。点击重试';
     } finally {
-      if (version === revision) { pending = null; updating = false; tick(); }
+      if (version === revision) { pending = null; retrying = false; updateErrorState(); }
     }
   }
   function poll() {
@@ -130,9 +131,9 @@
   }
   function changed(broadcast = true) {
     if (broadcast) channel?.postMessage('changed');
-    updating = true;
+    retrying = Boolean(err || retrying);
     err = null;
-    tick();
+    updateErrorState();
     pending = fetchSnapshot(++revision);
     return pending;
   }
@@ -149,12 +150,13 @@
   if (channel) channel.onmessage = e => { if (e.data === 'changed') changed(false); };
   upd.setAttribute('role', 'button'); upd.tabIndex = 0; upd.style.cursor = 'pointer';
   upd.title = '重新读取状态';
-  upd.onclick = () => changed(false);
-  upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); changed(false); } };
-  function tick() {
-    const s = gen ? Math.max(0, Math.round((Date.now() - gen) / 1000)) : null;
-    dot.className = 'wbn-dot' + (err ? ' err' : s != null && s > 120 ? ' old' : '');
-    updT.textContent = err || (updating ? '正在刷新状态…' : '') || (s == null ? '加载中…' : '更新于 ' + (s < 60 ? s + ' 秒前' : Math.round(s / 60) + ' 分钟前'));
+  upd.onclick = () => { if (!retrying) changed(false); };
+  upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); if (!retrying) changed(false); } };
+  function updateErrorState() {
+    const msg = err || (retrying ? '正在重试…' : '');
+    upd.hidden = !msg;
+    upd.setAttribute('aria-disabled', retrying ? 'true' : 'false');
+    updT.textContent = msg;
   }
   // g then o / d / i / s / r switches view (ignored while typing).
   let gAt = 0;
@@ -168,5 +170,5 @@
       gAt = 0; bar.classList.remove('armed');
     }
   }, true);
-  poll(); setInterval(poll, 15000); setInterval(tick, 1000);
+  poll(); setInterval(poll, 15000);
 })();

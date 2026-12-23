@@ -1283,8 +1283,24 @@ class ReproTests(Base):
         self.tick(**self.kw())
         self.assertEqual(self.recorded, [("b1", "tests/test_login.py fails")])
         self.assertEqual(out["reproduced"], [{"run_id": "r1", "item": "b1"}])
+        self.assertEqual(self.store().get_run("r1")["status"], "done")
         self.assertFalse(path.exists())
         self.assertEqual(hitl.list_items(self.sr), [])
+
+    def test_finished_repro_runs_transition_to_done_not_ready_or_manual(self):
+        """[IT-0195d245] Finished repro runs settle to `done` (never phantom `ready` or lingering `manual`)."""
+        self.repro_row("r-ok", "ready", {"outcome": "reproduced", "evidence": "fails"})
+        self.repro_row("r-no", "ready", {"outcome": "not_reproduced", "evidence": "passes"})
+        self.repro_row("r-blk", "ready", {"outcome": "blocked", "needs": "db", "evidence": "missing"})
+        self.repro_row("r-fail", "ready")
+        self.repro_row("r-man", "manual", error_code="spawn_failed")
+        self.repro_row("r-esc", "manual", error_code="resume_attempts", ap={"processed": "manual"})
+        self.tick(**self.kw())
+        for rid in ("r-ok", "r-no", "r-blk", "r-fail", "r-man", "r-esc"):
+            row = self.store().get_run(rid)
+            self.assertEqual(row["status"], "done", rid)
+            self.assertTrue(row["start_args"]["autopilot"]["repro_done"], rid)
+        self.assertEqual(autopilot._repro_outcome({"run_id": "r-done-err", "start_args": {}}, "done", None)["code"], "no_result")
 
     def test_ap_tick_ac37_a_handled_repro_row_never_blocks_the_dev_run(self):
         """[AP-TICK.AC37] once a failed repro run is handled, the item starts when it becomes ready."""

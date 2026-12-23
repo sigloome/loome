@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -146,6 +147,358 @@ class OrcaWorkbenchPluginTests(unittest.TestCase):
         self.assertIn("node_modules", install_common.EXCLUDED_NAMES)
         self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/.orca/types/tsconfig.json")))
         self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/node_modules/pkg/index.js")))
+
+    def test_overview_html_five_stage_funnel_label_filter_and_legacy_fallback(self):
+        """[IT-0195d245] Verify 5-stage funnel, KPI consistency, label filter, and fallbacks."""
+        html = (WORKBENCH_PLUGIN_DIR / "src" / "wb" / "overview.html").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", html)
+        for token in (
+            "repeat(5, minmax(0, 1fr))",
+            "1. 待分拣",
+            "2. 已接受/待开工",
+            "3. AI 执行中",
+            "4. 待验收/待收尾",
+            "5. 已完成",
+            "label-filter-bar",
+            "待首次验收",
+            "已接受待合码",
+            "已卡住",
+            "AI 排队",
+            "手动开工",
+        ):
+            self.assertIn(token, html, f"missing {token} in overview.html")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # Extract inline script and exercise rendering in a minimal DOM harness.
+        script = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+class FakeEl {
+  constructor(tag, ns) {
+    this.tagName = tag;
+    this.ns = ns || null;
+    this.className = '';
+    this.textContent = '';
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.attrs = {};
+    this.href = '';
+    this.type = '';
+    this.title = '';
+    this.onclick = null;
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener() {}
+  get all() {
+    const out = [this];
+    for (const c of this.children) if (c && c.all) out.push(...c.all);
+    return out;
+  }
+  get text() {
+    let s = this.textContent || '';
+    for (const c of this.children) if (c && typeof c === 'object') s += c.text;
+    return s;
+  }
+  byTestId(id) { return this.all.find(e => e.dataset && e.dataset.testid === id); }
+  byAttr(k, v) { return this.all.filter(e => e.attrs && e.attrs[k] === v); }
+}
+const root = new FakeEl('main');
+const nav = new FakeEl('nav');
+let watcher = null;
+const ctx = {
+  location: { search: '?p=1' },
+  document: {
+    title: '',
+    getElementById(id) { return id === 'ov-root' ? root : (id === 'nav' ? nav : null); },
+    createElement(tag) { return new FakeEl(tag); },
+    createElementNS(ns, tag) { return new FakeEl(tag, ns); },
+  },
+  WBData: { watch(fn) { watcher = fn; } },
+  Math, Number, Array, Object, Set, Map, String, JSON,
+};
+vm.runInNewContext(process.env.OV_SCRIPT, ctx);
+assert.equal(typeof watcher, 'function');
+
+// 1. Unified 5-stage payload
+watcher({ overview: {
+  captured_at: '2026-12-23 17:00',
+  buckets: { todo: 3, executing: 0, review: 3, done: 1, future: 1, excluded: 0, work_total: 8, all_total: 10, telemetry_total: 2, telemetry_new: 1, telemetry_archived: 1 },
+  funnel: { triage: 1, accepted: 2, executing: 0, review: 3, done: 1, future: 1, excluded: 0 },
+  accepted_split: { queued: 1, manual: 1 },
+  review_split: { pending_h4: 1, accepted_unmerged: 1, stalled: 1 },
+  labels: [{ name: 'loome', count: 3 }, { name: 'app', count: 2 }],
+  runs: { ready: 2, waiting: 1 },
+  iterations: { total: 4, in_progress: 2, done: 1 },
+  repos: [],
+  items: [
+    { ref: 'IN-1', pri: 'P1', title: 'Triage <b>xss</b>', stage: 'triage', labels: ['loome'], kind: 'bug' },
+    { ref: 'IN-2', pri: 'P2', title: 'Auto queued', stage: 'accepted', auto: true, labels: ['loome', 'ui', 'extra'] },
+    { ref: 'IN-3', pri: 'P2', title: 'Manual item', stage: 'accepted', auto: false, repo: 'app' },
+    { ref: 'IN-4', pri: 'P1', title: 'Pending H4', stage: 'review', sub_status: 'pending_h4', labels: ['loome'] },
+    { ref: 'IN-5', pri: 'P2', title: 'Accepted unmerged', stage: 'review', sub_status: 'accepted_unmerged', labels: ['app'] },
+    { ref: 'IN-6', pri: 'P3', title: 'Stalled item', stage: 'review', sub_status: 'stalled', repo: 'loome' },
+    { ref: 'IN-7', pri: 'P2', title: 'Done item', stage: 'done', labels: ['app'] },
+  ],
+  series_14d: { days: ['2026-12-23'], commits: [5], deliveries: [1], done_in: [1], done_it: [0], done_run: [0] },
+}});
+const stages = root.all.filter(e => e.className && e.className.includes('funnel-stage'));
+assert.equal(stages.length, 5);
+const kpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(kpiDoing.text.includes('AI 执行中0'));
+assert.ok(kpiDoing.text.includes('待验收/待收尾 3 · ready 分支 2'));
+// Clicking KPI doing when executing === 0 && review > 0 selects review!
+kpiDoing.onclick();
+let preview = root.byTestId('funnel-preview');
+assert.ok(preview.text.includes('待首次验收'));
+assert.ok(preview.text.includes('已接受待合码'));
+assert.ok(preview.text.includes('已卡住'));
+
+// Clicking accepted stage shows AI 排队 vs 手动开工 and caps labels at 2 per row
+root.all.find(e => e.dataset && e.dataset.stage === 'accepted').onclick();
+preview = root.byTestId('funnel-preview');
+assert.ok(preview.text.includes('AI 排队'));
+assert.ok(preview.text.includes('手动开工'));
+assert.ok(!preview.text.includes('extra'));
+
+// Label filter dynamically recomputes funnel counts & preview while keeping top KPI strip global
+const appChip = root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app');
+appChip.onclick();
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 3'));
+assert.ok(root.byTestId('funnel-summary').text.includes('仅筛选漏斗与明细'));
+const revStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(revStage.text.includes('待验收 0 · 待合码 1 · 卡住 0'));
+const accStage = root.all.find(e => e.dataset && e.dataset.stage === 'accepted');
+assert.ok(accStage.text.includes('AI 排队 0 · 手动 1'));
+const kpiTodoFiltered = root.all.find(e => e.dataset && e.dataset.kpi === 'todo');
+assert.ok(kpiTodoFiltered.text.includes('应该要做3'));
+assert.ok(kpiTodoFiltered.text.includes('待分拣 1 · 待开工 2'));
+const kpiDoingFiltered = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(kpiDoingFiltered.text.includes('AI 执行中0'));
+assert.ok(kpiDoingFiltered.text.includes('待验收/待收尾 3 · ready 分支 2'));
+
+// Toggle telemetry while label filter is active: global KPI todo stays consistent (3+1=4, triage 1+1=2 + accepted 2)
+root.byTestId('tel-toggle').onclick();
+const kpiTodoTel = root.all.find(e => e.dataset && e.dataset.kpi === 'todo');
+assert.ok(kpiTodoTel.text.includes('应该要做4'));
+assert.ok(kpiTodoTel.text.includes('待分拣 2 · 待开工 2'));
+
+// Explicit item.labels must NOT leak title-inferred item.repo
+watcher({ overview: {
+  captured_at: '2026-12-23 17:05',
+  buckets: { todo: 1, executing: 0, review: 0, done: 0, future: 0, excluded: 0, work_total: 3, all_total: 3 },
+  funnel: { triage: 1, accepted: 0, executing: 0, review: 0, done: 2, future: 0, excluded: 0 },
+  repos: [],
+  items: [
+    { ref: 'IN-L1', pri: 'P2', title: 'Explicit app 1', stage: 'done', labels: ['app'], repo: 'loome' },
+    { ref: 'IN-L2', pri: 'P2', title: 'Explicit app 2', stage: 'done', labels: ['app'], repo: 'other' },
+    { ref: 'IN-L3', pri: 'P2', title: 'Explicit loome with app repo', stage: 'triage', labels: ['loome'], repo: 'app' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const barExplicit = root.byTestId('label-filter-bar');
+const appChipExp = barExplicit.children.find(e => e.dataset && e.dataset.label === 'app');
+assert.ok(appChipExp.text.includes('app · 2'));
+// state.label is still 'app' from above, so clicking once toggles it off; clicking again selects it
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 2'));
+appChipExp.onclick();
+assert.ok(!root.byTestId('funnel-summary').text.includes('标签 app'));
+root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app').onclick();
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 2'));
+
+// 2. Legacy snapshot fallback (only `doing`, no `executing`/`review`/`labels`, partial `items` array)
+watcher({ overview: {
+  captured_at: '2026-12-20 12:00',
+  buckets: { todo: 1, doing: 2, done: 1, future: 0, excluded: 0, work_total: 4, all_total: 4 },
+  funnel: { triage: 1, accepted: 0, doing: 2, done: 1, future: 0, excluded: 0 },
+  repos: [],
+  items: [
+    { ref: 'IN-L1', pri: 'P2', title: 'Legacy doing', stage: 'doing', repo: 'legacy-repo' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+assert.equal(root.all.filter(e => e.className && e.className.includes('funnel-stage')).length, 5);
+const legacyExecStage = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(legacyExecStage.text.includes('3. AI 执行中'));
+assert.ok(legacyExecStage.text.includes('2'));
+
+// 3. Fallback to buckets.executing / buckets.review when funnel lacks those keys
+watcher({ overview: {
+  captured_at: '2026-12-23 18:00',
+  buckets: { todo: 1, executing: 4, review: 5, done: 1, future: 2, excluded: 0, work_total: 13, all_total: 13 },
+  funnel: { triage: 1, accepted: 0, done: 1, future: 2, excluded: 0 },
+  runs: { ready: 3, waiting: 1 },
+  repos: [],
+  items: [],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const bktKpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(bktKpiDoing.text.includes('AI 执行中4'));
+assert.ok(bktKpiDoing.text.includes('待验收/待收尾 5 · ready 分支 3'));
+const bktExecStage = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(bktExecStage.text.includes('4'));
+const bktRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(bktRevStage.text.includes('5'));
+const bktFutureKpi = root.all.find(e => e.dataset && e.dataset.kpi === 'future');
+assert.ok(bktFutureKpi.text.includes('未来/挂起2'));
+console.log('OK');
+"""
+        proc = subprocess.run(
+            [node, "-e", driver],
+            env={**os.environ, "OV_SCRIPT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
+    def test_it_f975455f_workbench_nav_removes_updated_at(self):
+        """IT-f975455f: nav.js removes 更新于 freshness indicator, nav.css hides [hidden], and overview.html uses an in-card refresh button."""
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        nav_css = (wb_dir / "nav.css").read_text(encoding="utf-8")
+        overview_html = (wb_dir / "overview.html").read_text(encoding="utf-8")
+
+        self.assertNotIn("更新于", nav_js)
+        self.assertNotRegex(nav_js, r"setInterval\s*\(\s*tick\s*,\s*1000\s*\)")
+        self.assertIn("upd.hidden = true;", nav_js)
+        self.assertIn("updateErrorState", nav_js)
+
+        self.assertRegex(nav_css, r"\.wbnav\s+\.wbn-upd\[hidden\]\s*\{\s*display:\s*none\b")
+
+        self.assertNotIn("点击右上角刷新", overview_html)
+        self.assertIn("WBData.changed(false)", overview_html)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = overview_html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+class FakeEl {
+  constructor(tag, ns) {
+    this.tagName = tag;
+    this.ns = ns || null;
+    this.className = '';
+    this.textContent = '';
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.attrs = {};
+    this.listeners = {};
+    this.href = '';
+    this.type = '';
+    this.title = '';
+    this.disabled = false;
+    this.isConnected = true;
+    this.onclick = null;
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  click() {
+    for (const fn of (this.listeners.click || [])) fn({ target: this });
+  }
+  get all() {
+    const out = [this];
+    for (const c of this.children) if (c && c.all) out.push(...c.all);
+    return out;
+  }
+  get text() {
+    let s = this.textContent || '';
+    for (const c of this.children) if (c && typeof c === 'object') s += c.text;
+    return s;
+  }
+}
+(async () => {
+  const root = new FakeEl('main');
+  const nav = new FakeEl('nav');
+  let watcher = null;
+  const changedCalls = [];
+  let nextChanged = () => Promise.resolve();
+  const win = {
+    WBData: {
+      watch(fn) { watcher = fn; },
+      changed(arg) {
+        changedCalls.push(arg);
+        return nextChanged();
+      },
+    },
+  };
+  const ctx = {
+    window: win,
+    WBData: win.WBData,
+    location: { search: '?p=1' },
+    document: {
+      title: '',
+      getElementById(id) { return id === 'ov-root' ? root : (id === 'nav' ? nav : null); },
+      createElement(tag) { return new FakeEl(tag); },
+      createElementNS(ns, tag) { return new FakeEl(tag, ns); },
+      createTextNode(t) { const n = new FakeEl('#text'); n.textContent = String(t); return n; },
+    },
+    Promise, Math, Number, Array, Object, Set, Map, String, JSON,
+  };
+  vm.runInNewContext(process.env.OV_SCRIPT, ctx);
+  assert.equal(typeof watcher, 'function');
+
+  // 1. Empty snapshot {} renders 暂无大盘快照数据 + 立即刷新 button
+  watcher({});
+  assert.ok(root.text.includes('暂无大盘快照数据'));
+  assert.ok(!root.text.includes('点击右上角刷新'));
+  let btn = root.all.find(e => e.tagName === 'button');
+  assert.ok(btn, 'expected in-card refresh button');
+  assert.equal(btn.textContent, '立即刷新');
+
+  // Click while pending: disables button, shows 刷新中…, ignores re-entrant click
+  let resolvePending;
+  nextChanged = () => new Promise(r => { resolvePending = r; });
+  btn.click();
+  assert.deepEqual(changedCalls, [false]);
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, '刷新中…');
+  btn.click();
+  assert.deepEqual(changedCalls, [false], 're-entrant click must be ignored while disabled');
+  resolvePending();
+  await new Promise(r => setImmediate(r));
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, '立即刷新');
+
+  // 2. Error snapshot { errors: { overview: '快照生成失败' } } + rejected refresh restores button cleanly
+  watcher({ errors: { overview: '快照生成失败' } });
+  assert.ok(root.text.includes('快照生成失败'));
+  btn = root.all.find(e => e.tagName === 'button');
+  assert.ok(btn);
+  let rejectPending;
+  nextChanged = () => new Promise((_, rej) => { rejectPending = rej; });
+  btn.click();
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, '刷新中…');
+  rejectPending(new Error('network error'));
+  await new Promise(r => setImmediate(r));
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, '立即刷新');
+  console.log('OK');
+})();
+"""
+        proc = subprocess.run(
+            [node, "-e", driver],
+            env={**os.environ, "OV_SCRIPT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
 
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):

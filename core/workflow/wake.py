@@ -13,6 +13,8 @@ import hashlib
 import json
 import os
 import re
+import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -303,3 +305,102 @@ def consume_run(
             return data if isinstance(data, dict) else None
     except OSError:
         return None
+
+
+def check_no_symlinks_under(base: Path, target: Path) -> None:
+    """Raise OSError if any segment along `target` below `base` is a symlink."""
+    cur = target
+    while cur != base:
+        if cur.is_symlink():
+            raise OSError(f"refusing symlinked path: {cur}")
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+
+
+def inbox_dir(state_root: Path | str, run_id: str) -> Path:
+    """Per-run inbox directory under `<state-root>/autopilot/inbox/`."""
+    digest = hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
+    return Path(state_root) / "autopilot" / "inbox" / digest
+
+
+def write_inbox_message(
+    state_root: Path | str,
+    run_id: str,
+    text: str,
+    *,
+    deduplicate: bool = True,
+    adopted: set[str] | frozenset[str] = frozenset(),
+    timestamp_ns: int | None = None,
+) -> tuple[Path, str, bool]:
+    """Write a message to `run_id`'s inbox atomically (0600, symlink-safe).
+
+    Returns `(msg_path, sha256_prefix_key, duplicate)`.
+    """
+    sr = Path(state_root)
+    d = inbox_dir(sr, run_id)
+    check_no_symlinks_under(sr, d)
+    d.mkdir(parents=True, exist_ok=True)
+    for anc in (d.parent.parent, d.parent, d):
+        try:
+            os.chmod(anc, 0o700)
+        except OSError:
+            pass
+    key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    if deduplicate:
+        waiting = [
+            p for p in d.glob(f"{key}-*.msg")
+            if not p.is_symlink() and p.is_file() and str(p) not in adopted
+        ]
+        if waiting:
+            return waiting[0], key, True
+    ts_ns = timestamp_ns if timestamp_ns is not None else time.time_ns()
+    msg_path = d / f"{key}-{ts_ns}.msg"
+    check_no_symlinks_under(sr, msg_path)
+    tmp = msg_path.with_name(f".{msg_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(
+        str(tmp),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, msg_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    return msg_path, key, False
+
+
+def queued_inbox_messages(state_root: Path | str, run_id: str) -> list[tuple[Path, str]]:
+    """Return `(path, text)` for `run_id`'s queued inbox files, chronologically oldest first."""
+    sr = Path(state_root)
+    d = inbox_dir(sr, run_id)
+    check_no_symlinks_under(sr, d)
+    if not d.is_dir():
+        return []
+    candidates: list[tuple[int, str, Path]] = []
+    try:
+        entries = list(d.glob("*.msg"))
+    except OSError:
+        return []
+    for p in entries:
+        try:
+            if p.is_symlink() or not p.is_file():
+                continue
+            candidates.append((p.lstat().st_mtime_ns, p.name, p))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    out: list[tuple[Path, str]] = []
+    for _mtime, _name, p in candidates:
+        try:
+            out.append((p, p.read_text(encoding="utf-8")))
+        except (OSError, UnicodeDecodeError):
+            continue
+    return out

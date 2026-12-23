@@ -37,10 +37,14 @@ from core.workflow.run_store import RunStore, default_db_path
 
 SAVED_READY_PREFIX = "refs/loome/saved/ready/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
+ACTIVE_WORK_STATUSES = frozenset({"ready", "in_progress", "verifying"})
+OPEN_RUN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual", "ready")
+SKIP_SYNC_ARCHIVE_REASONS = frozenset({"cancelled", "ghost"})
 PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
 DEFAULT_INTERVAL_S = 3600
 MAX_RUNS = 100000
 MAX_SUBJECTS = 20
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 class ReconcileError(Exception):
@@ -219,6 +223,29 @@ def _worktree_dirty(wt: Path) -> tuple[bool, list[str]]:
     return bool(files), files
 
 
+def _is_zero_commit_branch(
+    branch_sha: str | None,
+    recorded_base: Any,
+    observed_git: dict | None = None,
+) -> bool:
+    """True when a branch has zero commits past its immutable recorded base commit SHA.
+
+    Checks the immutable hex commit SHA first so a stale `observed_git.commits_ahead == 0`
+    never overrides a confirmed commit beyond `recorded_base`.
+    """
+    if branch_sha and isinstance(recorded_base, str):
+        base_str = recorded_base.strip()
+        if _COMMIT_SHA_RE.fullmatch(base_str):
+            tip_low = branch_sha.strip().lower()
+            base_low = base_str.lower()
+            return tip_low == base_low or tip_low.startswith(base_low) or base_low.startswith(tip_low)
+    if isinstance(observed_git, dict):
+        ahead = observed_git.get("commits_ahead")
+        if not isinstance(ahead, bool) and ahead == 0:
+            return True
+    return False
+
+
 def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[bool, str | None, str | None]:
     """Return (is_merged, merge_reason, merged_into_ref)."""
     for ref in target_refs:
@@ -248,7 +275,7 @@ class _WorkIndex:
         if db is None or self._lookup_fn is not None:
             return
         try:
-            rows = db.q(kind="work_item", limit=2000) or []
+            rows = db.q(kind="work_item", limit=0) or []
         except Exception:  # noqa: BLE001
             rows = []
         for rec in rows:
@@ -291,8 +318,8 @@ class _WorkIndex:
         }
 
 
-def _hitl_by_run(sr: Path) -> dict[str, list[dict]]:
-    """Load HITL items grouped by `origin.run_id`. Fails closed on any unreadable or corrupt HITL store."""
+def _load_hitl_items(sr: Path) -> list[dict]:
+    """Load all HITL items after strict symlink/integrity checks. Fails closed on errors."""
     hdir = hitl.hitl_dir(sr)
     ipath = hitl.items_path(sr)
     try:
@@ -327,16 +354,35 @@ def _hitl_by_run(sr: Path) -> dict[str, list[dict]]:
             except (OSError, UnicodeDecodeError, ValueError) as exc:
                 raise ReconcileError(f"cannot read HITL store {ipath}: {exc}") from exc
     try:
-        items = hitl.list_items(sr, status=None)
+        return hitl.list_items(sr, status=None)
     except Exception as exc:  # noqa: BLE001 - fail closed so open HITL items are never bypassed
         raise ReconcileError(f"cannot load HITL items: {type(exc).__name__}: {exc}") from exc
+
+
+def _hitl_index(sr: Path) -> tuple[dict[str, list[dict]], dict[str, set[str]]]:
+    """Return `(by_run, open_by_record)` for non-notice HITL items."""
     by_run: dict[str, list[dict]] = {}
-    for item in items:
+    open_by_record: dict[str, set[str]] = {}
+    for item in _load_hitl_items(sr):
         if hitl.is_notice(item):
             continue
-        rid = (item.get("origin") or {}).get("run_id")
+        origin = item.get("origin") or {}
+        rid = origin.get("run_id")
         if rid:
             by_run.setdefault(str(rid), []).append(item)
+        if item.get("status") == "open" and origin.get("kind") == "record":
+            rkind = origin.get("record_kind")
+            if isinstance(rkind, str) and rkind:
+                for key in ("ref", "issue"):
+                    val = origin.get(key)
+                    if isinstance(val, str) and val:
+                        open_by_record.setdefault(rkind, set()).add(val)
+    return by_run, open_by_record
+
+
+def _hitl_by_run(sr: Path) -> dict[str, list[dict]]:
+    """Load HITL items grouped by `origin.run_id`. Fails closed on any unreadable or corrupt HITL store."""
+    by_run, _ = _hitl_index(sr)
     return by_run
 
 
@@ -508,6 +554,7 @@ def _inspect_repo_entry(
     entry: dict,
     row_branch: str | None,
     resolve_repo: Callable[[str], Path | None] | None,
+    observed_entry: dict | None = None,
 ) -> dict[str, Any]:
     name = entry.get("name")
     clone_str = entry.get("clone")
@@ -564,7 +611,8 @@ def _inspect_repo_entry(
     merge_reason: str | None = None
     merged_into: str | None = None
     if repo is not None and branch_exists and branch_sha and target_refs:
-        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+        if not _is_zero_commit_branch(branch_sha, entry.get("base"), observed_entry):
+            is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     clone_unmerged = False
     if clone_exists and clone_path is not None and branch_absent and repo is not None:
@@ -625,10 +673,20 @@ def _inspect_run(
     open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
 
     raw_repos = ap.get("repos")
-    if isinstance(raw_repos, list) and any(isinstance(e, dict) for e in raw_repos):
+    obs_git = ap.get("observed_git") if isinstance(ap.get("observed_git"), dict) else None
+    obs_repos = obs_git.get("repos") if obs_git and isinstance(obs_git.get("repos"), list) else []
+    dict_repos = [e for e in raw_repos if isinstance(e, dict)] if isinstance(raw_repos, list) else []
+    if dict_repos:
+        if not obs_repos and obs_git and len(dict_repos) == 1:
+            obs_repos = [obs_git]
         repo_infos = [
-            _inspect_repo_entry(e, branch, resolve_repo)
-            for e in raw_repos if isinstance(e, dict)
+            _inspect_repo_entry(
+                e,
+                branch,
+                resolve_repo,
+                obs_repos[i] if i < len(obs_repos) and isinstance(obs_repos[i], dict) else None,
+            )
+            for i, e in enumerate(dict_repos)
         ]
         all_repos_resolved = bool(repo_infos) and all(ri["repo"] is not None for ri in repo_infos)
         all_branches_absent = all_repos_resolved and all(ri["branch_absent"] for ri in repo_infos)
@@ -643,8 +701,15 @@ def _inspect_run(
         is_dirty = any(ri["is_dirty"] for ri in repo_infos)
         dirty_files = [f"{ri['name'] or ri['repo']}: {f}" for ri in repo_infos for f in ri["dirty_files"]]
         primary = next((ri for ri in repo_infos if ri["branch_exists"]), repo_infos[0])
+        is_self_applied = bool(ap.get("applied"))
+        merge_reason_out = primary["merge_reason"]
+        merged_into_out = primary["merged_into"]
         if pending_msgs is None or pending_msgs > 0:
             classification = "undecided"
+        elif is_self_applied and all_repos_resolved and all_branches_absent and not wt_exists:
+            classification = "merged" if not open_non_h4 else "undecided"
+            merge_reason_out = merge_reason_out or "self_apply"
+            merged_into_out = merged_into_out or str(ap.get("applied"))
         elif all_repos_resolved and all_branches_absent and not wt_exists:
             classification = "ghost" if not open_hitl else "undecided"
         elif all_existing_merged:
@@ -675,8 +740,8 @@ def _inspect_run(
             "dirty_files": dirty_files,
             "target_refs": primary["target_refs"],
             "base_ref": primary["base_ref"],
-            "merge_reason": primary["merge_reason"] if classification == "merged" else None,
-            "merged_into": primary["merged_into"] if classification == "merged" else None,
+            "merge_reason": merge_reason_out if classification == "merged" else None,
+            "merged_into": merged_into_out if classification == "merged" else None,
             "work_info": work_info,
             "hitl_status": hitl_status,
             "hitl_ids": hitl_ids,
@@ -760,10 +825,16 @@ def _inspect_run(
     merge_reason = None
     merged_into = None
     if repo is not None and branch_exists and branch_sha and target_refs:
-        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+        if not _is_zero_commit_branch(branch_sha, ap.get("base"), obs_git):
+            is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
+    is_self_applied = bool(ap.get("applied"))
     if pending_msgs is None or pending_msgs > 0:
         classification = "undecided"
+    elif is_self_applied and branch_absent and not wt_exists:
+        classification = "merged" if not open_non_h4 else "undecided"
+        merge_reason = merge_reason or "self_apply"
+        merged_into = merged_into or str(ap.get("applied"))
     elif repo is not None and branch_absent and not wt_exists:
         classification = "ghost" if not open_hitl else "undecided"
     elif branch_exists and is_merged:
@@ -795,8 +866,8 @@ def _inspect_run(
         "dirty_files": dirty_files,
         "target_refs": target_refs,
         "base_ref": base_ref,
-        "merge_reason": merge_reason,
-        "merged_into": merged_into,
+        "merge_reason": merge_reason if classification == "merged" else None,
+        "merged_into": merged_into if classification == "merged" else None,
         "work_info": work_info,
         "hitl_status": hitl_status,
         "hitl_ids": hitl_ids,
@@ -1102,6 +1173,246 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
     }
 
 
+def _record_keys(rec: dict) -> list[str]:
+    return [str(rec[k]) for k in ("id", "alias", "number", "full_number") if rec.get(k)]
+
+
+def _is_eligible_done_run(row: dict) -> bool:
+    if row.get("task_type") in ("repro", "research", "review"):
+        return False
+    ap = _ap(_sa(row))
+    if ap.get("repro") or ap.get("prep"):
+        return False
+    if row.get("error_code") == "nothing_to_do":
+        return False
+    reason = ap.get("archive_reason")
+    if reason in SKIP_SYNC_ARCHIVE_REASONS and not (reason == "ghost" and ap.get("applied")):
+        return False
+    return bool(row.get("work_item_ref"))
+
+
+def _enrich_links(db: Any, recs: list[dict], warnings: list[str]) -> list[dict] | None:
+    """Hydrate `links` on `db.q()` records via `db.get_many` (folds `link_events.removes`).
+
+    Returns `None` (fail closed) if `db.get_many` raises or omits/errors any requested record ID.
+    """
+    if not recs or not hasattr(db, "get_many"):
+        return recs
+    ids = [str(r["id"]) for r in recs if r.get("id")]
+    if not ids:
+        return recs
+    try:
+        full = db.get_many(ids)
+    except Exception as exc:  # noqa: BLE001
+        warnings.append(f"sync_completed_work get_many failed: {type(exc).__name__}: {exc}")
+        return None
+    if not isinstance(full, list):
+        warnings.append("sync_completed_work get_many returned non-list payload; failing closed")
+        return None
+    by_id: dict[str, dict] = {}
+    for item in full:
+        if isinstance(item, dict) and item.get("id") and "error" not in item:
+            by_id[str(item["id"])] = item
+    missing = [rid for rid in ids if rid not in by_id]
+    if missing:
+        warnings.append(f"sync_completed_work get_many missing/errored record(s): {', '.join(missing[:5])}; failing closed")
+        return None
+    return [by_id[str(r["id"])] if r.get("id") else r for r in recs]
+
+
+def sync_completed_work(
+    state_root: Path | str,
+    *,
+    store: RunStore | None = None,
+    db: Any = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Auto-sync active `work_item` records to `done` when all implement work is settled.
+
+    Only considers background implement runs (never `repro`, `prep`, or `review`). Skips any
+    work_item that still has open/unmerged runs, open non-notice HITL items (run-origin or
+    record-origin), open child work_items, `verifying_stage == awaiting_release`, or open
+    hard `blocks_release` blockers.
+    """
+    out: dict[str, Any] = {"work_items": [], "warnings": []}
+    if db is None or callable(db) or not hasattr(db, "q") or not hasattr(db, "update"):
+        return out
+    sr = Path(state_root)
+    if store is None:
+        db_path = default_db_path(sr)
+        if not db_path.is_file():
+            return out
+        store = RunStore(db_path, read_only=True)
+
+    # Fast path 1: inspect runs.db before touching the data store or HITL store.
+    done_rows = [
+        row for row in store.list_runs(status="done", kind="background", limit=MAX_RUNS)
+        if _is_eligible_done_run(row)
+    ]
+    if not done_rows:
+        return out
+
+    # Fast path 2: query `work_item` records; exit before loading links/HITL/pre-release
+    # when no active work_item matches any eligible `done` implement run.
+    try:
+        all_wi_recs = [r for r in (db.q(kind="work_item", limit=0) or []) if isinstance(r, dict)]
+    except Exception as exc:  # noqa: BLE001
+        out["warnings"].append(f"sync_completed_work work_item query failed: {type(exc).__name__}: {exc}")
+        return out
+    active_wi_recs = [
+        r for r in all_wi_recs
+        if str((r.get("data") or {}).get("status") or (r.get("data") or {}).get("state") or "").lower()
+        in ACTIVE_WORK_STATUSES
+    ]
+    if not active_wi_recs:
+        return out
+
+    done_refs = {str(row["work_item_ref"]) for row in done_rows}
+    if not any(any(k in done_refs for k in _record_keys(rec)) for rec in active_wi_recs):
+        return out
+
+    ts_iso = _iso(_utcnow(now))
+    try:
+        hitl_by_run, open_hitl_by_record = _hitl_index(sr)
+    except ReconcileError as exc:
+        out["warnings"].append(str(exc))
+        return out
+
+    wi_by_key: dict[str, dict] = {}
+    wi_by_id: dict[str, dict] = {}
+    for rec in all_wi_recs:
+        if rec.get("id"):
+            wi_by_id[rec["id"]] = rec
+        for k in _record_keys(rec):
+            wi_by_key[k] = rec
+
+    wi_with_open_children: set[str] = set()
+    for crec in all_wi_recs:
+        cdata = crec.get("data") or {}
+        cst = str(cdata.get("status") or "intake").lower()
+        if cst in SETTLED_WORK_STATUSES:
+            continue
+        parent = cdata.get("parent")
+        if parent:
+            prec = wi_by_key.get(str(parent))
+            if prec is not None:
+                wi_with_open_children.add(prec["id"])
+
+    open_wi_ids: set[str] = set()
+    open_wi_hitl_refs = open_hitl_by_record.get("work_item", set()) | open_hitl_by_record.get("issue", set())
+    if open_wi_hitl_refs:
+        for rec in active_wi_recs:
+            if any(k in open_wi_hitl_refs for k in _record_keys(rec)):
+                open_wi_ids.add(rec["id"])
+
+    for st in OPEN_RUN_STATUSES:
+        for row in store.list_runs(status=st, kind="background", limit=MAX_RUNS):
+            sa = _sa(row)
+            ap = _ap(sa)
+            if ap.get("repro") or ap.get("prep"):
+                continue
+            wref = row.get("work_item_ref")
+            if wref:
+                rec = wi_by_key.get(str(wref))
+                if rec is not None:
+                    open_wi_ids.add(rec["id"])
+            binding = sa.get("binding") if isinstance(sa.get("binding"), dict) else {}
+            for b_key in ("work_item_ref", "issue_ref"):
+                b_val = binding.get(b_key)
+                if b_val:
+                    rec = wi_by_key.get(str(b_val))
+                    if rec is not None:
+                        open_wi_ids.add(rec["id"])
+
+    eligible_wi_ids: set[str] = set()
+    for row in done_rows:
+        wref = row.get("work_item_ref")
+        rec = wi_by_key.get(str(wref)) if wref else None
+        if rec is None:
+            continue
+        if any(item.get("status") == "open" for item in hitl_by_run.get(row["run_id"], [])):
+            open_wi_ids.add(rec["id"])
+            continue
+        eligible_wi_ids.add(rec["id"])
+
+    if not eligible_wi_ids:
+        return out
+
+    candidate_wi_recs: list[dict] = []
+    for wi_id in sorted(eligible_wi_ids):
+        wi_rec = wi_by_id.get(wi_id)
+        if wi_rec is None:
+            continue
+        wdata = wi_rec.get("data") or {}
+        wst = str(wdata.get("status") or wdata.get("state") or "").lower()
+        if wst not in ACTIVE_WORK_STATUSES:
+            continue
+        if wdata.get("verifying_stage") == "awaiting_release":
+            continue
+        if wi_id in wi_with_open_children or wi_id in open_wi_ids:
+            continue
+        candidate_wi_recs.append(wi_rec)
+
+    if not candidate_wi_recs:
+        return out
+
+    candidate_wi_recs = _enrich_links(db, candidate_wi_recs, out["warnings"])
+    if candidate_wi_recs is None:
+        return out
+
+    pre_release_map: dict[str, dict] = {}
+    if candidate_wi_recs and hasattr(db, "get_many"):
+        try:
+            import work_items as work_items_mod
+
+            collected = work_items_mod.collect_pre_release_for_work_items(db, candidate_wi_recs)
+        except Exception as exc:  # noqa: BLE001 - fail closed when blockers cannot be checked
+            out["warnings"].append(
+                f"sync_completed_work pre-release check failed: {type(exc).__name__}: {exc}; failing closed"
+            )
+            return out
+        if not isinstance(collected, dict):
+            out["warnings"].append("sync_completed_work pre-release check returned non-dict; failing closed")
+            return out
+        pre_release_map = collected
+
+    for wi_rec in candidate_wi_recs:
+        wi_id = wi_rec["id"]
+        if hasattr(db, "get_many"):
+            entry = pre_release_map.get(wi_id)
+            if not isinstance(entry, dict) or not isinstance(entry.get("open_hard"), list):
+                out["warnings"].append(
+                    f"sync_completed_work missing pre-release entry for {wi_rec.get('alias') or wi_id}; skipping"
+                )
+                continue
+            if entry["open_hard"]:
+                continue
+        wdata = wi_rec.get("data") or {}
+        history = list(wdata.get("history") or [])
+        history.append({
+            "at": ts_iso,
+            "by": "autopilot:sync",
+            "state": "done",
+            "reason": "run_merged",
+        })
+        patch = {
+            "status": "done",
+            "updated_at": ts_iso,
+            "done_at": ts_iso,
+            "history": history,
+        }
+        try:
+            db.update(wi_id, patch, expect_rev=wi_rec.get("rev"))
+        except Exception as exc:  # noqa: BLE001
+            out["warnings"].append(f"sync work_item {wi_rec.get('alias') or wi_id} failed: {type(exc).__name__}: {exc}")
+            continue
+        wdata["status"] = "done"
+        wdata["done_at"] = ts_iso
+        out["work_items"].append(wi_rec.get("alias") or wi_id)
+
+    return out
+
+
 def reconcile(
     state_root: Path | str,
     *,
@@ -1220,7 +1531,7 @@ def reconcile(
             skipped.append(result)
             counts["skipped"] += 1
 
-    return {
+    res = {
         "applied": bool(apply),
         "at": _iso(ts),
         "counts": counts,
@@ -1229,3 +1540,6 @@ def reconcile(
         "undecided": undecided,
         "skipped": skipped,
     }
+    if apply:
+        res["synced_done"] = sync_completed_work(sr, store=store, db=db, now=ts)
+    return res

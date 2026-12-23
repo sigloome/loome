@@ -1,6 +1,6 @@
 /* Shared workbench bar (Plan A · Linear 极简高密度):
-   Desktop (>680px): crisp 40px single-row hairline bar with brand, view tabs, live fleet vitals & freshness.
-   Narrow (<=680px / 360px Orca sidebar): 2-row compact segmented 5-tab bar + fleet/freshness micro-strip. */
+   Desktop (>680px): crisp 40px single-row hairline bar with brand, view tabs, live fleet vitals & error retry.
+   Narrow (<=680px / 360px Orca sidebar): 2-row compact segmented 5-tab bar + fleet/error micro-strip. */
 :root { --wbnav-h: 40px; }
 
 .wbnav {
@@ -170,7 +170,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  color: var(--lin-ink3, #8c93a3);
+  color: var(--lin-bad, #dc2626);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -178,13 +178,11 @@
   border-radius: var(--lin-r-md, 6px);
   flex: none;
 }
+.wbnav .wbn-upd[hidden] { display: none; }
 .wbnav .wbn-upd:hover {
   background: var(--lin-hover, rgba(15, 23, 42, .035));
-  color: var(--lin-ink, #141518);
 }
-.wbnav .wbn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--lin-ok, #15803d); flex: none; }
-.wbnav .wbn-dot.err { background: var(--lin-bad, #dc2626); }
-.wbnav .wbn-dot.old { background: var(--lin-ink3, #8c93a3); }
+.wbnav .wbn-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--lin-bad, #dc2626); flex: none; }
 
 @media (max-width: 960px) {
   .wbnav .wbn-key { display: none !important; }

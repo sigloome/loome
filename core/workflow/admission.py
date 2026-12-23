@@ -338,6 +338,12 @@ def check(
     readings: dict[str, Any] = {}
     try:
         cfg = (config if config is not None else autopilot_config.load(state_root))["admission"]
+        if not isinstance(cfg, dict):
+            raise TypeError(f"admission config must be an object, got {type(cfg).__name__}")
+        if "enabled" in cfg and not isinstance(cfg["enabled"], bool):
+            raise TypeError(f"admission.enabled must be bool, got {type(cfg['enabled']).__name__}")
+        if cfg.get("enabled") is False:
+            return Decision(True, [], {}, ["admission disabled"])
         t_now = _epoch(now)
     except Exception as exc:
         return Decision(False, [f"config unavailable: {exc}"], {})

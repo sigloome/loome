@@ -610,6 +610,429 @@ class ReadyReconcileTests(unittest.TestCase):
                                          "undecided": 0, "archived": 0, "skipped": 0})
         self.assertTrue(marker.is_file())
 
+    def test_zero_commit_branch_is_not_classified_as_merged(self):
+        """[IT-0195d245] Zero-commit branches are not classified as merged."""
+        base_sha = self.git(self.repo, "rev-parse", "HEAD")
+        wt_same = self._add_worktree("autopilot/zero-sha")
+        self._store().create_run(
+            run_id="run-zero-sha",
+            kind="background",
+            status="ready",
+            branch="autopilot/zero-sha",
+            worktree=str(wt_same),
+            start_args={"autopilot": {"repo": str(self.repo), "base": base_sha}},
+        )
+        wt_obs = self._add_worktree("autopilot/zero-obs")
+        self._commit(wt_obs, "obs.txt", "x\n", "commit masked by obs")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/zero-obs")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self._store().create_run(
+            run_id="run-zero-obs",
+            kind="background",
+            status="ready",
+            branch="autopilot/zero-obs",
+            worktree=str(wt_obs),
+            start_args={"autopilot": {
+                "repo": str(self.repo),
+                "base": "origin/main",
+                "observed_git": {"commits_ahead": 0},
+            }},
+        )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["merged"], 0)
+        self.assertEqual(res["counts"]["archived"], 0)
+        self.assertEqual(res["counts"]["undecided"], 2)
+        self.assertEqual(self._store().get_run("run-zero-sha")["status"], "ready")
+        self.assertEqual(self._store().get_run("run-zero-obs")["status"], "ready")
+
+    def test_merged_branch_auto_syncs_work_item_to_done(self):
+        """[IT-0195d245] Merged implement branch auto-syncs active work_item to done."""
+        base_sha = self.git(self.repo, "rev-parse", "HEAD")
+        wi = self.db.add("work_item", {"title": "Deliver feature", "status": "in_progress", "project": "demo", "history": []}, key="WI-sync")["record"]
+        wt = self._add_worktree("autopilot/sync-merged")
+        self._commit(wt, "sync.txt", "done\n", "ship feature")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/sync-merged")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self._store().create_run(
+            run_id="run-sync-merged",
+            kind="background",
+            status="ready",
+            work_item_ref=wi["id"],
+            branch="autopilot/sync-merged",
+            worktree=str(wt),
+            start_args={"autopilot": {"repo": str(self.repo), "base": base_sha}},
+        )
+        h4 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Ready branch",
+            choices=["accept", "rework"],
+            gate="H4",
+            origin={"kind": "run", "mode": "question", "run_id": "run-sync-merged"},
+        )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(self._store().get_run("run-sync-merged")["status"], "done")
+        self.assertEqual(hitl.get(self.sr, h4["id"])["status"], "closed")
+        self.assertEqual(res["synced_done"]["work_items"], [wi["alias"]])
+        wi_after = self.db.get(wi["id"])
+        self.assertEqual(wi_after["data"]["status"], "done")
+        self.assertEqual(wi_after["data"]["history"][-1]["by"], "autopilot:sync")
+        self.assertEqual(wi_after["data"]["history"][-1]["state"], "done")
+
+    def test_sync_completed_work_guards_multi_run_open_child_unmerged_and_cancelled(self):
+        """[IT-0195d245] Guards block premature closure for open/multi/child/cancelled/noop runs."""
+        # 1. Unmerged ready run keeps work_item open
+        wi_unm = self.db.add("work_item", {"title": "Unmerged", "status": "in_progress", "project": "demo"}, key="WI-unm")["record"]
+        wt_unm = self._add_worktree("autopilot/unmerged")
+        self._commit(wt_unm, "unm.txt", "wip\n", "not merged")
+        self._add_ready_run("run-unm", branch="autopilot/unmerged", worktree=str(wt_unm), work_item_ref=wi_unm["id"])
+
+        # 2. Multi-run on same work_item: one done, one still running
+        wi_multi = self.db.add("work_item", {"title": "Multi", "status": "in_progress", "project": "demo"}, key="WI-multi")["record"]
+        self._store().create_run(run_id="r-multi-done", kind="background", status="done", work_item_ref=wi_multi["id"], start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-multi-open", kind="background", status="running", work_item_ref=wi_multi["id"], start_args={"autopilot": {}})
+
+        # 3. Open child task work_item blocks parent completion until closed
+        wi_parent = self.db.add("work_item", {"title": "Tasked", "status": "verifying", "project": "demo"}, key="WI-task")["record"]
+        child = self.db.add("work_item", {"title": "Verify", "type": "task", "status": "in_progress", "parent": wi_parent["id"]}, key="WI-child-1")["record"]
+        self._store().create_run(run_id="r-task-done", kind="background", status="done", work_item_ref=wi_parent["id"], start_args={"autopilot": {"archive_reason": "merged"}})
+        # Leftover legacy repro row should NOT block completion
+        self._store().create_run(run_id="r-task-repro", kind="background", status="ready", work_item_ref=wi_parent["id"], start_args={"autopilot": {"repro": {"id": wi_parent["id"]}, "repro_done": True}})
+
+        # 4. Cancelled and nothing_to_do done runs do NOT close work_item
+        wi_canc = self.db.add("work_item", {"title": "Canc", "status": "in_progress", "project": "demo"}, key="WI-canc")["record"]
+        self._store().create_run(run_id="r-canc", kind="background", status="done", work_item_ref=wi_canc["id"], start_args={"autopilot": {"archive_reason": "cancelled"}})
+        self._store().create_run(run_id="r-noop", kind="background", status="done", work_item_ref=wi_canc["id"], error_code="nothing_to_do", start_args={"autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+
+        # Once the open child work_item is done, WI-task closes cleanly (even with legacy repro row in ready)
+        self.db.update(child["id"], {"status": "done"}, expect_rev=child["rev"])
+        synced2 = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced2["work_items"], [wi_parent["alias"]])
+        self.assertEqual(self.db.get(wi_unm["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_multi["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_canc["id"])["data"]["status"], "in_progress")
+
+    def test_autopilot_tick_syncs_already_done_run_without_waiting_for_periodic_reconcile(self):
+        """[IT-0195d245] Tick syncs already-done run without waiting for periodic ready_reconcile."""
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "ready_reconcile": {"enabled": True, "interval_s": 3600}}),
+            encoding="utf-8",
+        )
+        t0 = dt.datetime(2026, 12, 22, 10, 0, 0, tzinfo=dt.timezone.utc)
+        autopilot.tick(self.sr, now=t0, reader=_StubReader(), sched_cfg={"pools": {}, "task_types": {}},
+                       ready_reconcile_db=self.db)
+
+        wi = self.db.add("work_item", {"title": "Fast sync", "status": "in_progress", "project": "demo"}, key="WI-fast")["record"]
+        self._store().create_run(run_id="r-fast-done", kind="background", status="done", work_item_ref=wi["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        out2 = autopilot.tick(self.sr, now=t0 + dt.timedelta(seconds=60), reader=_StubReader(),
+                              sched_cfg={"pools": {}, "task_types": {}}, ready_reconcile_db=self.db)
+        self.assertIsNone(out2["ready_reconcile"])
+        self.assertEqual(out2["synced_done"]["work_items"], [wi["alias"]])
+        self.assertEqual(self.db.get(wi["id"])["data"]["status"], "done")
+
+    def test_open_record_origin_hitl_on_work_item_blocks_closure(self):
+        """[IT-0195d245] Open record-origin HITL on work_item blocks closure."""
+        wi_h1 = self.db.add("work_item", {"title": "WI HITL id", "status": "in_progress", "project": "demo"}, key="WI-ih")["record"]
+        self._store().create_run(run_id="r-ih", kind="background", status="done", work_item_ref=wi_h1["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Pending work_item question",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "work_item", "ref": wi_h1["id"]},
+        )
+
+        wi_h2 = self.db.add("work_item", {"title": "WI HITL alias", "status": "in_progress", "project": "demo"}, key="WI-th")["record"]
+        self._store().create_run(run_id="r-th", kind="background", status="done", work_item_ref=wi_h2["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Pending work_item alias question",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "work_item", "ref": wi_h2["alias"]},
+        )
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+        self.assertEqual(self.db.get(wi_h1["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_h2["id"])["data"]["status"], "in_progress")
+
+    def test_self_apply_merged_run_with_deleted_branch_classifies_merged_and_syncs(self):
+        """[IT-0195d245] self_apply run with deleted branch/worktree classifies merged and syncs."""
+        wi_sa = self.db.add("work_item", {"title": "Self-apply wi", "status": "in_progress", "project": "demo"}, key="WI-sa")["record"]
+        self._store().create_run(
+            run_id="run-sa-gone",
+            kind="background",
+            status="ready",
+            work_item_ref=wi_sa["id"],
+            branch="autopilot/sa-gone",
+            worktree=str(self.tmp / "missing-sa-wt"),
+            start_args={"autopilot": {"repo": str(self.repo), "base": "origin/main", "applied": "abc1234deadbeef"}},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["merged"], 1)
+        self.assertEqual(res["counts"]["ghost"], 0)
+        self.assertEqual(res["archived"][0]["merge_reason"], "self_apply")
+        self.assertEqual(self._store().get_run("run-sa-gone")["status"], "done")
+        self.assertEqual(res["synced_done"]["work_items"], [wi_sa["alias"]])
+
+        # Also verify ghost-archived run with ap.applied is still eligible in sync_completed_work
+        wi_sg = self.db.add("work_item", {"title": "SA ghost wi", "status": "in_progress", "project": "demo"}, key="WI-sg")["record"]
+        self._store().create_run(
+            run_id="run-sa-ghost",
+            kind="background",
+            status="done",
+            work_item_ref=wi_sg["id"],
+            start_args={"autopilot": {"archive_reason": "ghost", "applied": "def5678"}},
+        )
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [wi_sg["alias"]])
+
+    def test_zero_commit_hex_base_precedence_over_stale_observed_git(self):
+        """[IT-0195d245] Hex base SHA takes precedence over stale observed_git.commits_ahead."""
+        base_sha = self.git(self.repo, "rev-parse", "HEAD")
+        wt = self._add_worktree("autopilot/stale-obs")
+        self._commit(wt, "real.txt", "real commit\n", "real commit beyond base")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/stale-obs")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self._store().create_run(
+            run_id="run-stale-obs",
+            kind="background",
+            status="ready",
+            branch="autopilot/stale-obs",
+            worktree=str(wt),
+            start_args={"autopilot": {
+                "repo": str(self.repo),
+                "base": base_sha,
+                "observed_git": {"commits_ahead": 0},
+            }},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["merged"], 1)
+        self.assertEqual(self._store().get_run("run-stale-obs")["status"], "done")
+
+    def test_sync_completed_work_early_returns_without_extra_queries(self):
+        """[IT-0195d245] Early-returns before link/HITL/pre-release queries when unmatched."""
+        calls: list[dict] = []
+
+        class SpyDb:
+            def q(self, **kw):
+                calls.append(kw)
+                return []
+
+            def get_many(self, refs):
+                raise AssertionError("get_many should not be called on early return")
+
+            def update(self, *args, **kw):
+                raise AssertionError("update should not be called on early return")
+
+        # 1. No eligible done runs: zero db queries at all
+        res1 = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=SpyDb())
+        self.assertEqual(res1, {"work_items": [], "warnings": []})
+        self.assertEqual(calls, [])
+
+        # 2. Eligible done run exists, but no matching active work_item: only work_item query runs
+        self._store().create_run(
+            run_id="r-unmatched", kind="background", status="done", work_item_ref="WI-missing",
+            start_args={"autopilot": {"archive_reason": "merged"}},
+        )
+        res2 = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=SpyDb())
+        self.assertEqual(res2, {"work_items": [], "warnings": []})
+        self.assertEqual(calls, [{"kind": "work_item", "limit": 0}])
+
+    def test_autopilot_tick_skips_double_sync_when_ready_reconcile_runs(self):
+        """[IT-0195d245] Tick avoids running sync_completed_work twice when ready_reconcile runs."""
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "ready_reconcile": {"enabled": True, "interval_s": 3600}}),
+            encoding="utf-8",
+        )
+        t0 = dt.datetime(2026, 12, 22, 11, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(ready_reconcile, "sync_completed_work", wraps=ready_reconcile.sync_completed_work) as spy:
+            out = autopilot.tick(self.sr, now=t0, reader=_StubReader(), sched_cfg={"pools": {}, "task_types": {}},
+                                 ready_reconcile_db=self.db)
+        self.assertIsNotNone(out["ready_reconcile"])
+        self.assertEqual(spy.call_count, 1)
+
+    def test_enrich_links_fails_closed_on_exception_or_error_or_missing(self):
+        """[IT-0195d245] get_many failure/error/missing fails closed without mutating any record."""
+        wi = self.db.add("work_item", {"title": "Fail closed wi", "status": "in_progress", "project": "demo"}, key="WI-fc")["record"]
+        self._store().create_run(run_id="r-fc-done", kind="background", status="done", work_item_ref=wi["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        updates: list[tuple] = []
+
+        class FailingGetManyDb:
+            def __init__(self, real, mode):
+                self._real = real
+                self._mode = mode
+
+            def q(self, **kw):
+                return self._real.q(**kw)
+
+            def get_many(self, refs):
+                if self._mode == "raise":
+                    raise RuntimeError("boom")
+                if self._mode == "error_entry":
+                    return [{"ref": refs[0], "error": "not_found", "message": "gone"}]
+                return []
+
+            def update(self, *args, **kw):
+                updates.append((args, kw))
+                return self._real.update(*args, **kw)
+
+        for mode in ("raise", "error_entry", "missing"):
+            res = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=FailingGetManyDb(self.db, mode))
+            self.assertEqual(res["work_items"], [], mode)
+            self.assertTrue(res["warnings"], mode)
+        self.assertEqual(updates, [])
+        self.assertEqual(self.db.get(wi["id"])["data"]["status"], "in_progress")
+
+    def test_open_run_bound_directly_to_work_item_blocks_closure(self):
+        """[IT-0195d245] open run bound via binding.work_item_ref or binding.issue_ref blocks closure."""
+        wi_a = self.db.add("work_item", {"title": "Bound wi A", "status": "in_progress", "project": "demo"}, key="WI-bnd-a")["record"]
+        self._store().create_run(run_id="r-bnd-a-done", kind="background", status="done", work_item_ref=wi_a["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-bnd-a-open", kind="background", status="running",
+                                 start_args={"binding": {"work_item_ref": wi_a["alias"]}, "autopilot": {}})
+
+        wi_b = self.db.add("work_item", {"title": "Bound wi B", "status": "in_progress", "project": "demo"}, key="WI-bnd-b")["record"]
+        self._store().create_run(run_id="r-bnd-b-done", kind="background", status="done", work_item_ref=wi_b["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-bnd-b-open", kind="background", status="waiting",
+                                 start_args={"binding": {"issue_ref": wi_b["id"]}, "autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+        self.assertEqual(self.db.get(wi_a["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_b["id"])["data"]["status"], "in_progress")
+
+    def test_self_apply_with_open_non_h4_hitl_stays_undecided(self):
+        """[IT-0195d245] self_apply with open non-H4 HITL stays undecided."""
+        self._store().create_run(
+            run_id="run-sa-h6",
+            kind="background",
+            status="ready",
+            branch="autopilot/sa-h6",
+            worktree=str(self.tmp / "missing-sa-h6"),
+            start_args={"autopilot": {"repo": str(self.repo), "base": "origin/main", "applied": "abc9999"}},
+        )
+        hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title="Open H6 on self-applied run",
+            choices=["keep waiting"],
+            gate="H6",
+            origin={"kind": "run", "mode": "question", "run_id": "run-sa-h6"},
+        )
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(res["counts"]["merged"], 0)
+        self.assertEqual(self._store().get_run("run-sa-h6")["status"], "ready")
+
+    def test_pre_release_blocker_and_awaiting_release_and_error_fail_closed(self):
+        """[IT-0195d245] blocks_release, awaiting_release, and pre-release check errors block closure."""
+        # 1. Open blocks_release work_item blocks closing the target work_item.
+        wi_blk = self.db.add("work_item", {"title": "Blocked release", "status": "verifying", "project": "demo"}, key="WI-pr-blk")["record"]
+        wi_hard = self.db.add("work_item", {"title": "Hard blocker", "status": "intake", "type": "bug"}, key="WI-pr-hard")["record"]
+        self.db.link(wi_hard["id"], "blocks_release", wi_blk["id"])
+        self._store().create_run(run_id="r-pr-blk", kind="background", status="done", work_item_ref=wi_blk["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        # 2. verifying_stage == awaiting_release blocks closure even with no pre-release blockers.
+        wi_aw = self.db.add("work_item", {"title": "Awaiting release", "status": "verifying",
+                                          "verifying_stage": "awaiting_release", "project": "demo"}, key="WI-aw")["record"]
+        self._store().create_run(run_id="r-aw", kind="background", status="done", work_item_ref=wi_aw["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+        self.assertEqual(self.db.get(wi_blk["id"])["data"]["status"], "verifying")
+        self.assertEqual(self.db.get(wi_aw["id"])["data"]["status"], "verifying")
+
+        # 3. collect_pre_release_for_work_items raising fails closed without mutating anything.
+        wi_err = self.db.add("work_item", {"title": "PR error", "status": "in_progress", "project": "demo"}, key="WI-pr-err")["record"]
+        self._store().create_run(run_id="r-pr-err", kind="background", status="done", work_item_ref=wi_err["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        import work_items as work_items_mod
+        with mock.patch.object(work_items_mod, "collect_pre_release_for_work_items", side_effect=RuntimeError("pr boom")):
+            synced_err = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced_err["work_items"], [])
+        self.assertTrue(any("pre-release check failed" in w for w in synced_err["warnings"]))
+        self.assertEqual(self.db.get(wi_err["id"])["data"]["status"], "in_progress")
+
+    def test_binding_issue_ref_and_task_type_exclusion_and_disabled_config(self):
+        """[IT-0195d245] binding.issue_ref blocks closure; non-impl task_type ignored; disabled config skips sync."""
+        wi_i = self.db.add("work_item", {"title": "Issue bound", "status": "in_progress", "project": "demo"}, key="WI-iss")["record"]
+        self._store().create_run(run_id="r-iss-done", kind="background", status="done", work_item_ref=wi_i["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-iss-open", kind="background", status="running",
+                                 start_args={"binding": {"issue_ref": wi_i["alias"]}, "autopilot": {}})
+
+        # Done run with task_type=review should NOT make a work_item eligible.
+        wi_rev = self.db.add("work_item", {"title": "Review only", "status": "in_progress", "project": "demo"}, key="WI-rev")["record"]
+        self._store().create_run(run_id="r-rev-done", kind="background", status="done", task_type="review",
+                                 work_item_ref=wi_rev["id"], start_args={"autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+        self.assertEqual(self.db.get(wi_i["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_rev["id"])["data"]["status"], "in_progress")
+
+        # When ready_reconcile.enabled is False, autopilot.tick skips _sync_completed_phase too.
+        wi_dis = self.db.add("work_item", {"title": "Disabled sync", "status": "in_progress", "project": "demo"}, key="WI-dis")["record"]
+        self._store().create_run(run_id="r-dis-done", kind="background", status="done", work_item_ref=wi_dis["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "ready_reconcile": {"enabled": False}}),
+            encoding="utf-8",
+        )
+        t0 = dt.datetime(2026, 12, 22, 12, 0, 0, tzinfo=dt.timezone.utc)
+        out = autopilot.tick(self.sr, now=t0, reader=_StubReader(), sched_cfg={"pools": {}, "task_types": {}},
+                             ready_reconcile_db=self.db)
+        self.assertIsNone(out["ready_reconcile"])
+        self.assertNotIn("synced_done", out)
+        self.assertEqual(self.db.get(wi_dis["id"])["data"]["status"], "in_progress")
+
+    def test_open_stops_ask_issue_hitl_blocks_closure(self):
+        """[IT-0195d245] Open record_kind=issue HITL (via ref or issue field) blocks closure."""
+        wi_ref = self.db.add("work_item", {"title": "Stop ref wi", "status": "in_progress", "project": "demo"}, key="WI-stop-ref")["record"]
+        self._store().create_run(run_id="r-stop-ref", kind="background", status="done", work_item_ref=wi_ref["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Hard gate via ref",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "issue", "ref": wi_ref["id"]},
+        )
+
+        wi_iss = self.db.add("work_item", {"title": "Stop issue wi", "status": "in_progress", "project": "demo"}, key="WI-stop-iss")["record"]
+        self._store().create_run(run_id="r-stop-iss", kind="background", status="done", work_item_ref=wi_iss["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+        hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Hard gate via issue field",
+            choices=["ok"],
+            origin={"kind": "record", "record_kind": "issue", "ref": "other-ref", "issue": wi_iss["id"]},
+        )
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["work_items"], [])
+        self.assertEqual(self.db.get(wi_ref["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(wi_iss["id"])["data"]["status"], "in_progress")
+
 
 if __name__ == "__main__":
     unittest.main()
