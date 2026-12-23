@@ -357,6 +357,13 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
   let navBar: MockEl | null = null
   let fetchImpl: () => Promise<unknown> = async () => okResponse()
   let deferredResolve: ((val: unknown) => void) | null = null
+  let fetchCalls = 0
+  const takeResolve = (): ((val: unknown) => void) => {
+    assert.ok(deferredResolve)
+    const fn = deferredResolve
+    deferredResolve = null
+    return fn
+  }
   const intervals: Array<number> = []
   const mockWindow: Record<string, unknown> = {
     addEventListener() {}
@@ -378,7 +385,10 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
       addEventListener() {}
     },
     location: { pathname: '/decide.html', search: '', href: '' },
-    fetch: () => fetchImpl(),
+    fetch: () => {
+      fetchCalls += 1
+      return fetchImpl()
+    },
     setInterval: (_fn: unknown, ms: number) => {
       intervals.push(ms)
       return intervals.length
@@ -409,9 +419,7 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
   assert.equal(upd.textContent, '')
 
   // 1. Initial poll succeeds -> .wbn-upd remains hidden and has no freshness text
-  assert.ok(deferredResolve)
-  deferredResolve(okResponse())
-  deferredResolve = null
+  takeResolve()(okResponse())
   await wbData.poll()
   assert.equal(upd.hidden, true, '.wbn-upd must be hidden when fetch succeeds')
   assert.equal(upd.textContent, '')
@@ -425,9 +433,7 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
   const normalChangedP = wbData.changed(false)
   assert.equal(upd.hidden, true, '.wbn-upd must stay hidden during normal changed()')
   assert.equal(upd.textContent, '')
-  assert.ok(deferredResolve)
-  deferredResolve(okResponse())
-  deferredResolve = null
+  takeResolve()(okResponse())
   await normalChangedP
 
   // 2a. Fetch fails with !r.ok -> .wbn-upd becomes visible with retry prompt
@@ -448,19 +454,31 @@ test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd
   assert.equal(upd.hidden, false, '.wbn-upd must be visible on d.errors.loome')
   assert.match(upd.textContent, /重试/)
 
-  // 3. Clicking .wbn-upd shows '正在重试…' while in flight, then hides on recovery
+  // 3. Clicking .wbn-upd shows '正在重试…' while in flight; second click & changed(false) keep it visible
   fetchImpl = () =>
     new Promise((resolve) => {
       deferredResolve = resolve
     })
   assert.equal(typeof upd.onclick, 'function', '.wbn-upd must remain clickable for retry')
+  const callsBeforeRetry = fetchCalls
   const retryP = (upd.onclick as () => Promise<unknown>)()
+  assert.equal(fetchCalls, callsBeforeRetry + 1)
   assert.equal(upd.hidden, false, '.wbn-upd must remain visible during retry')
   assert.equal(upd.textContent, '正在重试…')
-  assert.ok(deferredResolve)
-  deferredResolve(okResponse())
-  deferredResolve = null
-  await retryP
+
+  // Second click during in-flight retry must be a no-op and keep '正在重试…' visible
+  ;(upd.onclick as () => unknown)()
+  assert.equal(fetchCalls, callsBeforeRetry + 1, 'second click during retry must not start an overlapping fetch')
+  assert.equal(upd.hidden, false)
+  assert.equal(upd.textContent, '正在重试…')
+
+  // Incoming changed(false) (e.g. BroadcastChannel) during in-flight retry must also keep '正在重试…' visible
+  const concurrentChangedP = wbData.changed(false)
+  assert.equal(upd.hidden, false, 'changed(false) during in-flight retry must keep .wbn-upd visible')
+  assert.equal(upd.textContent, '正在重试…')
+
+  takeResolve()(okResponse())
+  await Promise.all([retryP, concurrentChangedP])
   assert.equal(upd.hidden, true, '.wbn-upd must hide again once retry succeeds')
   assert.equal(upd.textContent, '')
 

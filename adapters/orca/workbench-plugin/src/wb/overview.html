@@ -1011,7 +1011,17 @@
       refreshBtn.type = 'button';
       refreshBtn.style.marginLeft = '8px';
       refreshBtn.addEventListener('click', () => {
-        if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed(false);
+        if (refreshBtn.disabled) return;
+        refreshBtn.disabled = true;
+        refreshBtn.textContent = '刷新中…';
+        Promise.resolve(window.WBData && typeof window.WBData.changed === 'function' ? window.WBData.changed(false) : undefined)
+          .catch(() => {})
+          .finally(() => {
+            if (refreshBtn.isConnected !== false) {
+              refreshBtn.disabled = false;
+              refreshBtn.textContent = '立即刷新';
+            }
+          });
       });
       empty.append(refreshBtn);
       card.append(empty);

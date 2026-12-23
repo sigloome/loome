@@ -374,6 +374,132 @@ console.log('OK');
         self.assertNotIn("点击右上角刷新", overview_html)
         self.assertIn("WBData.changed(false)", overview_html)
 
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        script = overview_html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+class FakeEl {
+  constructor(tag, ns) {
+    this.tagName = tag;
+    this.ns = ns || null;
+    this.className = '';
+    this.textContent = '';
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.attrs = {};
+    this.listeners = {};
+    this.href = '';
+    this.type = '';
+    this.title = '';
+    this.disabled = false;
+    this.isConnected = true;
+    this.onclick = null;
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener(type, fn) {
+    if (!this.listeners[type]) this.listeners[type] = [];
+    this.listeners[type].push(fn);
+  }
+  click() {
+    for (const fn of (this.listeners.click || [])) fn({ target: this });
+  }
+  get all() {
+    const out = [this];
+    for (const c of this.children) if (c && c.all) out.push(...c.all);
+    return out;
+  }
+  get text() {
+    let s = this.textContent || '';
+    for (const c of this.children) if (c && typeof c === 'object') s += c.text;
+    return s;
+  }
+}
+(async () => {
+  const root = new FakeEl('main');
+  const nav = new FakeEl('nav');
+  let watcher = null;
+  const changedCalls = [];
+  let nextChanged = () => Promise.resolve();
+  const win = {
+    WBData: {
+      watch(fn) { watcher = fn; },
+      changed(arg) {
+        changedCalls.push(arg);
+        return nextChanged();
+      },
+    },
+  };
+  const ctx = {
+    window: win,
+    WBData: win.WBData,
+    location: { search: '?p=1' },
+    document: {
+      title: '',
+      getElementById(id) { return id === 'ov-root' ? root : (id === 'nav' ? nav : null); },
+      createElement(tag) { return new FakeEl(tag); },
+      createElementNS(ns, tag) { return new FakeEl(tag, ns); },
+      createTextNode(t) { const n = new FakeEl('#text'); n.textContent = String(t); return n; },
+    },
+    Promise, Math, Number, Array, Object, Set, Map, String, JSON,
+  };
+  vm.runInNewContext(process.env.OV_SCRIPT, ctx);
+  assert.equal(typeof watcher, 'function');
+
+  // 1. Empty snapshot {} renders 暂无大盘快照数据 + 立即刷新 button
+  watcher({});
+  assert.ok(root.text.includes('暂无大盘快照数据'));
+  assert.ok(!root.text.includes('点击右上角刷新'));
+  let btn = root.all.find(e => e.tagName === 'button');
+  assert.ok(btn, 'expected in-card refresh button');
+  assert.equal(btn.textContent, '立即刷新');
+
+  // Click while pending: disables button, shows 刷新中…, ignores re-entrant click
+  let resolvePending;
+  nextChanged = () => new Promise(r => { resolvePending = r; });
+  btn.click();
+  assert.deepEqual(changedCalls, [false]);
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, '刷新中…');
+  btn.click();
+  assert.deepEqual(changedCalls, [false], 're-entrant click must be ignored while disabled');
+  resolvePending();
+  await new Promise(r => setImmediate(r));
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, '立即刷新');
+
+  // 2. Error snapshot { errors: { overview: '快照生成失败' } } + rejected refresh restores button cleanly
+  watcher({ errors: { overview: '快照生成失败' } });
+  assert.ok(root.text.includes('快照生成失败'));
+  btn = root.all.find(e => e.tagName === 'button');
+  assert.ok(btn);
+  let rejectPending;
+  nextChanged = () => new Promise((_, rej) => { rejectPending = rej; });
+  btn.click();
+  assert.equal(btn.disabled, true);
+  assert.equal(btn.textContent, '刷新中…');
+  rejectPending(new Error('network error'));
+  await new Promise(r => setImmediate(r));
+  assert.equal(btn.disabled, false);
+  assert.equal(btn.textContent, '立即刷新');
+  console.log('OK');
+})();
+"""
+        proc = subprocess.run(
+            [node, "-e", driver],
+            env={**os.environ, "OV_SCRIPT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
+
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):
     def setUp(self):

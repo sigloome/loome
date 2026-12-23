@@ -131,7 +131,7 @@
   }
   function changed(broadcast = true) {
     if (broadcast) channel?.postMessage('changed');
-    retrying = Boolean(err);
+    retrying = Boolean(err || retrying);
     err = null;
     updateErrorState();
     pending = fetchSnapshot(++revision);
@@ -150,12 +150,12 @@
   if (channel) channel.onmessage = e => { if (e.data === 'changed') changed(false); };
   upd.setAttribute('role', 'button'); upd.tabIndex = 0; upd.style.cursor = 'pointer';
   upd.title = '重新读取状态';
-  upd.onclick = () => changed(false);
-  upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); changed(false); } };
+  upd.onclick = () => { if (!retrying) changed(false); };
+  upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); if (!retrying) changed(false); } };
   function updateErrorState() {
     const msg = err || (retrying ? '正在重试…' : '');
     upd.hidden = !msg;
-    dot.className = 'wbn-dot';
+    upd.setAttribute('aria-disabled', retrying ? 'true' : 'false');
     updT.textContent = msg;
   }
   // g then o / d / i / s / r switches view (ignored while typing).
