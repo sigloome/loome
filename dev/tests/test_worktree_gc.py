@@ -1032,6 +1032,277 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertEqual(res["counts"]["reclaimed"], 0)
         self.assertTrue(any(s.get("skip_reason") == "worktree_locked" and s.get("path") == str(wt_locked) for s in res["skipped"]))
 
+    def test_locked_clean_merged_linked_worktree_dry_run_and_apply_consistent(self):
+        """[IT-582ef677] [D-4ce2ebca] locked clean-merged linked worktree skips in both dry-run and apply."""
+        ens = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-LOCKED-CLEAN", adapters_root=self.adapters,
+        )
+        wt = Path(ens["path"])
+        self._finish_stops("IT-LOCKED-CLEAN")
+        self.git(self.repo, "worktree", "lock", str(wt))
+
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry["counts"]["reclaimed"], 0)
+        self.assertTrue(any(s.get("skip_reason") == "worktree_locked" and s.get("path") == str(wt) for s in dry["skipped"]))
+
+        app = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(app["counts"]["reclaimed"], 0)
+        self.assertTrue(wt.exists())
+        self.assertTrue(any(s.get("skip_reason") == "worktree_locked" and s.get("path") == str(wt) for s in app["skipped"]))
+
+    def test_mf1_settled_without_finish_stops_and_stops_unbind_reclaim(self):
+        """[IT-582ef677] [D-4ce2ebca] settled issue without _finish_stops and stops/worktree unbind do not deadlock GC."""
+        # Empty / whitespace path rejected by unbind_worktree
+        for bad_path in ("", "   "):
+            with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_u:
+                worktree_bind.unbind_worktree(self.sr, bad_path)
+            self.assertEqual(ctx_u.exception.code, "usage")
+
+        # 1) ensure_worktree (without --session) -> issue settles in loome.db (NO _finish_stops!) -> GC reclaims & clears stops cwd
+        created = self.cli("intake", "add", "--title", "Settled no stops finish", "--source", "manual", "--ref", "ref-mf1-1")["data"]
+        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        ens1 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-MF1-SETTLED", intake_ref=created["id"], adapters_root=self.adapters,
+        )
+        wt1 = Path(ens1["path"])
+        self.assertIsNotNone(stops.lookup(self.sr, None, str(wt1), learn=False))
+
+        # Add an unrelated session on another issue to verify unbind_cwd does not clobber it
+        stops.bind(self.sr, "IT-UNRELATED", session="sess-keep")
+
+        app1 = self.cli("worktree", "gc", "--apply")["data"]
+        self.assertEqual(app1["counts"]["reclaimed"], 1)
+        self.assertEqual(app1["reclaimed"][0]["path"], str(wt1))
+        self.assertFalse(wt1.exists())
+        self.assertNotIn(str(wt1), worktree_bind.load_bindings(self.sr))
+        self.assertIsNone(stops.lookup(self.sr, None, str(wt1), learn=False))
+        self.assertEqual(stops.load_issues(self.sr)["IT-MF1-SETTLED"]["sessions"], [])
+        self.assertIsNotNone(stops.lookup(self.sr, "sess-keep", learn=False))
+
+        # 2) Settled issue WITH a bound session id in stops STILL protects the worktree in Pass 1
+        created_sess = self.cli("intake", "add", "--title", "Settled with session", "--source", "manual", "--ref", "ref-mf1-sess")["data"]
+        self.cli("intake", "decide", created_sess["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        ens_sess = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-MF1-SESS",
+            intake_ref=created_sess["id"], session_id="sess-active-mf1", adapters_root=self.adapters,
+        )
+        wt_sess = Path(ens_sess["path"])
+        res_sess = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(wt_sess.exists(), "bound session id in stops must still protect settled worktree")
+        self.assertTrue(any(s.get("skip_reason") == "active" and s.get("path") == str(wt_sess) for s in res_sess["skipped"]))
+
+        # Clean up wt_sess via worktree unbind -> stale stops cwd is pruned (keeping session id) -> aged GC reclaims
+        unb_sess = self.cli("worktree", "unbind", "--path", str(wt_sess))["data"]
+        self.assertTrue(unb_sess["unbound"])
+        self.assertIsNone(stops.lookup(self.sr, None, str(wt_sess), learn=False))
+        self.assertIsNotNone(stops.lookup(self.sr, "sess-active-mf1", learn=False))
+        self._age_worktree(wt_sess, 25)
+        res_after_wt_unbind = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertFalse(wt_sess.exists())
+        self.assertEqual(res_after_wt_unbind["counts"]["reclaimed"], 1)
+
+        # 3) ensure_worktree -> delivery.py stops unbind -> worktree gc --apply reclaims cleanly
+        ens2 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-MF1-UNBIND", adapters_root=self.adapters,
+        )
+        wt2 = Path(ens2["path"])
+        self.cli("stops", "unbind", "IT-MF1-UNBIND")
+        app2 = self.cli("worktree", "gc", "--apply")["data"]
+        self.assertEqual(app2["counts"]["reclaimed"], 1)
+        self.assertEqual(app2["reclaimed"][0]["path"], str(wt2))
+        self.assertFalse(wt2.exists())
+        self.assertNotIn(str(wt2), worktree_bind.load_bindings(self.sr))
+
+    def test_mf2_overlapping_parent_and_child_roots_no_duplicates_and_root_preserved(self):
+        """[IT-582ef677] [D-4ce2ebca] overlapping parent + child roots never double-count or trash child root."""
+        parent_root = self.code  # contains self.repo AND child_root (self.code / "app-worktrees")
+        child_root = self.code / "app-worktrees"
+        child_root.mkdir(parents=True, exist_ok=True)
+
+        # 10d worktree with node_modules under child_root
+        wt_10d = child_root / "overlap-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/overlap-10d", str(wt_10d), "main")
+        self._age_worktree(wt_10d, 10)
+        (wt_10d / "node_modules").mkdir()
+        (wt_10d / "node_modules" / "pkg.js").write_text("1", encoding="utf-8")
+
+        # 25d stale worktree under child_root
+        wt_25d = child_root / "overlap-25d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/overlap-25d", str(wt_25d), "main")
+        self._age_worktree(wt_25d, 25)
+
+        # Empty dir inside child_root -> cleaned, while child_root itself must NOT be trashed
+        empty_child = child_root / "empty-sub"
+        empty_child.mkdir()
+
+        # Also a second empty configured root nested under parent_root
+        empty_nested_root = parent_root / "extra-worktrees"
+        empty_nested_root.mkdir()
+
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[parent_root, child_root, empty_nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry["counts"]["artifacts_stripped"], 1)
+        self.assertEqual(dry["counts"]["reclaimed"], 1)
+        self.assertEqual(dry["counts"]["empty_removed"], 1)
+        self.assertEqual([e["path"] for e in dry["empty_removed"]], [str(empty_child.resolve())])
+
+        app = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[parent_root, child_root, empty_nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(app["counts"]["artifacts_stripped"], 1)
+        self.assertEqual(app["counts"]["reclaimed"], 1)
+        self.assertEqual(app["counts"]["empty_removed"], 1)
+        self.assertFalse(wt_25d.exists())
+        self.assertFalse(empty_child.exists())
+        self.assertTrue(child_root.is_dir(), "child root directory must be preserved")
+        self.assertTrue(empty_nested_root.is_dir(), "empty configured root must never be trashed")
+
+        # Age wt_10d past 21d and reclaim it -> child_root becomes empty and MUST still be preserved!
+        self._age_worktree(wt_10d, 25)
+        dry2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[parent_root, child_root, empty_nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry2["counts"]["reclaimed"], 1)
+        self.assertEqual(dry2["counts"]["empty_removed"], 0)
+
+        app2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[parent_root, child_root, empty_nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(app2["counts"]["reclaimed"], 1)
+        self.assertEqual(app2["counts"]["empty_removed"], 0)
+        self.assertFalse(wt_10d.exists())
+        self.assertTrue(child_root.is_dir(), "emptied child root directory must still be preserved")
+
+    def test_mf3_clean_head_standalone_clone_saves_unmerged_branch_and_stash(self):
+        """[IT-582ef677] [D-4ce2ebca] clean-HEAD standalone clone saves unmerged other local branch and stash before trashing."""
+        clone_root = self.tmp / "mf3-clones"
+        clone_root.mkdir()
+
+        # Case A (Pass 1 settled): HEAD is clean at main, but clone holds an unmerged local branch and a stash
+        clone1 = clone_root / "clone-settled-clean-head"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone1)], check=True, env=self.env)
+        self.git(clone1, "checkout", "-q", "-b", "feat/unmerged-side")
+        (clone1 / "side.txt").write_text("unmerged branch work\n", encoding="utf-8")
+        self.git(clone1, "add", "side.txt")
+        self.git(clone1, "commit", "-q", "-m", "side commit")
+        side_sha = self.git(clone1, "rev-parse", "HEAD")
+
+        self.git(clone1, "checkout", "-q", "main")
+        (clone1 / "README.md").write_text("stashed change\n", encoding="utf-8")
+        self.git(clone1, "stash", "push", "-q", "-m", "wip stash")
+        stash_sha = self.git(clone1, "rev-parse", "refs/stash")
+        self.assertEqual(self.git(clone1, "status", "--porcelain"), "")
+
+        created = self.cli("intake", "add", "--title", "MF3 clone", "--source", "manual", "--ref", "ref-mf3-1")["data"]
+        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        worktree_bind.bind_worktree(
+            self.sr, clone1, issue_ref="IT-MF3-CLONE", intake_ref=created["id"],
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        with worktree_bind._lock(self.sr):
+            b = worktree_bind.load_bindings(self.sr)
+            b[str(clone1.resolve())]["repo"] = str(self.repo)
+            worktree_bind._write_private(worktree_bind._bindings_path(self.sr), {"schema": 1, "bindings": b})
+
+        dry1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[clone_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry1["counts"]["reclaimed"], 1)
+        self.assertEqual(dry1["reclaimed"][0]["action"], "save_and_trash")
+        self.assertTrue(clone1.exists())
+
+        res1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[clone_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res1["counts"]["reclaimed"], 1)
+        self.assertFalse(clone1.exists())
+        rec1 = res1["reclaimed"][0]
+        self.assertEqual(rec1["action"], "save_and_trash")
+        saved_ref1 = rec1["saved_ref"]
+        self.assertTrue(saved_ref1.startswith(worktree_gc.SAVED_WORKTREE_PREFIX))
+        # Both the unmerged branch commit and the stash commit are reachable from saved_ref in parent repo!
+        self.git(self.repo, "merge-base", "--is-ancestor", side_sha, saved_ref1)
+        self.git(self.repo, "merge-base", "--is-ancestor", stash_sha, saved_ref1)
+        self.assertEqual(self.git(self.repo, "show", f"{side_sha}:side.txt"), "unmerged branch work")
+
+        # Case B (Pass 3 stale): clean-HEAD standalone clone under autopilot/worktrees aged >21d with unmerged branch
+        aged_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).timestamp()
+        aged_iso = dt.datetime.fromtimestamp(aged_ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.git(
+            self.repo, "commit", "--allow-empty", "-q", "-m", "old main commit",
+            env_extra={"GIT_AUTHOR_DATE": aged_iso, "GIT_COMMITTER_DATE": aged_iso},
+        )
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        clone2 = ap_root / "clone-stale-clean-head"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone2)], check=True, env=self.env)
+        self.git(clone2, "checkout", "-q", "-b", "feat/stale-side")
+        (clone2 / "stale_side.txt").write_text("stale side work\n", encoding="utf-8")
+        self.git(clone2, "add", "stale_side.txt")
+        self.git(
+            clone2, "commit", "-q", "-m", "stale side commit",
+            env_extra={"GIT_AUTHOR_DATE": aged_iso, "GIT_COMMITTER_DATE": aged_iso},
+        )
+        stale_side_sha = self.git(clone2, "rev-parse", "HEAD")
+        self.git(clone2, "checkout", "-q", "main")
+        self.assertEqual(self.git(clone2, "rev-parse", "HEAD"), self.git(self.repo, "rev-parse", "main"))
+        self.assertEqual(self.git(clone2, "status", "--porcelain"), "")
+        for p in (clone2 / "README.md", clone2 / ".git" / "index", clone2 / ".git" / "HEAD", clone2):
+            os.utime(p, (aged_ts, aged_ts))
+
+        dry2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[ap_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry2["counts"]["reclaimed"], 1)
+        self.assertEqual(dry2["reclaimed"][0]["action"], "save_and_trash")
+
+        res2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[ap_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res2["counts"]["reclaimed"], 1)
+        self.assertFalse(clone2.exists())
+        saved_ref2 = res2["reclaimed"][0]["saved_ref"]
+        self.git(self.repo, "merge-base", "--is-ancestor", stale_side_sha, saved_ref2)
+        self.assertEqual(self.git(self.repo, "show", f"{stale_side_sha}:stale_side.txt"), "stale side work")
+
+        # Case C: Truly clean standalone clone still runs _save_worktree_to_ref and fails closed if save fails
+        clone3 = ap_root / "clone-clean-failclosed"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone3)], check=True, env=self.env)
+        for p in (clone3 / "README.md", clone3 / ".git" / "index", clone3 / ".git" / "HEAD", clone3):
+            os.utime(p, (aged_ts, aged_ts))
+        with mock.patch.object(
+            worktree_gc, "_save_worktree_to_ref", return_value={"ok": False, "reason": "simulated_save_err"}
+        ) as m_save:
+            res3 = worktree_gc.gc(
+                self.sr, db=self.db, apply=True, roots=[ap_root],
+                adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+            )
+        m_save.assert_called_once()
+        self.assertTrue(clone3.exists(), "must fail closed when _save_worktree_to_ref fails")
+        self.assertEqual(res3["counts"]["reclaimed"], 0)
+        self.assertTrue(any(s.get("skip_reason") == "simulated_save_err" for s in res3["skipped"]))
+
 
 if __name__ == "__main__":
     unittest.main()

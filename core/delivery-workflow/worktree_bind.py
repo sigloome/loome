@@ -385,7 +385,9 @@ def _validate_worktrees_root(worktrees_root: Path | str | None, repo_root: Path)
 
 
 def unbind_worktree(state_root: Path | str, path: Path | str) -> dict[str, Any]:
-    """Remove a worktree binding entry from `<state-root>/data/worktree_bindings.json`."""
+    """Remove a worktree binding entry from `worktree_bindings.json` and prune its stops cwd."""
+    if path is None or not str(path).strip():
+        raise WorktreeBindError("worktree path must be a non-empty string", "usage")
     sr = Path(state_root)
     raw_p = Path(path).expanduser()
     resolved = str(raw_p.resolve())
@@ -400,7 +402,8 @@ def unbind_worktree(state_root: Path | str, path: Path | str) -> dict[str, Any]:
             unbound = True
         if unbound:
             _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
-    return {"unbound": unbound, "path": resolved}
+    stops_unbound = stops_store.unbind_cwd(sr, resolved)
+    return {"unbound": unbound, "stops_unbound": stops_unbound, "path": resolved}
 
 
 def ensure_worktree(

@@ -204,7 +204,7 @@ def _load_bindings_strict(sr: Path) -> dict[str, dict[str, Any]]:
         or any(not isinstance(k, str) or not isinstance(v, dict) for k, v in raw["bindings"].items())
     ):
         raise WorktreeGcError(f"invalid worktree bindings schema in {bpath}", "state")
-    return worktree_bind.load_bindings(sr)
+    return {k: v for k, v in raw["bindings"].items() if isinstance(k, str) and isinstance(v, dict)}
 
 
 def discover_roots(
@@ -272,11 +272,35 @@ def discover_roots(
     return deduped, main_repo_roots, registered_repos
 
 
-def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
-    """Return `(active_paths, active_branches, active_issue_refs)` fail-closed on unreadable stores."""
-    active_paths: set[str] = set()
-    active_branches: set[str] = set()
-    active_issue_refs: set[str] = set()
+def _session_has_id(sess: dict[str, Any]) -> bool:
+    if any(isinstance(sid, str) and sid.strip() for sid in (sess.get("ids") or [])):
+        return True
+    for key in ("session", "desktop_session"):
+        val = sess.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def _is_draft_cwd_placeholder(issue: dict[str, Any]) -> bool:
+    """True when a stops issue is only an untracked draft cwd placeholder (no criteria, work, or session id)."""
+    if issue.get("status") != "draft" or issue.get("criteria") or issue.get("work") is not None or issue.get("paused"):
+        return False
+    sessions = issue.get("sessions") or []
+    return not any(_session_has_id(s) for s in sessions if isinstance(s, dict))
+
+
+def _collect_active_state(sr: Path) -> dict[str, set[str]]:
+    """Collect active run and stops protection sets fail-closed on unreadable stores."""
+    run_paths: set[str] = set()
+    run_branches: set[str] = set()
+    tracked_stops_paths: set[str] = set()
+    tracked_stops_branches: set[str] = set()
+    tracked_stops_refs: set[str] = set()
+    draft_stops_paths: set[str] = set()
+    draft_stops_branches: set[str] = set()
+    draft_stops_refs: set[str] = set()
+
     db_path = default_db_path(sr)
     if db_path.is_symlink():
         raise WorktreeGcError(f"runs db is a symlink: {db_path}", "state")
@@ -290,11 +314,11 @@ def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
                 continue
             if row.get("worktree"):
                 try:
-                    active_paths.add(str(Path(row["worktree"]).expanduser().resolve()))
+                    run_paths.add(str(Path(row["worktree"]).expanduser().resolve()))
                 except OSError:
                     pass
             if row.get("branch"):
-                active_branches.add(str(row["branch"]))
+                run_branches.add(str(row["branch"]))
             ap_repos = ((row.get("start_args") or {}).get("autopilot") or {}).get("repos")
             if isinstance(ap_repos, list):
                 for entry in ap_repos:
@@ -302,11 +326,11 @@ def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
                         continue
                     if entry.get("clone"):
                         try:
-                            active_paths.add(str(Path(entry["clone"]).expanduser().resolve()))
+                            run_paths.add(str(Path(entry["clone"]).expanduser().resolve()))
                         except OSError:
                             pass
                     if entry.get("branch"):
-                        active_branches.add(str(entry["branch"]))
+                        run_branches.add(str(entry["branch"]))
     try:
         issues = stops_store.load_issues(sr)
     except Exception as exc:  # noqa: BLE001
@@ -314,19 +338,46 @@ def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
     for ref_key, issue in issues.items():
         if stops_store.is_done(issue) or (issue.get("work") or {}).get("closed"):
             continue
+        has_sessions = bool(issue.get("sessions"))
+        has_active_work = bool(issue.get("work") and not issue["work"].get("closed"))
+        if not has_sessions and not has_active_work:
+            continue
+        is_draft_cwd = _is_draft_cwd_placeholder(issue)
+        target_paths = draft_stops_paths if is_draft_cwd else tracked_stops_paths
+        target_branches = draft_stops_branches if is_draft_cwd else tracked_stops_branches
+        target_refs = draft_stops_refs if is_draft_cwd else tracked_stops_refs
         if ref_key:
-            active_issue_refs.add(str(ref_key))
+            target_refs.add(str(ref_key))
         if issue.get("ref"):
-            active_issue_refs.add(str(issue["ref"]))
+            target_refs.add(str(issue["ref"]))
         for sess in issue.get("sessions") or []:
             if sess.get("cwd"):
                 try:
-                    active_paths.add(str(Path(sess["cwd"]).expanduser().resolve()))
+                    target_paths.add(str(Path(sess["cwd"]).expanduser().resolve()))
                 except OSError:
                     pass
             if sess.get("branch"):
-                active_branches.add(str(sess["branch"]))
-    return active_paths, active_branches, active_issue_refs
+                target_branches.add(str(sess["branch"]))
+    return {
+        "run_paths": run_paths,
+        "run_branches": run_branches,
+        "tracked_stops_paths": tracked_stops_paths,
+        "tracked_stops_branches": tracked_stops_branches,
+        "tracked_stops_refs": tracked_stops_refs,
+        "draft_stops_paths": draft_stops_paths,
+        "draft_stops_branches": draft_stops_branches,
+        "draft_stops_refs": draft_stops_refs,
+    }
+
+
+def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return `(active_paths, active_branches, active_issue_refs)` fail-closed on unreadable stores."""
+    st = _collect_active_state(sr)
+    return (
+        st["run_paths"] | st["tracked_stops_paths"] | st["draft_stops_paths"],
+        st["run_branches"] | st["tracked_stops_branches"] | st["draft_stops_branches"],
+        st["tracked_stops_refs"] | st["draft_stops_refs"],
+    )
 
 
 def _is_active(
@@ -800,6 +851,26 @@ def _is_linked_worktree_locked(wt_path: Path) -> bool:
     return os.path.lexists(gd / "locked")
 
 
+def _standalone_has_unsaved_refs(wt_path: Path, repo_path: Path | None) -> tuple[bool, str | None]:
+    """Read-only check whether a standalone clone has unsaved commits across branches, tags, or stashes."""
+    if repo_path is None or not repo_path.is_dir():
+        return True, "no_distinct_repo"
+    try:
+        if repo_path.resolve() == wt_path.resolve():
+            return True, "no_distinct_repo"
+    except OSError:
+        return True, "no_distinct_repo"
+
+    import autopilot  # lazy import to avoid circular dependency
+
+    try:
+        c = autopilot._Clone(str(wt_path), Path("/dev/null"))
+        lost = autopilot._unsaved(c, str(repo_path), handled_head=False)
+        return bool(lost.get("tips")), None
+    except autopilot._SaveError as exc:
+        return True, exc.code
+
+
 def _reclaim_worktree(
     sr: Path,
     wt_path: Path,
@@ -836,7 +907,10 @@ def _reclaim_worktree(
         }
 
     is_merged, merged_into = _is_branch_merged(wt_path, repo_path, is_linked)
-    is_clean_merged = (not is_dirty) and is_merged
+    has_unsaved_refs = False
+    if not is_linked and not is_dirty and is_merged:
+        has_unsaved_refs, _unsaved_err = _standalone_has_unsaved_refs(wt_path, repo_path)
+    is_clean_merged = (not is_dirty) and is_merged and (is_linked or not has_unsaved_refs)
 
     if not is_clean_merged and not allow_dirty_save:
         return "skipped", {
@@ -845,7 +919,7 @@ def _reclaim_worktree(
             "dirty_files": dirty_files,
         }
 
-    if not is_clean_merged and is_linked and _is_linked_worktree_locked(wt_path):
+    if is_linked and _is_linked_worktree_locked(wt_path):
         return "skipped", {
             **base_entry,
             "skip_reason": "worktree_locked",
@@ -859,8 +933,8 @@ def _reclaim_worktree(
         }
 
     saved_ref: str | None = None
-    if is_clean_merged:
-        if is_linked and repo_path is not None:
+    if is_clean_merged and is_linked:
+        if repo_path is not None:
             rm = _git(repo_path, "worktree", "remove", str(wt_path), timeout=60)
             if rm is None or rm.returncode != 0:
                 return "skipped", {
@@ -873,14 +947,14 @@ def _reclaim_worktree(
             if not ok_tr:
                 return "skipped", {**base_entry, "skip_reason": tr_err or "trash_failed"}
         branch_deleted = False
-        if is_linked and repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
+        if repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
             checked_out = _checked_out_branches(repo_path)
             if checked_out is not None and branch not in checked_out:
                 branch_deleted = ready_reconcile._delete_branch_safely(
                     repo_path, branch, ancestor_ref=merged_into, force=False
                 )
         unbound = worktree_bind.unbind_worktree(sr, wt_path)["unbound"]
-        if repo_path is not None and is_linked:
+        if repo_path is not None:
             affected_repos.add(repo_path)
         return "reclaimed", {
             **base_entry,
@@ -890,7 +964,8 @@ def _reclaim_worktree(
             "unbound": unbound,
         }
 
-    # Dirty or unmerged commits: save to private ref in parent repo first, verify, then trash.
+    # Standalone clones (even with clean/merged HEAD) and dirty/unmerged linked worktrees:
+    # always verify/save any unsaved branches, tags, stashes, or working-tree edits before trashing.
     save_res = _save_worktree_to_ref(
         wt_path, repo_path, slug, branch=branch, is_linked=is_linked, is_dirty=is_dirty
     )
@@ -935,9 +1010,10 @@ def _reclaim_worktree(
                     branch_deleted = ready_reconcile._delete_branch_safely(repo_path, branch, force=True)
 
     unbound = worktree_bind.unbind_worktree(sr, wt_path)["unbound"]
+    action = "remove" if (is_clean_merged and saved_ref is None) else "save_and_trash"
     return "reclaimed", {
         **base_entry,
-        "action": "save_and_trash",
+        "action": action,
         "applied": True,
         "branch_deleted": branch_deleted,
         "unbound": unbound,
@@ -988,6 +1064,20 @@ def _discover_root_candidates(root: Path) -> tuple[list[Path], list[Path]]:
                 continue
             candidates.append(sub_path)
     return candidates, group_dirs
+
+
+def _is_protected_root(path: Path, discovered_roots: list[Path], main_repo_roots: set[str]) -> bool:
+    """True when `path` is a discovered root, a parent of one, or a main repository root."""
+    try:
+        res = path.resolve()
+    except OSError:
+        return True
+    if str(res) in main_repo_roots:
+        return True
+    for dr in discovered_roots:
+        if res == dr or res in dr.parents:
+            return True
+    return False
 
 
 def _group_dir_becomes_empty(group_dir: Path, planned_removed: set[str]) -> bool:
@@ -1051,7 +1141,16 @@ def gc(
         home=home,
         bindings=bindings,
     )
-    active_paths, active_branches, active_issue_refs = _active_state(sr)
+    active_state = _collect_active_state(sr)
+    strict_active_paths = active_state["run_paths"] | active_state["tracked_stops_paths"]
+    strict_active_branches = active_state["run_branches"] | active_state["tracked_stops_branches"]
+    strict_active_refs = active_state["tracked_stops_refs"]
+    draft_stops_paths = active_state["draft_stops_paths"]
+    draft_stops_branches = active_state["draft_stops_branches"]
+    draft_stops_refs = active_state["draft_stops_refs"]
+    active_paths = strict_active_paths | draft_stops_paths
+    active_branches = strict_active_branches | draft_stops_branches
+    active_issue_refs = strict_active_refs | draft_stops_refs
     work_index = ready_reconcile._WorkIndex(db)
 
     reclaimed: list[dict[str, Any]] = []
@@ -1100,21 +1199,36 @@ def gc(
 
         repo_path, is_linked, live_branch = _resolve_repo_for_entry(wt_path, bindings, registered_repos)
         bound_branch = binding.get("branch")
+        issue_refs = (binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref"))
 
         if _is_active(
             wt_path,
             live_branch,
-            active_paths,
-            active_branches,
+            strict_active_paths,
+            strict_active_branches,
             extra_branches=(bound_branch,),
-            issue_refs=(binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref")),
-            active_issue_refs=active_issue_refs,
+            issue_refs=issue_refs,
+            active_issue_refs=strict_active_refs,
         ):
             handled_paths.add(wt_res)
             skipped.append({"path": wt_res, "skip_reason": "active", "pass": "bound"})
             continue
 
         is_settled, settled_status = _is_settled_in_db(binding, work_index, db)
+        # When not settled in loome.db, an untracked draft cwd-only stops entry still protects it.
+        if not is_settled and _is_active(
+            wt_path,
+            live_branch,
+            draft_stops_paths,
+            draft_stops_branches,
+            extra_branches=(bound_branch,),
+            issue_refs=issue_refs,
+            active_issue_refs=draft_stops_refs,
+        ):
+            handled_paths.add(wt_res)
+            skipped.append({"path": wt_res, "skip_reason": "active", "pass": "bound"})
+            continue
+
         is_merged, _merged_into = (
             _is_branch_merged(wt_path, repo_path, is_linked)
             if (live_branch and live_branch.lower() not in PROTECTED_BRANCHES)
@@ -1148,22 +1262,47 @@ def gc(
         else:
             skipped.append(entry)
 
-    # Pre-compute root candidates and idle ages before Pass 2 mutations.
+    # Pre-compute and deduplicate root candidates and group dirs before Pass 2 mutations.
     precomputed_ages: dict[str, float] = {}
     root_scans: list[tuple[list[Path], list[Path]]] = [
         _discover_root_candidates(root) for root in discovered_roots
     ]
-    all_candidates = [c for cands, _groups in root_scans for c in cands]
-    all_group_dirs = [g for _cands, groups in root_scans for g in groups]
+    all_candidates: list[tuple[Path, str]] = []
+    seen_candidates: set[str] = set()
+    for cands, _groups in root_scans:
+        for cand in cands:
+            if cand.is_symlink():
+                continue
+            try:
+                cand_res = str(cand.resolve())
+            except OSError:
+                continue
+            if cand_res in seen_candidates or _is_protected_root(cand, discovered_roots, main_repo_roots):
+                continue
+            seen_candidates.add(cand_res)
+            all_candidates.append((cand, cand_res))
+
+    all_group_dirs: list[tuple[Path, str]] = []
+    seen_group_dirs: set[str] = set()
+    for _cands, groups in root_scans:
+        for gd in groups:
+            if gd.is_symlink():
+                continue
+            try:
+                gd_res = str(gd.resolve())
+            except OSError:
+                continue
+            if gd_res in seen_group_dirs or _is_protected_root(gd, discovered_roots, main_repo_roots):
+                continue
+            seen_group_dirs.add(gd_res)
+            all_group_dirs.append((gd, gd_res))
 
     # Pass 2: Broken `.git` pointers, empty dirs, and >7d build-artifact stripping across discovered roots
-    for entry_path in all_candidates:
-        try:
-            entry_res = str(entry_path.resolve())
-        except OSError:
+    pass2_seen: set[str] = set()
+    for entry_path, entry_res in all_candidates:
+        if entry_res in handled_paths or entry_res in pass2_seen:
             continue
-        if entry_res in handled_paths:
-            continue
+        pass2_seen.add(entry_res)
         if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
             handled_paths.add(entry_res)
             continue
@@ -1252,14 +1391,13 @@ def gc(
                 })
 
     # Pass 3: Stale worktrees (>21d idle) across discovered roots
-    for entry_path in all_candidates:
-        try:
-            entry_res = str(entry_path.resolve())
-        except OSError:
+    pass3_seen: set[str] = set()
+    for entry_path, entry_res in all_candidates:
+        if entry_res in handled_paths or entry_res in pass3_seen or not os.path.lexists(entry_path):
             continue
-        if entry_res in handled_paths or not os.path.lexists(entry_path):
-            continue
+        pass3_seen.add(entry_res)
         if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
+            handled_paths.add(entry_res)
             continue
         git_marker = entry_path / ".git"
         if git_marker.is_symlink() or not git_marker.exists():
@@ -1275,6 +1413,7 @@ def gc(
             issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
             active_issue_refs=active_issue_refs,
         ):
+            handled_paths.add(entry_res)
             skipped.append({"path": entry_res, "skip_reason": "active", "pass": "stale"})
             continue
 
@@ -1284,6 +1423,7 @@ def gc(
         if age_s <= eff_stale_days * 86400.0:
             continue
 
+        handled_paths.add(entry_res)
         slug = _slug(str(bound_rec.get("issue_ref") or entry_path.name))
         bucket, entry_out = _reclaim_worktree(
             sr,
@@ -1307,10 +1447,8 @@ def gc(
             skipped.append(entry_out)
 
     # Clean now-empty depth-1 group directories after depth-2 reclamation.
-    for group_dir in all_group_dirs:
-        try:
-            group_res = str(group_dir.resolve())
-        except OSError:
+    for group_dir, group_res in all_group_dirs:
+        if group_res in handled_paths or group_res in planned_removed:
             continue
         if _is_active(group_dir, None, active_paths, active_branches):
             continue

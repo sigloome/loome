@@ -490,6 +490,55 @@ def unbind(sr: Path | str, ref: str) -> dict:
         return issue
 
 
+def unbind_cwd(sr: Path | str, cwd: Path | str) -> int:
+    """Prune `cwd` bindings across issues without clobbering unrelated sessions or issues."""
+    if cwd is None or not str(cwd).strip():
+        return 0
+    raw_str = str(cwd)
+    try:
+        target = str(Path(raw_str).expanduser().resolve())
+    except OSError:
+        target = str(Path(raw_str).expanduser())
+    removed = 0
+    with _Lock(sr):
+        issues = load_issues(sr)
+        changed = False
+        for issue in issues.values():
+            kept = []
+            issue_changed = False
+            for b in issue.get("sessions", []):
+                b_cwd = b.get("cwd")
+                if not b_cwd:
+                    kept.append(b)
+                    continue
+                try:
+                    b_norm = str(Path(b_cwd).expanduser().resolve())
+                except OSError:
+                    b_norm = str(b_cwd)
+                if b_norm != target and b_cwd != raw_str:
+                    kept.append(b)
+                    continue
+                issue_changed = True
+                removed += 1
+                has_session = (
+                    any(isinstance(sid, str) and sid.strip() for sid in (b.get("ids") or []))
+                    or bool(isinstance(b.get("desktop_session"), str) and b["desktop_session"].strip())
+                    or bool(isinstance(b.get("session"), str) and b["session"].strip())
+                )
+                if has_session:
+                    updated = dict(b)
+                    updated["cwd"] = None
+                    updated.pop("branch", None)
+                    kept.append(updated)
+            if issue_changed:
+                issue["sessions"] = kept
+                issue["updated_at"] = now_iso()
+                changed = True
+        if changed:
+            _save_issues(sr, issues)
+    return removed
+
+
 def _session_run(sr: Path | str, session: str) -> dict | None:
     """A missing scheduler is different from an unreadable scheduler."""
     if not session:
