@@ -689,7 +689,8 @@ class StartTests(Base):
         self.assertEqual(out["skipped"], [{"item": "i1", "reason": "intake_start_failed"}])
         self.assertEqual(self.store().list_runs(kind="background"), [])
         wts = self.sr / "autopilot" / "worktrees"
-        self.assertEqual(list(wts.iterdir()) if wts.exists() else [], [])
+        self.assertEqual([p for p in wts.iterdir() if p.name != ".metadata_never_index"] if wts.exists() else [], [])
+        self.assertTrue((wts / ".metadata_never_index").is_file())
         self.assertEqual(self.launched, [])
 
     def test_ap_tick_ac30_clone_starts_at_the_remote_default_commit_not_local_main(self):
@@ -1482,12 +1483,63 @@ class StatusTests(Base):
         self.assertEqual(plist["ProgramArguments"][1:2] + plist["ProgramArguments"][3:], ["-B", "autopilot", "tick"])
         self.assertTrue(Path(plist["ProgramArguments"][2]).is_absolute())
         self.assertEqual(plist["EnvironmentVariables"]["PYTHONDONTWRITEBYTECODE"], "1")
+        self.assertEqual(plist["Nice"], 10)
+        self.assertEqual(plist["EnvironmentVariables"]["LOOME_TEST_JOBS"], "4")
         self.assertIn("create", text)  # the job notes that a first tick creates the directories
         self.assertEqual(plist["EnvironmentVariables"]["HOME"], str(self.home))
         self.assertIn("USER", plist["EnvironmentVariables"])
         # User-level tools (python3, claude) installed in ~/.local/bin must win over the system ones.
         self.assertEqual(plist["EnvironmentVariables"]["PATH"].split(":")[0], f"{self.home}/.local/bin")
         self.assertEqual(list(self.home.rglob("*.plist")), [])
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOOME_TEST_JOBS", None)
+            with mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
+                popen_mock.return_value = mock.Mock(pid=999)
+                launch = autopilot.default_launcher(self.sr)
+                pid = launch(["run", "start"], "r-test")
+                self.assertEqual(pid, 999)
+                self.assertEqual(popen_mock.call_args.kwargs["env"]["LOOME_TEST_JOBS"], "4")
+
+        with mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": ""}):
+            with mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
+                popen_mock.return_value = mock.Mock(pid=997)
+                launch = autopilot.default_launcher(self.sr)
+                launch(["run", "start"], "r-test-empty")
+                self.assertEqual(popen_mock.call_args.kwargs["env"]["LOOME_TEST_JOBS"], "4")
+
+        with mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": "2"}):
+            with mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
+                popen_mock.return_value = mock.Mock(pid=998)
+                launch = autopilot.default_launcher(self.sr)
+                launch(["run", "start"], "r-test-2")
+                self.assertEqual(popen_mock.call_args.kwargs["env"]["LOOME_TEST_JOBS"], "2")
+
+    def test_crash_protection_worktrees_metadata_never_index(self):
+        """[D-9d1085dc] ensure_worktrees_dir touches .metadata_never_index and is non-fatal when read-only."""
+        wts = autopilot.ensure_worktrees_dir(self.sr)
+        marker = wts / ".metadata_never_index"
+        self.assertTrue(marker.is_file())
+        self.assertEqual(marker.read_text(), "")
+
+        # Symlinked marker is left untouched
+        sym_sr = self.tmp / "sym_sr"
+        sym_wts = sym_sr / "autopilot" / "worktrees"
+        sym_wts.mkdir(parents=True)
+        outside = self.tmp / "outside_target"
+        (sym_wts / ".metadata_never_index").symlink_to(outside)
+        autopilot.ensure_worktrees_dir(sym_sr)
+        self.assertTrue((sym_wts / ".metadata_never_index").is_symlink())
+        self.assertFalse(outside.exists())
+
+        # Non-fatal when worktrees dir is read-only and marker does not exist yet
+        ro_sr = self.tmp / "ro_sr"
+        ro_wts = ro_sr / "autopilot" / "worktrees"
+        ro_wts.mkdir(parents=True)
+        ro_wts.chmod(0o555)
+        self.addCleanup(ro_wts.chmod, 0o755)
+        got = autopilot.ensure_worktrees_dir(ro_sr)
+        self.assertEqual(got, ro_wts.resolve())
 
     def test_ap_tick_ac13_trigger_cli_requires_print_and_uses_one_template(self):
         """[AP-TICK.AC13] the CLI prints with --print only; two templates are refused."""

@@ -262,7 +262,8 @@ class AdmissionTests(TmpCase):
         cfg = autopilot_config.load(self.root)
         cfg["admission"].update(disk_free_min_gib=None, disk_free_min_pct=None,
                                 compressed_max_pct_of_ram=None, swap_growth_gib=None,
-                                pause_on_pressure=None)
+                                swap_used_max_gib=None, load_max_per_core=None,
+                                boot_cooldown_sec=None, pause_on_pressure=None)
         self.assertTrue(self.check({k: None for k in reading()}, config=cfg).admit)
 
     def test_ap1_ac5_bad_types_and_config_fail_closed(self):
@@ -439,8 +440,44 @@ class MacosReaderTests(unittest.TestCase):
     def test_ap1_ac8_smoke(self):
         """[AP1.AC8] a real read on macOS returns the contract keys."""
         out = self.mod.read(tempfile.gettempdir())
-        self.assertEqual(set(out), {"disk_free", "disk_total", "compressed", "ram", "swap_used", "pressure"})
+        self.assertEqual(
+            set(out),
+            {
+                "disk_free", "disk_total", "compressed", "ram", "swap_used", "pressure",
+                "load_1m", "cpu_count", "uptime_s",
+            },
+        )
         self.assertGreater(out["disk_total"], 0)
+
+    def test_crash_protection_reader_parsers(self):
+        """[D-9d1085dc] kern.boottime, load_1m, cpu_count parsing and fallback."""
+        self.assertAlmostEqual(
+            self.mod.parse_boottime_sec("{ sec = 1797940499, usec = 500000 } Tue Dec 22 19:54:59 2026\n"),
+            1797940499.5,
+        )
+        self.assertAlmostEqual(
+            self.mod.parse_boottime_sec("{ sec = 1000 }"),
+            1000.0,
+        )
+        self.assertIsNone(self.mod.parse_boottime_sec("garbage"))
+        with mock.patch.object(self.mod, "_run", side_effect=lambda *argv: (
+                "{ sec = 1000, usec = 0 }" if "kern.boottime" in argv else None)), \
+                mock.patch.object(self.mod.os, "getloadavg", return_value=(3.25, 2.0, 1.5)), \
+                mock.patch.object(self.mod.os, "cpu_count", return_value=18), \
+                mock.patch.object(self.mod.time, "time", return_value=1300.0):
+            out = self.mod.read(tempfile.gettempdir())
+        self.assertAlmostEqual(out["load_1m"], 3.25)
+        self.assertEqual(out["cpu_count"], 18)
+        self.assertAlmostEqual(out["uptime_s"], 300.0)
+
+        with mock.patch.object(self.mod, "_run", side_effect=lambda *argv: (
+                "8\n" if "hw.ncpu" in argv else None)), \
+                mock.patch.object(self.mod.os, "getloadavg", side_effect=OSError("unavailable")), \
+                mock.patch.object(self.mod.os, "cpu_count", return_value=None):
+            out2 = self.mod.read(tempfile.gettempdir())
+        self.assertIsNone(out2["load_1m"])
+        self.assertEqual(out2["cpu_count"], 8)
+        self.assertIsNone(out2["uptime_s"])
 
 
 class HitlMappingTests(TmpCase):
@@ -464,6 +501,110 @@ class CoreNeutralityTests(unittest.TestCase):
             for word in ("macos", "darwin", "dingtalk", "claude"):
                 with self.subTest(file=name, word=word):
                     self.assertNotIn(word, text)
+
+
+class CrashProtectionAdmissionTests(TmpCase):
+    """[D-9d1085dc] swap_used_max_gib, load_max_per_core, boot_cooldown_sec."""
+
+    def check(self, data, **kw):
+        return admission.check("background", state_root=self.root, reader=FakeReader(data), **kw)
+
+    def test_defaults_include_crash_protection_thresholds(self):
+        cfg = autopilot_config.load(self.root)
+        self.assertEqual(cfg["admission"]["swap_used_max_gib"], 12)
+        self.assertAlmostEqual(cfg["admission"]["load_max_per_core"], 0.85)
+        self.assertEqual(cfg["admission"]["boot_cooldown_sec"], 240)
+        self.assertIsNone(cfg["admission"]["compressed_max_pct_of_ram"])
+
+    def test_swap_used_max_gib_hard_gate_and_disable(self):
+        cfg = autopilot_config.load(self.root)
+        self.assertTrue(self.check(reading(swap_used=11 * GIB), config=cfg, record=False).admit)
+        d = self.check(reading(swap_used=12 * GIB), config=cfg, record=False)
+        self.assertFalse(d.admit)
+        self.assertIn("swap used 12.0 GiB", d.reasons[0])
+
+        # swap_used=None fails closed even if swap_growth_gib is disabled
+        cfg_only_cap = autopilot_config.load(self.root)
+        cfg_only_cap["admission"]["swap_growth_gib"] = None
+        d_none = self.check(reading(swap_used=None), config=cfg_only_cap, record=False)
+        self.assertFalse(d_none.admit)
+        self.assertEqual(d_none.reasons, ["swap usage unreadable"])
+        d_cap = self.check(reading(swap_used=12 * GIB), config=cfg_only_cap, record=False)
+        self.assertFalse(d_cap.admit)
+        self.assertIn("swap used 12.0 GiB", d_cap.reasons[0])
+
+        # null disables swap_used_max_gib
+        cfg["admission"]["swap_used_max_gib"] = None
+        self.assertTrue(self.check(reading(swap_used=20 * GIB), config=cfg, record=False).admit)
+
+    def test_load_max_per_core_gate_unreadable_and_disable(self):
+        cfg = autopilot_config.load(self.root)
+        # 18 cores * 0.85 = 15.3
+        self.assertTrue(self.check(reading(load_1m=15.2, cpu_count=18), config=cfg, record=False).admit)
+        d = self.check(reading(load_1m=15.3, cpu_count=18), config=cfg, record=False)
+        self.assertFalse(d.admit)
+        self.assertIn("1m load average 15.30", d.reasons[0])
+
+        # When reader explicitly provides one or both keys with None/missing/<=0, fail closed
+        for bad_read, expected in (
+            (reading(load_1m=None, cpu_count=18), "load average unreadable"),
+            (reading(load_1m=1.0, cpu_count=None), "CPU count unreadable"),
+            (reading(load_1m=1.0), "CPU count unreadable"),
+            (reading(cpu_count=18), "load average unreadable"),
+            (reading(load_1m=1.0, cpu_count=0), "CPU count unreadable"),
+        ):
+            with self.subTest(bad_read=bad_read):
+                d_bad = self.check(bad_read, config=cfg, record=False)
+                self.assertFalse(d_bad.admit)
+                self.assertIn(expected, d_bad.reasons)
+
+        # Custom stub reader omitting load_1m/cpu_count remains backward-compatible
+        self.assertTrue(self.check(reading(), config=cfg, record=False).admit)
+
+        # null disables load_max_per_core
+        cfg["admission"]["load_max_per_core"] = None
+        self.assertTrue(self.check(reading(load_1m=50.0, cpu_count=18), config=cfg, record=False).admit)
+
+    def test_boot_cooldown_sec_gate_unreadable_and_disable(self):
+        cfg = autopilot_config.load(self.root)
+        d = self.check(reading(uptime_s=120.0), config=cfg, record=False)
+        self.assertFalse(d.admit)
+        self.assertIn("system uptime 120s is below boot cooldown 240s", d.reasons[0])
+        self.assertTrue(self.check(reading(uptime_s=240.0), config=cfg, record=False).admit)
+
+        d_none = self.check(reading(uptime_s=None), config=cfg, record=False)
+        self.assertFalse(d_none.admit)
+        self.assertIn("uptime unreadable", d_none.reasons)
+
+        # Custom stub reader omitting uptime_s remains backward-compatible
+        self.assertTrue(self.check(reading(), config=cfg, record=False).admit)
+
+        for off in (None, 0):
+            with self.subTest(boot_cooldown_sec=off):
+                cfg["admission"]["boot_cooldown_sec"] = off
+                self.assertTrue(self.check(reading(uptime_s=5.0), config=cfg, record=False).admit)
+                self.assertTrue(self.check(reading(uptime_s=None), config=cfg, record=False).admit)
+
+    def test_crash_protection_invalid_boundaries_fail_closed(self):
+        for bad_read in (
+            reading(load_1m=float("nan"), cpu_count=18),
+            reading(load_1m=float("inf"), cpu_count=18),
+            reading(load_1m=-1.0, cpu_count=18),
+            reading(load_1m=1.0, cpu_count=0.5),
+            reading(uptime_s=-5.0),
+        ):
+            with self.subTest(bad_read=bad_read):
+                d = self.check(bad_read, record=False)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
+
+        for key in ("boot_cooldown_sec", "load_max_per_core", "swap_used_max_gib"):
+            with self.subTest(bad_cfg=key):
+                cfg = autopilot_config.load(self.root)
+                cfg["admission"][key] = -1
+                d = self.check(reading(load_1m=1.0, cpu_count=18, uptime_s=300.0), config=cfg, record=False)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
 
 
 if __name__ == "__main__":

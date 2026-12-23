@@ -600,6 +600,16 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(res_b["counts"]["archived"], 0)
         self.assertTrue(cwd_b.is_dir())
 
+    def test_ignores_metadata_never_index_in_autopilot_worktrees(self):
+        ap_wts = self.sr / "autopilot" / "worktrees"
+        ap_wts.mkdir(parents=True)
+        marker = ap_wts / ".metadata_never_index"
+        marker.write_text("", encoding="utf-8")
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"], {"total": 0, "ghost": 0, "merged": 0, "cancelled": 0,
+                                         "undecided": 0, "archived": 0, "skipped": 0})
+        self.assertTrue(marker.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

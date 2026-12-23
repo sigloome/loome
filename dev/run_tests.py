@@ -303,6 +303,14 @@ def discover_tests(root: Path, tests_dir: Path, files: list[str] | None) -> tupl
 
 def run_worker(tests_dir: Path) -> int:
     """Persistent worker loop: reads {"id": "..."} lines on stdin, writes JSON results."""
+    if hasattr(os, "nice"):
+        try:
+            cur = os.nice(0)
+            if cur < 10:
+                os.nice(10 - cur)
+        except OSError:
+            pass
+
     # Isolate protocol channel on a duplicated fd so stray writes to fd 1 cannot corrupt IPC.
     proto_fd = os.dup(1)
     os.dup2(2, 1)
@@ -380,10 +388,13 @@ def run_worker(tests_dir: Path) -> int:
 # -- coordinator
 
 def default_jobs() -> int:
+    cpus = max(1, os.cpu_count() or 4)
     env_val = os.environ.get("LOOME_TEST_JOBS", "").strip()
-    if env_val.isdigit() and int(env_val) > 0:
-        return int(env_val)
-    return min(os.cpu_count() or 4, 8)
+    if env_val.isdigit():
+        parsed = int(env_val)
+        if parsed > 0:
+            return max(1, min(parsed, cpus))
+    return min(cpus, 8)
 
 
 def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) -> list[dict]:

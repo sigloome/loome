@@ -2342,6 +2342,37 @@ class SandboxIntegrationTest(Base):
                         self.assertTrue(any("secret_guard.py" in c for c in cmds))
                         self.assertEqual(x_argv[x_argv.index("--sandbox") + 1], "danger-full-access")
 
+    def test_crash_protection_execute_sets_nice_and_test_jobs_default(self):
+        """[D-9d1085dc] _execute defaults LOOME_TEST_JOBS=4 and lowers child priority via preexec_fn."""
+        runner = mock.Mock()
+        runner.scrub_env = ()
+        runner.build_argv.return_value = [
+            sys.executable, "-c",
+            "import json, os; print(json.dumps({'nice': os.nice(0), 'jobs': os.environ.get('LOOME_TEST_JOBS')}))",
+        ]
+
+        def parse_output(stdout, returncode=0):
+            data = json.loads(stdout.strip())
+            return RunnerResult(text=json.dumps(data), exit_code=returncode)
+
+        runner.parse_output.side_effect = parse_output
+        req = RunnerRequest(prompt="hi", cwd=Path(tempfile.gettempdir()))
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOOME_TEST_JOBS", None)
+            res = quota_runs._execute(runner, req, lambda _pid: None)
+        got = json.loads(res.text)
+        self.assertEqual(got["jobs"], "4")
+        if os.name == "posix" and hasattr(os, "nice"):
+            self.assertGreaterEqual(got["nice"], 10)
+
+        with mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": "2"}):
+            res2 = quota_runs._execute(runner, req, lambda _pid: None)
+        self.assertEqual(json.loads(res2.text)["jobs"], "2")
+
+        with mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": "  "}):
+            res3 = quota_runs._execute(runner, req, lambda _pid: None)
+        self.assertEqual(json.loads(res3.text)["jobs"], "4")
+
 
 if __name__ == "__main__":
     unittest.main()

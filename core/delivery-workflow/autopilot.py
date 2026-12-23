@@ -1126,11 +1126,14 @@ def default_launcher(sr: Path) -> Callable[[list[str], str], int]:
     """Start `delivery.py <args>` detached in its own session; stdout and stderr go to a log."""
     def launch(args: list[str], name: str) -> int:
         logs = _private_dir(ap_dir(sr) / "logs")
+        env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
+        if not env.get("LOOME_TEST_JOBS", "").strip():
+            env["LOOME_TEST_JOBS"] = "4"
         with open(logs / f"{name}.log", "ab") as log:
             proc = subprocess.Popen(
                 [sys.executable, "-B", str(HERE / "delivery.py"), *args], stdin=subprocess.DEVNULL, stdout=log,
                 stderr=log, start_new_session=True,
-                env={**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"})
+                env=env)
         return proc.pid
     return launch
 
@@ -1748,13 +1751,31 @@ def _unique_slug(name: str, used: set[str]) -> str:
     return cand
 
 
+def ensure_worktrees_dir(sr: Path) -> Path:
+    """Create `autopilot/worktrees/` and mark it `.metadata_never_index` (best-effort)."""
+    wt_root = (ap_dir(sr) / "worktrees").resolve()
+    wt_root.mkdir(parents=True, exist_ok=True)
+    marker = wt_root / ".metadata_never_index"
+    try:
+        if not marker.is_symlink():
+            fd = os.open(
+                str(marker),
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                0o644,
+            )
+            os.close(fd)
+    except (FileExistsError, OSError):
+        pass
+    return wt_root
+
+
 def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool) -> dict:
     """Prepare an isolated workspace: 1-repo clone, multi-repo parent dir of clones, or 0-repo workspace."""
     ap = _ap(sa)
     if any(not r for r in raw_repos):
         raise AutopilotError("repo not resolvable", "no_repo")
     repos = list(dict.fromkeys(raw_repos))
-    wt_root = (ap_dir(c.sr) / "worktrees").resolve()
+    wt_root = ensure_worktrees_dir(c.sr)
     suffix = f"repro-{key}" if repro else key
     branch = f"autopilot/{suffix}"
 

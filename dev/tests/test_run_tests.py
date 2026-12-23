@@ -322,5 +322,35 @@ class LoomeProjectMappingGuardTests(unittest.TestCase):
         self.assertEqual(unmapped, [], f"Tracked files missing from dev/loome-project.json map: {unmapped}")
 
 
+class DefaultJobsAndNiceTests(unittest.TestCase):
+    def test_default_jobs_honors_and_clamps_loome_test_jobs(self):
+        from unittest import mock
+        with mock.patch.object(run_tests.os, "cpu_count", return_value=18):
+            with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": "4"}):
+                self.assertEqual(run_tests.default_jobs(), 4)
+            with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": "99"}):
+                self.assertEqual(run_tests.default_jobs(), 18)
+            for bad in ("", "0", "-3", "abc"):
+                with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": bad}):
+                    self.assertEqual(run_tests.default_jobs(), 8)
+        with mock.patch.object(run_tests.os, "cpu_count", return_value=2):
+            with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": "4"}):
+                self.assertEqual(run_tests.default_jobs(), 2)
+
+    def test_worker_lowers_nice_safely(self):
+        import os
+        if not hasattr(os, "nice"):
+            self.skipTest("os.nice unavailable")
+        root = ParallelRunnerTests.make_tree(self, {
+            "dev/tests/test_nice.py": (
+                "import os, unittest\n"
+                "class N(unittest.TestCase):\n"
+                "    def test_nice(self): self.assertGreaterEqual(os.nice(0), 10)\n"
+            ),
+        })
+        r = ParallelRunnerTests.run_runner(self, root, "--jobs", "1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

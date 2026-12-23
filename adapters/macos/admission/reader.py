@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -54,6 +55,16 @@ def parse_boot_session(text: str) -> str | None:
     """Boot identity from `sysctl -n kern.bootsessionuuid` (changes on every boot, never on a clock change)."""
     value = text.strip()
     return value or None
+
+
+def parse_boottime_sec(text: str) -> float | None:
+    """Epoch seconds from `sysctl -n kern.boottime` (`{ sec = 1797940499, usec = 70068 } ...`)."""
+    m = re.search(r"\bsec\s*=\s*(\d+)(?:\s*,\s*usec\s*=\s*(\d+))?", text)
+    if not m:
+        return None
+    sec = int(m.group(1))
+    usec = int(m.group(2)) if m.group(2) is not None else 0
+    return sec + usec / 1_000_000
 
 
 def parse_ps_table(text: str) -> list[tuple[int, int, int, int]]:
@@ -131,6 +142,28 @@ def _disk(path: Path) -> tuple[int | None, int | None]:
     return st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
 
 
+def _load_1m() -> float | None:
+    try:
+        return float(os.getloadavg()[0])
+    except (OSError, AttributeError, IndexError):
+        return None
+
+
+def _cpu_count() -> int | None:
+    count = os.cpu_count()
+    if isinstance(count, int) and count > 0:
+        return count
+    count = _sub(parse_int, SYSCTL, "-n", "hw.ncpu")
+    return count if isinstance(count, int) and count > 0 else None
+
+
+def _uptime_seconds() -> float | None:
+    boot_sec = _sub(parse_boottime_sec, SYSCTL, "-n", "kern.boottime")
+    if boot_sec is None:
+        return None
+    return max(0.0, time.time() - boot_sec)
+
+
 def read(state_root: str | Path | None = None) -> dict[str, Any]:
     root = Path(state_root) if state_root else Path(os.environ.get("LOOME_STATE_ROOT") or Path.home())
     free, total = _disk(root)
@@ -141,6 +174,9 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
         "ram": _sub(parse_int, SYSCTL, "-n", "hw.memsize"),
         "swap_used": _sub(parse_swap_used, SYSCTL, "-n", "vm.swapusage"),
         "pressure": _sub(parse_pressure, SYSCTL, "-n", "kern.memorystatus_vm_pressure_level"),
+        "load_1m": _load_1m(),
+        "cpu_count": _cpu_count(),
+        "uptime_s": _uptime_seconds(),
     }
 
 

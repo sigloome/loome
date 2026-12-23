@@ -455,6 +455,18 @@ def _require_tools(runner, args: dict) -> None:
         raise ExecFailure("unsupported_request", "runner cannot enforce the requested tool list and access")
 
 
+def _lower_priority() -> None:
+    """Best-effort child niceness bump to 10 so background runs never starve interactive UI/watchdogd."""
+    if not hasattr(os, "nice"):
+        return
+    try:
+        cur = os.nice(0)
+        if cur < 10:
+            os.nice(10 - cur)
+    except OSError:
+        pass
+
+
 def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
     try:
         argv = runner.build_argv(request)
@@ -463,10 +475,21 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
     try:
         scrub = set(getattr(runner, "scrub_env", ()) or ())
         proc_env = {k: v for k, v in os.environ.items() if k not in scrub}
+        if not proc_env.get("LOOME_TEST_JOBS", "").strip():
+            proc_env["LOOME_TEST_JOBS"] = "4"
         proc_env.update(request.extra_env)
-        proc = subprocess.Popen(argv, cwd=str(request.cwd), stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                env=proc_env, start_new_session=True)
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(request.cwd),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "env": proc_env,
+            "start_new_session": True,
+        }
+        if os.name == "posix" and hasattr(os, "nice"):
+            popen_kwargs["preexec_fn"] = _lower_priority
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except OSError as exc:
         raise ExecFailure("spawn_failed", f"{type(exc).__name__}: {exc}") from exc
     on_pid(proc.pid)

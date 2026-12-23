@@ -4,15 +4,18 @@ A reader (a plugin under `adapters/*/admission/reader.py`) supplies raw readings
 
     read() -> {"disk_free": bytes, "disk_total": bytes, "compressed": bytes,
                "ram": bytes, "swap_used": bytes,
-               "pressure": "normal" | "warning" | "critical" | None}
+               "pressure": "normal" | "warning" | "critical" | None,
+               "load_1m": float | None, "cpu_count": int | None,
+               "uptime_s": float | None}
 
 A reader may take an optional `state_root` keyword so the disk reading follows the
 state root's volume. Core only applies thresholds; it never reads system state itself.
 
 Fail closed: a reading that is None for an enabled signal is itself a pause reason, and
-so is an unusable reader, a bad reading type or a bad config value. Only a disabled
-threshold (set to null in config) skips a signal. A run that is already running is
-never stopped by this module.
+so is an unusable reader, a bad reading type or a bad config value (optional load/uptime
+keys omitted by older custom readers are skipped when absent, and fail closed if present
+as None). Only a disabled threshold (set to null in config, or 0 for boot_cooldown_sec)
+skips a signal. A run that is already running is never stopped by this module.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import math
 import os
 import sys
 import tempfile
@@ -159,7 +163,10 @@ def swap_window_samples(samples: list[dict[str, Any]], t_now: float, window_s: f
 def _num(value: Any, name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise TypeError(f"{name} must be a number, got {value!r}")
-    return float(value)
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
 
 
 def _evaluate(
@@ -205,38 +212,96 @@ def _evaluate(
                     f"({comp_pct}% of {_fmt_gib(ram)} RAM)"
                 )
 
-    # Swap growth over a window. Baseline is the smallest sample in the window, plus the
-    # newest sample older than the window, so sparse ticks still have a reference.
+    # Swap usage ceiling and swap growth over a window.
     growth_gib = cfg.get("swap_growth_gib")
-    if growth_gib is not None:
+    max_swap_gib = cfg.get("swap_used_max_gib")
+    max_swap_limit = None
+    if max_swap_gib is not None:
+        max_swap_num = _num(max_swap_gib, "swap_used_max_gib")
+        if max_swap_num < 0:
+            raise ValueError(f"swap_used_max_gib must be >= 0, got {max_swap_gib!r}")
+        max_swap_limit = max_swap_num * GIB
+    if growth_gib is not None or max_swap_limit is not None:
         swap = readings.get("swap_used")
         if swap is None:
             reasons.append("swap usage unreadable")
         else:
             swap = int(_num(swap, "swap_used"))
-            window = _num(cfg.get("swap_window_min"), "swap_window_min") * 60
-            limit = _num(growth_gib, "swap_growth_gib") * GIB
-            path = _samples_path(state_root)
-            if path.is_symlink():
-                notes.append(f"samples file is a symlink, ignored: {path}")
-                samples = []
+            if max_swap_limit is not None and swap >= max_swap_limit:
+                reasons.append(
+                    f"swap used {_fmt_gib(swap)} is at or above {_fmt_gib(max_swap_limit)} "
+                    f"(limit {max_swap_gib} GiB)"
+                )
+            if growth_gib is not None:
+                window = _num(cfg.get("swap_window_min"), "swap_window_min") * 60
+                limit = _num(growth_gib, "swap_growth_gib") * GIB
+                path = _samples_path(state_root)
+                if path.is_symlink():
+                    notes.append(f"samples file is a symlink, ignored: {path}")
+                    samples = []
+                else:
+                    samples = _load_samples(path)
+                kept = swap_window_samples(samples, t_now, window)
+                if kept:
+                    base = min(kept, key=lambda s: s["swap_used"])
+                    growth = swap - base["swap_used"]
+                    if growth >= limit:
+                        minutes = (t_now - base["t"]) / 60
+                        reasons.append(
+                            f"swap grew {_fmt_gib(growth)} in {minutes:.0f} min "
+                            f"(limit {growth_gib} GiB per {cfg['swap_window_min']} min)"
+                        )
+                if record and not path.is_symlink():
+                    try:
+                        _write_samples(path, [*kept, {"t": t_now, "swap_used": swap}])
+                    except OSError as exc:
+                        notes.append(f"swap samples not saved: {exc}")
+
+    # 1-minute load average per CPU core (optional keys when omitted by older custom readers).
+    load_max = cfg.get("load_max_per_core")
+    if load_max is not None:
+        max_per_core = _num(load_max, "load_max_per_core")
+        if max_per_core < 0:
+            raise ValueError(f"load_max_per_core must be >= 0, got {load_max!r}")
+        if "load_1m" in readings or "cpu_count" in readings:
+            load_1m = readings.get("load_1m")
+            cpu_count = readings.get("cpu_count")
+            if load_1m is None:
+                reasons.append("load average unreadable")
+            elif cpu_count is None:
+                reasons.append("CPU count unreadable")
             else:
-                samples = _load_samples(path)
-            kept = swap_window_samples(samples, t_now, window)
-            if kept:
-                base = min(kept, key=lambda s: s["swap_used"])
-                growth = swap - base["swap_used"]
-                if growth >= limit:
-                    minutes = (t_now - base["t"]) / 60
-                    reasons.append(
-                        f"swap grew {_fmt_gib(growth)} in {minutes:.0f} min "
-                        f"(limit {growth_gib} GiB per {cfg['swap_window_min']} min)"
-                    )
-            if record and not path.is_symlink():
-                try:
-                    _write_samples(path, [*kept, {"t": t_now, "swap_used": swap}])
-                except OSError as exc:
-                    notes.append(f"swap samples not saved: {exc}")
+                load_val = _num(load_1m, "load_1m")
+                if load_val < 0:
+                    raise ValueError(f"load_1m must be >= 0, got {load_1m!r}")
+                if isinstance(cpu_count, bool) or not isinstance(cpu_count, int):
+                    raise TypeError(f"cpu_count must be an integer, got {cpu_count!r}")
+                if cpu_count <= 0:
+                    reasons.append("CPU count unreadable")
+                else:
+                    limit = max_per_core * cpu_count
+                    if load_val >= limit:
+                        reasons.append(
+                            f"1m load average {load_val:.2f} is at or above {limit:.2f} "
+                            f"({load_max} per core across {cpu_count} cores)"
+                        )
+
+    # Post-boot cooldown (optional key when omitted by older custom readers).
+    cooldown = cfg.get("boot_cooldown_sec")
+    if cooldown is not None:
+        cooldown_s = _num(cooldown, "boot_cooldown_sec")
+        if cooldown_s < 0:
+            raise ValueError(f"boot_cooldown_sec must be >= 0, got {cooldown!r}")
+        if cooldown_s > 0 and "uptime_s" in readings:
+            uptime_s = readings.get("uptime_s")
+            if uptime_s is None:
+                reasons.append("uptime unreadable")
+            else:
+                up = _num(uptime_s, "uptime_s")
+                if up < 0:
+                    raise ValueError(f"uptime_s must be >= 0, got {uptime_s!r}")
+                if up < cooldown_s:
+                    reasons.append(f"system uptime {up:.0f}s is below boot cooldown {cooldown_s:.0f}s")
 
     # Memory pressure level.
     level = cfg.get("pause_on_pressure")
@@ -308,10 +373,11 @@ def early_pressure(
     """Signs that the machine is heading towards a pause, before admission would deny.
 
     Pressure "critical" (when `pause_on_pressure` is active); compressed memory at 75% of the
-    admission threshold (when configured); swap growth at 50% of the admission swap threshold
-    (over the same sample window). `cfg` is the `admission` config section. Reads the samples
-    file, never writes it. A disabled threshold, a missing reading or a bad value contributes
-    no sign (admission itself fails closed on those).
+    admission threshold (when configured); swap used at 75% of `swap_used_max_gib` (when
+    configured); swap growth at 50% of the admission swap threshold (over the same sample
+    window). `cfg` is the `admission` config section. Reads the samples file, never writes it.
+    A disabled threshold, a missing reading or a bad value contributes no sign (admission itself
+    fails closed on those).
     """
     signs: list[str] = []
     try:
@@ -323,6 +389,11 @@ def early_pressure(
             if _num(compressed, "compressed") >= 0.75 * _num(comp_pct, "compressed_max_pct_of_ram") / 100 * _num(ram, "ram"):
                 signs.append(f"compressed memory {_fmt_gib(compressed)} is at 75% of its limit")
         growth_gib, swap = cfg.get("swap_growth_gib"), readings.get("swap_used")
+        max_swap_gib = cfg.get("swap_used_max_gib")
+        if max_swap_gib is not None and swap is not None:
+            max_swap_num = _num(max_swap_gib, "swap_used_max_gib")
+            if max_swap_num >= 0 and _num(swap, "swap_used") >= 0.75 * max_swap_num * GIB:
+                signs.append(f"swap used {_fmt_gib(swap)} is at 75% of its limit")
         if growth_gib is not None and swap is not None:
             path = _samples_path(Path(state_root))
             samples = [] if path.is_symlink() else _load_samples(path)
