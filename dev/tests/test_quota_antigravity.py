@@ -220,9 +220,12 @@ class AgyRunnerTest(unittest.TestCase):
                         f"read_file({proj_dir}/[ab])",
                         "read_file(regex:.*)",
                         "read_file(/tmp/a)command(sh)",
+                        "read_file(/tmp/a(b)",
                         "read_file(/tmp/a\x00b)",
+                        "read_file(/tmp/a\x01b)",
                         "read_file(/tmp/a\rb)",
                         "read_file(/tmp/a\nb)",
+                        "read_file(/tmp/a\x7fb)",
                         f"read_file({link_to_dirty})",
                         f"read_file({link_to_wildcard})",
                         f"read_file({fake_home / '.ssh'})",
@@ -287,6 +290,42 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(f"read_file({sym_home / '.ssh'})", sym_deny)
             self.assertIn(f"read_file({fake_home.resolve() / '.ssh'})", sym_deny)
             self.assertIn(f"read_file({real_ssh.resolve()})", sym_deny)
+
+            # Symlinked allow + deny must emit resolved deny targets and exclude them from allow.
+            real_proj = root / "real_proj"
+            (real_proj / "secret").mkdir(parents=True)
+            (real_proj / "caller_secret").mkdir(parents=True)
+            link_proj = root / "link_proj"
+            link_proj.symlink_to(real_proj)
+            cli_settings.write_text(json.dumps({
+                "permissions": {
+                    "allow": [
+                        f"read_file({link_proj})",
+                        f"read_file({link_proj / 'secret'})",
+                        f"read_file({link_proj / 'secret' / 'key'})",
+                        f"read_file({link_proj / 'caller_secret'})",
+                    ],
+                    "deny": [f"read_file({link_proj / 'secret'})"],
+                },
+            }), encoding="utf-8")
+            deny_req = RunnerRequest(
+                prompt="review",
+                cwd=proj_dir,
+                write_access=False,
+                restricted=False,
+                settings={"permissions": {
+                    "allow": [f"read_file({link_proj / 'caller_secret'})"],
+                    "deny": [f"read_file({link_proj / 'caller_secret'})"],
+                }},
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                deny_argv = r.build_argv(deny_req, binary="/bin/agy")
+            deny_parsed = json.loads(deny_argv[deny_argv.index("--settings") + 1])
+            self.assertEqual(deny_parsed["permissions"]["allow"], [f"read_file({real_proj.resolve()})"])
+            self.assertIn(f"read_file({link_proj / 'secret'})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({(real_proj / 'secret').resolve()})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({link_proj / 'caller_secret'})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({(real_proj / 'caller_secret').resolve()})", deny_parsed["permissions"]["deny"])
 
             # Malformed settings.json and non-list permissions.allow must not crash or leak.
             for bad_content in ("{not json", json.dumps({"permissions": {"allow": f"read_file({proj_dir})"}})):
