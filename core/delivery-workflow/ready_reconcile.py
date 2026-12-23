@@ -1201,8 +1201,8 @@ def _record_keys(rec: dict) -> list[str]:
     return [str(rec[k]) for k in ("id", "alias", "number", "full_number") if rec.get(k)]
 
 
-def _linked_iter_ids(intake_rec: dict, iter_by_key: dict[str, dict]) -> list[str]:
-    """Resolve linked iteration record IDs from `work_items` and outgoing `led_to` links."""
+def _linked_iter_ids(intake_rec: dict, iter_by_key: dict[str, dict]) -> tuple[list[str], list[str]]:
+    """Resolve linked iteration record IDs and unresolved refs from `work_items` and `led_to`."""
     data = intake_rec.get("data") or {}
     raw_refs: list[str] = []
     for wi in data.get("work_items") or []:
@@ -1214,11 +1214,15 @@ def _linked_iter_ids(intake_rec: dict, iter_by_key: dict[str, dict]) -> list[str
         if isinstance(edge, dict) and edge.get("rel") == "led_to" and edge.get("dst"):
             raw_refs.append(str(edge["dst"]))
     resolved: list[str] = []
+    unresolved: list[str] = []
     for ref in raw_refs:
         it = iter_by_key.get(ref)
-        if it is not None and it["id"] not in resolved:
-            resolved.append(it["id"])
-    return resolved
+        if it is not None:
+            if it["id"] not in resolved:
+                resolved.append(it["id"])
+        elif ref not in unresolved:
+            unresolved.append(ref)
+    return resolved, unresolved
 
 
 def _is_eligible_done_run(row: dict) -> bool:
@@ -1404,7 +1408,11 @@ def sync_completed_work(
                         open_iter_ids.add(it_bound["id"])
 
     eligible_intake_ids: set[str] = set()
+    eligible_iter_ids: set[str] = set()
+    eligible_iter_by_intake: dict[str, set[str]] = {}
     for row in done_rows:
+        sa = _sa(row)
+        binding = sa.get("binding") if isinstance(sa.get("binding"), dict) else {}
         iref = row.get("intake_ref")
         rec = intake_by_key.get(str(iref)) if iref else None
         if rec is None:
@@ -1413,24 +1421,50 @@ def sync_completed_work(
             open_intake_ids.add(rec["id"])
             continue
         eligible_intake_ids.add(rec["id"])
+        bound_iters: set[str] = set()
+        for ref_val in (iref, binding.get("iteration_ref"), binding.get("issue_ref")):
+            if ref_val:
+                it_match = iter_by_key.get(str(ref_val))
+                if it_match is not None:
+                    bound_iters.add(it_match["id"])
+        if bound_iters:
+            eligible_iter_ids.update(bound_iters)
+            eligible_iter_by_intake.setdefault(rec["id"], set()).update(bound_iters)
 
     if not eligible_intake_ids:
         return out
 
     intake_iters_map: dict[str, list[str]] = {}
+    unresolved_iters_map: dict[str, list[str]] = {}
     iter_intakes_map: dict[str, set[str]] = {}
     for rec in linked_recs:
         iid = rec.get("id")
         if not iid:
             continue
-        it_ids = _linked_iter_ids(rec, iter_by_key)
+        it_ids, unresolved = _linked_iter_ids(rec, iter_by_key)
         intake_iters_map[iid] = it_ids
+        if unresolved:
+            unresolved_iters_map[iid] = unresolved
         for it_id in it_ids:
             iter_intakes_map.setdefault(it_id, set()).add(iid)
 
+    def _iter_status(it_id: str) -> str:
+        rec_it = iter_by_id.get(it_id)
+        return str((rec_it.get("data") or {}).get("status") or "").lower() if rec_it is not None else ""
+
+    def _is_attributed(iid: str, it_id: str) -> bool:
+        if it_id in eligible_iter_by_intake.get(iid, set()):
+            return True
+        if unresolved_iters_map.get(iid):
+            return False
+        non_cancelled = [i for i in intake_iters_map.get(iid, ()) if _iter_status(i) != "cancelled"]
+        return len(non_cancelled) == 1 and non_cancelled[0] == it_id
+
     candidate_iter_ids: set[str] = set()
     for iid in eligible_intake_ids:
-        candidate_iter_ids.update(intake_iters_map.get(iid, ()))
+        for it_id in intake_iters_map.get(iid, ()):
+            if it_id in eligible_iter_ids or _is_attributed(iid, it_id):
+                candidate_iter_ids.add(it_id)
 
     candidate_it_recs: list[dict] = []
     for it_id in sorted(candidate_iter_ids):
@@ -1454,7 +1488,7 @@ def sync_completed_work(
             lst = str((lrec.get("data") or {}).get("status") or (lrec.get("data") or {}).get("state") or "").lower()
             if lst in SETTLED_WORK_STATUSES:
                 continue
-            if iid in open_intake_ids or iid not in eligible_intake_ids:
+            if iid in open_intake_ids or iid not in eligible_intake_ids or not _is_attributed(iid, it_id):
                 blocked = True
                 break
         if blocked:
@@ -1507,6 +1541,8 @@ def sync_completed_work(
         data = rec.get("data") or {}
         st = str(data.get("status") or data.get("state") or "").lower()
         if st != "linked":
+            continue
+        if unresolved_iters_map.get(iid):
             continue
         it_ids = intake_iters_map.get(iid) or []
         if not it_ids:

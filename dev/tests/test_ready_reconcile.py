@@ -1143,6 +1143,54 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self.db.get(it_iss["id"])["data"]["status"], "in_progress")
         self.assertEqual(self.db.get(inc_iss["id"])["data"]["status"], "linked")
 
+    def test_multi_iteration_attribution_and_unresolved_refs_fail_closed(self):
+        """[IT-0195d245] Intake-level done run never closes ambiguous multi-iteration or unresolved refs."""
+        # 1. 1 done + 1 newly active iteration + intake-level done run -> active stays open, intake stays linked
+        it_m1_done = self.db.add("iteration", {"title": "M1 done", "status": "done", "project": "demo"}, key="IT-m1-done")["record"]
+        it_m1_new = self.db.add("iteration", {"title": "M1 new", "status": "ready", "project": "demo"}, key="IT-m1-new")["record"]
+        inc_m1 = self.db.add("intake", {"title": "M1 intake", "status": "linked",
+                                        "work_items": [it_m1_done["id"], it_m1_new["id"]]}, key="IN-m1")["record"]
+        self._store().create_run(run_id="r-m1-done", kind="background", status="done", intake_ref=inc_m1["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        # 2. 2 active iterations + intake-level done run -> neither closes, intake stays linked
+        it_m2_a = self.db.add("iteration", {"title": "M2 A", "status": "in_progress", "project": "demo"}, key="IT-m2-a")["record"]
+        it_m2_b = self.db.add("iteration", {"title": "M2 B", "status": "ready", "project": "demo"}, key="IT-m2-b")["record"]
+        inc_m2 = self.db.add("intake", {"title": "M2 intake", "status": "linked",
+                                        "work_items": [it_m2_a["id"], it_m2_b["id"]]}, key="IN-m2")["record"]
+        self._store().create_run(run_id="r-m2-done", kind="background", status="done", intake_ref=inc_m2["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        # 3. Explicitly bound done run closes IT-m3-a while unbound active IT-m3-b (and intake) stay open
+        it_m3_a = self.db.add("iteration", {"title": "M3 A", "status": "in_progress", "project": "demo"}, key="IT-m3-a")["record"]
+        it_m3_b = self.db.add("iteration", {"title": "M3 B", "status": "in_progress", "project": "demo"}, key="IT-m3-b")["record"]
+        inc_m3 = self.db.add("intake", {"title": "M3 intake", "status": "linked",
+                                        "work_items": [it_m3_a["id"], it_m3_b["id"]]}, key="IN-m3")["record"]
+        self._store().create_run(run_id="r-m3-done", kind="background", status="done", intake_ref=inc_m3["id"],
+                                 start_args={"binding": {"iteration_ref": it_m3_a["alias"]},
+                                             "autopilot": {"archive_reason": "merged"}})
+
+        # 4. Unresolved work_items ref prevents auto-closing both intake and unattributed active iteration
+        it_unr = self.db.add("iteration", {"title": "Unres iter", "status": "in_progress", "project": "demo"}, key="IT-unr")["record"]
+        inc_unr = self.db.add("intake", {"title": "Unres intake", "status": "linked",
+                                         "work_items": [it_unr["id"], "IT-does-not-exist"]}, key="IN-unr")["record"]
+        self._store().create_run(run_id="r-unr-done", kind="background", status="done", intake_ref=inc_unr["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [it_m3_a["alias"]])
+        self.assertEqual(synced["intakes"], [])
+        self.assertEqual(self.db.get(it_m1_new["id"])["data"]["status"], "ready")
+        self.assertEqual(self.db.get(inc_m1["id"])["data"]["status"], "linked")
+        self.assertEqual(self.db.get(it_m2_a["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(it_m2_b["id"])["data"]["status"], "ready")
+        self.assertEqual(self.db.get(inc_m2["id"])["data"]["status"], "linked")
+        self.assertEqual(self.db.get(it_m3_a["id"])["data"]["status"], "done")
+        self.assertEqual(self.db.get(it_m3_b["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_m3["id"])["data"]["status"], "linked")
+        self.assertEqual(self.db.get(it_unr["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(inc_unr["id"])["data"]["status"], "linked")
+
 
 if __name__ == "__main__":
     unittest.main()
