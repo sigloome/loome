@@ -1220,7 +1220,7 @@ class ReproTests(Base):
         git("init", "-q", "-b", f"autopilot/repro-{run_id}", cwd=path)
         if result is not None:
             (path / autopilot.REPRO_RESULT).write_text(json.dumps(result), encoding="utf-8")
-        self.mk(run_id, status, work_item_ref="b1", worktree=str(path), branch=f"autopilot/repro-{run_id}",
+        self.mk(run_id, status, work_item_ref=fields.pop("work_item_ref", "b1"), worktree=str(path), branch=f"autopilot/repro-{run_id}",
                 start_args={**fields.pop("start_args", {}), "autopilot": {
                     "repro": {"id": "b1", "alias": "IN-1", "title": "login broken"}, **(ap or {})}},
                 **fields)
@@ -1349,7 +1349,8 @@ class ReproTests(Base):
             "quota": ("failed", "quota_attempts"), "denied": ("failed", "denied"), "shape": ("failed", "denied"),
             "old": ("failed", "unclear"), "oldyes": ("reproduced", None), "blocked": ("blocked", None),
             "vague": ("failed", "no_result"), "link": ("failed", "no_result"), "deep": ("failed", "no_result"), "lone": ("failed", "no_result"), "odd": ("failed", "no_result")}
-        self.repro_row("no", "ready", no, ap={"commit": "abc"})
+        self.repro_row("no", "ready", no, work_item_ref="b-no",
+                       ap={"commit": "abc", "repro": {"id": "b-no", "alias": "IN-NO", "title": "login broken"}})
         self.repro_row("none", "ready")
         self.repro_row("empty", "ready", {"outcome": "reproduced", "evidence": " "})
         self.repro_row("untold", "ready", {"outcome": "not_reproduced"})
@@ -1369,9 +1370,26 @@ class ReproTests(Base):
         target = self.tmp / "elsewhere.json"
         target.write_text(json.dumps(no), encoding="utf-8")
         os.symlink(target, self.repro_row("link", "ready") / autopilot.REPRO_RESULT)
+        self.config(enabled=True, slots={"background": 20}, diagnose_max_concurrent=20)
         self.asks_owner = True
         out = self.tick(**self.kw())
-        self.tick(**self.kw())
+        # Option A (D-53ea2c52): `not_reproduced` is NOT blindly declined on Tick 1; it routes to AI diagnosis.
+        self.assertEqual(out["auto_declined"], [])
+        self.assertNotIn("no", {r["run_id"] for r in self.results})
+        diag_rows = [r for r in self.store().list_runs(kind="background")
+                     if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose", {}).get("source") == "repro_not_reproduced"]
+        self.assertEqual(len(diag_rows), 1)
+        drow = diag_rows[0]
+        dsa = dict(drow["start_args"])
+        dsa["last_result"] = {"text": json.dumps({
+            "action": "confirm_cannot_reproduce",
+            "root_cause": "Verified repro ran reported steps and fault did not occur.",
+            "evidence": ["passes on main under py3.13"],
+            "confidence": "high",
+        })}
+        self.store().set_fields(drow["run_id"], start_args=dsa)
+        self.store().transition(drow["run_id"], ["running"], "ready")
+        out2 = self.tick(**self.kw())
         got = {r["run_id"]: (r["outcome"], r.get("code")) for r in self.results}
         self.assertEqual(got, want)
         self.assertEqual(len(self.results), len(want))  # each run is recorded once
@@ -1379,8 +1397,8 @@ class ReproTests(Base):
         self.assertEqual((by_run["no"]["commit"], by_run["no"]["environment"], by_run["no"]["evidence"]),
                          ("abc", "py3.13", "passes on main"))
         self.assertEqual(by_run["blocked"]["needs"], "a DEV database; an account")
-        self.assertEqual({e["run_id"] for e in out["auto_declined"]}, {"no"})
-        # The item's own question tells the owner; there is no second notice.
+        self.assertEqual({e["run_id"] for e in out2["auto_declined"]}, {"no"})
+        # The item's own question tells the owner; there is no H1 notice, and Option A emits a traceable notice.
         self.assertEqual(self.open_items("H1"), [])
         self.assertEqual(list((self.sr / "autopilot" / "worktrees").iterdir()), [])
 
@@ -1398,6 +1416,17 @@ class ReproTests(Base):
         self.still_open = True
         self.repro_row("c", "ready", {"outcome": "not_reproduced", "evidence": "![x](https://evil.example/i.png)"})
         self.tick(**self.kw())
+        drow = next(r for r in self.store().list_runs(kind="background")
+                    if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose"))
+        dsa = dict(drow["start_args"])
+        dsa["last_result"] = {"text": json.dumps({
+            "action": "confirm_cannot_reproduce",
+            "root_cause": "Verified repro ran reported steps.",
+            "evidence": ["ran test suite"],
+            "confidence": "high",
+        })}
+        self.store().set_fields(drow["run_id"], start_args=dsa)
+        self.store().transition(drow["run_id"], ["running"], "ready")
         self.tick(**self.kw())
         notice, = self.open_items("H1")
         self.assertIn("so it was not declined", notice["body"])

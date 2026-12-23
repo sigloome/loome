@@ -751,6 +751,13 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--list", action="store_true", help="list open checkpoints")
     s.add_argument("--all", action="store_true", help="with --list, include resolved checkpoints")
     s.add_argument("--resolve", action="store_true", help="mark the target checkpoint as resolved")
+    s = stsub.add_parser("diagnose", help="list failure-triage records or queue on-demand diagnosis for a ref")
+    s.add_argument("ref", nargs="?", help="work item ref, failure key, checkpoint ref, or run ID")
+    s.add_argument("--list", action="store_true", help="list failure-triage records")
+    s.add_argument("--all", action="store_true", help="include resolved failure-triage records")
+    s.add_argument("--status", action="store_true", help="summarize failure-triage status")
+    s = stsub.add_parser("resume-prompt", help="print a redacted resume prompt from checkpoint and diagnosis")
+    s.add_argument("ref", help="work item ref, checkpoint ref, failure key, or session-<id>")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -2946,6 +2953,17 @@ def autopilot_hooks(a) -> dict:
                 pass
         return res
 
+    def split_work_item(parent_ref: str, subtasks: list[dict]) -> list[dict]:
+        with _deadline(60, "work-item split"):
+            res = project()["q"].split_children(parent_ref, subtasks, by="autopilot:diagnose")
+        if res:
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
     try:
         _collect_project = cfg.load(a.config).project
     except Exception:  # noqa: BLE001
@@ -2959,7 +2977,7 @@ def autopilot_hooks(a) -> dict:
             "intake_auto_dedup": auto_dedup, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake,
-            "intake_archive_stale": archive_stale_items}
+            "intake_archive_stale": archive_stale_items, "intake_split": split_work_item}
 
 
 def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
@@ -3258,6 +3276,10 @@ def run_stops(a):
         return stops_mod.watchdog(sr, a.session, mark=a.mark)
     if a.stcmd == "checkpoint":
         return stops_mod.checkpoint_cmd(sr, a, db=data_mod.Data(a.db))
+    if a.stcmd == "diagnose":
+        return stops_mod.diagnose_cmd(sr, a, db=data_mod.Data(a.db))
+    if a.stcmd == "resume-prompt":
+        return stops_mod.resume_prompt_cmd(sr, a, db=data_mod.Data(a.db))
     return stops_mod.task_prompt(a.task_name)
 
 

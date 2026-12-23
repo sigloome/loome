@@ -970,6 +970,9 @@ def sweep(
         if item.get("hard_gate"):
             skipped.append({"id": item["id"], "title": item["title"], "reason": "hard_gate"})
             continue
+        if (item.get("origin") or {}).get("purpose") == "failure_escalation":
+            skipped.append({"id": item["id"], "title": item["title"], "reason": "failure_escalation"})
+            continue
         if (item.get("outcome") or {}).get("needs"):
             skipped.append({"id": item["id"], "title": item["title"], "reason": "has_outcome_needs"})
             continue

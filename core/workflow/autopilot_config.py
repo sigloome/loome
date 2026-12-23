@@ -42,6 +42,11 @@ DEFAULTS: dict[str, Any] = {
     "intake_collect_enabled": True,
     "intake_collect_interval_seconds": 600,
     "prep_max_concurrent": 2,
+    "diagnose_max_concurrent": 1,
+    "diagnose_timeout_sec": 600,
+    "diagnose_wait_cap_ticks": 3,
+    "max_diagnose_attempts": 1,
+    "max_replans": 2,
     "worktree_gc": {
         "enabled": True,
         "interval_s": 21600,
@@ -183,6 +188,20 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'prep_max_concurrent' must be a non-negative integer"
             )
+    for key, lo, hi in (
+        ("diagnose_max_concurrent", 0, None),
+        ("diagnose_timeout_sec", 30, None),
+        ("diagnose_wait_cap_ticks", 1, None),
+        ("max_diagnose_attempts", 1, 2),
+        ("max_replans", 0, 3),
+    ):
+        if key in data:
+            val = data[key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < lo or (hi is not None and val > hi):
+                bound = f"in [{lo}, {hi}]" if hi is not None else f">= {lo}"
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: {key!r} must be an integer {bound}"
+                )
     if "worktree_gc" in data:
         wgc = data["worktree_gc"]
         if "enabled" in wgc and not isinstance(wgc["enabled"], bool):

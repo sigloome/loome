@@ -3186,6 +3186,74 @@ class WorkItems:
             return {}
         self.mutate(ref, fn)
 
+    def split_children(self, parent_ref: str, subtasks: list[dict], *, by: str = "autopilot") -> list[dict]:
+        """Create up to 5 bounded child work_items under `parent_ref`.
+
+        Inherits `auto_start` ONLY when the parent item already has `auto_start=True`.
+        """
+        parent, _ = self.load(parent_ref)
+        parent_id = parent["_id"]
+        parent_auto_start = bool(parent.get("auto_start"))
+        parent_priority = parent.get("priority") or "P2"
+        parent_status = "ready" if parent_auto_start or parent.get("status") in ("ready", "in_progress", "verifying") else "intake"
+        parent_vis = "shared" if parent.get("visibility") == "shared" else "private"
+        created: list[dict] = []
+        prev_id: str | None = None
+        for idx, sub in enumerate((subtasks or [])[:5], 1):
+            if not isinstance(sub, dict):
+                continue
+            title = str(sub.get("title") or "").strip()[:240]
+            if not title:
+                continue
+            stype = sub.get("type") if sub.get("type") in TYPES else "task"
+            repos = [str(r).strip() for r in (sub.get("repos") or []) if isinstance(r, str) and r.strip()]
+            if not repos:
+                repos = list(parent.get("repos") or [])
+            acc = [str(a).strip()[:500] for a in (sub.get("acceptance") or []) if isinstance(a, str) and a.strip()]
+            if not acc:
+                acc = [f"Complete subtask: {title}"]
+            child_ns = SimpleNamespace(
+                source="manual",
+                ref=f"split:{parent_id}:{idx}",
+                title=title,
+                summary=f"Split from {label(ident(parent))}",
+                requester=by,
+                assignee=parent.get("assignee"),
+                type=stype,
+                kind=None,
+                repo=repos,
+                priority=parent_priority,
+                link=[],
+                received_at=None,
+                due=None,
+                trigger=None,
+                parent=parent_id,
+                bucket=DEFAULT_BUCKET,
+                visibility=parent_vis,
+                status=parent_status,
+                auto_start=parent_auto_start,
+                by=by,
+                depends_on=[prev_id] if (sub.get("depends_on_prev") and prev_id) else [],
+                derived_from=[parent_id],
+            )
+            res = self.add(child_ns)
+            child_id = res["id"]
+
+            def _init_child(it: dict, _acc: list[str] = acc, _as: bool = parent_auto_start) -> dict:
+                it["acceptance"] = _acc
+                it["auto_start"] = _as
+                return {}
+
+            self.mutate(child_id, _init_child)
+            prev_id = child_id
+            created.append({
+                "id": child_id,
+                "alias": res.get("alias"),
+                "title": title,
+                "auto_start": parent_auto_start,
+            })
+        return created
+
     def start(self, a, workdir_root: Path | None, root: Path | None = None) -> dict:
         """Start a ready work_item: promote in place to `shared` + `in_progress`, or attach under `--parent`."""
         src_rec = self.data.get(a.id)

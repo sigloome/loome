@@ -1244,10 +1244,20 @@ def open_items_for(sr: Path | str, issue: dict | str) -> list[dict]:
         sys.path.insert(0, root)
     from core.handoff import hitl  # noqa: PLC0415 - only when a HITL store exists
     out = []
-    refs = work_item_refs(issue) if isinstance(issue, dict) else {issue}
+    if isinstance(issue, dict):
+        refs = work_item_refs(issue)
+    else:
+        refs = {issue}
+        try:
+            known = load_issues(sr).get(issue)
+            if isinstance(known, dict):
+                refs = work_item_refs(known)
+        except StopsError:
+            pass
     for item in hitl.list_items(Path(sr), status="open"):
         origin = item.get("origin") or {}
-        if origin.get("ref") in refs or origin.get("work_item") in refs or origin.get("issue") in refs:
+        if (origin.get("ref") in refs or origin.get("work_item") in refs
+                or origin.get("issue") in refs or origin.get("checkpoint_ref") in refs):
             out.append(item)
     return out
 
@@ -1377,6 +1387,36 @@ def checkpoint_path(sr: Path | str, ref: str) -> Path:
 
 def stall_path(sr: Path | str, ref: str) -> Path:
     return stalls_dir(sr) / f"{safe_checkpoint_ref(ref)}.json"
+
+
+def list_stalls(sr: Path | str) -> list[dict]:
+    """Read-only list of stall escalation records under `<state-root>/data/stops/stalls/`."""
+    sdir = stalls_dir(sr)
+    if not sdir.exists():
+        return []
+    _reject_symlink_chain(sdir, stop_at=Path(sr))
+    rows: list[dict] = []
+    for p in sorted(sdir.iterdir()):
+        if p.name.startswith(".") or p.suffix != ".json" or p.is_symlink() or not p.is_file():
+            continue
+        st = _read_private_json(p, {}, stop_at=Path(sr), fail_open=True)
+        if isinstance(st, dict) and st.get("ref"):
+            rows.append(st)
+    rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+    return rows
+
+
+def remove_stall(sr: Path | str, ref: str) -> None:
+    """Safely unlink the stall marker for `ref` if present."""
+    if not isinstance(ref, str) or not ref.strip():
+        return
+    st = stall_path(sr, ref.strip())
+    if st.is_symlink():
+        raise StopsError(f"unexpected link in stop state {st}; check the file before writing")
+    try:
+        st.unlink()
+    except FileNotFoundError:
+        pass
 
 
 def rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> None:
@@ -2147,6 +2187,12 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
     session = record["session"]
     pcfg = persistent_cfg if persistent_cfg is not None else load_persistent_config(sr)
     is_persistent_stop = bool(pcfg.get("enabled")) and record.get("channel") == "stop"
+    has_persistent_detail = isinstance(decision_detail, dict) and any(
+        k in decision_detail
+        for k in ("reminder_num", "reminder_count", "max_reminders", "no_progress_streak",
+                  "checkpoint_only", "stall_reason", "host_limit_hit", "escalate_now", "exhausted")
+    )
+    emit_telemetry = is_persistent_stop or has_persistent_detail
     with _Lock(sr):
         data = _turns(sr)
         turn = data.get(session, {})
@@ -2160,6 +2206,11 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
 
         detail = decision_detail if isinstance(decision_detail, dict) else {}
         escalated_now = False
+        issues: dict[str, dict] = {}
+        cur_issue: dict | None = None
+        if issue_ref and emit_telemetry:
+            issues = load_issues(sr)
+            cur_issue = issues.get(issue_ref)
         if is_persistent_stop:
             enforced = detail.get("mode") == "enforce"
             bound_eval = (
@@ -2172,8 +2223,9 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
                 record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
                 detail.update(exhausted=False, escalate_now=False)
             elif bound_eval:
-                issues = load_issues(sr) if issue_ref else {}
-                cur_issue = issues.get(issue_ref) if issue_ref else None
+                if issue_ref and not issues:
+                    issues = load_issues(sr)
+                    cur_issue = issues.get(issue_ref)
                 ev = _eval_persistent_turn(
                     turn, cur_issue,
                     fingerprint=detail.get("fingerprint"),
@@ -2231,6 +2283,37 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
                 fields = {key: record["class"]}
             data[session] = {**turn, **fields, "at": now}
             _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data), stop_at=Path(sr))
+        if emit_telemetry:
+            if bounce:
+                rec_rem_num = int(detail.get("reminder_num") or (int(turn.get("reminder_count") or 0) + 1))
+            elif escalated_now:
+                rec_rem_num = int(
+                    detail.get("reminder_count") if detail.get("reminder_count") is not None
+                    else (turn.get("reminder_count") or 0)
+                )
+            else:
+                rec_rem_num = int(
+                    detail.get("reminder_num") if detail.get("reminder_num") is not None
+                    else (turn.get("reminder_count") or 0)
+                )
+            rec_max_rem = int(
+                detail.get("max_reminders") if detail.get("max_reminders") is not None else pcfg["max_reminders"]
+            )
+            rec_streak = int(
+                detail.get("no_progress_streak") if detail.get("no_progress_streak") is not None
+                else (turn.get("no_progress_streak") or 0)
+            )
+            rec_total_rem = int((cur_issue or {}).get("total_reminders") or 0)
+            record["reminder_num"] = rec_rem_num
+            record["max_reminders"] = rec_max_rem
+            record["no_progress_streak"] = rec_streak
+            record["no_progress_limit"] = int(pcfg["no_progress_limit"])
+            record["total_reminders"] = rec_total_rem
+            record["max_total_reminders"] = int(pcfg["max_total_reminders_per_issue"])
+            record["checkpoint_only"] = bool(detail.get("checkpoint_only", False))
+            record["host_limit_hit"] = bool(detail.get("host_limit_hit", False))
+            if detail.get("stall_reason"):
+                record["stall_reason"] = str(detail["stall_reason"])
         append_record(sr, record)
         return bounce
 
