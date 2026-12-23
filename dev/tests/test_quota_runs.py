@@ -2373,67 +2373,57 @@ class SandboxIntegrationTest(Base):
             res3 = quota_runs._execute(runner, req, lambda _pid: None)
         self.assertEqual(json.loads(res3.text)["jobs"], "4")
 
-    def test_start_request_wires_mcp_config_for_write_runs_only(self):
-        """Write-enabled runs merge ~/.claude.json mcpServers with <cwd>/.mcp.json; read-only runs stay MCP-free."""
-        user_claude = self.home / ".claude.json"
-        user_claude.write_text(json.dumps({
-            "mcpServers": {
-                "user_only": {"type": "stdio", "command": "u-cmd", "args": [], "env": {}},
-                "shared": {"type": "stdio", "command": "from-user", "args": [], "env": {}},
-            },
+    def test_start_request_wires_mcp_config_for_unsandboxed_write_runs_only(self):
+        """Only explicit args['mcp_config'] on unsandboxed write runs is wired; untrusted .mcp.json & ~/.claude.json are never auto-read."""
+        (self.home / ".claude.json").write_text(json.dumps({
+            "mcpServers": {"user_only": {"type": "stdio", "command": "u-cmd", "args": [], "env": {}}},
         }), encoding="utf-8")
         (self.work / ".mcp.json").write_text(json.dumps({
-            "mcpServers": {
-                "shared": {"type": "stdio", "command": "from-project", "args": ["--proj"], "env": {}},
-                "proj_only": {"type": "http", "url": "https://example.invalid/mcp"},
-            },
+            "mcpServers": {"proj_only": {"type": "stdio", "command": "p-cmd", "args": [], "env": {}}},
         }), encoding="utf-8")
 
-        # Write-enabled unsandboxed dev run merges user + project (project overrides on key collision).
-        req_dev = quota_runs._start_request({"cwd": str(self.work), "dev_run": True, "sandbox": False}, "go", None)
+        # Standalone/untrusted cwd without explicit args['mcp_config'] stays completely MCP-free.
+        req_untrusted = quota_runs._start_request({"cwd": str(self.work), "dev_run": True, "sandbox": False}, "go", None)
+        self.assertIsNone(req_untrusted.mcp_config)
+        self.assertTrue(req_untrusted.strict_mcp_config)
+        self.assertEqual(req_untrusted.setting_sources, ())
+
+        # Explicit loome-projected mcp_config IS wired for unsandboxed write_access=True runs.
+        projected = {"mcpServers": {"gitlab": {"type": "stdio", "command": "python3",
+                                               "args": ["/x/.loome/install/loome.py", "secret-exec", "GITLAB_TOKEN", "--", "npx"],
+                                               "env": {}}}}
+        req_dev = quota_runs._start_request(
+            {"cwd": str(self.work), "dev_run": True, "sandbox": False, "mcp_config": projected}, "go", None,
+        )
         self.assertTrue(req_dev.write_access)
+        self.assertFalse(req_dev.sandbox)
         self.assertTrue(req_dev.strict_mcp_config)
         self.assertEqual(req_dev.setting_sources, ())
-        self.assertEqual(req_dev.mcp_config, {
-            "mcpServers": {
-                "user_only": {"type": "stdio", "command": "u-cmd", "args": [], "env": {}},
-                "shared": {"type": "stdio", "command": "from-project", "args": ["--proj"], "env": {}},
-                "proj_only": {"type": "http", "url": "https://example.invalid/mcp"},
-            },
-        })
+        self.assertEqual(req_dev.mcp_config, projected)
 
-        # Write-enabled sandboxed run also receives explicit merged mcp_config.
-        req_sbx = quota_runs._start_request(
-            {"cwd": str(self.work), "dev_run": True, "write_access": True, "sandbox": True}, "go", None,
-        )
-        self.assertEqual(req_sbx.mcp_config, req_dev.mcp_config)
-
-        # Verify ClaudeRunner.build_argv emits --mcp-config, --strict-mcp-config, and --setting-sources "".
+        # Verify ClaudeRunner.build_argv emits --mcp-config, --strict-mcp-config, --setting-sources "", and guard hooks.
         runners = quota_runs.discover_runners(REPO / "adapters")
         argv = runners["claude-code"].build_argv(req_dev, binary="claude")
         self.assertIn("--strict-mcp-config", argv)
         self.assertEqual(argv[argv.index("--setting-sources") + 1], "")
-        self.assertEqual(json.loads(argv[argv.index("--mcp-config") + 1]), req_dev.mcp_config)
+        self.assertEqual(json.loads(argv[argv.index("--mcp-config") + 1]), projected)
+        settings = json.loads(argv[argv.index("--settings") + 1])
+        cmds = [h["command"] for e in settings["hooks"]["PreToolUse"] for h in e["hooks"]]
+        self.assertTrue(any("rm_guard.py" in c for c in cmds))
+        self.assertTrue(any("secret_guard.py" in c for c in cmds))
 
-        # Explicit mcp_config on args is preserved without merging disk files.
-        explicit = {"mcpServers": {"custom": {"command": "echo", "args": []}}}
-        req_exp = quota_runs._start_request(
-            {"cwd": str(self.work), "write_access": True, "mcp_config": explicit}, "go", None,
+        # Sandboxed (sandbox=True), read-only (write_access=False), and write_access=None drop mcp_config.
+        req_sbx = quota_runs._start_request(
+            {"cwd": str(self.work), "dev_run": True, "write_access": True, "sandbox": True, "mcp_config": projected},
+            "go", None,
         )
-        self.assertEqual(req_exp.mcp_config, explicit)
-
-        # Read-only (write_access=False) and unspecified write_access stay free of mutating MCPs.
-        req_ro = quota_runs._start_request({"cwd": str(self.work), "write_access": False}, "inspect", None)
+        self.assertIsNone(req_sbx.mcp_config)
+        req_ro = quota_runs._start_request(
+            {"cwd": str(self.work), "write_access": False, "mcp_config": projected}, "inspect", None,
+        )
         self.assertIsNone(req_ro.mcp_config)
-        req_none = quota_runs._start_request({"cwd": str(self.work)}, "chat", None)
+        req_none = quota_runs._start_request({"cwd": str(self.work), "mcp_config": projected}, "chat", None)
         self.assertIsNone(req_none.mcp_config)
-
-        # Empty/invalid files yield None without raising.
-        user_claude.unlink()
-        (self.work / ".mcp.json").write_text("{corrupt", encoding="utf-8")
-        self.assertIsNone(quota_runs._start_request({"cwd": str(self.work), "write_access": True}, "go", None).mcp_config)
-        (self.work / ".mcp.json").write_text(json.dumps({"mcpServers": {}}), encoding="utf-8")
-        self.assertIsNone(quota_runs._start_request({"cwd": str(self.work), "write_access": True}, "go", None).mcp_config)
 
 
 if __name__ == "__main__":

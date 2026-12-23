@@ -115,6 +115,22 @@ EVIDENCE_SHOWN = 500  # characters of evidence in lists and questions; `show` ha
 ALL_SUGGESTED_LABEL = "全部按建议"
 QUICK_TEXT_MAX = 500  # core/handoff/hitl.py QUICK_TEXT_MAX
 _HHMM = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+
+
+def is_safe_branch_name(name) -> bool:
+    """True when `name` is a single safe Git branch name (no globs, `..`, `@{`, `//`, leading `-`/`.`)."""
+    if not isinstance(name, str) or not name or len(name) > 128:
+        return False
+    if any(ch in name for ch in "*?[\\~^: ") or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in name):
+        return False
+    if ".." in name or "//" in name or "@{" in name:
+        return False
+    if name.endswith(("/", ".", ".lock")):
+        return False
+    if any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in name.split("/")):
+        return False
+    return bool(SAFE_BRANCH_RE.fullmatch(name))
 
 
 class IntakeError(Exception):
@@ -2281,25 +2297,21 @@ class Intake:
                 return {**out, "status": item["status"], "recorded": False, "asks_owner": True, "_unchanged": True}
             unchanged = result.get("basis") == repro_basis(item) and item["status"] in ("new", "needs_info")
             ts = now()
-            raw_repos = repos if repos is not None else result.get("repos")
-            clean_repos = (
-                list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
-                if isinstance(raw_repos, list) else []
-            )
-            raw_branch = branch if branch is not None else result.get("branch")
-            clean_branch = (
-                raw_branch.strip()
-                if isinstance(raw_branch, str) and raw_branch.strip()
-                and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_branch.strip())
-                else None
-            )
             backfilled: dict[str, object] = {}
-            if clean_repos and not item.get("repos"):
-                item["repos"] = clean_repos
-                backfilled["repos"] = clean_repos
-            if clean_branch and not item.get("branch"):
-                item["branch"] = clean_branch
-                backfilled["branch"] = clean_branch
+            if outcome in ("reproduced", "blocked"):
+                raw_repos = repos if repos is not None else result.get("repos")
+                clean_repos = (
+                    list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
+                    if isinstance(raw_repos, list) else []
+                )
+                raw_branch = branch if branch is not None else result.get("branch")
+                clean_branch = raw_branch.strip() if isinstance(raw_branch, str) else ""
+                if clean_repos and not item.get("repos"):
+                    item["repos"] = clean_repos
+                    backfilled["repos"] = clean_repos
+                if clean_branch and is_safe_branch_name(clean_branch) and not item.get("branch"):
+                    item["branch"] = clean_branch
+                    backfilled["branch"] = clean_branch
             attempt = {k: v for k, v in result.items() if v and k != "basis"}
             attempt.update(at=ts, by=by)
             if outcome == "reproduced":
@@ -2582,9 +2594,8 @@ class Intake:
                 data.pop("repos")
         branch = data.get("branch")
         if branch is not None:
-            if not isinstance(branch, str) or not branch.strip() or any(
-                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in branch.strip()):
-                raise IntakeError("prep branch must be a non-empty string without whitespace", "usage")
+            if not isinstance(branch, str) or not is_safe_branch_name(branch.strip()):
+                raise IntakeError("prep branch must be a safe non-empty git branch name", "usage")
             data["branch"] = branch.strip()
         digest = data.get("digest")
         if digest is not None:
@@ -2630,7 +2641,7 @@ class Intake:
                                   "usage")
 
     def prep_record(self, a) -> dict:
-        """Store the processor's result in `prep`. Only `prep` and one history entry change."""
+        """Store the processor's result in `prep`, and backfill empty `repos`/`branch` when provided."""
         data = self._prep_input(getattr(a, "data", None))
         by = (getattr(a, "by", None) or "").strip()
         if not by:

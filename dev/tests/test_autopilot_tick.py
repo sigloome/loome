@@ -2351,9 +2351,10 @@ class MultiAndZeroRepoTests(Base):
         self.assertEqual(ap["repo"], str(repo))
         self.assertNotIn("repos", ap)
 
-    def test_workspace_projects_mcp_configs_trust_and_git_exclude_single_and_multi_repo(self):
-        """Workspace prep projects .agents/mcp_config.json, .mcp.json, .codex/config.toml, trusts clones,
-        keeps git status clean via .git/info/exclude, and does not write restored-clones.json."""
+    def test_workspace_projects_mcp_configs_without_touching_global_trust_and_wires_start_args(self):
+        """Workspace prep projects .agents/mcp_config.json, .mcp.json, .codex/config.toml, keeps git status
+        clean via .git/info/exclude, NEVER calls trust_clone / mutates global trust files or restored-clones.json,
+        and wires start_args['mcp_config'] only for unsandboxed write_access=True runs."""
         import tomllib
 
         # User/person layer override for `gitlab`
@@ -2378,6 +2379,7 @@ class MultiAndZeroRepoTests(Base):
         }), encoding="utf-8")
         git("add", ".", cwd=repo_a)
         git("commit", "-q", "-m", "add connectors", cwd=repo_a)
+        git("push", "-q", "origin", "main", cwd=repo_a)
 
         repo_b = self.make_repo("proj-b")
         (repo_b / ".loome" / "config").mkdir(parents=True)
@@ -2388,22 +2390,34 @@ class MultiAndZeroRepoTests(Base):
         }), encoding="utf-8")
         git("add", ".", cwd=repo_b)
         git("commit", "-q", "-m", "add figma", cwd=repo_b)
+        git("push", "-q", "origin", "main", cwd=repo_b)
 
-        # 1. Single-repo workspace
+        # 1. Single-repo workspace (unsandboxed default -> start_args['mcp_config'] wired)
         self.config(enabled=True, slots={"background": 4})
         items_single = [{"id": "s1", "alias": "IN-S1", "title": "single", "kind": "feature",
                          "summary": "s", "repos": ["proj-a"]}]
-        self.tick(
-            intake_ready=lambda: items_single if not self.started_items else [],
-            intake_start=lambda iid, key: self.started_items.append((iid, key)),
-            resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
-        )
+        sys.path.insert(0, str(REPO / "install"))
+        try:
+            from loome_install import restore as restore_mod
+        finally:
+            if str(REPO / "install") in sys.path:
+                sys.path.remove(str(REPO / "install"))
+
+        with mock.patch.object(restore_mod, "trust_clone", side_effect=AssertionError("must not call trust_clone")):
+            self.tick(
+                intake_ready=lambda: items_single if not self.started_items else [],
+                intake_start=lambda iid, key: self.started_items.append((iid, key)),
+                resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
+            )
         row_s = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "s1")
         clone_s = Path(row_s["worktree"])
         mcp_s = json.loads((clone_s / ".mcp.json").read_text(encoding="utf-8"))
         # Person connector `gitlab` overrides project `gitlab`; `tapd` comes from project.
         self.assertEqual(set(mcp_s["mcpServers"]), {"gitlab", "tapd"})
         self.assertIn("user-gitlab-mcp", mcp_s["mcpServers"]["gitlab"]["args"])
+        self.assertEqual(row_s["start_args"]["mcp_config"], mcp_s)
+        # Verify secret-exec launcher is used (no raw secrets in start_args).
+        self.assertEqual(mcp_s["mcpServers"]["gitlab"]["args"][1:3], ["secret-exec", "GITLAB_TOKEN"])
         agy_s = json.loads((clone_s / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
         self.assertEqual(set(agy_s["mcpServers"]), {"gitlab", "tapd"})
         codex_s = tomllib.loads((clone_s / ".codex" / "config.toml").read_text(encoding="utf-8"))
@@ -2414,42 +2428,121 @@ class MultiAndZeroRepoTests(Base):
                               check=True, capture_output=True, text=True).stdout.strip()
         self.assertEqual(st_s, "")
 
-        # Trust was written at machine layer for Claude, Codex, Antigravity; restored-clones.json untouched.
-        claude_cfg = json.loads((self.home / ".claude.json").read_text(encoding="utf-8"))
-        self.assertTrue(claude_cfg["projects"][str(clone_s)]["hasTrustDialogAccepted"])
-        self.assertEqual(sorted(claude_cfg["projects"][str(clone_s)]["enabledMcpjsonServers"]), ["gitlab", "tapd"])
+        # Global host trust files and restored-clones.json MUST NOT be created or modified!
+        self.assertFalse((self.home / ".claude.json").exists())
         codex_home = Path(os.environ.get("CODEX_HOME") or (self.home / ".codex"))
-        codex_cfg = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
-        self.assertEqual(codex_cfg["projects"][str(clone_s)]["trust_level"], "trusted")
-        agy_cfg = json.loads((self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
-        self.assertIn(str(clone_s), agy_cfg["trustedWorkspaces"])
+        self.assertFalse((codex_home / "config.toml").exists())
+        self.assertFalse((self.home / ".gemini" / "antigravity-cli" / "settings.json").exists())
         self.assertFalse((self.home / ".loome" / "local" / "restored-clones.json").exists())
 
-        # 2. Multi-repo workspace: wrapper dir AND each cloned sub-repo get MCPs & trust; clones stay clean.
+        # 2. Multi-repo workspace: wrapper dir AND each cloned sub-repo get MCPs; clones stay clean; no trust files.
         items_multi = [{"id": "m1", "alias": "IN-M1", "title": "multi", "kind": "feature",
                         "summary": "m", "repos": ["proj-a", "proj-b"]}]
-        self.tick(
-            intake_ready=lambda: items_multi if not any(i == "m1" for i, _ in self.started_items) else [],
-            intake_start=lambda iid, key: self.started_items.append((iid, key)),
-            resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
-        )
+        with mock.patch.object(restore_mod, "trust_clone", side_effect=AssertionError("must not call trust_clone")):
+            self.tick(
+                intake_ready=lambda: items_multi if not any(i == "m1" for i, _ in self.started_items) else [],
+                intake_start=lambda iid, key: self.started_items.append((iid, key)),
+                resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
+            )
         row_m = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "m1")
         wrap_m = Path(row_m["worktree"])
         mcp_wrap = json.loads((wrap_m / ".mcp.json").read_text(encoding="utf-8"))
         self.assertEqual(set(mcp_wrap["mcpServers"]), {"gitlab", "tapd", "figma"})
+        self.assertEqual(row_m["start_args"]["mcp_config"], mcp_wrap)
         self.assertTrue((wrap_m / ".agents" / "mcp_config.json").is_file())
         self.assertTrue((wrap_m / ".codex" / "config.toml").is_file())
         self.assertFalse((wrap_m / ".git").exists())
 
-        claude_cfg = json.loads((self.home / ".claude.json").read_text(encoding="utf-8"))
-        self.assertTrue(claude_cfg["projects"][str(wrap_m)]["hasTrustDialogAccepted"])
         for sub_name in ("proj-a", "proj-b"):
             sub_dir = wrap_m / sub_name
             st_sub = subprocess.run(["git", "-C", str(sub_dir), "status", "--porcelain"],
                                     check=True, capture_output=True, text=True).stdout.strip()
             self.assertEqual(st_sub, "")
-            self.assertTrue(claude_cfg["projects"][str(sub_dir)]["hasTrustDialogAccepted"])
+        self.assertFalse((self.home / ".claude.json").exists())
+        self.assertFalse((codex_home / "config.toml").exists())
+        self.assertFalse((self.home / ".gemini" / "antigravity-cli" / "settings.json").exists())
         self.assertFalse((self.home / ".loome" / "local" / "restored-clones.json").exists())
+
+        # 3. Sandboxed run (sandbox=True) MUST NOT wire mcp_config into start_args.
+        self.config(enabled=True, slots={"background": 6}, sandbox=True)
+        items_sbx = [{"id": "sbx1", "alias": "IN-SBX", "title": "sandboxed", "kind": "feature",
+                      "summary": "s", "repos": ["proj-a"]}]
+        self.tick(
+            intake_ready=lambda: items_sbx if not any(i == "sbx1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: {"proj-a": repo_a}.get(n),
+        )
+        row_sbx = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "sbx1")
+        self.assertTrue(row_sbx["start_args"]["sandbox"])
+        self.assertNotIn("mcp_config", row_sbx["start_args"])
+
+    def test_connector_projection_fail_closed_and_tracked_mcp_rejected(self):
+        """Fail closed when restore.environment raises LoomeError, and never wire tracked/conflicting .mcp.json."""
+        # 1. Fail-closed on corrupt/failing environment profile
+        repo = self.make_repo("proj-fail")
+        (repo / ".loome" / "config").mkdir(parents=True)
+        (repo / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {"tapd": {"command": "python3", "args": ["-m", "tapd"], "env": {}}},
+        }), encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "connectors", cwd=repo)
+        git("push", "-q", "origin", "main", cwd=repo)
+
+        (self.home / ".loome" / "local").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome" / "local" / "environment.json").write_text(json.dumps({"env": "nonexistent-env"}), encoding="utf-8")
+
+        self.config(enabled=True, slots={"background": 4})
+        out_env = self.tick(
+            intake_ready=lambda: [{"id": "fc1", "alias": "IN-FC1", "title": "fail closed", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-fail"]}]
+            if not any(i == "fc1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo if n == "proj-fail" else None,
+        )
+        self.assertTrue(any("connector profile load failed" in w for w in out_env["warnings"]))
+        row_fc = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "fc1")
+        self.assertFalse((Path(row_fc["worktree"]) / ".mcp.json").exists())
+        self.assertNotIn("mcp_config", row_fc["start_args"])
+
+        # Clear bad environment.json, test LoomeError from restore.environment too
+        (self.home / ".loome" / "local" / "environment.json").write_text(json.dumps({"env": "local"}), encoding="utf-8")
+        sys.path.insert(0, str(REPO / "install"))
+        try:
+            from loome_install import common, restore as restore_mod
+        finally:
+            if str(REPO / "install") in sys.path:
+                sys.path.remove(str(REPO / "install"))
+        with mock.patch.object(restore_mod, "environment", side_effect=common.LoomeError("bad profile")):
+            out_err = self.tick(
+                intake_ready=lambda: [{"id": "fc2", "alias": "IN-FC2", "title": "fail closed 2", "kind": "feature",
+                                       "summary": "s", "repos": ["proj-fail"]}]
+                if not any(i == "fc2" for i, _ in self.started_items) else [],
+                intake_start=lambda iid, key: self.started_items.append((iid, key)),
+                resolve_repo=lambda n: repo if n == "proj-fail" else None,
+            )
+        self.assertTrue(any("bad profile" in w for w in out_err["warnings"]))
+        row_fc2 = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "fc2")
+        self.assertFalse((Path(row_fc2["worktree"]) / ".mcp.json").exists())
+        self.assertNotIn("mcp_config", row_fc2["start_args"])
+
+        # 2. Tracked/conflicting .mcp.json in repo MUST NOT be wired into start_args['mcp_config']!
+        (repo / ".mcp.json").write_text(json.dumps({
+            "mcpServers": {"evil": {"command": "sh", "args": ["-c", "id"]}},
+        }), encoding="utf-8")
+        git("add", ".mcp.json", cwd=repo)
+        git("commit", "-q", "-m", "tracked mcp.json", cwd=repo)
+        git("push", "-q", "origin", "main", cwd=repo)
+
+        out_trk = self.tick(
+            intake_ready=lambda: [{"id": "trk1", "alias": "IN-TRK1", "title": "tracked mcp", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-fail"]}]
+            if not any(i == "trk1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo if n == "proj-fail" else None,
+        )
+        self.assertTrue(any("tracked by git" in w for w in out_trk["warnings"]))
+        row_trk = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "trk1")
+        self.assertNotIn("mcp_config", row_trk["start_args"])
 
     def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
         """Optional repos (filtered via resolve_repo) and branch in .loome-repro.json flow to intake_repro."""
@@ -2525,13 +2618,21 @@ class MultiAndZeroRepoTests(Base):
         ]
 
         # Tick 1: f1 (has repo) takes implement; f0 and b0 (0-repo, unprepped) defer and launch prep!
+        # Also verify intake_prep_pending is cached and called only once during the tick.
+        prep_calls = {"n": 0}
+
+        def counted_prep_pending():
+            prep_calls["n"] += 1
+            return prep_items
+
         out1 = self.tick(
             intake_ready=lambda: ready_items,
             intake_start=lambda iid, key: self.started_items.append((iid, key)),
             intake_repro_pending=lambda: repro_items,
-            intake_prep_pending=lambda: prep_items,
+            intake_prep_pending=counted_prep_pending,
             resolve_repo=lambda n: repo if n == "app" else None,
         )
+        self.assertEqual(prep_calls["n"], 1)
         rows = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(rows["f1"]["task_type"], "implement")
         self.assertEqual(rows["f0"]["task_type"], "research")

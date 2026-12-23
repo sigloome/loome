@@ -815,7 +815,8 @@ class IntakeTests(DeliveryTestCase):
 
         # 1. prep_record validates repos/branch and backfills only when empty (preserving existing values).
         item_empty = self.add("bf1", "missing repo and branch", "chat", "--requester", "alice")
-        for bad in ({"repos": "not-a-list"}, {"repos": [""]}, {"branch": ""}, {"branch": "bad branch"}):
+        for bad in ({"repos": "not-a-list"}, {"repos": [""]}, {"branch": ""}, {"branch": "bad branch"},
+                    {"branch": "feature/../bad"}, {"branch": "-flag"}, {"branch": "foo.lock"}):
             p = self.tmp / "bad-prep-rf.json"
             write_json(p, {"type": "feature", "summary": "ok", **bad})
             self.fails("intake", "prep-record", item_empty["alias"], "--data", f"@{p}", "--by", "agent", error="usage")
@@ -878,6 +879,27 @@ class IntakeTests(DeliveryTestCase):
         shown5 = self.ok("intake", "show", bug_keep["alias"])
         self.assertEqual(shown5["repos"], ["core"])
         self.assertEqual(shown5["branch"], "feat/new")
+
+        # not_reproduced and failed outcomes MUST NOT backfill repos or branch.
+        bug_nr = self.add("bf6", "bug not repro", "chat", "--requester", "alice", "--kind", "bug")
+        q.repro_result(
+            bug_nr["id"],
+            {"outcome": "not_reproduced", "run_id": "run-bf6", "evidence": "passed"},
+            by="autopilot", repos=["backend"], branch="feat/should-not-backfill",
+        )
+        shown6 = self.ok("intake", "show", bug_nr["alias"])
+        self.assertEqual(shown6["repos"], [])
+        self.assertNotIn("branch", shown6)
+
+        bug_fail = self.add("bf7", "bug failed", "chat", "--requester", "alice", "--kind", "bug")
+        q.repro_result(
+            bug_fail["id"],
+            {"outcome": "failed", "run_id": "run-bf7", "code": "runner"},
+            by="autopilot", repos=["backend"], branch="feat/should-not-backfill",
+        )
+        shown7 = self.ok("intake", "show", bug_fail["alias"])
+        self.assertEqual(shown7["repos"], [])
+        self.assertNotIn("branch", shown7)
 
     def test_readiness_depends_on_triggers_and_next(self):
         self.assertIsNone(self.ok("intake", "next"))

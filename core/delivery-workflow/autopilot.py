@@ -1907,6 +1907,17 @@ class _Ctx:
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
+        self._prep_pending_cache: list[dict] | None = None
+        self._prep_pending_loaded: bool = False
+
+    def get_prep_pending(self) -> list[dict] | None:
+        """Fetch `intake_prep_pending()` once per tick and cache it on this `_Ctx`."""
+        if self.intake_prep_pending is None:
+            return None
+        if not self._prep_pending_loaded:
+            self._prep_pending_cache = self.intake_prep_pending()
+            self._prep_pending_loaded = True
+        return self._prep_pending_cache
 
     def limit(self, kind: str) -> int:
         return slot_sizing.limit(kind, state_root=self.sr, config=self.cfg, readings=self.readings,
@@ -1952,11 +1963,31 @@ def ensure_worktrees_dir(sr: Path) -> Path:
     return wt_root
 
 
-def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
-    """Project layered connectors + clone permissions and trust into an autopilot workspace.
+def _read_projected_mcp(work_dir: Path, projected_names: Iterable[str]) -> dict[str, Any] | None:
+    """Read ONLY loome-projected `.mcp.json` entries for `projected_names` in `work_dir`."""
+    names = set(projected_names)
+    if not names:
+        return None
+    mcp_path = work_dir / ".mcp.json"
+    if mcp_path.is_symlink() or not mcp_path.is_file():
+        return None
+    try:
+        data = json.loads(mcp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    raw_servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(raw_servers, dict):
+        return None
+    projected = {k: v for k, v in raw_servers.items() if k in names and isinstance(v, dict)}
+    return {"mcpServers": projected} if projected else None
 
-    Non-fatal when no connectors are configured or projection hits an unexpected error. Never mutates
-    the source repo or `restored-clones.json`.
+
+def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
+    """Project layered connectors + clone permissions into an ephemeral autopilot workspace.
+
+    Fail-closed when the configured environment profile cannot be loaded, and non-fatal when no
+    connectors are configured. Never touches global host trust files or `restored-clones.json`,
+    and stores projected `mcp_config` on `prep` only when `project_clone` succeeded cleanly.
     """
     install_dir = str(LOOME_ROOT / "install")
     if install_dir not in sys.path:
@@ -1967,13 +1998,27 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
         source = LOOME_ROOT
         user = common.user_scope()
         landed = user.root / common.USER_NAME
-        env_name = extensions.environment(user.root).get("env")
+        env_file = user.root / common.LOCAL_NAME / extensions.ENVIRONMENT_FILE
         prof: dict[str, Any] = {}
-        if env_name and (source / restore.ENV_DIR / f"{env_name}.json").is_file():
+        if env_file.is_file():
             try:
-                prof = restore.environment(source, env_name, landed if landed.is_dir() else None)
-            except common.LoomeError as exc:
-                c.out["warnings"].append(f"connector profile load skipped: {exc}")
+                env_data = json.loads(env_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                c.out["warnings"].append(f"connector profile load failed: {env_file}: {exc}")
+                return
+            if not isinstance(env_data, dict):
+                c.out["warnings"].append(f"connector profile load failed: {env_file} must be a JSON object")
+                return
+            env_name = env_data.get("env")
+            if env_name:
+                if not isinstance(env_name, str) or not (source / restore.ENV_DIR / f"{env_name}.json").is_file():
+                    c.out["warnings"].append(f"connector profile load failed: unknown environment {env_name!r}")
+                    return
+                try:
+                    prof = restore.environment(source, env_name, landed if landed.is_dir() else None)
+                except common.LoomeError as exc:
+                    c.out["warnings"].append(f"connector profile load failed: {exc}")
+                    return
 
         by_name: dict[str, Any] = {}
         if landed.is_dir() and (landed / "connectors.json").is_file():
@@ -1987,7 +2032,7 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
         elif (user.root / common.CONFIG_NAME / "connectors.json").is_file():
             by_name = restore._filter(mcp_config.load(user), prof, "person")
 
-        def _load_repo_connectors(repo_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+        def _load_repo_connectors(repo_path: Path) -> tuple[dict[str, Any], dict[str, Any], bool]:
             found = projectcfg.project_config(repo_path, user.root)
             if found is None:
                 proj_root = c.get_project_root()
@@ -1995,6 +2040,7 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                     found = projectcfg.project_config(proj_root, user.root)
             cfg_root = found.project_root if found else repo_path
             cfg_dir = found.config_dir if found else (repo_path / common.LOOME_DIRNAME / common.CONFIG_NAME)
+            borrowed = cfg_root.resolve() != repo_path.resolve()
             project_servers = mcp_config.load_file(
                 cfg_dir / "connectors.json", f"{cfg_root.name}/connectors.json",
             )
@@ -2005,51 +2051,56 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
             servers = restore._filter(servers, prof, "project")
             own = {n: d for n, d in servers.items() if n not in by_name}
             filtered_policy, _skipped = restore.clone_policy(policy, own)
-            return servers, filtered_policy
+            return servers, filtered_policy, borrowed
 
         def _has_policy_rules(pol: dict[str, Any]) -> bool:
             return any(pol[s][d] for s in permissions.SECTIONS for d in permissions.DECISIONS)
 
         def _project_one(target_dir: Path, servers: dict[str, Any], policy: dict[str, Any] | None,
-                         *, exclude_git: bool) -> None:
+                         *, exclude_git: bool) -> list[str]:
             conflicts, names, _rules = restore.project_clone(source, user, target_dir, servers, policy)
             if conflicts:
                 for msg in conflicts:
                     c.out["warnings"].append(f"connector projection skipped: {msg}")
-                return
+                return []
             if exclude_git:
                 host_files = restore.clone_host_files(source, user, target_dir)
                 _exclude_git_paths(target_dir, host_files)
-            if names:
-                for note in restore.trust_clone(source, user, target_dir, names):
-                    if note:
-                        _log(c.sr, "trust_clone_note", dir=str(target_dir), note=note)
+            return names
 
         entries = prep.get("entries") or []
+        projected_names: list[str] = []
         if prep.get("plain"):
             proj_root = c.get_project_root()
             if proj_root is not None:
-                servers, _pol = _load_repo_connectors(proj_root)
+                servers, _pol, _borrowed = _load_repo_connectors(proj_root)
                 if servers:
-                    _project_one(prep["cwd"], servers, None, exclude_git=False)
+                    projected_names = _project_one(prep["cwd"], servers, None, exclude_git=False)
         elif len(entries) == 1:
             entry = entries[0]
-            servers, policy = _load_repo_connectors(Path(entry["repo"]))
-            if servers or _has_policy_rules(policy):
-                _project_one(Path(entry["clone"]), servers, policy, exclude_git=True)
+            servers, policy, borrowed = _load_repo_connectors(Path(entry["repo"]))
+            effective_policy = None if borrowed else policy
+            if servers or (effective_policy is not None and _has_policy_rules(effective_policy)):
+                projected_names = _project_one(Path(entry["clone"]), servers, effective_policy, exclude_git=True)
         else:
             merged_servers: dict[str, Any] = {}
             for entry in entries:
-                servers, policy = _load_repo_connectors(Path(entry["repo"]))
+                servers, policy, borrowed = _load_repo_connectors(Path(entry["repo"]))
                 merged_servers.update(servers)
-                if servers or _has_policy_rules(policy):
-                    _project_one(Path(entry["clone"]), servers, policy, exclude_git=True)
+                effective_policy = None if borrowed else policy
+                if servers or (effective_policy is not None and _has_policy_rules(effective_policy)):
+                    _project_one(Path(entry["clone"]), servers, effective_policy, exclude_git=True)
             if not merged_servers:
                 proj_root = c.get_project_root()
                 if proj_root is not None:
-                    merged_servers, _pol = _load_repo_connectors(proj_root)
+                    merged_servers, _pol, _borrowed = _load_repo_connectors(proj_root)
             if merged_servers:
-                _project_one(prep["cwd"], merged_servers, None, exclude_git=False)
+                projected_names = _project_one(prep["cwd"], merged_servers, None, exclude_git=False)
+
+        if projected_names:
+            mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names)
+            if mcp_cfg:
+                prep["mcp_config"] = mcp_cfg
     except Exception as exc:  # noqa: BLE001 - connector projection never breaks a run
         _log(c.sr, "connector_projection_failed", error=f"{type(exc).__name__}: {exc}")
         c.out["warnings"].append(f"connector projection failed: {type(exc).__name__}: {exc}")
@@ -2254,6 +2305,10 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     sa["write_access"] = True
     sa["dev_run"] = True  # every later start or resume builds the same development request
     sa["sandbox"] = bool((c.cfg or {}).get("sandbox", False))  # D-02a97955: default False
+    if prep.get("mcp_config") and not sa["sandbox"]:
+        sa["mcp_config"] = prep["mcp_config"]
+    else:
+        sa.pop("mcp_config", None)
     sa.setdefault("timeout", DEV_TIMEOUT)
     if item.get("kind") in ((c.sched_cfg or {}).get("kind_task_type") or {}):
         sa["kind"] = item["kind"]
@@ -2294,6 +2349,10 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     sa["write_access"] = True
     sa["dev_run"] = True
     sa["sandbox"] = bool((c.cfg or {}).get("sandbox", False))
+    if prep.get("mcp_config") and not sa["sandbox"]:
+        sa["mcp_config"] = prep["mcp_config"]
+    else:
+        sa.pop("mcp_config", None)
     sa.setdefault("timeout", DEV_TIMEOUT)
     sa["task_type"] = "repro"
 
@@ -2637,7 +2696,7 @@ def _prep_deferral_state(c: _Ctx) -> tuple[dict[str, dict], dict, dict] | None:
     if attempts is None:
         return None
     try:
-        pending = c.intake_prep_pending() or []
+        pending = c.get_prep_pending() or []
     except Exception:  # noqa: BLE001 - never block repro/implement if prep queue is unreadable
         return None
     by_id = {item["id"]: item for item in pending if isinstance(item, dict) and item.get("id")}
@@ -2874,7 +2933,7 @@ def _new_prep(c: _Ctx) -> None:
            and _active_prep_count(c.store) < prep_cap):
         busy = _busy(c.store)
         try:
-            candidates = pending()
+            candidates = c.get_prep_pending() or []
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake prep queue not readable: {type(exc).__name__}: {exc}")
             return
@@ -2967,6 +3026,47 @@ def _clip_str(value: Any, limit: int) -> str | None:
     return s if len(s) <= limit else s[:limit - 1] + "…"
 
 
+def _extract_discovered_repos_branch(
+    raw: dict,
+    *,
+    resolve_repo: Callable[[str], Path | None] | None,
+    sr: Path | None,
+    out: dict | None,
+    event_prefix: str,
+    ref_key: str,
+    ref_val: Any,
+) -> tuple[list[str], str | None]:
+    """Validate and deduplicate optional `repos` (via `resolve_repo`) and `branch` from agent output."""
+    kept_repos: list[str] = []
+    raw_repos = raw.get("repos")
+    if isinstance(raw_repos, list):
+        dedup_repos = list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
+        if resolve_repo is not None:
+            dropped_repos: list[str] = []
+            for r in dedup_repos:
+                if resolve_repo(r) is not None:
+                    kept_repos.append(r)
+                else:
+                    dropped_repos.append(r)
+            if dropped_repos:
+                if sr is not None:
+                    _log(sr, f"{event_prefix}_dropped_repos", **{ref_key: ref_val}, repos=dropped_repos)
+                if out is not None and isinstance(out.get("warnings"), list):
+                    prefix = f"{ref_val}: " if event_prefix == "repro" and ref_val else ""
+                    out["warnings"].append(
+                        f"{prefix}{event_prefix} dropped unresolvable repo(s): {', '.join(dropped_repos)}"
+                    )
+        else:
+            kept_repos = dedup_repos
+    valid_branch: str | None = None
+    raw_branch = raw.get("branch")
+    if isinstance(raw_branch, str):
+        b = raw_branch.strip()
+        if b and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in b) and is_safe_branch_name(b):
+            valid_branch = b
+    return kept_repos, valid_branch
+
+
 def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | None, *,
                         resolve_repo: Callable[[str], Path | None] | None = None,
                         sr: Path | None = None, out: dict | None = None) -> dict | None:
@@ -2982,30 +3082,14 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
     out_data: dict[str, Any] = {"type": ptype, "summary": summary, "path": rel_path}
     if raw.get("confidence") in intake_mod.PREP_CONFIDENCE:
         out_data["confidence"] = raw["confidence"]
-    raw_repos = raw.get("repos")
-    if isinstance(raw_repos, list):
-        dedup_repos = list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
-        if resolve_repo is not None:
-            kept_repos: list[str] = []
-            dropped_repos: list[str] = []
-            for r in dedup_repos:
-                if resolve_repo(r) is not None:
-                    kept_repos.append(r)
-                else:
-                    dropped_repos.append(r)
-            if dropped_repos:
-                if sr is not None:
-                    _log(sr, "prep_dropped_repos", item=item.get("id"), repos=dropped_repos)
-                if out is not None and isinstance(out.get("warnings"), list):
-                    out["warnings"].append(f"prep dropped unresolvable repo(s): {', '.join(dropped_repos)}")
-            dedup_repos = kept_repos
-        if dedup_repos:
-            out_data["repos"] = dedup_repos
-    raw_branch = raw.get("branch")
-    if isinstance(raw_branch, str):
-        b = raw_branch.strip()
-        if b and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in b) and is_safe_branch_name(b):
-            out_data["branch"] = b
+    repos, branch = _extract_discovered_repos_branch(
+        raw, resolve_repo=resolve_repo, sr=sr, out=out,
+        event_prefix="prep", ref_key="item", ref_val=item.get("id"),
+    )
+    if repos:
+        out_data["repos"] = repos
+    if branch:
+        out_data["branch"] = branch
     merged_commits: dict[str, str] = {}
     if isinstance(commits, dict):
         for k, v in commits.items():
@@ -3221,32 +3305,14 @@ def _repro_outcome(row: dict, status: str, result: dict | None, *,
         return {**out, "outcome": "failed", "code": row.get("error_code") or status,
                 **({"evidence": error} if error else {})}
     result = result or {}
-    raw_repos = result.get("repos")
-    if isinstance(raw_repos, list):
-        dedup_repos = list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
-        if resolve_repo is not None:
-            kept_repos: list[str] = []
-            dropped_repos: list[str] = []
-            for r in dedup_repos:
-                if resolve_repo(r) is not None:
-                    kept_repos.append(r)
-                else:
-                    dropped_repos.append(r)
-            if dropped_repos:
-                if sr is not None:
-                    _log(sr, "repro_dropped_repos", run_id=row["run_id"], repos=dropped_repos)
-                if tick_out is not None and isinstance(tick_out.get("warnings"), list):
-                    tick_out["warnings"].append(
-                        f"{row['run_id']}: repro dropped unresolvable repo(s): {', '.join(dropped_repos)}"
-                    )
-            dedup_repos = kept_repos
-        if dedup_repos:
-            out["repos"] = dedup_repos
-    raw_branch = result.get("branch")
-    if isinstance(raw_branch, str):
-        b = raw_branch.strip()
-        if b and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in b) and is_safe_branch_name(b):
-            out["branch"] = b
+    repos, branch = _extract_discovered_repos_branch(
+        result, resolve_repo=resolve_repo, sr=sr, out=tick_out,
+        event_prefix="repro", ref_key="run_id", ref_val=row["run_id"],
+    )
+    if repos:
+        out["repos"] = repos
+    if branch:
+        out["branch"] = branch
     result = {**result, "needs": _needs_text(result.get("needs"))}
     for key, limit in (("evidence", MAX_EVIDENCE), ("environment", MAX_RESULT_NOTE), ("needs", MAX_RESULT_NOTE)):
         if isinstance(result.get(key), str) and result[key].strip():
