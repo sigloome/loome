@@ -28,6 +28,7 @@ import socket
 import stat
 import sys
 import time
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
@@ -3189,14 +3190,21 @@ class WorkItems:
     def split_children(self, parent_ref: str, subtasks: list[dict], *, by: str = "autopilot") -> list[dict]:
         """Create up to 5 bounded child work_items under `parent_ref`.
 
-        Inherits `auto_start` ONLY when the parent item already has `auto_start=True`.
+        Inherits `auto_start` ONLY when the parent item already has `auto_start=True` and is in
+        bucket `work`. Bug children always stay `intake` with `auto_start=False` until reproduced.
         """
         parent, _ = self.load(parent_ref)
         parent_id = parent["_id"]
-        parent_auto_start = bool(parent.get("auto_start"))
-        parent_priority = parent.get("priority") or "P2"
-        parent_status = "ready" if parent_auto_start or parent.get("status") in ("ready", "in_progress", "verifying") else "intake"
-        parent_vis = "shared" if parent.get("visibility") == "shared" else "private"
+        parent_bucket = parent.get("bucket") or DEFAULT_BUCKET
+        is_suggestion = parent_bucket == "suggestion"
+        parent_auto_start = False if is_suggestion else bool(parent.get("auto_start"))
+        parent_priority = parent.get("priority") or ("P3" if is_suggestion else "P2")
+        parent_status = (
+            "intake" if is_suggestion else
+            ("ready" if parent_auto_start or parent.get("status") in ("ready", "in_progress", "verifying") else "intake")
+        )
+        parent_vis = "private" if is_suggestion else ("shared" if parent.get("visibility") == "shared" else "private")
+        split_nonce = uuid.uuid4().hex[:8]
         created: list[dict] = []
         prev_id: str | None = None
         for idx, sub in enumerate((subtasks or [])[:5], 1):
@@ -3206,6 +3214,8 @@ class WorkItems:
             if not title:
                 continue
             stype = sub.get("type") if sub.get("type") in TYPES else "task"
+            child_status = "intake" if stype == "bug" else parent_status
+            child_auto_start = False if stype == "bug" else parent_auto_start
             repos = [str(r).strip() for r in (sub.get("repos") or []) if isinstance(r, str) and r.strip()]
             if not repos:
                 repos = list(parent.get("repos") or [])
@@ -3214,7 +3224,7 @@ class WorkItems:
                 acc = [f"Complete subtask: {title}"]
             child_ns = SimpleNamespace(
                 source="manual",
-                ref=f"split:{parent_id}:{idx}",
+                ref=f"split:{parent_id}:{split_nonce}:{idx}",
                 title=title,
                 summary=f"Split from {label(ident(parent))}",
                 requester=by,
@@ -3228,10 +3238,10 @@ class WorkItems:
                 due=None,
                 trigger=None,
                 parent=parent_id,
-                bucket=DEFAULT_BUCKET,
+                bucket=parent_bucket,
                 visibility=parent_vis,
-                status=parent_status,
-                auto_start=parent_auto_start,
+                status=child_status,
+                auto_start=child_auto_start,
                 by=by,
                 depends_on=[prev_id] if (sub.get("depends_on_prev") and prev_id) else [],
                 derived_from=[parent_id],
@@ -3239,7 +3249,7 @@ class WorkItems:
             res = self.add(child_ns)
             child_id = res["id"]
 
-            def _init_child(it: dict, _acc: list[str] = acc, _as: bool = parent_auto_start) -> dict:
+            def _init_child(it: dict, _acc: list[str] = acc, _as: bool = child_auto_start) -> dict:
                 it["acceptance"] = _acc
                 it["auto_start"] = _as
                 return {}
@@ -3250,7 +3260,9 @@ class WorkItems:
                 "id": child_id,
                 "alias": res.get("alias"),
                 "title": title,
-                "auto_start": parent_auto_start,
+                "auto_start": child_auto_start,
+                "status": child_status,
+                "bucket": parent_bucket,
             })
         return created
 

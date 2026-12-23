@@ -947,173 +947,6 @@ def checkpoint_cmd(sr: Path, a, *, db=None) -> dict:
         if cp is None:
             raise StopsError(f"no checkpoint for {ref}", "invalid")
         return {"ref": ref, "path": str(store.checkpoint_path(sr, ref)), "checkpoint": cp}
-
-
-# -- on-demand failure diagnosis & resume prompt ----------------------------------------------------
-
-
-def _resolve_target_ref(sr: Path, raw_ref: str, *, db=None) -> str:
-    target = raw_ref.strip()
-    issues = store.load_issues(sr)
-    if target in issues:
-        return target
-    for ref, row in issues.items():
-        if target in store.work_item_refs(row):
-            return ref
-    if db is not None:
-        try:
-            return label(db.get(target))
-        except Exception:  # noqa: BLE001
-            pass
-    return target
-
-
-def diagnose_cmd(sr: Path, a, *, db=None) -> dict:
-    """List/inspect failure-triage records or queue diagnosis for a stalled/failed ref."""
-    raw_ref = (getattr(a, "ref", None) or "").strip() or None
-    include_all = bool(getattr(a, "all", False))
-    list_mode = bool(getattr(a, "list", False)) or bool(getattr(a, "status", False)) or raw_ref is None
-    if list_mode:
-        resolved = _resolve_target_ref(sr, raw_ref, db=db) if raw_ref else None
-        records = failure_triage.list_failures(sr, work_item=resolved, include_resolved=include_all)
-        if raw_ref and not records:
-            direct = failure_triage.load_failure(sr, raw_ref, fail_open=True)
-            if direct is not None:
-                records = [direct]
-        return {
-            "failures": records,
-            "count": len(records),
-            "by_state": dict(sorted(Counter(r["state"] for r in records).items())),
-        }
-
-    resolved = _resolve_target_ref(sr, raw_ref, db=db)
-    rec = failure_triage.load_failure(sr, raw_ref, fail_open=True)
-    if rec is None:
-        all_f = failure_triage.list_failures(sr, include_resolved=False)
-        for cand in all_f:
-            if (cand.get("work_item") in (raw_ref, resolved)
-                    or cand.get("checkpoint_ref") in (raw_ref, resolved)
-                    or cand.get("run_id") == raw_ref):
-                rec = cand
-                break
-    if rec is None:
-        cp = store.read_checkpoint(sr, resolved, fail_open=True) or store.read_checkpoint(sr, raw_ref, fail_open=True)
-        if cp is not None:
-            cp_ref = cp["ref"]
-            rec = failure_triage.upsert_failure(
-                sr,
-                source="stop_stall",
-                primary_id=cp_ref,
-                episode=str(cp.get("progress_fingerprint") or cp.get("updated_at") or "manual"),
-                code=str(cp.get("stall_reason") or "manual_diagnose"),
-                work_item=cp_ref,
-                checkpoint_ref=cp_ref,
-                error_code=cp.get("stall_reason") or "manual_diagnose",
-                error_detail=cp.get("summary") or "On-demand diagnosis requested.",
-                failure_trace=list(cp.get("failure_trace") or []),
-            )
-    if rec is None:
-        db_path = default_db_path(sr)
-        if db_path.is_file():
-            try:
-                rstore = RunStore(db_path, read_only=True)
-                run_row = rstore.get_run(raw_ref)
-                if run_row is None:
-                    for st in ("failed", "manual", "interrupted"):
-                        matches = [
-                            r for r in rstore.list_runs(status=st, limit=500)
-                            if r.get("work_item_ref") in (raw_ref, resolved)
-                        ]
-                        if matches:
-                            run_row = matches[0]
-                            break
-                if run_row is not None and run_row.get("status") in ("failed", "manual", "interrupted"):
-                    ap = ((run_row.get("start_args") or {}).get("autopilot") or {})
-                    src = "run_failed" if run_row["status"] == "failed" else "run_manual"
-                    rec = failure_triage.upsert_failure(
-                        sr,
-                        source=src,
-                        primary_id=run_row["run_id"],
-                        episode=str(ap.get("nonce") or run_row.get("attempts") or "0"),
-                        code=str(run_row.get("error_code") or run_row["status"]),
-                        work_item=run_row.get("work_item_ref") or resolved,
-                        run_id=run_row["run_id"],
-                        error_code=run_row.get("error_code") or run_row["status"],
-                        error_detail=run_row.get("error_detail") or run_row.get("error_code"),
-                        failure_trace=[f"on-demand diagnose for {run_row['run_id']} ({run_row['status']})"],
-                    )
-            except Exception:  # noqa: BLE001
-                pass
-    if rec is None:
-        raise StopsError(f"no stalled checkpoint, failure record, or failed run found for {raw_ref}", "invalid")
-
-    if rec.get("state") in ("resolved", "escalated_hitl"):
-        rec = failure_triage.update_failure(
-            sr, rec["failure_key"], state="pending", wait_ticks=0,
-            append_trace=["on-demand stops diagnose requested"],
-        )
-    wake.drop(sr, f"diagnose-{rec['failure_key']}")
-    return {"queued": True, "failure": rec}
-
-
-def resume_prompt_cmd(sr: Path, a, *, db=None) -> dict:
-    """Print a deterministic, G1-redacted resume prompt built from checkpoint + diagnosis."""
-    raw_ref = (getattr(a, "ref", None) or "").strip()
-    if not raw_ref:
-        raise StopsError("a ref is required for resume-prompt", "usage")
-    resolved = _resolve_target_ref(sr, raw_ref, db=db)
-    cp = (store.read_checkpoint(sr, resolved, fail_open=True)
-          or store.read_checkpoint(sr, raw_ref, fail_open=True)
-          or store.find_open_checkpoint(sr, ref=resolved))
-    failures = failure_triage.list_failures(sr, work_item=resolved, include_resolved=True)
-    if not failures and raw_ref != resolved:
-        failures = failure_triage.list_failures(sr, work_item=raw_ref, include_resolved=True)
-    if not failures:
-        direct = failure_triage.load_failure(sr, raw_ref, fail_open=True)
-        if direct is not None:
-            failures = [direct]
-    latest_failure = failures[0] if failures else None
-    if cp is None and latest_failure is None:
-        raise StopsError(f"no checkpoint or failure record for {raw_ref}", "invalid")
-
-    ref_label = (cp or {}).get("ref") or (latest_failure or {}).get("work_item") or resolved
-    state = (cp or {}).get("state") or (latest_failure or {}).get("state") or "unknown"
-    diag = (cp or {}).get("diagnosis") or (latest_failure or {}).get("diagnosis")
-    issues = store.load_issues(sr)
-    issue = issues.get(ref_label) or issues.get(resolved)
-    unmet = store.unmet(issue) if issue else []
-
-    lines = [f"Resume work on {ref_label} (state: {state})."]
-    if cp and cp.get("summary"):
-        lines.append(f"Summary: {cp['summary']}")
-    elif latest_failure and latest_failure.get("error_detail"):
-        lines.append(f"Failure detail: {latest_failure['error_detail']}")
-    if isinstance(diag, dict):
-        if diag.get("root_cause"):
-            lines.append(f"Diagnosis root cause: {diag['root_cause']}")
-        pa = diag.get("plan_adjustment")
-        if isinstance(pa, dict):
-            if pa.get("new_approach"):
-                lines.append(f"Plan adjustment: {pa['new_approach']}")
-            if pa.get("revised_steps"):
-                lines.append("Revised steps:")
-                lines.extend(f"- {s}" for s in pa["revised_steps"])
-            if pa.get("avoid"):
-                lines.append("Avoid repeating:")
-                lines.extend(f"- {s}" for s in pa["avoid"])
-    if cp and cp.get("remaining"):
-        lines.append("Remaining items:")
-        for rem in cp["remaining"]:
-            if isinstance(rem, dict):
-                lines.append(f"- {rem.get('id', '?')}: {rem.get('action', '')}")
-    if unmet:
-        lines.append("Unmet acceptance criteria:")
-        lines.extend(f"- {c['id']}: {c['text']}" for c in unmet)
-    if cp and cp.get("next_command_or_prompt"):
-        lines.append(f"Next step: {cp['next_command_or_prompt']}")
-
-    prompt = hitl.redact("\n".join(lines), limit=hitl.MAX_BODY)
-    return {"ref": ref_label, "state": state, "prompt": prompt}
     if getattr(a, "resolve", False):
         cp = store.resolve_checkpoint(sr, ref)
         if cp is None:
@@ -1239,8 +1072,29 @@ def diagnose_cmd(sr: Path, a, *, db=None) -> dict:
         raise StopsError(f"no stalled checkpoint, failure record, or failed run found for {raw_ref}", "invalid")
 
     if rec.get("state") in ("resolved", "escalated_hitl"):
+        prior_hitl = rec.get("hitl_id")
+        if prior_hitl:
+            try:
+                h_item = hitl.get(sr, prior_hitl)
+                h_orig = h_item.get("origin") or {}
+                if (h_item.get("status") == "open"
+                        and h_orig.get("purpose") == "failure_escalation"
+                        and h_orig.get("ref") == rec["failure_key"]):
+                    hitl.close_item(
+                        sr, prior_hitl,
+                        reason="requeued_diagnose",
+                        answer="requeued_diagnose",
+                        by="stops-diagnose",
+                    )
+            except Exception:  # noqa: BLE001
+                pass
         rec = failure_triage.update_failure(
-            sr, rec["failure_key"], state="pending", wait_ticks=0,
+            sr, rec["failure_key"],
+            state="pending",
+            diagnose_attempts=0,
+            wait_ticks=0,
+            hitl_id=None,
+            diagnose_run_id=None,
             append_trace=["on-demand stops diagnose requested"],
         )
     wake.drop(sr, f"diagnose-{rec['failure_key']}")

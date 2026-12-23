@@ -1410,9 +1410,9 @@ def remove_stall(sr: Path | str, ref: str) -> None:
     """Safely unlink the stall marker for `ref` if present."""
     if not isinstance(ref, str) or not ref.strip():
         return
-    st = stall_path(sr, ref.strip())
-    if st.is_symlink():
-        raise StopsError(f"unexpected link in stop state {st}; check the file before writing")
+    sr_path = Path(sr)
+    st = stall_path(sr_path, ref.strip())
+    _reject_symlink_chain(st, stop_at=sr_path)
     try:
         st.unlink()
     except FileNotFoundError:

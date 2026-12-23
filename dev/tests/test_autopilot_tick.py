@@ -1243,7 +1243,7 @@ class ReproTests(Base):
         prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn(autopilot.REPRO_RESULT, prompt)
         self.assertIn("IN-1", prompt)
-        for needle in ('"not_reproduced"', '"blocked"', "stub", "declines the bug automatically"):
+        for needle in ('"not_reproduced"', '"blocked"', "stub", "AI evidence verification"):
             self.assertIn(needle, prompt)
         self.assertRegex(row["start_args"]["autopilot"]["commit"], r"^[0-9a-f]{40}$")
         self.assertEqual(row["start_args"]["autopilot"]["repro"]["basis"], "b-1")

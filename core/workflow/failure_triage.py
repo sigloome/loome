@@ -103,7 +103,7 @@ def _sanitize_meta(meta: Any) -> dict[str, Any]:
         return {}
     preserve_keys = frozenset({
         "basis", "post_merge_sha", "applied_sha", "rollback_ref", "ref",
-        "worktree", "branch", "pool", "commit", "run_id", "outcome", "code",
+        "branch", "pool", "commit", "run_id", "outcome", "code",
     })
     out: dict[str, Any] = {}
     for k, v in meta.items():
@@ -192,6 +192,39 @@ def list_failures(
     return rows
 
 
+def _cumulative_replan_count_locked(
+    sr: Path,
+    *,
+    work_item: str | None = None,
+    run_id: str | None = None,
+    checkpoint_ref: str | None = None,
+) -> int:
+    """Highest `replan_count` recorded across all triage episodes or checkpoints for this target."""
+    best = 0
+    fdir = failures_dir(sr)
+    if fdir.exists():
+        stops._reject_symlink_chain(fdir, stop_at=sr)
+        for p in sorted(fdir.iterdir()):
+            if p.name.startswith(".") or p.suffix != ".json" or p.is_symlink() or not p.is_file():
+                continue
+            other = stops._read_private_json(p, {}, stop_at=sr, fail_open=True)
+            if not isinstance(other, dict):
+                continue
+            same_target = (
+                (run_id and other.get("run_id") == run_id)
+                or (checkpoint_ref and other.get("checkpoint_ref") == checkpoint_ref)
+                or (work_item and other.get("work_item") == work_item)
+            )
+            if same_target:
+                best = max(best, int(other.get("replan_count") or 0))
+    cp_target = checkpoint_ref or work_item
+    if cp_target:
+        cp = stops.read_checkpoint(sr, cp_target, fail_open=True)
+        if isinstance(cp, dict):
+            best = max(best, int(cp.get("replan_count") or 0))
+    return best
+
+
 def upsert_failure(
     sr: Path | str,
     *,
@@ -209,6 +242,7 @@ def upsert_failure(
     max_replans: int = 2,
     max_diagnose_attempts: int = 1,
     meta: dict[str, Any] | None = None,
+    reopen_replanning: bool = False,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Create or idempotently update a `failure_triage` record under lock."""
@@ -231,6 +265,28 @@ def upsert_failure(
         merged_meta = dict(existing.get("meta") or {})
         if meta:
             merged_meta.update(_sanitize_meta(meta))
+        if existing:
+            cur_state = existing.get("state") if existing.get("state") in STATES else "pending"
+            diag_attempts = int(existing.get("diagnose_attempts") or 0)
+            wait_ticks = int(existing.get("wait_ticks") or 0)
+            diag_run_id = existing.get("diagnose_run_id")
+            if reopen_replanning and cur_state == "replanning":
+                cur_state = "pending"
+                diag_attempts = 0
+                wait_ticks = 0
+                diag_run_id = None
+                if "failure recurred while replanning" not in trace:
+                    trace.append("failure recurred while replanning")
+                    trace = trace[-20:]
+            replan_count = int(existing.get("replan_count") or 0)
+        else:
+            cur_state = "pending"
+            diag_attempts = 0
+            wait_ticks = 0
+            diag_run_id = None
+            replan_count = _cumulative_replan_count_locked(
+                sr_path, work_item=work_item, run_id=run_id, checkpoint_ref=checkpoint_ref,
+            )
         rec: dict[str, Any] = {
             "schema": 1,
             "failure_key": key,
@@ -238,19 +294,19 @@ def upsert_failure(
             "work_item": work_item if work_item is not None else existing.get("work_item"),
             "run_id": run_id if run_id is not None else existing.get("run_id"),
             "checkpoint_ref": checkpoint_ref if checkpoint_ref is not None else existing.get("checkpoint_ref"),
-            "state": existing.get("state") if existing.get("state") in STATES else "pending",
+            "state": cur_state,
             "error_code": error_code if error_code is not None else existing.get("error_code"),
             "error_detail": (
                 _redact(error_detail, limit=1000) if error_detail is not None
                 else existing.get("error_detail")
             ),
             "failure_trace": trace,
-            "replan_count": int(existing.get("replan_count") or 0),
+            "replan_count": replan_count,
             "max_replans": int(existing.get("max_replans", eff_max_replans)),
-            "diagnose_attempts": int(existing.get("diagnose_attempts") or 0),
+            "diagnose_attempts": diag_attempts,
             "max_diagnose_attempts": int(existing.get("max_diagnose_attempts", eff_max_diag)),
-            "wait_ticks": int(existing.get("wait_ticks") or 0),
-            "diagnose_run_id": existing.get("diagnose_run_id"),
+            "wait_ticks": wait_ticks,
+            "diagnose_run_id": diag_run_id,
             "diagnosis": existing.get("diagnosis"),
             "hitl_id": existing.get("hitl_id"),
             "meta": merged_meta,
@@ -604,6 +660,7 @@ def open_escalation_hitl(
     recommended: str | None = None,
     diagnosis: dict[str, Any] | None = None,
     urgency: str | None = None,
+    notify_ctx: dict[str, Any] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Open (or idempotently reuse) a JSONL HITL item for `record` and mark `escalated_hitl`."""
@@ -689,7 +746,7 @@ def open_escalation_hitl(
         now=now,
     )
     try:
-        hitl.notify(sr_path, item["id"])
+        hitl.notify(sr_path, item["id"], **(notify_ctx or {}))
     except Exception:  # noqa: BLE001 - outlet notify failure never loses the HITL item
         pass
     try:

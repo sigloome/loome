@@ -355,6 +355,49 @@ class FailureTriageStateMachineAndRailsTests(FailureTriageBase):
         found_items = stops.open_items_for(self.sr, "WI-R1")
         self.assertEqual([i["id"] for i in found_items], [item1["id"]])
 
+    def test_remove_stall_rejects_symlink_and_meta_worktree_redacted_and_split_buckets(self):
+        # Must-Fix #9: remove_stall refuses symlink chain under stalls/
+        outside = self.tmp / "outside.json"
+        outside.write_text('{"ref":"WI-SYM"}', encoding="utf-8")
+        st_dir = stops.stalls_dir(self.sr)
+        st_dir.mkdir(parents=True, exist_ok=True)
+        sym = st_dir / "WI-SYM.json"
+        os.symlink(outside, sym)
+        with self.assertRaises(stops.StopsError):
+            stops.remove_stall(self.sr, "WI-SYM")
+        self.assertTrue(outside.exists())
+
+        # Polish #4: $HOME in meta["worktree"] is redacted to ~ on disk
+        wt_under_home = str(self.home / "proj" / "wt1")
+        rec = failure_triage.upsert_failure(
+            self.sr, source="run_failed", primary_id="r-home", episode="e1",
+            work_item="WI-HOME", run_id="r-home", meta={"worktree": wt_under_home},
+        )
+        self.assertNotIn(str(self.home), rec["meta"]["worktree"])
+        self.assertTrue(rec["meta"]["worktree"].startswith("~/"))
+
+        # Polish #3: split_children keeps unique refs across splits, preserves suggestion bucket, keeps bugs in intake
+        db = data_mod.Data(self.db_path)
+        db.ensure()
+        q = work_items.WorkItems(db, "demo", None)
+        sug = db.add("work_item", {
+            "title": "Idea", "type": "feature", "bucket": "suggestion", "status": "intake",
+            "auto_start": False, "visibility": "shared", "repos": ["loome"],
+        })["record"]
+        c1 = q.split_children(sug["id"], [
+            {"title": "Bug part", "type": "bug", "acceptance": ["repro first"]},
+            {"title": "Task part", "type": "task", "acceptance": ["done"]},
+        ])
+        c2 = q.split_children(sug["id"], [{"title": "Another bug", "type": "bug"}])
+        self.assertEqual(len(c1), 2)
+        self.assertEqual(len(c2), 1)
+        self.assertNotEqual(c1[0]["id"], c2[0]["id"])
+        self.assertNotEqual(q.load(c1[0]["id"])[0]["ref"], q.load(c2[0]["id"])[0]["ref"])
+        for child in c1 + c2:
+            self.assertEqual(child["bucket"], "suggestion")
+            self.assertEqual(child["status"], "intake")
+            self.assertFalse(child["auto_start"])
+
 
 class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
     def test_meta_failure_guarantee_on_diagnostician_crash_timeout_config_and_no_recursion(self):
@@ -544,6 +587,261 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         out_cfg = self.tick(sched_cfg=None)
         self.assertTrue(any(f["work_item"] == "WI-CFG" for f in out_cfg["failures_swept"]))
 
+    def test_manual_owner_stopped_cleaned_keep_chosen_and_closed_h6_never_swept(self):
+        """Must-Fix #3: owner-stopped/cleaned/keep_chosen/closed-H6 manual runs are never swept."""
+        self.store().create_run(
+            "run-stopped", kind="background", status="manual", work_item_ref="WI-STOP",
+            error_code="stopped", start_args={"cwd": str(self.work), "autopilot": {"custody": "stopped", "processed": "manual"}},
+        )
+        self.store().create_run(
+            "run-cleaned", kind="background", status="manual", work_item_ref="WI-CLN",
+            error_code="runner", start_args={"cwd": str(self.work), "autopilot": {"cleaned": True, "processed": "manual"}},
+        )
+        self.store().create_run(
+            "run-kept", kind="background", status="manual", work_item_ref="WI-KEPT",
+            error_code="runner", start_args={"cwd": str(self.work), "autopilot": {"save": {"reason": "keep_chosen"}, "processed": "manual"}},
+        )
+        self.store().create_run(
+            "run-h6-closed", kind="background", status="manual", work_item_ref="WI-H6C",
+            error_code="runner", start_args={"cwd": str(self.work), "autopilot": {"processed": "manual"}},
+        )
+        h6_ok = hitl.open_item(
+            self.sr, hitl_type="triage_decision", title="Manual run", body="b", choices=["discard"],
+            origin={"kind": "run", "run_id": "run-h6-closed", "mode": "question"}, gate="H6",
+        )
+        hitl.close_item(self.sr, h6_ok["id"], reason="answered", answer="discard", by="owner")
+
+        # save_failed WITH closed H6 must STILL be swept & escalated!
+        self.store().create_run(
+            "run-save-fail", kind="background", status="manual", work_item_ref="WI-SF",
+            error_code="runner", start_args={"cwd": str(self.work), "autopilot": {"save": {"reason": "save_failed"}, "processed": "manual"}},
+        )
+        h6_sf = hitl.open_item(
+            self.sr, hitl_type="triage_decision", title="Save failed", body="b", choices=["keep"],
+            origin={"kind": "run", "run_id": "run-save-fail", "mode": "question"}, gate="H6",
+        )
+        hitl.close_item(self.sr, h6_sf["id"], reason="answered", answer="keep", by="owner")
+
+        out = self.tick()
+        swept_wis = {f["work_item"] for f in out["failures_swept"]}
+        self.assertNotIn("WI-STOP", swept_wis)
+        self.assertNotIn("WI-CLN", swept_wis)
+        self.assertNotIn("WI-KEPT", swept_wis)
+        self.assertNotIn("WI-H6C", swept_wis)
+        self.assertIn("WI-SF", swept_wis)
+        self.assertTrue(out["failure_hitl_opened"])
+
+    def test_cumulative_max_replans_across_nonces_and_recurring_replanning_escalates(self):
+        """Must-Fix #4: cumulative replan_count survives new nonces & recurring same-key replanning re-enters triage."""
+        # (a) Same work_item + run_id failing across 3 nonces hits max_replans=2 -> HITL
+        prompt = self.sr / "orig-task.txt"
+        prompt.write_text("Original task prompt body", encoding="utf-8")
+        wt_cum = self.tmp / "wt-cum"
+        wt_cum.mkdir()
+        self.store().create_run(
+            "run-cum-1", kind="background", status="failed", work_item_ref="WI-CUM",
+            worktree=str(wt_cum), error_code="runner", error_detail="boom-1",
+            start_args={"cwd": str(wt_cum), "directory_id": autopilot._directory_id(wt_cum),
+                        "plain_directory": True, "prompt_file": str(prompt),
+                        "autopilot": {"item": {"id": "WI-CUM"}, "nonce": "n1"}},
+        )
+        for idx, nonce in enumerate(("n1", "n2", "n3"), start=1):
+            out = self.tick()
+            if idx <= 2:
+                self.assertEqual(len(out["diagnose_started"]), 1, idx)
+                drow = self.store().get_run(out["diagnose_started"][0]["run_id"])
+                dsa = dict(drow["start_args"])
+                dsa["last_result"] = {"text": json.dumps({
+                    "action": "replan", "root_cause": f"cause {idx}", "confidence": "high",
+                    "plan_adjustment": {"new_approach": f"try {idx}"},
+                })}
+                self.store().set_fields(drow["run_id"], start_args=dsa)
+                self.store().transition(drow["run_id"], ["running"], "ready")
+                out_f = self.tick()
+                self.assertEqual(out_f["diagnose_finished"][0]["action"], "replan")
+                # Simulate the replanned run running and failing again with a new nonce
+                cur = self.store().get_run("run-cum-1")
+                csa = dict(cur["start_args"])
+                csa["autopilot"]["nonce"] = f"n{idx + 1}"
+                self.store().transition("run-cum-1", ["queued"], "failed", error_code="runner", start_args=csa)
+            else:
+                # 3rd failure carries cumulative replan_count=2 -> bypassed directly to HITL!
+                self.assertEqual(out["diagnose_started"], [])
+                self.assertTrue(out["failure_hitl_opened"])
+
+        # (b) Recurring stop_stall under SAME failure_key while in state='replanning' re-enters triage & escalates when capped
+        ref = "WI-REC-STALL"
+        stops.mark_ready(self.sr, ref, stops.normalize_criteria(["AC"]))
+        stops.bind(self.sr, ref, session="s-rec")
+        stops.write_stall_escalation(
+            self.sr, ref, session="s-rec", host="cli", stall_reason="no_progress_cap",
+            mode="enforce", git_state=None, fingerprint="same-fp", reminder_count=3, no_progress_streak=2,
+        )
+        # Replan once
+        o1 = self.tick()
+        dr1 = self.store().get_run(o1["diagnose_started"][0]["run_id"])
+        s1 = dict(dr1["start_args"])
+        s1["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "r1", "confidence": "high",
+            "plan_adjustment": {"new_approach": "a1"},
+        })}
+        self.store().set_fields(dr1["run_id"], start_args=s1)
+        self.store().transition(dr1["run_id"], ["running"], "ready")
+        self.tick()
+        # Re-emit identical stall while triage record is 'replanning' -> replan 2 -> then emit 3rd -> HITL!
+        for step in (2, 3):
+            stops.write_stall_escalation(
+                self.sr, ref, session="s-rec", host="cli", stall_reason="no_progress_cap",
+                mode="enforce", git_state=None, fingerprint="same-fp", reminder_count=3, no_progress_streak=2,
+            )
+            os_tick = self.tick()
+            if step == 2:
+                self.assertEqual(len(os_tick["diagnose_started"]), 1)
+                dr2 = self.store().get_run(os_tick["diagnose_started"][0]["run_id"])
+                s2 = dict(dr2["start_args"])
+                s2["last_result"] = {"text": json.dumps({
+                    "action": "replan", "root_cause": "r2", "confidence": "high",
+                    "plan_adjustment": {"new_approach": "a2"},
+                })}
+                self.store().set_fields(dr2["run_id"], start_args=s2)
+                self.store().transition(dr2["run_id"], ["running"], "ready")
+                self.tick()
+            else:
+                self.assertEqual(os_tick["diagnose_started"], [])
+                self.assertTrue(os_tick["failure_hitl_opened"])
+
+    def test_restart_replan_preserves_task_prompt_and_refuses_live_or_abandoned_and_temp_dir_cleanup(self):
+        """Must-Fix #5 & #7 + Polish #1: restart keeps prompt_file, refuses live/abandoned, cleans temp diagnose dir."""
+        orig_prompt = self.sr / "task-prompt.md"
+        orig_prompt.write_text("Implement widget X cleanly", encoding="utf-8")
+        # 1a. Sessionless failed run with valid plain workspace -> restart preserves original task prompt
+        wt_rst = self.tmp / "wt-rst"
+        wt_rst.mkdir()
+        self.store().create_run(
+            "run-rst-1", kind="background", status="failed", work_item_ref="WI-RST",
+            worktree=str(wt_rst), error_code="runner", error_detail="boom",
+            start_args={"cwd": str(wt_rst), "directory_id": autopilot._directory_id(wt_rst),
+                        "plain_directory": True, "prompt_file": str(orig_prompt),
+                        "autopilot": {"item": {"id": "WI-RST"}, "nonce": "r1"}},
+        )
+        o1 = self.tick()
+        drow = self.store().get_run(o1["diagnose_started"][0]["run_id"])
+        dsa = dict(drow["start_args"])
+        dsa["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "bad flag", "confidence": "high",
+            "plan_adjustment": {"new_approach": "Pass --safe flag"},
+        })}
+        self.store().set_fields(drow["run_id"], start_args=dsa)
+        self.store().transition(drow["run_id"], ["running"], "ready")
+        o2 = self.tick()
+        self.assertEqual(o2["diagnose_finished"][0]["action"], "replan")
+        queued_src = self.store().get_run("run-rst-1")
+        self.assertEqual(queued_src["status"], "queued")
+        res = queued_src["start_args"]["autopilot"]["resume"]
+        self.assertEqual(res["reason"], "restart")
+        rtxt = Path(res["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Implement widget X cleanly", rtxt)
+        self.assertIn("Pass --safe flag", rtxt)
+        self.store().transition("run-rst-1", ["queued"], "done")
+
+        # 1b. Must-Fix #7: No worktree & no single repo -> creates temp autopilot/diagnose/<key> and cleans it up!
+        stops.mark_ready(self.sr, "WI-DIAG-TMP", stops.normalize_criteria(["AC1"]))
+        stops.bind(self.sr, "WI-DIAG-TMP", session="s-tmp")
+        stops.write_stall_escalation(
+            self.sr, "WI-DIAG-TMP", session="s-tmp", host="cli", stall_reason="reminder_cap",
+            mode="enforce", git_state=None, fingerprint="fp-tmp", reminder_count=3, no_progress_streak=2,
+        )
+        ot1 = self.tick()
+        dt_row = self.store().get_run(ot1["diagnose_started"][0]["run_id"])
+        diag_wt = Path(dt_row["worktree"])
+        self.assertTrue(autopilot._inside_diagnose_dir(self.sr, str(diag_wt)))
+        self.assertTrue(diag_wt.is_dir())
+        dt_sa = dict(dt_row["start_args"])
+        dt_sa["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "bad step", "confidence": "high",
+            "plan_adjustment": {"new_approach": "Try step 2"},
+        })}
+        self.store().set_fields(dt_row["run_id"], start_args=dt_sa)
+        self.store().transition(dt_row["run_id"], ["running"], "ready")
+        ot2 = self.tick()
+        self.assertEqual(ot2["diagnose_finished"][0]["action"], "replan")
+        self.assertFalse(diag_wt.exists())  # Must-Fix #7 cleanup!
+
+        # 2. Live process or abandoned custody -> refuses auto-replan and escalates to HITL
+        wt_live = self.tmp / "wt-live"
+        wt_live.mkdir()
+        self.store().create_run(
+            "run-live", kind="background", status="failed", work_item_ref="WI-LIVE",
+            worktree=str(wt_live), pid=os.getpid(), error_code="runner",
+            start_args={"cwd": str(wt_live), "directory_id": autopilot._directory_id(wt_live),
+                        "plain_directory": True, "prompt_file": str(orig_prompt),
+                        "autopilot": {"item": {"id": "WI-LIVE"}, "nonce": "lv1"}},
+        )
+        ol1 = self.tick()
+        d_live = self.store().get_run(ol1["diagnose_started"][0]["run_id"])
+        dl_sa = dict(d_live["start_args"])
+        dl_sa["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "x", "confidence": "high",
+            "plan_adjustment": {"new_approach": "y"},
+        })}
+        self.store().set_fields(d_live["run_id"], start_args=dl_sa)
+        self.store().transition(d_live["run_id"], ["running"], "ready")
+        with mock.patch.object(autopilot, "_effective_liveness", return_value="live"):
+            ol2 = self.tick()
+        self.assertEqual(ol2["diagnose_finished"][0]["action"], "hitl")
+        self.assertEqual(self.store().get_run("run-live")["status"], "failed")
+        self.store().transition("run-live", ["failed"], "done")
+
+        # 2b. Sessionless restart with missing prompt_file refuses auto-replan -> HITL
+        wt_nopr = self.tmp / "wt-nopr"
+        wt_nopr.mkdir()
+        self.store().create_run(
+            "run-nopr", kind="background", status="failed", work_item_ref="WI-NOPR",
+            worktree=str(wt_nopr), error_code="runner",
+            start_args={"cwd": str(wt_nopr), "directory_id": autopilot._directory_id(wt_nopr),
+                        "plain_directory": True, "prompt_file": str(self.sr / "missing-prompt.md"),
+                        "autopilot": {"item": {"id": "WI-NOPR"}, "nonce": "np1"}},
+        )
+        onp1 = self.tick()
+        d_np = self.store().get_run(onp1["diagnose_started"][0]["run_id"])
+        dnp_sa = dict(d_np["start_args"])
+        dnp_sa["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "x", "confidence": "high",
+            "plan_adjustment": {"new_approach": "y"},
+        })}
+        self.store().set_fields(d_np["run_id"], start_args=dnp_sa)
+        self.store().transition(d_np["run_id"], ["running"], "ready")
+        onp2 = self.tick()
+        self.assertEqual(onp2["diagnose_finished"][0]["action"], "hitl")
+        self.assertEqual(self.store().get_run("run-nopr")["status"], "failed")
+
+        # 3. Polish #1: _diagnose_cwd prefers existing meta["worktree"] (even ~/ redacted) over resolve_repo
+        real_wt = self.home / "wt-prefer"
+        real_wt.mkdir()
+        repo_dir = self.tmp / "repo-fallback"
+        repo_dir.mkdir()
+        c_dummy = autopilot._Ctx(self.sr, self.store(), {}, None, {}, self.launcher, None,
+                                 lambda _n: repo_dir, None, SCHED, NOW, {})
+        rec_wt = {"failure_key": "k-wt", "meta": {"worktree": "~/wt-prefer", "repos": ["svc"]}}
+        chosen, cleanup = autopilot._diagnose_cwd(c_dummy, rec_wt)
+        self.assertEqual((chosen.resolve(), cleanup), (real_wt.resolve(), False))
+
+    def test_handle_phase_errors_transient_streak_one_clears_and_two_escalates(self):
+        """Polish #2: single transient phase error does NOT immediately escalate on streak=1."""
+        out1 = {"errors": [{"phase": "branch_sync", "error": "transient network glitch"}], "failure_hitl_opened": []}
+        autopilot._handle_phase_errors(self.sr, out1, NOW)
+        self.assertEqual(out1["failure_hitl_opened"], [])
+        self.assertEqual(failure_triage.list_failures(self.sr, include_resolved=True), [])
+        # Clean tick clears the streak
+        autopilot._handle_phase_errors(self.sr, {"errors": [], "failure_hitl_opened": []}, NOW + dt.timedelta(minutes=5))
+        # Two consecutive ticks with same phase error DO escalate
+        out2 = {"errors": [{"phase": "branch_sync", "error": "still broken"}], "failure_hitl_opened": []}
+        autopilot._handle_phase_errors(self.sr, out2, NOW + dt.timedelta(minutes=10))
+        self.assertEqual(out2["failure_hitl_opened"], [])
+        out3 = {"errors": [{"phase": "branch_sync", "error": "still broken"}], "failure_hitl_opened": []}
+        autopilot._handle_phase_errors(self.sr, out3, NOW + dt.timedelta(minutes=15))
+        self.assertEqual(len(out3["failure_hitl_opened"]), 1)
+
 
 class OptionACannotReproduceTests(FailureTriageBase):
     def _repro_run(self, run_id: str, item_id: str, result: dict):
@@ -630,6 +928,120 @@ class OptionACannotReproduceTests(FailureTriageBase):
         guidance = autopilot._pop_repro_guidance(self.sr, bug2)
         self.assertIn("8 concurrent threads", guidance)
 
+    def test_option_a_replan_launches_fresh_repro_and_hitl_never_auto_declines(self):
+        """Must-Fix #2 & #8: Option A replan launches fresh repro next tick; Option A hitl never auto-declines;
+        blocked+asks_owner does NOT route to repro_failed while failed+asks_owner DOES."""
+        db = data_mod.Data(self.db_path)
+        db.ensure()
+        q = work_items.WorkItems(db, "demo", None)
+        from types import SimpleNamespace
+
+        def make_bug(ref: str) -> str:
+            return q.add(SimpleNamespace(
+                source="bot", ref=ref, title=ref, summary="s", requester="bob",
+                assignee=None, type="bug", kind=None, repo=["svc"], priority=None, link=[],
+                received_at=None, due=None, trigger=None, by="bob",
+            ))["id"]
+
+        self.set_ap_config(enabled=True, slots={"background": 5})
+        b_rep = make_bug("bug-replan")
+        b_hitl = make_bug("bug-hitl")
+        b_blk = make_bug("bug-blocked")
+        repo = self.tmp / "svc"
+        repo.mkdir(exist_ok=True)
+        subprocess.run(["git", "-C", str(repo), "init", "-q", "-b", "main"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@e.st"], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True)
+        (repo / "a.txt").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+        origin = self.tmp / "svc-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True)
+        subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True)
+
+        # Case 1: Option A replan -> next tick launches a fresh repro run for b_rep
+        self._repro_run("r-opt-rep", b_rep, {"outcome": "not_reproduced", "evidence": "ran once", "environment": "py3.13"})
+        pending_ids = {b_rep}
+        def pending_list():
+            out_p = []
+            for iid in sorted(pending_ids):
+                it = q.load(iid)[0]
+                out_p.append({**work_items.ident(it), "repos": list(it.get("repos") or []), "basis": "b1"})
+            return out_p
+        self.tick(
+            intake_repro=lambda iid, res: {"asks_owner": False, "status": "intake"},
+            intake_repro_pending=pending_list,
+            resolve_repo=lambda _n: repo,
+        )
+        dr = next(r for r in self.store().list_runs(kind="background")
+                  if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose"))
+        dsa = dict(dr["start_args"])
+        dsa["last_result"] = {"text": json.dumps({
+            "action": "replan", "root_cause": "missing seed", "confidence": "high",
+            "plan_adjustment": {"new_approach": "Seed DB first"},
+        })}
+        self.store().set_fields(dr["run_id"], start_args=dsa)
+        self.store().transition(dr["run_id"], ["running"], "ready")
+        self.launched.clear()
+        self.tick(
+            intake_repro=lambda iid, res: {"asks_owner": False, "status": "intake"},
+            intake_repro_pending=pending_list,
+            resolve_repo=lambda _n: repo,
+        )
+        # Repro run was superseded -> next tick launches a fresh repro run!
+        out_fresh = self.tick(
+            intake_repro=lambda iid, res: {"asks_owner": False, "status": "intake"},
+            intake_repro_pending=pending_list,
+            resolve_repo=lambda _n: repo,
+        )
+        fresh_repro = [r for r in self.store().list_runs(kind="background")
+                       if (r.get("start_args") or {}).get("autopilot", {}).get("repro") and r["run_id"] != "r-opt-rep"]
+        self.assertEqual(len(fresh_repro), 1)
+        self.assertIn("Seed DB first", Path(fresh_repro[0]["start_args"]["prompt_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(out_fresh["auto_declined"], [])
+
+        # Case 2: Option A hitl -> _settle_repro never auto-declines on subsequent ticks
+        pending_ids.clear()
+        pending_ids.add(b_hitl)
+        self._repro_run("r-opt-hitl", b_hitl, {"outcome": "not_reproduced", "evidence": "maybe", "environment": "py3.13"})
+        self.tick(
+            intake_repro=lambda iid, res: {"asks_owner": True, "status": "declined"},
+            intake_repro_pending=pending_list,
+        )
+        dr_h = next(r for r in self.store().list_runs(kind="background")
+                    if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose")
+                    and r.get("work_item_ref") == b_hitl)
+        dh_sa = dict(dr_h["start_args"])
+        dh_sa["last_result"] = {"text": json.dumps({
+            "action": "hitl", "root_cause": "Needs owner check", "confidence": "high",
+        })}
+        self.store().set_fields(dr_h["run_id"], start_args=dh_sa)
+        self.store().transition(dr_h["run_id"], ["running"], "ready")
+        declines: list[str] = []
+        o_h1 = self.tick(
+            intake_repro=lambda iid, res: declines.append(iid) or {"asks_owner": True, "status": "declined"},
+            intake_repro_pending=pending_list,
+        )
+        o_h2 = self.tick(
+            intake_repro=lambda iid, res: declines.append(iid) or {"asks_owner": True, "status": "declined"},
+            intake_repro_pending=pending_list,
+        )
+        self.assertEqual(declines, [])
+        self.assertEqual(o_h1["auto_declined"], [])
+        self.assertEqual(o_h2["auto_declined"], [])
+
+        # Case 3: Must-Fix #8 — blocked+asks_owner=True is NOT routed to repro_failed; failed+asks_owner=True IS
+        self._repro_run("r-blk-ok", b_blk, {"outcome": "blocked", "needs": "DEV DB", "evidence": "no db"})
+        o_blk = self.tick(intake_repro=lambda iid, res: {"asks_owner": True, "status": "needs_info"})
+        self.assertFalse(any(d.get("work_item") == b_blk for d in o_blk["diagnose_started"]))
+        self.assertEqual([f for f in failure_triage.list_failures(self.sr, work_item=b_blk)], [])
+
+        b_fail = make_bug("bug-fail-ao")
+        self._repro_run("r-fail-ao", b_fail, {"outcome": "failed", "code": "crash", "evidence": "segfault"})
+        o_fail = self.tick(intake_repro=lambda iid, res: {"asks_owner": True, "status": "intake"})
+        self.assertTrue(any(d.get("work_item") == b_fail for d in o_fail["diagnose_started"]))
+
 
 class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
     def test_cli_diagnose_list_trigger_and_resume_prompt_redacted(self):
@@ -676,6 +1088,38 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
         self.assertIn("Fix parser", prompt)
         self.assertIn("Unit tests pass", prompt)
         self.assertIn("pytest tests/test_parser.py", prompt)
+
+    def test_cli_checkpoint_summary_resolve_and_diagnose_requeues_escalated(self):
+        """Must-Fix #1 & #6: checkpoint --summary/--resolve reachable, and diagnose re-queues escalated_hitl."""
+        ref = "WI-CHK-RE"
+        stops.mark_ready(self.sr, ref, stops.normalize_criteria(["AC1"]))
+        stops.bind(self.sr, ref, session="s-chk")
+        w = self.cli("stops", "checkpoint", "--work-item", ref, "--summary", "progress checkpoint")
+        self.assertEqual(w["checkpoint"]["state"], "active")
+        r = self.cli("stops", "checkpoint", "--work-item", ref, "--resolve")
+        self.assertTrue(r["resolved"])
+        self.assertEqual(r["checkpoint"]["state"], "resolved")
+
+        # Must-Fix #6: escalated_hitl with prior diagnose_attempts=1 & open HITL re-queues and launches on tick
+        rec = failure_triage.upsert_failure(
+            self.sr, source="stop_stall", primary_id=ref, episode="ep1", code="stall",
+            work_item=ref, checkpoint_ref=ref, error_detail="stalled earlier",
+        )
+        hitl_item = failure_triage.open_escalation_hitl(self.sr, rec, reason="earlier escalation")
+        failure_triage.update_failure(self.sr, rec["failure_key"], diagnose_attempts=1, wait_ticks=3)
+
+        q_out = self.cli("stops", "diagnose", ref)
+        self.assertTrue(q_out["queued"])
+        f_after = q_out["failure"]
+        self.assertEqual(f_after["state"], "pending")
+        self.assertEqual(f_after["diagnose_attempts"], 0)
+        self.assertEqual(f_after["wait_ticks"], 0)
+        self.assertIsNone(f_after["hitl_id"])
+        self.assertEqual(hitl.get(self.sr, hitl_item["id"])["status"], "closed")
+
+        t_out = self.tick()
+        self.assertEqual(len(t_out["diagnose_started"]), 1)
+        self.assertEqual(t_out["diagnose_started"][0]["failure_key"], rec["failure_key"])
 
 
 if __name__ == "__main__":
