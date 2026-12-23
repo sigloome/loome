@@ -20,6 +20,7 @@ import datetime as dt
 import errno
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -40,9 +41,9 @@ HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
 CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
-BUCKETS = ("work", "telemetry")
+BUCKETS = ("work", "telemetry", "suggestion")
 DEFAULT_BUCKET = "work"
-VIEWS = ("triage", "ready", "waiting", "snoozed", "future", "telemetry", "archived", "prep", "decide")
+VIEWS = ("triage", "ready", "waiting", "snoozed", "future", "telemetry", "suggestions", "archived", "prep", "decide")
 TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
 DEFAULT_TYPE = "feature"
 KINDS = TYPES
@@ -143,9 +144,10 @@ BLOCKED = {
 }
 BLOCKED_LABELS = {"state": "当前状态不允许", "needs_repro": "还没有复现记录", "no_one_to_ask": "没有可以询问的人",
                   "no_duplicate_target": "没有可归并的条目", "duplicate_target_closed": "要归并到的条目已关闭"}
-# Structured reason of an automatic decline (`reason_code` on the item and in its history).
+# Structured reason of an automatic decline or stale archive (`reason_code` on the item and in its history).
 CANNOT_REPRODUCE = "cannot_reproduce"
-REASON_CODES = (CANNOT_REPRODUCE,)
+STALE_SUGGESTION = "stale_suggestion"
+REASON_CODES = (CANNOT_REPRODUCE, STALE_SUGGESTION)
 # How the one automatic repro run of a bug ended. Only `not_reproduced` declines the item.
 REPRO_OUTCOMES = ("reproduced", "not_reproduced", "blocked", "failed")
 REPRO_WAITING = "waiting"  # the autopilot still has to reproduce it: not put to the owner yet
@@ -598,7 +600,7 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     A bug without a reproduction is not accepted: the match is kept as `rule_match`
     (persisted on the private `feedback` sidecar) and applied when `repro` records one.
     """
-    if not rules or item["status"] != "intake":
+    if not rules or item["status"] != "intake" or item.get("bucket") == "suggestion":
         return None
     if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
         return None
@@ -668,7 +670,13 @@ def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
         item["bucket"] = "telemetry" if item.get("source") == "telemetry" else DEFAULT_BUCKET
     item.setdefault("repos", [])
     item.setdefault("links", [])
-    item.setdefault("visibility", "private" if item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate") else "shared")
+    item.setdefault(
+        "visibility",
+        "private"
+        if (item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate")
+            or item.get("bucket") in ("telemetry", "suggestion"))
+        else "shared",
+    )
     # Merge private-only fields and missing provenance fallback fields from the linked feedback
     # sidecar into the in-memory view. Track fallback keys on shared items so `stored()` never
     # leaks them back onto the shared `work_item` record on save.
@@ -1873,12 +1881,18 @@ class WorkItems:
         if raw_bucket is not None and raw_bucket not in BUCKETS:
             raise WorkItemError(f"unknown bucket {raw_bucket!r}; expected: {', '.join(BUCKETS)}", "usage")
         bucket = raw_bucket or ("telemetry" if a.source == "telemetry" else DEFAULT_BUCKET)
-        wtype = getattr(a, "type", None) or getattr(a, "kind", None) or DEFAULT_TYPE
+        raw_wtype = getattr(a, "type", None) or getattr(a, "kind", None)
+        wtype = raw_wtype or ("improvement" if bucket == "suggestion" else DEFAULT_TYPE)
         if wtype not in TYPES:
             raise WorkItemError(f"unknown type {wtype!r}; expected: {', '.join(TYPES)}", "usage")
         raw_visibility = getattr(a, "visibility", None)
         if raw_visibility is not None and raw_visibility not in VISIBILITIES:
             raise WorkItemError(f"unknown visibility {raw_visibility!r}; expected: {', '.join(VISIBILITIES)}", "usage")
+        if bucket == "suggestion":
+            if raw_visibility == "shared":
+                raise WorkItemError("suggestion items must have visibility 'private' until accepted into work", "usage")
+            if getattr(a, "auto_start", False):
+                raise WorkItemError("suggestion items cannot enable auto_start", "usage")
         raw_parent = getattr(a, "parent", None)
         raw_origin = parse_json_arg(getattr(a, "channel_origin", None), "--channel-origin")
         try:
@@ -1950,12 +1964,18 @@ class WorkItems:
         initial_status = getattr(a, "status", None) or "intake"
         if initial_status not in STATES:
             raise WorkItemError(f"unknown status {initial_status!r}; expected: {', '.join(STATES)}", "usage")
+        if bucket == "suggestion" and initial_status not in ("intake", "needs_info", "deferred"):
+            raise WorkItemError(
+                f"suggestion items cannot start in status {initial_status!r}; allowed: intake, needs_info, deferred",
+                "usage",
+            )
         # Default to private on intake creation so rule auto-accept does not silently promote to shared.
-        visibility = raw_visibility or "private"
+        visibility = "private" if bucket == "suggestion" else (raw_visibility or "private")
+        priority = a.priority or ("P3" if bucket == "suggestion" else None)
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
             "bucket": bucket, "ref": a.ref, "requester": a.requester, "assignee": a.assignee,
-            "type": wtype, "repos": a.repo or [], "priority": a.priority, "links": a.link or [],
+            "type": wtype, "repos": a.repo or [], "priority": priority, "links": a.link or [],
             "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
             "updated_at": ts, "status": initial_status, "visibility": visibility,
             "auto_start": False,
@@ -1982,6 +2002,8 @@ class WorkItems:
         if callbacks_list:
             item["callbacks"] = callbacks_list
         matched = apply_rules(item, self.rules, at=received)
+        if bucket == "suggestion":
+            item["auto_start"] = False
         auto_mode: str | None = None
         auto_rel: str | None = None
         auto_reason: str | None = None
@@ -2286,6 +2308,9 @@ class WorkItems:
         elif view == "telemetry":
             eff_bucket = bucket or "telemetry"
             states = statuses or list(OPEN_STATES)
+        elif view == "suggestions":
+            eff_bucket = bucket or "suggestion"
+            states = statuses or list(OPEN_STATES)
         elif view == "archived":
             eff_bucket = bucket or "all"
             states = statuses or ["archived"]
@@ -2306,7 +2331,7 @@ class WorkItems:
         else:
             if bucket is not None:
                 eff_bucket = bucket
-            elif pre_map is not None:
+            elif pre_map is not None or reason_code is not None:
                 eff_bucket = "all"
             elif sources_filter and all(s == "telemetry" for s in sources_filter):
                 eff_bucket = "telemetry"
@@ -2514,6 +2539,7 @@ class WorkItems:
         items = [
             i for i in self.all()
             if i["status"] == "ready"
+            and (i.get("bucket") or DEFAULT_BUCKET) == DEFAULT_BUCKET
             and i.get("auto_start") is True
             and (not assignees or i.get("assignee") in assignees)
             and (not repos or any(r in i.get("repos", []) for r in repos))
@@ -2671,6 +2697,9 @@ class WorkItems:
                     "queued_for_repro": True,
                     "rule_match": dict(item["rule_match"]),
                 }
+            if item.get("bucket") == "suggestion" and a.decision != "accept" and getattr(a, "auto_start", False):
+                raise WorkItemError("suggestion items cannot enable auto_start without being accepted into work",
+                                    "usage")
             check_decision(item, a.decision, repro=bool(a.repro), waiting_on=a.waiting_on, target=bool(target))
             if target and target["id"] == item["_id"]:
                 raise WorkItemError("a work_item cannot duplicate itself", "usage")
@@ -2683,6 +2712,9 @@ class WorkItems:
                 fields["fixed_in"] = fixed_in
                 item["fixed_in_at"] = now()
             if a.decision == "accept":
+                if item.get("bucket") != DEFAULT_BUCKET:
+                    fields["bucket"] = DEFAULT_BUCKET
+                item.pop("reason_code", None)
                 # Re-accepting to change priority keeps an earlier auto_start unless given again.
                 keep = item["status"] == "ready" and item.get("auto_start", False)
                 fields["auto_start"] = bool(a.auto_start) or keep
@@ -2690,6 +2722,8 @@ class WorkItems:
                 if clear_trigger and "trigger" in item:
                     item.pop("trigger", None)
                     fields["cleared_trigger"] = True
+            elif item.get("bucket") == "suggestion":
+                fields["auto_start"] = False
             transition(item, DECISIONS[a.decision], by, **fields)
             return {**ident(item), "status": item["status"]}
 
@@ -2834,6 +2868,8 @@ class WorkItems:
                 item.update(status="intake", auto_start=False)
                 for key in ("revisit_at", "decided_at", "duplicate_of", "waiting_on", "rule_match", "reason_code"):
                     item.pop(key, None)
+            if item.get("bucket") == "suggestion":
+                item["auto_start"] = False
             item["history"].append(entry)
             return {**ident(item), "status": item["status"], "edited": changed,
                     **({"repro_retry": True} if retry else {})}
@@ -2932,6 +2968,11 @@ class WorkItems:
             raise WorkItemError("complete needs a non-empty --result", "usage")
 
         def fn(item):
+            if (item.get("bucket") or DEFAULT_BUCKET) == "suggestion":
+                raise WorkItemError(
+                    f"{label(ident(item))} is in bucket 'suggestion'; accept it into 'work' before completing",
+                    "state",
+                )
             if item["status"] not in ("ready", "in_progress", "verifying"):
                 raise WorkItemError(f"{label(ident(item))} is {item['status']}; only ready/in_progress/verifying items can be completed",
                                     "state")
@@ -3154,6 +3195,11 @@ class WorkItems:
         item, _ = normalize(src_rec, fb.get("data") if fb else None)
         if item["status"] not in ("ready", "in_progress", "verifying"):
             raise WorkItemError(f"{label(ident(item))} is {item['status']}; only ready items can start", "state")
+        if (item.get("bucket") or DEFAULT_BUCKET) == "suggestion":
+            raise WorkItemError(
+                f"{label(ident(item))} is in bucket 'suggestion'; accept it into 'work' before starting",
+                "state",
+            )
         if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
             raise WorkItemError("a bug starts only with a reproduction on record", "gate")
         parent_ref = getattr(a, "parent", None)
@@ -3598,7 +3644,8 @@ class WorkItems:
         final, _ = self.load(item["_id"])
         return {**ident(final), "status": final["status"], "applied": applied}
 
-    def archive(self, ref: str, *, by: str, reason: str, now_dt: dt.datetime | None = None) -> dict:
+    def archive(self, ref: str, *, by: str, reason: str, now_dt: dt.datetime | None = None,
+                reason_code: str | None = None) -> dict:
         """Archive an open intake item into `archived` (reversible by newer recurrence)."""
         cleaned_reason = (reason or "").strip()
         if not cleaned_reason:
@@ -3610,7 +3657,8 @@ class WorkItems:
                     f"{label(ident(item))} is {item['status']}; only open items can be archived",
                     "state",
                 )
-            transition(item, "archived", by, archived_reason=cleaned_reason, reason=cleaned_reason)
+            transition(item, "archived", by, archived_reason=cleaned_reason, reason=cleaned_reason,
+                       **({"reason_code": reason_code} if reason_code else {}))
             if now_dt is not None:
                 ts_override = now_dt.astimezone().isoformat(timespec="seconds")
                 item["archived_at"] = ts_override
@@ -3622,16 +3670,18 @@ class WorkItems:
                 "bucket": item.get("bucket"),
                 "archived_at": item["archived_at"],
                 "archived_reason": cleaned_reason,
+                **({"reason_code": reason_code} if reason_code else {}),
             }
 
         return self.mutate(ref, fn)
 
-    def archive_stale(self, *, bucket: str = "telemetry", days: int = 30, by: str = "reconcile",
+    def archive_stale(self, *, bucket: str = "telemetry", days: int | float = 30, by: str = "reconcile",
                       dry_run: bool = False, include_work: bool = False, confirm: bool = False,
                       now_dt: dt.datetime | None = None) -> dict:
-        """Archive idle `intake` items older than `days`. Never archives `work` without include_work+confirm."""
-        if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
-            raise WorkItemError("--days must be a positive integer", "usage")
+        """Archive idle `telemetry` or open `suggestion` items older than `days`. Never archives `work` without include_work+confirm."""
+        if (isinstance(days, bool) or not isinstance(days, (int, float))
+                or not math.isfinite(days) or days < 0):
+            raise WorkItemError("--days must be a finite non-negative number", "usage")
         if bucket not in (*BUCKETS, "all"):
             raise WorkItemError(f"unknown bucket {bucket!r}; expected: {', '.join(BUCKETS)}, all", "usage")
         touches_work = bucket in ("work", "all") or include_work
@@ -3641,23 +3691,34 @@ class WorkItems:
                 "confirm_required",
             )
         cur = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
-        cutoff = cur - dt.timedelta(days=days)
+        try:
+            cutoff = cur - dt.timedelta(days=days)
+        except OverflowError as exc:
+            raise WorkItemError("--days is out of range", "usage") from exc
         candidates: list[dict] = []
         for item in self.all():
-            if item["status"] != "intake":
-                continue
             ib = item.get("bucket") or DEFAULT_BUCKET
             if bucket != "all" and ib != bucket:
                 continue
             if ib == "work" and not (include_work and confirm):
                 continue
+            allowed_states = ("intake", "needs_info", "deferred") if ib == "suggestion" else ("intake",)
+            if item["status"] not in allowed_states:
+                continue
+            if ib == "suggestion" and item["status"] in ("deferred", "needs_info") and item.get("revisit_at"):
+                rev_dt = _parse_iso_dt(item.get("revisit_at"))
+                if rev_dt is not None and rev_dt > cur:
+                    continue
             last_dt = _last_activity_dt(item)
             if last_dt is not None and last_dt <= cutoff:
                 candidates.append(item)
 
+        days_label = int(days) if isinstance(days, float) and days.is_integer() else days
         archived: list[dict] = []
         for item in sorted(candidates, key=sort_key):
-            reason = f"idle {item.get('bucket') or DEFAULT_BUCKET} item for >{days}d"
+            ib = item.get("bucket") or DEFAULT_BUCKET
+            reason = f"idle {ib} item for >{days_label}d"
+            rc = STALE_SUGGESTION if ib == "suggestion" else None
             if dry_run:
                 archived.append({
                     **ident(item),
@@ -3665,9 +3726,10 @@ class WorkItems:
                     "title": item.get("title"),
                     "ref": item.get("ref"),
                     "updated_at": item.get("updated_at"),
+                    **({"reason_code": rc} if rc else {}),
                 })
             else:
-                archived.append(self.archive(item["_id"], by=by, reason=reason, now_dt=now_dt))
+                archived.append(self.archive(item["_id"], by=by, reason=reason, now_dt=now_dt, reason_code=rc))
         return {
             "dry_run": dry_run,
             "bucket": bucket,
@@ -3880,7 +3942,7 @@ class WorkItems:
                     summary=cand.get("summary") or "",
                     requester=cand.get("requester"),
                     assignee=cand.get("assignee"),
-                    type=cand.get("type") or cand.get("kind") or DEFAULT_TYPE,
+                    type=cand.get("type") or cand.get("kind") or (None if cand.get("bucket") == "suggestion" else DEFAULT_TYPE),
                     kind=None,
                     parent=cand.get("parent"),
                     visibility=cand.get("visibility"),

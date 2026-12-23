@@ -95,7 +95,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 | `data <command> …` | runs `loome data <command> …` with its own envelope and exit codes |
 | `tasks <work_item>` | the work item's children (records whose `parent` is it) |
 | `decisions <work_item> [--path repo:path …]` | review: the decisions binding the work item and the changed paths, with superseded, revised, undecided and conflicting ones flagged ([stages.md](docs/stages.md), DV-11) |
-| `work-item add/list/next/show/decide/edit/repro/start/complete/attach-report/archive/archive-stale/callback-add/link/unlink/apply-rules …` | the unified work-item queue (12 states, `work` vs `telemetry` buckets, curated `--view`s; raw provenance stored on private `feedback` `FB-` sidecars); see [docs/intake.md](docs/intake.md) |
+| `work-item add/list/next/show/decide/edit/repro/start/complete/attach-report/archive/archive-stale/callback-add/link/unlink/apply-rules …` | the unified work-item queue (12 states, `work` vs `telemetry` vs `suggestion` buckets, curated `--view`s; raw provenance stored on private `feedback` `FB-` sidecars); see [docs/intake.md](docs/intake.md) |
 | `inputs add/q/promote/prune …` | Tier-1 machine-local private input ledger (`<state-root>/inputs/<yyyy-mm>.jsonl`, 90d TTL, mode 0600) |
 | `callbacks list/emit …` | declarative post-lifecycle callbacks (`notify` -> handoff draft, internal `loop` / `unblock` hooks) |
 | `hitl route --type …` | channel-agnostic HITL routing (who to contact, where, fallback chain, quiet hours & cooldowns) |
@@ -112,7 +112,7 @@ stdout is one JSON envelope, as for `loome data`: `{"schema": 1, "ok": true, "da
 
 | Record | Kind | Key fields |
 | --- | --- | --- |
-| work item | `work_item` (`WI-`, `private` or `shared`) | `type` (`epic\|feature\|bug\|improvement\|chore\|task`), `status` (12 unified states: `intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`), `visibility`, `bucket` (`work\|telemetry`), `parent`, `phase`, `priority`, `repos`, `acceptance`, `external_refs` |
+| work item | `work_item` (`WI-`, `private` or `shared`) | `type` (`epic\|feature\|bug\|improvement\|chore\|task`), `status` (12 unified states: `intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived`), `visibility`, `bucket` (`work\|telemetry\|suggestion`), `parent`, `phase`, `priority`, `repos`, `acceptance`, `external_refs` |
 | feedback sidecar | `feedback` (`FB-`, always private) | `title`, `channel_origin`, `reports`, `prep`, `callbacks`, `rule_match`, `repro_attempt`, `requester`, `raw_text`, `source` |
 | decision | `decision` (`D-`, shared) | `status`, `type`, `scope`, `repos`, `question`, `recommendation`, `decision`, `decided_by`, `user_words`; linked `applies_to` |
 

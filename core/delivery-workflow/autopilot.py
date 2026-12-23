@@ -835,6 +835,26 @@ def _expire_notices(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None:
     out["expired_notices"] = res["closed"]
 
 
+def _archive_stale_suggestions(
+    cfg: dict,
+    now: dt.datetime,
+    out: dict,
+    intake_archive_stale: Callable[..., dict | None] | None,
+) -> None:
+    """Zero-token TTL sweep archiving open `suggestion`-bucket work items older than `suggestion_archive_ttl_days`."""
+    if intake_archive_stale is None:
+        return
+    ttl = cfg.get("suggestion_archive_ttl_days", autopilot_config.DEFAULTS["suggestion_archive_ttl_days"])
+    if ttl is None:
+        return
+    res = intake_archive_stale(bucket="suggestion", days=ttl, by="autopilot", now_dt=now)
+    if not isinstance(res, dict):
+        res = {}
+    archived = list(res.get("archived") or [])
+    count = int(res.get("count") if res.get("count") is not None else len(archived))
+    out["archived_suggestions"] = {"days": ttl, "count": count, "archived": archived}
+
+
 def _answer_prompt(a: dict) -> str:
     text = (a.get("answer_text") or a.get("answer") or "").strip()
     if (a.get("origin") or {}).get("mode") == "deferred_tool":  # the run needs the question it asked
@@ -4436,7 +4456,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_prep_pending: Callable[[], list[dict]] | None = None,
          intake_prep_record: Callable[[str, dict], Any] | None = None,
          repo_branches: Callable[[str, dict | None], list[str]] | None = None,
-         intake_auto_dedup: Callable[..., Any] | None = None) -> dict:
+         intake_auto_dedup: Callable[..., Any] | None = None,
+         intake_archive_stale: Callable[..., dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -4452,7 +4473,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
-                     intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup)
+                     intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup,
+                     intake_archive_stale)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -4673,12 +4695,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
           intake_collect=None, project_root=None,
           intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
-          intake_auto_dedup=None) -> dict:
+          intake_auto_dedup=None, intake_archive_stale=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
-        "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
+        "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "worktree_gc": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -4703,7 +4725,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         cfg = autopilot_config.load(sr)
     except autopilot_config.AutopilotConfigError as exc:
         out["warnings"].append(str(exc))
-        cfg = {**autopilot_config.DEFAULTS, "enabled": False}
+        cfg = {**autopilot_config.DEFAULTS, "enabled": False, "suggestion_archive_ttl_days": None}
     out["enabled"] = bool(cfg.get("enabled"))
     store = items = None
     if out["enabled"]:
@@ -4729,6 +4751,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
             _phase(out, sr, "auto_dedup", _auto_dedup, sr, items, out, intake_auto_dedup)
+            _phase(out, sr, "archive_stale_suggestions", _archive_stale_suggestions, cfg, now, out, intake_archive_stale)
         adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))

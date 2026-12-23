@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "outlet_settings": {},
     "notify_policy": None,
     "hitl_notice_ttl_days": 7,
+    "suggestion_archive_ttl_days": 30,
     "intake_collect_enabled": True,
     "intake_collect_interval_seconds": 600,
     "prep_max_concurrent": 2,
@@ -160,12 +161,16 @@ def load(state_root: Path | str) -> dict[str, Any]:
     if "notify_policy" in data and data["notify_policy"] is not None and not isinstance(
             data["notify_policy"], (str, dict, list)):
         raise AutopilotConfigError(f"autopilot config {path}: 'notify_policy' has an unsupported type")
-    if "hitl_notice_ttl_days" in data and data["hitl_notice_ttl_days"] is not None:
-        ttl = data["hitl_notice_ttl_days"]
-        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl < 0:
-            raise AutopilotConfigError(
-                f"autopilot config {path}: 'hitl_notice_ttl_days' must be a finite non-negative number or null"
-            )
+    for ttl_key in ("hitl_notice_ttl_days", "suggestion_archive_ttl_days"):
+        if ttl_key in data and data[ttl_key] is not None:
+            ttl = data[ttl_key]
+            if (isinstance(ttl, bool) or not isinstance(ttl, (int, float))
+                    or not math.isfinite(ttl) or ttl < 0
+                    or (ttl_key == "suggestion_archive_ttl_days" and ttl > 36500)):
+                bound = " in [0, 36500]" if ttl_key == "suggestion_archive_ttl_days" else ""
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: {ttl_key!r} must be a finite non-negative number{bound} or null"
+                )
     if "intake_collect_interval_seconds" in data and data["intake_collect_interval_seconds"] is not None:
         interval = data["intake_collect_interval_seconds"]
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval < 0:

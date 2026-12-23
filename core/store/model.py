@@ -49,7 +49,7 @@ WORK_STATES = WORK_ITEM_STATES
 PROMOTED_WORK_ITEM_STATES = frozenset(("ready", "in_progress", "verifying", "released", "done"))
 WORK_ITEM_VISIBILITIES = ("private", "shared")
 PRIVATE_DEFAULT_WORK_ITEM_STATES = frozenset(("intake", "needs_info", "deferred", "declined", "duplicate"))
-WORK_ITEM_BUCKETS = ("work", "telemetry")
+WORK_ITEM_BUCKETS = ("work", "telemetry", "suggestion")
 # Private channel/raw provenance fields belong on a linked private `feedback` record (FB-)
 # and are rejected on any `work_item` whose visibility is `"shared"`.
 PRIVATE_ONLY_WORK_ITEM_FIELDS = (
@@ -386,7 +386,7 @@ def validate(
         if vis is None:
             has_private_fields = any(pkey in out for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS)
             if (out["status"] in PRIVATE_DEFAULT_WORK_ITEM_STATES
-                    or out.get("bucket") == "telemetry"
+                    or out.get("bucket") in ("telemetry", "suggestion")
                     or has_private_fields):
                 out["visibility"] = "private"
             else:

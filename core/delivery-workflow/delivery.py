@@ -143,7 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"),
                    help="queue bucket (default: work unless --view or --source telemetry)")
     s.add_argument("--view", choices=work_items.VIEWS,
-                   help="curated view: triage, ready, waiting, snoozed, future, telemetry, archived, prep, decide")
+                   help="curated view: triage, ready, waiting, snoozed, future, telemetry, suggestions, archived, prep, decide")
     s.add_argument("--include-future", action="store_true",
                    help="include deferred, waiting, conditional (trigger/revisit_at/blocked_by) and pre-release gated items in the default list")
     s.add_argument("--source", action="append", help="only items from this source (repeatable)")
@@ -248,7 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--by", required=True)
     s.add_argument("--reason", required=True)
 
-    s = _wi_sub("archive-stale", help="archive idle intake-status items (telemetry by default; work requires --include-work --confirm)")
+    s = _wi_sub("archive-stale", help="archive idle telemetry or suggestion items (work requires --include-work --confirm)")
     s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"), default="telemetry")
     s.add_argument("--days", type=int, default=30)
     s.add_argument("--by", default="reconcile")
@@ -2908,6 +2908,27 @@ def autopilot_hooks(a) -> dict:
                 pass
         return res
 
+    def archive_stale_items(*, bucket: str = "suggestion", days: int | float = 30,
+                            by: str = "autopilot", now_dt: dt.datetime | None = None) -> dict:
+        try:
+            p = project()
+        except cfg.ConfigError:
+            return {"dry_run": False, "bucket": bucket, "days": days, "count": 0, "archived": []}
+        try:
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001
+            pass
+        with _deadline(60, "work-item archive-stale"):
+            res = p["q"].archive_stale(bucket=bucket, days=days, by=by, now_dt=now_dt)
+        if res.get("archived"):
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
     try:
         _collect_project = cfg.load(a.config).project
     except Exception:  # noqa: BLE001
@@ -2920,7 +2941,8 @@ def autopilot_hooks(a) -> dict:
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
             "intake_auto_dedup": auto_dedup, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
-            "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}
+            "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake,
+            "intake_archive_stale": archive_stale_items}
 
 
 def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
