@@ -399,12 +399,73 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertEqual(retry_race.state, "released")
         self.assertEqual(store.get_run("disp-race-retry")["start_args"]["autopilot"]["custody"], "released")
 
-        # 3e. Broken *.msg symlink in inbox is skipped cleanly without dropping valid queued messages.
-        wake.write_inbox_message(self.sr, "disp-broken-sym", "valid first")
+        # 3e. Broken *.msg symlink in inbox is skipped cleanly without dropping valid queued messages,
+        # and a symlinked *.msg does not trigger duplicate=True in write_inbox_message.
+        _p_valid, key_valid, dup_first = wake.write_inbox_message(self.sr, "disp-broken-sym", "valid first")
+        self.assertFalse(dup_first)
         inbox_d = wake.inbox_dir(self.sr, "disp-broken-sym")
         (inbox_d / "broken.msg").symlink_to(self.tmp / "does-not-exist.msg")
         msgs_q = wake.queued_inbox_messages(self.sr, "disp-broken-sym")
         self.assertEqual([t for _p, t in msgs_q], ["valid first"])
+
+        (inbox_d / f"{key_valid}-sym.msg").symlink_to(self.tmp / "does-not-exist.msg")
+        _p_dup_check, _k2, dup_after_sym = wake.write_inbox_message(self.sr, "disp-sym-dedup", "unique msg")
+        self.assertFalse(dup_after_sym)
+        sym_dedup_d = wake.inbox_dir(self.sr, "disp-sym-dedup")
+        for existing in list(sym_dedup_d.glob("*.msg")):
+            existing.unlink()
+        key_u = _k2
+        (sym_dedup_d / f"{key_u}-fake.msg").symlink_to(self.tmp / "target-missing.msg")
+        _p_real, _k3, dup_with_only_sym = wake.write_inbox_message(self.sr, "disp-sym-dedup", "unique msg")
+        self.assertFalse(dup_with_only_sym)
+
+        # 3f. read_worker decodes non-UTF-8 bytes with errors="replace" instead of raising.
+        bad_log = self.tmp / "nonutf8.log"
+        bad_log.write_bytes(b'{"text": "ok"}\n\xff\xfe invalid utf8\n')
+        store.create_run("disp-badlog", kind="background", status="done", start_args={"log_path": str(bad_log)})
+        read_bad = exec_live.read_worker("disp-badlog")
+        self.assertEqual(len(read_bad["entries"]), 2)
+        self.assertIn("\ufffd", read_bad["text"])
+
+        # 3g. start_worker race: concurrent stop_worker or abandon_worker mid-launch terminates spawned child and raises invalid_state.
+        spawned_stop: list[subprocess.Popen] = []
+
+        def _launch_then_stop(spec: WorkerSpec, did: str) -> int:
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+            spawned_stop.append(p)
+            self.addCleanup(lambda proc=p: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+            race_exec_stop.stop_worker(did)
+            return p.pid
+
+        race_exec_stop = LocalOrchestrationExecutor(
+            state_root=self.sr, adapters_root=self.empty_adapters, launcher=_launch_then_stop,
+        )
+        with self.assertRaises(OrchestrationError) as race_stop_err:
+            race_exec_stop.start_worker(WorkerSpec(prompt="race stop"))
+        self.assertEqual(race_stop_err.exception.code, "invalid_state")
+        self.assertEqual(len(spawned_stop), 1)
+        self.assertIsNotNone(spawned_stop[0].poll())
+
+        spawned_ab: list[subprocess.Popen] = []
+        captured_ab_id: list[str] = []
+
+        def _launch_then_abandon(spec: WorkerSpec, did: str) -> int:
+            captured_ab_id.append(did)
+            p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+            spawned_ab.append(p)
+            self.addCleanup(lambda proc=p: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+            race_exec_ab.abandon_worker(did)
+            return p.pid
+
+        race_exec_ab = LocalOrchestrationExecutor(
+            state_root=self.sr, adapters_root=self.empty_adapters, launcher=_launch_then_abandon,
+        )
+        with self.assertRaises(OrchestrationError) as race_ab_err:
+            race_exec_ab.start_worker(WorkerSpec(prompt="race abandon"))
+        self.assertEqual(race_ab_err.exception.code, "invalid_state")
+        self.assertEqual(len(spawned_ab), 1)
+        self.assertIsNotNone(spawned_ab[0].poll())
+        self.assertEqual(store.get_run(captured_ab_id[0])["start_args"]["autopilot"]["custody"], "abandoned")
 
         # 4. release_worker fences before git checks and refuses multi-repo dirty worktrees / unpushed commits.
         wt1 = self.tmp / "multi-r1"
@@ -828,6 +889,25 @@ class PluginProviderResolverTests(unittest.TestCase):
         with self.assertRaises(OrchestrationError) as non_orch_err2:
             resolve_executor(preloaded_runner, plugin_layers=runner_layers)
         self.assertEqual(non_orch_err2.exception.code, "orchestration_invalid_provider")
+
+        # When both plugins_resolution (with fake-a provider) and plugin_layers are passed, explicit
+        # selection in plugin_layers overrides plugins_resolution.providers["orchestration"].
+        loaded_a = plugins.load([("test", plugin_root)], [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["fake-a"], "providers": {"orchestration": "fake-a"}})])
+        self.assertIsInstance(
+            resolve_executor(
+                loaded_a,
+                plugin_layers=[plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "local"}})],
+                state_root=self.sr,
+            ),
+            LocalOrchestrationExecutor,
+        )
+        with self.assertRaises(OrchestrationError) as override_err:
+            resolve_executor(
+                loaded_a,
+                plugin_layers=[plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "fake-c"}})],
+                state_root=self.sr,
+            )
+        self.assertEqual(override_err.exception.code, "orchestration_plugin_not_found")
 
     def test_resolve_real_orca_plugin_via_plugin_loader(self):
         res = plugins.load(

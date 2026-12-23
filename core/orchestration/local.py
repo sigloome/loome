@@ -578,6 +578,7 @@ class LocalOrchestrationExecutor:
             ) from exc
 
         pid: int | None = None
+        launcher_pid: int | None = None
         extra_fields: dict[str, Any] = {}
         if isinstance(launched, int) and not isinstance(launched, bool) and launched > 0:
             pid = launched
@@ -585,16 +586,61 @@ class LocalOrchestrationExecutor:
             raw_pid = launched.get("pid")
             if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0:
                 pid = raw_pid
+            raw_lpid = launched.get("launcher_pid")
+            if isinstance(raw_lpid, int) and not isinstance(raw_lpid, bool) and raw_lpid > 0:
+                launcher_pid = raw_lpid
             if isinstance(launched.get("session_id"), str) and launched["session_id"]:
                 extra_fields["session_id"] = launched["session_id"]
         if pid is not None:
             extra_fields["pid"] = pid
             extra_fields["pid_started_at"] = liveness.process_started_at(pid)
             extra_fields["boot_time"] = liveness.boot_time(self.reader)
+        wrote = True
         if extra_fields:
-            store.set_guarded(dispatch_id, nonce, **extra_fields)
+            wrote = store.set_guarded(dispatch_id, nonce, **extra_fields)
 
         final_row = store.get_run(dispatch_id) or {}
+        final_ap = ((final_row.get("start_args") or {}).get("autopilot") or {})
+        if not wrote or final_row.get("status") != "running" or final_ap.get("nonce") != nonce:
+            spawned_states: dict[tuple[int, Any], str] = {}
+            if pid is not None:
+                spawned_states[(pid, extra_fields.get("pid_started_at"))] = liveness.process_identity(
+                    pid, extra_fields.get("pid_started_at")
+                )
+            if launcher_pid is not None and launcher_pid != os.getpid():
+                l_started = liveness.process_started_at(launcher_pid)
+                spawned_states[(launcher_pid, l_started)] = liveness.process_identity(launcher_pid, l_started)
+            all_exited = True
+            if spawned_states:
+                _sig, _kill, _lsig, _lkill, all_exited = liveness.stop_verified_processes(
+                    store, dispatch_id, spawned_states, self.stop_grace
+                )
+            if not all_exited or any(st == "unknown" for st in spawned_states.values()):
+                cur = store.get_run(dispatch_id) or final_row
+                cur_sa = dict(cur.get("start_args") or {})
+                cur_ap = dict(cur_sa.get("autopilot") or {})
+                if cur.get("status") == "manual" and cur_ap.get("custody") not in ("abandoned", "releasing", "released"):
+                    cur_ap["custody"] = "stop_unknown"
+                    cur_sa["autopilot"] = cur_ap
+                    live_fields: dict[str, Any] = {}
+                    if pid is not None and not cur.get("pid"):
+                        live_fields["pid"] = pid
+                        live_fields["pid_started_at"] = extra_fields.get("pid_started_at")
+                        live_fields["boot_time"] = extra_fields.get("boot_time")
+                    store.set_fields_if_custody_not(
+                        dispatch_id,
+                        "manual",
+                        ("abandoned", "releasing", "released"),
+                        error_code="stop_unknown",
+                        error_detail="spawned process remained live or unverifiable after concurrent state change",
+                        start_args=cur_sa,
+                        **live_fields,
+                    )
+            raise OrchestrationError(
+                f"{dispatch_id} changed state before launch finished",
+                code="invalid_state",
+                dispatch_id=dispatch_id,
+            )
         return WorkerHandle(
             dispatch_id=dispatch_id,
             run_id=run_id,
@@ -624,7 +670,7 @@ class LocalOrchestrationExecutor:
             p = Path(tpath)
             if p.is_file() and not p.is_symlink():
                 try:
-                    for line in p.read_text(encoding="utf-8").splitlines():
+                    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
                         if not line.strip():
                             continue
                         try:

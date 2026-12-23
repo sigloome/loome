@@ -268,6 +268,9 @@ def resolve_executor(
 
     providers = (getattr(res, "providers", {}) or {}).get("orchestration") or []
     plugin_map = getattr(res, "plugins", {}) or {}
+    if selected_id is not None and providers:
+        matching = [item for item in providers if isinstance(item[0], str) and item[0].strip() == selected_id]
+        providers = matching if matching else []
 
     if not providers:
         prob_id = _extract_selected_from_problems(problems)

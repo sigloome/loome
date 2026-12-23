@@ -349,7 +349,10 @@ def write_inbox_message(
             pass
     key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     if deduplicate:
-        waiting = [p for p in d.glob(f"{key}-*.msg") if str(p) not in adopted]
+        waiting = [
+            p for p in d.glob(f"{key}-*.msg")
+            if not p.is_symlink() and p.is_file() and str(p) not in adopted
+        ]
         if waiting:
             return waiting[0], key, True
     ts_ns = timestamp_ns if timestamp_ns is not None else time.time_ns()
