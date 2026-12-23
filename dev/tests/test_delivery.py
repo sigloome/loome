@@ -2475,5 +2475,147 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         self.assertEqual(reproed["rule"], "trusted-bug-p0")
 
 
+class CanonicalTrackerUrlAndStructuralDedupTests(unittest.TestCase):
+    @staticmethod
+    def _intake_mod():
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import intake as intake_mod  # noqa: PLC0415
+        return intake_mod
+
+    def test_canonical_tracker_url_host_agnostic_shapes_and_negatives(self):
+        intake_mod = self._intake_mod()
+        canon = intake_mod.canonical_tracker_url
+
+        positive_cases = [
+            (
+                "https://tracker.example.com/12345/prong/stories/view/67890/",
+                "https://tracker.example.com/12345/prong/stories/view/67890",
+            ),
+            (
+                "https://tracker.example.com/12345/prong/tasks/view/11223#comment",
+                "https://tracker.example.com/12345/prong/tasks/view/11223",
+            ),
+            (
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+            ),
+            (
+                "https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=500&from=share",
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+            ),
+            (
+                "https://tracker.example.com/proj/bug_detail?foo=1&bug_id=9876#top",
+                "https://tracker.example.com/proj/bug_detail?bug_id=9876",
+            ),
+            (
+                "https://tracker.example.com/proj/bug_detail/index?id=4321&tab=history",
+                "https://tracker.example.com/proj/bug_detail/index?id=4321",
+            ),
+            (
+                "https://tracker.example.com/issues/777/",
+                "https://tracker.example.com/issues/777",
+            ),
+            (
+                "https://tracker.example.com/organizations/acme/issues/888?query=all",
+                "https://tracker.example.com/organizations/acme/issues/888",
+            ),
+            (
+                "https://code.example.com/org/repo/issues/42/",
+                "https://code.example.com/org/repo/issues/42",
+            ),
+            (
+                "https://code.example.com/org/repo/pull/42#discussion",
+                "https://code.example.com/org/repo/pull/42",
+            ),
+            (
+                "https://code.example.com/group/sub/-/issues/19/",
+                "https://code.example.com/group/sub/-/issues/19",
+            ),
+            (
+                "https://code.example.com/group/sub/-/work_items/20",
+                "https://code.example.com/group/sub/-/work_items/20",
+            ),
+            (
+                "https://code.example.com/group/sub/-/merge_requests/21",
+                "https://code.example.com/group/sub/-/merge_requests/21",
+            ),
+        ]
+        for raw, expected in positive_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(canon(raw), expected)
+
+        negative_cases = [
+            None,
+            "",
+            "ftp://tracker.example.com/issues/1",
+            "https://tracker.example.com/12345/bugtrace/bugs/view",
+            "https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=abc",
+            "https://tracker.example.com/proj/bug_detail",
+            "https://tracker.example.com/proj/bug_detail?bug_id=not-a-num",
+            "https://tracker.example.com/proj/bug_detail?id=abc",
+            "https://code.example.com/org/-/pull/42",
+            "https://docs.example.com/guide/issues/123",
+            "https://code.example.com/org/repo/-/blob/main/README.md",
+            "https://code.example.com/org/repo/issues",
+            "https://www.figma.com/design/abc123/Mall-UI",
+        ]
+        for raw in negative_cases:
+            with self.subTest(raw=raw):
+                self.assertIsNone(canon(raw))
+
+    def test_find_structural_duplicate_generic_hosts(self):
+        intake_mod = self._intake_mod()
+        find_dup = intake_mod.find_structural_duplicate
+
+        canon_item = {
+            "_id": "id-1",
+            "_alias": "IN-001",
+            "status": "accepted",
+            "bucket": "work",
+            "received_at": "2026-12-01T09:00:00Z",
+            "links": ["https://tracker.example.com/12345/bugtrace/bugs/view/500"],
+            "ref": "ref-1",
+        }
+        incoming_qs = {
+            "_id": "id-2",
+            "_alias": "IN-002",
+            "status": "new",
+            "bucket": "work",
+            "received_at": "2026-12-01T10:00:00Z",
+            "summary": "Duplicate of https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=500.",
+        }
+        hit = find_dup(incoming_qs, [canon_item])
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["target"]["_id"], "id-1")
+        self.assertEqual(hit["matched"], "https://tracker.example.com/12345/bugtrace/bugs/view/500")
+
+        non_entity_a = {
+            "_id": "id-3",
+            "_alias": "IN-003",
+            "status": "accepted",
+            "bucket": "work",
+            "received_at": "2026-12-01T09:00:00Z",
+            "links": [
+                "https://docs.example.com/guide/issues/123",
+                "https://code.example.com/org/-/pull/42",
+                "https://tracker.example.com/proj/bug_detail?bug_id=abc",
+            ],
+        }
+        non_entity_b = {
+            "_id": "id-4",
+            "_alias": "IN-004",
+            "status": "new",
+            "bucket": "work",
+            "received_at": "2026-12-01T10:00:00Z",
+            "links": [
+                "https://docs.example.com/guide/issues/123",
+                "https://code.example.com/org/-/pull/42",
+                "https://tracker.example.com/proj/bug_detail?bug_id=abc",
+            ],
+        }
+        self.assertIsNone(find_dup(non_entity_b, [non_entity_a]))
+
+
 if __name__ == "__main__":
     unittest.main()
