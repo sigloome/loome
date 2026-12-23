@@ -22,7 +22,7 @@ DEFAULTS: dict[str, Any] = {
         "compressed_max_pct_of_ram": None,
         "swap_growth_gib": 1,
         "swap_window_min": 15,
-        "swap_used_max_gib": 6,
+        "swap_used_max_gib": 12,
         "load_max_per_core": 0.85,
         "boot_cooldown_sec": 240,
         "pause_on_pressure": "critical",

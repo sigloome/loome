@@ -122,7 +122,7 @@ Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status [--json
 | Free disk on the state root's volume | < max(10% of the volume, 30 GiB) |
 | Compressed memory | off (`null`; configurable as % of RAM) |
 | Swap growth | ≥ 1 GiB over 15 minutes |
-| Total swap used | ≥ 6 GiB (`swap_used_max_gib`; early sign at 75%; `null` disables) |
+| Total swap used | ≥ 12 GiB (`swap_used_max_gib`; early sign at 75%; `null` disables) |
 | 1-minute load average per core | ≥ 0.85 × CPU cores (`load_max_per_core`; `null` disables) |
 | Post-boot cooldown | uptime < 240s (`boot_cooldown_sec`; `null` or `0` disables) |
 | Memory pressure level | critical |

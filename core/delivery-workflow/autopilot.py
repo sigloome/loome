@@ -41,7 +41,6 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
-import inspect
 import json
 import os
 import re
@@ -1458,11 +1457,12 @@ def _rmtree_force(path: Path) -> None:
 
     def _on_error(func: Any, target: str, _exc: Any) -> None:
         try:
-            parent = os.path.dirname(target)
-            if parent and os.path.exists(parent) and not os.path.islink(parent):
-                pst = os.lstat(parent)
-                if (pst.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
-                    os.chmod(parent, stat.S_IMODE(pst.st_mode) | stat.S_IRWXU)
+            if os.path.abspath(target) != os.path.abspath(str(path)):
+                parent = os.path.dirname(target)
+                if parent and os.path.exists(parent) and not os.path.islink(parent):
+                    pst = os.lstat(parent)
+                    if (pst.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
+                        os.chmod(parent, stat.S_IMODE(pst.st_mode) | stat.S_IRWXU)
             if not os.path.islink(target):
                 st = os.lstat(target)
                 if stat.S_ISDIR(st.st_mode):
@@ -2703,23 +2703,22 @@ def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
             task_type = sa.get("task_type") or "implement"
     elif isinstance(repro_meta, dict):
         meta = repro_meta
-        task_type = sa.get("task_type") or "repro"
+        task_type = "repro"
     elif isinstance(prep_meta, dict):
         meta = prep_meta
-        task_type = sa.get("task_type") or "research"
+        task_type = "research"
     else:
         return True
     import quota_runs
     try:
         if not quota_runs._balancing_on(c.sched_cfg):
             return True
-        kwargs: dict[str, Any] = {"now": c.now}
-        if "impl_host" in inspect.signature(quota_runs.quota_pick).parameters:
-            kwargs["impl_host"] = sa.get("impl_host")
-        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, **kwargs)
+        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, now=c.now, impl_host=sa.get("impl_host"))
     except Exception:  # noqa: BLE001 - unexpected quota probe/config error fails open
         return True
     if pick.get("pool") is None:
+        if not (pick.get("rejected") or []):
+            return True
         c.out["skipped"].append({"item": meta.get("id"), "reason": "no_eligible_pool"})
         return False
     return True
