@@ -35,7 +35,7 @@ class StatusTests(LoomeTestCase):
         (person / "environments/local.json").write_text(json.dumps({"posture": {"permission_mode": "bypass"}}))
         self.ok(self.loome("restore", "--env", "local", "--person", str(person)))
         proc = self.ok(self.loome("status"))
-        self.assertIn("environment: local (person extensions: True; posture: permission_mode=bypass)",
+        self.assertIn("environment: local (person extensions: True; posture: permission_mode=bypass, sandbox=False)",
                       proc.stdout)
         self.assertIn(f"person layer: {person}", proc.stdout)
 
