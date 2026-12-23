@@ -67,7 +67,8 @@ import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
 import worktree_bind  # noqa: E402
 from core.handoff import hitl  # noqa: E402
-from core.workflow import admission, autopilot_config, liveness, slot_sizing, slots, wake  # noqa: E402
+from core.orchestration import resolve_backend_id  # noqa: E402
+from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, slots, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
@@ -615,19 +616,7 @@ def _directory_id(worktree: str | Path) -> list[int] | None:
 
 def _repo_entries(row: dict, ap: dict | None = None) -> list[dict]:
     """Normalized repo clone entries for single-repo (legacy or new) and multi-repo runs."""
-    ap = ap if ap is not None else _ap(_sa(row))
-    raw = ap.get("repos")
-    if isinstance(raw, list):
-        return [{**e, "branch": e.get("branch") or row.get("branch")} for e in raw if isinstance(e, dict)]
-    if ap.get("repo"):
-        return [{
-            "name": Path(ap["repo"]).name,
-            "repo": ap["repo"],
-            "clone": ap.get("clone") or row.get("worktree"),
-            "base": ap.get("base"),
-            "branch": row.get("branch"),
-        }]
-    return []
+    return worktree_state.repo_entries(row, ap if ap is not None else _ap(_sa(row)))
 
 
 def _is_plain_workspace(row: dict, ap: dict | None = None) -> bool:
@@ -775,17 +764,7 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
 
 def _liveness_state(row: dict) -> str:
     """Tri-state liveness ('live' | 'exited' | 'unverifiable') across agent and launcher processes."""
-    states: list[str] = []
-    if row.get("pid"):
-        states.append(liveness.check_process(row["pid"], row.get("pid_started_at")))
-    launcher = (_sa(row).get("autopilot") or {}).get("launcher") or {}
-    if launcher.get("pid"):
-        states.append(liveness.check_process(launcher["pid"], launcher.get("started_at")))
-    if "live" in states:
-        return "live"
-    if "unverifiable" in states:
-        return "unverifiable"
-    return "exited"
+    return liveness.row_liveness(row)
 
 
 def _alive(row: dict) -> bool:
@@ -983,24 +962,15 @@ def quota_runs_hold(sr: Path, sched_cfg: dict, row: dict, now: dt.datetime) -> s
 
 
 def _inbox(sr: Path, run_id: str) -> Path:
-    return ap_dir(sr) / "inbox" / hashlib.sha256(run_id.encode("utf-8")).hexdigest()[:20]
+    return wake.inbox_dir(sr, run_id)
 
 
 def _queued_messages(sr: Path, run_id: str) -> list[tuple[Path, str]]:
     """The message files waiting for `run_id`, oldest first (unreadable ones are skipped)."""
-    d = _inbox(sr, run_id)
-    out = []
     try:
-        names = sorted(d.glob("*.msg"), key=lambda p: (p.stat().st_mtime, p.name))
+        return wake.queued_inbox_messages(sr, run_id)
     except OSError:
         return []
-    for p in names:
-        try:
-            if p.is_file() and not p.is_symlink():
-                out.append((p, p.read_text(encoding="utf-8")))
-        except (OSError, UnicodeDecodeError):
-            continue
-    return out
 
 
 ANSWER_FILE = "answer-"  # inbox files with the owner's answers to a question; `run send` names its own
@@ -4470,13 +4440,20 @@ def _background_quota_cap(sr: Path, cfg: dict, sched_cfg: dict | None, now: dt.d
 def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now: dt.datetime,
                         reader: Any, intake_ready: Callable[[], list[dict]] | None = None,
                         resolve_repo: Callable[[str], Path | None] | None = None,
-                        quota_cap: int | None = None) -> None:
+                        quota_cap: int | None = None,
+                        readings: dict[str, Any] | None = None) -> None:
     """Once per tick: feed the admission result into the auto slot levels and measure running runs.
 
     Does nothing while every slot kind is a fixed integer: no sampling, no files."""
     if not slot_sizing.any_auto(cfg):
         return
-    readings = decision.readings if decision is not None else {}
+    if readings is None:
+        adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
+        readings = (
+            (decision.readings if decision is not None else {})
+            if adm_enabled
+            else admission.read_readings(sr, reader=reader)
+        )
     admitted = bool(decision is not None and decision.admit)
     boot = liveness.boot_time(reader)
     running = [{"run_id": r["run_id"], "kind": _slot_kind(r), "pid": r.get("pid"), "pid_started_at": r.get("pid_started_at")}
@@ -4697,10 +4674,11 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
             _phase(out, sr, "auto_dedup", _auto_dedup, sr, items, out, intake_auto_dedup)
+        adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
-            out["admission"] = {"admit": decision.admit, "reasons": decision.reasons}
+            out["admission"] = {"enabled": adm_enabled, "admit": decision.admit, "reasons": decision.reasons}
         if decision is not None and decision.admit and sched_cfg is None:
             try:
                 import quota_runs
@@ -4711,13 +4689,18 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             _phase(out, sr, "quota_refresh", _quota_refresh, sr, sched_cfg, now, out)
         quota_cap = (_phase(out, sr, "quota_cap", _background_quota_cap, sr, cfg, sched_cfg, now)
                      if decision is not None and decision.admit else None)
+        sizing_readings = (
+            (decision.readings if decision is not None else {})
+            if (adm_enabled or not slot_sizing.any_auto(cfg))
+            else (_phase(out, sr, "slot_readings", admission.read_readings, sr, reader) or {})
+        )
         _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader, intake_ready,
-               resolve_repo, quota_cap)
+               resolve_repo, quota_cap, sizing_readings)
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
                      intake_prep_pending, repo_branches)
-            c.readings = decision.readings
+            c.readings = sizing_readings
             c.quota_cap = quota_cap
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
@@ -4805,13 +4788,10 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
     if row["status"] in ("waiting", "interrupted", "ready", "manual", "done") and _head_code(row):
         raise AutopilotError(f"{run_id} cannot be resumed: its worktree is missing or off its branch "
                              f"({_head_code(row)})", "invalid")
-    key = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
     adopted = {str(p) for p in (ap.get("delivering") or [])} if row.get("pid") else set()
-    waiting = [p for p in _inbox(sr, run_id).glob(f"{key}-*.msg") if str(p) not in adopted]
-    duplicate = bool(waiting)  # a copy the launcher already adopted is delivered: this is a new message
-    msg_path = _inbox(sr, run_id) / f"{key}-{time.time_ns()}.msg"
-    if not duplicate:
-        _write_private(msg_path, text)
+    msg_path, key, duplicate = wake.write_inbox_message(
+        sr, run_id, text, deduplicate=True, adopted=adopted,
+    )
 
     def _rollback_msg() -> None:
         if not duplicate:
@@ -4994,92 +4974,25 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
 
 
 def _identity(pid: Any, started_at: Any) -> str:
-    """Whether `pid` is the recorded process: "gone" (no such process, or another process now owns
-    the pid), "ours" (the recorded start time matches) or "unknown" (it exists but there is no
-    recorded or readable start time to compare, so it must not be signalled or assumed dead)."""
-    state = liveness.check_process(int(pid) if pid else None, started_at)
-    if state == "exited":
-        return "gone"
-    if not started_at or state == "unverifiable":
-        return "unknown"
-    return "ours"
+    """Whether `pid` is the recorded process: 'gone', 'ours' or 'unknown'."""
+    return liveness.process_identity(pid, started_at)
 
 
 def _signal(pid: int, sig: int) -> bool:
-    """Signal the process group when `pid` leads its own session (an agent does, so its tool and MCP
-    children go too), else just the process. Never the caller's own group, and never a shell job's
-    group (a terminal job-control leader leads a group but not a session)."""
-    try:
-        if os.getpgid(pid) == pid == os.getsid(pid) and pid != os.getpgrp():
-            os.killpg(pid, sig)
-        else:
-            os.kill(pid, sig)
-        return True
-    except OSError:
-        return False
+    """Signal the process group when `pid` leads its own session, else just the process."""
+    return liveness.signal_process(pid, sig)
 
 
 def _recorded(row: dict) -> list[tuple[int, Any]]:
-    """The agent process recorded on the row. Until the launcher records it, `pid` is the launcher's
-    own (the tick's launcher record names it): that one is never signalled, because the launcher
-    ends the agent group itself once the row is no longer `running` (`quota_runs._on_pid_for`)."""
-    launcher = _ap(_sa(row)).get("launcher") or {}
-    pid = row.get("pid")
-    if not pid or (launcher.get("pid") and int(pid) == int(launcher["pid"])):
-        return []
-    return [(int(pid), row.get("pid_started_at"))]
+    """The agent process recorded on the row (excluding the launcher's own pid)."""
+    return liveness.recorded_agent_pids(row)
 
 
 def _wait_and_cleanup_launcher(store: RunStore, run_id: str, grace: float) -> tuple[list[int], list[int]]:
     """Wait briefly for a verified launcher process to exit after stop, terminating it if it lingers."""
-    import signal
-    fresh = store.get_run(run_id) or {}
-    launcher = _ap(_sa(fresh)).get("launcher") or {}
-    l_pid = launcher.get("pid")
-    l_started = launcher.get("started_at")
-    if not l_pid or int(l_pid) == os.getpid():
-        return [], []
-    pid_int = int(l_pid)
-    if _identity(pid_int, l_started) != "ours":
-        return [], []
-    wait_grace = min(max(grace, 0.0), 2.0)
-    deadline = time.monotonic() + wait_grace
-    while time.monotonic() < deadline:
-        if _identity(pid_int, l_started) != "ours":
-            return [], []
-        time.sleep(0.02)
-    signalled: list[int] = []
-    killed: list[int] = []
-    if _identity(pid_int, l_started) == "ours" and _signal(pid_int, signal.SIGTERM):
-        signalled.append(pid_int)
-        kill_deadline = time.monotonic() + min(max(grace, 0.0), 1.0)
-        while time.monotonic() < kill_deadline:
-            if _identity(pid_int, l_started) != "ours":
-                return signalled, killed
-            time.sleep(0.02)
-        latest = store.get_run(run_id) or {}
-        agent_pid = latest.get("pid")
-        has_distinct_agent_pid = bool(agent_pid and int(agent_pid) != pid_int)
-        # Do not SIGKILL a launcher while `row.get("pid")` is still absent/unrecorded so its SIGTERM
-        # handler can finish killing and reaping any just-spawned agent child group.
-        if not has_distinct_agent_pid:
-            term_deadline = time.monotonic() + min(max(grace, 0.0), 2.0)
-            while time.monotonic() < term_deadline:
-                if _identity(pid_int, l_started) != "ours":
-                    return signalled, killed
-                latest = store.get_run(run_id) or {}
-                agent_pid = latest.get("pid")
-                if agent_pid and int(agent_pid) != pid_int:
-                    has_distinct_agent_pid = True
-                    break
-                time.sleep(0.02)
-        if has_distinct_agent_pid and _identity(pid_int, l_started) == "ours" and _signal(pid_int, signal.SIGKILL):
-            killed.append(pid_int)
-            # Wait briefly so waitpid/kernel cleanup completes before returning to an immediate `release`.
-            reap_deadline = time.monotonic() + 0.5
-            while time.monotonic() < reap_deadline and _identity(pid_int, l_started) == "ours":
-                time.sleep(0.02)
-    return signalled, killed
+    return liveness.wait_and_cleanup_launcher(
+        store, run_id, grace, identity_fn=_identity, signal_fn=_signal
+    )
 
 
 def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
@@ -5095,7 +5008,6 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
     immediate `run release` succeeds without a race. SIGKILL follows after `grace` seconds for any
     process still ours. A run that is not running is a no-op.
     """
-    import signal
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
     if row["status"] != "running":
@@ -5118,33 +5030,9 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
                             wait_reason=None, resume_after=None, start_args=sa):
         return {"run_id": run_id, "stopped": False, "status": (store.get_run(run_id) or {}).get("status"),
                 "message": f"{run_id} changed state while stopping; look again"}
-    ours_set = {(p, t) for (p, t), st in states.items() if st == "ours"}
-    signalled: list[int] = []
-    for p, _t in sorted(ours_set):
-        if _signal(p, signal.SIGTERM):
-            signalled.append(p)
-    deadline = time.monotonic() + grace
-    while True:
-        fresh = store.get_run(run_id) or {}
-        for p, t in _recorded(fresh):  # an agent pid the launcher recorded while we were stopping
-            if (p, t) not in ours_set and _identity(p, t) == "ours":
-                ours_set.add((p, t))
-                if _signal(p, signal.SIGTERM):
-                    signalled.append(p)
-        if time.monotonic() >= deadline or not any(_identity(p, t) == "ours" for p, t in ours_set):
-            break
-        time.sleep(0.1)
-    killed = []
-    for p, t in sorted(ours_set):
-        if _identity(p, t) == "ours" and _signal(p, signal.SIGKILL):
-            killed.append(p)
-    launcher_signalled, launcher_killed = _wait_and_cleanup_launcher(store, run_id, grace)
-    fresh = store.get_run(run_id) or {}
-    for p, t in _recorded(fresh):
-        if (p, t) not in ours_set and _identity(p, t) == "ours":
-            ours_set.add((p, t))
-            if _signal(p, signal.SIGKILL):
-                killed.append(p)
+    signalled, killed, launcher_signalled, launcher_killed, _all_exited = liveness.stop_verified_processes(
+        store, run_id, states, grace, identity_fn=_identity, signal_fn=_signal
+    )
     return {
         "run_id": run_id, "stopped": True, "status": "manual", "error_code": "stopped",
         "custody": "stopped", "signalled": signalled, "killed": killed,
@@ -5400,6 +5288,37 @@ def check_answerable(state_root: Path | str, item: dict) -> None:
         raise AutopilotError(f"{run_id} cannot be continued with an answer ({code})", "invalid")
 
 
+def _read_plugin_layers(sr: Path) -> list[plugins.Layer]:
+    layers: list[plugins.Layer] = []
+    seen_files: set[Path] = set()
+    env_name = "local"
+    for candidate in (sr / "environment.json", Path.home() / ".loome" / "local" / "environment.json"):
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        res_p = candidate.resolve()
+        if res_p in seen_files:
+            continue
+        seen_files.add(res_p)
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            if isinstance(data.get("env"), str) and data["env"].strip():
+                env_name = data["env"].strip()
+            if "plugins" in data:
+                layers.append(plugins.Layer(plugins.MACHINE, str(candidate), data.get("plugins")))
+    person_file = Path.home() / ".loome" / "user" / "environments" / f"{env_name}.json"
+    if not person_file.is_symlink() and person_file.is_file():
+        try:
+            pdata = json.loads(person_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pdata = None
+        if isinstance(pdata, dict) and "plugins" in pdata:
+            layers.append(plugins.Layer(plugins.PERSON, str(person_file), pdata.get("plugins")))
+    return layers
+
+
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
     """One-screen view. Writes nothing: no migration, no lock file, `record=False`, read-only DB."""
     sr = Path(state_root)
@@ -5418,6 +5337,12 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
                  and r["status"] == "ready" else {}),
              **({"safety_paths": ap["safety_paths"]} if ap.get("safety_paths") else {})})
     used = {k: sum(1 for r in rows if r["status"] == "running" and _slot_kind(r) == k) for k in autopilot_config.DEFAULTS["slots"]}
+    adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
+    sizing_readings = (
+        decision.readings
+        if (adm_enabled or not slot_sizing.any_auto(cfg))
+        else admission.read_readings(sr, reader=reader)
+    )
     quota_cap = None
     if slot_sizing.spec("background", cfg)["mode"] == "auto":
         try:
@@ -5425,16 +5350,27 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
             quota_cap = quota_runs.quota_cap(sr, quota_runs.load_config(), now or _utcnow())
         except Exception:  # noqa: BLE001 - status never fails on the optional quota cap
             pass
-    sizing = {k: slot_sizing.explain(k, state_root=sr, config=cfg, readings=decision.readings,
+    sizing = {k: slot_sizing.explain(k, state_root=sr, config=cfg, readings=sizing_readings,
                                      quota_cap=quota_cap) for k in used}
     open_items = hitl.list_items(sr, status="open")
+    adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
+    orch_backend = resolve_backend_id(
+        plugin_roots=[("adapters", adapters_dir)],
+        plugin_layers=_read_plugin_layers(sr),
+    )
+    warnings = ["`models` is set but background runs do not apply it yet"] if cfg.get("models") else []
+    if orch_backend != "local":
+        warnings.append(
+            f"`plugins.providers.orchestration` is set to {orch_backend!r} but autopilot.tick() does not apply it yet"
+        )
     out = {
         "enabled": bool(cfg.get("enabled")),
-        "admission": {"admit": decision.admit, "reasons": decision.reasons},
+        "orchestration": {"backend": orch_backend},
+        "admission": {"enabled": adm_enabled, "admit": decision.admit, "reasons": decision.reasons},
         "slots": {k: {"used": used[k], "limit": sizing[k]["effective"],
                       **({"mode": "auto", "bound": sizing[k]["bound"], "label": slot_sizing.label(sizing[k])}
                          if sizing[k]["mode"] == "auto" else {})} for k in used},
-        "warnings": ["`models` is set but background runs do not apply it yet"] if cfg.get("models") else [],
+        "warnings": warnings,
         "runs": by_status,
         "hitl": {"open": len(open_items),
                  "first": [{"id": i["id"], "title": i["title"], "choices": i.get("choices") or []}
@@ -5446,8 +5382,16 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
 
 
 def render_status(s: dict) -> str:
+    orch = (s.get("orchestration") or {}).get("backend") or "local"
+    adm_enabled = s["admission"].get("enabled", True)
+    adm_line = (
+        "admission: disabled (admit)"
+        if not adm_enabled and s["admission"]["admit"]
+        else "admission: " + ("admit" if s["admission"]["admit"] else "PAUSE")
+    )
     lines = [f"autopilot: {'enabled' if s['enabled'] else 'disabled'}",
-             "admission: " + ("admit" if s["admission"]["admit"] else "PAUSE")
+             f"orchestration: {orch}",
+             adm_line
              + "".join(f"\n  - {r}" for r in s["admission"]["reasons"]),
              "slots: " + ", ".join(
                  f"{k} {v['used']}/{v['limit']}" + (f" ({v['label']})" if v.get("mode") == "auto" else "")

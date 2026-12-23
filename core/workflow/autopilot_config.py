@@ -17,6 +17,8 @@ DEFAULTS: dict[str, Any] = {
     "sandbox": False,
     "slots": {"background": 1, "chat": 2, "scheduled": 1},
     "admission": {
+        # D-9d1085dc: enabled by default for crash protection; set false to disable system checks.
+        "enabled": True,
         "disk_free_min_gib": 30,
         "disk_free_min_pct": 10,
         "compressed_max_pct_of_ram": None,
@@ -136,6 +138,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: {key!r} must be {want.__name__}, got {type(data[key]).__name__}"
             )
+    raw_adm = data.get("admission")
+    if isinstance(raw_adm, dict) and "enabled" in raw_adm and not isinstance(raw_adm["enabled"], bool):
+        raise AutopilotConfigError(
+            f"autopilot config {path}: 'admission.enabled' must be bool, got {type(raw_adm['enabled']).__name__}"
+        )
     for kind, value in (data.get("slots") or {}).items():
         if kind not in DEFAULTS["slots"] or not isinstance(value, dict):
             continue  # unknown keys and non-object values load as they always did; use-time code copes
