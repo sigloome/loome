@@ -78,6 +78,11 @@ DEV_TIMEOUT = 3600              # seconds an item run may take; the same value o
 PREP_TIMEOUT = 900              # seconds a read-only prep run may take
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
+AUTO_CONTINUE_DEFAULT_MAX = 3   # max auto-continue rounds for unfinished `left` / check / review failures
+AUTO_CONTINUE_SELF_APPLY_CODES = frozenset({"check_failed", "review_must_fix"})
+AUTO_CONTINUE_ACCEPT_CODES = frozenset({"review_must_fix"})
+AUTO_CONTINUE_MAX_DETAIL = 2000
+AUTO_CONTINUE_MAX_REVIEW_BYTES = 131072
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
 HEARTBEAT_WARN_S = 3600         # a running row untouched for this long only warns
 OPEN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual")
@@ -443,7 +448,8 @@ class _Items:
 
     def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
-           *, changed: list[dict] | None = None, plain_workspace: bool = False) -> dict:
+           *, changed: list[dict] | None = None, plain_workspace: bool = False,
+           auto_continue_stopped: str | None = None, auto_continue_attempts: int = 0) -> dict:
         """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
         branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
         either is said in the body.
@@ -467,6 +473,12 @@ class _Items:
         else:
             state = (f"It was not applied automatically: {applied.get('code')} ({applied.get('detail') or '-'}); "
                      f"nothing was pushed, merged or deployed; {gone}")
+        stopped = auto_continue_stopped or _ap(_sa(row)).get("auto_continue_stopped")
+        attempts = auto_continue_attempts or int(_ap(_sa(row)).get("auto_continue_attempts") or 0)
+        if stopped == "max_attempts":
+            state += f" Auto-continue stopped after {attempts} attempt(s)."
+        elif stopped == "loop_detected":
+            state += " Auto-continue stopped because the same state repeated with no new progress."
         if plain_workspace:
             details = f"Run {row['run_id']} finished in plain workspace {row.get('worktree') or '-'} (no git repository). "
         elif changed and len(changed) > 1:
@@ -709,6 +721,18 @@ def _changed_entries(row: dict, ap: dict) -> list[dict] | None:
     return changed
 
 
+def _is_own_brought_ancestor(repo: str | Path, clone: str | Path, have_sha: str,
+                             head_sha: str, ap: dict) -> bool:
+    """True when `repo`'s existing branch ref equals the exact SHA this run previously brought back
+    and is an ancestor of `clone`'s current HEAD (safe fast-forward update, never overwrites others)."""
+    brought = ap.get("brought_back_shas")
+    expected = brought.get(str(repo)) if isinstance(brought, dict) else None
+    if not expected or have_sha != expected:
+        return False
+    anc = _git(clone, "merge-base", "--is-ancestor", have_sha, head_sha)
+    return anc is not None and anc.returncode == 0
+
+
 def _branch_ready(row: dict, ap: dict) -> str | None:
     """None when >= 1 repo clone has commits ahead of its base and 0 clones are moved/unreadable/pushed/conflicting."""
     code = _head_code(row)
@@ -735,7 +759,8 @@ def _branch_ready(row: dict, ap: dict) -> str | None:
             head = _git(clone, "rev-parse", "HEAD")
             have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
             if head is not None and head.returncode == 0 and have is not None and have.returncode == 0:
-                if have.stdout.strip() != head.stdout.strip():
+                have_sha, head_sha = have.stdout.strip(), head.stdout.strip()
+                if have_sha != head_sha and not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap):
                     push_or_conflict = "branch_exists"
     if total_ahead < 1:
         return "no_commits"
@@ -1675,9 +1700,11 @@ def _bring_back(row: dict, ap: dict) -> str | None:
         if head is None or head.returncode != 0 or have is None:
             return "fetch_back_failed"
         if have.returncode == 0:
-            if have.stdout.strip() != head.stdout.strip():
+            have_sha, head_sha = have.stdout.strip(), head.stdout.strip()
+            if have_sha == head_sha:
+                continue
+            if not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap):
                 return "branch_exists"
-            continue
         got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
         if got is None or got.returncode != 0:
             return "fetch_back_failed"
@@ -4107,6 +4134,186 @@ def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row
     return {"ok": True, "review": reviews[-1] if reviews else None, "reviews": reviews}
 
 
+def _auto_continue_settings(cfg: dict | None) -> tuple[bool, int]:
+    """Return `(enabled, max_attempts)` for auto-continuing unfinished `ready` runs."""
+    ac = (cfg or {}).get("auto_continue")
+    if not isinstance(ac, dict):
+        return True, AUTO_CONTINUE_DEFAULT_MAX
+    enabled = bool(ac.get("enabled", True))
+    raw_max = ac.get("max_attempts", AUTO_CONTINUE_DEFAULT_MAX)
+    if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
+        max_attempts = AUTO_CONTINUE_DEFAULT_MAX
+    else:
+        max_attempts = raw_max
+    return enabled, max_attempts
+
+
+def _auto_continue_head_sha(row: dict, ap: dict, entries: list[dict] | None = None) -> str:
+    """Deterministic HEAD SHA(s) for anti-loop comparison; empty string for plain workspaces."""
+    if _is_plain_workspace(row, ap):
+        return ""
+    parts: list[str] = []
+    for entry in (entries if entries is not None else _repo_entries(row, ap)):
+        clone = entry.get("clone")
+        if not clone:
+            continue
+        proc = _git(clone, "rev-parse", "HEAD", timeout=15)
+        sha = proc.stdout.strip() if proc is not None and proc.returncode == 0 else ""
+        if sha:
+            parts.append(f"{entry.get('name') or entry.get('repo') or ''}:{sha}")
+    return "|".join(parts)
+
+
+def _read_review_must_fix(sr: Path, rel_path: str | None) -> str:
+    """Safely read bounded, redacted `must_fix` findings from a kept review JSON under `sr`."""
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return ""
+    base = Path(sr).resolve()
+    target = (base / rel_path).resolve()
+    if base not in target.parents or target.is_symlink():
+        return ""
+    try:
+        fd = os.open(str(target), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            os.close(fd)
+            return ""
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(AUTO_CONTINUE_MAX_REVIEW_BYTES + 1)
+        if len(raw) > AUTO_CONTINUE_MAX_REVIEW_BYTES:
+            return ""
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return ""
+    verdict = data.get("verdict") if isinstance(data, dict) else None
+    found = verdict.get("must_fix") if isinstance(verdict, dict) else None
+    if not isinstance(found, list) or not found:
+        return ""
+    lines = []
+    for item in found[:20]:
+        if not isinstance(item, dict):
+            continue
+        loc = str(item.get("location") or "").strip()[:200]
+        issue = str(item.get("issue") or "").strip()[:600]
+        if loc or issue:
+            lines.append(f"- {loc}: {issue}" if loc else f"- {issue}")
+    text = "\n".join(lines)
+    return hitl.redact(text, AUTO_CONTINUE_MAX_DETAIL) if text else ""
+
+
+def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome: dict,
+                          detail: str = "", findings: str = "") -> str:
+    """Build the continuation prompt injected into the next turn of an unfinished `ready` run."""
+    header = (
+        f"Automatic continuation ({attempt}/{max_attempts}): this run is not being sent for H4 "
+        "acceptance yet because work or automatic verification is still incomplete."
+    )
+    rules = (
+        "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree. "
+        "Commit your fixes locally on the branch you are on, and re-run the relevant tests."
+    )
+    if reason == "left":
+        left_lines = "\n".join(f"- {x}" for x in (outcome.get("left") or []))
+        body = (
+            "Your previous result reported `outcome: \"done\"` with unfinished item(s) still in `left`:\n"
+            f"{left_lines}\n\n"
+            "Complete every remaining local implementation, test, or verification item above. "
+            "If any listed item is actually an intentionally forbidden handoff action (push, merge, deploy, "
+            "external send) rather than unfinished local work, do NOT perform it — omit it from `left` "
+            "(set `left: []` when all local work and tests are complete)."
+        )
+    elif reason == "check_failed":
+        shown = hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no output captured)"
+        body = (
+            "Automatic self-apply check (`dev/check.sh --changed`) failed (`check_failed`):\n"
+            f"{shown}\n\n"
+            "Diagnose and fix the failing check(s)/test(s), verify them locally, commit your changes, "
+            "and report `left: []` when done."
+        )
+    else:
+        source = "acceptance review" if reason == "accept_review_must_fix" else "self-apply independent review"
+        shown = findings or hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no details captured)"
+        body = (
+            f"Automatic {source} returned `review_must_fix`:\n"
+            f"{shown}\n\n"
+            "Fix every must-fix finding above (including requested tests if any), verify locally, "
+            "commit your changes, and report `left: []` when done."
+        )
+    return "\n\n".join([header, body, rules])
+
+
+def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dict,
+                         cfg: dict | None, out: dict, now: dt.datetime | None, *,
+                         reason: str, detail: str = "", findings: str = "",
+                         brought_entries: list[dict] | None = None,
+                         gate_raised: bool = False) -> bool:
+    """Re-queue a `ready` item run to keep working when `left` is non-empty or check/review failed.
+
+    Returns True when the run was re-queued (caller must skip `_remove_clone` and H4), else False
+    so the caller falls back to the normal H4/H6 path. Never bypasses hard gates, `asks`,
+    `nothing_to_do`, `applied.sha`, max_attempts or loop detection."""
+    enabled, max_attempts = _auto_continue_settings(cfg)
+    if not enabled or max_attempts <= 0:
+        return False
+    outcome = ap.get("outcome") or {}
+    if gate_raised or run_outcome.asks(outcome) or outcome.get("outcome") == "nothing_to_do":
+        return False
+    if ap.get("custody") in ("releasing", "released"):
+        return False
+    if not _session(row) or _head_code(row) is not None or _effective_liveness(row) != "exited":
+        return False
+    n = int(ap.get("auto_continue_attempts") or 0)
+    if n >= max_attempts:
+        ap["auto_continue_stopped"] = "max_attempts"
+        _log(sr, "auto_continue_exhausted", run_id=row["run_id"], reason=reason, attempts=n, max_attempts=max_attempts)
+        return False
+    entries = brought_entries if brought_entries is not None else _repo_entries(row, ap)
+    head_sha = _auto_continue_head_sha(row, ap, entries)
+    payload_obj = outcome.get("left") if reason == "left" else (findings or detail)
+    payload_text = json.dumps(payload_obj, ensure_ascii=False, sort_keys=True)
+    fp = hashlib.sha256(f"{reason}|{head_sha}|{payload_text}".encode("utf-8")).hexdigest()[:16]
+    history = list(ap.get("auto_continue_history") or [])
+    if history and isinstance(history[-1], dict) and history[-1].get("fingerprint") == fp:
+        ap["auto_continue_stopped"] = "loop_detected"
+        _log(sr, "auto_continue_loop_detected", run_id=row["run_id"], reason=reason, head=head_sha, fingerprint=fp)
+        return False
+    next_attempt = n + 1
+    if brought_entries:
+        brought_map = dict(ap.get("brought_back_shas") or {})
+        for entry in brought_entries:
+            repo_path, clone_path = entry.get("repo"), entry.get("clone")
+            if not (repo_path and clone_path):
+                continue
+            head_proc = _git(clone_path, "rev-parse", "HEAD", timeout=15)
+            if head_proc is not None and head_proc.returncode == 0 and head_proc.stdout.strip():
+                brought_map[str(repo_path)] = head_proc.stdout.strip()
+        ap["brought_back_shas"] = brought_map
+    prompt_body = _auto_continue_prompt(reason, next_attempt, max_attempts, outcome, detail, findings)
+    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", _resume_text(ap, prompt_body))
+    ap["auto_continue_attempts"] = next_attempt
+    ap["auto_continue_history"] = [
+        *history[-19:],
+        {"attempt": next_attempt, "reason": reason, "fingerprint": fp, "head": head_sha,
+         "at": _iso(now or _utcnow())},
+    ]
+    ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue"}
+    ap.pop("processed", None)
+    ap.pop("accepted", None)
+    ap.pop("safety_paths", None)
+    ap.pop("auto_continue_stopped", None)
+    if not store.transition(row["run_id"], ["ready"], "queued", error_code=None, error_detail=None,
+                            wait_reason=None, resume_after=None, start_args=sa,
+                            exclude_custody=("releasing", "released")):
+        return False
+    wake.drop(sr, f"auto-continue-{row['run_id']}")
+    _log(sr, "auto_continue", run_id=row["run_id"], reason=reason, attempt=next_attempt,
+         max_attempts=max_attempts, head=head_sha)
+    out.setdefault("auto_continued", []).append({
+        "run_id": row["run_id"], "reason": reason, "attempt": next_attempt, "max_attempts": max_attempts,
+    })
+    return True
+
+
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               intake_repro: Callable[[str, dict], Any] | None = None,
               self_apply: Callable[[str, str], dict | None] | None = None,
@@ -4115,7 +4322,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               on_completed: Callable[[str, str, dict], Any] | None = None,
               intake_prep_record: Callable[[str, dict], Any] | None = None,
               resolve_repo: Callable[[str], Path | None] | None = None,
-              intake_auto_dedup: Callable[..., Any] | None = None) -> None:
+              intake_auto_dedup: Callable[..., Any] | None = None,
+              cfg: dict | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -4160,18 +4368,26 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if ap.get("processed") == status:
                 continue
             opened = _raise_denials(row, sa, items, out)
+            gate_raised = bool(opened)
             final = status
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
                 ap["phase"] = "verify"
                 asks = run_outcome.asks(ap["outcome"])
+                ac_stopped_now = False
                 if _is_plain_workspace(row, ap):
                     code = _head_code(row)
                     if code in (None, "no_commits") and asks:
                         code = asks
                     elif code is None and ap["outcome"]["outcome"] == "nothing_to_do":
                         code = "nothing_to_do"
+                    if code is None and ap["outcome"].get("left"):
+                        if _maybe_auto_continue(
+                            sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
+                        ):
+                            continue
+                        ac_stopped_now = bool(ap.get("auto_continue_stopped"))
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
                                                 exclude_custody=("releasing", "released")):
@@ -4185,7 +4401,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         ap.pop("safety_paths", None)
                         folder = f"no git repository; the run directory stays at {row.get('worktree')}."
                         opened.append(items.h4(row, None, None, None, folder, None, ap["outcome"],
-                                               plain_workspace=True)["id"])
+                                               plain_workspace=True,
+                                               auto_continue_stopped=ap.get("auto_continue_stopped"),
+                                               auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0))["id"])
                 else:
                     entries = _repo_entries(row, ap)
                     if entries:
@@ -4212,6 +4430,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         code = asks
                     elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
                         code = "nothing_to_do"
+                    if code in (None, "no_commits") and ap["outcome"].get("left"):
+                        if _maybe_auto_continue(
+                            sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
+                        ):
+                            continue
+                        ac_stopped_now = bool(ap.get("auto_continue_stopped"))
                     code = code or _bring_back(row, ap)
                     changed = _changed_entries(row, ap) if not code else None
                     if not code and not changed:
@@ -4280,6 +4504,26 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         ap.pop("safety_paths", None)
                         if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
                             ap["safety_paths"] = applied["safety_paths"]
+                        if (not ac_stopped_now and applied is not None and not applied.get("ok") and not applied.get("sha")
+                                and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
+                            ac_reason = applied["code"]
+                            ac_findings = (_read_review_must_fix(sr, applied.get("review"))
+                                           if ac_reason == "review_must_fix" else "")
+                            if _maybe_auto_continue(
+                                sr, store, row, sa, ap, cfg, out, now,
+                                reason=ac_reason, detail=applied.get("detail") or "",
+                                findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
+                            ):
+                                continue
+                        elif (not ac_stopped_now and accepted is not None and not accepted.get("ok")
+                              and accepted.get("code") in AUTO_CONTINUE_ACCEPT_CODES):
+                            ac_findings = _read_review_must_fix(sr, accepted.get("review"))
+                            if _maybe_auto_continue(
+                                sr, store, row, sa, ap, cfg, out, now,
+                                reason="accept_review_must_fix", detail=accepted.get("detail") or "",
+                                findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
+                            ):
+                                continue
                         folder = None
                         if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
                             brought = {e["clone"] for e in changed if e.get("clone")}
@@ -4353,6 +4597,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             h4_item = items.h4(
                                 row, target["repo"], target["base"], applied, folder, accepted,
                                 ap["outcome"], changed=changed if len(changed) > 1 else None,
+                                auto_continue_stopped=ap.get("auto_continue_stopped"),
+                                auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
                             )
                             opened.append(h4_item["id"])
                             if applied is not None and applied.get("sha"):
@@ -5894,7 +6140,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_auto_dedup=None, intake_archive_stale=None, intake_split=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
+        "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
@@ -5987,7 +6233,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup, cfg)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)

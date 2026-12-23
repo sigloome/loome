@@ -96,6 +96,9 @@ RULES = """\
               "why": "<what depends on it>", "options": ["<answer>"], "recommended": "<one of the options>"}}]}}
   The owner reads only this and answers each question right there, so write it in the language of the item
   and make every question understandable without opening a document: say what the thing is, not only its id.
+  `left` is only for unfinished local work, tests or fixes that this run itself should still complete; do not
+  list intentionally forbidden handoff actions (push, merge, deploy, external sends) in `left` — set `left: []`
+  when all local work and tests are complete.
   At most {needs} questions; `options` may be empty and `recommended` null. `needs` is empty when you need nothing.
 - Before you report that a decision, a link or other information is missing, look for it: the project's
   recorded decisions and the item's record. Before you report work as missing, check the existing branches and

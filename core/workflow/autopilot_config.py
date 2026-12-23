@@ -30,6 +30,9 @@ DEFAULTS: dict[str, Any] = {
         "pause_on_pressure": "critical",
     },
     "resume": {"max_attempts": 3},
+    # Auto-continue bounds resuming a `ready` run that still lists unfinished `left` items
+    # or failed self-apply/accept checks (`check_failed`, `review_must_fix`) before opening H4.
+    "auto_continue": {"enabled": True, "max_attempts": 3},
     "models": {},
     "ceiling": "T1",
     "gates": {},
@@ -66,7 +69,8 @@ class AutopilotConfigSymlinkError(AutopilotConfigError):
 
 
 _SECTION_TYPES = {
-    "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
+    "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "auto_continue": dict,
+    "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "worktree_gc": dict,
 }
@@ -225,4 +229,14 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'worktree_gc.{day_key}' must be a positive finite number"
                     )
+    if "auto_continue" in data:
+        ac = data["auto_continue"]
+        if "enabled" in ac and not isinstance(ac["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'auto_continue.enabled' must be bool")
+        if "max_attempts" in ac:
+            ma = ac["max_attempts"]
+            if isinstance(ma, bool) or not isinstance(ma, int) or ma < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'auto_continue.max_attempts' must be a non-negative integer"
+                )
     return _merge(DEFAULTS, data)
