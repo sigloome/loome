@@ -1,0 +1,105 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "enabled": {
+      "type": "boolean",
+      "default": true,
+      "description": "Enable periodic/on-demand system resource sampling."
+    },
+    "min_interval_s": {
+      "type": "integer",
+      "default": 30,
+      "minimum": 5,
+      "maximum": 3600,
+      "description": "Minimum seconds between consecutive host samples."
+    },
+    "max_samples": {
+      "type": "integer",
+      "default": 288,
+      "minimum": 10,
+      "maximum": 10000,
+      "description": "Maximum number of rolling samples retained locally."
+    },
+    "retention_hours": {
+      "type": "integer",
+      "default": 48,
+      "minimum": 1,
+      "maximum": 720,
+      "description": "Maximum age in hours for retained local samples."
+    },
+    "top_external_n": {
+      "type": "integer",
+      "default": 5,
+      "minimum": 1,
+      "maximum": 20,
+      "description": "Number of top external interferer processes to include."
+    },
+    "agent_host_names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "claude",
+        "codex",
+        "antigravity",
+        "agy",
+        "gemini"
+      ],
+      "description": "Process basenames attributed to Agent host processes when not tied to an active run tree."
+    },
+    "external_interferer_names": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": [
+        "mds_stores",
+        "mdworker",
+        "mdworker_shared",
+        "WindowServer",
+        "kernel_task",
+        "coreaudiod"
+      ],
+      "description": "Known external host processes tracked explicitly as interference sources."
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "memory_used_pct": {
+          "type": "number",
+          "default": 85,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "compressed_pct_of_ram": {
+          "type": "number",
+          "default": 40,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "disk_write_mb_s": {
+          "type": "number",
+          "default": 50,
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "min_consecutive_samples": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 1,
+          "maximum": 100
+        },
+        "signal_cooldown_s": {
+          "type": "integer",
+          "default": 1800,
+          "minimum": 60,
+          "maximum": 86400
+        }
+      }
+    }
+  }
+}

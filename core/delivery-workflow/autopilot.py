@@ -7311,6 +7311,66 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         os.close(fd)  # closing releases the flock
 
 
+def _sysmon_phase(
+    sr: Path,
+    store: RunStore,
+    admission_info: dict | None,
+    now: dt.datetime,
+    out: dict,
+    reader: Any = None,
+    sysmon_plugin: Any = None,
+) -> None:
+    """Once per tick: sample host resources via the installed sysmon plugin and emit sustained anomalies."""
+    import telemetry as telemetry_mod
+    mod = sysmon_plugin if sysmon_plugin is not None else telemetry_mod.discover_sysmon()
+    if mod is None or not callable(getattr(mod, "collect_sample", None)):
+        return
+    active_runs = [
+        {
+            "run_id": r.get("run_id"),
+            "work_item_ref": r.get("work_item_ref"),
+            "kind": r.get("kind"),
+            "host": r.get("host"),
+            "pid": r.get("pid"),
+        }
+        for r in _rows(store, "running")
+    ]
+
+    def _record_signal(payload: dict) -> None:
+        import signals as signals_mod
+        signals_mod.append_event(
+            sr,
+            {
+                "kind": "sysmon_anomaly",
+                "at": payload.get("ts") or signals_mod.iso_now(),
+                "host": "sysmon",
+                "session": "autopilot-tick",
+                "fingerprint": payload.get("fingerprint") or "",
+                "detail": str(payload.get("summary") or "")[:signals_mod.MAX_DETAIL],
+                "features": {
+                    "code": str(payload.get("code") or ""),
+                    "mech": str(payload.get("top_actor") or ""),
+                },
+            },
+            now_dt=now,
+        )
+
+    snap = mod.collect_sample(
+        sr,
+        active_runs=active_runs,
+        admission=admission_info,
+        now_s=now.timestamp(),
+        reader=reader,
+        emit_signals=True,
+        record_fn=_record_signal,
+    )
+    out["sysmon"] = {
+        "collected_at": snap.get("collected_at"),
+        "anomalies": len(snap.get("anomalies") or []),
+        "signals_emitted": int(snap.get("signals_emitted") or 0),
+    }
+
+
 def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -> Any:
     """One tick phase: a failure is recorded and the tick goes on to the next phase."""
     try:
@@ -7775,6 +7835,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
+        _phase(out, sr, "sysmon", lambda: _sysmon_phase(sr, store, out["admission"], now, out, reader=reader))
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         cached_ready = (
             launch_ctx.observed_ready_items

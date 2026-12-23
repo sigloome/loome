@@ -32,6 +32,7 @@ KINDS = (
     "flake",
     "review_finding",
     "decision_conflict",
+    "sysmon_anomaly",
 )
 
 # Kinds whose groups are read by the permission audit (auditing-permission-prompts) instead of becoming

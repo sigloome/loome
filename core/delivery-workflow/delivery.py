@@ -664,6 +664,7 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument("--active-min", type=int, default=15, help="active session window in minutes (default: 15)")
     mp.add_argument("--host", help="filter metrics to one host adapter name")
     mp.add_argument("--no-refresh", action="store_true", help="skip incremental JSONL scan and read cached SQLite only")
+    mp.add_argument("--no-sysmon", action="store_true", help="omit system resource monitoring snapshot")
     mp.add_argument("--db-path", help="override SQLite telemetry cache path")
 
     stp = sub.add_parser("stops", help="stop control: a work item stops only at a hard HITL gate or when done "
@@ -1869,6 +1870,7 @@ def run(a):
             active_min=a.active_min,
             host=a.host,
             refresh=not a.no_refresh,
+            include_sysmon=not a.no_sysmon,
             db_path=Path(a.db_path).expanduser() if a.db_path else None,
         ), warnings
     if a.cmd == "stops":

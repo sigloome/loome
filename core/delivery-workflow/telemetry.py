@@ -28,6 +28,7 @@ import quota_runs
 import signals
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
+SYSMON_ENV = "LOOME_SYSMON_PLUGIN"
 CTX_ALERT_THRESHOLD = 200_000
 API_SLOW_ALERT_MS = 60_000
 SERIAL_SINGLE_TOOL_STREAK = 5
@@ -40,6 +41,7 @@ _ADAPTER_CACHE: dict[
     str,
     tuple[tuple[tuple[str, int, int], ...], list[tuple[str, Any]], list[str]],
 ] = {}
+_SYSMON_CACHE: dict[str, tuple[tuple[str, int, int], Any]] = {}
 
 
 class TelemetryError(ValueError):
@@ -247,6 +249,123 @@ def discover_adapters(adapters_root: Path | None = None) -> tuple[list[tuple[str
                 mods.append((adapter, mod))
         _ADAPTER_CACHE[cache_key] = (sig, mods, errors)
         return mods, list(errors)
+
+
+def discover_sysmon(adapters_root: Path | None = None, *, env: Mapping[str, str] | None = None) -> Any | None:
+    """Load and cache the sysmon plugin (`$LOOME_SYSMON_PLUGIN` or the single `adapters/*/sysmon/collector.py`)."""
+    eff_env = os.environ if env is None else env
+    override = eff_env.get(SYSMON_ENV)
+    if override:
+        if override.strip().lower() in ("0", "false", "off", "none"):
+            return None
+        mod_path = Path(override).expanduser()
+        if not mod_path.is_file():
+            return None
+    else:
+        root = Path(adapters_root) if adapters_root is not None else (LOOME_ROOT / "adapters")
+        if not root.is_dir():
+            return None
+        found = sorted(root.glob("*/sysmon/collector.py"))
+        if len(found) != 1:
+            return None
+        mod_path = found[0]
+    try:
+        st = mod_path.stat()
+    except OSError:
+        return None
+    pstr = str(mod_path.resolve())
+    sig = (pstr, st.st_mtime_ns, st.st_size)
+    with _ADAPTER_CACHE_LOCK:
+        cached = _SYSMON_CACHE.get(pstr)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        mod_name = f"_loome_sysmon_{abs(hash(pstr))}"
+        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        wrote = os.environ.get("PYTHONDONTWRITEBYTECODE")
+        prev_bc = None
+        try:
+            import sys as _sys
+            prev_bc = _sys.dont_write_bytecode
+            _sys.dont_write_bytecode = True
+            spec.loader.exec_module(mod)
+        except Exception:  # noqa: BLE001 - isolate broken sysmon plugin
+            return None
+        finally:
+            if prev_bc is not None:
+                import sys as _sys
+                _sys.dont_write_bytecode = prev_bc
+            _ = wrote
+        if not callable(getattr(mod, "snapshot", None)):
+            return None
+        _SYSMON_CACHE[pstr] = (sig, mod)
+        return mod
+
+
+def _load_sysmon_context(state_root: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read active runs and last-tick admission state without importing autopilot."""
+    active_runs: list[dict[str, Any]] = []
+    adm: dict[str, Any] = {}
+    last_tick = Path(state_root) / "workflow" / "last-tick.json"
+    if not last_tick.is_symlink() and last_tick.is_file():
+        try:
+            data = json.loads(last_tick.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("admission"), dict):
+                adm = dict(data["admission"])
+        except (OSError, ValueError):
+            pass
+    runs_db = Path(state_root) / "workflow" / "runs.db"
+    if not runs_db.is_symlink() and runs_db.is_file():
+        conn = None
+        try:
+            conn = _open_db_readonly(runs_db)
+            rows = conn.execute(
+                "SELECT run_id, work_item_ref, kind, host, pid FROM runs WHERE status = 'running'"
+            ).fetchall()
+            for r in rows:
+                active_runs.append({
+                    "run_id": r["run_id"],
+                    "work_item_ref": r["work_item_ref"],
+                    "kind": r["kind"],
+                    "host": r["host"],
+                    "pid": r["pid"],
+                })
+        except (sqlite3.Error, TelemetryError):
+            pass
+        finally:
+            if conn is not None:
+                conn.close()
+    return active_runs, adm
+
+
+def _sysmon_summary(
+    state_root: Path,
+    *,
+    refresh: bool,
+    now_ms: int,
+    env: Mapping[str, str],
+    adapters_root: Path | None,
+    include_sysmon: bool,
+    sysmon_plugin: Any = None,
+) -> dict[str, Any] | None:
+    if not include_sysmon:
+        return None
+    mod = sysmon_plugin if sysmon_plugin is not None else discover_sysmon(adapters_root=adapters_root, env=env)
+    if mod is None:
+        return None
+    try:
+        active_runs, adm = _load_sysmon_context(state_root)
+        return mod.snapshot(
+            state_root,
+            active_runs=active_runs,
+            admission=adm,
+            now_s=now_ms / 1000.0,
+            refresh=refresh,
+        )
+    except Exception:  # noqa: BLE001 - sysmon never breaks telemetry metrics
+        return None
 
 
 def _upsert_event(
@@ -615,6 +734,8 @@ def snapshot(
     db_path: Path | None = None,
     install_root: Path | None = None,
     user_root: Path | None = None,
+    include_sysmon: bool = True,
+    sysmon_plugin: Any = None,
 ) -> dict[str, Any]:
     """Build the telemetry snapshot with duration breakdown, TPM, model latency, quota, and anomalies."""
     validate_windows(window_min=window_min, active_min=active_min)
@@ -661,6 +782,15 @@ def snapshot(
             },
             "models": [],
             "quota": _quota_summary(state_root, now_val),
+            "sysmon": _sysmon_summary(
+                state_root,
+                refresh=refresh,
+                now_ms=now_val,
+                env=eff_env,
+                adapters_root=adapters_root,
+                include_sysmon=include_sysmon,
+                sysmon_plugin=sysmon_plugin,
+            ),
             "active_sessions": [],
             "anomalies": [],
         }
@@ -919,6 +1049,15 @@ def snapshot(
         },
         "models": models_out,
         "quota": _quota_summary(state_root, now_val),
+        "sysmon": _sysmon_summary(
+            state_root,
+            refresh=refresh,
+            now_ms=now_val,
+            env=eff_env,
+            adapters_root=adapters_root,
+            include_sysmon=include_sysmon,
+            sysmon_plugin=sysmon_plugin,
+        ),
         "active_sessions": active_sessions,
         "anomalies": anomalies,
     }

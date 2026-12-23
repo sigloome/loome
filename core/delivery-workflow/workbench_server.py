@@ -204,9 +204,12 @@ details.notices summary { cursor: pointer; color: var(--muted); font-weight: 500
   display: none; z-index: 20; max-width: 360px;
 }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+.tel-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+.tel-grid > .card { margin-bottom: 0; }
+@media (max-width: 780px) { .tel-grid { grid-template-columns: 1fr; } }
 .tel-row { gap: 16px; }
 .tel-quota { margin-top: 6px; }
-.tel-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.tel-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
 .tel-table th, .tel-table td { padding: 3px 6px; text-align: left; }
 .tel-table th.num, .tel-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 </style>
@@ -443,14 +446,73 @@ function fmtNum(n) {
   if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
   return String(Math.round(v));
 }
+function fmtBytes(n) {
+  if (n == null || isNaN(Number(n))) return '—';
+  const v = Number(n);
+  if (v >= 1024 ** 3) return (v / 1024 ** 3).toFixed(1) + ' GiB';
+  if (v >= 1024 ** 2) return (v / 1024 ** 2).toFixed(1) + ' MiB';
+  if (v >= 1024) return (v / 1024).toFixed(1) + ' KiB';
+  return Math.round(v) + ' B';
+}
+function fmtRate(n) {
+  if (n == null || isNaN(Number(n))) return '—';
+  return fmtBytes(n) + '/s';
+}
+function renderSysmonCard(sm) {
+  if (!sm) return `<div class="card"><div class="card-title">System Resources</div><div class="muted">System monitor plugin not installed or disabled.</div></div>`;
+  if (sm.enabled === false) return `<div class="card"><div class="card-title">System Resources</div><div class="muted">System monitoring disabled.</div></div>`;
+  const h = sm.host || {};
+  const adm = sm.admission || {};
+  const attr = sm.attribution || {};
+  const salerts = sm.anomalies || [];
+  const admBadge = adm.admit === false
+    ? `<span class="badge bad">admission PAUSE</span>`
+    : (adm.admit === true ? `<span class="badge ok">admission admit</span>` : `<span class="badge">admission —</span>`);
+  const pressureCls = h.pressure === 'critical' ? 'bad' : (h.pressure === 'warning' ? 'warn' : 'ok');
+  const pressureBadge = h.pressure ? `<span class="badge ${pressureCls}">${esc(h.pressure)}</span>` : '<span class="muted">—</span>';
+  const rows = [];
+  const lr = attr.loome_runs || {};
+  const ah = attr.agent_hosts || {};
+  const ex = attr.external_interferers || {};
+  const orp = attr.orphans || [];
+  rows.push(`<tr><td>loome runs</td><td class="num">${esc(lr.process_count || 0)}</td><td class="num">${fmtBytes(lr.total_rss_bytes || 0)}</td><td class="num">${esc(lr.total_cpu_pct || 0)}%</td></tr>`);
+  rows.push(`<tr><td>agent hosts</td><td class="num">${esc(ah.process_count || 0)}</td><td class="num">${fmtBytes(ah.total_rss_bytes || 0)}</td><td class="num">${esc(ah.total_cpu_pct || 0)}%</td></tr>`);
+  (ex.items || []).slice(0, 4).forEach(it => {
+    rows.push(`<tr><td><code>${esc(it.name)}</code></td><td class="num">${esc(it.process_count || 0)}</td><td class="num">${fmtBytes(it.rss_bytes || 0)}</td><td class="num">${esc(it.cpu_pct || 0)}%</td></tr>`);
+  });
+  const orphanLine = orp.length
+    ? `<div class="muted tel-quota"><span class="badge warn">${orp.length} orphan(s)</span> ${orp.slice(0, 3).map(o => esc(o.name)).join(', ')}</div>`
+    : '';
+  const alertLine = salerts.length
+    ? `<div class="row tel-quota">${salerts.map(a => `<span class="badge ${a.severity === 'critical' ? 'bad' : 'warn'}" title="${esc(a.summary || '')}">${esc(a.code)}</span>`).join('')}</div>`
+    : '';
+  const loadStr = [h.load_1m, h.load_5m, h.load_15m].filter(v => v != null).map(v => Number(v).toFixed(2)).join(' / ') || '—';
+  return `<div class="card"><div class="card-title">System Resources ${admBadge} <span class="muted">· ${esc(sm.active_run_count || 0)} active run(s)</span></div>` +
+    `<div class="row tel-row">` +
+    `<span>Load: <strong>${esc(loadStr)}</strong></span>` +
+    `<span>CPU: <strong>${h.cpu_user_pct != null ? esc(h.cpu_user_pct) + '%u/' + esc(h.cpu_sys_pct) + '%s' : '—'}</strong></span>` +
+    `<span>RAM: <strong>${h.ram_used_pct != null ? esc(h.ram_used_pct) + '%' : '—'}</strong> ${pressureBadge}</span>` +
+    `<span>Comp/Swap: <strong>${fmtBytes(h.compressed_bytes)}</strong> / <strong>${fmtBytes(h.swap_used_bytes)}</strong></span>` +
+    `</div>` +
+    `<div class="row tel-row tel-quota">` +
+    `<span>Disk free: <strong>${fmtBytes(h.disk_free_bytes)}</strong></span>` +
+    `<span>R/W: <strong>${fmtRate(h.disk_read_bps)}</strong> / <strong>${fmtRate(h.disk_write_bps)}</strong></span>` +
+    `</div>` +
+    `<table class="tel-table"><thead><tr><th>Owner</th><th class="num">Procs</th><th class="num">RSS</th><th class="num">CPU</th></tr></thead><tbody>${rows.join('')}</tbody></table>` +
+    orphanLine + alertLine +
+    `</div>`;
+}
 function renderTelemetry(m) {
   const el = document.getElementById('view-telemetry');
   const alerts = (m && m.anomalies) || [];
-  document.getElementById('cnt-alerts').textContent = alerts.length;
+  const sysAlerts = (m && m.sysmon && m.sysmon.anomalies) || [];
+  document.getElementById('cnt-alerts').textContent = alerts.length + sysAlerts.length;
   if (!m) { el.innerHTML = '<div class="card muted">Telemetry loading…</div>'; return; }
+  const sysmonHtml = renderSysmonCard(m.sysmon);
   if (m.consent_disabled) {
     const reason = m.disabled_reason || 'Transcript telemetry is disabled by privacy settings.';
-    el.innerHTML = `<div class="card"><div class="card-title">Telemetry Disabled</div><div class="muted">${esc(reason)}</div></div>`;
+    const disabledCard = `<div class="card"><div class="card-title">Token Rate &amp; Cache</div><div class="muted">${esc(reason)}</div></div>`;
+    el.innerHTML = `<div class="tel-grid">${disabledCard}${sysmonHtml}</div>`;
     return;
   }
   const dur = m.durations_ms || {}, sh = dur.shares || {};
@@ -497,7 +559,7 @@ function renderTelemetry(m) {
       `</tbody></table>`
     : '<div class="muted">No model calls in window.</div>';
   const modelsCard = `<div class="card"><div class="card-title">Models</div>${modelsHtml}</div>`;
-  el.innerHTML = anomaliesCard + durHtml + tpmHtml + modelsCard;
+  el.innerHTML = anomaliesCard + durHtml + `<div class="tel-grid">${tpmHtml}${sysmonHtml}</div>` + modelsCard;
 }
 function render() {
   if (!state.data) return;

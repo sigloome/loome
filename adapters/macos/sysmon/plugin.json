@@ -1,0 +1,13 @@
+{
+  "name": "macos-sysmon",
+  "version": "0.1.0",
+  "description": "macOS system resource monitoring plugin: host watermarks, process attribution, rolling local history, and sustained anomaly signals for telemetry.",
+  "extensions": {
+    "loome": {
+      "id": "macos-sysmon",
+      "requires_core": ">=1,<2",
+      "provides": [],
+      "config_schema": "config.schema.json"
+    }
+  }
+}
