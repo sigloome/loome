@@ -41,7 +41,7 @@ from core.orchestration import (  # noqa: E402
     resolve_backend_id,
     resolve_executor,
 )
-from core.orchestration.local import LocalOrchestrationExecutor, orchestration_db_path  # noqa: E402
+from core.orchestration.local import orchestration_db_path  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, wake, worktree_state  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
@@ -327,12 +327,40 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertEqual((st_stop.liveness, st_stop.error_code), ("unverifiable", "stop_unknown"))
         shown = exec_live.show_worker(h.dispatch_id)
         self.assertEqual((shown.liveness, shown.error_code), ("unverifiable", "stop_unknown"))
+        with self.assertRaises(OrchestrationError) as stop_unk_send:
+            exec_live.send_message(h.dispatch_id, "late", "cannot message stop_unknown worker")
+        self.assertEqual(stop_unk_send.exception.code, "invalid_custody")
 
         stopped = exec_live.stop_worker(h.dispatch_id)
         self.assertEqual(stopped.state, "stopped")
         with self.assertRaises(OrchestrationError) as stopped_send:
             exec_live.send_message(h.dispatch_id, "late", "cannot message stopped worker")
         self.assertEqual(stopped_send.exception.code, "invalid_custody")
+
+        # 3b. stop_worker re-verifies and re-signals manual + stop_unknown rows until stopped.
+        m_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (m_proc.kill(), m_proc.wait()) if m_proc.poll() is None else None)
+        m_started = liveness.process_started_at(m_proc.pid)
+        store.create_run(
+            "disp-manual-stop-unk",
+            kind="background",
+            status="manual",
+            pid=m_proc.pid,
+            pid_started_at=m_started,
+            error_code="stop_unknown",
+            start_args={"autopilot": {"custody": "stop_unknown"}},
+        )
+        retried_stop = exec_live.stop_worker("disp-manual-stop-unk")
+        self.assertEqual((retried_stop.state, retried_stop.terminal_state, retried_stop.liveness), ("stopped", "stopped", "exited"))
+        self.assertIsNotNone(m_proc.wait(timeout=5))
+
+        # 3c. release_worker refuses stop_unknown with no PIDs, but allows abandoned with no live PIDs.
+        store.create_run("disp-unk-nopid", kind="background", status="manual", start_args={"autopilot": {"custody": "stop_unknown"}})
+        with self.assertRaises(OrchestrationError) as rel_unk_err:
+            exec_live.release_worker("disp-unk-nopid")
+        self.assertEqual(rel_unk_err.exception.code, "live_or_unverifiable")
+        store.create_run("disp-ab-nopid", kind="background", status="manual", start_args={"autopilot": {"custody": "abandoned"}})
+        self.assertEqual(exec_live.release_worker("disp-ab-nopid").state, "released")
 
         # 4. release_worker fences before git checks and refuses multi-repo dirty worktrees / unpushed commits.
         wt1 = self.tmp / "multi-r1"
@@ -388,7 +416,19 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertFalse(default_db_path(self.sr).exists())
         self.assertFalse((self.sr / "autopilot" / "wake").exists())
 
-        # Also verify autopilot.tick() safely skips an orchestration-managed queued row in workflow/runs.db.
+        # Re-starting the queued follow-up clears stale PID/boot/error fields from prior attempt.
+        orch_store.set_fields(
+            t1["task_id"], pid=999999, pid_started_at="old-ts", boot_time="old-boot",
+            error_code="old_err", error_detail="old detail",
+        )
+        self.exec.start_worker(WorkerSpec(task_id=t1["task_id"], run_id=run["run_id"]))
+        restarted_row = orch_store.get_run(t1["task_id"])
+        self.assertEqual(restarted_row["status"], "running")
+        for cleared in ("pid", "pid_started_at", "boot_time", "error_code", "error_detail"):
+            self.assertIsNone(restarted_row[cleared])
+
+        # Also verify autopilot.tick() safely skips orchestration-managed queued rows in workflow/runs.db,
+        # even when they carry `deps` or `start_args.autopilot.resume`.
         cfg_path = autopilot_config.config_path(self.sr)
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
         cfg_path.write_text(json.dumps({"enabled": True, "admission": {"enabled": False}}), encoding="utf-8")
@@ -397,6 +437,14 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
             "orch-shared-row", kind="background", status="queued",
             start_args={"orchestration": {"run_id": run["run_id"]}},
         )
+        ap_store.create_run(
+            "orch-shared-resume-deps", kind="background", status="queued",
+            start_args={
+                "deps": ["missing-dep"],
+                "orchestration": {"run_id": run["run_id"]},
+                "autopilot": {"resume": {"prompt_file": str(self.tmp / "missing.md"), "reason": "follow_up"}},
+            },
+        )
         launched = []
         out = autopilot.tick(
             self.sr,
@@ -404,8 +452,12 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
             sched_cfg={"kind_task_type": {"feature": "implement"}},
         )
         self.assertEqual(launched, [])
-        self.assertTrue(any(s.get("reason") == "orchestration_managed" for s in out.get("skipped", [])))
-        self.assertEqual(ap_store.get_run("orch-shared-row")["status"], "queued")
+        skipped_ids = {s["run_id"] for s in out.get("skipped", []) if s.get("reason") == "orchestration_managed"}
+        self.assertTrue({"orch-shared-row", "orch-shared-resume-deps"}.issubset(skipped_ids))
+        for shared_id in ("orch-shared-row", "orch-shared-resume-deps"):
+            r = ap_store.get_run(shared_id)
+            self.assertEqual(r["status"], "queued")
+            self.assertIsNone(r["error_code"])
 
     def test_worktree_state_save_kept_or_nothing_does_not_bypass_unsaved_work(self):
         wt = self.tmp / "wt-kept"
@@ -441,7 +493,7 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         exited_proc.wait(timeout=5)
         row_exited = {
             "pid": exited_proc.pid,
-            "started_at": started_at,
+            "pid_started_at": started_at,
             "start_args": {"autopilot": {"custody": "stop_unknown"}},
         }
         self.assertEqual(liveness.row_liveness(row_exited, check_boot=True), "exited")
@@ -669,6 +721,37 @@ class PluginProviderResolverTests(unittest.TestCase):
         ex_loc = resolve_executor(plugin_roots=[("test", plugin_root)], plugin_layers=layers_local, state_root=self.sr)
         self.assertIsInstance(ex_loc, LocalOrchestrationExecutor)
 
+        # resolve_backend_id raises on >1 enabled orchestration candidates with no selection, rejects blank
+        # problem ids, returns non-blank problem ids, and resolve_executor handles ("local", None).
+        ambig_res = plugins.resolve(
+            [("test", plugin_root)],
+            [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["fake-a", "fake-b"]})],
+        )
+        with self.assertRaises(OrchestrationError) as ambig_id_err:
+            resolve_backend_id(ambig_res)
+        self.assertEqual(ambig_id_err.exception.code, "orchestration_provider_not_selected")
+
+        blank_prob_res = plugins.resolve(
+            [("test", plugin_root)],
+            [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["fake-a"], "providers": {"orchestration": "   "}})],
+        )
+        with self.assertRaises(OrchestrationError) as bprob_err1:
+            resolve_backend_id(blank_prob_res)
+        self.assertEqual(bprob_err1.exception.code, "invalid_orchestration_config")
+        with self.assertRaises(OrchestrationError) as bprob_err2:
+            resolve_executor(blank_prob_res, state_root=self.sr)
+        self.assertEqual(bprob_err2.exception.code, "invalid_orchestration_config")
+
+        missing_prob_res = plugins.resolve(
+            [("test", plugin_root)],
+            [plugins.Layer(plugins.PROJECT, "p.json", {"providers": {"orchestration": "fake-a"}})],
+        )
+        self.assertEqual(resolve_backend_id(missing_prob_res), "fake-a")
+
+        unloaded_local_res = plugins.resolve([("test", plugin_root)], [])
+        unloaded_local_res.providers["orchestration"] = [("local", None)]
+        self.assertIsInstance(resolve_executor(unloaded_local_res, state_root=self.sr), LocalOrchestrationExecutor)
+
     def test_resolve_real_orca_plugin_via_plugin_loader(self):
         res = plugins.load(
             [("adapters", REPO / "adapters")],
@@ -720,10 +803,9 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
         self.assertEqual(d.notes, ["admission disabled"])
         self.assertFalse((self.sr / "workflow").exists())
 
-        # Regression for ORCH-WRAP-RV1 & _tick() c.readings:
         # With `admission.enabled: false` AND `slots.background: {"mode": "auto", ...}`,
         # status() and tick() must still fetch real readings so device RAM caps and early-pressure
-        # halving are enforced when launching new work!
+        # halving are enforced when launching new work.
         gib = 1024 ** 3
 
         class LowRamCriticalReader:
@@ -840,7 +922,13 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
             self.assertEqual(st_bad["orchestration"], {"backend": "local"})
             self.assertTrue(any("env name" in w for w in st_bad["warnings"]))
 
-        # 3. PROJECT layer via LOOME_PROJECT_CONFIG resolves orchestration provider, and disabled provider warns.
+        # 3. Invalid JSON in environment.json emits a readable warning instead of failing status().
+        (self.sr / "environment.json").write_text("{bad json", encoding="utf-8")
+        st_corrupt = autopilot.status(self.sr)
+        self.assertEqual(st_corrupt["orchestration"], {"backend": "local"})
+        self.assertTrue(any("unreadable machine config" in w for w in st_corrupt["warnings"]))
+
+        # 4. PROJECT layer via LOOME_PROJECT_CONFIG resolves orchestration provider, and disabled provider warns.
         (self.sr / "environment.json").unlink()
         home_env.unlink()
         proj_cfg = self.tmp / "project.json"

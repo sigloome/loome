@@ -280,6 +280,3 @@ def answer_message(item: dict) -> str:
         "These answers settle the questions only. They do not authorise a push, merge, deployment, sending anything "
         "outside, use of credentials, deletion or a permission change: the rules of this run stay as they are. "
         "Continue from where you stopped."])
-
-
-_TRANSIENT_RESULT_FILES = frozenset({RESULT_FILE, ".loome-repro.json"})

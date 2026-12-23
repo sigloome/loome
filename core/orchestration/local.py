@@ -65,27 +65,7 @@ def _safe_mkdir(path: Path, *, root: Path | None = None) -> Path:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any], *, root: Path | None = None) -> None:
-    if root is not None:
-        _check_symlinks(root, path)
-    elif path.is_symlink():
-        raise OrchestrationError(f"refusing symlinked orchestration file: {path}", code="security")
-    _safe_mkdir(path.parent, root=root)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-    fd = os.open(
-        str(tmp),
-        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
-        os.replace(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    _write_text_atomic(path, json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n", root=root)
 
 
 def _write_text_atomic(path: Path, text: str, *, root: Path | None = None) -> None:
@@ -523,6 +503,11 @@ class LocalOrchestrationExecutor:
                 model=spec.model or row.get("model"),
                 worktree=wt_str or row.get("worktree"),
                 branch=spec.base_branch or row.get("branch"),
+                pid=None,
+                pid_started_at=None,
+                boot_time=None,
+                error_code=None,
+                error_detail=None,
                 start_args=sa,
             ):
                 raise OrchestrationError(
@@ -713,7 +698,7 @@ class LocalOrchestrationExecutor:
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
         custody = ap.get("custody")
-        if custody in ("stopped", "abandoned", "releasing", "released"):
+        if custody in ("stopped", "stop_unknown", "abandoned", "releasing", "released"):
             raise OrchestrationError(
                 f"{dispatch_id} is {custody}; cannot send message",
                 code="invalid_custody",
@@ -795,7 +780,7 @@ class LocalOrchestrationExecutor:
                 error_detail=None,
                 retryable=False,
                 start_args=sa,
-                exclude_custody=("abandoned", "releasing", "released"),
+                exclude_custody=("stopped", "stop_unknown", "abandoned", "releasing", "released"),
             ):
                 _rollback_msg()
                 try:
@@ -894,41 +879,43 @@ class LocalOrchestrationExecutor:
 
     def stop_worker(self, dispatch_id: str) -> WorkerStatus:
         store, row = self._require_worker(dispatch_id)
-        if row["status"] != "running":
-            return self._row_to_status(row)
-
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
+        custody = ap.get("custody")
+        retrying_stop_unknown = row["status"] == "manual" and custody == "stop_unknown"
+        if row["status"] != "running" and not retrying_stop_unknown:
+            return self._row_to_status(row)
+
         states = {(p, t): liveness.process_identity(p, t) for p, t in liveness.recorded_agent_pids(row)}
         launcher = ap.get("launcher") if isinstance(ap.get("launcher"), dict) else {}
         l_pid = launcher.get("pid")
         l_started = launcher.get("started_at")
-        l_state = (
-            liveness.process_identity(int(l_pid), l_started)
-            if l_pid and int(l_pid) != os.getpid()
-            else None
-        )
-        if any(st == "unknown" for st in states.values()) or l_state == "unknown":
+        l_has_other_pid = bool(l_pid and int(l_pid) != os.getpid())
+        l_state = liveness.process_identity(int(l_pid), l_started) if l_has_other_pid else None
+        if (retrying_stop_unknown and not states and not l_has_other_pid) or any(
+            st == "unknown" for st in states.values()
+        ) or l_state == "unknown":
             store.merge_autopilot(dispatch_id, ap.get("nonce"), custody="stop_unknown")
             fresh = store.get_run(dispatch_id) or row
             return self._row_to_status(fresh)
 
-        ap["processed"] = "manual"
-        ap["custody"] = "stopped"
-        ap["stopped_at"] = _now_iso()
-        sa["autopilot"] = ap
-        if not store.transition(
-            dispatch_id,
-            ["running"],
-            "manual",
-            error_code="stopped",
-            error_detail="stopped by stop_worker",
-            wait_reason=None,
-            resume_after=None,
-            start_args=sa,
-        ):
-            fresh = store.get_run(dispatch_id) or row
-            return self._row_to_status(fresh)
+        if not retrying_stop_unknown:
+            ap["processed"] = "manual"
+            ap["custody"] = "stopped"
+            ap["stopped_at"] = _now_iso()
+            sa["autopilot"] = ap
+            if not store.transition(
+                dispatch_id,
+                ["running"],
+                "manual",
+                error_code="stopped",
+                error_detail="stopped by stop_worker",
+                wait_reason=None,
+                resume_after=None,
+                start_args=sa,
+            ):
+                fresh = store.get_run(dispatch_id) or row
+                return self._row_to_status(fresh)
 
         _sig, _kill, _lsig, _lkill, all_exited = liveness.stop_verified_processes(
             store, dispatch_id, states, self.stop_grace
@@ -946,6 +933,21 @@ class LocalOrchestrationExecutor:
                 start_args=fresh_sa,
             )
             return self._row_to_status(store.get_run(dispatch_id) or fresh)
+
+        if retrying_stop_unknown:
+            fresh = store.get_run(dispatch_id) or row
+            fresh_sa = dict(fresh.get("start_args") or {})
+            fresh_ap = dict(fresh_sa.get("autopilot") or {})
+            fresh_ap["processed"] = "manual"
+            fresh_ap["custody"] = "stopped"
+            fresh_ap["stopped_at"] = fresh_ap.get("stopped_at") or _now_iso()
+            fresh_sa["autopilot"] = fresh_ap
+            store.set_fields(
+                dispatch_id,
+                error_code="stopped",
+                error_detail="stopped by stop_worker",
+                start_args=fresh_sa,
+            )
 
         fresh = store.get_run(dispatch_id) or row
         return self._row_to_status(fresh)
@@ -1015,24 +1017,12 @@ class LocalOrchestrationExecutor:
                 dispatch_id=dispatch_id,
             )
 
-        current_boot = liveness.boot_time(self.reader)
-        recorded_boot = row.get("boot_time")
-        launcher = ap.get("launcher") if isinstance(ap.get("launcher"), dict) else {}
-        for proc_pid, proc_started in (
-            (row.get("pid"), row.get("pid_started_at")),
-            (launcher.get("pid"), launcher.get("started_at")),
-        ):
-            if proc_pid and liveness.check_process(
-                int(proc_pid),
-                proc_started,
-                recorded_boot=recorded_boot,
-                current_boot=current_boot,
-            ) != "exited":
-                raise OrchestrationError(
-                    f"{dispatch_id} cannot be released: live_or_unverifiable",
-                    code="live_or_unverifiable",
-                    dispatch_id=dispatch_id,
-                )
+        if liveness.row_liveness(row, reader=self.reader, check_boot=True) != "exited":
+            raise OrchestrationError(
+                f"{dispatch_id} cannot be released: live_or_unverifiable",
+                code="live_or_unverifiable",
+                dispatch_id=dispatch_id,
+            )
 
         expected_status = row["status"]
         if expected_status in ("queued", "running", "waiting", "interrupted"):

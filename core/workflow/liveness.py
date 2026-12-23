@@ -155,6 +155,8 @@ def signal_process(pid: int, sig: int) -> bool:
 
 def try_reap_child(pid: int) -> None:
     """Reap an exited direct child process so it does not linger as a zombie."""
+    if pid <= 0:
+        return
     try:
         os.waitpid(pid, os.WNOHANG)
     except ChildProcessError:

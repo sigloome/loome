@@ -2766,9 +2766,13 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     """Claim a queued row under its slot and start or resume it detached.
 
     Returns "started", "no_slot" (the row stays queued), "no_quota" (pre-clone quota check found
-    no eligible pool), "dep_blocked", "deps_pending", "dropped" (a new item row that could not be
-    started: its row is deleted, nothing external is left behind) or "manual".
+    no eligible pool), "dep_blocked", "deps_pending", "skipped", "dropped" (a new item row that
+    could not be started: its row is deleted, nothing external is left behind) or "manual".
     """
+    sa = _sa(row)
+    if isinstance(sa.get("orchestration"), dict):
+        c.out["skipped"].append({"run_id": row["run_id"], "reason": "orchestration_managed"})
+        return "skipped"
     dep_st = c.store.dep_status(row["run_id"])
     if not dep_st["satisfied"]:
         if dep_st["blocked"]:
@@ -2790,7 +2794,6 @@ def _launch_row(c: _Ctx, row: dict) -> str:
         return "deps_pending"
     if row.get("error_code") == "dep_blocked":
         c.store.set_fields(row["run_id"], error_code=None, error_detail=None)
-    sa = _sa(row)
     ap = _ap(sa)
     resume = ap.get("resume")
     restart = resume and resume.get("reason") == "restart"
@@ -2809,9 +2812,6 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             sa["prompt_file"] = resume["prompt_file"]
             ap["restart_messages"] = resume.get("messages", [])
             ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
-    elif isinstance(sa.get("orchestration"), dict):
-        c.out["skipped"].append({"run_id": row["run_id"], "reason": "orchestration_managed"})
-        return "skipped"
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
@@ -5335,7 +5335,8 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     if machine_file is not None:
         try:
             data = json.loads(machine_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            warnings.append(f"ignoring unreadable machine config {machine_file}: {exc}")
             data = None
         if isinstance(data, dict):
             if "env" in data:
@@ -5361,7 +5362,8 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
         if inside:
             try:
                 pdata = json.loads(person_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                warnings.append(f"ignoring unreadable environment config {person_file}: {exc}")
                 pdata = None
             if isinstance(pdata, dict) and "plugins" in pdata:
                 layers.append(plugins.Layer(plugins.PERSON, str(person_file), pdata.get("plugins")))
@@ -5407,7 +5409,14 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     plugin_layers, warnings = _read_plugin_layers(sr)
     if cfg.get("models"):
         warnings.append("`models` is set but background runs do not apply it yet")
-    plugin_res = plugins.resolve([("adapters", adapters_dir)], plugin_layers)
+    plugin_roots: list[tuple[str, Path]] = [("adapters", adapters_dir)]
+    for label, pdir in (
+        ("user", Path.home() / ".loome" / "user" / "plugins"),
+        ("external", Path.home() / ".loome" / "local" / "external"),
+    ):
+        if not pdir.is_symlink() and pdir.is_dir():
+            plugin_roots.append((label, pdir))
+    plugin_res = plugins.resolve(plugin_roots, plugin_layers)
     try:
         orch_backend = resolve_backend_id(plugin_res, plugin_layers=plugin_layers)
     except OrchestrationError as exc:

@@ -98,12 +98,29 @@ def resolve_backend_id(
             )
         return pid.strip()
 
+    prob_id = _extract_selected_from_problems(problems)
+    if prob_id is not None:
+        if not prob_id.strip():
+            raise OrchestrationError(
+                "invalid blank orchestration provider id",
+                code="invalid_orchestration_config",
+                detail={"orchestration": prob_id, "problems": problems},
+            )
+        return prob_id.strip()
+
     if explicit is not None:
         return explicit
 
     candidates = _enabled_orchestration_plugins(res)
     if len(candidates) == 1:
         return candidates[0]
+    if len(candidates) > 1:
+        raise OrchestrationError(
+            f"multiple orchestration plugins enabled ({', '.join(candidates)}); "
+            "select one in plugins.providers.orchestration",
+            code="orchestration_provider_not_selected",
+            detail={"candidates": candidates, "problems": problems},
+        )
     return "local"
 
 
@@ -231,6 +248,14 @@ def resolve_executor(
     if not providers:
         prob_id = _extract_selected_from_problems(problems)
         effective_selected = selected_id if selected_id is not None else prob_id
+        if effective_selected is not None and not effective_selected.strip():
+            raise OrchestrationError(
+                "invalid blank orchestration provider id",
+                code="invalid_orchestration_config",
+                detail={"orchestration": effective_selected, "problems": problems},
+            )
+        if effective_selected is not None:
+            effective_selected = effective_selected.strip()
         if effective_selected == "local" and "local" not in plugin_map:
             return _instantiate_local(state_root, local_kwargs, extra)
         if effective_selected not in (None, "local") or any(
@@ -255,7 +280,7 @@ def resolve_executor(
             detail={"orchestration": pid},
         )
     pid = pid.strip()
-    if pid == "local" and provider is LocalOrchestrationExecutor:
+    if pid == "local" and provider in (None, LocalOrchestrationExecutor):
         return _instantiate_local(state_root, local_kwargs, extra)
 
     if isinstance(provider, OrchestrationExecutor) and not isinstance(provider, type):
