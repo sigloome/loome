@@ -52,8 +52,8 @@ class CloudSetupScriptTests(SyncTestCase):
         self.assertIn("svc", json.loads((target / ".mcp.json").read_text())["mcpServers"])
         self.assertEqual(self.g(target, "status", "--porcelain", env=env_c).stdout, "")
         # Records restored from both repos.
-        self.assertEqual(self.numbers(env_c, "iteration", target), ["9.9.9"])
-        self.assertEqual(self.numbers(env_c, "intake", target), ["IN-20260101-001"])
+        self.assertEqual(self.numbers(env_c, "work_item", target, "--visibility", "shared"), ["9.9.9"])
+        self.assertEqual(self.numbers(env_c, "work_item", target, "--visibility", "private"), ["IN-20260101-001"])
         # Local posture, hooks and broad allow rules did not leak into cloud.
         claude = json.loads((home_c / ".claude/settings.json").read_text())
         self.assertNotIn("defaultMode", claude.get("permissions", {}))
@@ -195,9 +195,9 @@ class ColleagueOnboardingTests(SyncTestCase):
         # Project rules, connectors and shared records arrived.
         self.assertTrue((target / ".loome/config/rules.md").is_file())
         self.assertIn("svc", json.loads((target / ".mcp.json").read_text())["mcpServers"])
-        self.assertEqual(self.numbers(env_col, "iteration", target), ["9.9.9"])
-        # Owner's private intake and owner's personal skill stay out; colleague's own skill is linked.
-        self.assertEqual(self.numbers(env_col, "intake", target), [])
+        self.assertEqual(self.numbers(env_col, "work_item", target, "--visibility", "shared"), ["9.9.9"])
+        # Owner's private work items and owner's personal skill stay out; colleague's own skill is linked.
+        self.assertEqual(self.numbers(env_col, "work_item", target, "--visibility", "private"), [])
         self.assertTrue((home_col / ".claude/skills/col-notes").is_symlink())
         self.assertFalse((home_col / ".claude/skills/owner-weekly").exists())
         # Colleague's stricter deny rule applied; owner's local rules did not.

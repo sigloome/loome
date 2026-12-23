@@ -97,7 +97,7 @@ Permission gates, a pending result file or a changed worktree stop automatic han
 delivery.py quota refresh
 delivery.py quota status [--refresh]
 delivery.py quota pick --task-type T [--kind K] [--impl-host H]
-delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--intake REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE | --scheduled] [--dry-run]
+delivery.py run start --task-type T|--kind K --cwd DIR --prompt-file F [--work-item REF] [--pool P] [--impl-host H] [--tools A,B] [--write|--no-write] [--timeout S] [--out FILE | --scheduled] [--dry-run]
 delivery.py run resume-due [--dry-run]
 delivery.py run resume --run-id ID --nonce N --prompt-file F  (autopilot-claimed running row)
 delivery.py run list [--status S]

@@ -10,13 +10,13 @@ from typing import Any
 from urllib.parse import urlparse
 
 COMPLETION_EVENTS = [
-    "intake.done",
-    "iteration.mr_ready",
-    "iteration.test_deployed",
-    "iteration.accepted",
-    "iteration.merged",
-    "iteration.released",
-    "iteration.completed",
+    "work_item.done",
+    "work_item.mr_ready",
+    "work_item.test_deployed",
+    "work_item.accepted",
+    "work_item.merged",
+    "work_item.released",
+    "work_item.completed",
 ]
 CALLBACK_ID = "cb-gitlab-completion"
 DEFAULT_MODE = "auto"

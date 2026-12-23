@@ -77,38 +77,38 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
             "then": {"auto_start": False},
         })
 
-        # Verify rules and callbacks work end-to-end via delivery.py intake add + show.
+        # Verify rules and callbacks work end-to-end via delivery.py work-item add + show.
         tapd_added = self.delivery(
-            self.proj, "intake", "add",
+            self.proj, "work-item", "add",
             "--source", "tapd", "--ref", "story:11001", "--title", "PM assigned TAPD story",
             "--requester", "pm_user", "--assignee", "alice", "--kind", "feature",
             "--priority", "P1", "--by", "collector",
         )["data"]
-        tapd_item = self.delivery(self.proj, "intake", "show", tapd_added["id"])["data"]
-        self.assertEqual(tapd_item["status"], "accepted")
+        tapd_item = self.delivery(self.proj, "work-item", "show", tapd_added["id"])["data"]
+        self.assertEqual(tapd_item["status"], "ready")
         self.assertFalse(tapd_item["auto_start"])
         self.assertEqual(tapd_item["priority"], "P1")
         self.assertTrue(any(c["id"] == "cb-tapd-completion" for c in tapd_item["callbacks"]))
 
         # Owner-raised item auto-starts.
         owner_added = self.delivery(
-            self.proj, "intake", "add",
+            self.proj, "work-item", "add",
             "--source", "manual", "--ref", "2026-12-22-owner-task", "--title", "Owner feature",
             "--requester", "alice", "--kind", "feature", "--by", "alice",
         )["data"]
-        owner_item = self.delivery(self.proj, "intake", "show", owner_added["id"])["data"]
-        self.assertEqual(owner_item["status"], "accepted")
+        owner_item = self.delivery(self.proj, "work-item", "show", owner_added["id"])["data"]
+        self.assertEqual(owner_item["status"], "ready")
         self.assertTrue(owner_item["auto_start"])
 
-        # GitLab item assigned to owner stays new (manual confirmation default), with GitLab callback attached.
+        # GitLab item assigned to owner stays intake (manual confirmation default), with GitLab callback attached.
         gl_added = self.delivery(
-            self.proj, "intake", "add",
+            self.proj, "work-item", "add",
             "--source", "gitlab", "--ref", "team/app#42", "--title", "GitLab issue",
             "--requester", "colleague", "--assignee", "alice", "--kind", "feature",
             "--by", "collector",
         )["data"]
-        gl_item = self.delivery(self.proj, "intake", "show", gl_added["id"])["data"]
-        self.assertEqual(gl_item["status"], "new")
+        gl_item = self.delivery(self.proj, "work-item", "show", gl_added["id"])["data"]
+        self.assertEqual(gl_item["status"], "intake")
         self.assertTrue(any(c["id"] == "cb-gitlab-completion" for c in gl_item["callbacks"]))
 
         # Doctor passes with zero workflow problems or warnings.
@@ -467,7 +467,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
             "delivery": {
                 "project": "proj-bad-cb",
                 "roles": {"owner": "alice"},
-                "callbacks": {"defaults": [{"kind": "bogus", "on": ["intake.done"]}]},
+                "callbacks": {"defaults": [{"kind": "bogus", "on": ["work_item.done"]}]},
             },
         }) + "\n", encoding="utf-8")
         (bad_cb / ".loome/config/intake-rules.json").write_text(json.dumps({
@@ -506,7 +506,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
             "delivery": {
                 "project": "proj-with-biz",
                 "roles": {"owner": "alice"},
-                "callbacks": {"defaults": [{"kind": "bogus", "on": ["intake.done"]}]},
+                "callbacks": {"defaults": [{"kind": "bogus", "on": ["work_item.done"]}]},
             },
         }) + "\n", encoding="utf-8")
         (proj_reg / ".loome/config/intake-rules.json").write_text(json.dumps({
@@ -692,7 +692,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
 
         # 4. Syntactically broken intake-rules.json / invalid callback spec -> PROBLEM (exit 1).
         ir_path.write_text("{not valid json", encoding="utf-8")
-        pj["delivery"]["callbacks"]["defaults"] = [{"kind": "bogus", "on": ["intake.done"]}]
+        pj["delivery"]["callbacks"]["defaults"] = [{"kind": "bogus", "on": ["work_item.done"]}]
         pj_path.write_text(json.dumps(pj), encoding="utf-8")
         d = run_doc()
         self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
@@ -711,7 +711,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         pj["delivery"]["callbacks"]["defaults"] = [{
             "kind": "notify",
             "adapter": "hooksonly",
-            "on": ["intake.done"],
+            "on": ["work_item.done"],
         }]
         pj_path.write_text(json.dumps(pj), encoding="utf-8")
         d = run_doc()
@@ -732,10 +732,10 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         ir_path.write_text(json.dumps(ir_unhash), encoding="utf-8")
         pj = json.loads(json.dumps(base_pj))
         pj["delivery"]["callbacks"]["defaults"] = [
-            {"kind": ["notify"], "on": ["intake.done"]},
-            {"kind": "notify", "trust_zone": {"bad": 1}, "mode": ["draft"], "on": ["intake.done"]},
-            {"kind": "loop", "actions": [{"bad": 1}], "on": ["iteration.merged"]},
-            {"kind": "notify", "trust_zone": None, "on": ["intake.done"]},
+            {"kind": ["notify"], "on": ["work_item.done"]},
+            {"kind": "notify", "trust_zone": {"bad": 1}, "mode": ["draft"], "on": ["work_item.done"]},
+            {"kind": "loop", "actions": [{"bad": 1}], "on": ["work_item.merged"]},
+            {"kind": "notify", "trust_zone": None, "on": ["work_item.done"]},
         ]
         pj_path.write_text(json.dumps(pj), encoding="utf-8")
         d = run_doc()

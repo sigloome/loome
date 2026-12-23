@@ -70,7 +70,7 @@ DEFAULT_CALLBACKS_CONFIG = {
         {
             "id": "cb-builtin-origin-notify",
             "when": {"has_channel_origin": True},
-            "on": ["intake.done", "iteration.test_deployed", "iteration.released"],
+            "on": ["work_item.done", "work_item.test_deployed", "work_item.released"],
             "kind": "notify",
             "target": "origin_all_reporters",
             "mention": True,
@@ -80,12 +80,12 @@ DEFAULT_CALLBACKS_CONFIG = {
         },
         {
             "id": "cb-builtin-unblock",
-            "on": ["intake.done", "iteration.released", "iteration.completed"],
+            "on": ["work_item.done", "work_item.released", "work_item.completed"],
             "kind": "unblock",
         },
         {
             "id": "cb-builtin-loop",
-            "on": ["iteration.merged", "iteration.released", "iteration.completed"],
+            "on": ["work_item.merged", "work_item.released", "work_item.completed"],
             "kind": "loop",
             "actions": ["record_fixed_in", "promote_decisions_preview", "checks_sync_hint"],
         },

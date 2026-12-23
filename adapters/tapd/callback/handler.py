@@ -86,14 +86,14 @@ def evaluate_status_check(
     status_reason = "No TAPD status change needed; post update comment."
 
     if etype == "bug":
-        if event in ("iteration.released", "iteration.completed") and ctx.get("verified") is True:
+        if event in ("work_item.released", "work_item.completed") and ctx.get("verified") is True:
             suggested_status = "closed"
             if current_status != "closed":
                 proposed_updates["status"] = "closed"
                 status_reason = "Bug fix released and verified; propose closing TAPD bug."
             else:
                 status_reason = "TAPD bug is already closed; post completion comment only."
-        elif event in ("intake.done", "iteration.accepted", "iteration.merged", "iteration.test_deployed", "iteration.released", "iteration.completed"):
+        elif event in ("work_item.done", "work_item.accepted", "work_item.merged", "work_item.test_deployed", "work_item.released", "work_item.completed"):
             suggested_status = "resolved"
             suggested_assignee = tester
             if current_status not in ("resolved", "verified", "closed"):
@@ -101,7 +101,7 @@ def evaluate_status_check(
             if tester:
                 proposed_updates["current_owner"] = tester
             status_reason = "Bug fix is ready for verification; propose marking TAPD bug `resolved` and assigning tester."
-        elif event == "iteration.mr_ready":
+        elif event == "work_item.mr_ready":
             suggested_status = "in_progress"
             if current_status in ("new", "reopened"):
                 proposed_updates["status"] = "in_progress"
@@ -109,14 +109,14 @@ def evaluate_status_check(
 
     elif etype == "task":
         # TAPD tasks use open / progressing / done (adapters/tapd/requirements/provider.md).
-        if event in ("intake.done", "iteration.accepted", "iteration.merged", "iteration.released", "iteration.completed"):
+        if event in ("work_item.done", "work_item.accepted", "work_item.merged", "work_item.released", "work_item.completed"):
             suggested_status = "done"
             if current_status != "done":
                 proposed_updates["status"] = "done"
                 status_reason = f"Task work verified on `{event}`; propose marking TAPD task `done`."
             else:
                 status_reason = "TAPD task is already `done`; post completion comment only."
-        elif event in ("iteration.mr_ready", "iteration.test_deployed"):
+        elif event in ("work_item.mr_ready", "work_item.test_deployed"):
             suggested_status = "progressing"
             if current_status == "open":
                 proposed_updates["status"] = "progressing"
@@ -124,14 +124,14 @@ def evaluate_status_check(
 
     else:  # story
         explicit_target = str(ctx.get("target_status")).strip() if ctx.get("target_status") else None
-        if event in ("intake.done", "iteration.released", "iteration.completed"):
+        if event in ("work_item.done", "work_item.released", "work_item.completed"):
             suggested_status = explicit_target or ("done" if ctx.get("verified") is True else "resolved")
             if current_status not in end_states and current_status != suggested_status:
                 proposed_updates["status"] = suggested_status
                 status_reason = f"Story reached `{event}`; propose transitioning TAPD story from `{current_status}` to `{suggested_status}` (verify workflow transitions)."
             else:
                 status_reason = f"TAPD story is already `{current_status}`; post completion comment only."
-        elif event == "iteration.test_deployed":
+        elif event == "work_item.test_deployed":
             suggested_status = explicit_target or "testing"
             suggested_assignee = tester
             if current_status not in end_states and current_status != suggested_status:
@@ -139,7 +139,7 @@ def evaluate_status_check(
             if tester:
                 proposed_updates["owner"] = tester
             status_reason = "Deployed to test; propose moving TAPD story to `testing` and assigning tester."
-        elif event == "iteration.merged":
+        elif event == "work_item.merged":
             suggested_status = explicit_target or "resolved"
             suggested_assignee = tester
             if current_status not in end_states and current_status != suggested_status:
@@ -147,7 +147,7 @@ def evaluate_status_check(
             if tester:
                 proposed_updates["owner"] = tester
             status_reason = "MR merged; propose moving TAPD story to `resolved` for verification."
-        elif event in ("iteration.mr_ready", "iteration.accepted"):
+        elif event in ("work_item.mr_ready", "work_item.accepted"):
             suggested_status = explicit_target or "developing"
             if current_status not in end_states and current_status != suggested_status:
                 proposed_updates["status"] = suggested_status
@@ -180,7 +180,9 @@ def render_comment(
     """Render the TAPD completion comment body and title."""
     event = str(payload.get("event") or "completed")
     item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    it_info = payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
+    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else (
+        payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
+    )
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
 
@@ -197,8 +199,8 @@ def render_comment(
         f"- **TAPD Entity**: `{ref_display}`",
         f"- **Summary**: {payload.get('summary') or 'Completed.'}",
     ]
-    if it_info:
-        lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
+    if wi_info:
+        lines.append(f"- **Work Item Ref**: {wi_info.get('label') or wi_info.get('id')} (phase: {wi_info.get('phase') or '-'})")
 
     link_lines: list[str] = []
     for mr in links.get("mr_urls") or []:

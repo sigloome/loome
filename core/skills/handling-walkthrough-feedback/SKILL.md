@@ -30,11 +30,11 @@ List format, in the user's language: `<n>. [kind] <what you understood> → <wha
 
 ## Commands
 
-- Iteration: `data q --kind iteration --brief --text <word>`, then `data get <alias>` for its full `id` and `project`, which the task needs.
-- Bug task: write `{"work_type": "bug", "walkthrough_round": <N>, "base_branch": "<feature branch>", "user_words": "<the part of the remark about this bug, verbatim>"}` to a file under `<state-root>/tmp/`, then `data add task --title "<symptom>" --project <project> --parent <full iteration id> --status in_progress --repo <repo> --data @<file>`. The file keeps the user's words out of the shell. Tasks are shared project records: replace real personal data in the words with a placeholder.
+- Parent work item: `data q --kind work_item --brief --text <word>`, then `data get <alias>` for its full `id` and `project`, which the child task needs.
+- Bug task: write `{"walkthrough_round": <N>, "base_branch": "<feature branch>", "user_words": "<the part of the remark about this bug, verbatim>"}` to a file under `<state-root>/tmp/`, then `data add work_item --type bug --visibility shared --title "<symptom>" --project <project> --parent <full work_item id> --status in_progress --repo <repo> --data @<file>`. The file keeps the user's words out of the shell. Shared `work_item`s are project records: replace real personal data in the words with a placeholder.
 - Status: fixed, reviewed and merged into the feature branch `data update <task> --status verifying`; accepted `--status done`; rejected `--status in_progress --set walkthrough_round=<N+1>`; not a bug after all, or not reproducible and dropped by the user, `--status cancelled --set reason="<why>"`.
-- The round's tasks: `tasks <iteration>` lists all of them; read `status` for the open ones.
-- Later work: `intake add … --kind feature --derived-from <iteration>` (`triaging-intake`).
+- The round's tasks: `tasks <work-item>` lists all of them; read `status` for the open ones.
+- Later work: `work-item add … --kind feature --derived-from <work-item>` (`triaging-intake`).
 
 ## Rubric
 

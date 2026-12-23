@@ -268,12 +268,12 @@ class OwnCommandTests(LoomeTestCase):
         for env in ("local", "colleague"):
             claude, codex = self.rendered(env)
             for cmd in (self.router_command(), f"python3 -B {STORE} data get it-1/D-2",
-                        f"python3 -B {STORE} intake list", f"python3 -B {STORE} config"):
+                        f"python3 -B {STORE} work-item list", f"python3 -B {STORE} config"):
                 self.assertTrue(covered(f"Bash({cmd})", claude), (env, cmd))
                 self.assertTrue(self.codex_allows(codex, cmd), (env, cmd))
 
     def test_record_writes_only_in_the_local_profile_and_nothing_broad(self):
-        write = f"python3 -B {STORE} intake add --source chat --ref 1 --title t"
+        write = f"python3 -B {STORE} work-item add --source chat --ref 1 --title t"
         claude, codex = self.rendered("local")
         self.assertTrue(self.codex_allows(codex, write))
         claude, codex = self.rendered("colleague")

@@ -130,10 +130,10 @@ class InitTests(InitTestCase):
                                         "repositories": "project/repositories.md"})
         self.assertEqual(sh(self.target, "git", "status", "--porcelain", env=self.env).stdout, "")
         # Records come from the workspace, its ignored local/ included, under the user's numbers.
-        it = self.data("q", "--kind", "iteration", "--brief")["data"]
-        self.assertEqual([r["number"] for r in it], ["9.9.9"])
-        intake = self.data("q", "--kind", "intake", "--brief")["data"]
-        self.assertEqual([r["number"] for r in intake], ["IN-20260101-001"])
+        shared_wi = self.data("q", "--kind", "work_item", "--visibility", "shared", "--brief")["data"]
+        self.assertEqual([r["number"] for r in shared_wi], ["9.9.9"])
+        private_wi = self.data("q", "--kind", "work_item", "--visibility", "private", "--brief")["data"]
+        self.assertEqual([r["number"] for r in private_wi], ["IN-20260101-001"])
         # Review hints, the business repo's clone command, and the summary.
         self.assertIn("REVIEW  modules/mixed", p.stdout)
         self.assertIn("--drop modules/mixed --keep modules/mixed/skills/team-chat;", p.stdout)

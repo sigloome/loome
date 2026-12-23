@@ -11,7 +11,7 @@ Put here:
 - `decisions/`: the batched decision-capture ledger, review bundle builder, deterministic verbatim recorder and batch labeler (`loome decisions`). See [decisions/README.md](decisions/README.md).
 - `environments/`: environment profiles (local, cloud, bot, colleague) that `loome restore --env` reads.
 - `permissions.json`: loome's default permission policy (which commands run without asking, which ask, which are refused), rendered by each host adapter. It names commands, not agent hosts or services. See "Permission policy" in [install/README.md](../install/README.md).
-- `delivery-workflow/`: the generic delivery workflow (intake, iterations, tasks, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
+- `delivery-workflow/`: the generic delivery workflow (unified `work_item` tree with private `feedback` sidecars, phases and gates) behind the `triaging-intake`, `requirements-management` and `development-workflow` skills. See [delivery-workflow/README.md](delivery-workflow/README.md).
 - `channel/`: messaging channel port and outbound pipeline (`polish` -> `sanitize`). See [channel/README.md](channel/README.md).
 - `runner/`: headless agent runner port (`RunnerRequest`, `RunnerResult`, `HeadlessRunner`). See [runner/README.md](runner/README.md).
 - `orchestration/`: host-neutral orchestration executor port (`WorkerSpec`, `WorkerHandle`, `WorkerStatus`, `OrchestrationExecutor`). See [orchestration/README.md](orchestration/README.md).

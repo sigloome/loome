@@ -22,8 +22,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--evidence", required=True)
     parser.add_argument("--phase")
-    parser.add_argument("--iteration",
-                        help="iteration reference for pre-release gate checks (default: evidence requirement_id)")
+    parser.add_argument("--work-item",
+                        help="work item reference for pre-release gate checks (default: evidence requirement_id)")
     parser.add_argument("--commit-time", action="store_true",
                         help="the commit hook's mode: a test run in the branch's history counts")
     parser.add_argument("--root", action="append",
@@ -32,13 +32,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
     pre_warns = []
     try:
-        if args.iteration is not None and gates.valid_iteration_ref(args.iteration) is None:
-            raise gates.GateError("usage", f"invalid --iteration reference: {args.iteration!r}")
+        if args.work_item is not None and gates.valid_work_item_ref(args.work_item) is None:
+            raise gates.GateError("usage", f"invalid --work-item reference: {args.work_item!r}")
         ok, message, phase = gates.check(args.evidence, args.phase, resolve=acceptance.resolver(),
                                          fresh="ancestor" if args.commit_time else "strict", here=args.root)
         if ok and phase in gates.PRE_RELEASE_PHASES:
             _, pre_warns = gates.evaluate_pre_release_gate(
-                data_mod.Data(), args.evidence, phase, iteration=args.iteration,
+                data_mod.Data(), args.evidence, phase, work_item=args.work_item,
             )
     except gates.GateError as exc:
         msg = str(exc)

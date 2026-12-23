@@ -3,7 +3,7 @@
 Boundary:
 - Orca owns: machine concurrency/resources, account/quota/preflight backoff, worktree
   creation/isolation (`new-top-level` / `new-child`), and worker runtime lifecycle.
-- Loome owns: governance inputs (intake/iteration, decisions, acceptance criteria, hooks),
+- Loome owns: governance inputs (work items, decisions, acceptance criteria, hooks),
   observed git artifact verification, read-only independent review (via `core/runner`),
   and HITL/delivery write-back.
 - Zero runtime state mirroring: nothing here imports `admission`, `slots`, `slot_sizing`,

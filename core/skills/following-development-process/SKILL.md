@@ -35,7 +35,7 @@ Release branches, environments and task platform details live in `paths.release_
 | `DP-1` | Every defect discovered during manual or browser inspection is turned into an automated regression test case (reproducing the defect and passing with the fix) before closing the task or submitting for merge | Defect found in manual or browser inspection (user-reported defects: `FB-1`) | Must-fix |
 | `DP-2` | User-requested task scope is never silently narrowed out of conservatism: the agent executes the full requested scope, or asks the user to clarify/confirm before reducing scope | Every requirement, task or fix | Must-fix |
 | `DP-3` | Once a requirement or task is authorized, the agent advances automatically across local stages (mapping, worktree, implementation, tests, review, verified-branch integration and cleanup) without pausing between stages to ask "shall I continue?" or offering optional next-step menus; it stops only at hard HITL gates (`<loome>/core/rules/asking-the-user.md`, including human acceptance where the review gate is `required`, and authorization for a shared business `main` or production) | Every authorized multi-stage requirement or task | Must-fix |
-| `DP-9` | Before merge and release, run `delivery.py gate pre-release <iteration>`: open `blocks_release` items block release; surface open `warns_release` reminders and unconfirmed modes to the user | Merge & release | Must-fix |
+| `DP-9` | Before merge and release, run `delivery.py gate pre-release <work-item>`: open `blocks_release` items block release; surface open `warns_release` reminders and unconfirmed modes to the user | Merge & release | Must-fix |
 
 ## Feedback becomes a test first
 

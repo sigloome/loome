@@ -254,7 +254,7 @@ def sync(binding: dict[str, Any]) -> dict[str, Any]:
         val = binding.get(key)
         return val.strip() if isinstance(val, str) and val.strip() else None
 
-    issue_url = _str("issue_url") or _str("issue_ref")
+    issue_url = _str("issue_url") or _str("work_item_ref") or _str("issue_ref")
     mr_url = _str("mr_url")
     title = _str("title") or _str("display_name")
     if not (issue_url or mr_url or title):
