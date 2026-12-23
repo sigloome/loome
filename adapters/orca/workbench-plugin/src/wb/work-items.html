@@ -303,6 +303,19 @@ html.dark .hb.A { color: #a5b4fc; }
 .faint { color: var(--faint); }
 .toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(20px); opacity: 0; background: var(--text); color: var(--panel); padding: 6px 12px; border-radius: 6px; font-size: 12px; transition: all .18s; pointer-events: none; }
 .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.wi-qacts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; }
+.wi-qacts.compact { margin-top: 4px; gap: 4px; }
+.wi-qbtn { padding: 2px 8px; border-radius: 5px; border: 1px solid var(--border-2); background: var(--panel); color: var(--text); font-size: 11.5px; cursor: pointer; line-height: 1.5; }
+.wi-qbtn:hover { background: var(--hover); }
+.wi-qbtn.primary { border-color: var(--green); color: var(--green); }
+.wi-qbtn.danger { border-color: var(--red); color: var(--red); }
+.wi-qbtn.link { border-color: var(--amber); color: var(--amber); }
+.wi-qbtn:disabled { opacity: .5; cursor: default; }
+.wi-qform { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 6px; width: 100%; }
+.wi-qinput { flex: 1 1 160px; min-width: 120px; padding: 3px 8px; border-radius: 5px; border: 1px solid var(--border-2); background: var(--bg); color: var(--text); font-size: 12px; }
+.wi-qsel { padding: 2px 6px; border-radius: 5px; border: 1px solid var(--border-2); background: var(--bg); color: var(--text); font-size: 11.5px; }
+.wi-qmsg { font-size: 11.5px; color: var(--muted); }
+.wi-qmsg.err { color: var(--red); }
 .list::-webkit-scrollbar, .detail::-webkit-scrollbar { width: 10px; }
 .list::-webkit-scrollbar-thumb, .detail::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
 </style>
@@ -365,6 +378,8 @@ ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
 ui.collapsed = ui.collapsed || {};
 ui.sel = ui.sel || null; ui.open = !!ui.open;
 ui.mode = ['triage', 'future', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage';
+const urlMode = new URLSearchParams(location.search).get('mode');
+if (urlMode && ['triage', 'future', 'all', 'agents', 'decide'].includes(urlMode)) ui.mode = urlMode;
 let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};
 
@@ -861,6 +876,90 @@ function wiMatches(wi) {
   }
   return true;
 }
+async function submitWorkItemDecision(wi, decision, extra, msgEl, buttonsToDisable) {
+  const ref = wi && (wi.alias || wi.number || wi.id);
+  if (!ref) return;
+  const payload = Object.assign({ action: 'work_item_decide', work_item: ref, decision }, extra || {});
+  if (wi.updated_at) payload.expect_updated_at = wi.updated_at;
+  if (buttonsToDisable) buttonsToDisable.forEach(b => { b.disabled = true; });
+  if (msgEl) { msgEl.className = 'wi-qmsg'; msgEl.textContent = '提交中…'; }
+  try {
+    const req = window.WBRequest || ((u, o) => fetch(u, o));
+    const res = await req('/api/action', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const j = await res.json().catch(() => null);
+    if (!res.ok || !j || j.ok === false) {
+      const errText = (j && (j.error || j.message)) || ('HTTP ' + res.status);
+      if (msgEl) { msgEl.className = 'wi-qmsg err'; msgEl.textContent = '失败：' + errText; }
+      toast('操作失败：' + errText);
+      if (buttonsToDisable) buttonsToDisable.forEach(b => { b.disabled = false; });
+      return;
+    }
+    const labelMap = { accept: '已接受', defer: '已推迟', decline: '已拒绝', needs_info: '已标待补充' };
+    if (msgEl) { msgEl.className = 'wi-qmsg'; msgEl.textContent = labelMap[decision] || '已处理'; }
+    toast(ref + ' ' + (labelMap[decision] || '已处理'));
+    if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed();
+  } catch (e) {
+    const errText = e && e.message ? e.message : String(e);
+    if (msgEl) { msgEl.className = 'wi-qmsg err'; msgEl.textContent = '失败：' + errText; }
+    if (buttonsToDisable) buttonsToDisable.forEach(b => { b.disabled = false; });
+  }
+}
+
+function wiQuickActions(wi, opts) {
+  if (!isWorkItemTriage(wi)) return null;
+  const compact = !!(opts && opts.compact);
+  const wrap = h('div', { class: 'wi-qacts' + (compact ? ' compact' : ''), onclick: e => e.stopPropagation() });
+  const msg = h('span', { class: 'wi-qmsg' });
+  const formHost = h('div', { style: 'width:100%' });
+  const priDefault = (wi.priority && /^P[0-3]$/.test(wi.priority)) ? wi.priority : 'P2';
+  let priSel = null;
+  if (!compact) {
+    priSel = h('select', { class: 'wi-qsel', title: '接受优先级' },
+      ['P0', 'P1', 'P2', 'P3'].map(p => h('option', { value: p, text: p })));
+    priSel.value = priDefault;
+  }
+  const btns = [];
+  const acceptBtn = h('button', { class: 'wi-qbtn primary', type: 'button', text: '接受', onclick: e => {
+    e.stopPropagation();
+    const pri = priSel ? priSel.value : priDefault;
+    submitWorkItemDecision(wi, 'accept', { priority: pri }, msg, btns);
+  } });
+  const openInline = (decision, field, placeholder) => {
+    formHost.replaceChildren();
+    const inp = h('input', { class: 'wi-qinput', type: 'text', placeholder, onclick: e => e.stopPropagation() });
+    const okBtn = h('button', { class: 'wi-qbtn primary', type: 'button', text: '确认' });
+    const cancelBtn = h('button', { class: 'wi-qbtn', type: 'button', text: '取消', onclick: e => { e.stopPropagation(); formHost.replaceChildren(); } });
+    const submit = e => {
+      e.stopPropagation();
+      const val = inp.value.trim();
+      if (!val) { msg.className = 'wi-qmsg err'; msg.textContent = '请填写' + (field === 'waiting_on' ? '等待对象' : '原因'); inp.focus(); return; }
+      submitWorkItemDecision(wi, decision, { [field]: val }, msg, [...btns, okBtn, cancelBtn]);
+    };
+    okBtn.addEventListener('click', submit);
+    inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(e); else if (e.key === 'Escape') { e.stopPropagation(); formHost.replaceChildren(); } });
+    formHost.append(h('div', { class: 'wi-qform' }, inp, okBtn, cancelBtn));
+    inp.focus();
+  };
+  const deferBtn = h('button', { class: 'wi-qbtn', type: 'button', text: '推迟', onclick: e => { e.stopPropagation(); openInline('defer', 'reason', '推迟原因…'); } });
+  const declineBtn = h('button', { class: 'wi-qbtn danger', type: 'button', text: '拒绝', onclick: e => { e.stopPropagation(); openInline('decline', 'reason', '拒绝原因…'); } });
+  const decideBtn = h('button', { class: 'wi-qbtn link', type: 'button', text: compact ? '待决策' : '在待决策中处理 →', onclick: e => { e.stopPropagation(); setMode('decide'); } });
+  btns.push(acceptBtn, deferBtn, declineBtn, decideBtn);
+  if (priSel) wrap.append(priSel);
+  wrap.append(acceptBtn, deferBtn, declineBtn);
+  if (!compact) {
+    const infoBtn = h('button', { class: 'wi-qbtn', type: 'button', text: '待补充', onclick: e => { e.stopPropagation(); openInline('needs_info', 'waiting_on', '等待谁回复…'); } });
+    btns.push(infoBtn);
+    wrap.append(infoBtn);
+  }
+  wrap.append(decideBtn, msg, formHost);
+  return wrap;
+}
+
 function wiRow(wi) {
   const key = 'wi:' + wi.id;
   const ref = wi.number || wi.alias || wi.id;
@@ -871,12 +970,14 @@ function wiRow(wi) {
   const trigDisplay = (typeof wi.trigger === 'string' && wi.trigger.trim())
     ? wi.trigger.trim()
     : (Array.isArray(wi.triggers) ? wi.triggers.map(x => String(x || '').trim()).filter(Boolean).join('；') : '');
+  const qacts = (ui.mode === 'triage' && isWorkItemTriage(wi)) ? wiQuickActions(wi, { compact: true }) : null;
   return h('div', { class: 'row' + (ui.sel === key ? ' sel' : ''), 'data-key': key, onclick: () => select(key, true) },
     h('span', { class: 'g' }, glyph(st)),
     h('span', { class: 'hb L', title: WI_TYPE_ZH[wi.type] || wi.type || '工作项', text: badge }),
     h('div', { class: 'body' },
       h('div', { class: 'name', title: wi.title || ref }, h('span', { class: 'ref', text: ref }), wi.title || '（无标题）'),
-      h('div', { class: 'sum', title: trigDisplay || wi.summary || '' }, [wi.project, futureTag || WI_STATUS_ZH[wi.status] || wi.status, wi.priority, trigDisplay ? '触发：' + clip(trigDisplay, 50) : (wi.summary ? clip(wi.summary, 80) : '')].filter(Boolean).join(' · '))),
+      h('div', { class: 'sum', title: trigDisplay || wi.summary || '' }, [wi.project, futureTag || WI_STATUS_ZH[wi.status] || wi.status, wi.priority, trigDisplay ? '触发：' + clip(trigDisplay, 50) : (wi.summary ? clip(wi.summary, 80) : '')].filter(Boolean).join(' · ')),
+      qacts),
     h('div', { class: 'meta' },
       h('span', { text: wi.updated_at || wi.received_at ? rel(ts(wi.updated_at || wi.received_at)) : '' })));
 }
@@ -1050,6 +1151,8 @@ function renderWorkItemDetail(box, wi) {
   w.append(card('详情', null, kv));
   if (wi.summary) w.append(card('摘要', null, h('div', { class: 'quote', text: wi.summary })));
   if (wi.prep && wi.prep.summary) w.append(card('预处理摘要', wi.prep.confidence || null, h('div', { class: 'quote', text: wi.prep.summary })));
+  const qbox = wiQuickActions(wi, { compact: false });
+  if (qbox) w.append(card('快速分拣', '一键处理（无需切页）', qbox));
   const abox = WBActions.buttons(null, { work_item: wi });
   if (abox.querySelector('button')) w.append(card('操作', null, abox));
   box.replaceChildren(w);

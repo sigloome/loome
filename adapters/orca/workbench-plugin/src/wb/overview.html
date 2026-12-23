@@ -639,11 +639,33 @@
     .item-ref { width: auto; min-width: 0; white-space: nowrap; font-size: 10px; }
     .item-day { display: none; }
   }
+  .ov-qlinks { display: inline-flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .ov-qbtn {
+    padding: 1px 7px; border-radius: 5px; border: 1px solid var(--lin-line);
+    background: var(--panel); color: var(--ink2); font-size: 11px; cursor: pointer; line-height: 1.5;
+  }
+  .ov-qbtn:hover { color: var(--ink); border-color: var(--ink3); }
+  .ov-qbtn.ok { color: var(--lin-ok); border-color: var(--lin-ok); }
+  .ov-qbtn.bad { color: var(--lin-bad, #d14343); border-color: var(--lin-bad, #d14343); }
+  .ov-qbtn.link { color: var(--lin-warn); border-color: var(--lin-warn); }
+  .ov-qbtn:disabled { opacity: .5; cursor: default; }
+  .ov-qacts { display: inline-flex; align-items: center; gap: 4px; flex-shrink: 0; }
+  .ov-qform {
+    display: flex; align-items: center; gap: 6px; padding: 4px 10px 6px 12px;
+    border-top: 1px dashed var(--lin-line); background: var(--lin-bg);
+  }
+  .ov-qinput {
+    flex: 1 1 180px; min-width: 120px; padding: 2px 7px; border-radius: 4px;
+    border: 1px solid var(--lin-line); background: var(--panel); color: var(--ink); font-size: 11.5px;
+  }
+  .ov-qmsg { font-size: 11px; color: var(--lin-ink3); }
+  .ov-qmsg.err { color: var(--lin-bad, #d14343); }
 </style>
 </head>
 <body>
 <script src="wb-bridge.js"></script>
 <script src="nav.js"></script>
+<script src="actions.js"></script>
 <header class="wbn-hide"><b>◈ 大盘</b><nav id="nav"></nav><span id="updated">加载中…</span></header>
 <main class="ov-main" id="ov-root">
   <div class="lin-card"><div class="ov-empty">正在读取工作台大盘指标…</div></div>
@@ -1430,8 +1452,22 @@
     const prev = el('div', 'preview-list');
     prev.dataset.testid = 'funnel-preview';
     const phd = el('div', 'preview-hd');
-    const goWi = el('a', 'ov-go', '去工作项查看全部 →');
-    goWi.href = 'work-items.html' + qs;
+    const modeHref = (mode) => {
+      const p = new URLSearchParams(qs);
+      if (mode) p.set('mode', mode);
+      const s = p.toString();
+      return 'work-items.html' + (s ? '?' + s : '');
+    };
+    const qlinks = el('span', 'ov-qlinks');
+    if (activeStage === 'triage') {
+      const goDecide = el('a', 'ov-go', '去待决策一键处理 →');
+      goDecide.href = modeHref('decide');
+      goDecide.dataset.testid = 'goto-decide';
+      qlinks.append(goDecide);
+    }
+    const goWi = el('a', 'ov-go', activeStage === 'triage' ? '去待分拣 →' : (activeStage === 'future' ? '去未来/挂起 →' : '去工作项查看全部 →'));
+    goWi.href = modeHref(activeStage === 'triage' ? 'triage' : (activeStage === 'future' ? 'future' : ''));
+    qlinks.append(goWi);
     const notes = [];
     if (isProjFiltered) notes.push(state.project);
     if (activeLabel) notes.push('标签：' + activeLabel);
@@ -1441,9 +1477,39 @@
     const extraNote = notes.length ? ' · ' + notes.join(' · ') : '';
     phd.append(
       el('span', null, '当前筛选：' + (STAGE_TITLES[activeStage] || activeStage) + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + extraNote + '）'),
-      goWi
+      qlinks
     );
     prev.append(phd);
+    const postOvDecision = async (item, decision, extra, msgEl, btns) => {
+      const ref = item && (item.ref || item.alias || item.number || item.id);
+      if (!ref) return;
+      const payload = Object.assign({ action: 'work_item_decide', work_item: ref, decision }, extra || {});
+      if (item.updated_at) payload.expect_updated_at = item.updated_at;
+      if (btns) btns.forEach(b => { b.disabled = true; });
+      if (msgEl) { msgEl.className = 'ov-qmsg'; msgEl.textContent = '提交中…'; }
+      try {
+        const req = window.WBRequest || ((u, o) => fetch(u, o));
+        const res = await req('/api/action', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const j = await res.json().catch(() => null);
+        if (!res.ok || !j || j.ok === false) {
+          const errText = (j && (j.error || j.message)) || ('HTTP ' + res.status);
+          if (msgEl) { msgEl.className = 'ov-qmsg err'; msgEl.textContent = '失败：' + errText; }
+          if (btns) btns.forEach(b => { b.disabled = false; });
+          return;
+        }
+        const labelMap = { accept: '已接受', defer: '已推迟', decline: '已拒绝' };
+        if (msgEl) { msgEl.className = 'ov-qmsg'; msgEl.textContent = labelMap[decision] || '已处理'; }
+        if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed();
+      } catch (e) {
+        if (msgEl) { msgEl.className = 'ov-qmsg err'; msgEl.textContent = '失败：' + (e && e.message ? e.message : String(e)); }
+        if (btns) btns.forEach(b => { b.disabled = false; });
+      }
+    };
     if (!matched.length) {
       prev.append(el('div', 'item-row', '该阶段暂无工作项'));
     } else {
@@ -1456,6 +1522,7 @@
           el('span', 'item-title', item.title || '')
         );
         const itemSt = normStage(item, hasSplitStages);
+        let formHost = null;
         if (itemSt === 'review') {
           const sub = itemSubStatus(item);
           const meta = REVIEW_SUB_TAGS[sub];
@@ -1473,7 +1540,51 @@
           el('span', 'tag', item.type || item.kind || 'feature'),
           el('span', 'item-day', item.upd_day || '')
         );
+        if (itemSt === 'triage' && !item.future_why) {
+          formHost = el('div', '');
+          const qacts = el('span', 'ov-qacts');
+          const msg = el('span', 'ov-qmsg');
+          const pri = (item.pri && /^P[0-3]$/.test(item.pri)) ? item.pri : 'P2';
+          const btns = [];
+          const acceptBtn = el('button', 'ov-qbtn ok', '接受');
+          acceptBtn.type = 'button';
+          acceptBtn.onclick = () => postOvDecision(item, 'accept', { priority: pri }, msg, btns);
+          const openReason = (decision, placeholder) => {
+            formHost.replaceChildren();
+            const f = el('div', 'ov-qform');
+            const inp = el('input', 'ov-qinput');
+            inp.type = 'text';
+            inp.placeholder = placeholder;
+            const ok = el('button', 'ov-qbtn ok', '确认');
+            ok.type = 'button';
+            const cancel = el('button', 'ov-qbtn', '取消');
+            cancel.type = 'button';
+            cancel.onclick = () => formHost.replaceChildren();
+            const submit = () => {
+              const reason = inp.value.trim();
+              if (!reason) { msg.className = 'ov-qmsg err'; msg.textContent = '请填写原因'; inp.focus(); return; }
+              postOvDecision(item, decision, { reason }, msg, [...btns, ok, cancel]);
+            };
+            ok.onclick = submit;
+            inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); else if (e.key === 'Escape') formHost.replaceChildren(); });
+            f.append(inp, ok, cancel);
+            formHost.append(f);
+            inp.focus();
+          };
+          const deferBtn = el('button', 'ov-qbtn', '推迟');
+          deferBtn.type = 'button';
+          deferBtn.onclick = () => openReason('defer', '推迟原因…');
+          const declineBtn = el('button', 'ov-qbtn bad', '拒绝');
+          declineBtn.type = 'button';
+          declineBtn.onclick = () => openReason('decline', '拒绝原因…');
+          const decLink = el('a', 'ov-qbtn link', '待决策');
+          decLink.href = modeHref('decide');
+          btns.push(acceptBtn, deferBtn, declineBtn);
+          qacts.append(acceptBtn, deferBtn, declineBtn, decLink, msg);
+          row.append(qacts);
+        }
         prev.append(row);
+        if (formHost) prev.append(formHost);
       }
     }
     fbd.append(prev);

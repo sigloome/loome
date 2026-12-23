@@ -1663,6 +1663,30 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertIs(land_by_id[pure_hard["id"]].get("gated"), False)
         self.assertEqual(land_by_id[pure_hard["id"]].get("pre_release_mode_source"), "explicit")
 
+    def test_status_queue_counts_split_actionable_vs_waiting_conditions(self):
+        """[D-ca425b67 / WI-1d7e71ca] delivery.py status reports queue_counts separating actionable_intake,
+        waiting_conditions (trigger/depends_on/pre_release), and deferred."""
+        it = self.make_iteration("1.2.0")
+        self.add("qc-plain", "Actionable intake item", "manual")
+        self.add("qc-trig", "Waiting on trigger", "manual", "--trigger", "after deploy")
+        self.add("qc-dep", "Blocked on open item", "manual", "--depends-on", it["alias"])
+        self.add("qc-pre", "Pre-release gate", "manual", "--blocks-release", "1.2.0")
+        deferred = self.add("qc-def", "Deferred future", "manual")
+        self.ok("work-item", "decide", deferred["alias"], "--decision", "defer", "--by", "alice",
+                "--reason", "later", "--revisit-at", "2099-01-01")
+        deferred_plain = self.add("qc-def-plain", "Deferred without revisit date", "manual")
+        self.ok("work-item", "decide", deferred_plain["alias"], "--decision", "defer", "--by", "alice",
+                "--reason", "parked")
+        overdue = self.add("qc-due", "Overdue deferred", "manual")
+        self.ok("work-item", "decide", overdue["alias"], "--decision", "defer", "--by", "alice",
+                "--reason", "revisit now", "--revisit-at", "2020-01-01")
+        self.env["LOOME_STATE_ROOT"] = str(self.tmp / "state")
+        land = self.ok("status", "--full")
+        qc = land["work_items"]["queue_counts"]
+        self.assertEqual(qc["actionable_intake"], 2)  # qc-plain + qc-due
+        self.assertEqual(qc["waiting_conditions"], 4)  # qc-trig + qc-dep + qc-pre + qc-def (future revisit_at)
+        self.assertEqual(qc["deferred"], 1)  # qc-def-plain
+
     def test_add_auto_mode_classification_and_confirmation(self):
         """[IN-4ad0a35f] --pre-release auto classifies structurally, emits pre_release_confirm + warning, and confirms via link."""
         it = self.make_iteration("1.1.2")

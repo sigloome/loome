@@ -208,10 +208,26 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
     ]
     pre_fn = getattr(work_items, "collect_pre_release_for_work_items", None)
     pre_by_wi = pre_fn(db, open_recs) if (open_recs and callable(pre_fn)) else {}
-    enrich_pool = [*shown, *referenced_raw]
+    enrich_pool = [*live, *referenced_raw]
     rec_map, blockers = q._enrich_links(enrich_pool)
     pre_out_map = q._pre_release_links_from(rec_map, enrich_pool)
     now_iso = work_items.now()
+
+    queue_counts = {"actionable_intake": 0, "waiting_conditions": 0, "deferred": 0}
+    for i in live:
+        if (i.get("bucket") or work_items.DEFAULT_BUCKET) == "telemetry":
+            continue
+        b = blockers.get(i["_id"], [])
+        pre_out = pre_out_map.get(i["_id"]) or {}
+        pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
+        reasons = work_items.gating_reasons(i, b, pre_links, now_iso=now_iso)
+        is_overdue = work_items.is_overdue_revisit(i, now_iso)
+        if reasons:
+            queue_counts["waiting_conditions"] += 1
+        elif i["status"] in ("deferred", "needs_info") and not is_overdue:
+            queue_counts["deferred"] += 1
+        elif i["status"] == "intake" or (i["status"] in ("deferred", "needs_info") and is_overdue):
+            queue_counts["actionable_intake"] += 1
 
     def _enriched_brief(i: dict) -> dict:
         b = blockers.get(i["_id"], [])
@@ -244,7 +260,7 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
                 ],
             }
         open_briefs.append(row)
-    return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
+    return {"counts": counts, "queue_counts": queue_counts, "open_total": len(live), "truncated": len(shown) < len(live),
             "open": open_briefs,
             **({"referenced": referenced} if referenced else {}),
             # Bugs declined because the autopilot could not reproduce them, newest first.

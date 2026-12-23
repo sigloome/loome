@@ -762,3 +762,23 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
   assert.equal(isTriage(cleared), true)
   assert.equal(isFuture(cleared), false)
 })
+
+test('work-items.html and overview.html provide one-click triage actions and mode links for actionable items (WI-1d7e71ca)', async () => {
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const ovHtml = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
+
+  // work-items.html honors ?mode= query param and exposes quick triage actions only for isWorkItemTriage(wi)
+  assert.ok(wiHtml.includes("new URLSearchParams(location.search).get('mode')"), 'work-items.html must read ?mode=')
+  assert.ok(wiHtml.includes('function wiQuickActions(wi, opts)'), 'work-items.html must define wiQuickActions')
+  assert.ok(wiHtml.includes('if (!isWorkItemTriage(wi)) return null;'), 'wiQuickActions must exclude gated/future items')
+  assert.ok(wiHtml.includes("action: 'work_item_decide'"), 'work-items.html quick actions must call work_item_decide')
+  assert.ok(wiHtml.includes("'在待决策中处理 →'"), 'work-items.html detail view must link to decide mode')
+  assert.ok(wiHtml.includes("openInline('needs_info', 'waiting_on'"), 'work-items.html detail view must offer needs_info')
+
+  // overview.html loads actions.js, links triage preview to ?mode=decide and ?mode=triage, and renders inline quick actions
+  assert.ok(ovHtml.includes('<script src="actions.js"></script>'), 'overview.html must load actions.js for WBRequest')
+  assert.ok(ovHtml.includes("modeHref('decide')") && ovHtml.includes('去待决策一键处理 →'), 'overview.html must link to decide mode')
+  assert.ok(ovHtml.includes("modeHref(activeStage === 'triage' ? 'triage'"), 'overview.html must link triage stage to ?mode=triage')
+  assert.ok(ovHtml.includes("if (itemSt === 'triage' && !item.future_why)"), 'overview.html must guard quick actions against gated items')
+  assert.ok(ovHtml.includes("action: 'work_item_decide'"), 'overview.html quick actions must post work_item_decide')
+})
