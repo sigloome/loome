@@ -143,6 +143,8 @@ def main():
     mode.add_argument("--run", action="store_true", help="run blinded probes using subscription quota")
     mode.add_argument("--results", type=Path, help="regrade recorded model responses offline")
     p.add_argument("--model", default="sonnet", help="model for --run (default sonnet)")
+    runners = sorted({*gate_bench.discover_runners(ROOT / "adapters"), *gate_bench.RUNNER_ALIASES})
+    p.add_argument("--runner", choices=runners, default="claude", help="runner for --run (default claude)")
     p.add_argument("--out", type=Path, help="new response file for --run")
     args = p.parse_args()
     if args.run != bool(args.out):
@@ -154,7 +156,7 @@ def main():
                 if args.out.exists():
                     p.error("choose a new --out path")
                 result = gate_bench.run(corpus, args.model, sources, PROMPT,
-                                        system_prompt=SYSTEM)
+                                        system_prompt=SYSTEM, runner=args.runner)
                 result["fingerprint"] = fingerprint(corpus, sources)
                 with args.out.open("x", encoding="utf-8") as out:
                     json.dump(result, out, indent=2)

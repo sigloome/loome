@@ -1,5 +1,5 @@
 {
-  "description": "This machine, driven by its owner. loome adds only its own record writes, `delivery.py self-apply` (it runs a loome branch's tests, then pushes `main` of loome's own source checkout after its check and independent review) and the project edit allow; the owner's own rules (interpreters, package managers, network clients and the like) come from the env repo's environments/local.json.",
+  "description": "This machine, driven by its owner. loome adds only its own record writes, `loome.py sync`, `loome.py ext` (add/update/enable/disable/remove), `delivery.py self-apply` (it runs a loome branch's tests, then pushes `main` of loome's own source checkout after its check and independent review) and the project edit allow; the owner's own rules (interpreters, package managers, network clients and the like) come from the env repo's environments/local.json.",
   "connectors": {
     "project": true,
     "person": true
@@ -21,6 +21,10 @@
         ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "add"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "transition"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "sync"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "record"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "checks", "verify"],
         ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "reconcile"], ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "feedback", "draft"],
         ["python3", "{loome}/install/loome.py", "decisions", "record"], ["python3", "{loome}/install/loome.py", "decisions", "mark-reviewed"], ["python3", "{loome}/install/loome.py", "decisions", "prune"],
+        ["python3", "{loome}/install/loome.py", "sync"],
+        ["python3", "{loome}/install/loome.py", "ext", "add"], ["python3", "{loome}/install/loome.py", "ext", "update"],
+        ["python3", "{loome}/install/loome.py", "ext", "enable"], ["python3", "{loome}/install/loome.py", "ext", "disable"],
+        ["python3", "{loome}/install/loome.py", "ext", "remove"],
         ["python3", "-B", "{loome}/core/delivery-workflow/delivery.py", "self-apply"]
       ]
     },

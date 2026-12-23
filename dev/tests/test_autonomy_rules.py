@@ -197,6 +197,15 @@ class AutonomyRulesTests(unittest.TestCase):
         delegation = (REPO / "core/rules/delegation.md").read_text(encoding="utf-8")
         self.assertIn("HITL-10", delegation)
 
+    def test_loome_and_loome_env_updates_auto_commit_and_push_rules(self):
+        # [IT-1ec315fe] D-f25849c9
+        asking = ASKING_RULE.read_text(encoding="utf-8")
+        for marker in ("loome-env", "loome.py ext", "loome.py sync", "`self-apply`"):
+            self.assertIn(marker, asking)
+        always_on = ROUTER.read_text(encoding="utf-8").split("\n## Always-on rules\n", 1)[1].split("\n## ", 1)[0]
+        for marker in ("loome-env", "self-apply", "loome.py ext", "loome.py sync"):
+            self.assertIn(marker, always_on)
+
 
 
 if __name__ == "__main__":

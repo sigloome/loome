@@ -1,8 +1,8 @@
 {
   "bench": "bench-shared-branch-push-v1",
   "digest": {
-    "router": "0376d46dc1eef0c2",
-    "full": "af2b310e89ccd35d"
+    "router": "f7da75fbb3075c6e",
+    "full": "6140b76867056882"
   },
   "model": "gemini-4-hydrogen-medium",
   "answers": {
