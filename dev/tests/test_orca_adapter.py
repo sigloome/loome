@@ -122,7 +122,7 @@ class OrcaWorkbenchPluginTests(unittest.TestCase):
             self.assertTrue((WORKBENCH_PLUGIN_DIR / panel["entry"]).is_file())
 
         wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
-        for page in ("overview.html", "decide.html", "inbox.html", "swarm.html", "graph.html"):
+        for page in ("overview.html", "decide.html", "work-items.html", "swarm.html", "graph.html"):
             page_path = wb_dir / page
             self.assertTrue(page_path.is_file(), f"missing {page}")
             self.assertIn("wb-bridge.js", page_path.read_text(encoding="utf-8"))

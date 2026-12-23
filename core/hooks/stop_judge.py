@@ -216,8 +216,8 @@ def _work_context(stops, sr, session, payload):
         return None
     hint = (f"SF-1 (must, development and testing only): before work, read following-development-process "
             f"and run `python3 -B {_cli()} stops track --session {session} "
-            "--issue REF` on each work turn. If new, replace --issue REF with --title TITLE "
-            "[--parent ITERATION] --criterion CHECK. Reuse the same task on resume. "
+            "--work-item REF` on each work turn. If new, replace --work-item REF with --title TITLE "
+            "[--parent WORK_ITEM] --criterion CHECK. Reuse the same task on resume. "
             "SF-2: own regression through repair, retest and review. Interactive owners dispatch long work and test fixes, record delegated or pending_dispatch and return without waiting. "
             "Use --role worker for delegated tests on an owner's issue, --role report only when the user "
             "limits the whole task to a report. Respect explicit limits, pauses and hard gates. "
@@ -370,7 +370,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         return None
     reason = stops.reason_for(cls, issue)
     if cls == "avoidable:idle" and issue and issue.get("work"):
-        reason += (" SC-1 (required): inspect stops report --issue for this task. Reproduce and fix in-scope "
+        reason += (" SC-1 (required): inspect stops report --work-item for this task. Reproduce and fix in-scope "
                    "failures, retest each under the same conditions, review, and record stops progress with evidence. "
                    "Do not override a pause, report-only scope or safety boundary.")
     if event["channel"] == "stop":

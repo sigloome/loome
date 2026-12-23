@@ -274,7 +274,7 @@ class DeliveryTests(FeedbackBase):
 
     def test_only_the_notice_is_flushed_not_other_queued_items(self):
         other = hitl.open_item(self.state_root, hitl_type="triage_decision", title="other", body="b",
-                               origin={"kind": "notice", "record_kind": "intake"})
+                               origin={"kind": "notice", "record_kind": "work_item"})
         conf = cfg_mod.load(str(self.config_path))
         hitl.notify(self.state_root, other, loome_root=self.root, handoff_cfg=conf.delivery["handoff"],
                     delivery_cfg=conf.delivery)

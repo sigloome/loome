@@ -153,7 +153,7 @@ flowchart TD
     Q1{"Enforceable as a deterministic test, guard, or hook?"}
     Q1 -- "yes" --> T1["Check (test / guard / rubric) or Hook"]
     Q1 -- "no" --> Q2{"Actionable new work item, bug, or follow-up chore?"}
-    Q2 -- "yes" --> T2["Intake (delivery.py intake add)"]
+    Q2 -- "yes" --> T2["Work Item (delivery.py work-item add)"]
     Q2 -- "no" --> Q3{"Irreversible or multi-option product/technical/process choice?"}
     Q3 -- "yes" --> T3["Decision (core/store + optional ADR)"]
     Q3 -- "no" --> Q4{"Scoped troubleshooting fact, runbook, or doc erratum?"}
@@ -301,7 +301,7 @@ flowchart TD
 Adds a controlled semi-automatic promotion command (Track A) closing the post-merge gap:
 
 ```text
-delivery.py decisions promote --iteration <id> [--release <release-ref>] [--target-branch main] [--confirm]
+delivery.py decisions promote --work-item <id> [--release <release-ref>] [--target-branch main] [--confirm]
 ```
 
 1. **Dry-run preview (default):** finds all `decided` decisions linked to `<id>` with `stage in ("prototype", "dev")` that lack an incoming `promotes` edge; checks branch merge ancestry via `git merge-base --is-ancestor`; previews each new `online` record (inheriting `decided_by`, remapping `repos`/`scopes` to the target `online` branch).
@@ -316,7 +316,7 @@ delivery.py decisions promote --iteration <id> [--release <release-ref>] [--targ
    - **Squashable local window:** unpushed draft churn on the current feature/prototype branch (`origin/<branch>..HEAD` or `main..HEAD`), or explicit manual archival consolidation of historical chains.
 3. **Two squash modes (`delivery.py decisions squash`):**
    - **Mode A — Pre-push branch squash (`--branch <current> [--dry-run]`):** collapses intra-branch unpushed `revises`/`supersedes`/`conflicts_with` chains into one conflict-free record, preserving discarded interim choices in `candidates` and updating branch-local links. Hooked as an advisory check in `gate advance` / `pre_push_check.py`.
-   - **Mode B — Manual archive squash (`--iteration <id> | --ids <id1,id2,...> [--dry-run]`):** consolidates large historical decision chains into a single synthesized decision recording `squashed_from: [id1, id2, ...]` while marking original fragments `superseded_by` so default queries stay concise without losing audit history.
+   - **Mode B — Manual archive squash (`--work-item <id> | --ids <id1,id2,...> [--dry-run]`):** consolidates large historical decision chains into a single synthesized decision recording `squashed_from: [id1, id2, ...]` while marking original fragments `superseded_by` so default queries stay concise without losing audit history.
    - Structural validation, immutability guards, and link rewiring are Track A; LLM-assisted semantic consolidation fidelity is Track B benchmark-gated (§10.2, B5).
 
 ## 9. Unified AssetHealth telemetry, stock/incremental onboarding, and retirement (D10)

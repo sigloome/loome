@@ -12,7 +12,7 @@ The project points its product managers at this README from its own rules (`path
 
 ## Skills
 
-- Use: `triaging-intake` (requests coming in and deferred work), `requirements-management` (the iteration, its acceptance cases and decisions), `reviewing-changes` (self-check of the prototype's UI changes), `checking-mcp-servers`, `setting-up-loome`, `loome-doctor`.
+- Use: `triaging-intake` (requests coming in and deferred work items in `intake` status), `requirements-management` (the work item, its acceptance cases and decisions), `reviewing-changes` (self-check of the prototype's UI changes), `checking-mcp-servers`, `setting-up-loome`, `loome-doctor`.
 - Not for this role: `development-workflow` and `following-development-process` (engineering phases after the handoff; the engineer's agent runs them).
 
 ## Permission posture
@@ -33,7 +33,7 @@ The project points its product managers at this README from its own rules (`path
 | PM-06 | a change that only makes the prototype run or show (skipping login, mock data, review markers) takes effect only in local development and is refused on the development server and in production; it stays on the prototype branch unless the project decided to keep that kind | adding such a change | must |
 | PM-07 | no push, merge request, deployment or message to others without the person's go-ahead in the session | anything outward-facing | must |
 | PM-08 | dependency versions, build tooling and CI of a business repo are unchanged; where the prototype would need such a change, it is recorded as a `type: technical` decision and the person is asked before changing shared tooling | while prototyping | should |
-| PM-09 | engineering takes over only through the handoff: `gate advance <iteration> --phase selected`, which passed | handing off | must |
+| PM-09 | engineering takes over only through the handoff: `gate advance <work-item> --phase selected`, which passed | handing off | must |
 | PM-10 | no pure technical decision comes up to the product manager during prototyping: when a meaningful technical-only problem arises (no effect on product rules), the agent automatically surveys candidates, chooses one switchable provisional solution, and records it as `type: technical`, `stage: prototype`, `status: proposed` with `chosen`, `candidates` (the other candidates and their comparisons) and switchability notes, leaving engineering free to switch after handoff | while prototyping | must |
 | PM-11 | every handoff summary and "copy to AI" spec includes a two-column Change Attribution List (`Requested` / `Self-added`), explicitly writing `None` when a column is empty | handing off or exporting a spec | must |
 | PM-12 | zero open product TBDs remain before handoff: no linked `type: product` decision is `proposed` and no unresolved product TBD remains in the handoff spec or review shell | before handoff (`prototype` → `selected`) | must |

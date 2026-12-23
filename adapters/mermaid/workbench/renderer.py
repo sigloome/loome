@@ -13,7 +13,7 @@ import shlex
 from urllib.parse import quote
 
 TABLE_CAP = 12      # rows per group in "Waiting on me"
-GRAPH_INTAKE_CAP = 20
+GRAPH_WI_CAP = 20
 GRAPH_RUN_CAP = 30
 KANBAN_CAP = 8      # cards per column
 GANTT_CAP = 40      # bars
@@ -113,8 +113,8 @@ def _more(total: int, shown: int, noun: str, columns: int = 4) -> list[str]:
 # -- (a) waiting on me ---------------------------------------------------------------------
 
 
-def _issue_command(ref: str) -> str:
-    return code(f"{DELIVERY} stops report --issue {shlex.quote(ref)}")
+def _work_item_command(ref: str) -> str:
+    return code(f"{DELIVERY} stops report --work-item {shlex.quote(ref)}")
 
 
 def _waiting_rows(snap: dict) -> list[str]:
@@ -147,15 +147,15 @@ def _waiting_rows(snap: dict) -> list[str]:
                        key=lambda h: (URGENCY_ORDER.get(h.get("urgency"), 9), h.get("created_at") or ""))
     group(open_hitl, hitl_row)
     represented = {(h.get("origin") or {}).get("ref") for h in open_hitl}
-    waiting = [r for r in snap.get("session_issues") or [] if r.get("gate") and r["gate"] != "user_pause"
+    waiting = [r for r in snap.get("session_work_items") or [] if r.get("gate") and r["gate"] != "user_pause"
                and not r.get("paused") and r["ref"] not in represented]
-    group(waiting, lambda r: f"| Issue {cell(r['ref'])} | {cell(r['title'])} | {cell(r['gate'])} "
-                             f"| {_issue_command(r['ref'])} |")
+    group(waiting, lambda r: f"| Work item {cell(r['ref'])} | {cell(r['title'])} | {cell(r['gate'])} "
+                             f"| {_work_item_command(r['ref'])} |")
 
     def run_row(label: str):
         def build(r: dict) -> str:
             why = r.get("error_code") or r.get("wait_reason") or r.get("status")
-            what = f"{r.get('branch') or '-'} ({r.get('intake_ref') or 'no intake'})"
+            what = f"{r.get('branch') or '-'} ({r.get('work_item_ref') or 'no work item'})"
             return (f"| {label} {code(short(r['run_id']))} | {cell(what)} | {cell(why)} · {cell(r.get('host') or '-')} "
                     f"| {_open_cell(r.get('open'))} |")
         return build
@@ -202,26 +202,26 @@ def _run_class(status: str) -> str:
 
 
 def _hierarchy(snap: dict) -> list[str]:
-    intake_open = (snap.get("intake") or {}).get("open") or []
-    iters = {i["id"]: i for i in snap.get("iterations") or []}
+    wi_open = (snap.get("work_items") or {}).get("open") or []
+    by_id = {w["id"]: w for w in wi_open if w.get("id")}
     live_runs = [r for r in _all_runs(snap) if r["status"] not in ("done",)]
-    by_intake: dict[str, list[dict]] = {}
+    by_wi: dict[str, list[dict]] = {}
     for r in live_runs:
-        by_intake.setdefault(r.get("intake_ref") or "", []).append(r)
+        by_wi.setdefault(r.get("work_item_ref") or "", []).append(r)
     hitl_by_run: dict[str, list[dict]] = {}
     hitl_by_ref: dict[str, list[dict]] = {}
     for h in snap.get("hitl") or []:
         o = h.get("origin") or {}
         if o.get("run_id"):
             hitl_by_run.setdefault(o["run_id"], []).append(h)
-        elif o.get("record_kind") == "intake" and o.get("ref"):
+        elif o.get("record_kind") == "work_item" and o.get("ref"):
             hitl_by_ref.setdefault(o["ref"], []).append(h)
 
-    def connected(i: dict) -> bool:
-        return bool(by_intake.get(i["id"]) or hitl_by_ref.get(i["id"])
-                    or any(w in iters for w in i.get("work_items") or []))
+    def connected(w: dict) -> bool:
+        return bool(by_wi.get(w["id"]) or hitl_by_ref.get(w["id"])
+                    or (w.get("parent") and w["parent"] in by_id))
 
-    shown = [i for i in intake_open if connected(i)][:GRAPH_INTAKE_CAP]
+    shown = [w for w in wi_open if connected(w)][:GRAPH_WI_CAP]
     if not shown:
         return []
     lines = ["flowchart LR", "    " + _CLASSES]
@@ -231,7 +231,7 @@ def _hierarchy(snap: dict) -> list[str]:
         n[prefix] += 1
         return f"{prefix}{n[prefix]}"
 
-    iter_node: dict[str, str] = {}
+    parent_node: dict[str, str] = {}
     runs_drawn = 0
     hitl_drawn = 0
 
@@ -244,18 +244,18 @@ def _hierarchy(snap: dict) -> list[str]:
 
     for item in shown:
         node = nid("i")
-        parents = [w for w in item.get("work_items") or [] if w in iters]
-        for w in parents:
-            if w not in iter_node:
-                iter_node[w] = nid("t")
-                it = iters[w]
-                lines.append(f'    {iter_node[w]}["{mm(it.get("alias") or it.get("number"), 16)} {mm(it.get("title"), 40)}'
-                             f' ({mm(it.get("phase") or it.get("status"), 14)})"]:::iter')
-            lines.append(f"    {iter_node[w]} --> {node}")
+        pid = item.get("parent")
+        if pid and pid in by_id:
+            if pid not in parent_node:
+                parent_node[pid] = nid("t")
+                p = by_id[pid]
+                lines.append(f'    {parent_node[pid]}["{mm(p.get("alias") or p.get("number"), 16)} {mm(p.get("title"), 40)}'
+                             f' ({mm(p.get("phase") or p.get("status"), 14)})"]:::iter')
+            lines.append(f"    {parent_node[pid]} --> {node}")
         label = f'{mm(item.get("alias"), 14)} {mm(item.get("title"), 40)} ({mm(item.get("status"), 12)})'
         lines.append(f'    {node}["{label}"]')
         draw_hitl(hitl_by_ref.get(item["id"], []), node)
-        for r in by_intake.get(item["id"], []):
+        for r in by_wi.get(item["id"], []):
             if runs_drawn >= GRAPH_RUN_CAP:
                 break
             runs_drawn += 1
@@ -272,7 +272,7 @@ def _hierarchy(snap: dict) -> list[str]:
 # -- (c) status board ----------------------------------------------------------------------
 
 _RUN_COLUMNS = ("queued", "running", "waiting", "ready", "manual", "failed")
-_INTAKE_COLUMNS = ("new", "needs_info", "accepted", "linked", "deferred")
+_WI_COLUMNS = ("intake", "needs_info", "ready", "in_progress", "verifying", "deferred")
 
 
 def _kanban(columns: list[tuple[str, str, list[str]]]) -> list[str]:
@@ -291,7 +291,7 @@ def _board_runs(snap: dict) -> list[str]:
     cols = []
     for st in _RUN_COLUMNS:
         rows = by.get(st) or []
-        cards = [f"{short(r['run_id'])} {r.get('branch') or r.get('intake_ref') or ''}".strip() for r in rows]
+        cards = [f"{short(r['run_id'])} {r.get('branch') or r.get('work_item_ref') or ''}".strip() for r in rows]
         cols.append((st, f"{st} {len(rows)}", cards))
     if not any(c[2] for c in cols):
         return []
@@ -301,17 +301,17 @@ def _board_runs(snap: dict) -> list[str]:
     return _kanban(cols)
 
 
-def _board_intake(snap: dict) -> list[str]:
-    counts = (snap.get("intake") or {}).get("counts") or {}
-    open_items = (snap.get("intake") or {}).get("open") or []
+def _board_work_items(snap: dict) -> list[str]:
+    counts = (snap.get("work_items") or {}).get("counts") or {}
+    open_items = (snap.get("work_items") or {}).get("open") or []
     cols = []
-    for st in _INTAKE_COLUMNS:
+    for st in _WI_COLUMNS:
         cards = [f"{i.get('alias')} {i.get('priority') or ''} {i.get('title') or ''}" for i in open_items
                  if i.get("status") == st]
         cols.append((st, f"{st} {counts.get(st, 0)}", cards))
     if not any(c[2] for c in cols):
         return []
-    closed = sum(v for k, v in counts.items() if k not in _INTAKE_COLUMNS)
+    closed = sum(v for k, v in counts.items() if k not in _WI_COLUMNS)
     if closed:
         cols.append(("closed", f"closed {closed}", []))
     return _kanban(cols)
@@ -430,7 +430,9 @@ def _archive_section(snap: dict) -> list[str]:
     if archive:
         out += ["| 事项 | 来源 | 摘要 | 回调状态 | 时间 |", "| --- | --- | --- | --- | --- |"]
         for entry in archive[:TABLE_CAP]:
-            item_lbl = entry.get("intake_label") or entry.get("intake_number") or entry.get("intake_alias") or entry.get("archive_id")
+            item_lbl = (entry.get("work_item_label") or entry.get("work_item_number") or entry.get("work_item_alias")
+                        or entry.get("intake_label") or entry.get("intake_number") or entry.get("intake_alias")
+                        or entry.get("archive_id"))
             title = f"{item_lbl} {entry.get('title') or ''}".strip()
             cb_str = ", ".join(
                 f"{c.get('adapter') or c.get('kind')}:{c.get('status')}"
@@ -446,7 +448,7 @@ def _archive_section(snap: dict) -> list[str]:
 
 def render(snapshot: dict) -> str:
     snap = snapshot
-    counts = (snap.get("intake") or {}).get("counts") or {}
+    counts = (snap.get("work_items") or {}).get("counts") or {}
     out = ["# Workbench", "",
            f"Read-only view of the loome landscape, generated {cell(snap.get('generated_at'))}. It changes nothing: "
            f"refresh it with {code(DELIVERY + ' workbench render')}; every row names the command that opens the item.", ""]
@@ -461,9 +463,9 @@ def render(snapshot: dict) -> str:
         out.append("Nothing is waiting on you.")
     if snap.get("branches"):
         out += ["", "## 需求进度", "", *_requirements(snap["branches"])]
-    tracked = snap.get("session_issues") or []
+    tracked = snap.get("session_work_items") or []
     if tracked:
-        out += ["", "## Session issues", "", "| Issue | Iteration | Task | Stage | Open checks | Open with |",
+        out += ["", "## Session work items", "", "| Work item | Parent | Title | Stage | Open checks | Open with |",
                 "| --- | --- | --- | --- | --- | --- |"]
         for row in tracked[:TABLE_CAP]:
             stage = "paused" if row.get("paused") else row.get("gate") or row["stage"]
@@ -471,15 +473,15 @@ def render(snapshot: dict) -> str:
             checks = ", ".join(pending + row["remaining"]) or "—"
             out.append("| " + " | ".join(cell(value) for value in (
                 row["ref"], row.get("parent") or "—", row["title"], stage, checks))
-                + f" | {_issue_command(row['ref'])} |")
-        out += _more(len(tracked), TABLE_CAP, "session issues", columns=6)
+                + f" | {_work_item_command(row['ref'])} |")
+        out += _more(len(tracked), TABLE_CAP, "session work items", columns=6)
     views = [
-        ("Hierarchy", "Iteration, intake, run (host) and branch; open decisions hang on their node. Only items with a "
-                      "link to a run, decision or iteration are drawn; done runs are not.", _hierarchy(snap)),
+        ("Hierarchy", "Parent work item, child work item, run (host) and branch; open decisions hang on their node. Only items with a "
+                      "link to a run, decision or parent are drawn; done runs are not.", _hierarchy(snap)),
         ("Status board: runs", f"Done runs are only counted. At most {KANBAN_CAP} cards per column.", _board_runs(snap)),
-        ("Status board: intake", "Column headings count every item in that state (all states: " + ", ".join(
+        ("Status board: work items", "Column headings count every item in that state (all states: " + ", ".join(
             f"{k} {v}" for k, v in sorted(counts.items())) + f"). At most {KANBAN_CAP} cards per column; closed "
-            "items are only counted.", _board_intake(snap)),
+            "items are only counted.", _board_work_items(snap)),
         ("Timeline", f"Runs by host and slot, and leases, over the last {GANTT_WINDOW_H} hours.", _timeline(snap)),
     ]
     for title, note, lines in views:

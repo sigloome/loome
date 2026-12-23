@@ -128,9 +128,9 @@ _STORE_COMMANDS = {("config",), ("pipeline", "status"), ("tasks",), ("test", "st
                    ("test", "trigger"),
                    ("data", "q"), ("data", "get"), ("data", "history"), ("data", "add"),
                    ("data", "update"), ("data", "link"), ("data", "unlink"),
-                   ("intake", "list"), ("intake", "show"), ("intake", "add"), ("intake", "decide"),
-                   ("intake", "edit"), ("intake", "repro"), ("intake", "start"),
-                   ("intake", "apply-rules"), ("signals", "group"), ("signals", "import"),
+                   ("work-item", "list"), ("work-item", "show"), ("work-item", "add"), ("work-item", "decide"),
+                   ("work-item", "edit"), ("work-item", "repro"), ("work-item", "start"),
+                   ("work-item", "apply-rules"), ("signals", "group"), ("signals", "import"),
                    ("signals", "prune"), ("checks", "add"), ("checks", "transition"),
                    ("checks", "sync"), ("checks", "select"), ("feedback", "reconcile"),
                    ("feedback", "draft")}

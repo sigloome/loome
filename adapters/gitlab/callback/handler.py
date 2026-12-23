@@ -93,14 +93,14 @@ def evaluate_status_check(
     proposed_updates: dict[str, Any] = {}
     status_reason = "No issue status change needed; post update comment."
 
-    if event in ("intake.done", "iteration.released", "iteration.completed"):
+    if event in ("work_item.done", "work_item.released", "work_item.completed"):
         suggested_status = "closed"
         if current_status != "closed":
             proposed_updates["state_event"] = "close"
             status_reason = f"Work reached `{event}`; propose closing the GitLab issue."
         else:
             status_reason = f"Issue is already closed on `{event}`; post completion summary only."
-    elif event == "iteration.merged":
+    elif event == "work_item.merged":
         if ctx.get("verified") is True and not ctx.get("needs_regression"):
             suggested_status = "closed"
             if current_status != "closed":
@@ -114,7 +114,7 @@ def evaluate_status_check(
             if tester and tester not in assignees:
                 proposed_updates["assignee_usernames"] = [tester]
             status_reason = "MR merged; keep issue open with label `待回测` for verification."
-    elif event == "iteration.test_deployed":
+    elif event == "work_item.test_deployed":
         suggested_status = "opened"
         suggested_assignee = tester
         if "待回测" not in current_labels:
@@ -122,16 +122,16 @@ def evaluate_status_check(
         if tester and tester not in assignees:
             proposed_updates["assignee_usernames"] = [tester]
         status_reason = "Deployed to test environment; keep issue open with `待回测` and assign verifier."
-    elif event in ("iteration.mr_ready", "iteration.accepted"):
+    elif event in ("work_item.mr_ready", "work_item.accepted"):
         suggested_status = "opened"
         reviewer = _username(ctx.get("reviewer")) or tester
         suggested_assignee = reviewer
-        target_label = "待评审" if event == "iteration.mr_ready" else "待回测"
+        target_label = "待评审" if event == "work_item.mr_ready" else "待回测"
         if target_label not in current_labels:
             proposed_updates["add_labels"] = [target_label]
         if reviewer and reviewer not in assignees:
             proposed_updates["assignee_usernames"] = [reviewer]
-        if event == "iteration.mr_ready":
+        if event == "work_item.mr_ready":
             status_reason = "MR is ready for review; keep issue open until merged and verified."
         else:
             status_reason = "Implementation verified and accepted; keep issue open until merged/released or close after confirmation."
@@ -162,7 +162,9 @@ def render_comment(
     """Render the Markdown issue comment and title for a GitLab issue."""
     event = str(payload.get("event") or "completed")
     item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    it_info = payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
+    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else (
+        payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
+    )
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
 
@@ -177,8 +179,8 @@ def render_comment(
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
         f"- **Summary**: {payload.get('summary') or 'Completed.'}",
     ]
-    if it_info:
-        lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
+    if wi_info:
+        lines.append(f"- **Work Item Ref**: {wi_info.get('label') or wi_info.get('id')} (phase: {wi_info.get('phase') or '-'})")
 
     link_lines: list[str] = []
     for mr in links.get("mr_urls") or []:

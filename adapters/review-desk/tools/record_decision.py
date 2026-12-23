@@ -43,12 +43,12 @@ def add_prototype_decision(
     chosen: str | None = None,
     candidates: list[dict] | None = None,
     switchable: str | None = None,
-    iteration: str | None = None,
+    work_item: str | None = None,
     op_id: str | None = None,
     dry_run: bool = False,
     project: str | None = None,
 ) -> dict:
-    """Write a prototype-stage decision to loome and optionally link it to an iteration."""
+    """Write a prototype-stage decision to loome and optionally link it to a work item."""
     if not serve.SPEC_RE.match(spec):
         raise ValueError(f"invalid spec id: {spec!r}")
     if decision_type not in DECISION_TYPES:
@@ -124,9 +124,9 @@ def add_prototype_decision(
         raise RuntimeError(f"loome data add failed: {proc.stderr or out}")
 
     result = out["data"]
-    if iteration and not dry_run:
+    if work_item and not dry_run:
         rec_id = result["record"]["id"]
-        link_cmd = [*base, "link", rec_id, "applies_to", iteration]
+        link_cmd = [*base, "link", rec_id, "applies_to", work_item]
         lproc = subprocess.run(link_cmd, capture_output=True, text=True, timeout=20, cwd=str(ROOT))
         try:
             lout = json.loads(lproc.stdout or "{}")
@@ -161,7 +161,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--chosen", help="provisional technical solution picked for the prototype")
     ap.add_argument("--candidates", help="JSON list of compared candidates [{name, comparison}, ...]")
     ap.add_argument("--switchable", help="how the prototype keeps switching to another candidate easy")
-    ap.add_argument("--iteration", help="iteration ref to link applies_to")
+    ap.add_argument("--work-item", help="work item ref to link applies_to")
     ap.add_argument("--project", help="loome project slug (overrides REVIEW_DESK_PROJECT / review-desk.json)")
     ap.add_argument("--op-id", help="idempotency key")
     ap.add_argument("--dry-run", action="store_true")
@@ -185,7 +185,7 @@ def main(argv: list[str] | None = None) -> int:
             chosen=args.chosen,
             candidates=parsed_candidates,
             switchable=args.switchable,
-            iteration=args.iteration,
+            work_item=args.work_item,
             op_id=args.op_id,
             dry_run=args.dry_run,
             project=args.project,

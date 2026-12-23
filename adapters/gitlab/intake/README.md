@@ -15,19 +15,19 @@ The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/
 
 ## Collect
 
-### Automatic (`collect.py` & `delivery.py intake collect`)
+### Automatic (`collect.py` & `delivery.py work-item collect`)
 
-`delivery.py intake collect [--source gitlab] [--dry-run] [--no-sync]` runs [collect.py](collect.py) for the configured `owner` in `intake-rules.json`:
+`delivery.py work-item collect [--source gitlab] [--dry-run] [--no-sync]` runs [collect.py](collect.py) for the configured `owner` in `intake-rules.json`:
 
 1. Queries open issues assigned to `owner` via read-only `glab api` (`issues?assignee_username=<owner>&scope=all&state=opened&per_page=100`, paginating up to 10 pages, with `GLAB_CHECK_UPDATE=false` and `GLAB_SEND_TELEMETRY=false`).
-2. Confirms `owner` in `assignees[].username`, builds `<project_path>#<iid>` via `hooks.py:parse_issue_ref`, maps labels/dates/links, and feeds candidates into `Intake.add(...)` (deduplicating by `(source, ref)` and auto-attaching `cb-gitlab-completion`).
+2. Confirms `owner` in `assignees[].username`, builds `<project_path>#<iid>` via `hooks.py:parse_issue_ref`, maps labels/dates/links, and feeds candidates into `WorkItems.add(...)` (deduplicating by `(source, ref)` and auto-attaching `cb-gitlab-completion` on the linked private `feedback` sidecar).
 3. Returns a non-fatal skip (`glab_unavailable`, `glab_unauthenticated`, etc.) if `glab` is missing or not logged in. `autopilot tick` runs this collector periodically (cooldown `intake_collect_interval_seconds`, default 600s; `intake_collect_enabled: false` disables it).
 
 ### Manual / MCP fallback
 
 1. Read open issues assigned to the intake owner via GitLab MCP `list_issues(assignee_username=[owner], scope="all", state="opened")`. Prefer `list_issues` with `assignee_username` and `scope="all"` over `my_issues`, because `my_issues` can miss cross-project or group issues depending on token and scope.
 2. Fetch full issue details with `get_issue` when needed (for example, description, labels, or `due_date`).
-3. Add each issue with `delivery.py intake add --source gitlab --ref <project_path>#<iid>` plus `--title`, `--summary`, `--requester`, `--assignee`, `--kind`, `--received-at`, `--due` (when present), `--priority`, and `--link`. The intake tool dedupes by `(source, ref)`.
+3. Add each issue with `delivery.py work-item add --source gitlab --ref <project_path>#<iid>` plus `--title`, `--summary`, `--requester`, `--assignee`, `--kind`, `--received-at`, `--due` (when present), `--priority`, and `--link`. The work-item tool dedupes by `(source, ref)`.
 
 Collecting is strictly read-only: never write back to GitLab during collection. Importing an issue automatically attaches a `mode: "auto"` completion callback (`cb-gitlab-completion`, configurable to `"draft"`) handled by [../callback/README.md](../callback/README.md); already-imported `source=gitlab` items resolve the same default callback on completion.
 

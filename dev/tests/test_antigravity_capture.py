@@ -281,7 +281,8 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
         for host in ("antigravity", "antigravity-cli"):
             with self.subTest(host=host):
                 session = "conv-" + host
-                item = delivery("data", "add", "iteration", "--title", host, "--status", "in_progress",
+                item = delivery("data", "add", "work_item", "--type", "feature", "--visibility", "shared",
+                                "--title", host, "--status", "in_progress",
                                 "--set", 'acceptance=["Regression passes"]')["record"]["alias"]
                 delivery("stops", "index")
                 path = self.home / ".gemini" / host / "brain" / session / ".system_generated/logs/transcript.jsonl"
@@ -298,7 +299,7 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
                 context = invoke("PreInvocation", invocationNum=0, initialNumSteps=1)
                 self.assertIn(f"stops track --session {session}", json.dumps(context))
                 self.assertEqual(stops.lookup(self.state_root, session)["issue"]["ref"], item)
-                delivery("stops", "track", "--session", session, "--issue", item)
+                delivery("stops", "track", "--session", session, "--work-item", item)
                 delivery("stops", "progress", item, "--session", session, "--stage", "failed", "--evidence", "red")
                 path.write_text(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL",
                                             "content": "One regression failed.", "tool_calls": []}) + "\n")

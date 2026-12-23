@@ -411,10 +411,10 @@ def _project_configs(scope: Scope) -> list[Path]:
 _INTAKE_CONDITIONS = frozenset({"source", "requester", "assignee", "kind", "project", "text_any"})
 _INTAKE_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
 _CALLBACK_EVENTS = frozenset({
-    "intake.created", "intake.needs_info", "intake.accepted", "intake.declined",
-    "intake.duplicate", "intake.linked", "intake.done",
-    "iteration.mr_ready", "iteration.test_deployed", "iteration.accepted",
-    "iteration.merged", "iteration.released", "iteration.completed",
+    "work_item.created", "work_item.needs_info", "work_item.ready", "work_item.in_progress",
+    "work_item.verifying", "work_item.declined", "work_item.duplicate", "work_item.cancelled",
+    "work_item.done", "work_item.mr_ready", "work_item.test_deployed", "work_item.accepted",
+    "work_item.merged", "work_item.released", "work_item.completed",
 })
 _CALLBACK_KINDS = frozenset({"notify", "loop", "unblock", "archive"})
 _CALLBACK_TRUST_ZONES = frozenset({"public_oss", "internal_git", "internal_im"})
