@@ -1370,6 +1370,17 @@ def emit_intake_callbacks(conf, db, sr, q, res: dict) -> None:
             res["callbacks"] = cb_res["fired"]
 
 
+def _maybe_drop_prep_wake(sr, q, item_id: str | None) -> None:
+    """Drop an `intake-prep-<id>` wake file when `item_id` is an eligible unprepped/stale work item."""
+    if sr is None or not item_id:
+        return
+    try:
+        if q.prep_eligible(item_id):
+            wake_files.drop(sr, f"intake-prep-{item_id}")
+    except Exception:  # noqa: BLE001 - best effort wake
+        pass
+
+
 def _emit_collected_intake_events(
     conf,
     db,
@@ -1396,6 +1407,7 @@ def _emit_collected_intake_events(
                     warnings.append(f"callbacks not emitted for {entry.get('id')}: {type(exc).__name__}: {exc}")
         if entry.get("status") == "accepted":
             wake_files.drop(sr, f"intake-{entry.get('id')}")
+        _maybe_drop_prep_wake(sr, q, entry.get("id"))
 
 
 def resolve_repo(root: Path, name: str) -> Path | None:
@@ -2073,6 +2085,7 @@ def run(a):
             cb_res = callbacks_mod.emit_event(conf, db, sr, "intake.created", intake_item=item_p)
             if cb_res.get("fired"):
                 created["callbacks"] = cb_res["fired"]
+        _maybe_drop_prep_wake(sr, q, created.get("id"))
         disp = inputs_mod.mark_disposition(
             sr, inp["input_id"], f"promoted_to:{created['alias']}", intake_ref=created["alias"],
         )
@@ -2247,6 +2260,7 @@ def run(a):
                 res["callbacks"] = fired
         if res.get("status") == "accepted":
             wake_files.drop(sr, f"intake-{res.get('id')}")  # best effort: the tick may start it
+        _maybe_drop_prep_wake(sr, q, res.get("id"))
         warnings.extend(q.notes)
         if do_sync:
             raw_tel = (a.source == "telemetry" and not res.get("regressed")
@@ -2310,6 +2324,7 @@ def run(a):
         out = q.edit(a)
         if out.get("repro_retry"):
             wake_files.drop(sr, f"intake-{out.get('id')}")  # best effort: the tick may try it again
+        _maybe_drop_prep_wake(sr, q, out.get("id"))
         if do_sync:
             warnings.extend(intake_sync.after_write(a.db))
         return out, warnings
@@ -2533,6 +2548,74 @@ def autopilot_hooks(a) -> dict:
             parts.update(conf=conf, q=intake.Intake(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery))
         return parts
 
+    def _requirement_branches_map() -> dict[str, list[str]]:
+        raw = ((project()["conf"].delivery.get("branches") or {}).get("requirements") or {})
+        return raw if isinstance(raw, dict) else {}
+
+    def _linked_requirement_branches(rec: dict | None, repo_names: list[str] | None = None) -> list[str]:
+        req_map = _requirement_branches_map()
+        if not req_map or not isinstance(rec, dict):
+            return []
+        db_conn = project()["q"].data
+        out_edges = (rec.get("links") or {}).get("out") or []
+        req_keys: list[str] = []
+        for edge in out_edges:
+            if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on", "led_to"):
+                continue
+            try:
+                target = db_conn.get(edge["dst"])
+            except data_mod.DataError:
+                continue
+            if target.get("kind") != "iteration":
+                continue
+            td = target.get("data") or {}
+            for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
+                if isinstance(k, str) and k in req_map and k not in req_keys:
+                    req_keys.append(k)
+        branches: list[str] = []
+        allowed_repos = set(repo_names) if repo_names else None
+        for rk in req_keys:
+            for pat in req_map.get(rk) or []:
+                if not isinstance(pat, str):
+                    continue
+                head, sep, tail = pat.partition(":")
+                if sep:
+                    if allowed_repos is not None and head not in allowed_repos:
+                        continue
+                    branch = tail
+                else:
+                    branch = head
+                if autopilot_mod.is_safe_branch_name(branch) and branch not in branches:
+                    branches.append(branch)
+        return branches
+
+    def repo_branches(repo_name: str, item: dict | None = None) -> list[str]:
+        """Active requirement branches for `repo_name` plus explicit branches mentioned on `item`."""
+        req_map = _requirement_branches_map()
+        candidates: list[str] = []
+        for patterns in req_map.values():
+            if not isinstance(patterns, list):
+                continue
+            for pat in patterns:
+                if not isinstance(pat, str):
+                    continue
+                head, sep, tail = pat.partition(":")
+                if sep:
+                    if head != repo_name:
+                        continue
+                    branch = tail
+                else:
+                    branch = head
+                if autopilot_mod.is_safe_branch_name(branch) and branch not in candidates:
+                    candidates.append(branch)
+        for b in autopilot_mod._extract_item_branches(item, candidates):
+            if b not in candidates:
+                candidates.append(b)
+        for b in (item or {}).get("requirement_branches") or []:
+            if autopilot_mod.is_safe_branch_name(b) and b not in candidates:
+                candidates.append(b)
+        return candidates
+
     def ready() -> list[dict]:
         p = project()
         try:
@@ -2542,9 +2625,14 @@ def autopilot_hooks(a) -> dict:
             pass
         out = []
         for b in p["q"].list(None, None, ready=True, auto_start=True):
-            item, _ = p["q"].load(b["id"])
+            item, _rev = p["q"].load(b["id"])
+            rec = p["q"].data.get(b["id"])
+            repos = list(item.get("repos") or [])
+            req_branches = _linked_requirement_branches(rec, repos or None)
             out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"), "kind": b.get("kind"),
-                        "summary": item.get("summary"), "repos": list(item.get("repos") or []),
+                        "summary": item.get("summary"), "repos": repos,
+                        **({"branch": item["branch"]} if item.get("branch") else {}),
+                        **({"requirement_branches": req_branches} if req_branches else {}),
                         "answers": intake.owner_answers(item)})
         return out
 
@@ -2572,12 +2660,74 @@ def autopilot_hooks(a) -> dict:
             if not intake.awaiting_repro(item) or not (rule or item["_id"] in asked or item.get("repro_released")):
                 continue
             priority = (match.get("priority") if rule else None) or intake.fresh_digest(item).get("priority")
+            repos = list(item.get("repos") or [])
+            rec = q.data.get(item["_id"])
+            req_branches = _linked_requirement_branches(rec, repos or None)
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
-                        "kind": "bug", "summary": item.get("summary"), "repos": list(item.get("repos") or []),
+                        "kind": "bug", "summary": item.get("summary"), "repos": repos,
+                        **({"branch": item["branch"]} if item.get("branch") else {}),
+                        **({"requirement_branches": req_branches} if req_branches else {}),
                         "released": list(item.get("repro_released") or []), "basis": intake.repro_basis(item),
                         "_order": (priority or item.get("priority") or "P9", item.get("received_at") or "")})
         out.sort(key=lambda i: i.pop("_order"))
         return out
+
+    def prep_pending() -> list[dict]:
+        """All `work`-bucket items in PREP_STATES awaiting fresh preprocessing (owner and colleague items)."""
+        p = project()
+        try:
+            with _deadline(60, "intake sync"):
+                intake_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
+        q = p["q"]
+        pending = q.prep_pending()
+        if not pending:
+            return []
+        open_intake = [
+            {k: r[k] for k in ("number", "alias", "id", "status", "kind", "title", "requester") if r.get(k)}
+            for r in q.list(None, None)[:30]
+        ]
+        recent_iterations = []
+        for rec in q.data.q(kind="iteration", text=None):
+            td = rec.get("data") or {}
+            if td.get("status") in ("done", "cancelled", "released"):
+                continue
+            if p["conf"].project and td.get("project") not in (None, p["conf"].project):
+                continue
+            recent_iterations.append({
+                "ref": data_mod.label(rec),
+                "status": td.get("status"),
+                "title": td.get("title"),
+                **({"legacy": td["legacy"]} if td.get("legacy") else {}),
+            })
+            if len(recent_iterations) >= 20:
+                break
+        intake_records = {
+            r["id"]: r for r in q.data.get_many([row["id"] for row in pending])
+            if isinstance(r, dict) and r.get("id") and "error" not in r
+        }
+        ctx_summary = {"open_intake": open_intake, "recent_iterations": recent_iterations}
+        out: list[dict] = []
+        for row in pending:
+            rec = intake_records.get(row["id"])
+            req_branches = _linked_requirement_branches(rec, row.get("repos") or None)
+            if req_branches:
+                row["requirement_branches"] = req_branches
+            row["context"] = ctx_summary
+            out.append(row)
+        return out
+
+    def record_prep(item_id: str, data: dict) -> dict:
+        """Store an automatic prep result without notifying reporters."""
+        with _deadline(60, "intake prep-record"):
+            res = project()["q"].prep_record(SimpleNamespace(id=item_id, data=data, by="autopilot:prep"))
+        try:
+            with _deadline(60, "intake sync"):
+                intake_sync.after_write(a.db)
+        except Exception:  # noqa: BLE001 - a sync problem never undoes the record
+            pass
+        return res
 
     def record_repro(item_id: str, result: dict):
         """Store a repro run's result. No callback fires: an automatic decline tells no reporter."""
@@ -2651,8 +2801,10 @@ def autopilot_hooks(a) -> dict:
     collect_intake.project_key = _collect_project or "default"
 
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
-            "project_root": project_root,
-            "intake_repro_pending": repro_pending, "intake_repro": record_repro, "intake_label": label,
+            "project_root": project_root, "repo_branches": repo_branches,
+            "intake_repro_pending": repro_pending, "intake_repro": record_repro,
+            "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
+            "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}
 

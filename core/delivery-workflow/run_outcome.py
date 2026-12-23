@@ -158,10 +158,11 @@ def clean(data: Any) -> dict | None:
             "needs": [{"id": f"q{i}", **n} for i, n in enumerate(needs, 1)], "message": "", "error": None}
 
 
-def last_result(text: str = "", code: str = "", message: str = "") -> dict:
+def last_result(text: str = "", code: str = "", message: str = "", *, max_text: int = MAX_MESSAGE) -> dict:
     """What the run record keeps of one execution: the host's final message and its error."""
     code, message = _line(code, 80), _line(message, MAX_ERROR)
-    return {"text": _ended(hitl.redact((text or "").strip()[:MAX_MESSAGE * 4], MAX_MESSAGE - 1).rstrip()),
+    limit = max(2, int(max_text))
+    return {"text": _ended(hitl.redact((text or "").strip()[:limit * 4], limit - 1).rstrip()),
             "error": {"code": code or None, "message": message} if code or message else None}
 
 

@@ -52,7 +52,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 from xml.sax.saxutils import escape
 
 HERE = Path(__file__).resolve().parent
@@ -73,6 +73,7 @@ from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # no
 
 BIG = 100000
 DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
+PREP_TIMEOUT = 900              # seconds a read-only prep run may take
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
@@ -149,6 +150,50 @@ Rules for this run:
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.
 - Finish with a short report: the outcome, and how you got it.
+"""
+
+PREP_PROMPT = """\
+Preprocess and digest this intake item using read-only inspection only. Do NOT modify or create any files,
+and do NOT run any shell commands or external tools.
+
+Item: {ref} ({kind}, status: {status}, prep_kind: {prep_kind})
+Title: {title}
+{summary}
+{context}
+Rules for this run:
+- Inspect only the files in this workspace using read/search tools. Do NOT write files, commit, push,
+  or invoke shell commands.
+- Keep all output concise. Your ENTIRE final response must end with a single fenced JSON block
+  (```json ... ```) matching this schema, with nothing after it:
+  {{"type": "{prep_kind}",
+    "summary": "<concise conclusion in <= 300 characters>",
+    "confidence": "high" | "medium" | "low",
+    "basis": "{basis}",
+    "kind": "bug" | "feature" | "improvement" | "chore",
+    "repos": {repos_json},
+    "digest": {{
+      "group": "<short group label or null>",
+      "duplicate_of": null,
+      "attach_to": null,
+      "relates": [],
+      "derived_from": [],
+      "depends_on": [],
+      "blocks_release": [],
+      "warns_release": [],
+      "kind": null,
+      "priority": "P0" | "P1" | "P2" | "P3" | null,
+      "decision": "accept" | "defer" | "decline" | "duplicate" | "needs_info" | null,
+      "reason": "<one sentence or null>"
+    }},
+    "questions": ["<at most 5 concise open questions for owner, each <= 200 chars>"],
+    "suggested_decision": null,
+    "suggested_priority": null,
+    "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
+    "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
+- Only reference intake/iteration IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- If the item status is already `accepted`, leave `digest.decision`, `digest.priority`,
+  `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
+  genuine blocking ambiguity prevents implementation.
 """
 
 
@@ -696,6 +741,8 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
         ap["hold_messages"] = True
     if store.transition(row["run_id"], [from_status], "manual", error_code=code, error_detail=code,
                         wait_reason=None, resume_after=None, start_args=sa):
+        if ap.get("prep"):
+            return  # prep failures settle quietly without opening H6 notices
         item = items.h6(row, code)
         sa = _sa(store.get_run(row["run_id"]))
         _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
@@ -1203,7 +1250,119 @@ def _remote_base(repo: Path) -> str:
     raise AutopilotError("the repository has no resolvable remote default branch", "no_remote_branch")
 
 
-def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str) -> str:
+SAFE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+_BRANCH_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9._/-])((?:feature|feat|fix|bugfix|hotfix|release|proto)/[A-Za-z0-9][A-Za-z0-9._/-]*)"
+)
+_FILE_EXT_RE = re.compile(r"\.(?:tsx?|jsx?|py|md|less|css|scss|json|java|sql|yml|yaml|html|svg|png)$", re.I)
+
+
+def is_safe_branch_name(name: Any) -> bool:
+    """True when `name` is a single safe Git branch name (no globs, `..`, `@{`, `//`, leading `-`/`.`)."""
+    if not isinstance(name, str) or not name or len(name) > 128:
+        return False
+    if any(ch in name for ch in "*?[\\~^: ") or ".." in name or "//" in name or "@{" in name:
+        return False
+    if name.endswith(("/", ".", ".lock")):
+        return False
+    if any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in name.split("/")):
+        return False
+    return bool(SAFE_BRANCH_RE.fullmatch(name))
+
+
+def _extract_item_branches(item: dict | None, known_branches: Iterable[str] = ()) -> list[str]:
+    """Extract explicit safe branch names referenced by `item` (`branch`, `title`, `summary`)."""
+    if not isinstance(item, dict):
+        return []
+    found: list[str] = []
+
+    def add(b: str) -> None:
+        if is_safe_branch_name(b) and b not in found:
+            found.append(b)
+
+    if item.get("branch"):
+        add(str(item["branch"]).strip())
+    text = "\n".join(str(item.get(k) or "") for k in ("title", "summary") if item.get(k))
+    if not text:
+        return found
+    for b in known_branches:
+        if not is_safe_branch_name(b):
+            continue
+        if re.search(rf"(?<![A-Za-z0-9._/-]){re.escape(b)}(?![A-Za-z0-9._/-])", text):
+            add(b)
+    for m in _BRANCH_TEXT_RE.findall(text):
+        cand = m.rstrip("./")
+        if not _FILE_EXT_RE.search(cand):
+            add(cand)
+    return found
+
+
+def _fetch_extra_branches(repo: Path, extra_branches: list[str]) -> dict[str, tuple[str, str]]:
+    """Best-effort fetch of active requirement branches into `<repo>/refs/remotes/origin/<b>`, returning
+    `{branch: (src_ref_in_real_repo, commit_sha)}` for every branch resolvable in `<repo>`."""
+    candidates = [b for b in dict.fromkeys(extra_branches) if is_safe_branch_name(b)]
+    if not candidates:
+        return {}
+    has_origin = _git(repo, "remote", "get-url", "origin")
+    origin_ok = has_origin is not None and has_origin.returncode == 0
+    origin_listed: set[str] | None = None
+    if origin_ok:
+        end = time.monotonic() + 120
+        left = lambda: max(1, int(end - time.monotonic()))  # noqa: E731
+        refs_q = [f"refs/heads/{b}" for b in candidates]
+        listed = _git(repo, "ls-remote", "origin", *refs_q, timeout=left())
+        if listed is not None and listed.returncode == 0:
+            origin_listed = set()
+            for ln in listed.stdout.splitlines():
+                parts = ln.split("\t")
+                if len(parts) == 2 and parts[1].startswith("refs/heads/"):
+                    origin_listed.add(parts[1][len("refs/heads/"):])
+            to_fetch = [b for b in candidates if b in origin_listed]
+            if to_fetch:
+                specs = [f"+refs/heads/{b}:refs/remotes/origin/{b}" for b in to_fetch]
+                batch = _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+                             *specs, timeout=left())
+                if batch is None or batch.returncode != 0:
+                    for b in to_fetch:
+                        if left() <= 1:
+                            break
+                        _git(repo, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin",
+                             f"+refs/heads/{b}:refs/remotes/origin/{b}", timeout=left())
+    resolved: dict[str, tuple[str, str]] = {}
+    for b in candidates:
+        # When ls-remote succeeded and omitted `b`, skip potentially stale refs/remotes/origin/<b>.
+        refs_to_try = (
+            [f"refs/remotes/origin/{b}", f"refs/heads/{b}"]
+            if (origin_listed is None or b in origin_listed)
+            else [f"refs/heads/{b}"]
+        )
+        for ref in refs_to_try:
+            proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+            if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+                resolved[b] = (ref, proc.stdout.strip())
+                break
+    return resolved
+
+
+def _select_target_branch(item: dict | None, resolved: dict[str, tuple[str, str]]) -> str | None:
+    """Pick a materialized feature branch as the base when `item` explicitly mentions it or has a single
+    unambiguous linked requirement branch; else None (default branch)."""
+    if not resolved:
+        return None
+    for b in _extract_item_branches(item, resolved.keys()):
+        if b in resolved:
+            return b
+    req_matches = list(dict.fromkeys(
+        b for b in ((item or {}).get("requirement_branches") or []) if b in resolved
+    ))
+    if len(req_matches) == 1:
+        return req_matches[0]
+    return None
+
+
+def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str, *,
+                   extra_branches: Iterable[str] = (), item: dict | None = None,
+                   info_out: dict | None = None) -> str:
     """`_clone_run_dir`, but a repository whose fetch failed is not tried again before its back-off ends
     (`env_health`, scope `fetch:<repo>`), and a working fetch clears the record. A health-store error never
     fails the work."""
@@ -1218,7 +1377,7 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str) -> str:
     if safe(env_health.blocked, c.sr, scope, c.now):
         raise AutopilotError("git fetch failed lately; backing off", "fetch_failed")
     try:
-        base = _clone_run_dir(repo, path, branch)
+        base = _clone_run_dir(repo, path, branch, extra_branches=extra_branches, item=item, info_out=info_out)
     except AutopilotError as exc:
         if exc.code == "fetch_failed":
             safe(env_health.report, c.sr, scope, "transient", "fetch_failed", "check", c.now, c.sched_cfg)
@@ -1227,22 +1386,41 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str) -> str:
     return base
 
 
-def _clone_run_dir(repo: Path, path: Path, branch: str) -> str:
-    """A local clone in the run directory on a new branch at the remote default commit, without any
-    remote (nothing can push) and without hardlinks to the real repository's objects. The whole
-    repository lies inside the sandboxed working directory, so `git commit` works. Returns the base."""
-    base = _remote_base(repo)
+def _clone_run_dir(repo: Path, path: Path, branch: str, *,
+                   extra_branches: Iterable[str] = (), item: dict | None = None,
+                   info_out: dict | None = None) -> str:
+    """A local clone in the run directory on a new branch at the selected base commit (default remote
+    branch, or an explicit/unambiguous active requirement branch), without any remote (`refs/remotes/*`
+    stays empty so nothing can push and `_branch_ready` stays valid) and without hardlinks."""
+    default_base = _remote_base(repo)
+    candidates = [b for b in dict.fromkeys(extra_branches) if b != branch and is_safe_branch_name(b)]
+    resolved = _fetch_extra_branches(repo, candidates) if candidates else {}
+    target_branch = _select_target_branch(item, resolved)
+    base = resolved[target_branch][1] if target_branch else default_base
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
                               capture_output=True, text=True, timeout=600)
     except (OSError, subprocess.SubprocessError):
         proc = None
-    made = _git(path, "checkout", "-q", "-b", branch, base, timeout=300) if proc is not None and proc.returncode == 0 else None
-    if made is None or made.returncode != 0:
+    if proc is None or proc.returncode != 0:
         shutil.rmtree(path, ignore_errors=True)
         raise AutopilotError("git clone failed", "clone_failed")
     _git(path, "remote", "remove", "origin")
+    # Checkout the run branch BEFORE fetching active branches so HEAD never points to a branch being updated.
+    made = _git(path, "checkout", "-q", "-b", branch, base, timeout=300)
+    if made is None or made.returncode != 0:
+        shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError("git clone failed", "clone_failed")
+    materialized: list[str] = []
+    for b, (src_ref, _sha) in resolved.items():
+        fetched = _git(path, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+                       str(repo), f"+{src_ref}:refs/heads/{b}", timeout=120)
+        if fetched is not None and fetched.returncode == 0:
+            materialized.append(b)
+    if info_out is not None:
+        info_out["branches"] = materialized
+        info_out["base_branch"] = target_branch if target_branch in materialized else None
     return base
 
 
@@ -1714,13 +1892,16 @@ class _Ctx:
     """Everything the launch phase shares."""
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
-                 sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None):
+                 sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None,
+                 intake_prep_pending=None, repo_branches=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.intake_repro_pending = intake_repro_pending
         self.intake_only = intake_only
         self.project_root = project_root
+        self.intake_prep_pending = intake_prep_pending
+        self.repo_branches = repo_branches
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
@@ -1769,7 +1950,8 @@ def ensure_worktrees_dir(sr: Path) -> Path:
     return wt_root
 
 
-def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool) -> dict:
+def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool,
+                       item: dict | None = None, allow_project_root: bool = True) -> dict:
     """Prepare an isolated workspace: 1-repo clone, multi-repo parent dir of clones, or 0-repo workspace."""
     ap = _ap(sa)
     if any(not r for r in raw_repos):
@@ -1780,7 +1962,7 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
     branch = f"autopilot/{suffix}"
 
     if not repos:
-        root = c.get_project_root()
+        root = c.get_project_root() if allow_project_root else None
         if root is not None and (root / ".git").exists():
             resolved_pairs: list[tuple[str, Path]] = [(root.name or "workspace", root)]
         else:
@@ -1806,18 +1988,36 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
                 seen_paths.add(rp)
                 resolved_pairs.append((name, p))
 
+    def _repo_extra_branches(repo_name: str) -> list[str]:
+        branches = list(c.repo_branches(repo_name, item) or []) if c.repo_branches else []
+        for b in _extract_item_branches(item, branches):
+            if b not in branches:
+                branches.append(b)
+        for b in (item or {}).get("requirement_branches") or []:
+            if b not in branches:
+                branches.append(b)
+        return branches
+
     if len(resolved_pairs) == 1:
         name, real_repo = resolved_pairs[0]
         path = wt_root / f"{_slug(name)}-{suffix}-{row['run_id'][-6:]}"
-        ap["base"] = _clone_checked(c, real_repo, path, branch)
+        binfo: dict[str, Any] = {}
+        ap["base"] = _clone_checked(
+            c, real_repo, path, branch,
+            extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
+        )
         dir_id = _directory_id(path)
         if not dir_id:
             shutil.rmtree(path, ignore_errors=True)
             raise AutopilotError("cannot identify the new run directory", "head_unreadable")
         sa["directory_id"] = dir_id
         ap["repo"], ap["clone"] = str(real_repo), str(path)
-        entries = [{"name": name, "repo": str(real_repo), "clone": str(path), "base": ap["base"], "branch": branch}]
-        return {"cwd": path, "branch": branch, "entries": entries, "plain": False}
+        entry = {"name": name, "repo": str(real_repo), "clone": str(path), "base": ap["base"], "branch": branch}
+        if binfo.get("branches"):
+            entry["branches"] = binfo["branches"]
+        if binfo.get("base_branch"):
+            entry["base_branch"] = binfo["base_branch"]
+        return {"cwd": path, "branch": branch, "entries": [entry], "plain": False}
 
     cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
     cwd.mkdir(parents=True, exist_ok=True)
@@ -1826,16 +2026,25 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
     try:
         for name, real_repo in resolved_pairs:
             clone_dir = cwd / _unique_slug(name, used_slugs)
-            base = _clone_checked(c, real_repo, clone_dir, branch)
+            binfo = {}
+            base = _clone_checked(
+                c, real_repo, clone_dir, branch,
+                extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
+            )
             if not repro:
                 _ignore_result(clone_dir)
-            entries.append({
+            entry = {
                 "name": name,
                 "repo": str(real_repo),
                 "clone": str(clone_dir),
                 "base": base,
                 "branch": branch,
-            })
+            }
+            if binfo.get("branches"):
+                entry["branches"] = binfo["branches"]
+            if binfo.get("base_branch"):
+                entry["base_branch"] = binfo["base_branch"]
+            entries.append(entry)
         dir_id = _directory_id(cwd)
         if not dir_id:
             raise AutopilotError("cannot identify the new run directory", "head_unreadable")
@@ -1845,6 +2054,22 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
     sa["directory_id"] = dir_id
     ap["repos"] = entries
     return {"cwd": cwd, "branch": branch, "entries": entries, "plain": False}
+
+
+def _branch_prompt_block(entries: list[dict]) -> str:
+    lines: list[str] = []
+    for e in entries:
+        branches = e.get("branches") or []
+        base_b = e.get("base_branch")
+        if not branches and not base_b:
+            continue
+        desc = f"- {e['name']}: local feature branches {', '.join(branches)}"
+        if base_b:
+            desc += f" (current branch is based on {base_b})"
+        lines.append(desc)
+    if not lines:
+        return ""
+    return "Local feature branches materialized in this workspace:\n" + "\n".join(lines) + "\n"
 
 
 def _multi_repo_prompt_block(entries: list[dict], result_file: str) -> str:
@@ -1867,7 +2092,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
         raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
     key = _slug(str(item.get("alias") or item["id"]))
-    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False)
+    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     if c.intake_start is None:
         shutil.rmtree(path, ignore_errors=True)
@@ -1906,6 +2131,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
                     f"write {run_outcome.RESULT_FILE} in this directory.\n")
     elif len(entries) >= 2:
         summary += _multi_repo_prompt_block(entries, run_outcome.RESULT_FILE)
+    summary += _branch_prompt_block(entries)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
         ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
@@ -1925,7 +2151,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     ap = _ap(sa)
     item = ap["repro"]
     key = _slug(str(item.get("alias") or item["id"]))
-    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=True)
+    prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=True, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
@@ -1933,6 +2159,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         summary += f"Workspace note: this directory is not a git repository; write {REPRO_RESULT} in this directory.\n"
     elif len(entries) >= 2:
         summary += _multi_repo_prompt_block(entries, REPRO_RESULT)
+    summary += _branch_prompt_block(entries)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
         ref=item.get("alias") or item["id"], title=item.get("title") or "", summary=summary, result=REPRO_RESULT))
@@ -1954,6 +2181,77 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     sa["sandbox"] = bool((c.cfg or {}).get("sandbox", False))
     sa.setdefault("timeout", DEV_TIMEOUT)
     sa["task_type"] = "repro"
+
+
+def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
+    """Lightweight read-only workspace (clones for resolvable repos, else plain dir) and prompt for `prep`."""
+    ap = _ap(sa)
+    item = ap["prep"]
+    key = _slug(str(item.get("alias") or item["id"]))
+    raw_repos = [r for r in (item.get("repos") or []) if isinstance(r, str) and r.strip()]
+    resolvable = [r for r in raw_repos if c.resolve_repo and c.resolve_repo(r) is not None]
+    unresolvable = [r for r in raw_repos if r not in resolvable]
+    try:
+        prep = _prepare_workspace(
+            c, row, sa, resolvable, f"prep-{key}", repro=False, item=item, allow_project_root=(not raw_repos),
+        )
+    except AutopilotError as exc:
+        if resolvable:
+            raise
+        if exc.code != "no_remote_branch":
+            c.out["warnings"].append(f"{row['run_id']}: project workspace clone skipped ({exc.code}); using plain dir")
+        prep = _prepare_workspace(
+            c, row, sa, [], f"prep-{key}", repro=False, item=item, allow_project_root=False,
+        )
+    path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
+    c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
+    commits: dict[str, str] = {}
+    for entry in entries:
+        head = _git(entry["clone"], "rev-parse", "HEAD")
+        if head is not None and head.returncode == 0 and head.stdout.strip():
+            commits[entry["name"]] = head.stdout.strip()[:12]
+    ap["commits"] = commits
+    summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    if unresolvable:
+        summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
+    if len(entries) >= 2:
+        summary += "Cloned repositories in this workspace:\n" + "\n".join(
+            f"- {e['name']}: {e['clone']}" for e in entries
+        ) + "\n"
+    summary += _branch_prompt_block(entries)
+    ctx_data = item.get("context")
+    ctx_lines: list[str] = []
+    if isinstance(ctx_data, dict):
+        open_in = ctx_data.get("open_intake") or []
+        iters = ctx_data.get("recent_iterations") or []
+        if open_in:
+            ctx_lines.append("Open intake items (for duplicate/attach/link checks):")
+            for r in open_in[:30]:
+                ref = r.get("number") or r.get("alias") or r.get("id")
+                ctx_lines.append(f"- {ref} [{r.get('status')}/{r.get('kind') or '?'}]: {r.get('title')}")
+        if iters:
+            ctx_lines.append("Active/recent iterations:")
+            for it in iters[:20]:
+                leg = f" legacy={','.join(it['legacy'])}" if it.get("legacy") else ""
+                ctx_lines.append(f"- {it.get('ref')} [{it.get('status')}]{leg}: {it.get('title')}")
+    context_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
+    sa["cwd"] = str(path)
+    sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], PREP_PROMPT.format(
+        ref=item.get("label") or item.get("alias") or item["id"],
+        kind=item.get("kind") or "feature",
+        status=item.get("status") or "new",
+        prep_kind=item.get("prep_kind") or "feature",
+        title=item.get("title") or "",
+        summary=summary,
+        context=context_block,
+        basis=item.get("basis") or "",
+        repos_json=json.dumps(raw_repos, ensure_ascii=False),
+    ))
+    sa["task_type"] = "research"
+    sa["write_access"] = False
+    sa["tools"] = []
+    sa["sandbox"] = False
+    sa.setdefault("timeout", PREP_TIMEOUT)
 
 
 def _start_args_for(row: dict, sa: dict, nonce: str) -> list[str]:
@@ -2008,7 +2306,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             sa["prompt_file"] = resume["prompt_file"]
             ap["restart_messages"] = resume.get("messages", [])
             ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
-    elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro"):
+    elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
     if sa.get("write_access") and row.get("kind") in ("background", "scheduled"):
@@ -2045,15 +2343,19 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             elif "repro" in ap and not sa.get("cwd"):
                 _prepare_repro_row(c, row, sa)
                 c.store.set_fields(row["run_id"], start_args=sa)
+            elif "prep" in ap and not sa.get("cwd"):
+                _prepare_prep_row(c, row, sa)
+                c.store.set_fields(row["run_id"], start_args=sa)
             pid = c.launcher(_start_args_for(c.store.get_run(row["run_id"]), sa, nonce), row["run_id"])
             _record_launcher(c, row["run_id"], nonce, pid)
             if "item" in ap:
                 _prepared_ok(c, ap)
             c.out["started"].append({"run_id": row["run_id"], "mode": "start"})
     except AutopilotError as exc:
-        if exc.code == "fetch_failed" and "repro" in ap:  # nothing happened: the caller gives the attempt back
+        if exc.code == "fetch_failed" and ("repro" in ap or "prep" in ap):  # nothing happened: give the attempt back
             c.store.delete_run(row["run_id"], ("running",))
-            c.out["skipped"].append({"item": ap["repro"]["id"], "reason": "fetch_failed"})
+            key_kind = "repro" if "repro" in ap else "prep"
+            c.out["skipped"].append({"item": ap[key_kind]["id"], "reason": "fetch_failed"})
             return "fetch_failed"
         if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
                                          "intake_start_failed", "fetch_failed"):
@@ -2193,9 +2495,9 @@ def _quota_resume(c: _Ctx) -> None:
 
 
 def _busy(store: RunStore) -> set:
-    """Items an open row holds. A repro row the tick has handled holds nothing: its item may start."""
+    """Items an open row holds. A repro/prep row the tick has handled holds nothing: its item may start."""
     return {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(store, s)
-            if not _ap(_sa(r)).get("repro_done")}
+            if not _ap(_sa(r)).get("repro_done") and not _ap(_sa(r)).get("prep_done")}
 
 
 def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> str | None:
@@ -2255,7 +2557,9 @@ def _new_background(c: _Ctx) -> None:
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="implement", start_args={"autopilot": {"item": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos", "answers")}}})
+                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos",
+                                                          "branch", "requirement_branches", "answers")
+                               if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
         if result == "no_slot":  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)
@@ -2336,7 +2640,9 @@ def _new_repro(c: _Ctx) -> None:
         _write_private(_attempts_path(c.sr), json.dumps(attempts))
         c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
                            task_type="repro", start_args={"autopilot": {"repro": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos", "basis")}}})
+                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos",
+                                                          "branch", "requirement_branches", "basis")
+                               if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
         if result in ("no_slot", "fetch_failed"):  # nothing happened: not an attempt
             c.store.delete_run(run_id)
@@ -2346,6 +2652,280 @@ def _new_repro(c: _Ctx) -> None:
             _write_private(_attempts_path(c.sr), json.dumps(attempts))
             if result == "no_slot":
                 return  # the other repositories' work goes on after a failing fetch
+
+
+# -- automatic intake preprocessing (read-only research runs) ---------------------------------
+
+
+def _prep_attempts_path(sr: Path) -> Path:
+    return ap_dir(sr) / "prep-attempts.json"
+
+
+def _load_prep_attempts(sr: Path) -> dict | None:
+    """Tried prep items (`item_id -> {"basis", "run_id", "at"}`); {} if missing, None if unreadable."""
+    path = _prep_attempts_path(sr)
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _prep_rows(store: RunStore) -> dict[str, list[dict]]:
+    """Unhandled prep rows by intake_ref."""
+    out: dict[str, list[dict]] = {}
+    for status in (*OPEN_STATUSES, "ready"):
+        for row in _rows(store, status):
+            ap = _ap(_sa(row))
+            if ap.get("prep") and not ap.get("prep_done"):
+                out.setdefault(row.get("intake_ref"), []).append(row)
+    return out
+
+
+def _active_prep_count(store: RunStore) -> int:
+    return sum(
+        1
+        for status in ("queued", "running", "waiting", "interrupted")
+        for row in _rows(store, status)
+        if _ap(_sa(row)).get("prep") and not _ap(_sa(row)).get("prep_done")
+    )
+
+
+def _new_prep(c: _Ctx) -> None:
+    """Start read-only `research` prep runs for unprepped/stale `work` intake items after `implement` and `repro`."""
+    pending = c.intake_prep_pending
+    if pending is None:
+        return
+    attempts = _load_prep_attempts(c.sr)
+    if attempts is None:
+        c.out["warnings"].append(f"{_prep_attempts_path(c.sr)} is unreadable; no prep run is started")
+        return
+    prep_cap = max(0, int((c.cfg or {}).get("prep_max_concurrent", 2)))
+    if prep_cap == 0:
+        return
+    tried: set[str] = set()
+    while (c.limit("background") - c.store.count("background") > 0
+           and _active_prep_count(c.store) < prep_cap):
+        busy = _busy(c.store)
+        try:
+            candidates = pending()
+        except Exception as exc:  # noqa: BLE001
+            c.out["warnings"].append(f"intake prep queue not readable: {type(exc).__name__}: {exc}")
+            return
+        active_rows = _prep_rows(c.store)
+        picked = None
+        for item in candidates:
+            iid = item.get("id")
+            if not iid or iid in busy or iid in tried:
+                continue
+            basis = item.get("basis") or ""
+            prev = attempts.get(iid)
+            if isinstance(prev, dict) and prev.get("basis") == basis:
+                continue
+            if any((_ap(_sa(r)).get("prep") or {}).get("basis") == basis for r in active_rows.get(iid, [])):
+                continue
+            picked = item
+            break
+        if picked is None:
+            return
+        tried.add(picked["id"])
+        run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+        earlier = attempts.get(picked["id"])
+        attempts[picked["id"]] = {"basis": picked.get("basis") or "", "run_id": run_id, "at": _iso(c.now)}
+        _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
+        prep_meta = {
+            k: picked.get(k) for k in (
+                "id", "alias", "number", "full_number", "label", "title", "kind", "status",
+                "summary", "repos", "branch", "requester", "source", "ref", "prep_kind", "basis",
+                "requirement_branches", "context",
+            ) if picked.get(k) is not None
+        }
+        c.store.create_run(
+            run_id, kind="background", status="queued", intake_ref=picked["id"],
+            task_type="research", start_args={"autopilot": {"prep": prep_meta}},
+        )
+        result = _launch_row(c, c.store.get_run(run_id))
+        if result in ("no_slot", "fetch_failed"):
+            c.store.delete_run(run_id)
+            if earlier is not None:
+                attempts[picked["id"]] = earlier
+            else:
+                attempts.pop(picked["id"], None)
+            _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
+            if result == "no_slot":
+                return
+
+
+def _parse_prep_payload(text: str) -> dict | None:
+    """Extract a single fenced JSON object (or bare JSON object) from stdout `last_result.text`."""
+    if not isinstance(text, str) or not text.strip():
+        return None
+    blocks = re.findall(r"```(?:json)?\s*\n(.*?)\n```", text, re.DOTALL | re.IGNORECASE)
+    if not blocks:
+        blocks = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.DOTALL | re.IGNORECASE)
+    candidates = list(reversed(blocks)) if blocks else [text.strip()]
+    for raw_block in candidates:
+        s = raw_block.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    # Fallback: try outermost braces if text had prose around a single JSON object.
+    if not blocks and "{" in text and "}" in text:
+        try:
+            obj = json.loads(text[text.index("{"):text.rindex("}") + 1])
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+    return None
+
+
+def _safe_prep_ref_dir(ref: Any) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "-", str(ref or "").strip()).strip("-.")
+    if not cleaned or cleaned in (".", ".."):
+        return "item"
+    return cleaned
+
+
+def _clip_str(value: Any, limit: int) -> str | None:
+    if not isinstance(value, str):
+        return None
+    s = " ".join(value.split()).strip()
+    if not s:
+        return None
+    return s if len(s) <= limit else s[:limit - 1] + "…"
+
+
+def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | None) -> dict | None:
+    """Validate and project agent JSON output onto `intake.PREP_KEYS` + `DIGEST_KEYS`."""
+    import intake as intake_mod
+
+    summary = _clip_str(raw.get("summary"), intake_mod.PREP_SUMMARY_MAX)
+    if not summary:
+        return None
+    ptype = raw.get("type")
+    if ptype not in intake_mod.PREP_TYPES:
+        ptype = item.get("prep_kind") if item.get("prep_kind") in intake_mod.PREP_TYPES else "feature"
+    out: dict[str, Any] = {"type": ptype, "summary": summary, "path": rel_path}
+    if raw.get("confidence") in intake_mod.PREP_CONFIDENCE:
+        out["confidence"] = raw["confidence"]
+    merged_commits: dict[str, str] = {}
+    if isinstance(commits, dict):
+        for k, v in commits.items():
+            if isinstance(k, str) and k and isinstance(v, str) and v:
+                merged_commits[k] = v[:12]
+    if isinstance(raw.get("commits"), dict):
+        for k, v in raw["commits"].items():
+            if isinstance(k, str) and k and isinstance(v, str) and v and k not in merged_commits:
+                merged_commits[k] = v[:12]
+    if merged_commits:
+        out["commits"] = merged_commits
+    raw_qs = raw.get("questions")
+    if isinstance(raw_qs, list):
+        qs = [q for q in (_clip_str(x, intake_mod.PREP_QUESTION_CHARS) for x in raw_qs) if q][:intake_mod.PREP_QUESTIONS_MAX]
+        if qs:
+            out["questions"] = qs
+    digest_in = dict(raw.get("digest")) if isinstance(raw.get("digest"), dict) else {}
+    if "decision" not in digest_in and raw.get("suggested_decision") is not None:
+        digest_in["decision"] = raw.get("suggested_decision")
+    if "priority" not in digest_in and raw.get("suggested_priority") is not None:
+        digest_in["priority"] = raw.get("suggested_priority")
+    if "kind" not in digest_in and raw.get("kind") in intake_mod.KINDS and raw.get("kind") != item.get("kind"):
+        digest_in["kind"] = raw.get("kind")
+    digest_out: dict[str, Any] = {}
+    for k in ("group", "reason", "duplicate_of", "attach_to"):
+        v = digest_in.get(k)
+        if isinstance(v, str) and v.strip():
+            digest_out[k] = v.strip()
+    for k in intake_mod.DIGEST_REF_LISTS:
+        v = digest_in.get(k)
+        if isinstance(v, list):
+            refs = [r.strip() for r in v if isinstance(r, str) and r.strip()]
+            if refs:
+                digest_out[k] = refs
+    for k, allowed in (("kind", intake_mod.KINDS), ("priority", intake_mod.PRIORITIES), ("decision", tuple(intake_mod.DECISIONS))):
+        if digest_in.get(k) in allowed:
+            digest_out[k] = digest_in[k]
+    if item.get("status") == "accepted":
+        digest_out.pop("decision", None)
+        digest_out.pop("priority", None)
+    if digest_out:
+        out["digest"] = digest_out
+    return out
+
+
+def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data: dict) -> str:
+    """Write `<state-root>/research/intake/<safe_ref>/prep.md` safely inside `research/intake/`."""
+    base = (Path(sr) / "research" / "intake").resolve()
+    target = (base / safe_ref / "prep.md").resolve()
+    if base not in target.parents:
+        raise AutopilotError("unsafe prep detail path", "invalid")
+    lines = [
+        f"# {item.get('label') or item.get('alias') or item['id']} — {item.get('title') or ''}",
+        "",
+        f"- **Type:** {prep_data['type']}",
+        f"- **Status:** {item.get('status') or 'new'}",
+    ]
+    if prep_data.get("confidence"):
+        lines.append(f"- **Confidence:** {prep_data['confidence']}")
+    lines.extend(["", "## Summary", "", prep_data["summary"], ""])
+    detail_md = raw.get("detail_markdown")
+    if isinstance(detail_md, str) and detail_md.strip():
+        lines.extend(["## Analysis", "", detail_md.strip()[:8000], ""])
+    repro_steps = raw.get("repro_steps")
+    if isinstance(repro_steps, str) and repro_steps.strip():
+        lines.extend(["## Suggested Reproduction Steps", "", repro_steps.strip()[:2000], ""])
+    if prep_data.get("questions"):
+        lines.append("## Open Questions")
+        lines.append("")
+        lines.extend(f"{idx}. {q}" for idx, q in enumerate(prep_data["questions"], 1))
+        lines.append("")
+    if prep_data.get("digest"):
+        lines.extend(["## Digest", "", "```json", json.dumps(prep_data["digest"], ensure_ascii=False, indent=2), "```", ""])
+    _write_private(target, "\n".join(lines))
+    return f"research/intake/{safe_ref}/prep.md"
+
+
+def _prep_finished(sr: Path, row: dict, status: str,
+                   intake_prep_record: Callable[[str, dict], Any] | None, out: dict) -> None:
+    """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`."""
+    sa = _sa(row)
+    ap = _ap(sa)
+    item = ap["prep"]
+    ref = item.get("label") or item.get("alias") or item["id"]
+    if status != "ready":
+        code = row.get("error_code") or status
+        out["warnings"].append(f"{row['run_id']}: prep for {ref} ended {status} ({code})")
+    elif intake_prep_record is None:
+        out["warnings"].append(f"{row['run_id']}: prep for {ref} could not be recorded (no intake_prep_record hook)")
+    else:
+        text = ((sa.get("last_result") or {}).get("text")) or ""
+        raw = _parse_prep_payload(text)
+        if raw is None:
+            out["warnings"].append(f"{row['run_id']}: prep for {ref} returned malformed or missing JSON")
+        else:
+            safe_ref = _safe_prep_ref_dir(item.get("number") or item.get("alias") or item["id"])
+            rel_path = f"research/intake/{safe_ref}/prep.md"
+            prep_data = _sanitize_prep_data(raw, item, rel_path, ap.get("commits"))
+            if prep_data is None:
+                out["warnings"].append(f"{row['run_id']}: prep for {ref} lacked a valid summary")
+            else:
+                try:
+                    _write_prep_detail(sr, safe_ref, raw, item, prep_data)
+                    intake_prep_record(item["id"], prep_data)
+                    out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
+                except Exception as exc:  # noqa: BLE001
+                    out["warnings"].append(f"{row['run_id']}: recording prep for {ref} failed: "
+                                           f"{type(exc).__name__}: {exc}")
+    if _inside(sr, row.get("worktree")):
+        shutil.rmtree(row["worktree"], ignore_errors=True)
 
 
 def _ignore_result(clone: Path) -> None:
@@ -2605,7 +3185,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               self_apply: Callable[[str, str], dict | None] | None = None,
               accept: Callable[[str, str, str, str], dict | None] | None = None,
               sched_cfg: dict | None = None, now: dt.datetime | None = None,
-              on_completed: Callable[[str, str, dict], Any] | None = None) -> None:
+              on_completed: Callable[[str, str, dict], Any] | None = None,
+              intake_prep_record: Callable[[str, dict], Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -2628,6 +3209,16 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["repro_done"] = status, True, True
                 store.set_fields(row["run_id"], start_args=sa)
+                continue
+            if ap.get("prep") and status in ("ready", "manual"):
+                if ap.get("prep_done"):
+                    continue
+                opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
+                _prep_finished(sr, row, status, intake_prep_record, out)
+                ap["items"] = [*ap.get("items", []), *opened]
+                ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
+                if not store.transition(row["run_id"], [status], "done", start_args=sa):
+                    store.set_fields(row["run_id"], start_args=sa)
                 continue
             if ap.get("processed") == status:
                 continue
@@ -2944,7 +3535,10 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          on_completed: Callable[[str, str, dict], Any] | None = None,
          ready_reconcile_db: Any = None,
          intake_collect: Callable[[], dict | None] | None = None,
-         project_root: Path | str | Callable[[], Path | str | None] | None = None) -> dict:
+         project_root: Path | str | Callable[[], Path | str | None] | None = None,
+         intake_prep_pending: Callable[[], list[dict]] | None = None,
+         intake_prep_record: Callable[[str, dict], Any] | None = None,
+         repo_branches: Callable[[str, dict | None], list[str]] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -2959,7 +3553,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
             return {"busy": True, "message": "another tick running"}
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
-                     self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root)
+                     self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
+                     intake_prep_pending, intake_prep_record, repo_branches)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -3124,11 +3719,12 @@ def _intake_collect(
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
-          intake_collect=None, project_root=None) -> dict:
+          intake_collect=None, project_root=None,
+          intake_prep_pending=None, intake_prep_record=None, repo_branches=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "applied": [], "accepted": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -3180,7 +3776,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                resolve_repo, quota_cap)
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
-                     intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root)
+                     intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
+                     intake_prep_pending, repo_branches)
             c.readings = decision.readings
             c.quota_cap = quota_cap
             _phase(out, sr, "quota_resume", _quota_resume, c)
@@ -3188,10 +3785,11 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             _phase(out, sr, "new_work", _new_background, c)
             if not intake_only:
                 _phase(out, sr, "repro", _new_repro, c)
+                _phase(out, sr, "prep", _new_prep, c)
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)

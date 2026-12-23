@@ -151,9 +151,12 @@ class ClaudeRunner:
 
     @staticmethod
     def _tools(request: RunnerRequest) -> tuple[str, ...]:
-        """A development run with write access gets the development tools unless it names its own."""
+        """A development run with write access gets the development tools unless it names its own;
+        a read-only run (`write_access is False`) gets `read_only_tools` unless it names its own."""
         if request.write_access and not request.tools:
             return DEV_TOOLS
+        if request.write_access is False and not request.tools:
+            return ClaudeRunner.read_only_tools
         return request.tools
 
     @staticmethod

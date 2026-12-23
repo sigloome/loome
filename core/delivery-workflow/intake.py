@@ -1599,7 +1599,7 @@ class Intake:
              view: str | None = None, sources_filter: list[str] | None = None,
              open_hitl: dict[str, tuple] | None = None, reason_code: str | None = None,
              repro_cannot: Callable[[dict], str | None] | None = None,
-             pre_release: str | None = None) -> list[dict]:
+             pre_release: str | None = None, all_work: bool = False) -> list[dict]:
         """`open_hitl` maps the id of each open HITL item about an intake item to its `hitl_key`.
 
         `repro_cannot` says why the autopilot cannot reproduce a bug (None: it can). With it, the decide view
@@ -1639,8 +1639,8 @@ class Intake:
         elif view == "prep":
             eff_bucket = bucket or DEFAULT_BUCKET
             states = statuses or list(PREP_STATES)
-            owner = (self.rules or {}).get("owner")
-            if not owner:
+            owner = None if all_work else (self.rules or {}).get("owner")
+            if not all_work and not owner:
                 self.notes.append("--view prep needs an owner in the rules file; returning no items")
                 return []
         elif view == "decide":
@@ -1700,7 +1700,7 @@ class Intake:
             elif view == "prep":
                 if item.get("trigger") or b or item.get("work_items"):
                     continue
-                if not (owner_related(item, owner) or open_questions(item)) or prep_state(item) == "fresh":
+                if (not all_work and not (owner_related(item, owner) or open_questions(item))) or prep_state(item) == "fresh":
                     continue
             elif view == "decide":
                 if prep_state(item) != "fresh":
@@ -1747,6 +1747,46 @@ class Intake:
                                                            == question_key(row, item["prep"]))}
                                           if isinstance(pushed, dict) else None)}
             out.append(row)
+        return out
+
+    def prep_eligible(self, ref: str) -> bool:
+        """True when `ref` is an unprepped/stale `work` item in PREP_STATES with no trigger/work_items/blockers."""
+        item, _ = self.load(ref)
+        if ((item.get("bucket") or DEFAULT_BUCKET) != DEFAULT_BUCKET
+                or item.get("status") not in PREP_STATES
+                or item.get("trigger") or item.get("work_items")
+                or prep_state(item) == "fresh"):
+            return False
+        _, blockers = self._enrich_links([item])
+        return not blockers.get(item["_id"])
+
+    def prep_pending(self) -> list[dict]:
+        """All `work` items awaiting automatic preprocessing regardless of requester/assignee."""
+        rows = self.list(None, None, view="prep", all_work=True)
+        out: list[dict] = []
+        for row in rows:
+            item, _rev = self.load(row["id"])
+            out.append({
+                **ident(item),
+                "label": label(ident(item)),
+                "status": item["status"],
+                "title": item.get("title"),
+                "summary": item.get("summary"),
+                "kind": item.get("kind"),
+                "repos": list(item.get("repos") or []),
+                "requester": item.get("requester"),
+                "assignee": item.get("assignee"),
+                "source": item.get("source"),
+                "ref": item.get("ref"),
+                "priority": item.get("priority"),
+                "branch": item.get("branch"),
+                "links": list(item.get("links") or []),
+                "rule_match": item.get("rule_match"),
+                "prep_kind": prep_kind(item),
+                "prep_state": prep_state(item),
+                "basis": fingerprint(item),
+                "received_at": item.get("received_at"),
+            })
         return out
 
     def _kept_item(self, item: dict, digest: dict) -> tuple[str | None, bool]:

@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
     "hitl_notice_ttl_days": 7,
     "intake_collect_enabled": True,
     "intake_collect_interval_seconds": 600,
+    "prep_max_concurrent": 2,
 }
 
 
@@ -156,5 +157,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
         if isinstance(interval, bool) or not isinstance(interval, (int, float)) or not math.isfinite(interval) or interval < 0:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'intake_collect_interval_seconds' must be a finite non-negative number or null"
+            )
+    if "prep_max_concurrent" in data:
+        pmc = data["prep_max_concurrent"]
+        if isinstance(pmc, bool) or not isinstance(pmc, int) or pmc < 0:
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'prep_max_concurrent' must be a non-negative integer"
             )
     return _merge(DEFAULTS, data)

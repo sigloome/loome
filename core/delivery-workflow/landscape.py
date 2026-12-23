@@ -159,6 +159,28 @@ def _notices(sr: Path) -> list[dict]:
             for item in hitl.list_items(sr, status="open") if hitl.is_notice(item)]
 
 
+def _intake_brief(item: dict) -> dict:
+    """`intake.brief(item)` plus compact `prep` summary/confidence/digest/questions when `prep` is fresh."""
+    row = intake.brief(item)
+    if intake.prep_state(item) == "fresh":
+        prep = item.get("prep") or {}
+        compact_prep: dict[str, Any] = {
+            k: prep[k] for k in ("type", "summary", "confidence", "path", "questions")
+            if prep.get(k) not in (None, [], "")
+        }
+        digest = prep.get("digest")
+        if isinstance(digest, dict):
+            compact_digest = {
+                k: digest[k] for k in intake.DIGEST_KEYS
+                if digest.get(k) not in (None, [], "")
+            }
+            if compact_digest:
+                compact_prep["digest"] = compact_digest
+        if compact_prep:
+            row["prep"] = compact_prep
+    return row
+
+
 def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
     items = intake.Intake(db, project, None).all()
     counts: dict[str, int] = {}
@@ -176,13 +198,13 @@ def _intake(db: Any, project: str | None, full: bool, keep: set) -> dict:
             shown.append(item)
     shown_ids = {i["_id"] for i in shown}
     referenced = [
-        intake.brief(i) for i in items
+        _intake_brief(i) for i in items
         if i["_id"] not in shown_ids
         and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
                    (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
     ]
     return {"counts": counts, "open_total": len(live), "truncated": len(shown) < len(live),
-            "open": [intake.brief(i) for i in shown],
+            "open": [_intake_brief(i) for i in shown],
             **({"referenced": referenced} if referenced else {}),
             # Bugs declined because the autopilot could not reproduce them, newest first.
             "auto_declined": [intake.brief(i) for i in sorted(

@@ -443,14 +443,17 @@ def _forget_result(args: dict) -> None:
 def _require_tools(runner, args: dict) -> None:
     """An explicit CLI tool list is a restriction, including when switching hosts."""
     tools = args.get("tools")
-    if not tools:
-        return
     if args.get("write_access") is False:
+        if getattr(runner, "supports_read_only", None) is False:
+            raise ExecFailure("unsupported_request", "runner does not support read-only mode")
+        if not tools:
+            return
         ro_tools = getattr(runner, "read_only_tools", ()) or ()
-        if (getattr(runner, "supports_read_only", None) is not False
-                and set(tools) <= set(ro_tools)):
+        if set(tools) <= set(ro_tools):
             return
         raise ExecFailure("unsupported_request", "runner cannot enforce the requested tool list and access")
+    if not tools:
+        return
     if not getattr(runner, "supports_tool_filter", False):
         raise ExecFailure("unsupported_request", "runner cannot enforce the requested tool list and access")
 
@@ -554,9 +557,14 @@ def _record_result(store: RunStore, run_id: str, res: RunnerResult, cfg: dict,
     if denials or sa.get("denials"):
         sa["denials"] = [*(d for d in sa.get("denials") or [] if isinstance(d, dict)), *denials]  # structural; earlier segments stay
     failed = res.status != "done" or res.is_error
-    retain_text = row["kind"] == "scheduled" or (sa.get("autopilot") or {}).get("item")
+    ap_meta = sa.get("autopilot") or {}
+    is_prep = bool(ap_meta.get("prep"))
+    retain_text = row["kind"] == "scheduled" or bool(ap_meta.get("item")) or is_prep
     text = res.text if retain_text else ""  # chat replies and reviews stay out
-    sa["last_result"] = run_outcome.last_result(text, *((res.error_code, res.error_message) if failed else ()))
+    sa["last_result"] = run_outcome.last_result(
+        text, *((res.error_code, res.error_message) if failed else ()),
+        max_text=16384 if is_prep else run_outcome.MAX_MESSAGE,
+    )
     extra["start_args"] = sa
     ac = cfg.get("auto_continue") or {}
     clear = dict(wait_reason=None, resume_after=None)
