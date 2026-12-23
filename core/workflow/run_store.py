@@ -397,6 +397,7 @@ class RunStore:
         wait_reason: str | None = None,
         resume_after: str | None = None,
         *, scheduled: bool = False, branch: str | None = None,
+        error_code: str | None = None, error_detail: str | None = None,
     ) -> None:
         now = _now()
         with self._connect() as conn:
@@ -404,12 +405,13 @@ class RunStore:
                 """
                 INSERT INTO runs (run_id, channel, mode, model, status, current_step, created_at,
                                   updated_at, kind, intake_ref, worktree, wait_reason, resume_after,
-                                  start_args, host, pool, task_type, branch)
-                VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  start_args, host, pool, task_type, branch, error_code, error_detail)
+                VALUES (?, 'scheduler', 'background', ?, ?, 'start', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (run_id, model, status, now, now, "scheduled" if scheduled else "background",
                  intake_ref, worktree, wait_reason, resume_after,
-                 json.dumps(start_args) if start_args is not None else None, host, pool, task_type, branch),
+                 json.dumps(start_args) if start_args is not None else None, host, pool, task_type, branch,
+                 error_code, error_detail),
             )
 
     def set_fields(self, run_id: str, **fields: Any) -> None:
@@ -595,6 +597,44 @@ class RunStore:
             )
             return cur.rowcount == 1
 
+    def finish_cleanup(self, run_id: str, start_args: dict[str, Any], previous_custody: str | None) -> bool:
+        """Commit `_cleanup` result while fenced as `'releasing'` and restore `previous_custody`."""
+        sa = json.loads(json.dumps(start_args))
+        ap = sa.setdefault("autopilot", {})
+        if previous_custody is None:
+            ap.pop("custody", None)
+        else:
+            ap["custody"] = previous_custody
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE runs SET start_args = ?, updated_at = ? "
+                "WHERE run_id = ? AND status = 'manual' AND json_extract(start_args, '$.autopilot.custody') = 'releasing'",
+                (json.dumps(sa), _now(), run_id),
+            )
+            return cur.rowcount == 1
+
+    def set_fields_if_custody_not(
+        self,
+        run_id: str,
+        expected_status: str,
+        excluded_custody: tuple[str, ...] | list[str],
+        **fields: Any,
+    ) -> bool:
+        """Update fields only when row is still in `expected_status` and custody is not excluded."""
+        cols, vals = self._plain(fields, MUTABLE_FIELDS - {"status"})
+        if not cols:
+            return False
+        sets = ", ".join(["updated_at = ?", *(f"{c} = ?" for c in cols)])
+        where = "run_id = ? AND status = ?"
+        params: list[Any] = [_now(), *vals, run_id, expected_status]
+        if excluded_custody:
+            cmarks = ", ".join("?" for _ in excluded_custody)
+            where += f" AND COALESCE(json_extract(start_args, '$.autopilot.custody'), '') NOT IN ({cmarks})"
+            params.extend(excluded_custody)
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE runs SET {sets} WHERE {where}", params)
+            return cur.rowcount > 0
+
     def mark_ready_follow_up(self, run_id: str) -> bool:
         """Atomically mark follow-up fields on a `ready` run if custody allows continuation."""
         expr = (
@@ -715,11 +755,10 @@ class RunStore:
                 stack.extend(self.deps_of(self.get_run(cur)))
         return cleaned
 
-    def dep_status(self, run_id: str) -> dict[str, Any]:
-        """Evaluate upstream dependencies of `run_id`."""
-        row = self.get_run(run_id)
-        deps = self.deps_of(row)
-        if not deps:
+    def dep_status_for(self, deps: list[str] | tuple[str, ...]) -> dict[str, Any]:
+        """Evaluate upstream dependencies from an explicit list of dependency `run_id`s."""
+        cleaned = [d for d in deps if isinstance(d, str) and d.strip()]
+        if not cleaned:
             return {
                 "satisfied": True,
                 "blocked": False,
@@ -730,12 +769,14 @@ class RunStore:
             }
         pending: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
-        for dep_id in deps:
+        for dep_id in cleaned:
             dep = self.get_run(dep_id)
             if dep is None:
                 failed.append({"run_id": dep_id, "status": "missing", "error_code": "missing"})
                 continue
-            custody = ((dep.get("start_args") or {}).get("autopilot") or {}).get("custody")
+            sa = dep.get("start_args") or {}
+            ap = (sa.get("autopilot") or {}) if isinstance(sa, dict) else {}
+            custody = ap.get("custody")
             if dep["status"] in BLOCKED_DEP_STATUSES or custody == "abandoned":
                 failed.append({
                     "run_id": dep_id,
@@ -743,7 +784,10 @@ class RunStore:
                     "error_code": dep.get("error_code"),
                 })
             elif dep["status"] in SETTLED_CLEAN_STATUSES:
-                continue
+                if dep["status"] == "ready" and ap.get("item") and ap.get("processed") != "ready":
+                    pending.append({"run_id": dep_id, "status": "ready_unprocessed"})
+                else:
+                    continue
             else:
                 pending.append({"run_id": dep_id, "status": dep["status"]})
         satisfied = not failed and not pending
@@ -753,10 +797,14 @@ class RunStore:
             "satisfied": satisfied,
             "blocked": blocked,
             "reason": reason,
-            "deps": deps,
+            "deps": list(cleaned),
             "pending": pending,
             "failed": failed,
         }
+
+    def dep_status(self, run_id: str) -> dict[str, Any]:
+        """Evaluate upstream dependencies of `run_id`."""
+        return self.dep_status_for(self.deps_of(self.get_run(run_id)))
 
     def deps_satisfied(self, run_id: str) -> bool:
         """True when all upstream `deps` of `run_id` have settled cleanly (`ready` or `done`)."""

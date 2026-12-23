@@ -1773,7 +1773,7 @@ def run(a):
         return run_evolve(a), warnings
     if a.cmd == "autopilot":
         return run_autopilot(a)
-    if a.cmd == "run" and a.rcmd in ("send", "stop", "retry"):
+    if a.cmd == "run" and a.rcmd in ("send", "stop", "retry", "abandon", "release"):
         return run_control(a)
     if a.cmd in ("status", "workbench"):
         return run_landscape(a)
@@ -2831,7 +2831,7 @@ def autopilot_hooks(a) -> dict:
 
 
 def run_control(a):
-    """`run send|stop|retry`: thin writers; the autopilot tick does the resuming (autopilot.py)."""
+    """`run send|stop|retry|abandon|release`: thin writers; the autopilot tick does the resuming (autopilot.py)."""
     sr = cfg.state_root()
     if sr is None:
         raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
@@ -2839,15 +2839,20 @@ def run_control(a):
         out = autopilot_mod.send(sr, a.run_id, a.text)
     elif a.rcmd == "retry":
         out = autopilot_mod.retry(sr, a.run_id)
+    elif a.rcmd == "abandon":
+        out = autopilot_mod.abandon(sr, a.run_id, reason=a.reason)
+    elif a.rcmd == "release":
+        out = autopilot_mod.release(sr, a.run_id)
     else:
         out = autopilot_mod.stop(sr, a.run_id)
     warnings = []
-    try:
-        enabled = bool(autopilot_config.load(sr).get("enabled"))
-    except autopilot_config.AutopilotConfigError:
-        enabled = False
-    if a.rcmd != "stop" and not enabled:
-        warnings.append("autopilot is disabled: nothing resumes the run until it is enabled")
+    if a.rcmd not in ("stop", "abandon", "release"):
+        try:
+            enabled = bool(autopilot_config.load(sr).get("enabled"))
+        except autopilot_config.AutopilotConfigError:
+            enabled = False
+        if not enabled:
+            warnings.append("autopilot is disabled: nothing resumes the run until it is enabled")
     return out, warnings
 
 

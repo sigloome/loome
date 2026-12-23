@@ -746,7 +746,6 @@ class ReviewRegressionTests(_CliBase):
     def test_brv5_execute_sigterm_kills_agent_child_group_and_no_premature_sigkill(self):
         import signal
         import time
-        from core.runner.port import RunnerRequest
 
         # 1. Verify _execute installs a SIGTERM handler that kills the spawned child group.
         pid_file = self.tmp / "child_pid.txt"
@@ -801,6 +800,224 @@ quota_runs._execute(_R(), RunnerRequest(prompt="x", cwd=Path({str(self.tmp)!r}),
         self.assertEqual(sig_list, [99999])
         self.assertEqual(kill_list, [])
         self.assertEqual(calls, [(99999, signal.SIGTERM)])
+
+
+class ApplyReviewFixesTests(_CliBase):
+    """Regression tests for all 7 apply_review fixes + non-blocking cleanups."""
+
+    def test_ar1_release_dirty_linked_git_worktree(self):
+        repo = self.tmp / "real-repo"
+        wt = self.tmp / "linked-wt"
+        subprocess.run(["git", "init", str(repo)], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "--allow-empty", "-m", "init"],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        (repo / "a.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "a"],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "feat-linked", str(wt)], check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        (wt / "a.txt").write_text("modified in linked wt\n", encoding="utf-8")
+        (wt / "untracked.txt").write_text("new file\n", encoding="utf-8")
+
+        self.mk("r-linked", "ready", worktree=str(wt), start_args={"autopilot": {"base": base_sha}})
+        res = autopilot.release(self.sr, "r-linked")
+        self.assertTrue(res["released"])
+        self.assertEqual(res["custody"], "released")
+        self.assertEqual(res["save"]["state"], "saved")
+        saved_ref = res["save"]["ref"]
+        self.assertTrue(saved_ref.startswith(autopilot.SAVED_PREFIX))
+        verified = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "--verify", saved_ref], text=True).strip()
+        self.assertEqual(verified, res["save"]["commit"])
+
+        # Linked worktree with symlinked .git fails closed.
+        sym_wt = self.tmp / "linked-sym-wt"
+        sym_wt.mkdir()
+        (sym_wt / ".git").symlink_to(wt / ".git")
+        self.mk("r-linked-sym", "ready", worktree=str(sym_wt), start_args={"autopilot": {"base": base_sha}})
+        with self.assertRaises(autopilot.AutopilotError):
+            autopilot.release(self.sr, "r-linked-sym")
+
+    def test_ar2_releasing_custody_blocks_tick_phases(self):
+        # 1. _messages skips custody='releasing'
+        self.mk("r-rel-msg", "manual", start_args={"autopilot": {"custody": "releasing"}})
+        autopilot._write_private(autopilot._inbox(self.sr, "r-rel-msg") / "001.msg", "hello")
+        out_msg = {"messages": [], "held_messages": []}
+        autopilot._messages(self.sr, self.store(), out_msg)
+        self.assertEqual(out_msg["messages"], [])
+        self.assertEqual(self.row("r-rel-msg")["status"], "manual")
+
+        # 2. _transient_retries skips custody='releasing'
+        self.mk("r-rel-trans", "manual", kind="background", error_code="transient_network",
+                start_args={"autopilot": {"custody": "releasing"}})
+        out_tr = {"requeued": []}
+        autopilot._transient_retries(self.sr, self.store(), {"resume": {"max_attempts": 3}}, autopilot._utcnow(), out_tr)
+        self.assertEqual(out_tr["requeued"], [])
+        self.assertEqual(self.row("r-rel-trans")["status"], "manual")
+
+        # 3. _finished skips custody='releasing'
+        self.mk("r-rel-fin", "ready", worktree=str(self.tmp),
+                start_args={"autopilot": {"custody": "releasing", "item": {"id": "IT-1", "title": "t"}}})
+        out_fin = {"manual": [], "applied": [], "accepted": []}
+        autopilot._finished(self.sr, self.store(), autopilot._Items(self.sr, {}, autopilot._utcnow()), out_fin)
+        row_fin = self.row("r-rel-fin")
+        self.assertEqual(row_fin["status"], "ready")
+        self.assertNotIn("processed", row_fin["start_args"]["autopilot"])
+
+        # 4. _cleanup skips custody='releasing'
+        wt_inside = self.sr / "autopilot" / "clones" / "r-rel-clean"
+        wt_inside.mkdir(parents=True)
+        (wt_inside / "keep.txt").write_text("hi", encoding="utf-8")
+        item = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="done?",
+            choices=[autopilot.SAVE_AND_REMOVE, "keep folder"],
+            origin={"kind": "run", "mode": "question", "run_id": "r-rel-clean"},
+            gate="H6",
+        )
+        hitl.close_item(self.sr, item["id"], reason="answered", answer=autopilot.SAVE_AND_REMOVE, by="owner")
+        self.mk("r-rel-clean", "manual", worktree=str(wt_inside),
+                start_args={"autopilot": {"custody": "releasing", "items": [item["id"]]}})
+        out_cl = {"cleaned": [], "warnings": []}
+        autopilot._cleanup(self.sr, self.store(), out_cl)
+        self.assertEqual(out_cl["cleaned"], [])
+        self.assertTrue(wt_inside.exists())
+
+    def test_ar3_unprocessed_ready_item_blocks_downstream_and_clears_dep_blocked(self):
+        self.mk("r-up-item", "ready",
+                start_args={"autopilot": {"item": {"id": "IT-9", "title": "t"}}})
+        self.mk("r-down-item", "queued", start_args={"deps": ["r-up-item"]})
+        st1 = self.store().dep_status("r-down-item")
+        self.assertFalse(st1["satisfied"])
+        self.assertFalse(st1["blocked"])
+        self.assertEqual(st1["pending"], [{"run_id": "r-up-item", "status": "ready_unprocessed"}])
+
+        # Once _finished marks processed='ready', downstream is unblocked.
+        self.store().set_fields(
+            "r-up-item",
+            start_args={"autopilot": {"item": {"id": "IT-9", "title": "t"}, "processed": "ready"}},
+        )
+        st2 = self.store().dep_status("r-down-item")
+        self.assertTrue(st2["satisfied"])
+
+        # Stale error_code='dep_blocked' is cleared when upstream returns from manual to running.
+        self.mk("r-up-flaky", "manual", error_code="boom")
+        self.mk("r-down-flaky", "queued", error_code="dep_blocked", error_detail="dep_blocked",
+                start_args={"deps": ["r-up-flaky"], "cwd": str(self.tmp), "prompt_file": "p", "task_type": "implement"})
+        self.store().transition("r-up-flaky", ["manual"], "running", pid=os.getpid(),
+                                pid_started_at=liveness.process_started_at(os.getpid()))
+        self.config(enabled=True, slots={"background": 2})
+        tick_res = self.tick()
+        self.assertTrue(any(s.get("run_id") == "r-down-flaky" and s.get("reason") == "deps_pending"
+                            for s in tick_res["skipped"]))
+        self.assertIsNone(self.row("r-down-flaky")["error_code"])
+
+    def test_ar4_cli_run_abandon_and_release_ignore_invalid_scheduling_config(self):
+        self.mk("r-cli-ctrl", "manual", error_code="failed_step", worktree=str(self.tmp / "nonexistent-wt"))
+        sched_path = self.home / ".loome" / "user" / "scheduling.json"
+        sched_path.write_text("{not valid json", encoding="utf-8")
+
+        c_ab, o_ab = self.cli("run", "abandon", "r-cli-ctrl", "--reason", "cli-test")
+        self.assertEqual(c_ab, 0, o_ab)
+        self.assertTrue(o_ab["data"]["abandoned"])
+        self.assertEqual(o_ab["data"]["custody"], "abandoned")
+        self.assertEqual(o_ab.get("warnings"), [])
+
+        c_rel, o_rel = self.cli("run", "release", "r-cli-ctrl")
+        self.assertEqual(c_rel, 0, o_rel)
+        self.assertTrue(o_rel["data"]["released"])
+        self.assertEqual(o_rel["data"]["custody"], "released")
+        self.assertEqual(o_rel.get("warnings"), [])
+
+    def test_ar5_start_run_with_deps_and_enqueue_false_atomic_insert(self):
+        self.mk("r-up-dead", "manual", error_code="failed_step")
+        observed_inserts: list[tuple[str, str | None]] = []
+        orig_open = RunStore.open_background
+
+        def spy_open(store_self, run_id, **kwargs):
+            observed_inserts.append((run_id, kwargs.get("error_code")))
+            return orig_open(store_self, run_id, **kwargs)
+
+        prompt_file = self.tmp / "p.txt"
+        prompt_file.write_text("hi", encoding="utf-8")
+        with mock.patch.object(quota_runs, "discover_runners", return_value={"stub": object()}), \
+             mock.patch.object(RunStore, "open_background", spy_open), \
+             mock.patch.object(RunStore, "set_fields", side_effect=AssertionError("must not unguarded set_fields")):
+            res = quota_runs.start_run(
+                self.sr, self.sched_cfg,
+                task_type="implement", cwd=str(self.tmp), prompt_file=str(prompt_file),
+                deps=["r-up-dead"], enqueue=False,
+            )
+        child_id = res["run"]["run_id"]
+        self.assertTrue(res["queued"])
+        self.assertEqual(res["queue_reason"], "dep_blocked")
+        self.assertEqual(observed_inserts, [(child_id, "dep_blocked")])
+        self.assertEqual(self.row(child_id)["error_code"], "dep_blocked")
+
+    def test_ar6_verify_observed_handoff_no_filter_exec_and_symlink_reject(self):
+        repo = self.tmp / "evil-repo"
+        marker = self.tmp / "filter-ran.marker"
+        subprocess.run(["git", "init", str(repo)], check=True, stdout=subprocess.DEVNULL)
+        (repo / "a.txt").write_text("one\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
+        subprocess.run(
+            ["git", "-C", str(repo), "-c", "user.name=T", "-c", "user.email=t@e", "commit", "-m", "init"],
+            check=True, stdout=subprocess.DEVNULL,
+        )
+        base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        (repo / ".gitattributes").write_text("* filter=evil\n", encoding="utf-8")
+        with (repo / ".git" / "config").open("a", encoding="utf-8") as fh:
+            fh.write(f'\n[filter "evil"]\n\tclean = touch "{marker}" && cat\n\tsmudge = cat\n')
+        (repo / "a.txt").write_text("two\n", encoding="utf-8")
+
+        obs = run_outcome.verify_observed_handoff(repo, base_sha)
+        self.assertFalse(marker.exists(), "repo-local clean filter executed during verify_observed_handoff")
+        self.assertIsNone(obs.get("error"))
+        self.assertIn("a.txt", obs["dirty_files"])
+        self.assertIn(".gitattributes", obs["dirty_files"])
+
+        sym_wt = self.tmp / "sym-wt"
+        sym_wt.mkdir()
+        (sym_wt / ".git").symlink_to(repo / ".git")
+        obs_sym = run_outcome.verify_observed_handoff(sym_wt, base_sha)
+        self.assertEqual(obs_sym.get("error"), "git_symlink")
+
+    def test_ar7_wake_same_second_aba_seq_and_readonly_defer_check(self):
+        with mock.patch.object(wake, "_now_iso", return_value="2026-12-23T06:00:00Z"):
+            wake.drop_run(self.sr, "r-aba", token="tok-1")
+            snap = wake.pending_runs(self.sr)
+            self.assertEqual(len(snap), 1)
+            entry = snap[0]
+            self.assertEqual(entry["seq"], 1)
+            # Same-second concurrent drop with token=None bumps seq without changing updated_at.
+            wake.drop_run(self.sr, "r-aba", token=None)
+            ok = wake.consume_run(
+                self.sr, "r-aba",
+                expected_updated_at=entry["updated_at"],
+                expected_tokens=entry["tokens"],
+                expected_seq=entry["seq"],
+            )
+            self.assertFalse(ok)
+            still = wake.pending_runs(self.sr)
+            self.assertEqual(len(still), 1)
+            self.assertEqual(still[0]["seq"], 2)
+
+        # _should_defer_wake must not write answer-*.msg into inbox.
+        item = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="fix?",
+            choices=[run_outcome.ANSWER_AND_CONTINUE, "keep folder"],
+            origin={"kind": "run", "mode": "question", "run_id": "r-readonly-defer"},
+            gate="H6",
+        )
+        hitl.close_item(self.sr, item["id"], reason="answered",
+                        answer=run_outcome.ANSWER_AND_CONTINUE, by="owner")
+        self.mk("r-readonly-defer", "manual", start_args={"autopilot": {"items": [item["id"]]}})
+        self.assertTrue(autopilot._should_defer_wake(self.sr, self.row("r-readonly-defer")))
+        self.assertFalse(autopilot._inbox(self.sr, "r-readonly-defer").exists())
 
 
 if __name__ == "__main__":

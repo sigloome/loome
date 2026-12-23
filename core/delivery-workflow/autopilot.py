@@ -79,7 +79,6 @@ MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before t
 STARTING_GRACE_S = 300          # a claimed background row may have no pid for this long
 HEARTBEAT_WARN_S = 3600         # a running row untouched for this long only warns
 OPEN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual")
-CHECKPOINT_PHASES = ("prepare", "preflight", "execute", "verify", "review", "settled")
 RESUME_PREAMBLE = ("Your previous process stopped unexpectedly. Run `git status` to read the worktree "
                    "state, then continue from the step that failed.")
 NOTICE = "autopilot_notice"     # `origin.purpose` of items that are information, not a resume answer
@@ -900,7 +899,7 @@ def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, o
             continue
         sa = _sa(row)
         ap = _ap(sa)
-        if ap.get("processed") == "manual" or quota_runs._quota_gate(sa):
+        if ap.get("processed") == "manual" or ap.get("custody") in ("abandoned", "releasing", "released") or quota_runs._quota_gate(sa):
             continue
         n = int(ap.get("transient_attempts", 0))
         if n >= cap:
@@ -914,12 +913,13 @@ def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, o
             extra.update(host=None, pool=None, model=None, session_id=None)
         if store.transition(row["run_id"], ["manual"], "waiting", wait_reason="environment",
                             resume_after=resume_after, error_code="transient_network",
-                            error_detail="transient_network", start_args=sa, **extra):
+                            error_detail="transient_network", start_args=sa,
+                            exclude_custody=("abandoned", "releasing", "released"), **extra):
             out["requeued"].append({"run_id": row["run_id"], "attempt": n + 1, "reason": "transient_network"})
 
 
 def _interrupted(sr: Path, store: RunStore, items: _Items, cfg: dict, out: dict, sched_cfg: dict | None = None,
-                 now: dt.datetime | None = None) -> None:
+                 now: dt.datetime | None = None) -> bool:
     cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
     if sched_cfg is None:
         try:
@@ -1014,12 +1014,20 @@ def _delivered(row: dict, outcome: dict) -> bool:
     return _agent_ran(row) and not (row["status"] == "manual" and failed and not outcome["structured"])
 
 
-def _take_answer(sr: Path, row: dict) -> dict | None:
-    """Put an unconsumed `answer and continue` to the run's latest question into its inbox. The file is named
-    by the question, so doing it again writes the same one. The caller marks the item consumed."""
+def _pending_h6_answer(sr: Path, row: dict) -> dict | None:
+    """Return an unconsumed `answer and continue` for the run's latest question without side effects."""
     asked = _h6_items(sr)
     item = next((asked[i] for i in reversed(_ap(_sa(row)).get("items") or []) if i in asked), None)
     if item is None or item.get("answer") != run_outcome.ANSWER_AND_CONTINUE or item.get("consumed"):
+        return None
+    return item
+
+
+def _take_answer(sr: Path, row: dict) -> dict | None:
+    """Put an unconsumed `answer and continue` to the run's latest question into its inbox. The file is named
+    by the question, so doing it again writes the same one. The caller marks the item consumed."""
+    item = _pending_h6_answer(sr, row)
+    if item is None:
         return None
     _write_private(_inbox(sr, row["run_id"]) / f"{ANSWER_FILE}{item['id']}.msg", run_outcome.answer_message(item))
     return item
@@ -1170,7 +1178,8 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
                                                         _resume_text(ap, *(t for _p, t in msgs))),
                             "reason": reason, "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
-            if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa):
+            if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa,
+                                exclude_custody=("abandoned", "releasing", "released")):
                 out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
     return True
 
@@ -1557,19 +1566,61 @@ def _neutral() -> list[str]:
     return run_outcome.neutral_git_args()
 
 
+def _check_no_symlinks_under(root: Path, label: str) -> None:
+    if root.is_symlink() or not root.is_dir():
+        raise _SaveError("clone_unreadable", f"{label} is not a plain directory")
+    for here, dirs, files in os.walk(root):  # nothing inside git metadata may lead outside
+        for name in (*dirs, *files):
+            if os.path.islink(os.path.join(here, name)):
+                raise _SaveError("clone_unreadable", f"a symlink inside {label}: {name}")
+
+
+def _resolve_worktree_git(root: Path) -> tuple[Path, Path, Path]:
+    """Return `(git_dir, common_git_dir, target_repo)` for a plain clone or linked git worktree."""
+    gd = root / ".git"
+    if gd.is_symlink():
+        raise _SaveError("clone_unreadable", ".git is a symlink")
+    if gd.is_dir():
+        _check_no_symlinks_under(gd, ".git")
+        return gd, gd, root
+    if not gd.is_file():
+        raise _SaveError("clone_unreadable", ".git is not a plain directory or worktree file")
+    try:
+        raw = gd.read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        raise _SaveError("clone_unreadable", f".git unreadable: {type(exc).__name__}") from exc
+    if not raw.startswith("gitdir:"):
+        raise _SaveError("clone_unreadable", ".git file missing gitdir pointer")
+    target_raw = raw[len("gitdir:"):].strip()
+    if not target_raw:
+        raise _SaveError("clone_unreadable", ".git file has empty gitdir")
+    wt_gd = Path(target_raw) if os.path.isabs(target_raw) else Path(os.path.normpath(str(root / target_raw)))
+    _check_no_symlinks_under(wt_gd, "gitdir")
+    commondir_file = wt_gd / "commondir"
+    if os.path.lexists(commondir_file):
+        if commondir_file.is_symlink() or not commondir_file.is_file():
+            raise _SaveError("clone_unreadable", "linked worktree commondir is invalid or a symlink")
+        try:
+            cd_raw = commondir_file.read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise _SaveError("clone_unreadable", f"commondir unreadable: {type(exc).__name__}") from exc
+        if not cd_raw:
+            raise _SaveError("clone_unreadable", "empty commondir")
+        cd = Path(cd_raw) if os.path.isabs(cd_raw) else Path(os.path.normpath(str(wt_gd / cd_raw)))
+        _check_no_symlinks_under(cd, "commondir")
+        target_repo = cd.parent if cd.name == ".git" else cd
+        return wt_gd, cd, target_repo
+    return wt_gd, wt_gd, root
+
+
 class _Clone:
     """Git access to an untrusted clone (see the block comment above)."""
 
     def __init__(self, root: str | Path, index: Path, timeout: int = 900):
         self.root = Path(root)
-        gd = self.root / ".git"
-        if gd.is_symlink() or not gd.is_dir():
-            raise _SaveError("clone_unreadable", ".git is not a plain directory")
-        for here, dirs, files in os.walk(gd):  # nothing in .git may lead outside the clone
-            for name in (*dirs, *files):
-                if os.path.islink(os.path.join(here, name)):
-                    raise _SaveError("clone_unreadable", f"a symlink inside .git: {name}")
-        self.gd, self.index, self.timeout = gd, index, timeout
+        gd, common_gd, target_repo = _resolve_worktree_git(self.root)
+        self.gd, self.common_gd, self.target_repo = gd, common_gd, target_repo
+        self.index, self.timeout = index, timeout
 
     def git(self, *args: str, input: bytes | None = None, use_index: bool = False, ok: tuple[int, ...] = (0,),
             cwd: bool = False) -> bytes:
@@ -1825,14 +1876,19 @@ def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_b
         if why:
             raise _SaveError(why, "the saved copy would contain a credential-looking file")
         base_ref = SAVED_PREFIX + _slug(str(run_id))
+        common_repo = _real_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        same_common = bool(common_repo and Path(common_repo).resolve() == c.common_gd.resolve())
         for n in range(1, 10):  # an existing ref with other work is never overwritten: the next free name is used
             ref = base_ref if n == 1 else f"{base_ref}-{n}"
             have = _real_git(repo, "rev-parse", "--verify", "-q", ref, ok=(0, 1))
             if not have:
-                c.git("update-ref", SNAPSHOT_REF, commit)
-                _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
-                          str(c.gd), f"{SNAPSHOT_REF}:{ref}")
-                c.git("update-ref", "-d", SNAPSHOT_REF, ok=(0, 1))
+                if same_common:
+                    _real_git(repo, "update-ref", ref, commit)
+                else:
+                    c.git("update-ref", SNAPSHOT_REF, commit)
+                    _real_git(repo, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+                              str(c.gd), f"{SNAPSHOT_REF}:{ref}")
+                    c.git("update-ref", "-d", SNAPSHOT_REF, ok=(0, 1))
                 break
             if have == commit or (not lost["tips"] and
                                   _real_git(repo, "rev-parse", "--verify", f"{ref}^{{tree}}") == snap["tree"]):
@@ -2524,12 +2580,16 @@ def _launch_row(c: _Ctx, row: dict) -> str:
                 "failed_deps": dep_st["failed"],
             })
             return "dep_blocked"
+        if row.get("error_code") == "dep_blocked":
+            c.store.set_fields(row["run_id"], error_code=None, error_detail=None)
         c.out["skipped"].append({
             "run_id": row["run_id"],
             "reason": "deps_pending",
             "pending_deps": dep_st["pending"],
         })
         return "deps_pending"
+    if row.get("error_code") == "dep_blocked":
+        c.store.set_fields(row["run_id"], error_code=None, error_detail=None)
     sa = _sa(row)
     ap = _ap(sa)
     resume = ap.get("resume")
@@ -3578,6 +3638,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 continue
             sa = _sa(row)
             ap = _ap(sa)
+            if ap.get("custody") in ("releasing", "released"):
+                continue
             if ap.get("repro") and status in ("ready", "manual"):
                 # Handled once, even when `_escalate` already made it manual with an H6 item.
                 if ap.get("repro_done"):
@@ -3586,7 +3648,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 opened += _repro_finished(sr, store, items, row, status, intake_repro, out, resolve_repo)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["repro_done"] = status, True, True
-                store.set_fields(row["run_id"], start_args=sa)
+                store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
                 continue
             if ap.get("prep") and status in ("ready", "manual"):
                 if ap.get("prep_done"):
@@ -3595,8 +3657,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
-                if not store.transition(row["run_id"], [status], "done", start_args=sa):
-                    store.set_fields(row["run_id"], start_args=sa)
+                if not store.transition(row["run_id"], [status], "done", start_args=sa,
+                                        exclude_custody=("releasing", "released")):
+                    store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
                 continue
             if ap.get("processed") == status:
                 continue
@@ -3614,8 +3677,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     elif code is None and ap["outcome"]["outcome"] == "nothing_to_do":
                         code = "nothing_to_do"
                     if code:
+                        if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
+                                                exclude_custody=("releasing", "released")):
+                            continue
                         final = "manual"
-                        store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
                     else:
@@ -3656,8 +3721,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if not code and not changed:
                         code = "head_unreadable"
                     if code:
+                        if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
+                                                exclude_custody=("releasing", "released")):
+                            continue
                         final = "manual"
-                        store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code)
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
                     else:  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
@@ -3769,7 +3836,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if final in ("ready", "manual"):
                 ap["phase"] = "settled"
             ap["items"] = [*ap.get("items", []), *opened]
-            store.set_fields(row["run_id"], start_args=sa)
+            store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
 
 
 def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
@@ -3780,6 +3847,8 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
     for row in _rows(store, "manual"):
         sa = _sa(row)
         ap = _ap(sa)
+        if ap.get("custody") in ("releasing", "released"):
+            continue
         ids = ap.get("items") or []
         if ap.get("cleaned") or not ids or not _inside(sr, row.get("worktree")):
             continue
@@ -3803,13 +3872,25 @@ def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
             continue
         if not asked or asked[-1].get("answer") != SAVE_AND_REMOVE:
             ap["save"] = {"state": "kept", "reason": "keep_chosen", "episode": episode, "at": _iso(_utcnow())}
-            store.set_fields(row["run_id"], start_args=sa)
+            store.set_fields_if_custody_not(row["run_id"], "manual", ("releasing", "released"), start_args=sa)
             continue
-        gone = _remove_clone(sr, row, ap, out, lambda: store.set_fields(row["run_id"], start_args=sa), episode)
-        if gone:
-            ap["cleaned"] = True
-            out["cleaned"].append(row["run_id"])
-        store.set_fields(row["run_id"], start_args=sa)
+        prev_custody = ap.get("custody")
+        if not store.claim_release(row["run_id"], "manual"):
+            continue
+        def _persist() -> None:
+            sa_mid = json.loads(json.dumps(sa))
+            _ap(sa_mid)["custody"] = "releasing"
+            store.set_fields(row["run_id"], start_args=sa_mid)
+        try:
+            gone = _remove_clone(sr, row, ap, out, _persist, episode)
+            if gone:
+                ap["cleaned"] = True
+                out["cleaned"].append(row["run_id"])
+            if not store.finish_cleanup(row["run_id"], sa, prev_custody):
+                store.revert_release(row["run_id"], "manual", prev_custody)
+        except Exception:
+            store.revert_release(row["run_id"], "manual", prev_custody)
+            raise
 
 
 def _dirs(path: Path) -> list[Path]:
@@ -4145,7 +4226,7 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
         if any((a.get("origin") or {}).get("purpose") != NOTICE and a["id"] not in seen
                for a in hitl.answers_for_run(sr, row["run_id"])):
             return True
-    if row["status"] == "manual" and _take_answer(sr, row) is not None:
+    if row["status"] == "manual" and _pending_h6_answer(sr, row) is not None:
         return True
     return False
 
@@ -4165,6 +4246,7 @@ def _consume_handled_wakes(sr: Path, store: RunStore, keyed_runs: list[dict[str,
             rid,
             expected_updated_at=entry.get("updated_at"),
             expected_tokens=entry.get("tokens"),
+            expected_seq=entry.get("seq"),
         )
 
 
@@ -4587,8 +4669,7 @@ def stop(state_root: Path | str, run_id: str, *, grace: float = 5.0) -> dict:
                             wait_reason=None, resume_after=None, start_args=sa):
         return {"run_id": run_id, "stopped": False, "status": (store.get_run(run_id) or {}).get("status"),
                 "message": f"{run_id} changed state while stopping; look again"}
-    ours = {(p, t): None for (p, t), st in states.items() if st == "ours"}
-    ours_set = set(ours)
+    ours_set = {(p, t) for (p, t), st in states.items() if st == "ours"}
     signalled: list[int] = []
     for p, _t in sorted(ours_set):
         if _signal(p, signal.SIGTERM):
@@ -4782,7 +4863,7 @@ def release(state_root: Path | str, run_id: str, *, now: dt.datetime | None = No
                         "invalid",
                         reason=code,
                     ) from exc
-            elif (Path(wt) / ".git").exists():
+            elif os.path.lexists(Path(wt) / ".git"):
                 base_sha = ap.get("base")
                 obs = run_outcome.verify_observed_handoff(wt, base_sha)
                 if obs.get("error") and (obs["error"] != "no_base_sha" or base_sha not in (None, "")):
@@ -4793,7 +4874,8 @@ def release(state_root: Path | str, run_id: str, *, now: dt.datetime | None = No
                     )
                 if obs.get("dirty_files"):
                     try:
-                        save_res = _save_clone_work(run_id, wt, wt, brought_back=True)
+                        _gd, _common_gd, target_repo = _resolve_worktree_git(Path(wt))
+                        save_res = _save_clone_work(run_id, str(target_repo), wt, brought_back=brought_back)
                         ap["save"] = {**save_res, "episode": f"release:{run_id}", "at": ts}
                     except Exception as exc:  # noqa: BLE001
                         code = exc.code if isinstance(exc, _SaveError) else "unsaved_work"

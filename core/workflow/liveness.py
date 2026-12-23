@@ -54,9 +54,6 @@ def pid_exists(pid: int | None) -> bool:
     return True
 
 
-PROCESS_STATES = ("live", "exited", "unverifiable")
-
-
 def check_process(
     pid: int | None,
     started_at: str | None,

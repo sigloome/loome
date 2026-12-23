@@ -124,6 +124,26 @@ def consume(state_root: Path | str) -> int:
     return n
 
 
+def _next_seq(state_root: Path | str, min_seq: int = 0) -> int:
+    """Increment and persist the monotonic wake sequence number under `_run_wake_lock`."""
+    seq_path = run_wake_dir(state_root) / ".seq"
+    if seq_path.is_symlink():
+        raise OSError(f"refusing symlinked seq file: {seq_path}")
+    prev = 0
+    if seq_path.is_file():
+        try:
+            prev = int((seq_path.read_text(encoding="utf-8") or "0").strip())
+        except (OSError, ValueError):
+            prev = 0
+    nxt = max(prev, min_seq) + 1
+    tmp = seq_path.with_name(f".seq.{os.getpid()}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(str(nxt))
+    os.replace(tmp, seq_path)
+    return nxt
+
+
 def drop_run(
     state_root: Path | str | None,
     run_id: str,
@@ -163,8 +183,11 @@ def drop_run(
                 wname = _SAFE.sub("_", f"run-{run_id}")[:80] or "wake"
                 if wname not in wake_names:
                     wake_names.append(wname)
+            prev_seq = existing.get("seq") if isinstance(existing.get("seq"), int) else 0
+            seq = _next_seq(state_root, prev_seq)
             payload = {
                 "run_id": run_id,
+                "seq": seq,
                 "tokens": tokens,
                 "sources": sources,
                 "wake_names": wake_names,
@@ -240,11 +263,12 @@ def consume_run(
     *,
     expected_updated_at: str | None = None,
     expected_tokens: list[str] | tuple[str, ...] | None = None,
+    expected_seq: int | None = None,
 ) -> dict[str, Any] | None:
     """Atomically remove and return the keyed per-run wake entry for `run_id`.
 
-    When `expected_updated_at` or `expected_tokens` is provided, compare-and-delete ensures a
-    concurrent `drop_run` update arriving after the caller's snapshot is not lost.
+    When `expected_seq`, `expected_updated_at`, or `expected_tokens` is provided, compare-and-delete
+    ensures a concurrent `drop_run` update arriving after the caller's snapshot is not lost.
     """
     if state_root is None or not isinstance(run_id, str) or not run_id.strip():
         return None
@@ -265,11 +289,13 @@ def consume_run(
             except (OSError, ValueError):
                 data = None
             if isinstance(data, dict):
+                if expected_seq is not None and data.get("seq") != expected_seq:
+                    return None
                 if expected_updated_at is not None and data.get("updated_at") != expected_updated_at:
                     return None
                 if expected_tokens is not None and list(data.get("tokens") or []) != list(expected_tokens):
                     return None
-            elif expected_updated_at is not None or expected_tokens is not None:
+            elif expected_seq is not None or expected_updated_at is not None or expected_tokens is not None:
                 return None
             aside = path.with_name(f".consumed-{path.name}.{os.getpid()}")
             os.rename(path, aside)

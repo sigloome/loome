@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -311,27 +312,170 @@ def neutral_git_env(**extra: str) -> dict[str, str]:
     return env
 
 
-def _parse_porcelain_z(raw: str) -> list[str]:
-    """Parse `git status --porcelain -z` into relative file paths, skipping transient result files."""
-    entries = raw.split("\0")
-    dirty: list[str] = []
-    i = 0
-    while i < len(entries):
-        rec = entries[i]
+def _has_symlink_inside(root: Path) -> bool:
+    for here, dirs, files in os.walk(root):
+        for name in (*dirs, *files):
+            if os.path.islink(os.path.join(here, name)):
+                return True
+    return False
+
+
+def _validate_worktree_git(wt: Path) -> str | None:
+    """Validate `.git` (dir or linked worktree file + gitdir/commondir) has no symlinks."""
+    dot_git = wt / ".git"
+    if dot_git.is_symlink():
+        return "git_symlink"
+    if dot_git.is_dir():
+        return "git_symlink" if _has_symlink_inside(dot_git) else None
+    if not dot_git.is_file():
+        return "not_a_git_repo"
+    try:
+        raw = dot_git.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return "head_unreadable"
+    if not raw.startswith("gitdir:"):
+        return "not_a_git_repo"
+    raw_gd = raw[len("gitdir:"):].strip()
+    if not raw_gd:
+        return "head_unreadable"
+    gd = (wt / raw_gd) if not Path(raw_gd).is_absolute() else Path(raw_gd)
+    if gd.is_symlink():
+        return "git_symlink"
+    if not gd.is_dir():
+        return "head_unreadable"
+    if _has_symlink_inside(gd):
+        return "git_symlink"
+    cm_file = gd / "commondir"
+    if cm_file.is_symlink():
+        return "git_symlink"
+    if cm_file.is_file():
+        try:
+            raw_cd = cm_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return "head_unreadable"
+        if not raw_cd:
+            return "head_unreadable"
+        cd = (gd / raw_cd) if not Path(raw_cd).is_absolute() else Path(raw_cd)
+        if cd.is_symlink():
+            return "git_symlink"
+        if not cd.is_dir():
+            return "head_unreadable"
+        if _has_symlink_inside(cd):
+            return "git_symlink"
+    return None
+
+
+def _lstat_rel(root: Path, rel: str) -> os.stat_result | None:
+    """lstat of `root / rel`; None when missing or a parent component is a symlink."""
+    cur = root
+    for part in rel.split("/")[:-1]:
+        cur = cur / part
+        try:
+            if not stat.S_ISDIR(os.lstat(cur).st_mode):
+                return None
+        except OSError:
+            return None
+    try:
+        return os.lstat(root / rel)
+    except OSError:
+        return None
+
+
+def _run_git_bytes(
+    wt: Path, neutral: list[str], git_env: dict[str, str], *args: str, input_bytes: bytes | None = None,
+) -> subprocess.CompletedProcess[bytes] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(wt), *neutral, *args],
+            input=input_bytes, capture_output=True, timeout=15, env=git_env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _inspect_dirty_files(
+    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str],
+) -> tuple[list[str], str | None]:
+    """Compute dirty paths via neutralized plumbing (`--no-filters`) without running clean filters."""
+    ls_tree = _run_git_bytes(wt, neutral, git_env, "ls-tree", "-r", "-z", "--full-tree", head_sha)
+    if ls_tree is None or ls_tree.returncode != 0:
+        return [], "status_failed"
+    before: dict[str, tuple[str, str]] = {}
+    for rec in ls_tree.stdout.split(b"\0"):
         if not rec:
-            i += 1
             continue
-        status = rec[:2]
-        path = rec[3:] if len(rec) > 3 else ""
-        if status[0] in ("R", "C"):
-            i += 2  # rename/copy has an extra NUL-terminated source path
+        meta, raw_path = rec.split(b"\t", 1)
+        mode_b, _kind_b, sha_b = meta.split(b" ")
+        before[raw_path.decode("utf-8", "surrogateescape")] = (mode_b.decode(), sha_b.decode())
+
+    cached = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--cached")
+    others = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--others", "--exclude-standard")
+    diff_idx = _run_git_bytes(wt, neutral, git_env, "diff-index", "--cached", "--name-only", "-z", head_sha)
+    if any(p is None or p.returncode != 0 for p in (cached, others, diff_idx)):
+        return [], "status_failed"
+
+    cached_paths = {p.decode("utf-8", "surrogateescape") for p in cached.stdout.split(b"\0") if p}
+    other_paths = {p.decode("utf-8", "surrogateescape") for p in others.stdout.split(b"\0") if p}
+    dirty: set[str] = {p.decode("utf-8", "surrogateescape") for p in diff_idx.stdout.split(b"\0") if p}
+
+    for rel in other_paths:
+        clean_rel = rel.rstrip("/")
+        if clean_rel in _TRANSIENT_RESULT_FILES and clean_rel not in before and clean_rel not in cached_paths:
+            continue
+        if clean_rel:
+            dirty.add(clean_rel)
+
+    regular_check: list[tuple[str, str]] = []
+    for rel, (exp_mode, exp_sha) in before.items():
+        if rel in dirty:
+            continue
+        if exp_mode == "160000":
+            continue
+        st = _lstat_rel(wt, rel)
+        if st is None:
+            dirty.add(rel)
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            if exp_mode != "120000":
+                dirty.add(rel)
+                continue
+            target = os.readlink(wt / rel).encode("utf-8", "surrogateescape")
+            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin", input_bytes=target)
+            if h is None or h.returncode != 0 or h.stdout.decode().strip() != exp_sha:
+                dirty.add(rel)
+        elif stat.S_ISREG(st.st_mode):
+            cur_mode = "100755" if st.st_mode & 0o111 else "100644"
+            if cur_mode != exp_mode:
+                dirty.add(rel)
+                continue
+            regular_check.append((rel, exp_sha))
         else:
-            i += 1
-        if status == "??" and path in _TRANSIENT_RESULT_FILES:
-            continue
-        if path:
-            dirty.append(path)
-    return dirty
+            dirty.add(rel)
+
+    plain = [(rel, sha) for rel, sha in regular_check if not (rel.startswith('"') or any(c in rel for c in "\n\r"))]
+    if plain:
+        stdin_b = "".join(f"{rel}\n" for rel, _ in plain).encode("utf-8", "surrogateescape")
+        batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths", input_bytes=stdin_b)
+        if batch is None or batch.returncode != 0:
+            return [], "status_failed"
+        got = batch.stdout.decode().split()
+        if len(got) != len(plain):
+            return [], "status_failed"
+        for (rel, exp_sha), cur_sha in zip(plain, got):
+            if cur_sha != exp_sha:
+                dirty.add(rel)
+    for rel, exp_sha in regular_check:
+        if rel.startswith('"') or any(c in rel for c in "\n\r"):
+            try:
+                data = (wt / rel).read_bytes()
+            except OSError:
+                dirty.add(rel)
+                continue
+            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin", input_bytes=data)
+            if h is None or h.returncode != 0 or h.stdout.decode().strip() != exp_sha:
+                dirty.add(rel)
+
+    return sorted(dirty), None
 
 
 def verify_observed_handoff(worktree: str | Path | None, base_sha: str | None = None) -> dict[str, Any]:
@@ -340,12 +484,16 @@ def verify_observed_handoff(worktree: str | Path | None, base_sha: str | None = 
     Returns `{"commits_ahead": int, "dirty_files": list[str], "verified": bool, ...}`.
     `verified` is True only when `worktree` is a readable git checkout, `base_sha` resolves,
     there is at least 1 commit ahead of `base_sha`, and no uncommitted dirty files remain.
+    Uses symlink validation and neutralized git plumbing (`--no-filters`) so untrusted repo
+    configs/filters/symlinks never execute.
     """
     if not worktree:
         return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "worktree_missing"}
     wt = Path(worktree)
-    if not wt.is_dir():
+    if wt.is_symlink() or not wt.is_dir():
         return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "worktree_missing"}
+    if git_err := _validate_worktree_git(wt):
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": git_err}
     neutral = neutral_git_args()
     git_env = neutral_git_env()
     try:
@@ -358,16 +506,9 @@ def verify_observed_handoff(worktree: str | Path | None, base_sha: str | None = 
     if head.returncode != 0 or not head.stdout.strip():
         return {"commits_ahead": 0, "dirty_files": [], "verified": False, "error": "head_unreadable"}
     head_sha = head.stdout.strip()
-    try:
-        st = subprocess.run(
-            ["git", "-C", str(wt), *neutral, "status", "--porcelain", "-z"],
-            capture_output=True, text=True, timeout=15, env=git_env,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "head_sha": head_sha, "error": "status_failed"}
-    if st.returncode != 0:
-        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "head_sha": head_sha, "error": "status_failed"}
-    dirty_files = _parse_porcelain_z(st.stdout)
+    dirty_files, dirty_err = _inspect_dirty_files(wt, head_sha, neutral, git_env)
+    if dirty_err is not None:
+        return {"commits_ahead": 0, "dirty_files": [], "verified": False, "head_sha": head_sha, "error": dirty_err}
     commits_ahead = 0
     error: str | None = None
     if base_sha is not None and base_sha != "":

@@ -905,15 +905,17 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         except Exception:  # noqa: BLE001 - best-effort worktree binding sync never blocks a run
             pass
     if not adopt and (enqueue or deps_list):
-        queued_args = _with_launcher(common["start_args"], _identity())
-        queued_args["autopilot"]["nonce"] = nonce
-        queued_common = {**common, "start_args": queued_args}
-        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued",
-                              intake_ref=intake, **queued_common)
-        dep_st = store.dep_status(run_id)
+        dep_st = store.dep_status_for(deps_list)
         if enqueue or not dep_st["satisfied"]:
-            if dep_st["blocked"]:
-                store.set_fields(run_id, error_code="dep_blocked", error_detail="dep_blocked")
+            queued_args = _with_launcher(common["start_args"], _identity())
+            queued_args["autopilot"]["nonce"] = nonce
+            queued_common = {**common, "start_args": queued_args}
+            err_code = "dep_blocked" if dep_st["blocked"] else None
+            store.open_background(
+                run_id, scheduled=scheduled, branch=branch, status="queued",
+                intake_ref=intake, error_code=err_code, error_detail=err_code,
+                **queued_common,
+            )
             queue_reason = (
                 "dep_blocked" if dep_st["blocked"]
                 else ("deps_pending" if not dep_st["satisfied"] else "enqueued")
@@ -931,15 +933,10 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             if binding_warning:
                 res_out["binding_warning"] = binding_warning
             return res_out
-        opened_row = True
-    else:
-        opened_row = False
     if sel["pool"] is None:  # waits for the earliest reset; takes no slot
         after = _wait_without_pool(sel, cfg, now, rng)
         if adopt:
             _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after, **common)
-        elif opened_row:
-            store.set_fields(run_id, status="waiting", wait_reason="quota", resume_after=after, **common)
         else:
             store.open_background(run_id, scheduled=scheduled, branch=branch, status="waiting", wait_reason="quota", resume_after=after,
                                   intake_ref=intake, **common)
@@ -957,10 +954,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             lost.keep_row = True  # the row belongs to the launcher that won: do not fail it
             raise lost
     else:
-        if not opened_row:
-            store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", intake_ref=intake, **common)
-        else:
-            store.set_fields(run_id, start_args=common["start_args"])
+        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", intake_ref=intake, **common)
         slot = "scheduled" if scheduled else "background"
         claimed = slots.claim(store, slot, slot_limit(state_root, slot),
                               lambda: store.transition(run_id, ["queued"], "running", **ident))
@@ -1619,12 +1613,4 @@ def dispatch(a, state_root: Path | None) -> tuple[dict, list[str]]:
         return resume_run(state_root, cfg, a.run_id, a.prompt_file, nonce=a.nonce, reason=a.reason), warnings
     if a.rcmd == "resume-due":
         return resume_due(state_root, cfg, dry_run=a.dry_run), warnings
-    if a.rcmd == "abandon":
-        return abandon_run(state_root, a.run_id, reason=a.reason), warnings
-    if a.rcmd == "release":
-        return release_run(state_root, a.run_id), warnings
-    if a.rcmd == "send":
-        return send_run(state_root, a.run_id, a.text), warnings
-    if a.rcmd == "stop":
-        return stop_run(state_root, a.run_id), warnings
     return list_runs(state_root, a.status, a.limit), warnings
