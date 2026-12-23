@@ -387,13 +387,14 @@ Code: `loome_install/layout_migrate.py`; decision: docs/decisions.md (loome deci
 Any user can add their own skills, hooks, rules, connectors and git-hosted add-ons. They are stored in their env repo (the person layer), rendered only into user-level host files, and travel with that repo. Colleagues restore their own env repo and never get them. Decisions: docs/decisions.md "2026-11-28 (user extensions …)". Code: `loome_install/extensions.py` (reading, rendering, checks) and `loome_install/ext_cli.py` (the `ext` command). The agent-facing how-to is the skill `managing-user-extensions`.
 
 ```bash
-python3 install/loome.py ext add skill|hook|rule|connector|external NAME [...] [--person DIR] [--env ENV] [--no-push]
-python3 install/loome.py ext enable|disable|remove NAME [--person DIR] [--env ENV] [--no-push]
+python3 ~/.loome/install/loome.py ext add skill|hook|rule|connector|external NAME [...] [--person DIR] [--env ENV] [--message MSG] [--no-push]
+python3 ~/.loome/install/loome.py ext update NAME [--from PATH | --server JSON | --git URL --ref COMMIT | ...] [--person DIR] [--env ENV] [--message MSG] [--no-push]
+python3 ~/.loome/install/loome.py ext enable|disable|remove NAME [--person DIR] [--env ENV] [--message MSG] [--no-push]
 python3 ~/.loome/install/loome.py ext list [--json]
 python3 ~/.loome/install/loome.py ext check [--repo CLONE]
 ```
 
-Mutating commands edit the env repo (`--person`, or the one the last restore used), run a restore of the last environment (default `local`) without clones, and then commit only the paths changed by this extension action (leaving other uncommitted work in the env repo untouched) and push to the env repo's upstream. If any target path already has staged or unstaged changes, the command stops before editing so those changes stay private. Pass `--no-push` to keep the commit local; when the env repo has no upstream or `"sync": {"push": false}`, it commits locally without pushing. `remove` moves files to `<state root>/ext-removed/<time>/`.
+All `ext` commands run from `~/.loome/install/loome.py` (as well as from a loome source checkout). Mutating commands validate and edit the env repo (`--person`, or the one the last restore used), restore `~/.loome/user/` and user-level host pointers for the last environment (default `local`) without clones, and then commit only the paths changed by this extension action (leaving other uncommitted work in the env repo untouched) and push to the env repo's upstream. In-place `ext update NAME` (no `--from`, `--server`, `--git`, or `--ref`) validates existing edits in the env repo (allowing uncommitted edits on that extension's paths, or pushing already-committed ahead commits), restores this machine, commits, and pushes. `add`, `enable`, `disable`, `remove`, and replacement `update` stop before editing if any target path already has staged or unstaged changes so those changes stay private. Pass `--message` / `-m` to override the default commit message, or `--no-push` to keep the commit local; when the env repo has no upstream or `"sync": {"push": false}`, it commits locally without pushing. `remove` moves files to `<state root>/ext-removed/<time>/`.
 
 **Manifest** `extensions.json` at the env repo root (optional; skills, rules and connectors without an entry load with the defaults):
 

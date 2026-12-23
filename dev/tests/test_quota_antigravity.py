@@ -107,6 +107,12 @@ class AgyRunnerTest(unittest.TestCase):
             }
             with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
                 resolved_home = fake_home.resolve()
+                sensitive_deny = []
+                for rel in agy_runner._READ_ONLY_SENSITIVE_HOME_PATHS:
+                    for base in (fake_home, resolved_home):
+                        rule = f"read_file({base / rel})"
+                        if rule not in sensitive_deny:
+                            sensitive_deny.append(rule)
                 expected_deny = [
                     "custom(*)",
                     "read_file(/user/private.key)",
@@ -116,7 +122,7 @@ class AgyRunnerTest(unittest.TestCase):
                     "write_file(*)",
                     "mcp(*)",
                     "read_url(*)",
-                    *[f"read_file({resolved_home / rel})" for rel in agy_runner._READ_ONLY_SENSITIVE_HOME_PATHS],
+                    *sensitive_deny,
                 ]
                 for tools in ((), r.read_only_tools):
                     with self.subTest(tools=tools):
@@ -149,6 +155,188 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(settings["agentMode"], "auto")
         self.assertEqual(settings["permissions"]["allow"], ["command(python3)"])
         self.assertEqual(settings["permissions"]["deny"], ["custom(*)"])
+
+    def test_read_only_allow_whitelist_and_symlink_sensitive_deny(self):
+        """[IN-a10dc3fe] Enforce safe read_file allowlist, restricted isolation, and symlink-safe sensitive denies."""
+        from unittest import mock
+
+        r = agy_runner.AgyRunner()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_home = root / "home"
+            loome_dir = fake_home / ".loome"
+            loome_dir.mkdir(parents=True)
+            real_secrets = root / "outside" / "real_secrets.env"
+            real_secrets.parent.mkdir(parents=True)
+            real_secrets.write_text("SECRET=1\n", encoding="utf-8")
+            (loome_dir / "secrets.env").symlink_to(real_secrets)
+
+            real_ssh = root / "outside" / "real_ssh"
+            real_ssh.mkdir(parents=True)
+            (fake_home / ".ssh").symlink_to(real_ssh)
+
+            proj_dir = root / "proj"
+            proj_dir.mkdir()
+            link_to_proj = root / "proj-link"
+            link_to_proj.symlink_to(proj_dir)
+            link_to_home = root / "home-link"
+            link_to_home.symlink_to(fake_home)
+            link_to_ancestor = root / "ancestor-link"
+            link_to_ancestor.symlink_to(fake_home.parent)
+            dirty_target = root / "dirty)dir"
+            dirty_target.mkdir()
+            link_to_dirty = root / "dirty-link"
+            link_to_dirty.symlink_to(dirty_target)
+            wildcard_target = root / "wild*dir"
+            wildcard_target.mkdir()
+            link_to_wildcard = root / "wild-link"
+            link_to_wildcard.symlink_to(wildcard_target)
+
+            cli_settings = fake_home / ".gemini" / "antigravity-cli" / "settings.json"
+            cli_settings.parent.mkdir(parents=True)
+            cli_settings.write_text(json.dumps({
+                "permissions": {
+                    "allow": [
+                        "command(python3)",
+                        "write_file(/tmp/out)",
+                        "mcp(gitlab/get_issue)",
+                        "read_url(example.com)",
+                        "read_file(/)",
+                        f"read_file({fake_home})",
+                        f"read_file({fake_home.resolve()})",
+                        f"read_file({fake_home.parent})",
+                        f"read_file({loome_dir / '..'})",
+                        f"read_file({link_to_home})",
+                        f"read_file({link_to_ancestor})",
+                        "read_file(.loome)",
+                        "read_file(./sub)",
+                        "read_file(../other)",
+                        "read_file(~/.loome)",
+                        "read_file(~)",
+                        "read_file()",
+                        "read_file(*)",
+                        f"read_file({proj_dir}/*)",
+                        f"read_file({proj_dir}/?)",
+                        f"read_file({proj_dir}/[ab])",
+                        "read_file(regex:.*)",
+                        "read_file(/tmp/a)command(sh)",
+                        "read_file(/tmp/a(b)",
+                        "read_file(/tmp/a\x00b)",
+                        "read_file(/tmp/a\x01b)",
+                        "read_file(/tmp/a\rb)",
+                        "read_file(/tmp/a\nb)",
+                        "read_file(/tmp/a\x7fb)",
+                        f"read_file({link_to_dirty})",
+                        f"read_file({link_to_wildcard})",
+                        f"read_file({fake_home / '.ssh'})",
+                        f"read_file({fake_home / '.ssh' / 'id_rsa'})",
+                        f"read_file({fake_home / '.loome' / 'secrets.env'})",
+                        f"read_file({real_secrets})",
+                        f"read_file({real_ssh})",
+                        f"read_file({loome_dir})",
+                        f"read_file({link_to_proj})",
+                    ],
+                },
+            }), encoding="utf-8")
+
+            req = RunnerRequest(
+                prompt="review",
+                cwd=proj_dir,
+                write_access=False,
+                restricted=False,
+                settings={"permissions": {"allow": [f"read_file({proj_dir}/sub/../docs)", f"read_file({loome_dir})"]}},
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                argv = r.build_argv(req, binary="/bin/agy")
+            parsed = json.loads(argv[argv.index("--settings") + 1])
+            self.assertEqual(parsed["permissions"]["allow"], [
+                f"read_file({(proj_dir / 'docs').resolve()})",
+                f"read_file({loome_dir.resolve()})",
+                f"read_file({proj_dir.resolve()})",
+            ])
+            deny = set(parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({fake_home / '.loome' / 'secrets.env'})", deny)
+            self.assertIn(f"read_file({fake_home.resolve() / '.loome' / 'secrets.env'})", deny)
+            self.assertIn(f"read_file({real_secrets.resolve()})", deny)
+            self.assertIn(f"read_file({fake_home / '.ssh'})", deny)
+            self.assertIn(f"read_file({fake_home.resolve() / '.ssh'})", deny)
+            self.assertIn(f"read_file({real_ssh.resolve()})", deny)
+
+            # restricted=True must keep permissions.allow == [] even with valid user/caller allow rules.
+            restricted_req = RunnerRequest(
+                prompt="review",
+                cwd=proj_dir,
+                write_access=False,
+                restricted=True,
+                settings={"permissions": {"allow": [f"read_file({proj_dir})"]}},
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                restricted_argv = r.build_argv(restricted_req, binary="/bin/agy")
+            restricted_parsed = json.loads(restricted_argv[restricted_argv.index("--settings") + 1])
+            self.assertEqual(restricted_parsed["permissions"]["allow"], [])
+
+            # Symlinked HOME must still block HOME/sensitive paths and allow safe subtrees.
+            sym_home = root / "sym-home"
+            sym_home.symlink_to(fake_home)
+            with mock.patch.dict(os.environ, {"HOME": str(sym_home)}):
+                sym_argv = r.build_argv(req, binary="/bin/agy")
+            sym_parsed = json.loads(sym_argv[sym_argv.index("--settings") + 1])
+            self.assertEqual(sym_parsed["permissions"]["allow"], [
+                f"read_file({(proj_dir / 'docs').resolve()})",
+                f"read_file({loome_dir.resolve()})",
+                f"read_file({proj_dir.resolve()})",
+            ])
+            sym_deny = set(sym_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({sym_home / '.ssh'})", sym_deny)
+            self.assertIn(f"read_file({fake_home.resolve() / '.ssh'})", sym_deny)
+            self.assertIn(f"read_file({real_ssh.resolve()})", sym_deny)
+
+            # Symlinked allow + deny must emit resolved deny targets and exclude them from allow.
+            real_proj = root / "real_proj"
+            (real_proj / "secret").mkdir(parents=True)
+            (real_proj / "caller_secret").mkdir(parents=True)
+            link_proj = root / "link_proj"
+            link_proj.symlink_to(real_proj)
+            cli_settings.write_text(json.dumps({
+                "permissions": {
+                    "allow": [
+                        f"read_file({link_proj})",
+                        f"read_file({link_proj / 'secret'})",
+                        f"read_file({link_proj / 'secret' / 'key'})",
+                        f"read_file({link_proj / 'caller_secret'})",
+                    ],
+                    "deny": [f"read_file({link_proj / 'secret'})"],
+                },
+            }), encoding="utf-8")
+            deny_req = RunnerRequest(
+                prompt="review",
+                cwd=proj_dir,
+                write_access=False,
+                restricted=False,
+                settings={"permissions": {
+                    "allow": [f"read_file({link_proj / 'caller_secret'})"],
+                    "deny": [f"read_file({link_proj / 'caller_secret'})"],
+                }},
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                deny_argv = r.build_argv(deny_req, binary="/bin/agy")
+            deny_parsed = json.loads(deny_argv[deny_argv.index("--settings") + 1])
+            self.assertEqual(deny_parsed["permissions"]["allow"], [f"read_file({real_proj.resolve()})"])
+            self.assertIn(f"read_file({link_proj / 'secret'})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({(real_proj / 'secret').resolve()})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({link_proj / 'caller_secret'})", deny_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({(real_proj / 'caller_secret').resolve()})", deny_parsed["permissions"]["deny"])
+
+            # Malformed settings.json and non-list permissions.allow must not crash or leak.
+            for bad_content in ("{not json", json.dumps({"permissions": {"allow": f"read_file({proj_dir})"}})):
+                cli_settings.write_text(bad_content, encoding="utf-8")
+                with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                    bad_argv = r.build_argv(req, binary="/bin/agy")
+                bad_parsed = json.loads(bad_argv[bad_argv.index("--settings") + 1])
+                self.assertEqual(bad_parsed["permissions"]["allow"], [
+                    f"read_file({(proj_dir / 'docs').resolve()})",
+                    f"read_file({loome_dir.resolve()})",
+                ])
 
     def test_binary_job_env_and_preflight(self):
         from unittest import mock
@@ -455,7 +643,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
         p = Path(tmp) / "agy"
         p.write_text("#!/bin/sh\n" + body)
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
-        return {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+        return {"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""}
 
     def _reader(self):
         mod = _load("adapters/antigravity/quota/agy_usage.py", "loome_agy_usage")
@@ -515,7 +703,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
                 encoding="utf-8",
             )
             agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
-            base_env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+            base_env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""}
             polluted = {k: f"leaked-{k}" for k in stripped}
             with mock.patch.dict(os.environ, polluted):
                 buckets = self._reader().read(base_env)
@@ -553,7 +741,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
                     )
                     agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
                     with self.assertRaises(mod.AgyUsageError) as cm:
-                        reader.read({"PATH": tmp + os.pathsep + os.environ.get("PATH", "")})
+                        reader.read({"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""})
                     msg = str(cm.exception)
                     self.assertIn("agy usage exited 1:", msg)
                     self.assertNotIn("\n", msg)

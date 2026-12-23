@@ -30,6 +30,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from data import Data, DataError, label, numbers
 import callbacks as callbacks_mod
@@ -1409,6 +1410,133 @@ def is_ready(item: dict, blockers: list[dict]) -> bool:
     return not blockers
 
 
+_URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；：！？）】》」』、]+")
+_CANONICAL_RANK = {"verifying": 0, "in_progress": 0, "ready": 1, "needs_info": 2, "deferred": 2, "intake": 3}
+_DASH_ENTITY_RE = re.compile(r"^/.+/-/((?:issues|work_items|merge_requests)/\d+)$")
+_REPO_ENTITY_RE = re.compile(r"^/([^/]+)/([^/]+)/(issues|pull)/(\d+)$")
+_WORKSPACE_VIEW_RE = re.compile(r"^/(\d+)/(?:prong/(?:stories|tasks)|bugtrace/bugs)/view/(\d+)$")
+_WORKSPACE_BUG_QS_RE = re.compile(r"^/(\d+)/bugtrace/bugs/view$")
+_ORG_ISSUE_RE = re.compile(r"^/organizations/[^/]+/issues/(\d+)$")
+_ROOT_ISSUE_RE = re.compile(r"^/issues/(\d+)$")
+
+
+def canonical_tracker_url(url: str) -> str | None:
+    """Normalize a single-entity issue/PR/MR/bug tracker URL; return None for generic/doc/repo URLs."""
+    if not isinstance(url, str):
+        return None
+    raw = url.strip().rstrip(".,;:!?)'\"]}>")
+    if not raw:
+        return None
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    netloc = parts.netloc.lower()
+    if scheme not in ("http", "https") or not netloc:
+        return None
+    path = parts.path.rstrip("/")
+    if _DASH_ENTITY_RE.fullmatch(path):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    repo_entity = _REPO_ENTITY_RE.fullmatch(path)
+    if repo_entity and repo_entity.group(2) != "-":
+        return urlunsplit((scheme, netloc, path, "", ""))
+    if _WORKSPACE_VIEW_RE.fullmatch(path):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    m_bug = _WORKSPACE_BUG_QS_RE.fullmatch(path)
+    if m_bug or path.endswith("/bug_detail") or "/bug_detail/" in path:
+        qs = parse_qs(parts.query)
+        if m_bug:
+            bug_id = (qs.get("bug_id") or [None])[0]
+            if isinstance(bug_id, str) and bug_id.isdigit():
+                return urlunsplit((scheme, netloc, f"/{m_bug.group(1)}/bugtrace/bugs/view/{bug_id}", "", ""))
+        else:
+            for key in ("bug_id", "id"):
+                val = (qs.get(key) or [None])[0]
+                if isinstance(val, str) and val.isdigit():
+                    return urlunsplit((scheme, netloc, path, f"{key}={val}", ""))
+    if _ORG_ISSUE_RE.fullmatch(path) or _ROOT_ISSUE_RE.fullmatch(path):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    return None
+
+
+def extract_urls(text: str) -> list[str]:
+    """Extract canonical single-entity tracker URLs from free-text summary/body."""
+    if not isinstance(text, str) or not text:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _URL_RE.finditer(text):
+        norm = canonical_tracker_url(m.group(0))
+        if norm and norm not in seen:
+            seen.add(norm)
+            found.append(norm)
+    return found
+
+
+def _canonical_key(item: dict) -> tuple[int, float, str]:
+    rank = _CANONICAL_RANK.get(item.get("status"), 9)
+    ts = _iso_epoch(item.get("received_at") or item.get("created_at"), float("inf"))
+    return (rank, ts, str(item.get("_id") or ""))
+
+
+def find_structural_duplicate(
+    item: dict,
+    candidates: list[dict],
+    *,
+    active_linked: Callable[[dict], bool] | None = None,
+) -> dict | None:
+    """Find a deterministic cross-ref duplicate target for an `intake` work item.
+
+    Matches ONLY exact canonical single-entity tracker URLs (issues, work items,
+    pull/merge requests, stories, tasks, or bugs) in `links`, `ref`, or `summary`
+    against another open/active work item's `links` or `ref`.
+    Always keeps the more-progressed canonical item (`in_progress`/`verifying` > `ready` > earlier `received_at`).
+    """
+    if (item.get("status") != "intake"
+            or (item.get("bucket") or DEFAULT_BUCKET) != "work"):
+        return None
+
+    item_key = _canonical_key(item)
+    item_urls = {
+        u for raw in [*(item.get("links") or []), item.get("ref") or "", *extract_urls(item.get("summary") or "")]
+        if (u := canonical_tracker_url(raw))
+    }
+    if not item_urls:
+        return None
+
+    matches: list[tuple[tuple[int, float, str], dict, str]] = []
+    for other in candidates:
+        if other.get("_id") == item.get("_id"):
+            continue
+        if (other.get("bucket") or DEFAULT_BUCKET) != "work":
+            continue
+        status = other.get("status")
+        if status not in (*OPEN_STATES, "in_progress", "verifying"):
+            continue
+        if status in ("in_progress", "verifying") and active_linked is not None and not active_linked(other):
+            continue
+        other_key = _canonical_key(other)
+        if not (other_key < item_key):
+            continue
+
+        other_urls = {
+            u for raw in [*(other.get("links") or []), other.get("ref") or ""]
+            if (u := canonical_tracker_url(raw))
+        }
+        shared = sorted(item_urls & other_urls)
+        if shared:
+            matches.append((other_key, other, shared[0]))
+
+    if not matches:
+        return None
+    matches.sort(key=lambda m: m[0])
+    _, target, matched = matches[0]
+    target_ref = label(ident(target))
+    reason = f"exact link match ({matched}) with {target_ref}"
+    return {"target": target, "match_type": "url", "matched": matched, "reason": reason}
+
+
 def sort_key(item: dict):
     # Same priority: earlier due first (items without due last), then earlier received.
     return (
@@ -2459,24 +2587,44 @@ class WorkItems:
             parent_val = ""
         else:
             parent_val = None
-        if not any((a.title, wtype, a.repo, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None)):
-            raise WorkItemError("edit needs at least one of --title, --type, --repo, --due, --assignee, --note, "
+        raw_branch = getattr(a, "branch", None)
+        branch = None
+        if raw_branch is not None:
+            b = raw_branch.strip() if isinstance(raw_branch, str) else ""
+            if not is_safe_branch_name(b):
+                raise WorkItemError("--branch must be a safe non-empty git branch name", "usage")
+            branch = b
+        if not any((a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None)):
+            raise WorkItemError("edit needs at least one of --title, --type, --repo, --branch, --due, --assignee, --note, "
                                 "--trigger, --clear-trigger, --parent or --fixed-in", "usage")
 
         def fn(item):
             only_fixed_in = bool(fixed_in) and not any(
-                (a.title, wtype, a.repo, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None)
+                (a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None)
             )
+            in_flight = item["status"] in ("in_progress", "verifying")
+            linked_metadata_only = in_flight and not any((
+                a.title is not None, wtype is not None, due is not None, a.assignee is not None,
+                getattr(a, "trigger", None) is not None, bool(clear_trigger), bool(a.review),
+                parent_val is not None,
+            ))
+            # New information on a bug whose one repro attempt gave no reproduction allows one more attempt,
+            # also when it was declined for that.
             retry = bool(a.review and (a.note or "").strip() and item.get("repro_attempt") and not item.get("repro")
                          and (item["status"] in EDITABLE or auto_declined(item)))
-            if item["status"] not in EDITABLE and not only_fixed_in and not retry:
+            if in_flight and not linked_metadata_only:
+                raise WorkItemError(
+                    f"{label(ident(item))} is {item['status']}; only --repo, --branch, --note or --fixed-in can be edited on {item['status']} items",
+                    "state",
+                )
+            if item["status"] not in EDITABLE and not only_fixed_in and not linked_metadata_only and not retry:
                 hint = f"; reopen it with `{reopen_command(ident(item))}`" if auto_declined(item) else ""
                 raise WorkItemError(f"{label(ident(item))} is {item['status']}; only intake, needs_info, ready or "
                                     f"deferred items can be edited{hint}", "state")
             ref = a.source_ref or "manual"
             changed = []
-            for field, value in (("title", a.title), ("type", wtype), ("repos", a.repo), ("due", due),
-                                 ("assignee", a.assignee), ("trigger", trigger), ("fixed_in", fixed_in)):
+            for field, value in (("title", a.title), ("type", wtype), ("repos", a.repo), ("branch", branch),
+                                 ("due", due), ("assignee", a.assignee), ("trigger", trigger), ("fixed_in", fixed_in)):
                 if value and item.get(field) != value:
                     item[field] = value
                     if field == "fixed_in":
@@ -2517,6 +2665,89 @@ class WorkItems:
         out = self.mutate(a.id, fn)
         out.pop("_unchanged", None)
         return out
+
+    def _is_active_linked(self, item: dict) -> bool:
+        """True when an `in_progress`/`verifying` work item is still active (not all child work closed)."""
+        if item.get("status") not in ("in_progress", "verifying"):
+            return False
+        return not self._linked_work_done(item)
+
+    def auto_dedup_item(
+        self,
+        item_id: str,
+        *,
+        target: str | None = None,
+        attach_to: str | None = None,
+        reason: str | None = None,
+        by: str = "autopilot:dedup",
+    ) -> dict | None:
+        """Mark a non-ready/non-started work item duplicate if an explicit or structural match is valid."""
+        item, _ = self.load(item_id)
+        if (item["status"] not in ("intake", "needs_info", "deferred")
+                or (item.get("bucket") or DEFAULT_BUCKET) != "work"):
+            return None
+        if target is None:
+            match = find_structural_duplicate(item, self.all(), active_linked=self._is_active_linked)
+            if match is None:
+                return None
+            target_item = match["target"]
+            match_type = match["match_type"]
+            eff_reason = reason or match["reason"]
+            eff_attach = bool(item.get("ref") and item.get("source"))
+        else:
+            try:
+                target_rec = self.data.get(target)
+            except DataError:
+                return None
+            if target_rec.get("kind") != "work_item" or target_rec["id"] == item["_id"]:
+                return None
+            target_fb = load_feedback_for(self.data, target_rec)
+            target_item, _ = normalize(target_rec, target_fb.get("data") if target_fb else None)
+            if target_item["status"] not in (*OPEN_STATES, "in_progress", "verifying"):
+                return None
+            if target_item["status"] in ("in_progress", "verifying") and not self._is_active_linked(target_item):
+                return None
+            match_type = "prep"
+            eff_reason = reason or f"high-confidence duplicate of {label(ident(target_item))}"
+            eff_attach = bool(attach_to and item.get("ref") and item.get("source"))
+
+        if eff_attach:
+            try:
+                self.attach_report(
+                    target_item["_id"], source=item["source"], report_ref=item["ref"],
+                    requester=item.get("requester"), channel_origin=item.get("channel_origin"),
+                    received_at=item.get("received_at"), by=by,
+                )
+            except WorkItemError:
+                pass
+
+        self.decide(SimpleNamespace(
+            id=item["_id"], decision="duplicate", by=by, priority=None, reason=eff_reason,
+            duplicate_of=target_item["_id"], auto_start=False, due=None, revisit_at=None,
+            trigger=None, clear_trigger=False, waiting_on=None, repro=None, fixed_in=None,
+            queue_repro=False,
+        ))
+        return {
+            **ident(item),
+            "ref": label(ident(item)),
+            "target": target_item["_id"],
+            "target_ref": label(ident(target_item)),
+            "match_type": match_type,
+            "reason": eff_reason,
+        }
+
+    def auto_dedup_structural(self, *, by: str = "autopilot:dedup") -> list[dict]:
+        """Scan `intake` work items and auto-dedup any deterministic cross-reference matches."""
+        deduped: list[dict] = []
+        new_ids = [
+            i["_id"] for i in sorted(self.all(), key=sort_key)
+            if i["status"] == "intake" and (i.get("bucket") or DEFAULT_BUCKET) == "work"
+        ]
+        for iid in new_ids:
+            res = self.auto_dedup_item(iid, by=by)
+            if res is not None:
+                deduped.append(res)
+        return deduped
 
     def complete(self, a) -> dict:
         """Finish a small ready item directly as `done`."""

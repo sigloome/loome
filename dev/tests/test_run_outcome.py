@@ -212,11 +212,64 @@ class ShowTests(OutcomeBase):
         self.assertEqual(item["outcome"]["done"], ["CSV writer"])
 
     def test_ro_ac5_nothing_to_do_carries_its_evidence(self):
-        """[RO.AC6] a run that found the work already done says where."""
-        self.stopped({"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"})
-        self.tick()
+        """[RO.AC6] a clean run with nothing_to_do auto-cleans and emits a non-blocking notice; dirty stays manual."""
+        clean_wt = self.stopped(
+            {"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"},
+            run_id="r1", item="i1",
+        )
+        res = self.tick()
+        self.assertEqual(self.row("r1")["status"], "done")
         self.assertEqual(self.row("r1")["error_code"], "nothing_to_do")
-        self.assertIn("commit abc on main", self.h6()["body"])
+        self.assertFalse(clean_wt.exists())
+        self.assertIn("r1", res["cleaned"])
+        self.assertEqual(self.open_items("H6"), [])
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("commit abc on main", notices[0]["body"])
+
+        # When dirty uncommitted work exists, keep manual + blocking H6 prompt.
+        dirty_wt = self.stopped(
+            {"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"},
+            run_id="r2", item="i2",
+        )
+        (dirty_wt / "notes.txt").write_text("keep me", encoding="utf-8")
+        self.tick()
+        self.assertEqual(self.row("r2")["status"], "manual")
+        self.assertEqual(self.row("r2")["error_code"], "nothing_to_do")
+        self.assertTrue(dirty_wt.exists())
+        self.assertIn("commit abc on main", self.h6("r2")["body"])
+
+    def test_ro_ac6_nothing_to_do_empty_worktree_auto_cleans_and_fires_callback(self):
+        """[IN-dcc29917] nothing_to_do with clean worktree auto-removes clone without H6 and fires callback."""
+        path = self.stopped({"outcome": "nothing_to_do", "summary": "Already fixed on dev.", "evidence": "commit abc on dev"})
+        calls = []
+        out = self.tick(on_completed=lambda item_id, ev, ctx: calls.append((item_id, ev, ctx)))
+        self.assertFalse(path.exists())
+        self.assertEqual(out["cleaned"], ["r1"])
+        self.assertEqual(self.open_items("H6"), [])
+        row = self.row("r1")
+        self.assertEqual((row["status"], row["error_code"]), ("done", "nothing_to_do"))
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1], "work_item.accepted")
+        self.assertTrue(calls[0][2]["nothing_to_do"])
+        self.assertEqual(calls[0][2]["evidence"], "commit abc on dev")
+        self.assertNotIn("branch", calls[0][2])
+
+    def test_ro_ac6_nothing_to_do_callback_exception_still_completes_and_logs(self):
+        """[IN-dcc29917] a failing on_completed callback still transitions nothing_to_do run to done and logs callback_failed."""
+        path = self.stopped({"outcome": "nothing_to_do", "summary": "Already fixed on dev.", "evidence": "commit abc on dev"})
+
+        def boom(item_id, ev, ctx):
+            raise RuntimeError("callback exploded")
+
+        out = self.tick(on_completed=boom)
+        self.assertFalse(path.exists())
+        self.assertEqual(out["cleaned"], ["r1"])
+        row = self.row("r1")
+        self.assertEqual((row["status"], row["error_code"]), ("done", "nothing_to_do"))
+        log_text = (autopilot._private_dir(autopilot.ap_dir(self.sr)) / "tick.log").read_text(encoding="utf-8")
+        self.assertIn("callback_failed", log_text)
+        self.assertIn("RuntimeError: callback exploded", log_text)
 
 
 class AnswerTests(OutcomeBase):

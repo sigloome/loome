@@ -80,7 +80,7 @@ class RegistrationTests(LoomeTestCase):
         self.ok(self.install_user())
         self.assertFalse(any("signal_hook.py" in c for c in self.commands(self.claude_hooks()["UserPromptSubmit"])))
 
-    def test_user_install_registers_all_on_claude_and_commit_gate_on_codex(self):
+    def test_user_install_registers_all_on_claude_and_codex(self):
         self.ok(self.install_user())
         claude = self.claude_hooks()
         self.assertEqual(sorted(claude), [
@@ -116,8 +116,9 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(sorted(codex), [
             "PermissionRequest", "PostToolUse", "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit",
         ])
-        self.assertEqual(self.commands(codex["PreToolUse"]),
-                         [self.commands(claude["PreToolUse"])[0], self.commands(claude["PreToolUse"])[2]])
+        self.assertEqual([e["matcher"] for e in codex["PreToolUse"]],
+                         ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
+        self.assertEqual(self.commands(codex["PreToolUse"]), self.commands(claude["PreToolUse"])[:3])
         codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
         self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd, bind_cmd])
         # [IT-5088f73b.AC1] The same issue lifecycle, without the host-specific question tool.
@@ -129,7 +130,7 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
         self.assertIn('signal_hook.py', self.commands(codex["PostToolUse"])[0])
         self.assertIn('signal_hook.py', self.commands(codex["PermissionRequest"])[0])
-        # Codex runs only trusted hooks: install trusts commit gate, secret guard, rules, capture and signal hooks.
+        # Codex runs only trusted hooks: install trusts commit gate, rm guard, secret guard, rules, capture and signal hooks.
         state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
         self.assertEqual(sorted(set(k.rsplit(":", 3)[1] for k in state)),
                          ["permission_request", "post_tool_use", "pre_tool_use",
@@ -152,8 +153,99 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(self.commands(codex["PreToolUse"]), [
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/commit_gate.py"; '
             '[ -f "$f" ] || exit 0; exec python3 "$f"',
+            'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/rm_guard.py"; '
+            '[ -f "$f" ] || exit 0; exec python3 "$f"',
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/secret_guard.py"; '
             '[ -f "$f" ] || exit 0; exec python3 "$f"'])
+
+    def test_codex_rm_guard_is_registered_trusted_and_blocks_on_codex_payload(self):
+        """[D-02a97955] Codex registers and trusts rm-guard on PreToolUse Bash and blocks non-temp rm."""
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("codex_adapter_t", REPO / "adapters/codex/adapter.py")
+        codex_adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(codex_adapter)
+
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        pre = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        matches = [(i, g) for i, g in enumerate(pre) if "rm_guard.py" in g["hooks"][0]["command"]]
+        self.assertEqual(len(matches), 1, pre)
+        idx, group = matches[0]
+        self.assertEqual(group.get("matcher"), "Bash")
+        rm_cmd = group["hooks"][0]["command"]
+
+        ctx = {"kind": "user", "root": str(self.home / ".loome"), "host": str(self.home)}
+        with mock.patch.dict(os.environ, {"HOME": str(self.home), "CODEX_HOME": str(self.codex_home)}):
+            hooks_path = codex_adapter.trust_hooks_path(ctx)
+            self.assertEqual(hooks_path, str(self.codex_home / "hooks.json"))
+            cfg = tomllib.loads((self.codex_home / "config.toml").read_text())
+            key = f"{hooks_path}:pre_tool_use:{idx}:0"
+            state = cfg["hooks"]["state"]
+            self.assertIn(key, state)
+            self.assertEqual(state[key]["trusted_hash"], codex_adapter.hook_hash("PreToolUse", group, group["hooks"][0]))
+            trusted, reason = codex_adapter.hooks_trusted(
+                ctx, lambda g: any("rm_guard.py" in h.get("command", "") for h in g.get("hooks", [])))
+        self.assertTrue(trusted, reason)
+        d = self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
+        self.assertIn("chain (codex): live (hooks mapped and trusted)", d.stdout)
+        self.assertNotIn("no trust record matches", d.stdout)
+
+        def codex_payload(cmd: str, cwd: str = "/work/repo") -> dict:
+            return {
+                "session_id": "019c0000-0000-7000-8000-000000000001",
+                "transcript_path": str(self.codex_home / "sessions/2026/12/23/rollout-1.jsonl"),
+                "cwd": cwd,
+                "hook_event_name": "PreToolUse",
+                "model": "gpt-5.4",
+                "turn_id": "turn-1",
+                "tool_name": "Bash",
+                "tool_use_id": "call_1",
+                "tool_input": {"command": cmd},
+            }
+
+        for cmd in ("rm -rf /Users/nobody/src", "rm -rf relative_file"):
+            with self.subTest(blocked=cmd):
+                r = self.run_hook(rm_cmd, codex_payload(cmd), self.repo)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("rm-guard:", r.stderr)
+        for cmd in ("rm -rf /tmp/codex-rm-guard-ok", "trash src"):
+            with self.subTest(allowed=cmd):
+                r = self.run_hook(rm_cmd, codex_payload(cmd), self.repo)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertEqual(r.stderr, "")
+
+    def test_upgrade_enabling_rm_guard_preserves_disabled_secret_guard(self):
+        """[CODEX-RM-RV1] Upgrading from [commit-gate, secret-guard(disabled)] keeps rm-guard enabled."""
+        ptr = self.source / "adapters/codex/pointers.json"
+        orig = ptr.read_text()
+        data = json.loads(orig)
+        host = next(p for p in data["pointers"] if p["kind"] == "hook-host")
+        host["skip_hooks"] = ["rm-guard", *host["skip_hooks"]]
+        ptr.write_text(json.dumps(data))
+        self.ok(self.install_user())
+
+        hooks_file = self.codex_home / "hooks.json"
+        pre_before = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre_before), 2)
+        self.assertIn("secret_guard.py", pre_before[1]["hooks"][0]["command"])
+
+        cfg = self.codex_home / "config.toml"
+        key1 = f'[hooks.state."{hooks_file}:pre_tool_use:1:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key1, key1 + "enabled = false\n"))
+
+        ptr.write_text(orig)
+        self.ok(self.install_user())
+        pre_after = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        self.assertEqual(len(pre_after), 3)
+        self.assertIn("rm_guard.py", pre_after[1]["hooks"][0]["command"])
+        self.assertIn("secret_guard.py", pre_after[2]["hooks"][0]["command"])
+
+        state = tomllib.loads(cfg.read_text())["hooks"]["state"]
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:0:0"])
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:1:0"])
+        self.assertIs(state[f"{hooks_file}:pre_tool_use:2:0"]["enabled"], False)
+        self.ok(self.loome("doctor", script=self.home / ".loome/install/loome.py"))
 
     def test_host_skip_list_filters_by_id(self):
         path = self.source / "adapters/codex/pointers.json"

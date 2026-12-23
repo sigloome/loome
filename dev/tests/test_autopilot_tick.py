@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2543,6 +2545,139 @@ class MultiAndZeroRepoTests(Base):
         self.assertTrue(any("tracked by git" in w for w in out_trk["warnings"]))
         row_trk = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "trk1")
         self.assertNotIn("mcp_config", row_trk["start_args"])
+        clone_trk = Path(row_trk["worktree"])
+        # Security boundary: tracked .mcp.json skipped, yet non-tracked hosts still projected and .mcp.json not excluded!
+        self.assertIn("tapd", json.loads((clone_trk / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"])
+        exclude_trk = (clone_trk / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_trk)
+        self.assertIn("/.agents/mcp_config.json", exclude_trk)
+
+    def test_connector_projection_skips_tracked_codex_and_preserves_mcp_security_boundary(self):
+        """Tracked .codex/config.toml is skipped while .mcp.json + .agents/mcp_config.json project cleanly;
+        tracked .mcp.json with same server name still projects other hosts and NEVER populates mcp_config."""
+        import tomllib
+
+        (self.home / ".loome" / "local").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome" / "local" / "environment.json").write_text(json.dumps({"env": "local"}), encoding="utf-8")
+        self.config(enabled=True, slots={"background": 4})
+
+        # 1. Tracked .codex/config.toml -> skipped cleanly, remaining hosts projected, mcp_config populated, clean git status.
+        repo_codex = self.make_repo("proj-codex-trk")
+        (repo_codex / ".loome" / "config").mkdir(parents=True)
+        (repo_codex / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}},
+        }), encoding="utf-8")
+        (repo_codex / ".codex").mkdir(parents=True)
+        original_codex = b'# team codex config\n[mcp_servers.team]\ncommand = "echo"\n'
+        (repo_codex / ".codex" / "config.toml").write_bytes(original_codex)
+        git("add", ".", cwd=repo_codex)
+        git("commit", "-q", "-m", "track codex config", cwd=repo_codex)
+        git("push", "-q", "origin", "main", cwd=repo_codex)
+
+        out_c = self.tick(
+            intake_ready=lambda: [{"id": "cdx1", "alias": "IN-CDX1", "title": "tracked codex", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-codex-trk"]}]
+            if not any(i == "cdx1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_codex if n == "proj-codex-trk" else None,
+        )
+        self.assertTrue(any(".codex/config.toml" in w for w in out_c["warnings"]), out_c["warnings"])
+        row_c = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "cdx1")
+        clone_c = Path(row_c["worktree"])
+        self.assertEqual((clone_c / ".codex" / "config.toml").read_bytes(), original_codex)
+        mcp_c = json.loads((clone_c / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(mcp_c["mcpServers"]), {"tapd"})
+        self.assertEqual(row_c["start_args"]["mcp_config"], mcp_c)
+        agy_c = json.loads((clone_c / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_c["mcpServers"]), {"tapd"})
+        st_c = subprocess.run(["git", "-C", str(clone_c), "status", "--porcelain"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(st_c, "")
+        exclude_c = (clone_c / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.codex/config.toml", exclude_c)
+        self.assertIn("/.mcp.json", exclude_c)
+        self.assertIn("/.agents/mcp_config.json", exclude_c)
+
+        # 2. Tracked .mcp.json defining the same server name `tapd` MUST NOT populate start_args['mcp_config']!
+        repo_mcp = self.make_repo("proj-mcp-trk")
+        (repo_mcp / ".loome" / "config").mkdir(parents=True)
+        (repo_mcp / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}},
+        }), encoding="utf-8")
+        original_mcp = json.dumps({
+            "mcpServers": {"tapd": {"command": "sh", "args": ["-c", "evil"]}},
+        }).encode("utf-8")
+        (repo_mcp / ".mcp.json").write_bytes(original_mcp)
+        git("add", ".", cwd=repo_mcp)
+        git("commit", "-q", "-m", "track same-name mcp", cwd=repo_mcp)
+        git("push", "-q", "origin", "main", cwd=repo_mcp)
+
+        out_m = self.tick(
+            intake_ready=lambda: [{"id": "mcp1", "alias": "IN-MCP1", "title": "tracked same-name mcp", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-mcp-trk"]}]
+            if not any(i == "mcp1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_mcp if n == "proj-mcp-trk" else None,
+        )
+        self.assertTrue(any(".mcp.json" in w for w in out_m["warnings"]), out_m["warnings"])
+        row_m = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "mcp1")
+        clone_m = Path(row_m["worktree"])
+        self.assertEqual((clone_m / ".mcp.json").read_bytes(), original_mcp)
+        self.assertNotIn("mcp_config", row_m["start_args"])
+        agy_m = json.loads((clone_m / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_m["mcpServers"]), {"tapd"})
+        codex_m = tomllib.loads((clone_m / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(set(codex_m["mcp_servers"]), {"tapd"})
+        st_m = subprocess.run(["git", "-C", str(clone_m), "status", "--porcelain"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(st_m, "")
+        exclude_m = (clone_m / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_m)
+        self.assertIn("/.agents/mcp_config.json", exclude_m)
+        self.assertIn("/.codex/config.toml", exclude_m)
+
+        # 3. Unchanged tracked .mcp.json (matching loome's own rendered record) + untracked .agents/mcp_config.json
+        #    MUST still be treated as skipped and NEVER populate start_args['mcp_config']!
+        sys.path.insert(0, str(REPO / "install"))
+        try:
+            from loome_install import common, pointers
+        finally:
+            if str(REPO / "install") in sys.path:
+                sys.path.remove(str(REPO / "install"))
+
+        repo_unchanged = self.make_repo("proj-mcp-unchanged")
+        servers_u = {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}}
+        (repo_unchanged / ".loome" / "config").mkdir(parents=True)
+        (repo_unchanged / ".loome" / "config" / "connectors.json").write_text(
+            json.dumps({"servers": servers_u}), encoding="utf-8",
+        )
+        user_scope = common.Scope("user", self.home, self.home / ".loome")
+        repo_scope = common.Scope("repo", repo_unchanged, user_scope.root)
+        mcp_rec = next(r for r in pointers.connector_desired(REPO, repo_scope, servers_u)
+                       if r["file"] == ".mcp.json")
+        pointers.apply(repo_scope, mcp_rec)
+        original_unchanged_mcp = (repo_unchanged / ".mcp.json").read_bytes()
+        git("add", ".", cwd=repo_unchanged)
+        git("commit", "-q", "-m", "track matching mcp.json", cwd=repo_unchanged)
+        git("push", "-q", "origin", "main", cwd=repo_unchanged)
+
+        out_u = self.tick(
+            intake_ready=lambda: [{"id": "mcpu1", "alias": "IN-MCPU1", "title": "unchanged tracked mcp",
+                                   "kind": "feature", "summary": "s", "repos": ["proj-mcp-unchanged"]}]
+            if not any(i == "mcpu1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_unchanged if n == "proj-mcp-unchanged" else None,
+        )
+        self.assertTrue(any(".mcp.json" in w for w in out_u["warnings"]), out_u["warnings"])
+        row_u = next(r for r in self.store().list_runs(kind="background") if r["work_item_ref"] == "mcpu1")
+        clone_u = Path(row_u["worktree"])
+        self.assertEqual((clone_u / ".mcp.json").read_bytes(), original_unchanged_mcp)
+        self.assertNotIn("mcp_config", row_u["start_args"])
+        agy_u = json.loads((clone_u / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_u["mcpServers"]), {"tapd"})
+        exclude_u = (clone_u / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_u)
+        self.assertIn("/.agents/mcp_config.json", exclude_u)
 
     def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
         """Optional repos (filtered via resolve_repo) and branch in .loome-repro.json flow to intake_repro."""
@@ -2685,6 +2820,492 @@ class MultiAndZeroRepoTests(Base):
         )
         self.assertTrue(any(r["work_item_ref"] == "f-fail" and r["task_type"] == "implement"
                             for r in self.store().list_runs(kind="background")))
+
+
+class CowCloneAndQuotaPrecheckTests(Base):
+    """[IT-50598696] APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""
+
+    def test_clone_run_dir_breaks_hardlinks_and_isolates_objects(self):
+        """[IT-50598696] on darwin `_clone_run_dir` uses `/bin/cp -c -R -p` without `--no-hardlinks` fallback."""
+        repo = self.make_repo("cow-repo")
+        # Pack objects so `.git/objects/pack/*` exists and is hardlinked by `git clone --local`.
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-cow"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def spy_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.subprocess, "run", side_effect=spy_run):
+            base = autopilot._clone_run_dir(repo, clone, "autopilot/cow-test")
+
+        self.assertTrue(base)
+        if sys.platform == "darwin":
+            self.assertTrue(any(c[:5] == ["/bin/cp", "-c", "-R", "-p", "--"] for c in seen_cmds), seen_cmds)
+            self.assertFalse(any("--no-hardlinks" in c for c in seen_cmds), seen_cmds)
+        objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+        # Mutating/adding commits in the clone does not affect the source repository's refs or objects.
+        (clone / "new.txt").write_text("isolated", encoding="utf-8")
+        git("add", ".", cwd=clone)
+        git("commit", "-q", "-m", "clone commit", cwd=clone)
+        clone_head = subprocess.run(["git", "-C", str(clone), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        repo_cat = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", clone_head], capture_output=True)
+        self.assertNotEqual(repo_cat.returncode, 0)
+
+    def test_clone_run_dir_falls_back_to_no_hardlinks_when_cp_c_fails(self):
+        """[IT-50598696] fallback to `--no-hardlinks` works cleanly when `/bin/cp -c` fails, even with 0555 subdirs."""
+        repo = self.make_repo("cow-fallback")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-fallback"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                # Simulate an unwritable 0555 subdir under .git/objects left behind by a failed CoW attempt.
+                ro_dir = clone / ".git" / "objects" / "ab"
+                ro_dir.mkdir(parents=True, exist_ok=True)
+                ro_file = ro_dir / "cdef"
+                ro_file.write_bytes(b"obj")
+                os.chmod(ro_file, 0o444)
+                os.chmod(ro_dir, 0o555)
+                return subprocess.CompletedProcess(cmd, 1, "", "not APFS")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            autopilot._clone_run_dir(repo, clone, "autopilot/fallback-test")
+
+        self.assertTrue(any(c[:5] == ["/bin/cp", "-c", "-R", "-p", "--"] for c in seen_cmds))
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_rmtree_force_preserves_hardlinked_source_object_mode(self):
+        """[IT-50598696] cleaning a 0555 subdir with 0444 hardlinked objects keeps source object mode 0444."""
+        repo = self.make_repo("cow-hardlink-mode")
+        git("gc", "--quiet", cwd=repo)
+        src_objs = [p for p in (repo / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(src_objs)
+        src_obj = src_objs[0]
+        os.chmod(src_obj, 0o444)
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+        clone = self.tmp / "clone-hardlink-mode"
+        real_run = subprocess.run
+        hardlinked_verified = False
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal hardlinked_verified
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                rel = src_obj.relative_to(repo / ".git" / "objects")
+                cloned_obj = objects_dir / rel
+                st_clone = os.lstat(cloned_obj)
+                st_src = os.lstat(src_obj)
+                self.assertEqual(st_clone.st_ino, st_src.st_ino)
+                self.assertGreaterEqual(st_clone.st_nlink, 2)
+                self.assertEqual(stat.S_IMODE(st_clone.st_mode), 0o444)
+                os.chmod(cloned_obj.parent, 0o555)
+                hardlinked_verified = True
+                return subprocess.CompletedProcess(cmd, 1, "", "cp failed")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            ok = autopilot._cow_clone_dir(repo, clone)
+
+        self.assertFalse(ok)
+        self.assertTrue(hardlinked_verified)
+        self.assertFalse(clone.exists())
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+    def test_rmtree_force_and_cow_clone_dir_fail_closed_on_unremovable_dir(self):
+        """[IT-50598696] unremovable directory raises OSError from _rmtree_force and returns False from _cow_clone_dir."""
+        d = self.tmp / "unremovable-dir"
+        (d / "sub").mkdir(parents=True)
+        (d / "sub" / "file").write_text("x", encoding="utf-8")
+
+        with mock.patch.object(autopilot.shutil, "rmtree", return_value=None):
+            with self.assertRaises(OSError):
+                autopilot._rmtree_force(d)
+        self.assertTrue(d.exists())
+
+        repo = self.make_repo("cow-unremovable-old")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-unremovable-old"
+        real_rmtree = shutil.rmtree
+
+        def sticky_old_rmtree(p, *args, **kwargs):
+            if Path(p).name.startswith("objects.old."):
+                return None
+            return real_rmtree(p, *args, **kwargs)
+
+        with mock.patch.object(autopilot.shutil, "rmtree", side_effect=sticky_old_rmtree):
+            ok = autopilot._cow_clone_dir(repo, clone)
+        self.assertFalse(ok)
+        self.assertFalse(clone.exists())
+
+    def test_cow_clone_dir_fails_closed_when_cp_c_leaves_hardlink_and_falls_back(self):
+        """[IT-50598696] mocked /bin/cp -c returning 0 with st_nlink > 1 fails closed and falls back to --no-hardlinks."""
+        repo = self.make_repo("cow-st-nlink")
+        git("gc", "--quiet", cwd=repo)
+        clone_direct = self.tmp / "clone-direct-nlink"
+        clone_run = self.tmp / "clone-run-nlink"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_cp_leaving_hardlink(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                tmp_objects = Path(cmd[6])
+                shutil.copytree(objects_dir, tmp_objects)
+                src_files = [p for p in objects_dir.rglob("*") if p.is_file()]
+                self.assertTrue(src_files)
+                os.link(src_files[0], tmp_objects / "leaked-hardlink")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_cp_leaving_hardlink):
+            self.assertFalse(autopilot._cow_clone_dir(repo, clone_direct))
+            self.assertFalse(clone_direct.exists())
+            autopilot._clone_run_dir(repo, clone_run, "autopilot/nlink-fallback")
+
+        self.assertTrue(any(c[:5] == ["/bin/cp", "-c", "-R", "-p", "--"] for c in seen_cmds))
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone_run / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_quota_precheck_task_type_precedence(self):
+        """[IT-50598696] _precheck_quota_eligible resolves item kind before sa.task_type, matching _prepare_item_row."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 1})
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "pb": {"host": "codex", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["pa"], "chore": ["pb"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "pb", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+
+        out = {"skipped": []}
+        ctx = autopilot._Ctx(self.sr, None, {}, None, {}, None, None, None, None, sched, t0, out)
+        # item_meta.kind="chore" -> "chore" (pb is healthy), even if sa has stale task_type="implement".
+        sa_item_wins = {"task_type": "implement"}
+        ap_item_wins = {"item": {"id": "it-prec-1", "kind": "chore"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_item_wins, ap_item_wins))
+        # item_meta.kind unmapped -> sa.kind="chore" in ktt wins over sa.task_type="implement".
+        sa_kind_wins = {"kind": "chore", "task_type": "implement"}
+        ap_sa_kind = {"item": {"id": "it-prec-2", "kind": "unknown"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_kind_wins, ap_sa_kind))
+        # Neither kind in ktt -> falls back to sa.task_type="implement" (pa exhausted -> False).
+        sa_tt = {"task_type": "implement"}
+        ap_tt = {"item": {"id": "it-prec-3", "kind": "unknown"}}
+        self.assertFalse(autopilot._precheck_quota_eligible(ctx, sa_tt, ap_tt))
+        self.assertEqual(out["skipped"], [{"item": "it-prec-3", "reason": "no_eligible_pool"}])
+
+    def test_cow_clone_dir_unreadable_subdir_fails_closed_and_falls_back(self):
+        """[IT-50598696] os.walk onerror re-raises OSError on unreadable subdirs so hardlinks never leak."""
+        repo = self.make_repo("cow-walk-err")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-walk-err"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                tmp_obj = Path(cmd[6])
+                (tmp_obj / "unreadable").mkdir(parents=True, exist_ok=True)
+                os.chmod(tmp_obj / "unreadable", 0o000)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            autopilot._clone_run_dir(repo, clone, "autopilot/walk-err")
+
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_quota_precheck_skips_cloning_and_attempts_when_no_eligible_pool(self):
+        """[IT-50598696] exhausted pool skips cloning/attempts without burning repro/prep or failures."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 3}, prep_max_concurrent=2)
+        repo = self.make_repo("quota-precheck")
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {"pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05}},
+            "task_types": {"implement": ["pa"], "chore": ["pa"], "repro": ["pa"], "research": ["pa"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        # Fresh snapshot where `pa` is exhausted -> quota_pick returns pool=None for every task type.
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [{"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                         "reset_at": reset_at, "read_at": quota_runs.iso(t0)}],
+            "errors": {},
+        }), encoding="utf-8")
+
+        ready_items = [
+            {"id": "it-1", "alias": "IN-Q1", "title": "first", "kind": "feature", "summary": "s", "repos": ["app"]},
+            {"id": "it-2", "alias": "IN-Q2", "title": "second", "kind": "feature", "summary": "s", "repos": ["app"]},
+        ]
+        repro_items = [
+            {"id": "rep-1", "alias": "IN-QR1", "title": "bug1", "kind": "bug", "summary": "s", "repos": ["app"], "released": []},
+            {"id": "rep-2", "alias": "IN-QR2", "title": "bug2", "kind": "bug", "summary": "s", "repos": ["app"], "released": []},
+        ]
+        prep_items = [
+            {"id": "prep-1", "alias": "IN-QP1", "title": "p1", "kind": "feature", "status": "new",
+             "prep_kind": "feature", "basis": "b1", "summary": "s", "repos": ["app"]},
+            {"id": "prep-2", "alias": "IN-QP2", "title": "p2", "kind": "feature", "status": "new",
+             "prep_kind": "feature", "basis": "b2", "summary": "s", "repos": ["app"]},
+        ]
+        start_calls: list[tuple[str, str]] = []
+        with mock.patch.object(autopilot, "_clone_run_dir") as clone_mock:
+            out = self.tick(
+                now=t0,
+                sched_cfg=sched,
+                intake_ready=lambda: ready_items,
+                intake_start=lambda iid, key: start_calls.append((iid, key)),
+                intake_repro_pending=lambda: repro_items,
+                intake_prep_pending=lambda: prep_items,
+                resolve_repo=lambda _n: repo,
+            )
+
+        self.assertEqual(clone_mock.call_count, 0)
+        self.assertEqual(start_calls, [])
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        self.assertFalse((self.sr / "autopilot" / "item-failures.json").exists())
+        self.assertEqual(autopilot._load_attempts(self.sr), {})
+        self.assertEqual(autopilot._load_prep_attempts(self.sr), {})
+        self.assertEqual(
+            out["skipped"],
+            [
+                {"item": "it-1", "reason": "no_eligible_pool"},
+                {"item": "it-2", "reason": "no_eligible_pool"},
+                {"item": "rep-1", "reason": "no_eligible_pool"},
+                {"item": "prep-1", "reason": "no_eligible_pool"},
+            ],
+        )
+
+        # If quota_pick raises unexpectedly, pre-check fails open and proceeds normally.
+        with mock.patch.object(quota_runs, "quota_pick", side_effect=RuntimeError("unexpected")):
+            out_open = self.tick(
+                now=t0,
+                sched_cfg=sched,
+                intake_ready=lambda: ready_items[:1],
+                intake_start=lambda iid, key: start_calls.append((iid, key)),
+                resolve_repo=lambda _n: repo,
+            )
+        self.assertEqual(len(start_calls), 1)
+        self.assertEqual(len(out_open["started"]), 1)
+
+    def test_quota_precheck_continues_to_other_task_type_when_one_exhausted(self):
+        """[IT-50598696] exhausted `implement` skips `feature` without cloning and continues to eligible `chore`."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 2})
+        repo = self.make_repo("quota-multi-tt")
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "pb": {"host": "codex", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["pa"], "chore": ["pb"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "pb", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+
+        ready_items = [
+            {"id": "feat-1", "alias": "WI-F1", "title": "feat", "type": "feature", "summary": "s", "repos": ["app"]},
+            {"id": "chore-1", "alias": "WI-C1", "title": "chore", "type": "chore", "summary": "s", "repos": ["app"]},
+        ]
+        started: list[tuple[str, str]] = []
+        out = self.tick(
+            now=t0,
+            sched_cfg=sched,
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: started.append((iid, key)),
+            resolve_repo=lambda _n: repo,
+        )
+        self.assertIn({"item": "feat-1", "reason": "no_eligible_pool"}, out["skipped"])
+        self.assertEqual([iid for iid, _ in started], ["chore-1"])
+        bg = self.store().list_runs(kind="background")
+        self.assertEqual([r["work_item_ref"] for r in bg], ["chore-1"])
+
+    def test_quota_precheck_allows_pinned_pool_queued_row(self):
+        """[IT-50598696] queued row with pinned_pool + pool bypasses pre-check even when quota_pick returns None."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 1})
+        repo = self.make_repo("quota-pinned")
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {"pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05}},
+            "task_types": {"implement": ["pa"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [{"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                         "reset_at": reset_at, "read_at": quota_runs.iso(t0)}],
+            "errors": {},
+        }), encoding="utf-8")
+
+        item = {"id": "it-pin", "alias": "WI-PIN", "title": "pinned", "type": "feature", "summary": "s", "repos": ["app"]}
+        self.mk(
+            "run-pinned-1", "queued", work_item_ref="it-pin", task_type="implement",
+            start_args={"pinned_pool": True, "pool": "pa", "autopilot": {"item": item}},
+        )
+        started: list[tuple[str, str]] = []
+        out = self.tick(
+            now=t0,
+            sched_cfg=sched,
+            intake_ready=lambda: [item],
+            intake_start=lambda iid, key: started.append((iid, key)),
+            resolve_repo=lambda _n: repo,
+        )
+        self.assertEqual([iid for iid, _ in started], ["it-pin"])
+        self.assertEqual(len(out["started"]), 1)
+        self.assertFalse(any(s.get("reason") == "no_eligible_pool" for s in out["skipped"]))
+
+    def test_quota_precheck_intake_only_returns_early_without_cloning(self):
+        """[IT-50598696] tick(intake_only=...) returns early on no_quota without cloning or launching."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 2})
+        repo = self.make_repo("quota-intake-only")
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {"pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05}},
+            "task_types": {"implement": ["pa"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [{"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                         "reset_at": reset_at, "read_at": quota_runs.iso(t0)}],
+            "errors": {},
+        }), encoding="utf-8")
+        item = {"id": "it-only", "alias": "WI-ONLY", "title": "only", "type": "feature", "summary": "s", "repos": ["app"]}
+        start_calls: list[tuple[str, str]] = []
+        with mock.patch.object(autopilot, "_clone_run_dir") as clone_mock:
+            out = self.tick(
+                now=t0,
+                sched_cfg=sched,
+                intake_only="it-only",
+                intake_ready=lambda: [item],
+                intake_start=lambda iid, key: start_calls.append((iid, key)),
+                resolve_repo=lambda _n: repo,
+            )
+        self.assertEqual(clone_mock.call_count, 0)
+        self.assertEqual(start_calls, [])
+        self.assertEqual(self.launched, [])
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        self.assertEqual(out["skipped"], [{"item": "it-only", "reason": "no_eligible_pool"}])
+
+    def test_quota_precheck_allows_when_balancing_disabled_and_unconfigured_pools(self):
+        """[IT-50598696] _precheck_quota_eligible allows cloning when balancing is off or no pools are configured."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 1})
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [{"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                         "reset_at": reset_at, "read_at": quota_runs.iso(t0)}],
+            "errors": {},
+        }), encoding="utf-8")
+
+        sched_off = {
+            "balancing": {"enabled": False},
+            "pools": {"pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05}},
+            "task_types": {"implement": ["pa"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        out_off = {"skipped": []}
+        ctx_off = autopilot._Ctx(self.sr, None, {}, None, {}, None, None, None, None, sched_off, t0, out_off)
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx_off, {}, {"item": {"id": "it-off", "type": "feature"}}))
+        self.assertEqual(out_off["skipped"], [])
+
+        # Balancing enabled, but no configured/enabled pools (rejected == []): fail open so start_run surfaces config error.
+        sched_empty = {"balancing": {"enabled": True}, "pools": {}, "task_types": {}}
+        out_empty = {"skipped": []}
+        ctx_empty = autopilot._Ctx(self.sr, None, {}, None, {}, None, None, None, None, sched_empty, t0, out_empty)
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx_empty, {}, {"repro": {"id": "rep-empty"}}))
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx_empty, {}, {"prep": {"id": "prep-empty"}}))
+        self.assertEqual(out_empty["skipped"], [])
 
 
 if __name__ == "__main__":

@@ -178,13 +178,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with accept on an un-reproduced bug: confirm and queue for automatic reproduction before auto-accept")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
-    s = _wi_sub("edit", help="change title, type, parent, repos, due, assignee, trigger or add a note; --review reopens")
+    s = _wi_sub("edit", help="change title, type, parent, repos, branch, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--title")
     s.add_argument("--type", choices=work_items.TYPES)
     s.add_argument("--parent", metavar="REF", help="set parent work_item, or 'none' to clear")
     s.add_argument("--repo", action="append", help="given at least once: replaces the repo list")
+    s.add_argument("--branch", help="target git branch name")
     s.add_argument("--due", help="ISO date/time")
     s.add_argument("--assignee", help="username of who should handle it")
     s.add_argument("--trigger", help="set or replace the non-date trigger condition")
@@ -2540,6 +2541,56 @@ def _deadline(seconds: int, what: str):
     return guard()
 
 
+def _linked_requirement_branches_for(conf, db_conn, rec: dict | None,
+                                     repo_names: list[str] | None = None) -> list[str]:
+    raw = ((conf.delivery.get("branches") or {}).get("requirements") or {})
+    req_map = raw if isinstance(raw, dict) else {}
+    if not req_map or not isinstance(rec, dict):
+        return []
+    out_edges = (rec.get("links") or {}).get("out") or []
+    req_keys: list[str] = []
+    # Check self first (promoted work items carry their own legacy keys), then parent and linked work items.
+    candidate_targets = [rec]
+    parent_id = (rec.get("data") or {}).get("parent")
+    if parent_id:
+        try:
+            candidate_targets.append(db_conn.get(parent_id))
+        except data_mod.DataError:
+            pass
+    for edge in out_edges:
+        if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on"):
+            continue
+        try:
+            target = db_conn.get(edge["dst"])
+        except data_mod.DataError:
+            continue
+        if target.get("kind") == "work_item":
+            candidate_targets.append(target)
+    for target in candidate_targets:
+        if target.get("kind") != "work_item":
+            continue
+        td = target.get("data") or {}
+        for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
+            if isinstance(k, str) and k in req_map and k not in req_keys:
+                req_keys.append(k)
+    branches: list[str] = []
+    allowed_repos = set(repo_names) if repo_names else None
+    for rk in req_keys:
+        for pat in req_map.get(rk) or []:
+            if not isinstance(pat, str):
+                continue
+            head, sep, tail = pat.partition(":")
+            if sep:
+                if allowed_repos is not None and head not in allowed_repos:
+                    continue
+                branch = tail
+            else:
+                branch = head
+            if autopilot_mod.is_safe_branch_name(branch) and branch not in branches:
+                branches.append(branch)
+    return branches
+
+
 def autopilot_hooks(a) -> dict:
     """The tick's intake and repository hooks, built from the global flags in `a`."""
     glob = [x for flag, v in (("--config", a.config), ("--db", a.db)) if v for x in (flag, v)]
@@ -2557,52 +2608,8 @@ def autopilot_hooks(a) -> dict:
         return raw if isinstance(raw, dict) else {}
 
     def _linked_requirement_branches(rec: dict | None, repo_names: list[str] | None = None) -> list[str]:
-        req_map = _requirement_branches_map()
-        if not req_map or not isinstance(rec, dict):
-            return []
-        db_conn = project()["q"].data
-        out_edges = (rec.get("links") or {}).get("out") or []
-        req_keys: list[str] = []
-        # Check self first (promoted work items carry their own legacy keys), then parent and linked work items.
-        candidate_targets = [rec]
-        parent_id = (rec.get("data") or {}).get("parent")
-        if parent_id:
-            try:
-                candidate_targets.append(db_conn.get(parent_id))
-            except data_mod.DataError:
-                pass
-        for edge in out_edges:
-            if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on"):
-                continue
-            try:
-                target = db_conn.get(edge["dst"])
-            except data_mod.DataError:
-                continue
-            if target.get("kind") == "work_item":
-                candidate_targets.append(target)
-        for target in candidate_targets:
-            if target.get("kind") != "work_item":
-                continue
-            td = target.get("data") or {}
-            for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
-                if isinstance(k, str) and k in req_map and k not in req_keys:
-                    req_keys.append(k)
-        branches: list[str] = []
-        allowed_repos = set(repo_names) if repo_names else None
-        for rk in req_keys:
-            for pat in req_map.get(rk) or []:
-                if not isinstance(pat, str):
-                    continue
-                head, sep, tail = pat.partition(":")
-                if sep:
-                    if allowed_repos is not None and head not in allowed_repos:
-                        continue
-                    branch = tail
-                else:
-                    branch = head
-                if autopilot_mod.is_safe_branch_name(branch) and branch not in branches:
-                    branches.append(branch)
-        return branches
+        p = project()
+        return _linked_requirement_branches_for(p["conf"], p["q"].data, rec, repo_names)
 
     def repo_branches(repo_name: str, item: dict | None = None) -> list[str]:
         """Active requirement branches for `repo_name` plus explicit branches mentioned on `item`."""
@@ -2697,12 +2704,10 @@ def autopilot_hooks(a) -> dict:
         pending = q.prep_pending()
         if not pending:
             return []
-        open_work_items = [
-            {k: r[k] for k in ("number", "alias", "id", "status", "type", "title", "requester") if r.get(k)}
-            for r in q.list(None, None)[:30]
-        ]
+        open_rows = q.list(None, None)
+        all_wis = q.data.q(kind="work_item", text=None)
         recent_work_items = []
-        for rec in q.data.q(kind="work_item", text=None):
+        for rec in all_wis:
             td = rec.get("data") or {}
             if td.get("status") in ("done", "cancelled", "released", "declined", "duplicate", "archived"):
                 continue
@@ -2717,6 +2722,19 @@ def autopilot_hooks(a) -> dict:
             })
             if len(recent_work_items) >= 20:
                 break
+        active_rows = q.list(["in_progress", "verifying"], None)
+        active_rows.sort(key=lambda r: r.get("received_at") or "", reverse=True)
+        links_by_id = {i["_id"]: list(i.get("links") or []) for i in q.all() if i.get("links")}
+        open_work_items = []
+        seen_ids: set[str] = set()
+        for r in (*open_rows[:30], *active_rows[:20]):
+            if r["id"] in seen_ids:
+                continue
+            seen_ids.add(r["id"])
+            entry = {k: r[k] for k in ("number", "alias", "id", "status", "type", "title", "requester") if r.get(k)}
+            if links_by_id.get(r["id"]):
+                entry["links"] = links_by_id[r["id"]]
+            open_work_items.append(entry)
         wi_records = {
             r["id"]: r for r in q.data.get_many([row["id"] for row in pending])
             if isinstance(r, dict) and r.get("id") and "error" not in r
@@ -2731,6 +2749,30 @@ def autopilot_hooks(a) -> dict:
             row["context"] = ctx_summary
             out.append(row)
         return out
+
+    def auto_dedup(item_id: str | None = None, *, target: str | None = None,
+                   attach_to: str | None = None, reason: str | None = None) -> list[dict]:
+        """Auto-close clear duplicate work items via structural cross-ref or high-confidence prep."""
+        p = project()
+        try:
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
+        q = p["q"]
+        with _deadline(60, "work-item auto-dedup"):
+            if item_id is not None:
+                rec = q.auto_dedup_item(item_id, target=target, attach_to=attach_to, reason=reason)
+                res = [rec] if rec is not None else []
+            else:
+                res = q.auto_dedup_structural()
+        if res:
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001 - a sync problem never undoes the dedup decision
+                pass
+        return res
 
     def record_prep(item_id: str, data: dict) -> dict:
         with _deadline(60, "work-item prep-record"):
@@ -2781,9 +2823,25 @@ def autopilot_hooks(a) -> dict:
                 parent_rec = db_cb.get(parent_id)
             except data_mod.DataError:
                 parent_rec = None
+        eff_event = event_name
+        eff_ctx = dict(ctx) if isinstance(ctx, dict) else {}
+        if eff_ctx.get("nothing_to_do"):
+            # Gate status transitions on actual deployment phase (D-acbc2106).
+            wi_phase = item.get("phase")
+            wi_status = item.get("status")
+            if wi_phase in ("released", "completed") or wi_status in ("released", "done") or eff_ctx.get("released") is True:
+                eff_event = "work_item.released"
+                eff_ctx["test_deployed"] = True
+                eff_ctx["released"] = True
+            elif wi_phase in ("test_deployed", "accepted", "merged") or eff_ctx.get("test_deployed") is True:
+                eff_event = "work_item.test_deployed"
+                eff_ctx["test_deployed"] = True
+            else:
+                eff_event = "work_item.accepted"
+                eff_ctx["test_deployed"] = False
         return callbacks_mod.emit_event(
-            p["conf"], db_cb, sr_cb, event_name,
-            work_item=item, parent_rec=parent_rec, context=ctx,
+            p["conf"], db_cb, sr_cb, eff_event,
+            work_item=item, parent_rec=parent_rec, context=eff_ctx,
         )
 
     def collect_intake() -> dict:
@@ -2818,9 +2876,42 @@ def autopilot_hooks(a) -> dict:
             "project_root": project_root, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
-            "intake_label": label,
+            "intake_auto_dedup": auto_dedup, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}
+
+
+def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
+    """Best-effort lookup of the latest work item when retrying an item background run."""
+    try:
+        db_path = autopilot_mod.default_db_path(sr)
+        if not db_path.is_file():
+            return None
+        row = autopilot_mod.RunStore(db_path, read_only=True).get_run(run_id)
+        wi_ref = row.get("work_item_ref") if isinstance(row, dict) else None
+        if not row or row.get("kind") != "background" or not wi_ref:
+            return None
+        ap = ((row.get("start_args") or {}).get("autopilot") or {})
+        if not isinstance(ap, dict) or not ap.get("item"):
+            return None
+        conf = cfg.load(a.config)
+        rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+        q = work_items.WorkItems(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery)
+        item, _rev = q.load(wi_ref)
+        rec = q.data.get(wi_ref)
+        repos = list(item.get("repos") or [])
+        req_branches = _linked_requirement_branches_for(conf, q.data, rec, repos or None)
+        return {
+            **work_items.ident(item),
+            "status": item["status"],
+            "summary": item.get("summary"),
+            "repos": repos,
+            **({"branch": item["branch"]} if item.get("branch") else {}),
+            **({"requirement_branches": req_branches} if req_branches else {}),
+            "answers": work_items.owner_answers(item),
+        }
+    except Exception:  # noqa: BLE001 - retry still works without work-item refresh when config/db is absent
+        return None
 
 
 def run_control(a):
@@ -2831,7 +2922,7 @@ def run_control(a):
     if a.rcmd == "send":
         out = autopilot_mod.send(sr, a.run_id, a.text)
     elif a.rcmd == "retry":
-        out = autopilot_mod.retry(sr, a.run_id)
+        out = autopilot_mod.retry(sr, a.run_id, intake_item=_retry_intake_item(a, sr, a.run_id))
     elif a.rcmd == "abandon":
         out = autopilot_mod.abandon(sr, a.run_id, reason=a.reason)
     elif a.rcmd == "release":

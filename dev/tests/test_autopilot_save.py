@@ -7,6 +7,7 @@ verified; every other path keeps it.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -789,6 +790,100 @@ class MultiRepoSaveTests(SaveBase):
         self.assertTrue(cwd.exists())
         self.assertEqual(self.save_of("rm2")["state"], "kept")
         self.assertEqual(self.save_of("rm2")["reason"], "secret_path")
+
+
+class NothingToDoAutoCleanTests(SaveBase):
+    """Safe `nothing_to_do` runs auto-clean without blocking HITL; dirty runs keep H6."""
+
+    def test_clean_nothing_to_do_auto_cleans_and_closes_earlier_h6(self):
+        import run_outcome
+        path = self.item_row("r-clean", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already fixed", "evidence": "PR #12"}),
+            encoding="utf-8",
+        )
+        # Simulate an earlier open H6 question on the same run before it resumed and finished.
+        old_h6 = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="earlier", choices=[SAVE, KEEP],
+            origin=autopilot._item_origin("r-clean"), gate="H6",
+        )
+        out = self.tick()
+        self.assertFalse(path.exists())
+        self.assertIn("r-clean", out["cleaned"])
+        self.assertEqual(self.row("r-clean")["status"], "done")
+        self.assertEqual(self.row("r-clean")["error_code"], "nothing_to_do")
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual(hitl.get(self.sr, old_h6["id"])["status"], "closed")
+        self.assertEqual(hitl.get(self.sr, old_h6["id"])["close_reason"], "run_done")
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("PR #12", notices[0]["body"])
+        self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+
+    def test_dirty_nothing_to_do_keeps_manual_and_h6_prompt(self):
+        import run_outcome
+        path = self.item_row("r-dirty", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already fixed", "evidence": "PR #12"}),
+            encoding="utf-8",
+        )
+        (path / "untracked.txt").write_text("unsaved work", encoding="utf-8")
+        out = self.tick()
+        self.assertTrue(path.exists())
+        self.assertNotIn("r-dirty", out["cleaned"])
+        self.assertEqual(self.row("r-dirty")["status"], "manual")
+        h6, = self.open_items("H6")
+        self.assertEqual(h6["choices"], [SAVE, KEEP])
+        self.assertIn("1 uncommitted or untracked file(s)", h6["body"])
+
+    def test_multi_repo_stray_root_file_prevents_nothing_to_do_autoclean_and_retry_refresh(self):
+        import run_outcome
+        ra = self.make_repo("mr-a")
+        rb = self.make_repo("mr-b")
+        cwd = self.sr / "autopilot" / "worktrees" / "multi-ntd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for repo in (ra, rb):
+            clone = cwd / repo.name
+            subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)], check=True)
+            git("checkout", "-q", "-b", "autopilot/m-ntd", cwd=clone)
+            base = out("rev-parse", "HEAD", cwd=clone).strip()
+            entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
+                            "base": base, "branch": "autopilot/m-ntd"})
+        (cwd / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already done", "evidence": "commit xyz"}),
+            encoding="utf-8",
+        )
+        # Projected connector/loome files alone are allowed; stray user file must block cleanup/refresh.
+        (cwd / ".mcp.json").write_text("{}", encoding="utf-8")
+        (cwd / "stray-notes.md").write_text("keep me\n", encoding="utf-8")
+        self.mk("rm-ntd", "ready", work_item_ref="im-ntd", worktree=str(cwd), branch="autopilot/m-ntd",
+                start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
+                            "autopilot": {"item": {"id": "im-ntd", "alias": "WI-M", "repos": ["mr-a", "mr-b"]},
+                                          "repos": entries}})
+        tick_out = self.tick()
+        self.assertTrue(cwd.exists())
+        self.assertNotIn("rm-ntd", tick_out["cleaned"])
+        self.assertEqual(self.row("rm-ntd")["status"], "manual")
+        h6, = self.open_items("H6")
+        self.assertIn("1 uncommitted or untracked file(s)", h6["body"])
+
+        # Retrying with updated repos must refuse while stray-notes.md is in the multi-repo workspace root.
+        with self.assertRaisesRegex(autopilot.AutopilotError, "unsaved work"):
+            autopilot.retry(self.sr, "rm-ntd", intake_item={"id": "im-ntd", "status": "in_progress", "repos": ["mr-a"]})
+
+        # Once stray file is removed, only projected `.mcp.json` + `.loome-result.json` remain -> clean!
+        (cwd / "stray-notes.md").unlink()
+        self.store().transition("rm-ntd", ["manual"], "ready", start_args={
+            **self.row("rm-ntd")["start_args"],
+            "autopilot": {**self.row("rm-ntd")["start_args"]["autopilot"], "processed": None},
+        })
+        tick_out2 = self.tick()
+        self.assertFalse(cwd.exists())
+        self.assertIn("rm-ntd", tick_out2["cleaned"])
+        self.assertEqual(self.row("rm-ntd")["status"], "done")
 
 
 if __name__ == "__main__":

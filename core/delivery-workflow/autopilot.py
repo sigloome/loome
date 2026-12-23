@@ -193,6 +193,10 @@ Rules for this run:
     "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
     "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
 - Only reference work_item IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- Check `Open and active work items` for duplicates: if this item reports the same bug/request
+  or references the same external issue URL/ref as an existing open or active `in_progress`/`verifying` item, set
+  `digest.decision` to `"duplicate"`, `digest.duplicate_of` (or `digest.attach_to`) to that item's ref,
+  and `confidence` to `"high"` when clear.
 - If the item status is already `ready`, leave `digest.decision`, `digest.priority`,
   `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
   genuine blocking ambiguity prevents implementation.
@@ -1468,6 +1472,133 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str, *,
     return base
 
 
+def _rmtree_force(path: Path) -> None:
+    """Remove `path` recursively, adding owner permissions on unwritable dirs before retrying."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+
+    def _on_error(func: Any, target: str, _exc: Any) -> None:
+        try:
+            if os.path.abspath(target) != os.path.abspath(str(path)):
+                parent = os.path.dirname(target)
+                if parent and os.path.exists(parent) and not os.path.islink(parent):
+                    pst = os.lstat(parent)
+                    if (pst.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
+                        os.chmod(parent, stat.S_IMODE(pst.st_mode) | stat.S_IRWXU)
+            if not os.path.islink(target):
+                st = os.lstat(target)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(target, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
+        except OSError:
+            pass
+        if func in (os.unlink, os.remove, os.rmdir):
+            func(target)
+
+    kw = {"onexc": _on_error} if sys.version_info >= (3, 12) else {"onerror": _on_error}
+    for attempt in range(4):
+        try:
+            shutil.rmtree(path, **kw)
+        except OSError:
+            if attempt == 3 or (not path.exists() and not path.is_symlink()):
+                raise
+        if not path.exists() and not path.is_symlink():
+            return
+    if path.exists() or path.is_symlink():
+        raise OSError(f"failed to remove {path}")
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
+def _cow_clone_dir(repo: Path, path: Path) -> bool:
+    """Clone `repo` via `--local` hardlinks and CoW-copy `.git/objects` in one `/bin/cp -c -R -p` pass."""
+    def _cleanup() -> None:
+        try:
+            _rmtree_force(path)
+        except OSError:
+            pass
+
+    try:
+        proc = subprocess.run(
+            ["git", "clone", "-q", "--local", "--no-checkout", str(repo), str(path)],
+            capture_output=True, text=True, timeout=600,
+        )
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        _cleanup()
+        return False
+    objects_dir = path / ".git" / "objects"
+    if objects_dir.is_symlink() or not objects_dir.is_dir():
+        _cleanup()
+        return False
+    pid = os.getpid()
+    tmp_objects = objects_dir.with_name(f"objects.cow.{pid}.tmp")
+    old_objects = objects_dir.with_name(f"objects.old.{pid}.tmp")
+    try:
+        _rmtree_force(tmp_objects)
+        _rmtree_force(old_objects)
+        cp = subprocess.run(
+            ["/bin/cp", "-c", "-R", "-p", "--", str(objects_dir), str(tmp_objects)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if cp.returncode != 0:
+            _cleanup()
+            return False
+        for root, _dirs, files in os.walk(tmp_objects, onerror=_raise_walk_error, followlinks=False):
+            root_path = Path(root)
+            for name in files:
+                fpath = root_path / name
+                st = os.lstat(fpath)
+                if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                    _cleanup()
+                    return False
+        os.replace(objects_dir, old_objects)
+        os.replace(tmp_objects, objects_dir)
+        _rmtree_force(old_objects)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            _rmtree_force(tmp_objects)
+        except OSError:
+            pass
+        try:
+            _rmtree_force(old_objects)
+        except OSError:
+            pass
+        _cleanup()
+        return False
+    return True
+
+
+def _clone_local_no_hardlinks(repo: Path, path: Path) -> None:
+    """Clone `repo` into `path` with `--no-checkout` and every `.git/objects` regular file unshared (`st_nlink == 1`)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if sys.platform == "darwin" and _cow_clone_dir(repo, path):
+        return
+    if path.exists() or path.is_symlink():
+        try:
+            _rmtree_force(path)
+        except OSError as exc:
+            raise AutopilotError("git clone failed", "clone_failed") from exc
+    if path.exists() or path.is_symlink():
+        raise AutopilotError("git clone failed", "clone_failed")
+    try:
+        proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
+                              capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.SubprocessError):
+        proc = None
+    if proc is None or proc.returncode != 0:
+        try:
+            _rmtree_force(path)
+        except OSError:
+            pass
+        raise AutopilotError("git clone failed", "clone_failed")
+
+
 def _clone_run_dir(repo: Path, path: Path, branch: str, *,
                    extra_branches: Iterable[str] = (), item: dict | None = None,
                    info_out: dict | None = None) -> str:
@@ -1479,15 +1610,7 @@ def _clone_run_dir(repo: Path, path: Path, branch: str, *,
     resolved = _fetch_extra_branches(repo, candidates) if candidates else {}
     target_branch = _select_target_branch(item, resolved)
     base = resolved[target_branch][1] if target_branch else default_base
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
-                              capture_output=True, text=True, timeout=600)
-    except (OSError, subprocess.SubprocessError):
-        proc = None
-    if proc is None or proc.returncode != 0:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("git clone failed", "clone_failed")
+    _clone_local_no_hardlinks(repo, path)
     _git(path, "remote", "remove", "origin")
     # Checkout the run branch BEFORE fetching active branches so HEAD never points to a branch being updated.
     made = _git(path, "checkout", "-q", "-b", branch, base, timeout=300)
@@ -1954,6 +2077,33 @@ def _save_work(row: dict, ap: dict, brought_back: bool | set[str] = False) -> di
     }
 
 
+_PROJECTED_WS_ENTRIES = frozenset({
+    run_outcome.RESULT_FILE, ".mcp.json", ".agents", ".codex", ".claude", ".metadata_never_index",
+})
+
+
+def _multi_repo_stray_count(row: dict, entries: list[dict]) -> int | None:
+    """Count unexpected files/dirs directly inside a multi-repo workspace root; None if unreadable."""
+    wt = row.get("worktree")
+    if not wt:
+        return None
+    wt_path = Path(wt)
+    if not wt_path.is_dir():
+        return None
+    try:
+        wt_res = wt_path.resolve()
+        if any(e.get("clone") and Path(e["clone"]).resolve() == wt_res for e in entries):
+            return 0
+        allowed = set(_PROJECTED_WS_ENTRIES)
+        for e in entries:
+            clone = e.get("clone")
+            if clone and Path(clone).parent.resolve() == wt_res:
+                allowed.add(Path(clone).name)
+        return sum(1 for p in wt_res.iterdir() if p.name not in allowed)
+    except OSError:
+        return None
+
+
 def _work_report(row: dict, ap: dict) -> dict | None:
     """What a folder holds that is not in the repository yet, for the H6 question; None if unreadable."""
     entries = _repo_entries(row, ap)
@@ -1976,6 +2126,10 @@ def _work_report(row: dict, ap: dict) -> dict | None:
             for name in snap["ignored"]:
                 if name != run_outcome.RESULT_FILE and name not in ignored:
                     ignored.append(name)
+        stray = _multi_repo_stray_count(row, entries)
+        if stray is None:
+            return None
+        total_files += stray
         return {"commits": total_commits, "files": total_files, "ignored": ignored[:5]}
     except Exception:  # noqa: BLE001 - a question is still opened; its body says the folder was not read
         return None
@@ -2091,8 +2245,11 @@ def ensure_worktrees_dir(sr: Path) -> Path:
     return wt_root
 
 
-def _read_projected_mcp(work_dir: Path, projected_names: Iterable[str]) -> dict[str, Any] | None:
+def _read_projected_mcp(work_dir: Path, projected_names: Iterable[str],
+                        skipped_tracked: Iterable[str] = ()) -> dict[str, Any] | None:
     """Read ONLY loome-projected `.mcp.json` entries for `projected_names` in `work_dir`."""
+    if ".mcp.json" in set(skipped_tracked):
+        return None
     names = set(projected_names)
     if not names:
         return None
@@ -2185,31 +2342,50 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
             return any(pol[s][d] for s in permissions.SECTIONS for d in permissions.DECISIONS)
 
         def _project_one(target_dir: Path, servers: dict[str, Any], policy: dict[str, Any] | None,
-                         *, exclude_git: bool) -> list[str]:
-            conflicts, names, _rules = restore.project_clone(source, user, target_dir, servers, policy)
+                         *, exclude_git: bool) -> tuple[list[str], list[str]]:
+            skipped_tracked: list[str] = []
+            conflicts, names, rules = restore.project_clone(
+                source, user, target_dir, servers, policy,
+                skip_tracked=True, skipped_out=skipped_tracked,
+            )
             if conflicts:
                 for msg in conflicts:
                     c.out["warnings"].append(f"connector projection skipped: {msg}")
-                return []
-            if exclude_git:
-                host_files = restore.clone_host_files(source, user, target_dir)
+                return [], skipped_tracked
+            if skipped_tracked:
+                c.out["warnings"].append(
+                    f"connector projection skipped file(s) tracked by git in {target_dir}: "
+                    f"{', '.join(skipped_tracked)}"
+                )
+            if exclude_git and (names or rules):
+                skipped_set = set(skipped_tracked)
+                tracked_proc = common.safe_git(target_dir, "ls-files", "-z", check=False)
+                if tracked_proc.returncode == 0:
+                    skipped_set.update(p for p in tracked_proc.stdout.split("\0") if p)
+                host_files = [
+                    f for f in restore.clone_host_files(source, user, target_dir)
+                    if f not in skipped_set
+                ]
                 _exclude_git_paths(target_dir, host_files)
-            return names
+            return names, skipped_tracked
 
         entries = prep.get("entries") or []
         projected_names: list[str] = []
+        cwd_skipped_tracked: list[str] = []
         if prep.get("plain"):
             proj_root = c.get_project_root()
             if proj_root is not None:
                 servers, _pol, _borrowed = _load_repo_connectors(proj_root)
                 if servers:
-                    projected_names = _project_one(prep["cwd"], servers, None, exclude_git=False)
+                    projected_names, cwd_skipped_tracked = _project_one(
+                        prep["cwd"], servers, None, exclude_git=False)
         elif len(entries) == 1:
             entry = entries[0]
             servers, policy, borrowed = _load_repo_connectors(Path(entry["repo"]))
             effective_policy = None if borrowed else policy
             if servers or (effective_policy is not None and _has_policy_rules(effective_policy)):
-                projected_names = _project_one(Path(entry["clone"]), servers, effective_policy, exclude_git=True)
+                projected_names, cwd_skipped_tracked = _project_one(
+                    Path(entry["clone"]), servers, effective_policy, exclude_git=True)
         else:
             merged_servers: dict[str, Any] = {}
             for entry in entries:
@@ -2223,10 +2399,16 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                 if proj_root is not None:
                     merged_servers, _pol, _borrowed = _load_repo_connectors(proj_root)
             if merged_servers:
-                projected_names = _project_one(prep["cwd"], merged_servers, None, exclude_git=False)
+                projected_names, cwd_skipped_tracked = _project_one(
+                    prep["cwd"], merged_servers, None, exclude_git=False)
 
-        if projected_names:
-            mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names)
+        tracked_in_cwd: set[str] = set()
+        if (prep["cwd"] / ".git").exists():
+            tracked_proc = common.safe_git(prep["cwd"], "ls-files", "-z", check=False)
+            if tracked_proc.returncode == 0:
+                tracked_in_cwd = {p for p in tracked_proc.stdout.split("\0") if p}
+        if projected_names and ".mcp.json" not in cwd_skipped_tracked and ".mcp.json" not in tracked_in_cwd:
+            mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names, cwd_skipped_tracked)
             if mcp_cfg:
                 prep["mcp_config"] = mcp_cfg
     except Exception as exc:  # noqa: BLE001 - connector projection never breaks a run
@@ -2383,22 +2565,25 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     """
     ap = _ap(sa)
     item = ap["item"]
-    if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
-        raise AutopilotError("the item is no longer ready and auto-start", "item_not_ready")
+    already_linked = bool(ap.get("already_linked"))
+    if not already_linked:
+        if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
+            raise AutopilotError("the item is no longer ready and auto-start", "item_not_ready")
     key = _slug(str(item.get("alias") or item["id"]))
     prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
-    if c.intake_start is None:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("no work-item start hook", "intake_start_failed")
-    _log(c.sr, "t2_exception", what="work-item start", item=item["id"], run_id=row["run_id"],
-         note="transitions and pushes the shared work_item record")
-    try:
-        c.intake_start(item["id"], key)
-    except Exception as exc:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError(f"work-item start failed: {type(exc).__name__}", "intake_start_failed") from exc
-    c.out["t2_exceptions"].append({"what": "work-item start", "item": item["id"]})
+    if not already_linked:
+        if c.intake_start is None:
+            shutil.rmtree(path, ignore_errors=True)
+            raise AutopilotError("no work-item start hook", "intake_start_failed")
+        _log(c.sr, "t2_exception", what="work-item start", item=item["id"], run_id=row["run_id"],
+             note="transitions and pushes the shared work_item record")
+        try:
+            c.intake_start(item["id"], key)
+        except Exception as exc:
+            shutil.rmtree(path, ignore_errors=True)
+            raise AutopilotError(f"work-item start failed: {type(exc).__name__}", "intake_start_failed") from exc
+        c.out["t2_exceptions"].append({"what": "work-item start", "item": item["id"]})
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     if not prep["plain"]:
         for entry in entries:
@@ -2529,10 +2714,12 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
         open_wi = ctx_data.get("open_work_items") or ctx_data.get("open_intake") or []
         parents = ctx_data.get("recent_work_items") or ctx_data.get("recent_iterations") or []
         if open_wi:
-            ctx_lines.append("Open work items (for duplicate/attach/link checks):")
-            for r in open_wi[:30]:
+            ctx_lines.append("Open and active work items (for duplicate/attach/link checks):")
+            for r in open_wi[:50]:
                 ref = r.get("number") or r.get("alias") or r.get("id")
-                ctx_lines.append(f"- {ref} [{r.get('status')}/{_item_type(r) or '?'}]: {r.get('title')}")
+                links = r.get("links") or []
+                links_desc = f" links={', '.join(links[:3])}" if links else ""
+                ctx_lines.append(f"- {ref} [{r.get('status')}/{_item_type(r) or '?'}]: {r.get('title')}{links_desc}")
         if parents:
             ctx_lines.append("Active/recent parent work items:")
             for it in parents[:20]:
@@ -2585,10 +2772,53 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
     c.out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
+def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
+    """Check quota pool eligibility before cloning a new workspace when balancing is enabled."""
+    if not c.sched_cfg or sa.get("cwd") or (sa.get("pinned_pool") and sa.get("pool")):
+        return True
+    item_meta = ap.get("item")
+    repro_meta = ap.get("repro")
+    prep_meta = ap.get("prep")
+    if isinstance(item_meta, dict):
+        meta = item_meta
+        ktt = c.sched_cfg.get("kind_task_type") or {}
+        item_kind = _item_type(meta)
+        sa_kind = sa.get("type") or sa.get("kind")
+        if item_kind in ktt:
+            task_type = ktt[item_kind]
+        elif sa_kind in ktt:
+            task_type = ktt[sa_kind]
+        else:
+            task_type = sa.get("task_type") or "implement"
+    elif isinstance(repro_meta, dict):
+        meta = repro_meta
+        task_type = "repro"
+    elif isinstance(prep_meta, dict):
+        meta = prep_meta
+        task_type = "research"
+    else:
+        return True
+    import quota_runs
+    try:
+        if not quota_runs._balancing_on(c.sched_cfg):
+            return True
+        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, now=c.now, impl_host=sa.get("impl_host"))
+    except Exception:  # noqa: BLE001 - unexpected quota probe/config error fails open
+        return True
+    if pick.get("pool") is None:
+        if not (pick.get("rejected") or []):
+            return True
+        c.out["skipped"].append({"item": meta.get("id"), "reason": "no_eligible_pool"})
+        return False
+    return True
+
+
 def _launch_row(c: _Ctx, row: dict) -> str:
     """Claim a queued row under its slot and start or resume it detached.
 
-    Returns "started", "no_slot", "dep_blocked", "deps_pending", "dropped" or "manual".
+    Returns "started", "no_slot" (the row stays queued), "no_quota" (pre-clone quota check found
+    no eligible pool), "dep_blocked", "deps_pending", "dropped" (a new item row that could not be
+    started: its row is deleted, nothing external is left behind) or "manual".
     """
     dep_st = c.store.dep_status(row["run_id"])
     if not dep_st["satisfied"]:
@@ -2633,6 +2863,8 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
+    if not resume and not _precheck_quota_eligible(c, sa, ap):
+        return "no_quota"
     if sa.get("write_access") and row.get("kind") in ("background", "scheduled"):
         sa.setdefault("dev_run", True)  # a never-started resume must build the same development request
         sa.setdefault("sandbox", bool((c.cfg or {}).get("sandbox", False)))
@@ -2685,6 +2917,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             return "fetch_failed"
         if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
                                          "intake_start_failed", "fetch_failed"):
+            if ap.get("already_linked"):
+                _fail_row(c, row, exc.code)
+                return "manual"
             c.store.delete_run(row["run_id"], ("running",))
             c.out["skipped"].append({"item": ap["item"]["id"], "reason": exc.code})
             _prepare_failed(c, row, ap["item"]["id"], exc.code)
@@ -2928,15 +3163,24 @@ def _new_background(c: _Ctx) -> None:
             return
         tried.add(picked["id"])
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+        item_meta = {
+            k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
+                                       "branch", "requirement_branches", "answers")
+            if picked.get(k) is not None
+        }
+        if "type" not in item_meta and _item_type(picked):
+            item_meta["type"] = _item_type(picked)
         c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
-                           task_type="implement", start_args={"autopilot": {"item": {
-                               k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                                          "branch", "requirement_branches", "answers")
-                               if picked.get(k) is not None}}})
+                           task_type="implement", start_args={"autopilot": {"item": item_meta}})
         result = _launch_row(c, c.store.get_run(run_id))
         if result == "no_slot":  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)
             return
+        if result == "no_quota":
+            c.store.delete_run(run_id)
+            if c.intake_only:
+                return
+            continue
         if c.intake_only:  # one explicitly named item: exactly one attempt
             return
 
@@ -3017,13 +3261,13 @@ def _new_repro(c: _Ctx) -> None:
                                                           "branch", "requirement_branches", "basis")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed"):  # nothing happened: not an attempt
+        if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
             c.store.delete_run(run_id)
             del attempts[picked["id"]]
             if earlier is not None:
                 attempts[picked["id"]] = earlier
             _write_private(_attempts_path(c.sr), json.dumps(attempts))
-            if result == "no_slot":
+            if result in ("no_slot", "no_quota"):
                 return  # the other repositories' work goes on after a failing fetch
 
 
@@ -3120,14 +3364,14 @@ def _new_prep(c: _Ctx) -> None:
             task_type="research", start_args={"autopilot": {"prep": prep_meta}},
         )
         result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed"):
+        if result in ("no_slot", "fetch_failed", "no_quota"):
             c.store.delete_run(run_id)
             if earlier is not None:
                 attempts[picked["id"]] = earlier
             else:
                 attempts.pop(picked["id"], None)
             _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
-            if result == "no_slot":
+            if result in ("no_slot", "no_quota"):
                 return
 
 
@@ -3325,9 +3569,73 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
     return f"research/work-items/{safe_ref}/prep.md"
 
 
+def _dedup_notice(items: _Items, deduped: list[dict]) -> dict | None:
+    """Open one concise non-blocking notice summarizing auto-deduped intake items."""
+    if not deduped:
+        return None
+    if len(deduped) == 1:
+        r = deduped[0]
+        title = f"Auto-deduped {r.get('ref') or r.get('id')} -> {r.get('target_ref') or r.get('target')}"
+    else:
+        title = f"Auto-deduped {len(deduped)} duplicate intake item(s)"
+    lines = [
+        f"- {r.get('ref') or r.get('id')} -> {r.get('target_ref') or r.get('target')} "
+        f"({r.get('match_type') or 'dedup'}): {r.get('reason') or 'duplicate'}"
+        for r in deduped
+    ]
+    return items.open(
+        hitl_type="triage_decision",
+        title=title,
+        body="\n".join(lines),
+        origin={"kind": "notice", "source": "autopilot:dedup"},
+    )
+
+
+def _auto_dedup(sr: Path, items: _Items, out: dict,
+                intake_auto_dedup: Callable[..., Any] | None) -> None:
+    """Run structural cross-ref duplicate detection before starting repro/prep/work runs."""
+    if intake_auto_dedup is None:
+        return
+    try:
+        deduped = intake_auto_dedup() or []
+    except Exception as exc:  # noqa: BLE001 - auto-dedup failure never blocks the tick
+        out["warnings"].append(f"intake auto-dedup failed: {type(exc).__name__}: {exc}")
+        _log(sr, "auto_dedup_failed", error=f"{type(exc).__name__}: {exc}")
+        return
+    if deduped:
+        out["auto_deduped"].extend(deduped)
+        _dedup_notice(items, deduped)
+
+
+def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_worktree: bool = True) -> dict:
+    """Open a concise non-blocking notice when a clean `nothing_to_do` run is auto-cleaned."""
+    ref = items.ref(row)
+    parts = []
+    if outcome.get("summary"):
+        parts.append(str(outcome["summary"]).strip())
+    if outcome.get("evidence"):
+        parts.append(f"Evidence: {str(outcome['evidence']).strip()}")
+    tail = (
+        "clean worktree was removed automatically."
+        if removed_worktree
+        else "no unsaved work remained."
+    )
+    parts.append(
+        f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); {tail}"
+    )
+    return items.open(
+        hitl_type="triage_decision",
+        title=f"Run {ref} finished: nothing to do (cleaned)",
+        body="\n\n".join(parts),
+        origin={"kind": "notice", "source": "autopilot:nothing_to_do", "run_id": row["run_id"]},
+    )
+
+
 def _prep_finished(sr: Path, row: dict, status: str,
                    intake_prep_record: Callable[[str, dict], Any] | None, out: dict,
-                   resolve_repo: Callable[[str], Path | None] | None = None) -> None:
+                   resolve_repo: Callable[[str], Path | None] | None = None,
+                   items: _Items | None = None,
+                   intake_auto_dedup: Callable[..., Any] | None = None) -> None:
     """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`."""
     sa = _sa(row)
     ap = _ap(sa)
@@ -3357,6 +3665,27 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     _write_prep_detail(sr, safe_ref, raw, item, prep_data)
                     intake_prep_record(item["id"], prep_data)
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
+                    if intake_auto_dedup is not None:
+                        try:
+                            digest = prep_data.get("digest") or {}
+                            target_ref = digest.get("duplicate_of") or digest.get("attach_to")
+                            if (prep_data.get("confidence") == "high"
+                                    and digest.get("decision") == "duplicate"
+                                    and target_ref):
+                                deduped = intake_auto_dedup(
+                                    item_id=item["id"],
+                                    target=target_ref,
+                                    attach_to=digest.get("attach_to"),
+                                    reason=digest.get("reason") or "High-confidence duplicate detected during prep",
+                                ) or []
+                                if deduped:
+                                    out["auto_deduped"].extend(deduped)
+                                    if items is not None:
+                                        _dedup_notice(items, deduped)
+                        except Exception as exc:  # noqa: BLE001 - auto-dedup failure never fails prep recording
+                            out["warnings"].append(
+                                f"{row['run_id']}: auto-dedup for {ref} failed: {type(exc).__name__}: {exc}"
+                            )
                 except Exception as exc:  # noqa: BLE001
                     out["warnings"].append(f"{row['run_id']}: recording prep for {ref} failed: "
                                            f"{type(exc).__name__}: {exc}")
@@ -3653,7 +3982,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               sched_cfg: dict | None = None, now: dt.datetime | None = None,
               on_completed: Callable[[str, str, dict], Any] | None = None,
               intake_prep_record: Callable[[str, dict], Any] | None = None,
-              resolve_repo: Callable[[str], Path | None] | None = None) -> None:
+              resolve_repo: Callable[[str], Path | None] | None = None,
+              intake_auto_dedup: Callable[..., Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -3683,7 +4013,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("prep_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo)
+                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo,
+                               items=items, intake_auto_dedup=intake_auto_dedup)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
                 if not store.transition(row["run_id"], [status], "done", start_args=sa,
@@ -3749,6 +4080,43 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     changed = _changed_entries(row, ap) if not code else None
                     if not code and not changed:
                         code = "head_unreadable"
+                    if code == "nothing_to_do" and ap.get("custody") not in ("releasing", "released"):
+                        report = _work_report(row, ap)
+                        if report is not None and report["commits"] == 0 and report["files"] == 0:
+                            had_dir = bool(_inside(sr, row.get("worktree")) and Path(row["worktree"]).exists())
+                            removed = _remove_clone(sr, row, ap, out, lambda: None) if had_dir else True
+                            if removed:
+                                if store.transition(row["run_id"], ["ready"], "done",
+                                                    error_code="nothing_to_do", error_detail="nothing_to_do",
+                                                    exclude_custody=("releasing", "released")):
+                                    ap["cleaned"] = True
+                                    out["cleaned"].append(row["run_id"])
+                                    final = "done"
+                                    opened.append(_nothing_to_do_notice(
+                                        items, row, ap["outcome"], removed_worktree=had_dir,
+                                    )["id"])
+                                    if on_completed is not None:
+                                        cb_repo = (
+                                            entries[0].get("name") or entries[0].get("repo")
+                                            if len(entries) == 1
+                                            else (", ".join(e.get("name") or str(e.get("repo") or "") for e in entries)
+                                                  if entries else ap.get("repo"))
+                                        )
+                                        cb_base = entries[0].get("base") if entries else ap.get("base")
+                                        try:
+                                            on_completed(ap["item"]["id"], "work_item.accepted", {
+                                                "run_id": row["run_id"],
+                                                "repo": cb_repo,
+                                                "base": cb_base,
+                                                "summary": (ap.get("outcome") or {}).get("summary"),
+                                                "evidence": (ap.get("outcome") or {}).get("evidence"),
+                                                "nothing_to_do": True,
+                                                "verified": False,
+                                            })
+                                        except Exception as exc:  # noqa: BLE001 - a callback issue never blocks completion
+                                            _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                                                 callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
+                                    code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
                                                 exclude_custody=("releasing", "released")):
@@ -3756,7 +4124,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
-                    else:  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
+                    elif final != "done":  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
                         ap["phase"] = "review"
                         if len(changed) == 1:
                             target = changed[0]
@@ -3816,7 +4184,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
+                                         callback_event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
                         elif accepted is not None and accepted.get("ok"):
                             ap["accepted"] = "agent"
                             out["accepted"].append({
@@ -3844,7 +4212,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
+                                         callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
                         else:
                             opened.append(items.h4(
                                 row, target["repo"], target["base"], applied, folder, accepted,
@@ -4054,7 +4422,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          project_root: Path | str | Callable[[], Path | str | None] | None = None,
          intake_prep_pending: Callable[[], list[dict]] | None = None,
          intake_prep_record: Callable[[str, dict], Any] | None = None,
-         repo_branches: Callable[[str, dict | None], list[str]] | None = None) -> dict:
+         repo_branches: Callable[[str, dict | None], list[str]] | None = None,
+         intake_auto_dedup: Callable[..., Any] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -4070,7 +4439,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
-                     intake_prep_pending, intake_prep_record, repo_branches)
+                     intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -4283,11 +4652,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
           intake_collect=None, project_root=None,
-          intake_prep_pending=None, intake_prep_record=None, repo_branches=None) -> dict:
+          intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
+          intake_auto_dedup=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "applied": [], "accepted": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -4337,6 +4707,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
+            _phase(out, sr, "auto_dedup", _auto_dedup, sr, items, out, intake_auto_dedup)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
@@ -4368,7 +4739,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
@@ -4524,13 +4895,29 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
             "note": note}
 
 
-def retry(state_root: Path | str, run_id: str) -> dict:
+def _worktree_is_gone_or_clean(row: dict, ap: dict) -> bool:
+    """True when the run's old worktree directory is missing or holds zero unsaved commits/files."""
+    wt = row.get("worktree")
+    if not wt or not Path(wt).exists():
+        return True
+    if _is_plain_workspace(row, ap):
+        try:
+            entries = [p.name for p in Path(wt).iterdir() if p.name != run_outcome.RESULT_FILE]
+        except OSError:
+            return False
+        return not entries
+    report = _work_report(row, ap)
+    return bool(report is not None and report["commits"] == 0 and report["files"] == 0)
+
+
+def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = None) -> dict:
     """Re-queue a failed, manual or interrupted run; the tick resumes it (admission and slots apply).
 
     A run that never started its session is started again. Quota `attempts` are untouched; a run the
     crash-resume cap sent to manual (`resume_attempts`) gets that crash budget back, since a person
     asked for another go. Queued messages go along in the resume prompt. A run whose process is
-    live or unverifiable is refused (one writer per session).
+    live or unverifiable is refused (one writer per session). If `intake_item` updated `repos` or `branch` and
+    the old worktree is gone or clean, the run refreshes from the intake item and prepares a new workspace.
     """
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
@@ -4550,9 +4937,51 @@ def retry(state_root: Path | str, run_id: str) -> dict:
         ref = ap["repro"].get("alias") or ap["repro"]["id"]
         raise AutopilotError(f"{run_id} was the repro attempt of {ref}, whose result is already recorded; allow "
                              f"another with `work-item edit {ref} --review --note … --by <who>`", "invalid")
+    refreshed = False
+    extra_fields: dict[str, Any] = {}
+    if isinstance(ap.get("item"), dict) and isinstance(intake_item, dict):
+        old_item = ap["item"]
+        old_repos = list(old_item.get("repos") or [])
+        new_repos = list(intake_item.get("repos") or [])
+        old_branch = old_item.get("branch")
+        new_branch = intake_item.get("branch")
+        if new_repos != old_repos or new_branch != old_branch:
+            if not _worktree_is_gone_or_clean(row, ap):
+                raise AutopilotError(
+                    f"{run_id} has unsaved work or an unreadable directory at {row.get('worktree')}; "
+                    "save and remove it before retrying with updated repos/branch",
+                    "invalid",
+                )
+            if _inside(sr, row.get("worktree")) and Path(row["worktree"]).exists():
+                shutil.rmtree(row["worktree"], ignore_errors=True)
+                if Path(row["worktree"]).exists():
+                    raise AutopilotError(f"{run_id} could not remove clean worktree {row['worktree']}", "invalid")
+            old_item["repos"] = new_repos
+            if new_branch:
+                old_item["branch"] = new_branch
+            else:
+                old_item.pop("branch", None)
+            if "summary" in intake_item:
+                if intake_item.get("summary") is not None:
+                    old_item["summary"] = intake_item["summary"]
+                else:
+                    old_item.pop("summary", None)
+            if intake_item.get("requirement_branches"):
+                old_item["requirement_branches"] = list(intake_item["requirement_branches"])
+            else:
+                old_item.pop("requirement_branches", None)
+            if intake_item.get("answers") is not None:
+                old_item["answers"] = intake_item["answers"]
+            for key in ("cwd", "plain_directory", "directory_id", "session_id"):
+                sa.pop(key, None)
+            for key in ("resume", "repo", "repos", "clone", "base", "cleaned"):
+                ap.pop(key, None)
+            ap["already_linked"] = intake_item.get("status") in ("in_progress", "verifying", "linked")
+            extra_fields = {"worktree": None, "branch": None, "session_id": None}
+            refreshed = True
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
-    if row.get("session_id") or sa.get("session_id"):
+    if not refreshed and (row.get("session_id") or sa.get("session_id")):
         answered = _take_answer(sr, row)  # an answer no tick has picked up yet goes along
         msgs = _queued_messages(sr, run_id)
         if answered:
@@ -4567,10 +4996,11 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa,
-                            exclude_custody=("abandoned", "releasing", "released")):
+                            exclude_custody=("abandoned", "releasing", "released"), **extra_fields):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
     wake.drop(sr, f"retry-{run_id}")
-    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap}
+    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap,
+            **({"refreshed": True} if refreshed else {})}
 
 
 def _identity(pid: Any, started_at: Any) -> str:

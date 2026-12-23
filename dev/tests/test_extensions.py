@@ -603,6 +603,399 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         self.assertTrue((self.home / ".loome/user/rules/from-other.md").is_file())
         self.assertIn("From another machine.", self.session_context(self.outside))
 
+    def _installed_ext(self, *args, **kwargs):
+        return self.loome("ext", *args, script=self.home / ".loome/install/loome.py", **kwargs)
+
+    def _last_subject(self, repo: Path) -> str:
+        return sh(repo, "git", "log", "-1", "--format=%s", env=self.env).stdout.strip()
+
+    def test_ext_update_in_place_validates_restores_commits_and_pushes(self):
+        """[IT-1ec315fe] In-place ext update validates, restores, commits, and pushes edits."""
+        self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        # Unrelated dirty file in env repo must stay uncommitted.
+        (self.person / "README.md").write_text("# unrelated wip\n")
+        # Edit the skill in place inside person, add an extra file, and update metadata.
+        skill_dir = self.person / "skills/bob-notes"
+        (skill_dir / "SKILL.md").write_text("---\nname: bob-notes\ndescription: v2\n---\nupdated body\n")
+        (skill_dir / "notes.md").write_text("extra\n")
+
+        p = self.ok(self.ext("update", "bob-notes", "--description", "v2", "-m", "custom: update bob-notes"))
+        self.assertIn("pushed", p.stdout)
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+        self.assertEqual(self._last_subject(self.person), "custom: update bob-notes")
+        self.assertEqual(self._commit_files(self.person),
+                         {"extensions.json", "skills/bob-notes/SKILL.md", "skills/bob-notes/notes.md"})
+        self.assertEqual((self.home / ".loome/user/skills/bob-notes/notes.md").read_text(), "extra\n")
+        self.assertIn("updated body", (self.home / ".loome/user/skills/bob-notes/SKILL.md").read_text())
+        self.assertIn(" M README.md", sh(self.person, "git", "status", "--porcelain", env=self.env).stdout)
+
+        # Already-committed ahead commit: ext update restores and pushes it to remote.
+        (skill_dir / "SKILL.md").write_text("---\nname: bob-notes\ndescription: v2\n---\ncommitted body\n")
+        sh(self.person, "git", "add", "skills/bob-notes/SKILL.md", env=self.env)
+        sh(self.person, "git", "commit", "-qm", "manual skill edit", env=self.env)
+        ahead_sha = self._head(self.person)
+        self.assertNotEqual(ahead_sha, self._head(self.remote, "main"))
+        p2 = self.ok(self.ext("update", "bob-notes"))
+        self.assertIn("pushed", p2.stdout)
+        self.assertEqual(self._head(self.remote, "main"), ahead_sha)
+        self.assertIn("committed body", (self.home / ".loome/user/skills/bob-notes/SKILL.md").read_text())
+
+    def test_ext_update_in_place_refuses_bad_edits_hand_edits_and_busy_repo(self):
+        self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        before = self._head(self.remote, "main")
+        skill_dir = self.person / "skills/bob-notes"
+
+        # Invalid frontmatter name is refused without committing/pushing.
+        (skill_dir / "SKILL.md").write_text("---\nname: wrong-name\ndescription: bad\n---\n")
+        bad_fm = self.ext("update", "bob-notes")
+        self.assertEqual(bad_fm.returncode, 2)
+        self.assertIn("frontmatter name must be 'bob-notes'", bad_fm.stderr)
+        self.assertEqual(self._head(self.remote, "main"), before)
+
+        # Symlink inside skill dir is refused.
+        (skill_dir / "SKILL.md").write_text("---\nname: bob-notes\ndescription: ok\n---\n")
+        (skill_dir / "link").symlink_to(skill_dir / "SKILL.md")
+        bad_sym = self.ext("update", "bob-notes")
+        self.assertEqual(bad_sym.returncode, 2)
+        self.assertIn("symlink", bad_sym.stderr)
+        (skill_dir / "link").unlink()
+        self.assertEqual(self._head(self.remote, "main"), before)
+
+        # Hand-edits in ~/.loome/user/ still block in-place update.
+        hand = self.home / ".loome/user/skills/bob-notes/hand.md"
+        hand.write_text("hand edit\n")
+        bad_hand = self.ext("update", "bob-notes")
+        self.assertEqual(bad_hand.returncode, 2)
+        self.assertIn("changed after the last restore", bad_hand.stderr)
+        hand.unlink()
+
+        # Busy git repo (MERGE_HEAD) blocks in-place update.
+        git_dir = Path(sh(self.person, "git", "rev-parse", "--git-dir", env=self.env).stdout.strip())
+        if not git_dir.is_absolute():
+            git_dir = self.person / git_dir
+        (git_dir / "MERGE_HEAD").write_text(before + "\n")
+        try:
+            bad_busy = self.ext("update", "bob-notes")
+            self.assertEqual(bad_busy.returncode, 2)
+            self.assertIn("pending Git operation", bad_busy.stderr)
+        finally:
+            (git_dir / "MERGE_HEAD").unlink(missing_ok=True)
+
+    def test_ext_update_replacement_modes_and_validation_guards(self):
+        self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        rule_v1 = self.src / "bob-hi.md"
+        rule_v1.write_text("- v1 rule\n")
+        self.ok(self.ext("add", "rule", "bob-hi", "--from", str(rule_v1)))
+        hook_v1 = self.src / "guard_v1.py"
+        hook_v1.write_text(HOOK)
+        self.ok(self.ext("add", "hook", "bob-guard", "--from", str(hook_v1), "--event", "pre_tool_use"))
+        self.ok(self.ext("add", "connector", "bob-mcp", "--server", json.dumps({"command": "v1-mcp"})))
+
+        # Reject invalid replacement inputs without clobbering existing files.
+        bad_skill = self.tmp / "bad-skill"
+        bad_skill.mkdir()
+        (bad_skill / "SKILL.md").write_text("---\nname: other\n---\n")
+        self.assertEqual(self.ext("update", "bob-notes", "--from", str(bad_skill)).returncode, 2)
+        self.assertIn("name: bob-notes", (self.person / "skills/bob-notes/SKILL.md").read_text())
+
+        bad_conn = self.ext("update", "bob-mcp", "--server", json.dumps(
+            {"command": "v2", "env": {"API_TOKEN": {"value": "leak"}}}))
+        self.assertEqual(bad_conn.returncode, 2)
+        self.assertEqual(json.loads((self.person / "connectors.json").read_text())["servers"]["bob-mcp"],
+                         {"command": "v1-mcp"})
+
+        # Overlapping dirty edit blocks replacement update before touching files.
+        (self.person / "rules/bob-hi.md").write_text("- dirty wip\n")
+        rule_v2 = self.src / "bob-hi-v2.md"
+        rule_v2.write_text("- v2 rule\n")
+        dirty_repl = self.ext("update", "bob-hi", "--from", str(rule_v2))
+        self.assertEqual(dirty_repl.returncode, 2)
+        self.assertIn("overlapping edits", dirty_repl.stderr)
+        self.assertEqual((self.person / "rules/bob-hi.md").read_text(), "- dirty wip\n")
+        # In-place update commits the dirty edit cleanly.
+        self.ok(self.ext("update", "bob-hi"))
+        self.assertIn("- dirty wip", self.session_context(self.outside))
+
+        # Valid replacements succeed and push.
+        skill_v2 = self.tmp / "bob-notes-v2"
+        skill_v2.mkdir()
+        (skill_v2 / "SKILL.md").write_text("---\nname: bob-notes\ndescription: repl\n---\nreplaced\n")
+        self.ok(self.ext("update", "bob-notes", "--from", str(skill_v2), "--hosts", "codex"))
+        self.assertIn("replaced", (self.home / ".loome/user/skills/bob-notes/SKILL.md").read_text())
+        self.assertNotIn("bob-notes", self.links()[0])
+        self.assertIn("bob-notes", self.links()[1])
+
+        hook_v2 = self.src / "guard_v2.py"
+        hook_v2.write_text(HOOK)
+        self.ok(self.ext("update", "bob-guard", "--from", str(hook_v2), "--timeout", "5"))
+        self.assertFalse((self.person / "hooks/bob-guard/guard_v1.py").exists())
+        self.assertTrue((self.person / "hooks/bob-guard/guard_v2.py").is_file())
+
+        self.ok(self.ext("update", "bob-mcp", "--server", json.dumps({"command": "v2-mcp"})))
+        self.assertEqual(json.loads((self.home / ".claude.json").read_text())["mcpServers"]["bob-mcp"]["args"][-1],
+                         "v2-mcp")
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # Mismatched flags or unknown extension name are refused cleanly.
+        self.assertEqual(self.ext("update", "missing-ext").returncode, 2)
+        self.assertEqual(self.ext("update", "bob-notes", "--server", "{}").returncode, 2)
+        self.assertEqual(self.ext("update", "bob-mcp", "--from", str(rule_v2)).returncode, 2)
+
+    def test_installed_copy_runs_mutating_ext_commands(self):
+        """[IT-1ec315fe] Mutating ext commands run directly from ~/.loome/install/loome.py."""
+        # All mutating ext commands work directly from ~/.loome/install/loome.py without <src>.
+        p_add = self.ok(self._installed_ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes")),
+                                            "-m", "installed add"))
+        self.assertIn("pushed", p_add.stdout)
+        self.assertEqual(self._last_subject(self.person), "installed add")
+        self.assertIn("bob-notes", self.links()[0])
+
+        (self.person / "skills/bob-notes/SKILL.md").write_text("---\nname: bob-notes\ndescription: u\n---\nv2\n")
+        self.ok(self._installed_ext("update", "bob-notes"))
+        self.assertIn("v2", (self.home / ".loome/user/skills/bob-notes/SKILL.md").read_text())
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        self.ok(self._installed_ext("disable", "bob-notes"))
+        self.assertNotIn("bob-notes", self.links()[0])
+
+        self.ok(self._installed_ext("enable", "bob-notes"))
+        self.assertIn("bob-notes", self.links()[0])
+
+        self.ok(self._installed_ext("remove", "bob-notes"))
+        self.assertNotIn("bob-notes", self.links()[0])
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # Connector with missing secret returns exit 3 from installed copy too, after committing & pushing.
+        srv = {"command": "npx", "args": ["bob-mcp"], "env": {"BOB_TOKEN": {"secret": "BOB_TOKEN"}}}
+        p_conn = self._installed_ext("add", "connector", "bob-mcp", "--server", json.dumps(srv))
+        self.assertEqual(p_conn.returncode, 3, p_conn.stdout + p_conn.stderr)
+        self.assertIn("MISSING secret BOB_TOKEN", p_conn.stdout)
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+    def test_installed_copy_conflict_blocks_without_push_and_external_update(self):
+        # Host pointer conflict when running from installed copy rolls back ~/.loome/user and does not push.
+        blocker = self.home / ".agents/skills/clash-skill"
+        blocker.mkdir(parents=True)
+        (blocker / "keep").write_text("user")
+        before = self._head(self.remote, "main")
+        clash_src = self.skill_src("clash-skill")
+        p_conflict = self._installed_ext("add", "skill", "clash-skill", "--from", str(clash_src))
+        self.assertEqual(p_conflict.returncode, 1, p_conflict.stdout + p_conflict.stderr)
+        self.assertIn("CONFLICT", p_conflict.stdout)
+        self.assertEqual(self._head(self.remote, "main"), before)
+        self.assertFalse((self.home / ".loome/user/skills/clash-skill").exists())
+
+        # Removing the blocker lets retrying ext add succeed cleanly (since person was rolled back).
+        (blocker / "keep").unlink()
+        blocker.rmdir()
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.ok(self._installed_ext("add", "skill", "clash-skill", "--from", str(clash_src)))
+        self.assertIn("clash-skill", self.links()[1])
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # External update (--ref, --path, --of) updates manifest, commits, and pushes.
+        upstream = self.git_init(self.tmp / "ext-up")
+        (upstream / "v1").mkdir()
+        (upstream / "v1/SKILL.md").write_text("---\nname: team-ext\ndescription: v1\n---\n")
+        sh(upstream, "git", "add", ".", env=self.env)
+        sh(upstream, "git", "commit", "-qm", "v1", env=self.env)
+        ref1 = self._head(upstream)
+        (upstream / "v2.md").write_text("- team rule v2\n")
+        sh(upstream, "git", "add", ".", env=self.env)
+        sh(upstream, "git", "commit", "-qm", "v2", env=self.env)
+        ref2 = self._head(upstream)
+
+        self.ok(self._installed_ext("add", "external", "team-ext", "--git", str(upstream),
+                                    "--ref", ref1, "--path", "v1"))
+        self.ok(self._installed_ext("update", "team-ext", "--ref", ref2, "--path", "v2.md", "--of", "rule"))
+        manifest = json.loads((self.person / "extensions.json").read_text())["extensions"]["team-ext"]
+        self.assertEqual(manifest["source"]["ref"], ref2)
+        self.assertEqual(manifest["source"]["path"], "v2.md")
+        self.assertEqual(manifest["of"], "rule")
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+    def test_in_place_update_refuses_unrelated_shared_manifest_or_connector_edits(self):
+        self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
+        self.ok(self.ext("add", "skill", "other-skill", "--from", str(self.skill_src("other-skill"))))
+        self.ok(self.ext("add", "connector", "bob-mcp", "--server", json.dumps({"command": "v1"})))
+        self.ok(self.ext("add", "connector", "other-mcp", "--server", json.dumps({"command": "other1"})))
+        before = self._head(self.remote, "main")
+
+        # Unrelated edit to another extension in extensions.json (both unstaged and partially staged).
+        manifest_path = self.person / "extensions.json"
+        mdata = json.loads(manifest_path.read_text())
+        mdata["extensions"]["other-skill"]["description"] = "draft"
+        manifest_path.write_text(json.dumps(mdata, indent=2) + "\n")
+        sh(self.person, "git", "add", "extensions.json", env=self.env)
+        p1 = self.ext("update", "bob-notes")
+        self.assertEqual(p1.returncode, 2)
+        self.assertIn("outside 'bob-notes'", p1.stderr)
+        self.assertEqual(self._head(self.remote, "main"), before)
+
+        # Unstaged edit to bob-notes's OWN manifest entry IS allowed and committed cleanly once other-skill is reset.
+        sh(self.person, "git", "checkout", "HEAD", "--", "extensions.json", env=self.env)
+        mdata = json.loads(manifest_path.read_text())
+        mdata["extensions"]["bob-notes"]["description"] = "edited own entry"
+        manifest_path.write_text(json.dumps(mdata, indent=2) + "\n")
+        self.ok(self.ext("update", "bob-notes"))
+        self.assertNotEqual(self._head(self.remote, "main"), before)
+        before = self._head(self.remote, "main")
+
+        # Unrelated edit to another server in connectors.json blocks in-place connector update.
+        conn_path = self.person / "connectors.json"
+        cdata = json.loads(conn_path.read_text())
+        cdata["servers"]["other-mcp"]["command"] = "dirty-other"
+        conn_path.write_text(json.dumps(cdata, indent=2) + "\n")
+        p2 = self.ext("update", "bob-mcp")
+        self.assertEqual(p2.returncode, 2)
+        self.assertIn("outside 'bob-mcp'", p2.stderr)
+        self.assertEqual(self._head(self.remote, "main"), before)
+
+        # Reset other-mcp and edit bob-mcp's own entry in-place: commits and pushes cleanly.
+        sh(self.person, "git", "checkout", "HEAD", "--", "connectors.json", env=self.env)
+        cdata = json.loads(conn_path.read_text())
+        cdata["servers"]["bob-mcp"]["command"] = "v2-in-place"
+        conn_path.write_text(json.dumps(cdata, indent=2) + "\n")
+        self.ok(self.ext("update", "bob-mcp"))
+        self.assertEqual(json.loads((self.home / ".claude.json").read_text())["mcpServers"]["bob-mcp"]["args"][-1],
+                         "v2-in-place")
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+    def test_installed_copy_pre_mutation_guards_and_metadata_edge_cases(self):
+        self.ok(self._installed_ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes")),
+                                    "--description", "d1", "--hosts", "codex"))
+        rule = self.src / "bob-hi.md"
+        rule.write_text("- hi\n")
+        self.ok(self._installed_ext("add", "rule", "bob-hi", "--from", str(rule)))
+        script = self.src / "guard.py"
+        script.write_text(HOOK)
+        self.ok(self._installed_ext("add", "hook", "bob-guard", "--from", str(script),
+                                    "--event", "pre_tool_use", "--matcher", "Bash", "--timeout", "5"))
+
+        # Deleting a landed file in ~/.loome/user/ stops installed-copy ext update BEFORE mutating person.
+        (self.home / ".loome/user/rules/bob-hi.md").unlink()
+        (self.person / "rules/bob-hi.md").write_text("- should stay untouched? no, check first\n")
+        before_person_rule = (self.person / "rules/bob-hi.md").read_text()
+        p_del = self._installed_ext("update", "bob-hi", "--description", "should-not-write")
+        self.assertEqual(p_del.returncode, 2)
+        self.assertIn("changed after the last restore", p_del.stderr)
+        self.assertNotIn("should-not-write", (self.person / "extensions.json").read_text())
+        self.assertEqual((self.person / "rules/bob-hi.md").read_text(), before_person_rule)
+        sh(self.person, "git", "checkout", "HEAD", "--", "rules/bob-hi.md", env=self.env)
+        self.ok(self.loome("restore", "--env", "local", "--person", str(self.person)))
+
+        # Stray symlink in person stops ext before mutating manifest or skill.
+        stray = self.person / "stray-link"
+        stray.symlink_to(self.person / "README.md")
+        p_stray = self._installed_ext("update", "bob-notes", "--description", "bad")
+        self.assertEqual(p_stray.returncode, 2)
+        self.assertIn("symlink", p_stray.stderr)
+        self.assertNotIn("bad", (self.person / "extensions.json").read_text())
+        stray.unlink()
+
+        # Host pointer conflict during installed-copy `ext remove` rolls back person cleanly so retrying succeeds.
+        self.ok(self._installed_ext("add", "skill", "rm-clash", "--from", str(self.skill_src("rm-clash"))))
+        blocker = self.home / ".agents/skills/bob-notes"
+        blocker.unlink()
+        blocker.mkdir(parents=True)
+        (blocker / "keep").write_text("user")
+        p_blk = self._installed_ext("remove", "rm-clash")
+        self.assertEqual(p_blk.returncode, 1)
+        self.assertIn("ext remove rm-clash", p_blk.stdout)
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.assertTrue((self.person / "skills/rm-clash/SKILL.md").is_file())
+        (blocker / "keep").unlink()
+        blocker.rmdir()
+        self.ok(self._installed_ext("remove", "rm-clash"))
+        self.assertFalse((self.person / "skills/rm-clash").exists())
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # Invalid --env and empty --from fail with exit 2 BEFORE mutating person.
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--env", "nonexistent").returncode, 2)
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--from", "").returncode, 2)
+        self.assertEqual(self._installed_ext("add", "rule", "r-empty", "--from", "   ").returncode, 2)
+
+        # Whitespace --message, mismatched flags, symlink --from on hook/rule, clearing metadata, same-path --from.
+        self.assertEqual(self._installed_ext("update", "bob-notes", "-m", "   ").returncode, 2)
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--git", "https://e.x/r.git").returncode, 2)
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--event", "stop").returncode, 2)
+
+        rule_link = self.tmp / "rule-link.md"
+        rule_link.symlink_to(rule)
+        self.assertEqual(self._installed_ext("add", "rule", "bad-rule", "--from", str(rule_link)).returncode, 2)
+        self.assertEqual(self._installed_ext("update", "bob-hi", "--from", str(rule_link)).returncode, 2)
+
+        # In-place hook update, same-path --from, and clearing optional metadata fields.
+        self.ok(self._installed_ext("update", "bob-guard", "--matcher", "", "--timeout", "10"))
+        hook_entry = json.loads((self.person / "extensions.json").read_text())["extensions"]["bob-guard"]
+        self.assertNotIn("matcher", hook_entry)
+        self.assertEqual(hook_entry["timeout"], 10)
+
+        self.ok(self._installed_ext("update", "bob-notes", "--from", str(self.person / "skills/bob-notes"),
+                                    "--description", "", "--hosts", ""))
+        skill_entry = json.loads((self.person / "extensions.json").read_text())["extensions"]["bob-notes"]
+        self.assertNotIn("description", skill_entry)
+        self.assertNotIn("hosts", skill_entry)
+        self.assertIn("bob-notes", self.links()[0])
+
+        # --help documents exit codes 0/1/2/3.
+        help_out = self.ok(self._installed_ext("--help")).stdout
+        for code_str in ("0 ", "1 ", "2 ", "3 "):
+            self.assertIn(code_str, help_out)
+
+    def test_ext_rejects_traversal_and_rolls_back_on_exception_and_metadata_failure(self):
+        """[IT-1ec315fe] Path traversal rejected before snapshot; exceptions & metadata updates roll back."""
+        # 1. Path traversal in NAME is rejected before snapshotting outside person (even without .git).
+        non_git_person = self.tmp / "plain-env"
+        non_git_person.mkdir()
+        outside_target = self.tmp / "outside-target"
+        outside_target.mkdir()
+        (outside_target / "keep.txt").write_text("precious")
+        p_trav = self._installed_ext("add", "skill", "../../outside-target", "--from",
+                                     str(self.skill_src("trav-src")), "--person", str(non_git_person))
+        self.assertEqual(p_trav.returncode, 2)
+        self.assertIn("lower-case letters", p_trav.stderr)
+        self.assertEqual((outside_target / "keep.txt").read_text(), "precious")
+
+        # 2. Source-checkout restore.run() exception (e.g. hand-written config/connectors.json) rolls back
+        #    ext add and ext remove cleanly and leaves no orphaned ext-removed backup.
+        self.ok(self.ext("add", "skill", "bob-keep", "--from", str(self.skill_src("bob-keep"))))
+        conn_cfg = self.home / ".loome/config/connectors.json"
+        saved_conn = conn_cfg.read_text()
+        conn_cfg.write_text(json.dumps({"servers": {}}))  # lacks generated_by: "loome restore"
+        try:
+            p_add_exc = self.ext("add", "skill", "bob-exc", "--from", str(self.skill_src("bob-exc")))
+            self.assertEqual(p_add_exc.returncode, 2)
+            self.assertFalse((self.person / "skills/bob-exc").exists())
+            self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+
+            p_rm_exc = self.ext("remove", "bob-keep")
+            self.assertEqual(p_rm_exc.returncode, 2)
+            self.assertTrue((self.person / "skills/bob-keep/SKILL.md").is_file())
+            self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+            self.assertFalse(list((self.home / ".loome/local/ext-removed").glob("*/skills/bob-keep")))
+        finally:
+            conn_cfg.write_text(saved_conn)
+
+        # 3. Metadata-only ext update rolls back extensions.json on blocked restore while keeping user skill edits.
+        (self.person / "skills/bob-keep/extra.md").write_text("user edit\n")
+        blocker = self.home / ".agents/skills/bob-keep"
+        blocker.unlink()
+        blocker.mkdir(parents=True)
+        (blocker / "keep").write_text("user")
+        before_manifest = (self.person / "extensions.json").read_text()
+        p_meta = self._installed_ext("update", "bob-keep", "--description", "meta-should-rollback")
+        self.assertEqual(p_meta.returncode, 1)
+        self.assertIn("rerun the command", p_meta.stdout)
+        self.assertEqual((self.person / "extensions.json").read_text(), before_manifest)
+        self.assertEqual((self.person / "skills/bob-keep/extra.md").read_text(), "user edit\n")
+        (blocker / "keep").unlink()
+        blocker.rmdir()
+        self.ok(self._installed_ext("update", "bob-keep", "--description", "meta-applied"))
+        self.assertEqual(json.loads((self.person / "extensions.json").read_text())["extensions"]["bob-keep"]["description"],
+                         "meta-applied")
+
 
 if __name__ == "__main__":
     unittest.main()

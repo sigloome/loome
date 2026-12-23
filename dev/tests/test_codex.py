@@ -189,6 +189,124 @@ class CodexPointerTests(CodexTestCase):
         self.assertIs(rec["enabled"], False)
         self.ok(self.doctor())
 
+    def test_inserting_hook_does_not_inherit_disabled_from_shifted_or_user_hook(self):
+        """[CODEX-RM-RV1] Newly inserted hooks never inherit enabled=false from shifted loome or user hooks."""
+        pkg = self.source / HOOK_PKG
+        pkg.mkdir(parents=True)
+        for script in ("a.sh", "b.sh", "new.sh"):
+            (pkg / script).write_text("#!/bin/sh\necho ok\n")
+            (pkg / script).chmod(0o755)
+        h_a = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+               "command": f'"{{loome}}/{HOOK_PKG}/a.sh"'}
+        h_new = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+                 "command": f'"{{loome}}/{HOOK_PKG}/new.sh"'}
+        h_b = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+               "command": f'"{{loome}}/{HOOK_PKG}/b.sh"'}
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_b]}))
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        cfg = self.codex_home / "config.toml"
+        # Disable b.sh at index 1, then insert new.sh at index 1 between a.sh and b.sh.
+        key1 = f'[hooks.state."{hooks_file}:pre_tool_use:1:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key1, key1 + "enabled = false\n"))
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_new, h_b]}))
+        self.ok(self.install_user())
+        state = self.trust_state()
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:0:0"])
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:1:0"])
+        self.assertIs(state[f"{hooks_file}:pre_tool_use:2:0"]["enabled"], False)
+        self.ok(self.doctor())
+
+        # Trailing user hook previously occupying len(moved) + 1 with enabled=false:
+        # install moves user hooks to the front, and new.sh at len(moved)+1 stays enabled.
+        self.ok(self.loome("uninstall"))
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_b]}))
+        self.ok(self.install_user())
+        doc = json.loads(hooks_file.read_text())
+        doc["hooks"]["PreToolUse"].extend([
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "user-0"}]},
+            {"matcher": "Bash", "hooks": [{"type": "command", "command": "user-1"}]},
+        ])
+        hooks_file.write_text(json.dumps(doc))
+        cfg.write_text(cfg.read_text()
+                       + f'\n[hooks.state."{hooks_file}:pre_tool_use:2:0"]\n'
+                       'trusted_hash = "sha256:user-0"\n'
+                       f'\n[hooks.state."{hooks_file}:pre_tool_use:3:0"]\n'
+                       'trusted_hash = "sha256:user-1"\n'
+                       'enabled = false\n')
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a, h_new, h_b]}))
+        self.ok(self.install_user())
+        state = self.trust_state()
+        self.assertEqual(state[f"{hooks_file}:pre_tool_use:0:0"], {"trusted_hash": "sha256:user-0"})
+        self.assertEqual(state[f"{hooks_file}:pre_tool_use:1:0"],
+                         {"trusted_hash": "sha256:user-1", "enabled": False})
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:3:0"])  # new.sh at len(moved)+1
+        self.ok(self.doctor())
+
+    def test_disabled_hook_edited_and_shifted_by_inserted_hook_keeps_disabled(self):
+        """[CODEX-RM-AR1] Simultaneous in-place edit and shift preserves enabled=false on the edited hook."""
+        pkg = self.source / HOOK_PKG
+        pkg.mkdir(parents=True)
+        for script in ("a.sh", "new.sh"):
+            (pkg / script).write_text("#!/bin/sh\necho ok\n")
+            (pkg / script).chmod(0o755)
+        h_a = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+               "command": f'"{{loome}}/{HOOK_PKG}/a.sh" start'}
+        h_new = {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+                 "command": f'"{{loome}}/{HOOK_PKG}/new.sh"'}
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_a]}))
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        first_hash = self.trust_state()[f"{hooks_file}:pre_tool_use:0:0"]["trusted_hash"]
+        cfg = self.codex_home / "config.toml"
+        key0 = f'[hooks.state."{hooks_file}:pre_tool_use:0:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key0, key0 + "enabled = false\n"))
+
+        h_a_edited = dict(h_a, command=h_a["command"] + " --changed")
+        (pkg / "pointers.json").write_text(json.dumps({"pointers": [h_new, h_a_edited]}))
+        self.ok(self.install_user())
+        state = self.trust_state()
+        self.assertNotIn("enabled", state[f"{hooks_file}:pre_tool_use:0:0"])
+        rec = state[f"{hooks_file}:pre_tool_use:1:0"]
+        self.assertIs(rec["enabled"], False)
+        self.assertNotEqual(rec["trusted_hash"], first_hash)
+        self.ok(self.doctor())
+
+    def test_disabled_ext_hook_keeps_disabled_when_run_filename_changes(self):
+        """[CODEX-RM-AR1] A disabled ext-hook keeps enabled=false when its run filename changes."""
+        self.ok(self.install_user())
+        hook_dir = self.root / "user/hooks/my-hook"
+        hook_dir.mkdir(parents=True)
+        (hook_dir / "guard.sh").write_text("#!/bin/sh\nexit 0\n")
+        (hook_dir / "guard.sh").chmod(0o755)
+        ext_cfg = self.root / "user/extensions.json"
+        ext_cfg.write_text(json.dumps({"extensions": {
+            "my-hook": {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+                        "run": "guard.sh", "enabled": True}}}))
+        self.ok(self.install_user())
+        hooks_file = self.codex_home / "hooks.json"
+        pre_before = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        self.assertIn("user/hooks/my-hook/guard.sh", pre_before[0]["hooks"][0]["command"])
+        self.assertIn("install/loome.py", pre_before[0]["hooks"][0]["command"])
+        first_hash = self.trust_state()[f"{hooks_file}:pre_tool_use:0:0"]["trusted_hash"]
+
+        cfg = self.codex_home / "config.toml"
+        key0 = f'[hooks.state."{hooks_file}:pre_tool_use:0:0"]\n'
+        cfg.write_text(cfg.read_text().replace(key0, key0 + "enabled = false\n"))
+
+        (hook_dir / "guard.sh").unlink()
+        (hook_dir / "guard.py").write_text("print('{}')\n")
+        ext_cfg.write_text(json.dumps({"extensions": {
+            "my-hook": {"kind": "hook", "event": "pre_tool_use", "matcher": "Bash",
+                        "run": "guard.py", "enabled": True}}}))
+        self.ok(self.install_user())
+        pre_after = json.loads(hooks_file.read_text())["hooks"]["PreToolUse"]
+        self.assertIn("user/hooks/my-hook/guard.py", pre_after[0]["hooks"][0]["command"])
+        rec = self.trust_state()[f"{hooks_file}:pre_tool_use:0:0"]
+        self.assertIs(rec["enabled"], False)
+        self.assertNotEqual(rec["trusted_hash"], first_hash)
+        self.ok(self.doctor())
+
     def test_user_hook_moved_by_install_keeps_its_trust(self):
         self.add_hooks()
         self.ok(self.install_user())

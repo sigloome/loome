@@ -159,3 +159,25 @@ class InteractiveSpeedTests(unittest.TestCase):
                 self.assertEqual(json.loads(proc.stdout)["failures"], [failure] if failure else [])
                 if failure:
                     answers[failure] = original
+
+    def test_runner_flag_forwards_to_gate_bench(self):
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("interactive_speed_bench_runner", BENCH)
+        bench = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench)
+        corpus, sources = bench.probes()
+        fake_res = {
+            "bench": corpus["id"],
+            "digest": bench.gate_bench.digest(sources),
+            "model": "gemini-4-hydrogen-medium",
+            "answers": {"full": {c["id"]: [c["side"]] * corpus["samples"] for c in corpus["cases"]}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out.json"
+            with mock.patch.object(bench.gate_bench, "run", return_value=dict(fake_res)) as run_mock:
+                with mock.patch.object(sys, "argv", [str(BENCH), "--run", "--runner", "agy",
+                                                      "--model", "gemini-4-hydrogen-medium", "--out", str(out)]):
+                    rc = bench.main()
+            self.assertEqual(rc, 0)
+            self.assertEqual(run_mock.call_args.kwargs["runner"], "agy")
+            self.assertEqual(run_mock.call_args.args[1], "gemini-4-hydrogen-medium")

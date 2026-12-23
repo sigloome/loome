@@ -479,6 +479,36 @@ class IntakeTests(DeliveryTestCase):
         self.ok("work-item", "decide", a["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         self.fails("work-item", "edit", a["alias"], "--by", "bot", "--title", "x", error="state")
 
+    def test_edit_branch_and_linked_metadata_only(self):
+        a = self.add("el1", "linked item", "chat", "--repo", "app")
+        # Unsafe branch names are rejected.
+        for bad in ("", "bad branch", "../escape", "a..b", "refs//bad"):
+            self.fails("work-item", "edit", a["alias"], "--by", "alice", "--branch", bad, error="usage")
+        self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "start", a["alias"], "--key", "iter-el1", "--by", "alice")
+
+        # On in-progress items, metadata-only corrections (--repo, --branch, --note, --fixed-in) succeed.
+        out = self.ok("work-item", "edit", a["alias"], "--by", "alice",
+                      "--repo", "DemoWebApp", "--branch", "feature/demo-shop",
+                      "--note", "point to actual repo and branch")
+        self.assertEqual(out["status"], "in_progress")
+        self.assertEqual(sorted(out["edited"]), ["branch", "repos", "summary"])
+        shown = self.ok("work-item", "show", a["alias"])
+        self.assertEqual(shown["repos"], ["DemoWebApp"])
+        self.assertEqual(shown["branch"], "feature/demo-shop")
+
+        # State-mutating / non-metadata flags are rejected on in-progress items.
+        for bad_flags in (
+            ("--review", "--note", "reopen"),
+            ("--trigger", "after release"),
+            ("--clear-trigger",),
+            ("--due", "2026-12-31"),
+            ("--title", "new title"),
+            ("--type", "bug"),
+            ("--assignee", "bob"),
+        ):
+            self.fails("work-item", "edit", a["alias"], "--by", "alice", *bad_flags, error="state")
+
     def test_apply_rules_after_rule_change(self):
         a = self.add("r1", "export to excel", "chat", "--requester", "carol")
         self.assertEqual(a["status"], "intake")
@@ -2407,6 +2437,148 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         reproed = self.ok("work-item", "repro", b_bug["alias"], "--evidence", "repro.sh", "--by", "agent")
         self.assertEqual(reproed["status"], "ready")
         self.assertEqual(reproed["rule"], "trusted-bug-p0")
+
+
+class CanonicalTrackerUrlAndStructuralDedupTests(unittest.TestCase):
+    @staticmethod
+    def _work_items_mod():
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import work_items as work_items_mod  # noqa: PLC0415
+        return work_items_mod
+
+    def test_canonical_tracker_url_host_agnostic_shapes_and_negatives(self):
+        wi_mod = self._work_items_mod()
+        canon = wi_mod.canonical_tracker_url
+
+        positive_cases = [
+            (
+                "https://tracker.example.com/12345/prong/stories/view/67890/",
+                "https://tracker.example.com/12345/prong/stories/view/67890",
+            ),
+            (
+                "https://tracker.example.com/12345/prong/tasks/view/11223#comment",
+                "https://tracker.example.com/12345/prong/tasks/view/11223",
+            ),
+            (
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+            ),
+            (
+                "https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=500&from=share",
+                "https://tracker.example.com/12345/bugtrace/bugs/view/500",
+            ),
+            (
+                "https://tracker.example.com/proj/bug_detail?foo=1&bug_id=9876#top",
+                "https://tracker.example.com/proj/bug_detail?bug_id=9876",
+            ),
+            (
+                "https://tracker.example.com/proj/bug_detail/index?id=4321&tab=history",
+                "https://tracker.example.com/proj/bug_detail/index?id=4321",
+            ),
+            (
+                "https://tracker.example.com/issues/777/",
+                "https://tracker.example.com/issues/777",
+            ),
+            (
+                "https://tracker.example.com/organizations/acme/issues/888?query=all",
+                "https://tracker.example.com/organizations/acme/issues/888",
+            ),
+            (
+                "https://code.example.com/org/repo/issues/42/",
+                "https://code.example.com/org/repo/issues/42",
+            ),
+            (
+                "https://code.example.com/org/repo/pull/42#discussion",
+                "https://code.example.com/org/repo/pull/42",
+            ),
+            (
+                "https://code.example.com/group/sub/-/issues/19/",
+                "https://code.example.com/group/sub/-/issues/19",
+            ),
+            (
+                "https://code.example.com/group/sub/-/work_items/20",
+                "https://code.example.com/group/sub/-/work_items/20",
+            ),
+            (
+                "https://code.example.com/group/sub/-/merge_requests/21",
+                "https://code.example.com/group/sub/-/merge_requests/21",
+            ),
+        ]
+        for raw, expected in positive_cases:
+            with self.subTest(raw=raw):
+                self.assertEqual(canon(raw), expected)
+
+        negative_cases = [
+            None,
+            "",
+            "ftp://tracker.example.com/issues/1",
+            "https://tracker.example.com/12345/bugtrace/bugs/view",
+            "https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=abc",
+            "https://tracker.example.com/proj/bug_detail",
+            "https://tracker.example.com/proj/bug_detail?bug_id=not-a-num",
+            "https://tracker.example.com/proj/bug_detail?id=abc",
+            "https://code.example.com/org/-/pull/42",
+            "https://docs.example.com/guide/issues/123",
+            "https://code.example.com/org/repo/-/blob/main/README.md",
+            "https://code.example.com/org/repo/issues",
+            "https://www.figma.com/design/abc123/Mall-UI",
+        ]
+        for raw in negative_cases:
+            with self.subTest(raw=raw):
+                self.assertIsNone(canon(raw))
+
+    def test_find_structural_duplicate_generic_hosts(self):
+        wi_mod = self._work_items_mod()
+        find_dup = wi_mod.find_structural_duplicate
+
+        canon_item = {
+            "_id": "id-1",
+            "_alias": "WI-001",
+            "status": "ready",
+            "bucket": "work",
+            "received_at": "2026-12-01T09:00:00Z",
+            "links": ["https://tracker.example.com/12345/bugtrace/bugs/view/500"],
+            "ref": "ref-1",
+        }
+        incoming_qs = {
+            "_id": "id-2",
+            "_alias": "WI-002",
+            "status": "intake",
+            "bucket": "work",
+            "received_at": "2026-12-01T10:00:00Z",
+            "summary": "Duplicate of https://tracker.example.com/12345/bugtrace/bugs/view?bug_id=500.",
+        }
+        hit = find_dup(incoming_qs, [canon_item])
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["target"]["_id"], "id-1")
+        self.assertEqual(hit["matched"], "https://tracker.example.com/12345/bugtrace/bugs/view/500")
+
+        non_entity_a = {
+            "_id": "id-3",
+            "_alias": "WI-003",
+            "status": "ready",
+            "bucket": "work",
+            "received_at": "2026-12-01T09:00:00Z",
+            "links": [
+                "https://docs.example.com/guide/issues/123",
+                "https://code.example.com/org/-/pull/42",
+                "https://tracker.example.com/proj/bug_detail?bug_id=abc",
+            ],
+        }
+        non_entity_b = {
+            "_id": "id-4",
+            "_alias": "WI-004",
+            "status": "intake",
+            "bucket": "work",
+            "received_at": "2026-12-01T10:00:00Z",
+            "links": [
+                "https://docs.example.com/guide/issues/123",
+                "https://code.example.com/org/-/pull/42",
+                "https://tracker.example.com/proj/bug_detail?bug_id=abc",
+            ],
+        }
+        self.assertIsNone(find_dup(non_entity_b, [non_entity_a]))
 
 
 if __name__ == "__main__":

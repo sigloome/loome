@@ -21,7 +21,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -40,6 +42,7 @@ if str(WORKFLOW_DIR) not in sys.path:
 import callbacks as callbacks_mod  # noqa: E402
 import config as cfg_mod  # noqa: E402
 import data as data_mod  # noqa: E402
+import delivery as delivery_mod  # noqa: E402
 import work_items as work_items_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 
@@ -616,6 +619,145 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         self.assertIn("feat/fix-pagination", draft["body"])
         self.assertIn("Fixed off-by-one page offset", draft["body"])
         self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
+
+    def test_nothing_to_do_undeployed_does_not_transition_to_retest(self) -> None:
+        """[IN-dcc29917 / D-acbc2106] nothing_to_do before test deployment comments only without 待回测/status change."""
+        for event in ("work_item.accepted", "work_item.done"):
+            gl_payload = {
+                "event": event,
+                "item": {"label": "WI-1", "title": "Already fixed bug"},
+                "summary": "Already fixed on dev branch.",
+                "context": {"nothing_to_do": True, "test_deployed": False, "evidence": "commit deadbeef on dev"},
+            }
+            gl_sc = gitlab_handler.evaluate_status_check(gl_payload)
+            self.assertFalse(gl_sc["needs_status_change"])
+            self.assertEqual(gl_sc["proposed_updates"], {})
+            _, gl_body = gitlab_handler.render_comment(gl_payload, gl_sc, {"project": "group/proj", "iid": 9})
+            self.assertIn("commit deadbeef on dev", gl_body)
+
+            tp_sc = tapd_handler.evaluate_status_check(gl_payload, entity_type="bug")
+            self.assertFalse(tp_sc["needs_status_change"])
+            self.assertEqual(tp_sc["proposed_updates"], {})
+            _, tp_body = tapd_handler.render_comment(gl_payload, tp_sc, {"workspace_id": "123", "entity_type": "bug", "entity_id": "9"})
+            self.assertIn("commit deadbeef on dev", tp_body)
+
+        # Evidence already in verification should not be printed twice.
+        _, gl_dedup_body = gitlab_handler.render_comment(
+            {
+                **gl_payload,
+                "verification": ["commit deadbeef on dev"],
+            },
+            gl_sc,
+            {"project": "group/proj", "iid": 9},
+        )
+        self.assertEqual(gl_dedup_body.count("commit deadbeef on dev"), 1)
+        _, tp_dedup_body = tapd_handler.render_comment(
+            {
+                **gl_payload,
+                "verification": ["commit deadbeef on dev"],
+            },
+            tp_sc,
+            {"workspace_id": "123", "entity_type": "bug", "entity_id": "9"},
+        )
+        self.assertEqual(tp_dedup_body.count("commit deadbeef on dev"), 1)
+
+        # Once deployed to test environment, work_item.test_deployed transitions to 待回测 / resolved.
+        deployed_payload = {
+            **gl_payload,
+            "event": "work_item.test_deployed",
+            "context": {**gl_payload["context"], "test_deployed": True},
+        }
+        gl_deployed_sc = gitlab_handler.evaluate_status_check(deployed_payload)
+        self.assertEqual(gl_deployed_sc["proposed_updates"].get("add_labels"), ["待回测"])
+        tp_deployed_sc = tapd_handler.evaluate_status_check(deployed_payload, entity_type="bug")
+        self.assertEqual(tp_deployed_sc["proposed_updates"].get("status"), "resolved")
+
+    def test_autopilot_hooks_on_completed_nothing_to_do_phase_gating(self) -> None:
+        """[IN-dcc29917 / D-acbc2106] delivery.autopilot_hooks()['on_completed'] gates nothing_to_do callbacks by work_item phase/status."""
+        gl_added = self.ok(
+            "work-item", "add",
+            "--source", "gitlab",
+            "--ref", "group/proj#77",
+            "--title", "Already fixed GitLab bug",
+            "--requester", "pm_liu",
+            "--type", "bug",
+            "--priority", "P1",
+        )
+        self.ok("work-item", "repro", gl_added["id"], "--evidence", "repro steps", "--by", "alice")
+        self.ok("work-item", "decide", gl_added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        gl_started = self.ok("work-item", "start", gl_added["id"], "--key", "ntd-gl", "--by", "alice")
+
+        tp_added = self.ok(
+            "work-item", "add",
+            "--source", "tapd",
+            "--ref", "54321:bug:88",
+            "--title", "Already fixed TAPD bug",
+            "--requester", "pm_liu",
+            "--type", "bug",
+            "--priority", "P1",
+        )
+        self.ok("work-item", "repro", tp_added["id"], "--evidence", "repro steps", "--by", "alice")
+        self.ok("work-item", "decide", tp_added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        tp_started = self.ok("work-item", "start", tp_added["id"], "--key", "ntd-tp", "--by", "alice")
+
+        db = data_mod.Data(str(self.db_path))
+        ctx_base = {
+            "run_id": "run-ntd-1",
+            "repo": "proj",
+            "base": "main",
+            "summary": "Already fixed on dev.",
+            "evidence": "commit deadbeef on dev",
+            "nothing_to_do": True,
+            "verified": False,
+        }
+        with mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(self.state_root)}):
+            hooks = delivery_mod.autopilot_hooks(SimpleNamespace(config=str(self.cfg_path), db=str(self.db_path)))
+            on_completed = hooks["on_completed"]
+
+            # (a) Undeployed (implementing): routes to work_item.accepted with test_deployed=False, no 待回测/resolved.
+            db.update(gl_started["work_item"]["id"], {"phase": "implementing"})
+            res_undeployed = on_completed(gl_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_undeployed["event"], "work_item.accepted")
+            draft_a = handoff_drafts.get_draft(self.state_root, res_undeployed["fired"][0]["draft_id"])
+            self.assertIn("[work_item.accepted]", draft_a["title"])
+            self.assertIn("commit deadbeef on dev", draft_a["body"])
+            self.assertEqual(draft_a["metadata"]["status_check"]["proposed_updates"], {})
+
+            res_tp_undeployed = on_completed(tp_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_tp_undeployed["event"], "work_item.accepted")
+            draft_tp_a = handoff_drafts.get_draft(self.state_root, res_tp_undeployed["fired"][0]["draft_id"])
+            self.assertIn("[work_item.accepted]", draft_tp_a["title"])
+            self.assertEqual(draft_tp_a["metadata"]["status_check"]["proposed_updates"], {})
+
+            # (b) Test-deployed: routes to work_item.test_deployed with test_deployed=True -> 待回测 / resolved.
+            db.update(gl_started["work_item"]["id"], {"phase": "test_deployed"})
+            res_deployed = on_completed(gl_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_deployed["event"], "work_item.test_deployed")
+            draft_b = handoff_drafts.get_draft(self.state_root, res_deployed["fired"][0]["draft_id"])
+            self.assertIn("[work_item.test_deployed]", draft_b["title"])
+            self.assertEqual(draft_b["metadata"]["status_check"]["proposed_updates"].get("add_labels"), ["待回测"])
+
+            db.update(tp_started["work_item"]["id"], {"phase": "test_deployed"})
+            res_tp_deployed = on_completed(tp_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_tp_deployed["event"], "work_item.test_deployed")
+            draft_tp_b = handoff_drafts.get_draft(self.state_root, res_tp_deployed["fired"][0]["draft_id"])
+            self.assertIn("[work_item.test_deployed]", draft_tp_b["title"])
+            self.assertEqual(draft_tp_b["metadata"]["status_check"]["proposed_updates"].get("status"), "resolved")
+
+            # (c) Released (phase=released or status=done): routes to work_item.released with test_deployed=True -> close.
+            db.update(gl_started["work_item"]["id"], {"phase": "released"})
+            res_released = on_completed(gl_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_released["event"], "work_item.released")
+            draft_c = handoff_drafts.get_draft(self.state_root, res_released["fired"][0]["draft_id"])
+            self.assertIn("[work_item.released]", draft_c["title"])
+            self.assertEqual(draft_c["metadata"]["status_check"]["proposed_updates"].get("state_event"), "close")
+
+            db.update(tp_started["work_item"]["id"], {"phase": "implementing", "status": "done"})
+            res_tp_done = on_completed(tp_added["id"], "work_item.accepted", dict(ctx_base))
+            self.assertEqual(res_tp_done["event"], "work_item.released")
+            draft_tp_c = handoff_drafts.get_draft(self.state_root, res_tp_done["fired"][0]["draft_id"])
+            self.assertIn("[work_item.released]", draft_tp_c["title"])
+            self.assertEqual(draft_tp_c["metadata"]["status_check"]["proposed_updates"].get("status"), "resolved")
 
     def test_isolated_user_install_copies_callback_adapters(self) -> None:
         env = {
