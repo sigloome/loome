@@ -251,3 +251,169 @@ test('inbox.html uses flex-column viewport layout so hidden .top header never le
   assert.match(fillRule, /flex:\s*1\s+1\s+auto\b/i)
   assert.match(fillRule, /min-height:\s*0\b/i)
 })
+
+test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fetch error occurs', async () => {
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
+
+  assert.equal(navJs.includes('更新于'), false, 'nav.js must not display 更新于 freshness text')
+  assert.equal(navJs.includes('加载中…'), false, 'nav.js must not display 加载中…')
+  assert.equal(navJs.includes('正在刷新状态…'), false, 'nav.js must not display 正在刷新状态…')
+  assert.equal(/setInterval\s*\(\s*tick\s*,\s*1000\s*\)/.test(navJs), false, 'nav.js must not run a 1s tick interval')
+  assert.match(navCss, /\.wbnav\s+\.wbn-upd\[hidden\]\s*\{\s*display:\s*none\b/i, 'nav.css must hide .wbn-upd[hidden]')
+
+  type MockEl = {
+    tagName: string
+    className: string
+    hidden: boolean
+    style: Record<string, string>
+    children: MockEl[]
+    _text: string
+    textContent: string
+    classList: {
+      add: (...cls: string[]) => void
+      remove: (...cls: string[]) => void
+      toggle: (cls: string, force?: boolean) => void
+      contains: (cls: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    append: (...nodes: MockEl[]) => void
+    replaceChildren: (...nodes: MockEl[]) => void
+    getBoundingClientRect: () => { height: number }
+    onclick?: () => unknown
+  }
+
+  const makeEl = (tag: string): MockEl => {
+    const el: MockEl = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      hidden: false,
+      style: {},
+      children: [],
+      _text: '',
+      get textContent() {
+        if (this.children.length) return this.children.map((c) => c.textContent).join('')
+        return this._text
+      },
+      set textContent(v: string) {
+        this.children = []
+        this._text = v == null ? '' : String(v)
+      },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) set.add(c)
+          el.className = Array.from(set).join(' ')
+        },
+        remove(...cls: string[]) {
+          const removeSet = new Set(cls)
+          el.className = el.className.split(/\s+/).filter((c) => c && !removeSet.has(c)).join(' ')
+        },
+        toggle(cls: string, force?: boolean) {
+          const has = el.classList.contains(cls)
+          const next = force === undefined ? !has : Boolean(force)
+          if (next) el.classList.add(cls)
+          else el.classList.remove(cls)
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls)
+        }
+      },
+      setAttribute() {},
+      append(...nodes: MockEl[]) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes: MockEl[]) {
+        this.children = [...nodes]
+      },
+      getBoundingClientRect() {
+        return { height: 40 }
+      }
+    }
+    return el
+  }
+
+  const findByClass = (root: MockEl, cls: string): MockEl | null => {
+    if (root.classList.contains(cls)) return root
+    for (const child of root.children) {
+      const hit = findByClass(child, cls)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  let navBar: MockEl | null = null
+  let shouldFail = false
+  const intervals: Array<number> = []
+  const mockWindow: Record<string, unknown> = {
+    addEventListener() {}
+  }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      activeElement: null,
+      documentElement: {
+        classList: { add() {}, toggle() {} },
+        style: { setProperty() {} }
+      },
+      body: {
+        prepend(node: MockEl) {
+          navBar = node
+        }
+      },
+      createElement: makeEl,
+      addEventListener() {}
+    },
+    location: { pathname: '/decide.html', search: '', href: '' },
+    fetch: async () => {
+      if (shouldFail) throw new Error('network down')
+      return {
+        ok: true,
+        json: async () => ({
+          generated_at: new Date().toISOString(),
+          questions: [],
+          sessions: [],
+          errors: {},
+          loome: { enabled: true, admission: { admit: true } }
+        })
+      }
+    },
+    setInterval: (_fn: unknown, ms: number) => {
+      intervals.push(ms)
+      return intervals.length
+    },
+    setTimeout,
+    Date
+  }
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' })
+  assert.ok(navBar, 'nav.js must prepend the nav bar')
+  const bar = navBar as MockEl
+  const upd = findByClass(bar, 'wbn-upd')
+  const dot = findByClass(bar, 'wbn-dot')
+  assert.ok(upd && dot, 'nav.js must create .wbn-upd and .wbn-dot')
+  assert.deepEqual(intervals, [15000], 'nav.js should only schedule the 15s poll interval')
+
+  const wbData = mockWindow.WBData as { poll: () => Promise<unknown> }
+
+  // 1. Normal fetch succeeds -> .wbn-upd remains hidden and has no freshness text
+  await wbData.poll()
+  assert.equal(upd.hidden, true, '.wbn-upd must be hidden when fetch succeeds')
+  assert.equal(upd.textContent, '')
+  assert.equal(bar.textContent.includes('更新于'), false)
+
+  // 2. Fetch fails -> .wbn-upd becomes visible with error dot and retry prompt
+  shouldFail = true
+  await wbData.poll()
+  assert.equal(upd.hidden, false, '.wbn-upd must be visible on fetch failure')
+  assert.equal(dot.classList.contains('err'), true, '.wbn-dot must have err class on fetch failure')
+  assert.match(upd.textContent, /重试/)
+
+  // 3. Clicking .wbn-upd retries and hides it again on recovery
+  shouldFail = false
+  assert.equal(typeof upd.onclick, 'function', '.wbn-upd must remain clickable for retry')
+  await (upd.onclick as () => Promise<unknown>)()
+  assert.equal(upd.hidden, true, '.wbn-upd must hide again once retry succeeds')
+  assert.equal(upd.textContent, '')
+})
