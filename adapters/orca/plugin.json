@@ -7,7 +7,8 @@
     "diff_review": "workbench/links.py",
     "worktree_sync": "worktree/sync.py",
     "browser_verify": "verify/browser.py",
-    "cockpit_ui": "workbench/links.py"
+    "cockpit_ui": "workbench/links.py",
+    "workbench_plugin": "workbench-plugin/orca-plugin.json"
   },
   "extensions": {
     "loome": {

@@ -1,0 +1,246 @@
+import { execFile, spawn } from 'node:child_process'
+import { promisify } from 'node:util'
+import type { OrcaWorkerApi } from 'orca/worker'
+import type { WbFetchRequest, WbFetchResponse } from './protocol'
+
+const execFileAsync = promisify(execFile)
+const POLL_INTERVAL_MS = 15_000
+
+let pollTimer: ReturnType<typeof setInterval> | undefined
+let pollingInFlight = false
+let ensureServeInFlight: Promise<boolean> | null = null
+
+export function wbBaseUrl(): string {
+  return process.env.LOOME_WB_URL || 'http://127.0.0.1:4176'
+}
+
+export function serveScriptPath(): string {
+  const explicit = process.env.LOOME_WB_SERVE_PY?.trim()
+  if (explicit) return explicit
+  const workspace = process.env.LOOME_WORKSPACE?.trim()
+  if (workspace) {
+    return `${workspace.replace(/\/+$/, '')}/local/workbench-proto/serve.py`
+  }
+  const home = (process.env.HOME || process.env.USERPROFILE || '').replace(/\/+$/, '')
+  return home
+    ? `${home}/code/loome-workspace/local/workbench-proto/serve.py`
+    : 'code/loome-workspace/local/workbench-proto/serve.py'
+}
+
+export function isAllowedWbPath(url: string): boolean {
+  if (typeof url !== 'string' || !url.startsWith('/')) return false
+  const clean = url.split('?')[0]
+  return (
+    clean === '/data.json' ||
+    clean === '/api/token' ||
+    clean === '/api/config' ||
+    clean === '/api/answer' ||
+    clean === '/api/action' ||
+    clean === '/api/ask' ||
+    clean === '/api/chat'
+  )
+}
+
+async function probeServe(baseUrl: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${baseUrl}/api/token`, { method: 'GET' })
+    return res.ok
+  } catch {
+    return false
+  }
+}
+
+export async function ensureServeRunning(): Promise<boolean> {
+  const baseUrl = wbBaseUrl()
+  if (await probeServe(baseUrl)) return true
+  if (ensureServeInFlight) return ensureServeInFlight
+
+  ensureServeInFlight = (async () => {
+    try {
+      const child = spawn('python3', ['-B', serveScriptPath()], {
+        detached: true,
+        stdio: 'ignore'
+      })
+      child.unref()
+      const deadline = Date.now() + 5_000
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 200))
+        if (await probeServe(baseUrl)) return true
+      }
+      return false
+    } catch {
+      return false
+    } finally {
+      ensureServeInFlight = null
+    }
+  })()
+
+  return ensureServeInFlight
+}
+
+export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse> {
+  if (!isAllowedWbPath(req.url)) {
+    return {
+      status: 403,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ error: 'forbidden workbench path' })
+    }
+  }
+
+  const ready = await ensureServeRunning()
+  if (!ready) {
+    return {
+      status: 503,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ error: 'workbench server unavailable' })
+    }
+  }
+
+  const baseUrl = wbBaseUrl()
+  const host = baseUrl.replace(/^https?:\/\//, '')
+  const method = (req.method || 'GET').toUpperCase()
+  const headers: Record<string, string> = {}
+  for (const [k, v] of Object.entries(req.headers || {})) {
+    if (typeof v === 'string') headers[k] = v
+  }
+  headers['Host'] = host
+  headers['Origin'] = baseUrl
+  headers['Sec-Fetch-Site'] = 'same-origin'
+
+  const init: {
+    method: string
+    headers: Record<string, string>
+    body?: string
+  } = { method, headers }
+  if (method !== 'GET' && method !== 'HEAD' && typeof req.body === 'string') {
+    init.body = req.body
+  }
+
+  const res = await fetch(`${baseUrl}${req.url}`, init)
+  const outHeaders: Record<string, string> = {}
+  res.headers.forEach((v, k) => {
+    outHeaders[k] = v
+  })
+  const body = await res.text()
+  return { status: res.status, headers: outHeaders, body }
+}
+
+export function formatWbStatusBar(data: unknown): {
+  text: string
+  tone: 'neutral' | 'accent' | 'warning'
+  tooltip: string
+} {
+  const rec = data && typeof data === 'object' ? (data as Record<string, unknown>) : {}
+  const questions = Array.isArray(rec.questions) ? rec.questions : []
+  const sessions = Array.isArray(rec.sessions) ? rec.sessions : []
+  const coveredIntakeRefs = new Set<string>()
+  const openQuestions = questions.filter((q) => {
+    const qr = q && typeof q === 'object' ? (q as Record<string, unknown>) : null
+    if (!qr || qr.status !== 'open' || !Array.isArray(qr.choices) || qr.choices.length === 0) {
+      return false
+    }
+    const origin = qr.origin && typeof qr.origin === 'object' ? (qr.origin as Record<string, unknown>) : null
+    if (origin && origin.record_kind === 'intake' && typeof origin.ref === 'string' && origin.ref) {
+      coveredIntakeRefs.add(origin.ref)
+    }
+    return true
+  }).length
+  const intakeTriage = Array.isArray(rec.intake_triage) ? rec.intake_triage : []
+  const openIntakeTriage = intakeTriage.filter((item) => {
+    const ir = item && typeof item === 'object' ? (item as Record<string, unknown>) : null
+    if (!ir) return false
+    const id = typeof ir.id === 'string' ? ir.id : ''
+    const alias = typeof ir.alias === 'string' ? ir.alias : ''
+    const num = typeof ir.number === 'string' ? ir.number : ''
+    const fullNum = typeof ir.full_number === 'string' ? ir.full_number : ''
+    if (
+      (id && coveredIntakeRefs.has(id)) ||
+      (alias && coveredIntakeRefs.has(alias)) ||
+      (num && coveredIntakeRefs.has(num)) ||
+      (fullNum && coveredIntakeRefs.has(fullNum))
+    ) {
+      return false
+    }
+    return true
+  }).length
+  const pendingCount = openQuestions + openIntakeTriage
+  const running = sessions.filter((s) => {
+    const sr = s && typeof s === 'object' ? (s as Record<string, unknown>) : null
+    const st = String(sr?.status || sr?.state || '')
+    return /busy|running|working/.test(st)
+  }).length
+
+  const parts: string[] = []
+  if (pendingCount > 0) parts.push(`${pendingCount} 待决策`)
+  if (running > 0) parts.push(`${running} 运行中`)
+  const text = parts.length > 0 ? `loome: ${parts.join(' · ')}` : 'loome: idle'
+  const tone = pendingCount > 0 ? 'warning' : running > 0 ? 'accent' : 'neutral'
+  const tooltip = `loome Workbench — ${pendingCount} 待决策, ${running} 运行中`
+  return { text, tone, tooltip }
+}
+
+async function pollStatusBar(orca: OrcaWorkerApi): Promise<void> {
+  if (!orca.host.has('statusBar.update')) return
+  const ready = await ensureServeRunning()
+  if (!ready) return
+  try {
+    const res = await fetch(`${wbBaseUrl()}/data.json`, { method: 'GET' })
+    if (!res.ok) return
+    const data = await res.json()
+    const bar = formatWbStatusBar(data)
+    await orca.host.call('statusBar.update', {
+      id: 'loome-status',
+      text: bar.text,
+      icon: 'layers',
+      tone: bar.tone,
+      tooltip: bar.tooltip
+    })
+  } catch (err) {
+    orca.log(`statusBar.update failed: ${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  orca.panels.handle('wb.fetch', async (req) => {
+    return proxyWbFetch(req)
+  })
+
+  orca.commands.register('open-workbench', async () => {
+    try {
+      await execFileAsync(
+        'orca',
+        ['plugin', 'open', 'local.orca-loome-workbench', '--panel', 'orca-loome-workbench'],
+        { timeout: 5_000 }
+      )
+      return 'Opened loome Workbench'
+    } catch {
+      if (orca.host.has('commands.run')) {
+        await orca.host.call('commands.run', { action: 'sidebar.right.toggle' })
+      }
+      return 'Toggled right sidebar'
+    }
+  })
+
+  void pollStatusBar(orca).catch((err) => {
+    orca.log(`initial statusBar poll failed: ${err instanceof Error ? err.message : String(err)}`)
+  })
+  pollTimer = setInterval(() => {
+    if (pollingInFlight) return
+    pollingInFlight = true
+    void pollStatusBar(orca)
+      .catch((err) => {
+        orca.log(`pollStatusBar failed: ${err instanceof Error ? err.message : String(err)}`)
+      })
+      .finally(() => {
+        pollingInFlight = false
+      })
+  }, POLL_INTERVAL_MS)
+  ;(pollTimer as unknown as { unref?: () => void }).unref?.()
+}
+
+export function deactivate(): void {
+  if (pollTimer) {
+    clearInterval(pollTimer)
+    pollTimer = undefined
+  }
+}

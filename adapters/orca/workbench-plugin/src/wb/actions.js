@@ -1,0 +1,242 @@
+/* WBActions + WBMd: the workbench's action buttons (D-f7f3c141: the page never asks the owner to run a command).
+ *
+ *   WBActions.buttons(target, { run, session, intake })  // fills `target` (a new <div> when null) and returns it
+ *       run:     a loome run  { run_id, status }
+ *       session: a Claude session { sessionId, status }   (status "idle" enables 继续对话)
+ *       intake:  an intake record { alias, number, title, kind, priority, status, ... }
+ *   WBActions.setRefresh(fn)   // called after a successful action so the page reloads data.json
+ *   WBMd.render(text)          // agent text -> DOM (paragraphs, **bold**, `code`, fences, lists); no links/HTML/images
+ *
+ * Every action is POST /api/action (serve.py resolves and checks all arguments). Strings from data.json and
+ * replies are untrusted: DOM is built with textContent only.
+ */
+(function () {
+  'use strict';
+
+  /* ---------------- tiny safe markdown ---------------- */
+  function node(tag, text, cls) { const e = document.createElement(tag); if (text != null) e.textContent = text; if (cls) e.className = cls; return e; }
+  function inline(into, s) { // **bold** and `code`; everything else is literal text
+    const re = /(\*\*([^*\n]+?)\*\*|`([^`\n]+?)`)/g;
+    let last = 0, m;
+    while ((m = re.exec(s))) {
+      if (m.index > last) into.append(document.createTextNode(s.slice(last, m.index)));
+      into.append(m[2] != null ? node('strong', m[2]) : node('code', m[3]));
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) into.append(document.createTextNode(s.slice(last)));
+  }
+  function lines(into, ls) { ls.forEach((l, i) => { if (i) into.append(document.createElement('br')); inline(into, l); }); }
+  function renderMd(text) {
+    const root = node('div', null, 'wbmd');
+    const src = String(text == null ? '' : text).replace(/\r\n?/g, '\n').split('\n');
+    let i = 0, para = [], list = null;
+    const flushP = () => { if (para.length) { const p = node('p'); lines(p, para); root.append(p); para = []; } };
+    const flushL = () => { list = null; };
+    while (i < src.length) {
+      const line = src[i];
+      const fence = line.match(/^\s*(```|~~~)/);
+      if (fence) {
+        flushP(); flushL();
+        const buf = []; i++;
+        while (i < src.length && !src[i].trim().startsWith(fence[1])) buf.push(src[i++]);
+        i++;
+        const pre = node('pre'); pre.append(node('code', buf.join('\n'))); root.append(pre);
+        continue;
+      }
+      const hd = line.match(/^\s*#{1,6}\s+(.*)$/);
+      if (hd) { flushP(); flushL(); const p = node('p', null, 'wbmd-h'); p.append(node('strong', hd[1].replace(/\*\*/g, ''))); root.append(p); i++; continue; }
+      const li = line.match(/^\s*(?:([-*•])|(\d+)[.)])\s+(.*)$/);
+      if (li) {
+        flushP();
+        const ordered = li[2] != null;
+        if (!list || list.ordered !== ordered) { list = { ordered, el: node(ordered ? 'ol' : 'ul') }; root.append(list.el); }
+        const item = node('li'); inline(item, li[3]); list.el.append(item);
+        i++; continue;
+      }
+      if (!line.trim()) { flushP(); flushL(); i++; continue; }
+      flushL(); para.push(line.trim()); i++;
+    }
+    flushP();
+    return root;
+  }
+  window.WBMd = { render: renderMd };
+
+  /* ---------------- API ---------------- */
+  let tokenP = null;
+  function getToken() {
+    if (!tokenP) tokenP = fetch('/api/token', { cache: 'no-store', credentials: 'same-origin' })
+      .then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); })
+      .then(j => { if (!j?.token) throw new Error('工作台暂时无法验证请求'); return j.token; });
+    tokenP.catch(() => { tokenP = null; });
+    return tokenP;
+  }
+  // The server checks the token before dispatch. Never replay a timeout, action error or other 403.
+  async function request(url, options = {}) {
+    for (let attempt = 0; ; attempt++) {
+      const pending = getToken();
+      const token = await pending;
+      const res = await fetch(url, { ...options, credentials: 'same-origin',
+        headers: { ...options.headers, 'X-WB-Token': token } });
+      if (res.status !== 403 || (await res.clone().json().catch(() => null))?.error !== 'bad token') return res;
+      if (tokenP === pending) tokenP = null;
+      if (attempt) throw new Error('工作台连接已失效，请刷新页面后重试。');
+    }
+  }
+  window.WBRequest = request;
+  async function post(action, ref, text) {
+    const body = { action, ref }; if (text != null) body.text = text;
+    let res;
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 640000);
+      try {
+        res = await request('/api/action', { method: 'POST', signal: ctl.signal,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      } finally { clearTimeout(to); }
+    } catch (e) { return { ok: false, status: 'error', message: e.name === 'AbortError' ? '等待超时' : '请求失败：' + (e.message || e) }; }
+    const j = await res.json().catch(() => null);
+    if (!j) return { ok: false, status: 'error', message: 'HTTP ' + res.status };
+    if (j.error && j.ok == null) return { ok: false, status: 'error', message: String(j.error) };
+    if (j.ok) afterSuccess();
+    return j;
+  }
+
+  let refreshFn = null;
+  function afterSuccess() {
+    if (window.WBData) window.WBData.changed();
+    else if (typeof refreshFn === 'function') refreshFn();
+  }
+
+  /* ---------------- per-target state (survives the page re-rendering a tile) ---------------- */
+  const S = new Map();
+  function st(key) { let s = S.get(key); if (!s) S.set(key, s = { open: null, draft: {}, busy: null, chip: null, reply: null, view: false }); return s; }
+
+  const LABEL = {
+    run_send: '发消息', run_stop: '停止', run_retry: '重试', intake_start: '开工', session_open: '在终端打开', session_send: '继续对话',
+  };
+  const CONFIRM = {
+    run_stop: ref => `确定停止 run ${ref}？会标记为 manual`,
+    intake_start: ref => `确定开工 ${ref}？会启动 agent、消耗额度`,
+  };
+  const SEND_STATUS = ['running', 'waiting', 'manual', 'interrupted', 'ready'];
+  const STOP_STATUS = ['running', 'queued', 'waiting', 'interrupted'];
+  const RETRY_STATUS = ['failed', 'manual', 'interrupted'];
+  const START_STATUS = ['queued', 'waiting', 'interrupted'];
+
+  function intakeRef(it) { return it && (it.alias || it.number) || null; }
+
+  function intakeView(it) {
+    const box = node('div', null, 'wba-intake');
+    const rows = [['编号', it.number], ['别名', it.alias], ['类型', it.kind], ['优先级', it.priority], ['状态', it.status],
+      ['提出人', it.requester], ['收到', it.received_at]];
+    box.append(node('div', it.title || '（无标题）', 'wba-it'));
+    const dl = node('dl');
+    for (const [k, v] of rows) if (v != null && v !== '') { dl.append(node('dt', k), node('dd', String(v))); }
+    box.append(dl);
+    const notes = it.notes || it.summary || (it.prep && it.prep.summary) || it.preprocessing_notes;
+    if (notes) box.append(node('div', typeof notes === 'string' ? notes : JSON.stringify(notes), 'wba-notes'));
+    return box;
+  }
+
+  function buttons(target, opts) {
+    opts = opts || {};
+    const root = target || node('div');
+    root.classList.add('wba');
+    const run = opts.run || null, session = opts.session || null, intake = opts.intake || null;
+    const rid = run && run.run_id, sid = session && session.sessionId, iref = intakeRef(intake);
+    const key = [rid, sid, iref].join('|');
+    const s = st(key);
+
+    const acts = []; // {action, ref, confirm?, input?}
+    if (rid && SEND_STATUS.includes(run.status)) acts.push({ action: 'run_send', ref: rid, input: '给 run 发一条消息…' });
+    if (rid && STOP_STATUS.includes(run.status)) acts.push({ action: 'run_stop', ref: rid, danger: true });
+    if (rid && RETRY_STATUS.includes(run.status)) acts.push({ action: 'run_retry', ref: rid });
+    if (iref && (!run || START_STATUS.includes(run.status)) && (run || !/^(done|closed|declined|new|deferred|needs_info)$/i.test(String(intake.status || ''))))
+      acts.push({ action: 'intake_start', ref: iref, danger: true });
+    if (sid) acts.push({ action: 'session_open', ref: sid });
+    if (sid && session.status === 'idle') acts.push({ action: 'session_send', ref: sid, input: '对这个会话说点什么…' });
+
+    const stop = e => e.stopPropagation();
+    root.onclick = stop;
+
+    function render() {
+      root.replaceChildren();
+      const row = node('div', null, 'wba-row');
+      for (const a of acts) {
+        const b = node('button', LABEL[a.action], 'wba-btn' + (a.danger ? ' danger' : '') + (s.open === a.action ? ' on' : ''));
+        b.type = 'button';
+        b.disabled = !!s.busy;
+        b.addEventListener('click', e => {
+          e.stopPropagation();
+          s.chip = null;
+          s.open = s.open === a.action ? null : a.action;
+          if (s.open && !a.input && !CONFIRM[a.action]) { s.open = null; run1(a); return; }
+          render();
+        });
+        row.append(b);
+      }
+      if (intake) {
+        const b = node('button', s.view ? '收起需求' : '查看需求', 'wba-btn' + (s.view ? ' on' : ''));
+        b.type = 'button';
+        b.addEventListener('click', e => { e.stopPropagation(); s.view = !s.view; render(); });
+        row.append(b);
+      }
+      if (s.busy) row.append(node('span', '处理中…', 'wba-busy'));
+      root.append(row);
+
+      const open = acts.find(a => a.action === s.open);
+      if (open && CONFIRM[open.action]) {
+        const pop = node('div', null, 'wba-pop');
+        pop.append(node('div', CONFIRM[open.action](open.ref), 'wba-q'));
+        const go = node('button', '确定', 'wba-btn danger on'); go.type = 'button'; go.disabled = !!s.busy;
+        const no = node('button', '取消', 'wba-btn'); no.type = 'button';
+        go.addEventListener('click', e => { e.stopPropagation(); s.open = null; run1(open); });
+        no.addEventListener('click', e => { e.stopPropagation(); s.open = null; render(); });
+        const br = node('div', null, 'wba-row'); br.append(go, no); pop.append(br);
+        root.append(pop);
+      } else if (open && open.input) {
+        const box = node('div', null, 'wba-compose');
+        const ta = node('textarea'); ta.rows = 3; ta.maxLength = 4000; ta.placeholder = open.input;
+        ta.value = s.draft[open.action] || '';
+        ta.addEventListener('input', () => { s.draft[open.action] = ta.value; send.disabled = !ta.value.trim() || !!s.busy; });
+        ta.addEventListener('click', stop);
+        ta.addEventListener('keydown', e => {
+          e.stopPropagation();
+          if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && ta.value.trim() && !s.busy) { e.preventDefault(); run1(open); }
+        });
+        const send = node('button', open.action === 'session_send' ? '发送并等待回复' : '发送', 'wba-btn on'); send.type = 'button';
+        send.disabled = !ta.value.trim() || !!s.busy;
+        send.addEventListener('click', e => { e.stopPropagation(); run1(open); });
+        const br = node('div', null, 'wba-row'); br.append(send, node('span', '⌘↵ 发送', 'wba-hint'));
+        box.append(ta, br);
+        root.append(box);
+      }
+      if (s.chip) root.append(node('div', s.chip.text, 'wba-chip ' + (s.chip.ok ? 'ok' : 'bad')));
+      if (s.reply) {
+        const r = node('div', null, 'wba-reply');
+        r.append(node('div', '会话回复', 'wba-rl'), renderMd(s.reply));
+        root.append(r);
+      }
+      if (s.view && intake) root.append(intakeView(intake));
+    }
+
+    async function run1(a) {
+      const text = a.input ? (s.draft[a.action] || '').trim() : null;
+      if (a.input && !text) return;
+      s.busy = a.action; s.chip = null; render();
+      const res = await post(a.action, a.ref, text);
+      s.busy = null;
+      if (res.ok) {
+        if (a.input) { s.draft[a.action] = ''; if (a.action === 'run_send') s.open = null; }
+        if (a.action === 'session_send') s.reply = res.result && res.result.reply || '';
+        s.chip = { ok: true, text: (res.message || '完成') };
+      } else s.chip = { ok: false, text: LABEL[a.action] + '失败：' + (res.message || res.status || '未知错误') };
+      render();
+      if (res.ok) setTimeout(() => { if (s.chip && s.chip.ok) { s.chip = null; render(); } }, 8000);
+    }
+
+    render();
+    return root;
+  }
+
+  window.WBActions = { buttons, post, setRefresh(fn) { refreshFn = fn; } };
+})();

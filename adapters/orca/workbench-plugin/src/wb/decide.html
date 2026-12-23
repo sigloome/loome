@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>待决策 · loome</title>
+<link rel="stylesheet" href="linear.css">
+<link rel="stylesheet" href="questions.css">
+<link rel="stylesheet" href="actions.css">
+<link rel="stylesheet" href="nav.css">
+<link rel="stylesheet" href="outline.css">
+<style>
+  :root { color-scheme: light dark; --bg: var(--lin-bg, #fafafb); --ink: var(--lin-ink, #141518); --ink3: var(--lin-ink3, #8c93a3); --line: var(--lin-line, #e6e8ec); --panel: var(--lin-panel, #ffffff); }
+  @media (prefers-color-scheme: dark) { :root:not(.light) { --bg: var(--lin-bg, #0c0d10); --ink: var(--lin-ink, #eceef2); --ink3: var(--lin-ink3, #636b7d); --line: var(--lin-line, #21252e); --panel: var(--lin-panel, #111318); } }
+  html.dark { --bg: var(--lin-bg, #0c0d10); --ink: var(--lin-ink, #eceef2); --ink3: var(--lin-ink3, #636b7d); --line: var(--lin-line, #21252e); --panel: var(--lin-panel, #111318); }
+  html, body { overflow-x: clip; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 13px/1.5 var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif); }
+  header { position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 14px; height: 42px; padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line); }
+  header b { font-size: 13.5px; }
+  header nav a { color: var(--ink3); text-decoration: none; margin-left: 10px; font-size: 12px; }
+  header nav a:hover { color: var(--ink); }
+  #updated { margin-left: auto; color: var(--ink3); font-size: 12px; }
+  /* Shared left rail (outline.js), flush left and full height like the other views. */
+  main { margin: 0; padding: 0; }
+  .wbq-ghead { background: color-mix(in srgb, var(--bg) 94%, transparent) !important; top: var(--wbnav-h, 0px); }
+  @media(max-width: 680px) {
+    #root .wbol { display: none; }
+    #root .wbq-head { gap: 5px; }
+  }
+  @media(max-width: 480px) {
+    #root .wbq-list { padding: 0 0 12px; }
+    #root .wbq-head { padding: 6px 0 0; }
+  }
+</style>
+</head>
+<body>
+<script src="wb-bridge.js"></script>
+<script src="nav.js"></script>
+<header class="wbn-hide"><b>◆ 待决策</b><nav id="nav"></nav><span id="updated">加载中…</span></header>
+<main id="root"></main>
+<script src="outline.js"></script>
+<script src="actions.js"></script>
+<script src="questions.js"></script>
+<script>
+'use strict';
+const qs = location.search;
+for (const [f, t] of [['inbox.html', '收件箱'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
+  const a = document.createElement('a'); a.href = f + qs; a.textContent = t; document.getElementById('nav').append(a);
+}
+let inst = null, gen = 0, err = null;
+function poll(snapshot) {
+  try {
+    const d = snapshot;
+    gen = Date.parse(d.generated_at) || Date.now(); err = null;
+    if (!inst) inst = WBQuestions.mount(document.getElementById('root'), d, { mode: 'inline', keyboard: true });
+    else WBQuestions.update(d);
+    document.title = `待决策 ${WBQuestions.count(d)} · loome`;
+  } catch (e) { err = String(e.message || e); }
+  tick();
+}
+function tick() {
+  const s = Math.max(0, Math.round((Date.now() - gen) / 1000));
+  document.getElementById('updated').textContent = (err ? '拉取失败：' + err + ' · ' : '') + (gen ? '更新于 ' + (s < 60 ? s + ' 秒前' : Math.round(s / 60) + ' 分钟前') : '');
+}
+WBData.watch(poll);  setInterval(tick, 1000);
+</script>
+</body>
+</html>

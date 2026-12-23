@@ -1,0 +1,1682 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loome 工作台 · 图</title>
+<link rel="stylesheet" href="linear.css">
+<link rel="stylesheet" href="questions.css">
+<link rel="stylesheet" href="actions.css">
+<link rel="stylesheet" href="nav.css">
+<link rel="stylesheet" href="outline.css">
+<script src="outline.js"></script>
+<script src="actions.js"></script>
+<script src="questions.js"></script>
+<script src="./vendor/cytoscape.min.js"></script>
+<style>
+:root {
+  --bg: var(--lin-bg, #fafafb); --canvas: var(--lin-bg, #fafafb); --surface: var(--lin-panel, #ffffff); --surface2: var(--lin-subtle, #f3f4f6);
+  --line: var(--lin-line, #e6e8ec); --line2: var(--lin-line-strong, #d4d8e0);
+  --fg: var(--lin-ink, #141518); --muted: var(--lin-ink2, #525866); --faint: var(--lin-ink3, #8c93a3);
+  --edge: #c4cad4; --accent: var(--lin-accent, #5e6ad2);
+  --amber: var(--lin-warn, #c26a00); --amber-bg: var(--lin-warn-bg, rgba(217, 119, 6, .12)); --amber-line: var(--lin-warn-line, rgba(217, 119, 6, .35));
+  --blue: var(--lin-accent, #5e6ad2); --blue-bg: var(--lin-accent-soft, rgba(94, 106, 210, .10));
+  --green: var(--lin-ok, #15803d); --green-bg: var(--lin-ok-bg, rgba(22, 163, 74, .11));
+  --red: var(--lin-bad, #dc2626); --red-bg: var(--lin-bad-bg, rgba(220, 38, 38, .11));
+  --grey: var(--lin-ink3, #8c93a3); --band: rgba(94, 106, 210, 0.03); --band-line: var(--lin-line, #e6e8ec);
+  --shadow: 0 4px 18px rgba(15, 23, 42, .08);
+  --mono: var(--lin-mono, "SF Mono", ui-monospace, Menlo, Consolas, monospace);
+  --sans: var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", system-ui, sans-serif);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --bg: var(--lin-bg, #0c0d10); --canvas: var(--lin-bg, #0c0d10); --surface: var(--lin-panel, #111318); --surface2: var(--lin-subtle, #181b22);
+    --line: var(--lin-line, #21252e); --line2: var(--lin-line-strong, #2f3542);
+    --fg: var(--lin-ink, #eceef2); --muted: var(--lin-ink2, #9ba3b4); --faint: var(--lin-ink3, #636b7d);
+    --edge: #383f4f; --accent: var(--lin-accent, #7c86f5);
+    --amber: var(--lin-warn, #fbbf24); --amber-bg: var(--lin-warn-bg, rgba(251, 191, 36, .14)); --amber-line: var(--lin-warn-line, rgba(251, 191, 36, .35));
+    --blue: var(--lin-accent, #7c86f5); --blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+    --green: var(--lin-ok, #4ade80); --green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+    --red: var(--lin-bad, #f87171); --red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+    --grey: var(--lin-ink3, #636b7d); --band: rgba(124, 134, 245, 0.04); --band-line: var(--lin-line, #21252e);
+    --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+  }
+}
+html.dark {
+  --bg: var(--lin-bg, #0c0d10); --canvas: var(--lin-bg, #0c0d10); --surface: var(--lin-panel, #111318); --surface2: var(--lin-subtle, #181b22);
+  --line: var(--lin-line, #21252e); --line2: var(--lin-line-strong, #2f3542);
+  --fg: var(--lin-ink, #eceef2); --muted: var(--lin-ink2, #9ba3b4); --faint: var(--lin-ink3, #636b7d);
+  --edge: #383f4f; --accent: var(--lin-accent, #7c86f5);
+  --amber: var(--lin-warn, #fbbf24); --amber-bg: var(--lin-warn-bg, rgba(251, 191, 36, .14)); --amber-line: var(--lin-warn-line, rgba(251, 191, 36, .35));
+  --blue: var(--lin-accent, #7c86f5); --blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+  --green: var(--lin-ok, #4ade80); --green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+  --red: var(--lin-bad, #f87171); --red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+  --grey: var(--lin-ink3, #636b7d); --band: rgba(124, 134, 245, 0.04); --band-line: var(--lin-line, #21252e);
+  --shadow: 0 8px 28px rgba(0, 0, 0, .45);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font: 13px/1.45 var(--sans); }
+body { display: flex; flex-direction: column; overflow: hidden; }
+button, input, select { font: inherit; color: inherit; }
+
+/* ---------- top bar ---------- */
+header { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line);
+  background: var(--surface); flex-wrap: wrap; min-height: 50px; z-index: 5; }
+.brand { font-weight: 650; font-size: 14px; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
+.brand small { font-weight: 400; color: var(--muted); }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; }
+.chip { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px 2px 7px; border-radius: 999px;
+  border: 1px solid var(--line); background: var(--surface2); font-size: 12px; cursor: pointer; white-space: nowrap; user-select: none; }
+.chip:hover { border-color: var(--line2); }
+.chip.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.chip b { font-variant-numeric: tabular-nums; }
+.chip.zero { opacity: .55; }
+.chip svg { flex: none; }
+.chip.info { cursor: default; }
+.sp { flex: 1; }
+.ctl { display: flex; align-items: center; gap: 6px; }
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 7px; overflow: hidden; background: var(--surface2); }
+.seg button { border: 0; background: transparent; padding: 3px 10px; cursor: pointer; font-size: 12px; color: var(--muted); }
+.seg button.on { background: var(--surface); color: var(--fg); box-shadow: 0 0 0 1px var(--line2) inset; font-weight: 600; }
+.lbl { font-size: 12px; color: var(--muted); }
+.btn { border: 1px solid var(--line); background: var(--surface2); border-radius: 7px; padding: 3px 9px; cursor: pointer; font-size: 12px; white-space: nowrap; }
+.btn:hover { border-color: var(--line2); }
+.btn.icon { padding: 3px 7px; min-width: 28px; }
+.search { position: relative; display: flex; align-items: center; }
+.search input { width: 230px; border: 1px solid var(--line); background: var(--surface2); border-radius: 7px; padding: 4px 64px 4px 26px; font-size: 12px; outline: none; }
+.search input:focus { border-color: var(--accent); background: var(--surface); }
+.search .mag { position: absolute; left: 8px; color: var(--faint); pointer-events: none; }
+.search .cnt { position: absolute; right: 8px; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.updated { font-size: 12px; color: var(--muted); white-space: nowrap; display: flex; align-items: center; gap: 6px; font-variant-numeric: tabular-nums; }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; }
+.updated.err { color: var(--red); } .updated.err .dot { background: var(--red); }
+
+/* ---------- main ---------- */
+main { flex: 1; display: flex; min-height: 0; position: relative; }
+#stage { flex: 1; position: relative; min-width: 0; background: var(--canvas); overflow: hidden; }
+main.panel-open .hint { display: none; }
+#cy { position: absolute; inset: 0; }
+#cols { position: absolute; left: 0; right: 0; top: 0; height: 26px; pointer-events: none; z-index: 2;
+  background: linear-gradient(var(--canvas) 60%, transparent); }
+#cols span { position: absolute; top: 5px; font-size: 11px; letter-spacing: .06em; color: var(--faint); font-weight: 600; text-transform: uppercase; white-space: nowrap; }
+.legend { position: absolute; left: 12px; bottom: 12px; z-index: 3; display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: 9px; background: color-mix(in srgb, var(--surface) 92%, transparent);
+  font-size: 11.5px; color: var(--muted); max-width: calc(100% - 24px); }
+.legend span { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+.hint { position: absolute; right: 24px; bottom: 12px; z-index: 3; font-size: 11px; color: var(--faint); text-align: right; line-height: 1.5; }
+.empty { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 6px; color: var(--muted); z-index: 2; pointer-events: none; }
+.empty b { font-size: 15px; color: var(--fg); }
+#rail { position: absolute; right: 4px; top: 30px; bottom: 10px; width: 12px; z-index: 3; cursor: pointer; border-radius: 6px; background: color-mix(in srgb, var(--surface2) 70%, transparent); }
+#rail .seg2 { position: absolute; left: 3px; right: 3px; border-radius: 3px; min-height: 3px; opacity: .85; }
+#rail .seg2:hover { left: 1px; right: 1px; opacity: 1; }
+#rail .vp { position: absolute; left: 0; right: 0; border: 1.5px solid var(--accent); border-radius: 5px; pointer-events: none; background: color-mix(in srgb, var(--accent) 10%, transparent); min-height: 8px; }
+#tip { position: fixed; z-index: 20; pointer-events: none; max-width: 380px; padding: 8px 10px; border-radius: 8px; background: var(--surface);
+  border: 1px solid var(--line2); box-shadow: var(--shadow); font-size: 12px; display: none; }
+#tip .t { font-weight: 600; margin-bottom: 2px; word-break: break-word; }
+#tip .s { color: var(--muted); word-break: break-word; }
+#toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 30; background: var(--fg); color: var(--bg);
+  padding: 6px 12px; border-radius: 8px; font-size: 12px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+#toast.on { opacity: .92; }
+#fatal { display: none; padding: 40px; color: var(--red); }
+
+/* ---------- side panel ---------- */
+#panel { width: 420px; flex: none; border-left: 1px solid var(--line); background: var(--surface); display: none; flex-direction: column; min-height: 0; }
+#panel.open { display: flex; }
+.wbol { --panel: var(--surface); --ink: var(--fg); }
+.ph { padding: 12px 14px 10px; border-bottom: 1px solid var(--line); display: flex; gap: 10px; align-items: flex-start; }
+.ph .ic { flex: none; margin-top: 2px; }
+.ph .tt { flex: 1; min-width: 0; }
+.ph .kind { font-size: 11px; color: var(--muted); display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.ph h2 { font-size: 14.5px; margin: 2px 0 0; font-weight: 650; word-break: break-word; line-height: 1.4; }
+.ph .x { border: 0; background: transparent; cursor: pointer; color: var(--muted); font-size: 18px; line-height: 1; padding: 2px 4px; border-radius: 5px; }
+.ph .x:hover { background: var(--surface2); color: var(--fg); }
+.pb { flex: 1; overflow: auto; padding: 4px 14px 24px; }
+.sec { margin-top: 14px; }
+.sec > h3 { font-size: 11px; font-weight: 650; color: var(--muted); letter-spacing: .05em; margin: 0 0 6px; display: flex; align-items: center; gap: 6px; }
+.sec > h3 .frac { font-weight: 500; color: var(--faint); font-variant-numeric: tabular-nums; }
+.summary { padding: 8px 10px; border-radius: 8px; background: var(--surface2); border: 1px solid var(--line); word-break: break-word; }
+.summary.needs { background: var(--amber-bg); border-color: var(--amber-line); }
+.summary.running { background: var(--blue-bg); border-color: color-mix(in srgb, var(--blue) 40%, transparent); }
+.summary.ready { background: var(--green-bg); border-color: color-mix(in srgb, var(--green) 40%, transparent); }
+.summary.failed { background: var(--red-bg); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+dl.kv { display: grid; grid-template-columns: 74px 1fr; gap: 3px 10px; margin: 0; font-size: 12.5px; }
+dl.kv dt { color: var(--muted); }
+dl.kv dd { margin: 0; word-break: break-all; min-width: 0; }
+.mono { font-family: var(--mono); font-size: 11.5px; }
+.pill { display: inline-flex; align-items: center; gap: 4px; padding: 0 7px; border-radius: 999px; font-size: 11px; line-height: 18px; border: 1px solid var(--line); background: var(--surface2); white-space: nowrap; }
+.pill.needs-you { color: var(--amber); border-color: var(--amber-line); background: var(--amber-bg); }
+.pill.running { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 45%, transparent); background: var(--blue-bg); }
+.pill.ready { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); background: var(--green-bg); }
+.pill.failed { color: var(--red); border-color: color-mix(in srgb, var(--red) 45%, transparent); background: var(--red-bg); }
+.pill.rec { color: var(--green); border-color: color-mix(in srgb, var(--green) 45%, transparent); }
+.badge { display: inline-flex; width: 16px; height: 16px; border-radius: 4px; color: #fff; font-size: 10px; font-weight: 700; align-items: center; justify-content: center; }
+.todo { list-style: none; margin: 0; padding: 0; }
+.todo li { display: flex; gap: 7px; padding: 2px 0; align-items: baseline; font-size: 12.5px; }
+.todo li .m { width: 14px; flex: none; text-align: center; }
+.todo li.completed { color: var(--muted); } .todo li.completed .m { color: var(--green); }
+.todo li.in_progress { font-weight: 600; } .todo li.in_progress .m { color: var(--blue); }
+.todo li.pending .m { color: var(--faint); }
+.bar { height: 4px; border-radius: 4px; background: var(--surface2); overflow: hidden; margin-bottom: 6px; }
+.bar i { display: block; height: 100%; background: var(--green); }
+/* action buttons */
+.cmdlabel { font-size: 11px; color: var(--muted); margin-top: 8px; display: flex; gap: 6px; align-items: center; }
+.links { display: flex; flex-direction: column; gap: 4px; }
+.lnk { display: flex; align-items: center; gap: 7px; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; text-align: left; width: 100%; }
+.lnk:hover { border-color: var(--accent); }
+.lnk .n { font-weight: 600; white-space: nowrap; }
+.lnk .d { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
+.lnk .r { color: var(--faint); font-size: 11px; white-space: nowrap; }
+.log { list-style: none; margin: 0; padding: 0; }
+.log li { font-family: var(--mono); font-size: 11px; padding: 2px 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log li b { color: var(--fg); font-weight: 500; }
+.txt { white-space: pre-wrap; word-break: break-word; font-size: 12.5px; max-height: 9.5em; overflow: hidden; position: relative; }
+.txt.more { max-height: none; }
+.morebtn { border: 0; background: none; color: var(--accent); cursor: pointer; padding: 2px 0; font-size: 12px; }
+.choices { display: flex; flex-direction: column; gap: 2px; }
+.note { font-size: 12px; color: var(--muted); }
+.gone { margin-top: 10px; padding: 6px 9px; border-radius: 7px; background: var(--surface2); color: var(--muted); font-size: 12px; }
+@media (max-width: 680px) {
+  header { padding: 6px 8px; gap: 5px; min-height: 0; max-width: 100%; overflow-x: hidden; }
+  .search { flex: 1 1 130px; min-width: 0; }
+  .search input { width: 100%; }
+  .ctl { flex-wrap: wrap; max-width: 100%; }
+  #panel { width: 100%; position: absolute; inset: 0; z-index: 15; border-left: 0; }
+  .hint, .legend { display: none; }
+}
+</style>
+</head>
+<body>
+<script src="wb-bridge.js"></script>
+<script src="nav.js"></script>
+<header>
+  <div class="brand wbn-hide"><span>loome 工作台</span><small>· 图</small></div>
+  <div class="chips" id="chips"></div>
+  <div class="sp"></div>
+  <div class="ctl">
+    <div class="seg" id="segLive" title="默认只显示活跃项：待答问题、未完成的 run、24 小时内活跃的会话及其上游">
+      <button data-v="live" class="on">仅活跃</button><button data-v="all">全部</button>
+    </div>
+    <span class="lbl">分组</span>
+    <div class="seg" id="segGroup">
+      <button data-v="iteration" class="on">迭代</button><button data-v="repo">仓库</button><button data-v="none">无</button>
+    </div>
+    <button class="btn" id="btnCollapse" title="折叠 / 展开所有分组">全部折叠</button>
+  </div>
+  <div class="search">
+    <span class="mag">⌕</span>
+    <input id="q" type="search" placeholder="搜索编号、标题、分支…  /" autocomplete="off" spellcheck="false">
+    <span class="cnt" id="qcnt"></span>
+  </div>
+  <div class="ctl">
+    <button class="btn" id="btnDecide" title="批量决策：打开全部待决策问题" style="color:var(--amber, #b45309);font-weight:600">◆ 批量决策 <b id="decN">0</b></button>
+    <button class="btn icon" id="zOut" title="缩小">−</button>
+    <button class="btn icon" id="zIn" title="放大">+</button>
+    <button class="btn" id="fit" title="适应屏幕 (F)">适应屏幕</button>
+    <button class="btn" id="fitw" title="按宽度铺满并回到顶部 (0)">回到顶部</button>
+  </div>
+  <div class="updated wbn-hide" id="updated"><span class="dot"></span><span id="updTxt">加载中…</span></div>
+</header>
+<main>
+  <div id="stage">
+    <div id="cols"></div>
+    <div id="cy"></div>
+    <div class="empty" id="empty"><b>全部清空</b><span>当前没有待答问题、运行中的 agent 或活跃会话</span></div>
+    <div class="legend" id="legend"></div>
+    <div id="rail" title="分组导航：点击跳转"></div>
+    <div class="hint">滚轮平移 · ⌘/Ctrl+滚轮或双指缩放<br>悬停看链路 · 点击看详情 · 点分组标题折叠</div>
+  </div>
+  <aside id="panel"></aside>
+</main>
+<div id="tip"><div class="t"></div><div class="s"></div></div>
+<div id="toast"></div>
+<div id="fatal"></div>
+<script>
+'use strict';
+(function () {
+/* =====================================================================
+   Constants and small helpers
+   ===================================================================== */
+const POLL_MS = 15000;
+const RANK = { 'needs-you': 0, failed: 1, running: 2, ready: 3, queued: 4, idle: 5, done: 6, none: 7 };
+const STATE_ZH = { 'needs-you': '等你', running: '运行中', queued: '排队', ready: '已就绪', idle: '空闲', failed: '失败', done: '完成', none: '未开工' };
+const KIND_ZH = { iteration: '迭代', intake: 'Intake', agent: 'Agent', branch: '分支', hitl: '问题' };
+const HITL_TYPE_ZH = { acceptance_release: '验收', permission_admin: '权限', triage_decision: '分诊' };
+const HOSTS = { C: { name: 'Claude Code', color: '#d97757' }, X: { name: 'Codex', color: '#202123' }, A: { name: 'Antigravity', color: '#3b78e7' } };
+const COL = { iteration: 0, intake: 260, agent: 550, branch: 880 };
+const W = { iteration: 214, intake: 244, agent: 274, branch: 250, hitl: 238, summary: 790 };
+const H = { card: 50, hitl: 28, summary: 46 };
+const ROW = 60, HROW = 34, BAND_GAP = 26, BAND_HEAD = 20;
+const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+const $ = (s) => document.querySelector(s);
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined && text !== null) e.textContent = String(text);
+  return e;
+}
+const str = (v) => (v === undefined || v === null) ? '' : String(v);
+function parseT(v) {
+  if (v === undefined || v === null || v === '') return NaN;
+  if (typeof v === 'number') return v;
+  return Date.parse(v);
+}
+function rel(t) {
+  const ms = parseT(t);
+  if (!isFinite(ms)) return '';
+  let s = Math.round((Date.now() - ms) / 1000);
+  const fut = s < 0; s = Math.abs(s);
+  let r;
+  if (s < 45) r = fut ? '马上' : '刚刚';
+  else if (s < 3600) r = Math.round(s / 60) + ' 分钟';
+  else if (s < 86400) r = Math.round(s / 3600) + ' 小时';
+  else r = Math.round(s / 86400) + ' 天';
+  if (s < 45) return r;
+  return fut ? r + '后' : r + '前';
+}
+function absT(t) {
+  const ms = parseT(t);
+  if (!isFinite(ms)) return '';
+  const d = new Date(ms), p = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+function shq(s) {
+  s = str(s);
+  if (/^[A-Za-z0-9_\/.~:@%+=,-]+$/.test(s)) return s;
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+function oneLine(s) { return str(s).replace(/\s+/g, ' ').trim(); }
+function hostLetter(h, hasSession) {
+  h = str(h).toLowerCase();
+  if (h.includes('codex')) return 'X';
+  if (h.includes('antigravity') || h.includes('agy') || h.includes('gemini')) return 'A';
+  if (h.includes('claude')) return 'C';
+  return hasSession ? 'C' : '';
+}
+function repoOf(path) {
+  path = str(path);
+  if (!path) return '';
+  let m = path.match(/\/autopilot\/worktrees\/([^/]+)/);
+  if (m) {
+    const b = m[1];
+    const mm = b.match(/^(.*?)-(?:IN|repro|fb)-/);
+    return mm ? mm[1] : b.replace(/-[0-9a-f]{6}$/, '');
+  }
+  m = path.match(/\/code\/loome-worktrees\//); if (m) return 'loome';
+  m = path.match(/\/code\/([^/]+)/); if (m) return m[1];
+  m = path.match(/\/\.loome(?:\/|$)/); if (m) return '.loome';
+  return path.split('/').filter(Boolean).pop() || '';
+}
+function parseShortstat(s) {
+  s = str(s);
+  const f = s.match(/(\d+) files? changed/), a = s.match(/(\d+) insertions?/), d = s.match(/(\d+) deletions?/);
+  return { files: f ? +f[1] : 0, add: a ? +a[1] : 0, del: d ? +d[1] : 0, any: !!s };
+}
+function gitAhead(g) { if (!g) return null; const v = g.ahead !== undefined ? g.ahead : g.commits_ahead; return (v === undefined || v === null) ? null : +v; }
+function commitsLine(g) {
+  if (!g) return '';
+  const n = gitAhead(g), st = parseShortstat(g.shortstat);
+  const parts = [];
+  if (n !== null) parts.push(n + ' commits');
+  if (st.any) parts.push('+' + st.add + ' −' + st.del);
+  return parts.join(', ');
+}
+function shortRun(id) { id = str(id); const m = id.match(/-([0-9a-f]{6})$/); return m ? m[1] : id.slice(0, 8); }
+function intakeName(it) { return it ? (it.number || it.alias || '') : ''; }
+function cssv(n) { return getComputedStyle(document.documentElement).getPropertyValue(n).trim(); }
+
+/* =====================================================================
+   Model: unify loome runs and Claude sessions into agents
+   ===================================================================== */
+function buildModel(d) {
+  const L = d.loome || {}, links = d.links || {}, act = d.activity || {};
+  const now = Date.now();
+  const runs = [];
+  for (const [st, arr] of Object.entries(L.runs || {})) for (const r of (arr || [])) runs.push(Object.assign({ status: st }, r));
+  const iterations = new Map();
+  for (const it of (L.iterations || [])) iterations.set(it.id, { ent: 'it:' + it.id, type: 'iteration', raw: it });
+  const intakes = new Map();
+  for (const it of ((L.intake || {}).open || [])) intakes.set(it.id, { ent: 'in:' + it.id, type: 'intake', raw: it });
+  for (const [id, info] of Object.entries(links.intake_by_id || {})) {
+    if (!intakes.has(id)) intakes.set(id, { ent: 'in:' + id, type: 'intake', raw: Object.assign({ id }, info) });
+  }
+  // intake -> iteration (work_items, or an iteration named after the intake alias)
+  const iterByNumber = new Map();
+  for (const it of iterations.values()) iterByNumber.set(it.raw.number, it);
+  for (const ik of intakes.values()) {
+    let p = null;
+    for (const w of (ik.raw.work_items || [])) if (iterations.has(w)) { p = iterations.get(w); break; }
+    if (!p && ik.raw.alias && iterByNumber.has(ik.raw.alias)) p = iterByNumber.get(ik.raw.alias);
+    ik.iter = p; ik.agents = []; ik.hitls = [];
+  }
+  for (const it of iterations.values()) it.intakes = [];
+  for (const ik of intakes.values()) if (ik.iter) ik.iter.intakes.push(ik);
+
+  // agents
+  const agents = new Map();
+  const runBySession = new Map();
+  const sessionRun = links.session_run || {};
+  for (const r of runs) {
+    const a = { ent: 'run:' + r.run_id, type: 'agent', sub: 'run', run: r, hitls: [] };
+    if (r.session_id) runBySession.set(r.session_id, a);
+    agents.set(a.ent, a);
+  }
+  for (const [sid, rid] of Object.entries(sessionRun)) {
+    const a = agents.get('run:' + rid);
+    if (a && !runBySession.has(sid)) runBySession.set(sid, a);
+  }
+  const sessIds = new Set();
+  for (const s of (d.sessions || [])) {
+    sessIds.add(s.sessionId);
+    const ra = runBySession.get(s.sessionId);
+    if (ra) { ra.session = s; ra.act = act[s.sessionId]; continue; }
+    agents.set('ses:' + s.sessionId, { ent: 'ses:' + s.sessionId, type: 'agent', sub: 'session', session: s, act: act[s.sessionId], hitls: [] });
+  }
+  for (const [sid, ac] of Object.entries(act)) {
+    if (sessIds.has(sid)) continue;
+    const ra = runBySession.get(sid);
+    if (ra) { ra.act = ac; continue; }
+    agents.set('ses:' + sid, { ent: 'ses:' + sid, type: 'agent', sub: 'session', ended: true, session: { sessionId: sid, cwd: ac.cwd }, act: ac, hitls: [] });
+  }
+  for (const a of agents.values()) {
+    const r = a.run, s = a.session, ac = a.act;
+    a.sid = (r && r.session_id) || (s && s.sessionId) || null;
+    a.intake = r && r.intake_ref ? intakes.get(r.intake_ref) || null : null;
+    if (a.intake) a.intake.agents.push(a);
+    a.path = (r && r.worktree) || (ac && ac.cwd) || (s && s.cwd) || '';
+    a.cwd = (r && r.worktree) || (s && s.cwd) || (ac && ac.cwd) || '';
+    a.repo = repoOf(a.path);
+    let br = r ? r.branch : null;
+    if (!br && ac && ac.git_branch && ac.git_branch !== 'HEAD') br = ac.git_branch;
+    a.branch = br || null;
+    a.git = r ? r.git : null;
+    a.host = r ? hostLetter(r.host + ' ' + (r.pool || ''), !!r.session_id) : 'C';
+    const tAct = ac ? parseT(ac.last_event_at) : NaN;
+    const tStart = s ? parseT(s.startedAt) : NaN;
+    const tRun = r ? parseT(r.updated_at) : NaN;
+    a.lastT = Math.max(isFinite(tAct) ? tAct : 0, isFinite(tRun) ? tRun : 0, isFinite(tStart) ? tStart : 0) || null;
+  }
+  // HITL
+  const hitls = [];
+  const hitlRun = links.hitl_run || {};
+  for (const h of WBQuestions.pending(d)) {
+    const o = h.origin || {};
+    const rid = o.run_id || hitlRun[h.id];
+    const x = { ent: 'h:' + h.id, type: 'hitl', raw: h, parent: null };
+    if (rid && agents.has('run:' + rid)) { x.parent = agents.get('run:' + rid); x.parent.hitls.push(x); }
+    else if (o.record_kind === 'intake' && o.ref && intakes.has(o.ref)) { x.parent = intakes.get(o.ref); x.parent.hitls.push(x); }
+    hitls.push(x);
+  }
+  // states + summaries
+  for (const a of agents.values()) {
+    const r = a.run, s = a.session, ac = a.act;
+    let st;
+    const sstat = str(s && s.status).toLowerCase();
+    const recent = ac && isFinite(parseT(ac.last_event_at)) && (now - parseT(ac.last_event_at) < 120000) && !ac.ends_turn;
+    if (a.hitls.length) st = 'needs-you';
+    else if (r) {
+      st = { manual: 'idle', running: 'running', queued: 'queued', interrupted: 'queued', waiting: 'queued', ready: 'ready', failed: 'failed', done: 'done' }[r.status] || 'queued';
+    } else if (/wait|input|permission|block|attention/.test(sstat)) st = 'needs-you';
+    else if (sstat === 'busy' || sstat === 'running' || recent) st = 'running';
+    else st = 'idle';
+    if (r && r.status === 'running' && st !== 'needs-you') st = 'running';
+    a.state = st;
+    a.title = oneLine((s && s.name) || (ac && ac.title) || (ac && ac.first_prompt) || (a.intake ? a.intake.raw.title : '') || (r ? r.task_type || r.kind : '') || '会话');
+    a.label = r ? `${r.task_type || r.kind || 'run'} · ${shortRun(r.run_id)}` : oneLine((s && s.name) || (ac && ac.title) || (ac && ac.first_prompt) || ('会话 ' + str(a.sid).slice(0, 8)));
+    a.summary = r?.status === 'manual' && !a.hitls.length ? '已暂停，暂无待答问题' : agentSummary(a);
+    a.live = r ? r.status !== 'done' : (!a.ended && a.lastT && (now - a.lastT < 86400000));
+    if (a.state === 'needs-you') a.live = true;
+  }
+  return { iterations, intakes, agents, hitls, generated: d.generated_at, L, errors: d.errors || {}, raw: d };
+}
+function currentTodo(ac) {
+  const t = ac && Array.isArray(ac.todos) ? ac.todos : null;
+  if (!t) return null;
+  return t.find((x) => x.status === 'in_progress') || null;
+}
+function agentSummary(a) {
+  const r = a.run, ac = a.act;
+  switch (a.state) {
+    case 'needs-you':
+      if (a.hitls.length) return '问：' + oneLine(a.hitls[0].raw.title);
+      if (r && r.status === 'manual') return '需人工处理' + (r.error_code ? '：' + r.error_code : '') + (a.branch ? ' · ' + a.branch : '');
+      return '等待你的输入';
+    case 'running': {
+      const td = currentTodo(ac);
+      if (td) return '● ' + oneLine(td.content);
+      if (ac && ac.last_tool && ac.last_tool.name) return ac.last_tool.name + ' ' + oneLine(ac.last_tool.target);
+      return '运行中' + (r && r.pool ? ' · ' + r.pool : '');
+    }
+    case 'ready': return (a.branch || '分支') + (commitsLine(a.git) ? ' · ' + commitsLine(a.git) : '');
+    case 'queued': return (r && r.wait_reason) ? '等待：' + oneLine(r.wait_reason) : '排队中' + (r && r.pool ? ' · ' + r.pool : '');
+    case 'failed': return '失败' + (r && (r.error_code || r.error_detail) ? '：' + oneLine(r.error_code || r.error_detail) : '');
+    case 'done': return '已完成' + (a.branch ? ' · ' + a.branch : '');
+    default:
+      if (ac && ac.last_prompt) return '上次：' + oneLine(ac.last_prompt);
+      if (ac && ac.last_assistant_text) return oneLine(ac.last_assistant_text);
+      return '空闲';
+  }
+}
+function worst(states) {
+  let best = 'none';
+  for (const s of states) if (RANK[s] < RANK[best]) best = s;
+  return best;
+}
+
+/* =====================================================================
+   View: filter (live / all) + bands (iteration / repo / none) + layout
+   ===================================================================== */
+const opts = { live: true, group: 'iteration' };
+const collapsed = new Map();      // bandKey -> bool (user choice)
+let M = null;                     // model
+let V = null;                     // current view
+function view() {
+  const m = M;
+  const inc = { agents: new Set(), intakes: new Set(), iters: new Set(), hitls: new Set() };
+  const addAgent = (a) => { inc.agents.add(a); if (a.intake) { inc.intakes.add(a.intake); if (a.intake.iter) inc.iters.add(a.intake.iter); } };
+  for (const a of m.agents.values()) if (!opts.live || a.live) addAgent(a);
+  for (const h of m.hitls) {
+    inc.hitls.add(h);
+    if (h.parent && h.parent.type === 'agent') addAgent(h.parent);
+    if (h.parent && h.parent.type === 'intake') { inc.intakes.add(h.parent); if (h.parent.iter) inc.iters.add(h.parent.iter); }
+  }
+  if (!opts.live) { for (const i of m.intakes.values()) { inc.intakes.add(i); if (i.iter) inc.iters.add(i.iter); } for (const it of m.iterations.values()) inc.iters.add(it); }
+
+  const agentState = (a) => a.state;
+  const intakeAgents = (ik) => ik.agents.filter((a) => inc.agents.has(a));
+  const intakeState = (ik, repo) => worst(intakeAgents(ik).filter((a) => !repo || a.repo === repo).map(agentState).concat(ik.hitls.length && !repo ? ['needs-you'] : []));
+  const agentOrder = (a, b) => (a.run ? 0 : 1) - (b.run ? 0 : 1) || (parseT(a.run && a.run.created_at) || 0) - (parseT(b.run && b.run.created_at) || 0) || (parseT(b.session && b.session.startedAt) || 0) - (parseT(a.session && a.session.startedAt) || 0) || (a.ent < b.ent ? -1 : 1);
+  const intakeOrder = (a, b) => (intakeAgents(b).length ? 1 : 0) - (intakeAgents(a).length ? 1 : 0) || (b.hitls.length ? 1 : 0) - (a.hitls.length ? 1 : 0) || (parseT(b.raw.received_at) || 0) - (parseT(a.raw.received_at) || 0);
+  const iterLive = (it) => it.intakes.some((ik) => intakeAgents(ik).length || ik.hitls.length);
+  const iterOrder = (a, b) => (iterLive(b) ? 1 : 0) - (iterLive(a) ? 1 : 0) || (b.raw.status === 'in_progress' ? 1 : 0) - (a.raw.status === 'in_progress' ? 1 : 0) || str(a.raw.number).localeCompare(str(b.raw.number));
+
+  // A band = { key, title, sub, trees: [ { iter, blocks: [ { intake, agents: [], ihitls: [] } ] } ], loose: [agents], orphans: [hitls] }
+  const bands = [];
+  const blockFor = (ik, repo) => ({ intake: ik, agents: intakeAgents(ik).filter((a) => !repo || a.repo === repo).sort(agentOrder), ihitls: (repo ? [] : ik.hitls.filter((h) => inc.hitls.has(h))) });
+  const unparented = [...inc.agents].filter((a) => !a.intake).sort(agentOrder);
+  const orphans = [...inc.hitls].filter((h) => !h.parent);
+  if (opts.group !== 'repo') {
+    const its = [...inc.iters].sort(iterOrder);
+    for (const it of its) {
+      const blocks = it.intakes.filter((ik) => inc.intakes.has(ik)).sort(intakeOrder).map((ik) => blockFor(ik));
+      bands.push({ key: 'iter:' + it.raw.id, kind: 'iteration', title: '迭代 ' + str(it.raw.number), ent: it, trees: [{ iter: it, blocks }], loose: [], orphans: [] });
+    }
+    const noIter = [...inc.intakes].filter((ik) => !ik.iter).sort(intakeOrder);
+    const live = noIter.filter((ik) => intakeAgents(ik).length || ik.hitls.length);
+    const rest = noIter.filter((ik) => !(intakeAgents(ik).length || ik.hitls.length));
+    if (live.length) bands.push({ key: 'noiter', kind: 'noiter', title: '无迭代的 intake', trees: [{ iter: null, blocks: live.map((ik) => blockFor(ik)) }], loose: [], orphans: [] });
+    if (rest.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的 intake', trees: [{ iter: null, blocks: rest.map((ik) => blockFor(ik)) }], loose: [], orphans: [], bigDefault: true });
+    if (unparented.length) bands.push({ key: 'solo', kind: 'solo', title: '独立会话与 run（未关联 intake）', trees: [], loose: unparented, orphans: [] });
+  } else {
+    const repos = new Map();
+    for (const a of inc.agents) { const k = a.repo || '（未知仓库）'; if (!repos.has(k)) repos.set(k, []); repos.get(k).push(a); }
+    const names = [...repos.keys()].sort((a, b) => {
+      const sa = worst(repos.get(a).map(agentState)), sb = worst(repos.get(b).map(agentState));
+      return a.localeCompare(b) * 0 || (repos.get(b).length - repos.get(a).length) || a.localeCompare(b) || RANK[sa] - RANK[sb];
+    });
+    for (const name of names) {
+      const ags = repos.get(name);
+      const iks = [...new Set(ags.filter((a) => a.intake).map((a) => a.intake))];
+      const its = [...new Set(iks.filter((ik) => ik.iter).map((ik) => ik.iter))].sort(iterOrder);
+      const trees = its.map((it) => ({ iter: it, blocks: iks.filter((ik) => ik.iter === it).sort(intakeOrder).map((ik) => blockFor(ik, name)) }));
+      const noIt = iks.filter((ik) => !ik.iter).sort(intakeOrder);
+      if (noIt.length) trees.push({ iter: null, blocks: noIt.map((ik) => blockFor(ik, name)) });
+      bands.push({ key: 'repo:' + name, kind: 'repo', title: '仓库 ' + name, repo: name, trees, loose: ags.filter((a) => !a.intake).sort(agentOrder), orphans: [] });
+    }
+    // intakes with only HITL (triage) or nothing
+    const rest = [...inc.intakes].filter((ik) => !intakeAgents(ik).length).sort(intakeOrder);
+    const withQ = rest.filter((ik) => ik.hitls.length), plain = rest.filter((ik) => !ik.hitls.length);
+    if (withQ.length) bands.push({ key: 'triage', kind: 'triage', title: '待分诊的 intake', trees: groupByIter(withQ, blockFor, iterOrder), loose: [], orphans: [] });
+    if (plain.length) bands.push({ key: 'unstarted', kind: 'unstarted', title: '未开工的 intake', trees: groupByIter(plain, blockFor, iterOrder), loose: [], orphans: [], bigDefault: true });
+  }
+  if (orphans.length) bands.push({ key: 'orphans', kind: 'orphans', title: '其他待答问题（无所属 run）', trees: [], loose: [], orphans });
+  return layout(bands, inc);
+}
+function groupByIter(iks, blockFor, iterOrder) {
+  const byIt = new Map();
+  for (const ik of iks) { const k = ik.iter || null; if (!byIt.has(k)) byIt.set(k, []); byIt.get(k).push(ik); }
+  const keys = [...byIt.keys()].sort((a, b) => (a ? 0 : 1) - (b ? 0 : 1) || (a && b ? iterOrder(a, b) : 0));
+  return keys.map((k) => ({ iter: k, blocks: byIt.get(k).map((ik) => blockFor(ik)) }));
+}
+
+function bandStats(b) {
+  const ags = new Set(), iks = new Set(), hs = new Set();
+  for (const t of b.trees) for (const bl of t.blocks) { iks.add(bl.intake); for (const a of bl.agents) { ags.add(a); a.hitls.forEach((h) => hs.add(h)); } bl.ihitls.forEach((h) => hs.add(h)); }
+  for (const a of b.loose) { ags.add(a); a.hitls.forEach((h) => hs.add(h)); }
+  b.orphans.forEach((h) => hs.add(h));
+  const cnt = {}; for (const a of ags) cnt[a.state] = (cnt[a.state] || 0) + 1;
+  const nodes = iks.size + ags.size + hs.size + b.trees.length;
+  return { intakes: iks.size, agents: ags.size, hitls: hs.size, cnt, nodes, state: worst([...ags].map((a) => a.state).concat(hs.size ? ['needs-you'] : [])) };
+}
+function isCollapsed(b, st) {
+  if (opts.group === 'none') return false;
+  if (collapsed.has(b.key)) return collapsed.get(b.key);
+  return !!b.bigDefault && st.nodes > 24;
+}
+function statLine(st) {
+  const p = [];
+  if (st.intakes) p.push(st.intakes + ' intake');
+  if (st.agents) p.push(st.agents + ' agent');
+  const c = st.cnt;
+  const q = st.hitls ? st.hitls : 0;
+  if (q) p.push('◆' + q + ' 待答');
+  if (c.running) p.push('●' + c.running + ' 运行');
+  if (c.ready) p.push('✓' + c.ready + ' 待验收');
+  if (c.failed) p.push('✕' + c.failed + ' 失败');
+  if (c.queued) p.push('◌' + c.queued + ' 排队');
+  return p.join(' · ');
+}
+
+function layout(bands, inc) {
+  const nodes = [], edges = [];
+  const index = new Map();        // node id -> spec
+  const byEnt = new Map();        // ent -> [node id]
+  const branchPlaced = new Map(); // branch key -> node id
+  const grouped = opts.group !== 'none';
+  let y = 34;
+  const addNode = (n) => { nodes.push(n); index.set(n.id, n); if (n.ent) { if (!byEnt.has(n.ent)) byEnt.set(n.ent, []); byEnt.get(n.ent).push(n.id); } return n; };
+  const addEdge = (s, t, cls) => { const id = s + '>' + t; if (index.has(id)) return; index.set(id, true); edges.push({ id, source: s, target: t, cls: cls || '' }); };
+  const dup = (b) => opts.group === 'repo' ? '@' + b.key : '';
+  const place = (spec, colX, top, w, h) => { spec.x = colX + w / 2; spec.y = top + h / 2; spec.w = w; spec.h = h; return spec; };
+
+  for (const b of bands) {
+    const st = bandStats(b);
+    b.stats = st;
+    const parent = grouped ? 'band:' + b.key : null;
+    const isC = isCollapsed(b, st);
+    b.y0 = y;
+    if (isC) {
+      addNode(place({ id: 'band:' + b.key, ent: 'band:' + b.key, kind: 'summary', band: b, stats: st, state: st.state }, COL.iteration, y, W.summary, H.summary));
+      y += H.summary;
+      b.y1 = y; b.collapsed = true;
+      y += BAND_GAP;
+      continue;
+    }
+    if (grouped) {
+      addNode({ id: parent, kind: 'band', band: b, stats: st, compound: true });
+      addNode({ id: 'hdr:' + b.key, kind: 'hdr', band: b, parent, x: COL.iteration + 1, y: y + 3, w: 2, h: 2, label: '▾ ' + (b.kind === 'iteration' ? '迭代：' + fit(b.ent.raw.title, F1, 360) : b.title) + (statLine(st) ? '   ' + statLine(st) : '') });
+      y += BAND_HEAD;
+    }
+    const putAgent = (a, top) => {
+      const nid = a.ent + dup(b);
+      addNode(place({ id: nid, ent: a.ent, kind: 'agent', obj: a, state: a.state, parent }, COL.agent, top, W.agent, H.card));
+      let cy2 = top + ROW;
+      for (const h of a.hitls) {
+        if (!inc.hitls.has(h)) continue;
+        const hid = h.ent + dup(b);
+        addNode(place({ id: hid, ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.agent + 30, cy2 - 6, W.hitl, H.hitl));
+        addEdge(nid, hid, 'q');
+        cy2 += HROW;
+      }
+      if (a.branch) {
+        const bk = (a.repo || '?') + ':' + a.branch + (opts.group === 'repo' ? dup(b) : '');
+        let bid = branchPlaced.get(bk);
+        if (!bid) {
+          bid = 'br:' + bk;
+          const brObj = { type: 'branch', key: bk, repo: a.repo, branch: a.branch, agents: [], ent: 'br:' + (a.repo || '?') + ':' + a.branch };
+          addNode(place({ id: bid, ent: brObj.ent, kind: 'branch', obj: brObj, parent: opts.group === 'repo' ? parent : null }, COL.branch, top, W.branch, H.card));
+          branchPlaced.set(bk, bid);
+        }
+        index.get(bid).obj.agents.push(a);
+        addEdge(nid, bid, 'br');
+      }
+      return cy2;
+    };
+    for (const t of b.trees) {
+      const tTop = y;
+      let itId = null;
+      if (t.iter) {
+        itId = t.iter.ent + dup(b);
+        addNode(place({ id: itId, ent: t.iter.ent, kind: 'iteration', obj: t.iter, parent }, COL.iteration, tTop, W.iteration, H.card));
+      }
+      for (const bl of t.blocks) {
+        const top = y;
+        const ikId = bl.intake.ent + dup(b);
+        addNode(place({ id: ikId, ent: bl.intake.ent, kind: 'intake', obj: bl.intake, parent, repo: b.repo }, COL.intake, top, W.intake, H.card));
+        if (itId) addEdge(itId, ikId);
+        let ay = top;
+        for (const a of bl.agents) { ay = putAgent(a, ay); addEdge(ikId, a.ent + dup(b)); }
+        let iy = top + ROW;
+        for (const h of bl.ihitls) {
+          const hid = h.ent + dup(b);
+          addNode(place({ id: hid, ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.intake + 30, iy - 6, W.hitl, H.hitl));
+          addEdge(ikId, hid, 'q');
+          iy += HROW;
+        }
+        y = Math.max(ay, iy, top + ROW);
+      }
+      if (!t.blocks.length && t.iter) y = tTop + ROW;
+    }
+    for (const a of b.loose) y = putAgent(a, y);
+    for (const h of b.orphans) {
+      addNode(place({ id: h.ent + dup(b), ent: h.ent, kind: 'hitl', obj: h, state: 'needs-you', parent }, COL.agent + 30, y, W.hitl, H.hitl));
+      y += HROW;
+    }
+    b.y1 = y; b.collapsed = false;
+    y += BAND_GAP - (grouped ? 0 : 10);
+  }
+  // derived states for iteration / intake / branch
+  for (const n of nodes) {
+    if (n.kind === 'intake') n.state = intakeStateFor(n.obj, inc, n.repo);
+    else if (n.kind === 'iteration') n.state = worst(n.obj.intakes.filter((ik) => inc.intakes.has(ik)).map((ik) => intakeStateFor(ik, inc)));
+    else if (n.kind === 'branch') n.state = worst(n.obj.agents.map((a) => a.state === 'needs-you' && a.run && a.run.status === 'ready' ? 'ready' : a.state));
+  }
+  return { nodes, edges, index, byEnt, bands, inc, height: y };
+}
+function intakeStateFor(ik, inc, repo) {
+  const ags = ik.agents.filter((a) => inc.agents.has(a) && (!repo || a.repo === repo));
+  const s = ags.map((a) => a.state);
+  if (!repo && ik.hitls.some((h) => inc.hitls.has(h))) s.push('needs-you');
+  return worst(s);
+}
+
+/* =====================================================================
+   Card images: each node face is an SVG built with DOM APIs (text via
+   textContent), serialized and used as the node's background image.
+   ===================================================================== */
+const SVGNS = 'http://www.w3.org/2000/svg';
+const FONT = '-apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", sans-serif';
+const MONO = 'ui-monospace, "SF Mono", Menlo, monospace';
+const mctx = document.createElement('canvas').getContext('2d');
+const imgCache = new Map();
+let PAL = {};
+function readPalette() {
+  PAL = {};
+  for (const k of ['fg', 'muted', 'faint', 'surface', 'surface2', 'amber', 'amber-bg', 'amber-line', 'blue', 'blue-bg', 'green', 'green-bg', 'red', 'red-bg', 'grey', 'edge', 'accent', 'line', 'line2', 'band', 'band-line', 'canvas'])
+    PAL[k] = cssv('--' + k);
+  imgCache.clear();
+}
+function fit(text, font, maxW) {
+  text = oneLine(text);
+  mctx.font = font;
+  if (mctx.measureText(text).width <= maxW) return text;
+  let lo = 0, hi = text.length;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (mctx.measureText(text.slice(0, mid) + '…').width <= maxW) lo = mid; else hi = mid - 1; }
+  return text.slice(0, lo).replace(/\s+$/, '') + '…';
+}
+function textW(text, font) { mctx.font = font; return mctx.measureText(text).width; }
+function sv(tag, attrs, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, String(v));
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function stateColor(st) {
+  return { 'needs-you': PAL.amber, running: PAL.blue, queued: PAL.grey, ready: PAL.green, idle: PAL.faint, failed: PAL.red, done: PAL.faint, none: PAL.faint }[st] || PAL.faint;
+}
+// state icon (shape + colour), drawn into an SVG group at (cx, cy)
+function stateIcon(g, st, cx, cy, frame) {
+  const c = stateColor(st);
+  switch (st) {
+    case 'needs-you': g.appendChild(sv('path', { d: `M${cx} ${cy - 6.5}L${cx + 6.5} ${cy}L${cx} ${cy + 6.5}L${cx - 6.5} ${cy}Z`, fill: c })); break;
+    case 'running': {
+      g.appendChild(sv('circle', { cx, cy, r: 5.6, fill: 'none', stroke: c, 'stroke-opacity': .25, 'stroke-width': 2.2 }));
+      const a0 = ((frame || 0) * 45) * Math.PI / 180, a1 = a0 + Math.PI * 1.1, r = 5.6;
+      g.appendChild(sv('path', { d: `M${cx + r * Math.cos(a0)} ${cy + r * Math.sin(a0)}A${r} ${r} 0 0 1 ${cx + r * Math.cos(a1)} ${cy + r * Math.sin(a1)}`, fill: 'none', stroke: c, 'stroke-width': 2.2, 'stroke-linecap': 'round' }));
+      break;
+    }
+    case 'queued': g.appendChild(sv('circle', { cx, cy, r: 5.4, fill: 'none', stroke: c, 'stroke-width': 1.6, 'stroke-dasharray': '2.4 2.2' })); break;
+    case 'ready':
+      g.appendChild(sv('circle', { cx, cy, r: 6.6, fill: c }));
+      g.appendChild(sv('path', { d: `M${cx - 3} ${cy + .2}L${cx - .8} ${cy + 2.4}L${cx + 3.2} ${cy - 2.2}`, fill: 'none', stroke: '#fff', 'stroke-width': 1.7, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+      break;
+    case 'failed':
+      g.appendChild(sv('circle', { cx, cy, r: 6.6, fill: c }));
+      g.appendChild(sv('path', { d: `M${cx - 2.4} ${cy - 2.4}L${cx + 2.4} ${cy + 2.4}M${cx + 2.4} ${cy - 2.4}L${cx - 2.4} ${cy + 2.4}`, stroke: '#fff', 'stroke-width': 1.7, 'stroke-linecap': 'round' }));
+      break;
+    case 'done':
+      g.appendChild(sv('path', { d: `M${cx - 4} ${cy}L${cx - 1.2} ${cy + 2.8}L${cx + 4.2} ${cy - 3}`, fill: 'none', stroke: c, 'stroke-width': 1.8, 'stroke-linecap': 'round', 'stroke-linejoin': 'round' }));
+      break;
+    case 'idle': g.appendChild(sv('circle', { cx, cy, r: 5, fill: 'none', stroke: c, 'stroke-width': 1.5 })); break;
+    default: g.appendChild(sv('rect', { x: cx - 4, y: cy - 4, width: 8, height: 8, rx: 2, fill: 'none', stroke: c, 'stroke-width': 1.4 }));
+  }
+}
+function branchIcon(g, cx, cy, c) {
+  g.appendChild(sv('path', { d: `M${cx - 3} ${cy - 5}V${cy + 5}M${cx + 3.5} ${cy - 3}c0 3.5-6.5 2.5-6.5 6`, fill: 'none', stroke: c, 'stroke-width': 1.5, 'stroke-linecap': 'round' }));
+  g.appendChild(sv('circle', { cx: cx - 3, cy: cy + 5.5, r: 1.8, fill: PAL.surface, stroke: c, 'stroke-width': 1.4 }));
+  g.appendChild(sv('circle', { cx: cx + 3.5, cy: cy - 4.5, r: 1.8, fill: PAL.surface, stroke: c, 'stroke-width': 1.4 }));
+}
+function svgURI(svg) { return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(new XMLSerializer().serializeToString(svg)); }
+const F1 = `600 12.5px ${FONT}`, F2 = `400 11.5px ${FONT}`, FR = `400 11px ${FONT}`, FM1 = `600 11.5px ${MONO}`;
+// generic two-line card: icon | line1 (bold) ...... right | line2 (muted)
+function cardImage(o) {
+  const key = JSON.stringify(o);
+  const hit = imgCache.get(key);
+  if (hit) return hit;
+  const w = o.w, h = o.h, S = 3;
+  const svg = sv('svg', { xmlns: SVGNS, width: w * S, height: h * S, viewBox: `0 0 ${w} ${h}` });
+  const g = sv('g', {}); svg.appendChild(g);
+  const one = h < 40;
+  const iy = one ? h / 2 : 17;
+  if (o.icon === 'branch') branchIcon(g, 15, iy, stateColor(o.state === 'none' ? 'idle' : o.state));
+  else stateIcon(g, o.state, 15, iy, o.frame);
+  let right = w - 9;
+  if (o.badge && HOSTS[o.badge]) {
+    const bx = right - 15;
+    g.appendChild(sv('rect', { x: bx, y: iy - 7.5, width: 15, height: 15, rx: 3.5, fill: HOSTS[o.badge].color }));
+    g.appendChild(sv('text', { x: bx + 7.5, y: iy + 3.6, 'text-anchor': 'middle', fill: '#fff', 'font-family': FONT, 'font-size': 9.5, 'font-weight': 700 }, o.badge));
+    right = bx - 6;
+  }
+  if (o.right) {
+    const t = fit(o.right, FR, 92);
+    g.appendChild(sv('text', { x: right, y: iy + 4, 'text-anchor': 'end', fill: PAL.faint, 'font-family': FONT, 'font-size': 11 }, t));
+    right -= textW(t, FR) + 8;
+  }
+  const x0 = 28;
+  const f1 = o.mono ? FM1 : F1;
+  g.appendChild(sv('text', { x: x0, y: iy + 4.3, fill: o.line1Color || PAL.fg, 'font-family': o.mono ? MONO : FONT, 'font-size': o.mono ? 11.5 : 12.5, 'font-weight': 600 }, fit(o.line1, f1, right - x0)));
+  if (!one && o.line2) {
+    g.appendChild(sv('text', { x: x0, y: 37.5, fill: o.line2Color || PAL.muted, 'font-family': FONT, 'font-size': 11.5 }, fit(o.line2, F2, w - x0 - 10)));
+  }
+  const uri = svgURI(svg);
+  if (imgCache.size > 4000) imgCache.clear();
+  imgCache.set(key, uri);
+  return uri;
+}
+function nodeFace(n, frame) {
+  const o = n.obj;
+  switch (n.kind) {
+    case 'iteration': {
+      const r = o.raw;
+      return cardImage({ w: n.w, h: n.h, state: n.state, line1: str(r.number) || str(r.alias), right: [r.phase, r.status].filter(Boolean).join(' · '), line2: r.title });
+    }
+    case 'intake': {
+      const r = o.raw;
+      return cardImage({ w: n.w, h: n.h, state: n.state, line1: intakeName(r), right: [r.priority, r.kind].filter(Boolean).join(' · '), line2: r.title });
+    }
+    case 'agent':
+      return cardImage({ w: n.w, h: n.h, state: n.state, frame: n.state === 'running' ? frame || 0 : 0, line1: o.label, badge: o.host, right: o.lastT ? rel(o.lastT) : '', line2: o.summary, line2Color: n.state === 'needs-you' ? PAL.amber : (n.state === 'failed' ? PAL.red : PAL.muted) });
+    case 'branch': {
+      const a0 = o.agents.find((a) => a.git) || o.agents[0];
+      const cl = a0 && a0.git ? commitsLine(a0.git) : '';
+      const extra = o.agents.length > 1 ? o.agents.length + ' 个 agent' : '';
+      return cardImage({ w: n.w, h: n.h, state: n.state, icon: 'branch', mono: true, line1: o.branch, line2: [o.repo, cl, extra].filter(Boolean).join(' · ') });
+    }
+    case 'hitl': {
+      const r = o.raw;
+      return cardImage({ w: n.w, h: n.h, state: 'needs-you', line1: (HITL_TYPE_ZH[r.hitl_type] || '问题') + ' · ' + oneLine(r.title), line1Color: PAL.fg, right: rel(r.created_at) });
+    }
+    case 'summary': {
+      const st = n.stats, b = n.band;
+      const t = b.kind === 'iteration' ? b.title + ' · ' + oneLine(b.ent.raw.title) : b.title;
+      return cardImage({ w: n.w, h: n.h, state: st.state, line1: '▸ ' + t, right: '点击展开', line2: statLine(st) || '空' });
+    }
+  }
+  return null;
+}
+
+/* =====================================================================
+   Cytoscape
+   ===================================================================== */
+let cy = null;
+let selected = null;      // ent of selected node
+let hovered = null;
+let searchState = { q: '', ids: [], i: -1, pred: null, chip: null };
+let lastOk = 0, lastErr = null, firstRender = true;
+let spinFrame = 0;
+
+function cyStyle() {
+  const P = PAL;
+  const tint = (st) => ({ 'needs-you': P['amber-bg'], running: P['blue-bg'], ready: P['green-bg'], failed: P['red-bg'] }[st] || P.surface);
+  const border = (st) => ({ 'needs-you': P['amber-line'], running: P.blue, ready: P.green, failed: P.red, queued: P.grey, idle: P.line2, done: P.line, none: P.line2 }[st] || P.line2);
+  return [
+    { selector: 'node', style: {
+      'shape': 'round-rectangle', 'corner-radius': 9,
+      'background-color': (e) => tint(e.data('state')), 'background-image': 'data(img)', 'background-fit': 'contain',
+      'background-width': '100%', 'background-height': '100%', 'background-clip': 'node', 'background-image-smoothing': 'yes',
+      'background-image-crossorigin': 'null',
+      'border-width': (e) => e.data('state') === 'needs-you' ? 1.6 : 1.1, 'border-color': (e) => border(e.data('state')),
+      'border-style': (e) => e.data('state') === 'queued' ? 'dashed' : 'solid',
+      'label': '', 'underlay-color': P.amber, 'underlay-opacity': 0, 'underlay-padding': 0, 'underlay-shape': 'round-rectangle',
+      'transition-property': 'underlay-opacity, underlay-padding, opacity', 'transition-duration': 900, 'transition-timing-function': 'ease-in-out',
+    } },
+    { selector: 'node[w]', style: { 'width': 'data(w)', 'height': 'data(h)' } },
+    { selector: 'node[state="done"]', style: { 'opacity': .72 } },
+    { selector: 'node[kind="iteration"]', style: { 'border-width': 1.4, 'corner-radius': 6 } },
+    { selector: 'node[kind="branch"]', style: { 'background-color': P.surface, 'corner-radius': 25 } },
+    { selector: 'node[kind="hitl"]', style: { 'shape': 'cut-rectangle', 'background-color': P['amber-bg'], 'border-color': P['amber-line'], 'border-width': 1.3, 'corner-radius': 6 } },
+    { selector: 'node[kind="summary"]', style: { 'border-style': 'dashed', 'border-width': 1.2, 'background-color': P.surface2, 'corner-radius': 10 } },
+    { selector: 'node.pulse', style: { 'underlay-opacity': .22, 'underlay-padding': 5 } },
+    { selector: 'node[kind="band"]', style: {
+      'shape': 'round-rectangle', 'background-color': P.band, 'background-opacity': 1, 'background-image': 'none', 'border-width': 1, 'border-color': P['band-line'],
+      'padding': 12, 'corner-radius': 12, 'label': '', 'compound-sizing-wrt-labels': 'exclude', 'events': 'yes' } },
+    { selector: 'node[kind="band"]:active', style: { 'overlay-opacity': 0 } },
+    { selector: 'node[kind="hdr"]', style: {
+      'width': 2, 'height': 2, 'background-opacity': 0, 'border-width': 0, 'background-image': 'none',
+      'label': 'data(label)', 'text-halign': 'right', 'text-valign': 'center', 'text-margin-x': 2, 'font-size': 12, 'font-weight': 600,
+      'color': P.muted, 'font-family': FONT, 'text-events': 'yes', 'events': 'yes',
+      'text-background-color': P.canvas, 'text-background-opacity': 0, 'text-background-padding': 3, 'text-background-shape': 'round-rectangle' } },
+    { selector: 'node[kind="hdr"]:active', style: { 'overlay-opacity': 0 } },
+    { selector: 'edge', style: {
+      'width': 1.3, 'line-color': P.edge, 'curve-style': 'taxi', 'taxi-direction': 'rightward', 'taxi-turn': '50%', 'taxi-radius': 8,
+      'target-arrow-shape': 'none', 'transition-property': 'opacity, line-color, width', 'transition-duration': 150 } },
+    { selector: 'edge.q', style: { 'curve-style': 'segments', 'edge-distances': 'node-position', 'line-color': P['amber-line'], 'line-style': 'dashed', 'line-dash-pattern': [4, 3],
+      'segment-weights': (e) => elbow(e).w, 'segment-distances': (e) => elbow(e).d, 'segment-radii': 6, 'radius-type': 'arc-radius',
+      'source-endpoint': (e) => `${-e.source().data('w') / 2 + 14}px ${e.source().data('h') / 2}px`, 'target-endpoint': (e) => `${-e.target().data('w') / 2}px 0px` } },
+    { selector: 'edge.br', style: { 'line-style': 'solid' } },
+    { selector: '.faded', style: { 'opacity': .14 } },
+    { selector: 'edge.hl', style: { 'line-color': P.accent, 'width': 2, 'opacity': 1, 'z-index': 9 } },
+    { selector: 'node.match', style: { 'underlay-color': P.accent, 'underlay-opacity': .35, 'underlay-padding': 5 } },
+    { selector: 'node.cur', style: { 'underlay-opacity': .6, 'underlay-padding': 8 } },
+    { selector: 'node.sel', style: { 'border-color': P.accent, 'border-width': 2.4 } },
+    { selector: 'node:active', style: { 'overlay-opacity': .06, 'overlay-color': P.fg } },
+  ];
+}
+
+// elbow (down, then right) for question edges: express the corner point relative to the centre line
+function elbow(e) {
+  const s = e.source().position(), t = e.target().position();
+  const px = s.x - e.source().data('w') / 2 + 14, py = t.y;
+  const dx = t.x - s.x, dy = t.y - s.y, L2 = dx * dx + dy * dy || 1, L = Math.sqrt(L2);
+  const w = ((px - s.x) * dx + (py - s.y) * dy) / L2;
+  const d = ((px - s.x) * -dy + (py - s.y) * dx) / L;
+  return { w, d: ELBOW_SIGN * d };
+}
+const ELBOW_SIGN = 1;
+function toEls(v) {
+  const out = [];
+  for (const n of v.nodes) {
+    const data = { id: n.id, kind: n.kind, ent: n.ent || '', state: n.state || 'none', w: n.w, h: n.h };
+    if (n.parent) data.parent = n.parent;
+    if (n.label) data.label = n.label;
+    if (!n.compound && n.kind !== 'hdr') data.img = nodeFace(n, spinFrame);
+    else data.img = 'none';
+    const e = { group: 'nodes', data };
+    if (!n.compound) e.position = { x: n.x, y: n.y };
+    out.push(e);
+  }
+  for (const e of v.edges) out.push({ group: 'edges', data: { id: e.id, source: e.source, target: e.target }, classes: e.cls });
+  return out;
+}
+
+function render(fresh) {
+  if (fresh) { hideTip(); hovered = null; }
+  V = view();
+  const els = toEls(V);
+  if (fresh || !cy.elements().length) {
+    cy.batch(() => { cy.elements().remove(); cy.add(els); });
+  } else {
+    const want = new Set(els.map((e) => e.data.id));
+    cy.batch(() => {
+      cy.elements().forEach((e) => { if (!want.has(e.id())) e.remove(); });
+      // nodes first (parents before children), then edges
+      const ordered = els.filter((e) => e.group === 'nodes' && !e.data.parent).concat(els.filter((e) => e.group === 'nodes' && e.data.parent), els.filter((e) => e.group === 'edges'));
+      for (const e of ordered) {
+        const ex = cy.getElementById(e.data.id);
+        if (!ex.length) { cy.add(e); continue; }
+        if (e.group === 'nodes') {
+          const cur = ex.data();
+          if ((cur.parent || null) !== (e.data.parent || null)) ex.move({ parent: e.data.parent || null });
+          for (const k of ['state', 'w', 'h', 'img', 'label', 'ent', 'kind']) if (cur[k] !== e.data[k] && e.data[k] !== undefined) ex.data(k, e.data[k]);
+          if (e.position) { const p = ex.position(); if (p.x !== e.position.x || p.y !== e.position.y) ex.position(e.position); }
+        }
+      }
+    });
+  }
+  applyDecorations();
+  updateChips();
+  $('#empty').style.display = V.nodes.filter((n) => n.kind !== 'band' && n.kind !== 'hdr').length ? 'none' : 'flex';
+  $('#btnCollapse').textContent = V.bands.some((b) => !isCollapsed(b, b.stats)) ? '全部折叠' : '全部展开';
+  $('#btnCollapse').disabled = opts.group === 'none';
+  $('#btnCollapse').style.opacity = opts.group === 'none' ? .45 : 1;
+  if (selected && !QHOST.contains(document.activeElement)) renderPanel(selected, true);
+  if (searchState.q || searchState.pred) runSearch(false);
+  buildRail();
+  lastHdrZ = 0; semanticHeaders();
+  buildOutline();
+}
+function applyDecorations() {
+  cy.batch(() => {
+    cy.nodes('.sel').removeClass('sel');
+    if (selected) nodesOf(selected).addClass('sel');
+  });
+  if (hovered && !cy.getElementById(hovered).length) { hovered = null; clearHover(); }
+}
+function nodesOf(ent) { return cy.nodes().filter((n) => n.data('ent') === ent); }
+
+/* ---------- viewport ---------- */
+function fitWidth() {
+  const w = cy.width();
+  const bb = cy.elements().boundingBox({ includeLabels: false });
+  if (!isFinite(bb.w) || bb.w <= 0) return;
+  const z = Math.max(.45, Math.min(1.05, (w - 48) / bb.w));
+  cy.zoom(z);
+  cy.pan({ x: 24 - bb.x1 * z, y: 30 - bb.y1 * z });
+}
+function fitAll() { cy.animate({ fit: { eles: cy.nodes('[w]'), padding: 36 }, duration: 260, easing: 'ease-out-cubic' }); }
+function zoomBy(f) {
+  const z = Math.max(cy.minZoom(), Math.min(cy.maxZoom(), cy.zoom() * f));
+  cy.animate({ zoom: { level: z, renderedPosition: { x: cy.width() / 2, y: cy.height() / 2 } }, duration: 140 });
+}
+function centerOn(n) {
+  const z = Math.max(cy.zoom(), .8);
+  const pos = n.position();
+  const bb = cy.nodes('[w]').boundingBox({ includeLabels: false });
+  // keep the whole row (iteration → branch) in view when it fits; otherwise centre the node
+  const x = bb.w * z + 48 <= cy.width() ? 24 - bb.x1 * z : cy.width() / 2 - pos.x * z;
+  cy.animate({ zoom: z, pan: { x, y: cy.height() / 2 - pos.y * z }, duration: 320, easing: 'ease-in-out-cubic' });
+}
+function updateCols() {
+  const box = $('#cols');
+  if (!box.childElementCount) for (const [k, zh] of [['iteration', '迭代'], ['intake', 'Intake'], ['agent', 'Agent · 问题'], ['branch', '分支 / worktree']]) { const s = el('span', null, zh); s.dataset.k = k; box.appendChild(s); }
+  const z = cy.zoom(), p = cy.pan();
+  for (const s of box.children) s.style.left = (p.x + COL[s.dataset.k] * z + 6) + 'px';
+  box.style.display = z < .3 ? 'none' : '';
+}
+
+/* ---------- band navigator rail + semantic zoom for band headers ---------- */
+function railColor(st) { return stateColor(st === 'none' ? 'idle' : st); }
+function buildRail() {
+  const rail = $('#rail');
+  rail.textContent = '';
+  if (!V || !V.bands.length || opts.group === 'none') { rail.style.display = 'none'; return; }
+  rail.style.display = '';
+  const top = V.bands[0].y0 - 12, total = Math.max(1, V.height - top);
+  const H2 = rail.clientHeight;
+  for (const b of V.bands) {
+    const d = el('div', 'seg2');
+    d.style.top = ((b.y0 - top) / total * H2) + 'px';
+    d.style.height = Math.max(3, (b.y1 - b.y0) / total * H2 - 2) + 'px';
+    d.style.background = railColor(b.stats.state);
+    d.title = (b.kind === 'iteration' ? str(b.ent.raw.number) + ' · ' + oneLine(b.ent.raw.title) : b.title) + '\n' + (statLine(b.stats) || '') + (b.collapsed ? '（已折叠）' : '');
+    d.addEventListener('click', (e) => { e.stopPropagation(); scrollToModelY(b.y0 - 16); });
+    rail.appendChild(d);
+  }
+  const vp = el('div', 'vp'); rail.appendChild(vp);
+  rail.onclick = (e) => { const r = rail.getBoundingClientRect(); scrollToModelY(top + (e.clientY - r.top) / H2 * total - cy.height() / 2 / cy.zoom()); };
+  updateRailVp();
+}
+function scrollToModelY(my) {
+  const z = cy.zoom();
+  cy.animate({ pan: { x: cy.pan().x, y: 30 - my * z }, duration: 260, easing: 'ease-in-out-cubic' });
+}
+function updateRailVp() {
+  const rail = $('#rail'), vp = rail.querySelector('.vp');
+  if (!vp || !V || !V.bands.length) return;
+  const top = V.bands[0].y0 - 12, total = Math.max(1, V.height - top), H2 = rail.clientHeight;
+  const z = cy.zoom(), y0 = -cy.pan().y / z, y1 = y0 + cy.height() / z;
+  const a = Math.max(0, (y0 - top) / total), b = Math.min(1, (y1 - top) / total);
+  vp.style.top = (a * H2) + 'px';
+  vp.style.height = Math.max(8, (b - a) * H2) + 'px';
+}
+/* ---------- left outline (shared WBOutline): bands -> intakes / agents ---------- */
+let OL = null, olCur = null, olRaf = 0;
+const bandDup = (b) => opts.group === 'repo' ? '@' + b.key : '';
+function bandLabel(b) { return b.kind === 'iteration' ? oneLine(str(b.ent.raw.number) + ' ' + str(b.ent.raw.title)) : b.title; }
+function outlineKids(b) {
+  const kids = [], st = (s) => s === 'needs-you' ? 'needs' : s === 'running' ? 'running' : undefined;
+  if (opts.group === 'repo' || !b.trees.length) {
+    const ags = [];
+    for (const t of b.trees) for (const bl of t.blocks) ags.push(...bl.agents);
+    ags.push(...b.loose);
+    for (const a of ags) kids.push({ key: 'n:' + a.ent + bandDup(b), label: oneLine(a.label || a.title || a.ent), state: st(a.state) });
+  } else {
+    for (const t of b.trees) for (const bl of t.blocks) {
+      const ik = bl.intake;
+      kids.push({ key: 'n:' + ik.ent + bandDup(b), label: oneLine(intakeName(ik) + ' ' + str(ik.raw.title)), state: st(intakeStateFor(ik, V.inc, b.repo)) });
+    }
+  }
+  return kids;
+}
+function buildOutline() {
+  if (!OL || !V) return;
+  const items = V.bands.map((b) => ({ key: 'b:' + b.key, label: bandLabel(b), count: b.stats.nodes, hot: b.stats.hitls, sub: statLine(b.stats), children: outlineKids(b) }));
+  if (!items.some((i) => i.key === olCur)) olCur = items.length ? items[0].key : null;
+  OL.set(items, olCur);
+  updateOutlineSpy();
+}
+function updateOutlineSpy() {
+  if (!OL || !V || !V.bands.length || !cy) return;
+  const z = cy.zoom(), probe = (60 - cy.pan().y) / z;
+  let cur = V.bands[0];
+  for (const b of V.bands) if (b.y0 <= probe) cur = b;
+  olCur = 'b:' + cur.key; OL.current(olCur);
+}
+function outlinePick(key, isChild) {
+  if (key.startsWith('b:')) { const b = V.bands.find((x) => 'b:' + x.key === key); if (b) { scrollToModelY(b.y0 - 16); olCur = key; OL.current(key); } return; }
+  const id = key.slice(2);
+  let nd = cy.getElementById(id);
+  if (!nd.length) { // band collapsed: expand the band holding it, then find the node again
+    const b = V.bands.find((x) => x.collapsed && outlineKids(x).some((k) => k.key === key));
+    if (b) { collapsed.set(b.key, false); render(true); nd = cy.getElementById(id); }
+  }
+  if (!nd.length) return;
+  openPanel(nd.data('ent'));
+  centerOn(nd);
+}
+let lastHdrZ = 0;
+function semanticHeaders() {
+  const z = cy.zoom();
+  const big = z < .5;
+  const bucket = big ? Math.round(z * 40) / 40 : 1;
+  if (bucket === lastHdrZ) return;
+  lastHdrZ = bucket;
+  const fs = big ? Math.min(60, 8.5 / Math.max(z, .1)) : 12;
+  cy.nodes('[kind="hdr"]').style({ 'font-size': fs, 'text-background-opacity': big ? .9 : 0 });
+}
+
+/* ---------- hover chain ---------- */
+function chainOf(n) {
+  let c = n.union(n.predecessors()).union(n.successors());
+  if (n.data('kind') === 'agent') c = c.union(n.successors('node[kind="hitl"]'));
+  return c;
+}
+function setHover(n) {
+  hovered = n.id();
+  const chain = chainOf(n);
+  cy.batch(() => {
+    cy.elements().removeClass('faded hl');
+    cy.elements().not(chain).not('node[kind="band"], node[kind="hdr"]').addClass('faded');
+    chain.edges().addClass('hl');
+  });
+}
+function clearHover() {
+  cy.batch(() => { cy.elements().removeClass('faded hl'); });
+  if (searchState.ids.length) fadeForSearch();
+}
+const tip = $('#tip');
+function showTip(n, ev) {
+  const k = n.data('kind'), s = V.index.get(n.id());
+  if (!s) return;
+  let t = '', d = '';
+  if (k === 'agent') { t = s.obj.title; d = STATE_ZH[s.obj.state] + ' · ' + s.obj.summary; }
+  else if (k === 'intake') { t = intakeName(s.obj.raw) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.status, s.obj.raw.priority, s.obj.raw.kind].filter(Boolean).join(' · '); }
+  else if (k === 'iteration') { t = str(s.obj.raw.number) + ' ' + oneLine(s.obj.raw.title); d = [s.obj.raw.phase, s.obj.raw.status].filter(Boolean).join(' · '); }
+  else if (k === 'hitl') { t = oneLine(s.obj.raw.title); d = s.obj.raw.id + ' · 选项：' + (s.obj.raw.choices || []).join(' / '); }
+  else if (k === 'branch') { t = s.obj.branch; d = s.obj.repo + ' · ' + s.obj.agents.length + ' 个 agent'; }
+  else if (k === 'summary') { t = s.band.title; d = statLine(s.stats) + ' — 点击展开'; }
+  else return;
+  tip.querySelector('.t').textContent = t;
+  tip.querySelector('.s').textContent = d;
+  tip.style.display = 'block';
+  moveTip(ev);
+}
+function moveTip(ev) {
+  if (tip.style.display !== 'block' || !ev) return;
+  const oe = ev.originalEvent || ev;
+  const x = Math.min(window.innerWidth - tip.offsetWidth - 12, oe.clientX + 14), y = Math.min(window.innerHeight - tip.offsetHeight - 12, oe.clientY + 16);
+  tip.style.left = x + 'px'; tip.style.top = y + 'px';
+}
+function hideTip() { tip.style.display = 'none'; }
+
+/* ---------- motion: pulse needs-you, spin running ---------- */
+let pulseOn = false;
+function startMotion() {
+  if (reduceMotion) return;
+  setInterval(() => {
+    pulseOn = !pulseOn;
+    const ns = cy.nodes('[state="needs-you"][kind="agent"]');
+    if (pulseOn) ns.addClass('pulse'); else ns.removeClass('pulse');
+  }, 1100);
+  setInterval(() => {
+    if (document.hidden || !V) return;
+    spinFrame = (spinFrame + 1) % 8;
+    cy.batch(() => {
+      cy.nodes('[state="running"][kind="agent"]').forEach((n) => { const s = V.index.get(n.id()); if (s) n.data('img', nodeFace(s, spinFrame)); });
+    });
+  }, 120);
+}
+
+/* =====================================================================
+   Chips, search
+   ===================================================================== */
+function chipIcon(st) {
+  const svg = sv('svg', { width: 14, height: 14, viewBox: '0 0 30 30' });
+  const g = sv('g', { transform: 'translate(0,0) scale(1)' });
+  svg.appendChild(g);
+  stateIcon(g, st, 15, 15, 1);
+  g.setAttribute('transform', 'translate(-7.5,-7.5) scale(1.5)');
+  return svg;
+}
+function updateChips() {
+  const box = $('#chips');
+  box.textContent = '';
+  const ags = [...M.agents.values()].filter((a) => a.live);
+  const cnt = {}; for (const a of ags) cnt[a.state] = (cnt[a.state] || 0) + 1;
+  const hq = M.hitls.length;
+  const defs = [['needs-you', '等输入的任务', (cnt['needs-you'] || 0), '◆ ' + hq + ' 个待答问题'], ['running', '运行', cnt.running || 0], ['queued', '排队', cnt.queued || 0], ['ready', '已就绪', cnt.ready || 0], ['failed', '失败', cnt.failed || 0], ['idle', '空闲或暂停', cnt.idle || 0]];
+  for (const [st, zh, n, extra] of defs) {
+    const c = el('span', 'chip' + (n ? '' : ' zero') + (searchState.chip === st ? ' on' : ''));
+    c.title = '高亮所有「' + zh + '」' + (extra ? '（' + extra + '）' : '');
+    c.appendChild(chipIcon(st));
+    c.appendChild(el('span', null, zh));
+    c.appendChild(el('b', null, n));
+    c.addEventListener('click', () => chipFilter(st));
+    box.appendChild(c);
+  }
+  const L = M.L || {}, sl = L.slots || {};
+  const parts = [];
+  for (const [k, zh] of [['background', '后台'], ['chat', '对话']]) if (sl[k]) parts.push(zh + ' ' + sl[k].used + '/' + sl[k].limit);
+  if (parts.length) {
+    const c = el('span', 'chip info', '槽位 ' + parts.join(' · '));
+    const ad = L.admission || {};
+    c.title = ad.admit === false ? '准入关闭：' + (ad.reasons || []).join('；') : '准入开放';
+    if (ad.admit === false) c.style.color = PAL.red;
+    box.appendChild(c);
+  }
+  const errs = Object.keys(M.errors || {}).length + ((L.warnings || []).length);
+  if (errs) { const c = el('span', 'chip info', '⚠ ' + errs + ' 条数据提示'); c.style.color = PAL.amber; c.title = JSON.stringify(M.errors).slice(0, 400) + ' ' + (L.warnings || []).join('；'); box.appendChild(c); }
+}
+function chipFilter(st) {
+  if (searchState.chip === st) { clearSearch(); return; }
+  $('#q').value = '';
+  searchState = { q: '', ids: [], i: -1, chip: st, pred: (n) => (n.kind === 'agent' && n.state === st) || (st === 'needs-you' && n.kind === 'hitl') };
+  runSearch(true);
+  updateChips();
+}
+function haystack(n) {
+  const o = n.obj;
+  switch (n.kind) {
+    case 'iteration': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.status, o.raw.phase].join(' ');
+    case 'intake': return [o.raw.number, o.raw.alias, o.raw.title, o.raw.kind, o.raw.priority, o.raw.status].join(' ');
+    case 'agent': return [o.label, o.title, o.summary, o.run && o.run.run_id, o.sid, o.branch, o.repo, o.run && o.run.pool, o.run && o.run.task_type].join(' ');
+    case 'branch': return [o.branch, o.repo].join(' ');
+    case 'hitl': return [o.raw.id, o.raw.title, o.raw.hitl_type].join(' ');
+    case 'summary': return n.band.title;
+  }
+  return '';
+}
+function runSearch(jump) {
+  const q = searchState.q.trim().toLowerCase();
+  let ids = [];
+  if (q || searchState.pred) {
+    const terms = q.split(/\s+/).filter(Boolean);
+    for (const n of V.nodes) {
+      if (n.compound || n.kind === 'hdr') continue;
+      const ok = searchState.pred ? searchState.pred(n) : terms.every((t) => haystack(n).toLowerCase().includes(t));
+      if (ok) ids.push(n.id);
+    }
+    ids.sort((a, b) => V.index.get(a).y - V.index.get(b).y || V.index.get(a).x - V.index.get(b).x);
+  }
+  const prevCur = searchState.ids[searchState.i];
+  searchState.ids = ids;
+  searchState.i = ids.length ? Math.max(0, ids.indexOf(prevCur)) : -1;
+  cy.batch(() => { cy.nodes().removeClass('match cur'); for (const id of ids) cy.getElementById(id).addClass('match'); });
+  fadeForSearch();
+  const cnt = $('#qcnt');
+  if (!q && !searchState.pred) cnt.textContent = '';
+  else if (!ids.length) cnt.textContent = (!opts.live || !hiddenMatches(q)) ? '无匹配' : '活跃中无 · 全部有';
+  else cnt.textContent = (searchState.i + 1) + '/' + ids.length;
+  if (ids.length) {
+    const n = cy.getElementById(ids[searchState.i]);
+    n.addClass('cur');
+    if (jump) centerOn(n);
+  }
+}
+function hiddenMatches(q) {
+  if (!q) return false;
+  const all = [];
+  for (const a of M.agents.values()) if (!a.live) all.push((a.label + ' ' + a.title + ' ' + (a.run ? a.run.run_id : '') + ' ' + a.sid).toLowerCase());
+  for (const i of M.intakes.values()) all.push([i.raw.number, i.raw.alias, i.raw.title].join(' ').toLowerCase());
+  return all.some((s) => q.split(/\s+/).every((t) => s.includes(t)));
+}
+function fadeForSearch() {
+  if (hovered) return;
+  cy.batch(() => {
+    cy.elements().removeClass('faded');
+    if (searchState.ids.length) {
+      const keep = cy.collection();
+      for (const id of searchState.ids) keep.merge(cy.getElementById(id));
+      cy.elements().not(keep).not('node[kind="band"], node[kind="hdr"]').addClass('faded');
+    }
+  });
+}
+function stepSearch(d) {
+  if (!searchState.ids.length) return;
+  searchState.i = (searchState.i + d + searchState.ids.length) % searchState.ids.length;
+  cy.nodes('.cur').removeClass('cur');
+  const n = cy.getElementById(searchState.ids[searchState.i]);
+  n.addClass('cur'); centerOn(n);
+  $('#qcnt').textContent = (searchState.i + 1) + '/' + searchState.ids.length;
+}
+function clearSearch() {
+  searchState = { q: '', ids: [], i: -1, pred: null, chip: null };
+  $('#q').value = ''; $('#qcnt').textContent = '';
+  cy.batch(() => { cy.nodes().removeClass('match cur'); cy.elements().removeClass('faded'); });
+  updateChips();
+}
+
+/* =====================================================================
+   Side panel
+   ===================================================================== */
+const panel = $('#panel');
+function sec(title, extra) {
+  const s = el('div', 'sec');
+  const h = el('h3', null, title);
+  if (extra) h.appendChild(el('span', 'frac', extra));
+  s.appendChild(h);
+  return s;
+}
+function kv(rows) {
+  const dl = el('dl', 'kv');
+  for (const [k, v, mono] of rows) {
+    if (v === undefined || v === null || v === '') continue;
+    dl.appendChild(el('dt', null, k));
+    const dd = el('dd', mono ? 'mono' : null);
+    if (v instanceof Node) dd.appendChild(v); else dd.textContent = String(v);
+    dl.appendChild(dd);
+  }
+  return dl;
+}
+function pill(st, text) { return el('span', 'pill ' + st, text || STATE_ZH[st] || st); }
+function timeNode(t) { const s = el('span', null, rel(t)); s.title = absT(t); if (isFinite(parseT(t))) s.textContent += '（' + absT(t) + '）'; return s; }
+function longText(text) {
+  const box = el('div');
+  const t = el('div', 'txt', text);
+  box.appendChild(t);
+  if (str(text).length > 260) {
+    const b = el('button', 'morebtn', '展开全文');
+    b.addEventListener('click', () => { t.classList.toggle('more'); b.textContent = t.classList.contains('more') ? '收起' : '展开全文'; });
+    box.appendChild(b);
+  }
+  return box;
+}
+function link(ent, name, desc, right, st) {
+  const b = el('button', 'lnk');
+  if (st) b.appendChild(chipIcon(st));
+  b.appendChild(el('span', 'n', name));
+  b.appendChild(el('span', 'd', desc));
+  if (right) b.appendChild(el('span', 'r', right));
+  b.addEventListener('click', () => jumpTo(ent));
+  return b;
+}
+function hostBadge(letter) {
+  if (!HOSTS[letter]) return null;
+  const b = el('span', 'badge', letter); b.style.background = HOSTS[letter].color; b.title = HOSTS[letter].name; return b;
+}
+function findEnt(ent) {
+  if (!M) return null;
+  if (ent.startsWith('run:') || ent.startsWith('ses:')) return M.agents.get(ent) || null;
+  if (ent.startsWith('in:')) return M.intakes.get(ent.slice(3)) || null;
+  if (ent.startsWith('it:')) return M.iterations.get(ent.slice(3)) || null;
+  if (ent.startsWith('h:')) return M.hitls.find((h) => h.ent === ent) || null;
+  if (ent.startsWith('br:')) {
+    const key = ent.slice(3);
+    const ags = [...M.agents.values()].filter((a) => a.branch && ((a.repo || '?') + ':' + a.branch) === key);
+    if (!ags.length) return null;
+    return { type: 'branch', ent, repo: ags[0].repo, branch: ags[0].branch, agents: ags };
+  }
+  return null;
+}
+const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
+function decideSec(pb, filter, key, before) {
+  const s = sec('决策');
+  if (before) pb.insertBefore(s, before); else pb.appendChild(s);
+  if (!QINST) QINST = WBQuestions.mount(QHOST, null, { mode: 'panel', keyboard: true, filter });
+  else if (QHOST.dataset.key !== key) QINST.setFilter(filter);
+  QHOST.dataset.key = key;
+  s.appendChild(QHOST);
+}
+function renderPanel(ent, keepScroll) {
+  const o = findEnt(ent);
+  const body = panel.querySelector('.pb');
+  const scroll = keepScroll && body ? body.scrollTop : 0;
+  panel.textContent = '';
+  panel.classList.add('open');
+  const ph = el('div', 'ph'), pb = el('div', 'pb');
+  panel.appendChild(ph); panel.appendChild(pb);
+  const x = el('button', 'x', '×'); x.title = '关闭 (Esc)'; x.addEventListener('click', closePanel);
+  if (!o) {
+    const tt = el('div', 'tt'); tt.appendChild(el('h2', null, '该项已不在数据中'));
+    ph.appendChild(tt); ph.appendChild(x);
+    pb.appendChild(el('div', 'gone', '它可能已完成、被归档或不再活跃。'));
+    return;
+  }
+  const st = o.type === 'agent' ? o.state : o.type === 'hitl' ? 'needs-you' : (V && V.byEnt.get(ent) ? (V.index.get(V.byEnt.get(ent)[0]).state || 'none') : 'none');
+  const ic = el('div', 'ic'); ic.appendChild(o.type === 'branch' ? (() => { const s = sv('svg', { width: 18, height: 18, viewBox: '0 0 30 30' }); branchIcon(s, 15, 15, stateColor(st)); return s; })() : chipIcon(st));
+  const tt = el('div', 'tt');
+  const kind = el('div', 'kind');
+  kind.appendChild(el('span', null, KIND_ZH[o.type] || o.type));
+  ph.appendChild(ic); ph.appendChild(tt); ph.appendChild(x);
+  tt.appendChild(kind);
+  if (o.type === 'agent') panelAgent(o, kind, tt, pb);
+  else if (o.type === 'hitl') panelHitl(o, kind, tt, pb);
+  else if (o.type === 'intake') panelIntake(o, kind, tt, pb, st);
+  else if (o.type === 'iteration') panelIteration(o, kind, tt, pb, st);
+  else if (o.type === 'branch') panelBranch(o, kind, tt, pb, st);
+  if (V && !V.byEnt.has(ent)) pb.insertBefore(el('div', 'gone', '当前视图未显示该项（被过滤或所在分组已折叠）。'), pb.firstChild);
+  if (keepScroll) pb.scrollTop = scroll;
+}
+function panelAgent(a, kind, tt, pb) {
+  const r = a.run, s = a.session, ac = a.act;
+  kind.appendChild(pill(a.state));
+  const hb = hostBadge(a.host); if (hb) kind.appendChild(hb);
+  kind.appendChild(el('span', null, r ? 'loome run' : (a.ended ? '会话（已结束）' : 'Claude 会话')));
+  tt.appendChild(el('h2', null, a.title));
+  const sum = el('div', 'summary ' + ({ 'needs-you': 'needs', running: 'running', ready: 'ready', failed: 'failed' }[a.state] || ''), a.summary);
+  pb.appendChild(sec('现在')).appendChild(sum);
+  if (a.hitls.length) {
+    if (a.run) decideSec(pb, { run_id: a.run.run_id }, a.ent);
+    else decideSec(pb, { ids: a.hitls.map((h) => h.raw.id) }, a.ent);
+  }
+  const todos = ac && Array.isArray(ac.todos) ? ac.todos : null;
+  if (todos && todos.length) {
+    const done = todos.filter((t) => t.status === 'completed').length;
+    const sx = pb.appendChild(sec('任务清单', done + '/' + todos.length));
+    const bar = el('div', 'bar'); const i = el('i'); i.style.width = (100 * done / todos.length) + '%'; bar.appendChild(i); sx.appendChild(bar);
+    const ul = el('ul', 'todo');
+    for (const t of todos) {
+      const li = el('li', t.status);
+      li.appendChild(el('span', 'm', t.status === 'completed' ? '✓' : t.status === 'in_progress' ? '●' : '○'));
+      li.appendChild(el('span', null, oneLine(t.content)));
+      ul.appendChild(li);
+    }
+    sx.appendChild(ul);
+  }
+  const det = pb.appendChild(sec('详情'));
+  det.appendChild(kv([
+    ['run', r && r.run_id, true], ['状态', r && r.status], ['类型', r && [r.kind, r.task_type].filter(Boolean).join(' / ')],
+    ['宿主', r ? [r.host, r.pool].filter(Boolean).join(' · ') : 'claude-code'], ['会话', a.sid, true], ['会话状态', s && s.status],
+    ['创建', r ? timeNode(r.created_at) : (s && s.startedAt ? timeNode(s.startedAt) : '')], ['更新', r ? timeNode(r.updated_at) : ''],
+    ['最近活动', ac ? timeNode(ac.last_event_at) : ''], ['等待原因', r && r.wait_reason], ['错误', r && [r.error_code, r.error_detail !== r.error_code ? r.error_detail : ''].filter(Boolean).join(' · ')],
+    ['重试次数', r && r.attempts ? r.attempts : ''], ['续跑于', r && r.resume_after ? timeNode(r.resume_after) : ''],
+    ['轮次', ac ? ac.assistant_turns + ' 轮 · ' + ac.tool_calls + ' 次工具' : ''],
+  ]));
+  if (a.intake) {
+    const si = pb.appendChild(sec('所属'));
+    const lk = el('div', 'links');
+    if (a.intake.iter) lk.appendChild(link(a.intake.iter.ent, str(a.intake.iter.raw.number), a.intake.iter.raw.title, '迭代'));
+    lk.appendChild(link(a.intake.ent, intakeName(a.intake.raw), a.intake.raw.title, 'intake'));
+    si.appendChild(lk);
+  }
+  gitSection(pb, a);
+  if (ac) {
+    const sa = pb.appendChild(sec('对话'));
+    if (ac.last_tool && ac.last_tool.name) sa.appendChild(kv([['最近工具', ac.last_tool.name + ' ' + oneLine(ac.last_tool.target)]]));
+    if (ac.first_prompt) { sa.appendChild(el('div', 'cmdlabel', '首条提示')); sa.appendChild(longText(ac.first_prompt)); }
+    if (ac.last_prompt) { sa.appendChild(el('div', 'cmdlabel', '最近提示')); sa.appendChild(longText(ac.last_prompt)); }
+    if (ac.last_assistant_text) { sa.appendChild(el('div', 'cmdlabel', '最近回复')); sa.appendChild(longText(ac.last_assistant_text)); }
+  }
+  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: s && s.status } : null;
+  const box = WBActions.buttons(null, { run: r, session: ses, intake: a.intake && a.intake.raw });
+  if (box.querySelector('button')) pb.appendChild(sec('操作')).appendChild(box);
+}
+function gitSection(pb, a) {
+  const r = a.run, g = a.git;
+  if (!a.branch && !(r && r.worktree)) return;
+  const sg = pb.appendChild(sec('Git'));
+  const st = g ? parseShortstat(g.shortstat) : null;
+  sg.appendChild(kv([
+    ['分支', a.branch, true], ['基线', g && g.base_ref, true], ['仓库', a.repo],
+    ['领先', g && gitAhead(g) !== null ? gitAhead(g) + ' commits' : ''],
+    ['改动', st && st.any ? `${st.files} 文件 · +${st.add} −${st.del}` : ''],
+    ['最近提交', g && g.last_commit_at ? timeNode(g.last_commit_at) : ''],
+    ['worktree', r && r.worktree, true],
+  ]));
+  if (g && Array.isArray(g.log) && g.log.length) {
+    sg.appendChild(el('div', 'cmdlabel', 'git log'));
+    const ul = el('ul', 'log');
+    for (const line of g.log.slice(0, 8)) {
+      const li = el('li'); const m = str(line).match(/^(\S+)\s(.*)$/);
+      if (m) { li.appendChild(el('b', null, m[1] + ' ')); li.appendChild(document.createTextNode(m[2])); } else li.textContent = str(line);
+      li.title = str(line); ul.appendChild(li);
+    }
+    sg.appendChild(ul);
+  }
+}
+function hitlBlock(h, into) {
+  const r = h.raw;
+  const box = el('div');
+  box.style.marginBottom = '10px';
+  box.appendChild(link(h.ent, r.id, oneLine(r.title), rel(r.created_at), 'needs-you'));
+  into.appendChild(box);
+}
+function panelHitl(h, kind, tt, pb) {
+  const r = h.raw;
+  kind.appendChild(pill('needs-you', '待答'));
+  kind.appendChild(el('span', null, (HITL_TYPE_ZH[r.hitl_type] || r.hitl_type || '') + ' · ' + r.id));
+  tt.appendChild(el('h2', null, oneLine(r.title)));
+  decideSec(pb, { ids: [r.id] }, h.ent);
+  const s1 = pb.appendChild(sec('问题'));
+  const ch = el('div');
+  for (const c of (r.choices || [])) { const p = el('span', 'pill' + (r.recommended === c ? ' rec' : ''), c + (r.recommended === c ? ' · 推荐' : '')); p.style.marginRight = '4px'; ch.appendChild(p); }
+  s1.appendChild(kv([['类型', r.hitl_type], ['紧急度', r.urgency], ['创建', timeNode(r.created_at)], ['截止', r.deadline ? timeNode(r.deadline) : ''], ['来源', [r.origin && r.origin.kind, r.origin && (r.origin.purpose || r.origin.record_kind || r.origin.source)].filter(Boolean).join(' · ')], ['选项', ch.childElementCount ? ch : '']]));
+  if (h.parent) {
+    const sp = pb.appendChild(sec('所属'));
+    const lk = el('div', 'links');
+    const p = h.parent;
+    if (p.type === 'agent') {
+      if (p.intake) lk.appendChild(link(p.intake.ent, intakeName(p.intake.raw), p.intake.raw.title, 'intake'));
+      lk.appendChild(link(p.ent, p.label, p.summary, STATE_ZH[p.state], p.state));
+    } else lk.appendChild(link(p.ent, intakeName(p.raw), p.raw.title, 'intake'));
+    sp.appendChild(lk);
+  }
+}
+function panelIntake(ik, kind, tt, pb, st) {
+  const r = ik.raw;
+  if (st !== 'none') kind.appendChild(pill(st)); else kind.appendChild(pill('', r.status || '未开工'));
+  kind.appendChild(el('span', null, intakeName(r)));
+  tt.appendChild(el('h2', null, oneLine(r.title)));
+  pb.appendChild(sec('详情')).appendChild(kv([
+    ['编号', r.number], ['别名', r.alias, true], ['状态', r.status], ['类型', r.kind], ['优先级', r.priority], ['分桶', r.bucket],
+    ['自动开工', r.auto_start === undefined ? '' : (r.auto_start ? '是' : '否')], ['准备', r.prep_state], ['提出人', r.requester], ['负责人', r.assignee],
+    ['收到', r.received_at ? timeNode(r.received_at) : ''], ['截止', r.due ? timeNode(r.due) : ''],
+  ]));
+  if (ik.iter) pb.appendChild(sec('迭代')).appendChild(link(ik.iter.ent, str(ik.iter.raw.number), ik.iter.raw.title, [ik.iter.raw.phase, ik.iter.raw.status].filter(Boolean).join(' · ')));
+  if (ik.agents.length) {
+    const sa = pb.appendChild(sec('Agent', ik.agents.length + ' 个'));
+    const lk = el('div', 'links');
+    for (const a of ik.agents) lk.appendChild(link(a.ent, a.label, a.summary, a.lastT ? rel(a.lastT) : '', a.state));
+    sa.appendChild(lk);
+  }
+  if (ik.hitls.length) { const sq = pb.appendChild(sec('待答问题', ik.hitls.length + ' 个')); for (const h of ik.hitls) hitlBlock(h, sq); }
+  const box = WBActions.buttons(null, { intake: r });
+  pb.appendChild(sec('操作')).appendChild(box);
+}
+function panelIteration(it, kind, tt, pb, st) {
+  const r = it.raw;
+  if (st !== 'none') kind.appendChild(pill(st));
+  kind.appendChild(el('span', null, str(r.number)));
+  tt.appendChild(el('h2', null, oneLine(r.title)));
+  pb.appendChild(sec('详情')).appendChild(kv([['编号', r.number], ['别名', r.alias, true], ['阶段', r.phase], ['状态', r.status], ['intake', it.intakes.length + ' 项']]));
+  if (it.intakes.length) {
+    const si = pb.appendChild(sec('Intake', it.intakes.length + ' 项'));
+    const lk = el('div', 'links');
+    const ord = it.intakes.slice().sort((a, b) => b.agents.length - a.agents.length);
+    for (const ik of ord) { const s2 = intakeStateFor(ik, V.inc); lk.appendChild(link(ik.ent, intakeName(ik.raw), ik.raw.title, ik.agents.length ? ik.agents.length + ' agent' : (ik.raw.status || ''), s2)); }
+    si.appendChild(lk);
+  }
+}
+function panelBranch(b, kind, tt, pb, st) {
+  kind.appendChild(pill(st === 'none' ? 'idle' : st));
+  kind.appendChild(el('span', null, b.repo));
+  const h = el('h2', 'mono', b.branch); h.style.fontSize = '13px';
+  tt.appendChild(h);
+  const sa = pb.appendChild(sec('在这条分支上的 agent', b.agents.length + ' 个'));
+  const lk = el('div', 'links');
+  for (const a of b.agents) lk.appendChild(link(a.ent, a.label, a.summary, a.lastT ? rel(a.lastT) : '', a.state));
+  sa.appendChild(lk);
+  const withGit = b.agents.find((a) => a.git || (a.run && a.run.worktree));
+  if (withGit) gitSection(pb, withGit);
+  else {
+    const dirs = [...new Set(b.agents.map((a) => a.cwd).filter(Boolean))];
+    if (dirs.length) pb.appendChild(sec('目录')).appendChild(kv(dirs.map((d2) => ['cwd', d2, true])));
+  }
+}
+function openPanel(ent) {
+  const wasOpen = panel.classList.contains('open');
+  selected = ent;
+  renderPanel(ent, false);
+  applyDecorations();
+  document.querySelector('main').classList.add('panel-open');
+  if (!wasOpen) { cy.resize(); buildRail(); }
+}
+function closePanel() {
+  selected = null;
+  panel.classList.remove('open');
+  document.querySelector('main').classList.remove('panel-open');
+  panel.textContent = '';
+  applyDecorations();
+  cy.resize();
+  buildRail();
+}
+function bandKeyOfEnt(ent) {
+  // find a band in a fresh view where the entity lives (used to auto-expand)
+  for (const b of view().bands) {
+    const hit = (b.trees || []).some((t) => (t.iter && t.iter.ent === ent) || t.blocks.some((bl) => bl.intake.ent === ent || bl.agents.some((a) => a.ent === ent || a.hitls.some((h) => h.ent === ent)) || bl.ihitls.some((h) => h.ent === ent)))
+      || b.loose.some((a) => a.ent === ent || a.hitls.some((h) => h.ent === ent)) || b.orphans.some((h) => h.ent === ent);
+    if (hit) return b.key;
+  }
+  return null;
+}
+function jumpTo(ent) {
+  if (!V.byEnt.has(ent)) {
+    let k = bandKeyOfEnt(ent);
+    if (!k && opts.live) { opts.live = false; syncSeg(); k = bandKeyOfEnt(ent); toast('已切换到「全部」以显示该项'); }
+    if (k) collapsed.set(k, false);
+    render(true);
+  }
+  openPanel(ent);
+  const ids = V.byEnt.get(ent);
+  if (ids && ids.length) centerOn(cy.getElementById(ids[0]));
+}
+let toastT = null;
+function toast(t) { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => e.classList.remove('on'), 1400); }
+
+/* =====================================================================
+   Data loading + polling
+   ===================================================================== */
+function load(snapshot) {
+  try {
+    const d = snapshot;
+    M = buildModel(d);
+    WBQuestions.update(d);
+    $('#decN').textContent = String(WBQuestions.count(d));
+    lastOk = Date.now(); lastErr = null;
+    render(firstRender);
+    if (firstRender) { firstRender = false; fitWidth(); updateCols(); }
+  } catch (e) {
+    lastErr = String(e && e.message || e);
+  }
+  tickUpdated();
+}
+function tickUpdated() {
+  const box = $('#updated'), t = $('#updTxt');
+  if (!lastOk) { t.textContent = lastErr ? '加载失败：' + lastErr : '加载中…'; box.classList.toggle('err', !!lastErr); return; }
+  const s = Math.round((Date.now() - lastOk) / 1000);
+  t.textContent = (lastErr ? '刷新失败 · ' : '') + '更新于 ' + (s < 1 ? '刚刚' : s + ' 秒前');
+  box.classList.toggle('err', !!lastErr);
+  box.title = M && M.generated ? '数据生成于 ' + absT(M.generated) + (lastErr ? '\n' + lastErr : '') : '';
+}
+
+/* =====================================================================
+   Wiring
+   ===================================================================== */
+function syncSeg() {
+  for (const b of document.querySelectorAll('#segLive button')) b.classList.toggle('on', (b.dataset.v === 'live') === opts.live);
+  for (const b of document.querySelectorAll('#segGroup button')) b.classList.toggle('on', b.dataset.v === opts.group);
+}
+function buildLegend() {
+  const lg = $('#legend');
+  for (const st of ['needs-you', 'running', 'queued', 'ready', 'idle', 'failed', 'done']) {
+    const s = el('span'); s.appendChild(chipIcon(st)); s.appendChild(document.createTextNode(STATE_ZH[st])); lg.appendChild(s);
+  }
+  const sep = el('span', null, '|'); sep.style.color = 'var(--line2)'; lg.appendChild(sep);
+  for (const k of ['C', 'X', 'A']) { const s = el('span'); s.appendChild(hostBadge(k)); s.appendChild(document.createTextNode(HOSTS[k].name)); lg.appendChild(s); }
+}
+function init() {
+  $('#btnDecide').addEventListener('click', () => WBQuestions.panel(null, { title: '批量决策 · 全部' }));
+  if (typeof cytoscape !== 'function') {
+    const f = $('#fatal'); f.style.display = 'block'; f.textContent = '无法加载 Cytoscape.js（本地资源：./vendor/cytoscape.min.js）。请检查静态文件是否完整后刷新。';
+    document.querySelector('main').style.display = 'none';
+    WBData.watch((d) => {
+      try {
+        WBQuestions.update(d);
+        $('#decN').textContent = String(WBQuestions.count(d));
+      } catch (e) { /* keep nav operational */ }
+    });
+    return;
+  }
+  readPalette();
+  cy = cytoscape({
+    container: $('#cy'), style: cyStyle(), elements: [],
+    minZoom: 0.12, maxZoom: 2.6, userZoomingEnabled: false, boxSelectionEnabled: false, autoungrabify: true, autounselectify: true,
+    pixelRatio: 'auto', textureOnViewport: false, hideEdgesOnViewport: false,
+  });
+  window.__wbGraph = cy; // for debugging in devtools
+  // wheel: pan; ctrl/cmd (and trackpad pinch) zooms at cursor
+  $('#cy').addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const rect = $('#cy').getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) {
+      const f = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.05 : 0.0022) * (e.ctrlKey && !e.metaKey ? 3 : 1));
+      const z = Math.max(cy.minZoom(), Math.min(cy.maxZoom(), cy.zoom() * f));
+      cy.zoom({ level: z, renderedPosition: { x: e.clientX - rect.left, y: e.clientY - rect.top } });
+    } else {
+      const k = e.deltaMode === 1 ? 16 : 1;
+      cy.panBy({ x: -(e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * k, y: -(e.shiftKey && !e.deltaX ? 0 : e.deltaY) * k });
+    }
+  }, { passive: false });
+  cy.on('viewport', () => { updateCols(); updateRailVp(); semanticHeaders(); if (!olRaf) olRaf = requestAnimationFrame(() => { olRaf = 0; updateOutlineSpy(); }); });
+  cy.on('mouseover', 'node', (ev) => {
+    const n = ev.target, k = n.data('kind');
+    if (k === 'band' || k === 'hdr') { $('#cy').style.cursor = 'pointer'; return; }
+    $('#cy').style.cursor = 'pointer';
+    if (k !== 'summary') setHover(n);
+    showTip(n, ev);
+  });
+  cy.on('mousemove', 'node', (ev) => moveTip(ev));
+  cy.on('mouseout', 'node', () => { $('#cy').style.cursor = ''; hideTip(); if (hovered) { hovered = null; clearHover(); } });
+  cy.on('tap', 'node', (ev) => {
+    const n = ev.target, k = n.data('kind');
+    hideTip();
+    if (k === 'band' || k === 'hdr' || k === 'summary') {
+      const s = V.index.get(n.id()) || {};
+      const b = s.band; if (!b) return;
+      collapsed.set(b.key, !isCollapsed(b, b.stats));
+      const anchor = n.renderedPosition().y;
+      render(true);
+      // keep the toggled band roughly where it was on screen
+      const nn = cy.getElementById('band:' + b.key).length ? cy.getElementById('band:' + b.key) : null;
+      if (nn) { const bb = nn.renderedBoundingBox(); cy.panBy({ x: 0, y: anchor - (k === 'summary' ? bb.y1 + bb.h / 2 : bb.y1 + 10) }); }
+      return;
+    }
+    openPanel(n.data('ent'));
+  });
+  cy.on('tap', (ev) => { if (ev.target === cy && selected) closePanel(); });
+
+  for (const b of document.querySelectorAll('#segLive button')) b.addEventListener('click', () => { opts.live = b.dataset.v === 'live'; syncSeg(); render(true); fitWidth(); });
+  for (const b of document.querySelectorAll('#segGroup button')) b.addEventListener('click', () => { opts.group = b.dataset.v; syncSeg(); render(true); fitWidth(); });
+  $('#btnCollapse').addEventListener('click', () => {
+    const anyOpen = V.bands.some((b) => !isCollapsed(b, b.stats));
+    for (const b of V.bands) collapsed.set(b.key, anyOpen);
+    render(true); fitWidth();
+  });
+  $('#zIn').addEventListener('click', () => zoomBy(1.25));
+  $('#zOut').addEventListener('click', () => zoomBy(0.8));
+  $('#fit').addEventListener('click', fitAll);
+  $('#fitw').addEventListener('click', () => cy.animate({ zoom: Math.max(.45, Math.min(1.05, (cy.width() - 48) / cy.elements().boundingBox({ includeLabels: false }).w)), pan: (() => { const bb = cy.elements().boundingBox({ includeLabels: false }); const z = Math.max(.45, Math.min(1.05, (cy.width() - 48) / bb.w)); return { x: 24 - bb.x1 * z, y: 30 - bb.y1 * z }; })(), duration: 260 }));
+  const q = $('#q');
+  q.addEventListener('input', () => { searchState.q = q.value; searchState.pred = null; searchState.chip = null; updateChips(); runSearch(true); });
+  q.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); if (searchState.ids.length) { stepSearch(e.shiftKey ? -1 : 1); const ent = cy.getElementById(searchState.ids[searchState.i]).data('ent'); if (ent) openPanel(ent); } }
+    if (e.key === 'Escape') { clearSearch(); q.blur(); }
+  });
+  document.addEventListener('keydown', (e) => {
+    const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName);
+    if (e.key === '/' && !typing) { e.preventDefault(); q.focus(); q.select(); }
+    else if (e.key === 'Escape' && !typing) { if (searchState.ids.length || searchState.pred) clearSearch(); else if (selected) closePanel(); }
+    else if ((e.key === 'f' || e.key === 'F') && !typing && !e.metaKey && !e.ctrlKey) fitAll();
+    else if (e.key === '0' && !typing && !e.metaKey && !e.ctrlKey) $('#fitw').click();
+    else if ((e.key === 'n' || e.key === 'N') && !typing && searchState.ids.length) stepSearch(e.shiftKey ? -1 : 1);
+  });
+  const refreshTheme = () => { readPalette(); cy.style(cyStyle()); if (M) render(false); };
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refreshTheme);
+  if (typeof MutationObserver === 'function') {
+    new MutationObserver(refreshTheme).observe(document.documentElement, { attributes: true, attributeFilter: ['class', 'data-theme'] });
+  }
+  window.addEventListener('resize', () => { cy.resize(); buildRail(); });
+  new ResizeObserver(() => { cy.resize(); buildRail(); updateRailVp(); }).observe($('#stage'));
+  if (window.WBOutline) { OL = WBOutline.mount(document.querySelector('main'), { id: 'graph', title: '分组' }); OL.onPick(outlinePick); }
+  buildLegend();
+  startMotion();
+  WBData.watch(load);
+  
+  
+  setInterval(tickUpdated, 1000);
+}
+init();
+})();
+</script>
+</body>
+</html>

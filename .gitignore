@@ -9,3 +9,7 @@ __pycache__/
 /.agents/skills/loome-*
 /.claude/skills/loome-*
 /.claude/settings.json
+
+# Generated Orca plugin type definitions & Node dependencies (e.g., adapters/orca/workbench-plugin/)
+.orca/
+node_modules/

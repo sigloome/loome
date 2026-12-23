@@ -1,0 +1,172 @@
+/* Shared workbench bar (Plan A · Linear 极简高密度): inserted as the first row of every view.
+   Reads data.json itself for counts, fleet vitals and freshness; text only (textContent), no data in markup. */
+(function () {
+  'use strict';
+  const VIEWS = [
+    { file: 'overview.html', ic: '◈', t: '大盘', key: 'o' },
+    { file: 'decide.html', ic: '◆', t: '待决策', key: 'd', count: 'questions' },
+    { file: 'inbox.html', ic: '▤', t: '收件箱', key: 'i' },
+    { file: 'swarm.html', ic: '▦', t: '蜂群', key: 's', count: 'running' },
+    { file: 'graph.html', ic: '◎', t: '关系图', key: 'r' },
+  ];
+  const here = (location.pathname.split('/').pop() || 'decide.html');
+  const qs = location.search;
+  const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+  const bar = el('nav', 'wbnav'); bar.setAttribute('aria-label', 'loome 工作台视图');
+  const brand = el('a', 'wbn-brand'); brand.href = 'decide.html' + qs;
+  const brandDot = el('span', 'wbn-bdot');
+  brand.append(brandDot, el('span', null, 'loome 工作台'));
+  bar.append(brand);
+
+  const tabs = el('div', 'wbn-tabs');
+  const nums = {};
+  for (const v of VIEWS) {
+    const a = el('a', 'wbn-tab' + (v.file === here ? ' on' : '')); a.href = v.file + qs;
+    a.title = `${v.t}（g ${v.key}）`;
+    if (v.file === here) a.setAttribute('aria-current', 'page');
+    a.append(el('span', 'wbn-ic', v.ic), el('span', null, v.t));
+    if (v.count) { nums[v.count] = el('span', 'wbn-n'); a.append(nums[v.count]); }
+    const k = el('span', 'wbn-key'); k.append(el('kbd', null, 'G'), el('kbd', null, v.key.toUpperCase())); a.append(k);
+    tabs.append(a);
+  }
+  bar.append(tabs, el('span', 'wbn-sp'));
+
+  const meta = el('div', 'wbn-meta');
+  const fleet = el('div', 'wbn-fleet');
+  const upd = el('span', 'wbn-upd'); const dot = el('span', 'wbn-dot'); const updT = el('span', null, '加载中…');
+  upd.append(dot, updT);
+  meta.append(fleet, upd);
+  bar.append(meta);
+
+  document.documentElement.classList.add('wbnav-on');
+  document.body.prepend(bar);
+
+  function syncNavHeight() {
+    const h = Math.round(bar.getBoundingClientRect().height);
+    if (h > 0) document.documentElement.style.setProperty('--wbnav-h', h + 'px');
+  }
+  syncNavHeight();
+  if (typeof ResizeObserver === 'function') new ResizeObserver(syncNavHeight).observe(bar);
+  window.addEventListener('resize', syncNavHeight);
+
+  function renderFleet(d) {
+    fleet.replaceChildren();
+    const l = d && d.loome;
+    if (!l || typeof l !== 'object') { brandDot.classList.remove('off'); return; }
+    const adm = l.admission;
+    const admit = adm && typeof adm === 'object' ? adm.admit !== false : l.enabled !== false;
+    brandDot.classList.toggle('off', !admit);
+    if (adm || typeof l.enabled === 'boolean') {
+      const p = el('span', 'wbn-pill ' + (admit ? 'ok' : 'bad'));
+      p.append(el('span', 'wbn-pdot'), el('span', null, admit ? '准入 ✓' : '暂停'));
+      if (!admit && adm && Array.isArray(adm.reasons) && adm.reasons.length) p.title = adm.reasons.join('；');
+      fleet.append(p);
+    }
+    const bg = l.slots && l.slots.background;
+    if (bg && typeof bg.used === 'number' && typeof bg.limit === 'number') {
+      const p = el('span', 'wbn-pill', 'BG ' + bg.used + '/' + bg.limit);
+      if (bg.label) p.title = String(bg.label);
+      fleet.append(p);
+    }
+    const pools = l.quota && l.quota.pools;
+    if (pools && typeof pools === 'object') {
+      const entries = Object.entries(pools);
+      const active = entries.find(([, p]) => p && p.enabled && Array.isArray(p.buckets) && p.buckets.length)
+        || entries.find(([, p]) => p && p.enabled);
+      if (active) {
+        const [name, p] = active;
+        const bs = Array.isArray(p.buckets) ? p.buckets : [];
+        const wk = bs.find(b => b.window === 'weekly') || bs[0];
+        const h5 = bs.find(b => b.window === '5h');
+        const shortName = name === 'agy-gemini' ? 'Gemini' : name === 'claude' ? 'Claude' : name === 'codex' ? 'Codex' : name;
+        if (wk && typeof wk.remaining_fraction === 'number') {
+          const pct = Math.round(wk.remaining_fraction * 100);
+          const pEl = el('span', 'wbn-pill', shortName + ' ' + pct + '%');
+          const tip = [name];
+          if (h5 && typeof h5.remaining_fraction === 'number') tip.push('5h ' + Math.round(h5.remaining_fraction * 100) + '%');
+          tip.push('周 ' + pct + '%');
+          pEl.title = tip.join(' · ');
+          fleet.append(pEl);
+        }
+      }
+    }
+    syncNavHeight();
+  }
+
+  let gen = 0, err = null;
+  function countQuestions(d) {
+    if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
+    return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
+  }
+  let latest, pending, revision = 0, updating = false;
+  let consume;
+  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('loome-workbench-writes') : null;
+  async function fetchSnapshot(version) {
+    try {
+      const r = await fetch('data.json?t=' + Date.now(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('snapshot');
+      const d = await r.json();
+      if (version !== revision) return;
+      if (d.errors?.loome || d.errors?.questions || d.errors?.state_root) throw new Error('incomplete');
+      latest = d;
+      if (consume) consume(d);
+      gen = Date.parse(d.generated_at) || Date.now(); err = null;
+      const nq = countQuestions(d);
+      if (nums.questions) { nums.questions.textContent = nq ? String(nq) : ''; nums.questions.classList.toggle('hot', nq > 0); }
+      const running = (d.sessions || []).filter(s => /busy|running|working/.test(String(s.status || s.state || ''))).length;
+      if (nums.running) { nums.running.textContent = running ? String(running) : ''; nums.running.title = '运行中'; }
+      renderFleet(d);
+      return d;
+    } catch (e) {
+      if (version === revision) err = '状态未更新，保留上次结果。点击重试';
+    } finally {
+      if (version === revision) { pending = null; updating = false; tick(); }
+    }
+  }
+  function poll() {
+    if (!pending) pending = fetchSnapshot(++revision);
+    return pending;
+  }
+  function changed(broadcast = true) {
+    if (broadcast) channel?.postMessage('changed');
+    updating = true;
+    err = null;
+    tick();
+    pending = fetchSnapshot(++revision);
+    return pending;
+  }
+  window.WBData = { changed, poll, watch(fn) {
+    consume = fn;
+    if (latest) {
+      consume(latest);
+      const n = countQuestions(latest);
+      nums.questions.textContent = n ? String(n) : '';
+      nums.questions.classList.toggle('hot', n > 0);
+      renderFleet(latest);
+    } else poll();
+  }};
+  if (channel) channel.onmessage = e => { if (e.data === 'changed') changed(false); };
+  upd.setAttribute('role', 'button'); upd.tabIndex = 0; upd.style.cursor = 'pointer';
+  upd.title = '重新读取状态';
+  upd.onclick = () => changed(false);
+  upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); changed(false); } };
+  function tick() {
+    const s = gen ? Math.max(0, Math.round((Date.now() - gen) / 1000)) : null;
+    dot.className = 'wbn-dot' + (err ? ' err' : s != null && s > 120 ? ' old' : '');
+    updT.textContent = err || (updating ? '正在刷新状态…' : '') || (s == null ? '加载中…' : '更新于 ' + (s < 60 ? s + ' 秒前' : Math.round(s / 60) + ' 分钟前'));
+  }
+  // g then o / d / i / s / r switches view (ignored while typing).
+  let gAt = 0;
+  document.addEventListener('keydown', e => {
+    const a = document.activeElement;
+    if (e.metaKey || e.ctrlKey || e.altKey || (a && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)) || (a && a.isContentEditable)) return;
+    if (e.key === 'g') { gAt = Date.now(); bar.classList.add('armed'); setTimeout(() => bar.classList.remove('armed'), 1200); return; }
+    if (Date.now() - gAt < 1200) {
+      const v = VIEWS.find(x => x.key === e.key);
+      if (v) { e.preventDefault(); e.stopPropagation(); location.href = v.file + qs; }
+      gAt = 0; bar.classList.remove('armed');
+    }
+  }, true);
+  poll(); setInterval(poll, 15000); setInterval(tick, 1000);
+})();

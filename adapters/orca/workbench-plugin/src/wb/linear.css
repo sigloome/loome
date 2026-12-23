@@ -1,0 +1,100 @@
+/* Shared Plan A (Linear 极简高密度) design tokens & base polish for all loome Workbench views. */
+:root {
+  color-scheme: light dark;
+  --lin-bg: #fafafb;
+  --lin-panel: #ffffff;
+  --lin-subtle: #f3f4f6;
+  --lin-hover: rgba(15, 23, 42, .035);
+  --lin-line: #e6e8ec;
+  --lin-line-strong: #d4d8e0;
+  --lin-ink: #141518;
+  --lin-ink2: #525866;
+  --lin-ink3: #8c93a3;
+  --lin-accent: #5e6ad2;
+  --lin-accent-soft: rgba(94, 106, 210, .10);
+  --lin-ok: #15803d;
+  --lin-ok-bg: rgba(22, 163, 74, .11);
+  --lin-warn: #c26a00;
+  --lin-warn-bg: rgba(217, 119, 6, .12);
+  --lin-warn-line: rgba(217, 119, 6, .35);
+  --lin-bad: #dc2626;
+  --lin-bad-bg: rgba(220, 38, 38, .11);
+  --lin-bad-line: rgba(220, 38, 38, .35);
+  --lin-info: #2563eb;
+  --lin-info-bg: rgba(37, 99, 235, .11);
+  --lin-violet: #7c3aed;
+  --lin-violet-bg: rgba(124, 58, 237, .11);
+  --lin-r-sm: 4px;
+  --lin-r-md: 6px;
+  --lin-r-lg: 8px;
+  --lin-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", system-ui, sans-serif;
+  --lin-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --lin-bg: #0c0d10;
+    --lin-panel: #111318;
+    --lin-subtle: #181b22;
+    --lin-hover: rgba(255, 255, 255, .04);
+    --lin-line: #21252e;
+    --lin-line-strong: #2f3542;
+    --lin-ink: #eceef2;
+    --lin-ink2: #9ba3b4;
+    --lin-ink3: #636b7d;
+    --lin-accent: #7c86f5;
+    --lin-accent-soft: rgba(124, 134, 245, .14);
+    --lin-ok: #4ade80;
+    --lin-ok-bg: rgba(74, 222, 128, .13);
+    --lin-warn: #fbbf24;
+    --lin-warn-bg: rgba(251, 191, 36, .14);
+    --lin-warn-line: rgba(251, 191, 36, .35);
+    --lin-bad: #f87171;
+    --lin-bad-bg: rgba(248, 113, 113, .14);
+    --lin-bad-line: rgba(248, 113, 113, .38);
+    --lin-info: #60a5fa;
+    --lin-info-bg: rgba(96, 165, 250, .14);
+    --lin-violet: #a78bfa;
+    --lin-violet-bg: rgba(167, 139, 250, .14);
+  }
+}
+
+html.dark {
+  --lin-bg: #0c0d10;
+  --lin-panel: #111318;
+  --lin-subtle: #181b22;
+  --lin-hover: rgba(255, 255, 255, .04);
+  --lin-line: #21252e;
+  --lin-line-strong: #2f3542;
+  --lin-ink: #eceef2;
+  --lin-ink2: #9ba3b4;
+  --lin-ink3: #636b7d;
+  --lin-accent: #7c86f5;
+  --lin-accent-soft: rgba(124, 134, 245, .14);
+  --lin-ok: #4ade80;
+  --lin-ok-bg: rgba(74, 222, 128, .13);
+  --lin-warn: #fbbf24;
+  --lin-warn-bg: rgba(251, 191, 36, .14);
+  --lin-warn-line: rgba(251, 191, 36, .35);
+  --lin-bad: #f87171;
+  --lin-bad-bg: rgba(248, 113, 113, .14);
+  --lin-bad-line: rgba(248, 113, 113, .38);
+  --lin-info: #60a5fa;
+  --lin-info-bg: rgba(96, 165, 250, .14);
+  --lin-violet: #a78bfa;
+  --lin-violet-bg: rgba(167, 139, 250, .14);
+}
+
+html, body {
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.mono, .num {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--lin-accent);
+  outline-offset: 1px;
+}

@@ -1,0 +1,1031 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>loome · 收件箱</title>
+<link rel="stylesheet" href="linear.css">
+<link rel="stylesheet" href="questions.css">
+<link rel="stylesheet" href="actions.css">
+<link rel="stylesheet" href="nav.css">
+<link rel="stylesheet" href="outline.css">
+<style>
+:root {
+  --bg: var(--lin-bg, #fafafb); --panel: var(--lin-panel, #ffffff); --panel-2: var(--lin-subtle, #f3f4f6);
+  --hover: var(--lin-hover, rgba(15, 23, 42, .035)); --sel: var(--lin-accent-soft, rgba(94, 106, 210, .10));
+  --border: var(--lin-line, #e6e8ec); --border-2: var(--lin-line-strong, #d4d8e0);
+  --text: var(--lin-ink, #141518); --muted: var(--lin-ink2, #525866); --faint: var(--lin-ink3, #8c93a3);
+  --amber: var(--lin-warn, #c26a00); --amber-bg: var(--lin-warn-bg, rgba(217, 119, 6, .12)); --amber-line: var(--lin-warn-line, rgba(217, 119, 6, .35));
+  --blue: var(--lin-accent, #5e6ad2); --blue-bg: var(--lin-accent-soft, rgba(94, 106, 210, .10));
+  --green: var(--lin-ok, #15803d); --green-bg: var(--lin-ok-bg, rgba(22, 163, 74, .11));
+  --red: var(--lin-bad, #dc2626); --red-bg: var(--lin-bad-bg, rgba(220, 38, 38, .11));
+  --grey: var(--lin-ink3, #8c93a3); --grey-bg: var(--lin-subtle, #f3f4f6);
+  --code-bg: var(--lin-subtle, #f3f4f6); --line: var(--border); --ink: var(--text);
+  --shadow: 0 1px 2px rgba(15, 23, 42, .03), 0 0 0 1px var(--border);
+  --sans: var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Helvetica Neue", system-ui, sans-serif);
+  --mono: var(--lin-mono, "SF Mono", ui-monospace, Menlo, Consolas, monospace);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not(.light) {
+    --bg: var(--lin-bg, #0c0d10); --panel: var(--lin-panel, #111318); --panel-2: var(--lin-subtle, #181b22);
+    --hover: var(--lin-hover, rgba(255, 255, 255, .04)); --sel: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+    --border: var(--lin-line, #21252e); --border-2: var(--lin-line-strong, #2f3542);
+    --text: var(--lin-ink, #eceef2); --muted: var(--lin-ink2, #9ba3b4); --faint: var(--lin-ink3, #636b7d);
+    --amber: var(--lin-warn, #fbbf24); --amber-bg: var(--lin-warn-bg, rgba(251, 191, 36, .14)); --amber-line: var(--lin-warn-line, rgba(251, 191, 36, .35));
+    --blue: var(--lin-accent, #7c86f5); --blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+    --green: var(--lin-ok, #4ade80); --green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+    --red: var(--lin-bad, #f87171); --red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+    --grey: var(--lin-ink3, #636b7d); --grey-bg: var(--lin-subtle, #181b22);
+    --code-bg: var(--lin-subtle, #181b22);
+  }
+}
+html.dark {
+  --bg: var(--lin-bg, #0c0d10); --panel: var(--lin-panel, #111318); --panel-2: var(--lin-subtle, #181b22);
+  --hover: var(--lin-hover, rgba(255, 255, 255, .04)); --sel: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+  --border: var(--lin-line, #21252e); --border-2: var(--lin-line-strong, #2f3542);
+  --text: var(--lin-ink, #eceef2); --muted: var(--lin-ink2, #9ba3b4); --faint: var(--lin-ink3, #636b7d);
+  --amber: var(--lin-warn, #fbbf24); --amber-bg: var(--lin-warn-bg, rgba(251, 191, 36, .14)); --amber-line: var(--lin-warn-line, rgba(251, 191, 36, .35));
+  --blue: var(--lin-accent, #7c86f5); --blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+  --green: var(--lin-ok, #4ade80); --green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+  --red: var(--lin-bad, #f87171); --red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+  --grey: var(--lin-ink3, #636b7d); --grey-bg: var(--lin-subtle, #181b22);
+  --code-bg: var(--lin-subtle, #181b22);
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--text); font: 13px/1.5 var(--sans); -webkit-font-smoothing: antialiased; overflow: hidden; }
+button, select, input { font: inherit; color: inherit; }
+.app { display: grid; grid-template-rows: auto auto 1fr; height: calc(100vh - var(--wbnav-h, 0px)); }
+
+/* ---------- header strip ---------- */
+.top { display: flex; align-items: center; gap: 14px; height: 44px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--panel); white-space: nowrap; overflow: hidden; }
+.brand { font-weight: 650; letter-spacing: -.01em; display: flex; align-items: center; gap: 8px; }
+.brand .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+.brand .dot.stale { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
+.brand .dot.err { background: var(--red); box-shadow: 0 0 0 3px var(--red-bg); }
+.sep { width: 1px; height: 18px; background: var(--border-2); flex: none; }
+.stat { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12px; }
+.stat b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
+.pill { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 11px; font-size: 12px; font-weight: 500; }
+.pill.ok { background: var(--green-bg); color: var(--green); }
+.pill.bad { background: var(--red-bg); color: var(--red); }
+.pill.off { background: var(--grey-bg); color: var(--grey); }
+.slotdots { display: inline-flex; gap: 3px; }
+.slotdots i { width: 7px; height: 7px; border-radius: 2px; background: var(--border-2); display: block; }
+.slotdots i.on { background: var(--blue); }
+.quota { display: inline-flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.quota .pname { color: var(--text); font-weight: 550; display: inline-flex; align-items: center; gap: 5px; }
+.qb { display: inline-flex; align-items: center; gap: 5px; font-variant-numeric: tabular-nums; }
+.qb .lbl { color: var(--faint); font-size: 11px; }
+.qbar { width: 36px; height: 5px; border-radius: 3px; background: var(--border-2); overflow: hidden; position: relative; }
+.qbar > span { display: block; height: 100%; border-radius: 3px; background: var(--green); }
+.qbar.mid > span { background: var(--amber); }
+.qbar.low > span { background: var(--red); }
+.quota.stale .qbar > span { opacity: .45; background-image: repeating-linear-gradient(135deg, transparent 0 3px, rgba(255,255,255,.55) 3px 5px); }
+.tag-stale { font-size: 10px; padding: 0 4px; border-radius: 3px; border: 1px dashed var(--faint); color: var(--muted); line-height: 14px; }
+.quota.disabled { opacity: .55; }
+.spacer { flex: 1; }
+.quotas { display: flex; align-items: center; gap: 14px; flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.top > :not(.quotas) { flex: none; }
+.updated { color: var(--faint); font-size: 12px; font-variant-numeric: tabular-nums; }
+
+/* ---------- toolbar ---------- */
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 42px; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--panel-2); }
+.bar, .bar * { white-space: nowrap; }
+.bar > *, .bar .dc > *, .bar .grp { flex: none; }
+.bar .dc { display: contents; }
+.bar.decide .agent-only { display: none; }
+.bar .grp { display: inline-flex; align-items: center; gap: 6px; }
+.bar .sep { height: 16px; }
+.bar select { max-width: 200px; }
+.chip b, .seg button b { font-weight: 600; font-variant-numeric: tabular-nums; opacity: .75; }
+.chip.zero:not(.on) { opacity: .45; }
+.bar .lbl { color: var(--faint); font-size: 11px; }
+.fx { display: inline-flex; align-items: center; gap: 8px; height: 26px; padding: 0 4px 0 10px; border-radius: 13px; background: var(--blue-bg); color: var(--blue); font-size: 12px; font-weight: 600; }
+.fx button { border: 0; background: none; color: inherit; cursor: pointer; font-size: 12px; padding: 0 8px; height: 22px; border-radius: 11px; font-weight: 600; }
+.fx button:hover { background: rgba(37,99,235,.12); }
+@media (max-width: 1400px) { .bar .keys { display: none; } }
+.chip { display: inline-flex; align-items: center; gap: 6px; height: 26px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); font-size: 12px; cursor: pointer; user-select: none; transition: background .12s, color .12s, border-color .12s; }
+.chip:hover { color: var(--text); border-color: var(--faint); }
+.chip.on { background: var(--text); color: var(--panel); border-color: var(--text); }
+.chip.on.amber { background: var(--amber); border-color: var(--amber); color: #fff; }
+.chip kbd { font: 10px var(--mono); opacity: .6; }
+.seg { display: inline-flex; border: 1px solid var(--border-2); border-radius: 6px; overflow: hidden; background: var(--panel); height: 26px; }
+.seg button { border: 0; background: none; padding: 0 9px; color: var(--muted); font-size: 12px; cursor: pointer; display: inline-flex; align-items: center; gap: 5px; }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button:hover { color: var(--text); }
+.seg button.on { background: var(--hover); color: var(--text); font-weight: 600; }
+.selwrap { position: relative; }
+.selwrap select { appearance: none; -webkit-appearance: none; height: 26px; padding: 0 26px 0 10px; border-radius: 6px; border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); font-size: 12px; cursor: pointer; max-width: 220px; }
+.selwrap select.on { color: var(--text); border-color: var(--faint); font-weight: 600; }
+.selwrap::after { content: ""; position: absolute; right: 10px; top: 10px; width: 5px; height: 5px; border-right: 1.5px solid var(--muted); border-bottom: 1.5px solid var(--muted); transform: rotate(45deg); pointer-events: none; }
+.search { height: 26px; width: 220px; padding: 0 10px 0 26px; border-radius: 6px; border: 1px solid var(--border-2); background: var(--panel) no-repeat 8px 50%/12px; outline: none; font-size: 12px; }
+.search:focus { border-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-bg); }
+.searchwrap { position: relative; }
+.searchwrap svg { position: absolute; left: 8px; top: 7px; color: var(--faint); }
+.keys { color: var(--faint); font-size: 11px; display: inline-flex; gap: 10px; }
+.keys kbd { font: 10.5px var(--mono); padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); }
+
+/* ---------- main split ---------- */
+.decide { overflow-y: auto; background: var(--bg); padding: 0; }
+.decide > .wbq:not(.has-wbol) { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
+.decide .wbq-ghead { background: color-mix(in srgb, var(--bg) 92%, transparent); }
+.app.mode-decide .main { display: none; }
+.app:not(.mode-decide) .decide { display: none; }
+.chip.dec { color: var(--amber); }
+.main { display: grid; grid-template-columns: auto minmax(380px, 46%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; position: relative; }
+.main > .wbol { height: 100%; }
+@media (max-width: 1100px) {
+  .main { grid-template-columns: auto minmax(0, 1fr); }
+  .detail { display: none; position: absolute; top: 0; right: 0; bottom: 0; width: min(620px, 92%); z-index: 6; box-shadow: -8px 0 24px rgba(0,0,0,.14); border-left: 1px solid var(--border-2); }
+  .app.detail-open .detail { display: block; }
+}
+@media (max-width: 680px) {
+  .main { grid-template-columns: minmax(0, 1fr); }
+  .detail { width: 100%; border-left: 0; }
+  .top { padding: 6px 10px; gap: 8px; height: auto; flex-wrap: wrap; }
+  .top .quotas { display: none; }
+  .bar { padding: 6px 10px; gap: 5px 6px; overflow-x: auto; max-width: 100%; }
+  .bar select { max-width: 140px; }
+  .search { width: 100%; }
+  .searchwrap { flex: 1 1 140px; min-width: 0; }
+  .row { padding: 8px 10px; }
+  .dwrap { padding: 12px 10px 48px; }
+}
+@media (max-width: 480px) {
+  .bar { padding: 5px 8px; }
+  .bar .sep { display: none; }
+  .dtitle { font-size: 15.5px; }
+  .link { grid-template-columns: 1fr; gap: 2px; }
+}
+.list { overflow-y: auto; border-right: 1px solid var(--border); background: var(--panel); outline: none; }
+.group { }
+.ghead { position: sticky; top: 0; z-index: 3; display: flex; align-items: center; gap: 8px; height: 32px; padding: 0 16px; background: color-mix(in srgb, var(--panel) 92%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; }
+.ghead .caret { width: 10px; color: var(--faint); transition: transform .15s; display: inline-block; }
+.group.collapsed .ghead .caret { transform: rotate(-90deg); }
+.group.collapsed .rows { display: none; }
+.shead { position: sticky; top: 32px; z-index: 2; display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 16px 0 22px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; }
+.shead:hover { color: var(--text); }
+.shead .caret { width: 10px; color: var(--faint); transition: transform .15s; display: inline-block; font-size: 11px; }
+.sub.collapsed .shead .caret { transform: rotate(-90deg); }
+.sub.collapsed .srows { display: none; }
+.shead .n { font-variant-numeric: tabular-nums; color: var(--faint); font-weight: 500; }
+.group.g-needs .shead .n { color: var(--amber); }
+.ghead .n { font-variant-numeric: tabular-nums; color: var(--faint); font-weight: 500; }
+.group.g-needs .ghead { color: var(--amber); }
+.group.g-needs .ghead .n { color: var(--amber); background: var(--amber-bg); border-radius: 9px; padding: 0 7px; font-weight: 650; }
+.empty-needs { display: flex; align-items: center; gap: 10px; padding: 16px 18px; color: var(--muted); border-bottom: 1px solid var(--border); }
+.empty-needs .ok { width: 22px; height: 22px; border-radius: 50%; background: var(--green-bg); color: var(--green); display: grid; place-items: center; font-weight: 700; }
+.row { display: grid; grid-template-columns: 18px 20px 1fr auto; column-gap: 10px; align-items: start; padding: 9px 16px 9px 14px; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; cursor: pointer; }
+.row:hover { background: var(--hover); }
+.row.sel { background: var(--sel); border-left-color: var(--blue); }
+.group.g-needs .row { background: linear-gradient(90deg, var(--amber-bg), transparent 55%); }
+.group.g-needs .row:hover { background: linear-gradient(90deg, var(--amber-bg), var(--hover) 55%); }
+.group.g-needs .row.sel { background: var(--sel); border-left-color: var(--amber); }
+.row .g { padding-top: 2px; }
+.row .hb { margin-top: 2px; }
+.row .body { min-width: 0; }
+.row .name { font-weight: 560; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; letter-spacing: -.005em; }
+.row .name .ref { color: var(--muted); font: 500 11.5px var(--mono); margin-right: 6px; }
+.row .sum { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.row .sum .mono { font-family: var(--mono); font-size: 11.5px; }
+.row .meta { text-align: right; color: var(--faint); font-size: 11.5px; white-space: nowrap; font-variant-numeric: tabular-nums; padding-top: 1px; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; }
+.qcount { font-size: 10.5px; font-weight: 650; color: var(--amber); border: 1px solid var(--amber-line); border-radius: 8px; padding: 0 5px; line-height: 15px; }
+.more { padding: 8px 16px; color: var(--faint); font-size: 12px; border-bottom: 1px solid var(--border); }
+.noresult { padding: 40px 16px; text-align: center; color: var(--faint); }
+
+/* ---------- glyphs & badges ---------- */
+.glyph { width: 14px; height: 14px; display: inline-grid; place-items: center; font-size: 12px; line-height: 1; position: relative; }
+.glyph.needs { color: var(--amber); font-size: 13px; animation: pulse 2.2s ease-in-out infinite; }
+@keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .55; transform: scale(.86); } }
+.glyph.running::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--blue); position: absolute; }
+.glyph.running::after { content: ""; width: 12px; height: 12px; border-radius: 50%; border: 1.5px solid transparent; border-top-color: var(--blue); border-right-color: var(--blue); animation: spin 1s linear infinite; position: absolute; box-sizing: border-box; }
+@keyframes spin { to { transform: rotate(360deg); } }
+.glyph.queued::before { content: ""; width: 11px; height: 11px; border-radius: 50%; border: 1.5px dashed var(--grey); box-sizing: border-box; }
+.glyph.ready { color: var(--green); font-weight: 800; }
+.glyph.idle::before { content: ""; width: 10px; height: 10px; border-radius: 50%; border: 1.5px solid var(--faint); box-sizing: border-box; }
+.glyph.failed { color: var(--red); font-weight: 800; }
+.glyph.done { color: var(--faint); font-weight: 700; }
+.glyph.notice::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--faint); opacity: .6; }
+@media (prefers-reduced-motion: reduce) { .glyph.needs, .glyph.running::after { animation: none; } }
+.hb { display: inline-grid; place-items: center; width: 18px; height: 16px; border-radius: 4px; font: 650 10px/1 var(--mono); border: 1px solid var(--border-2); color: var(--muted); background: var(--panel-2); }
+.hb.C { color: #c2410c; border-color: rgba(194,65,12,.3); background: rgba(194,65,12,.06); }
+.hb.X { color: #0f766e; border-color: rgba(15,118,110,.3); background: rgba(15,118,110,.06); }
+.hb.A { color: #4f46e5; border-color: rgba(79,70,229,.3); background: rgba(79,70,229,.06); }
+.hb.L { color: var(--amber); border-color: var(--amber-line); background: var(--amber-bg); }
+@media (prefers-color-scheme: dark) {
+  html:not(.light) .hb.C { color: #fb923c; }
+  html:not(.light) .hb.X { color: #2dd4bf; }
+  html:not(.light) .hb.A { color: #a5b4fc; }
+}
+html.dark .hb.C { color: #fb923c; }
+html.dark .hb.X { color: #2dd4bf; }
+html.dark .hb.A { color: #a5b4fc; }
+.spill { display: inline-flex; align-items: center; gap: 6px; height: 22px; padding: 0 9px 0 7px; border-radius: 11px; font-size: 12px; font-weight: 600; }
+.spill.needs { background: var(--amber-bg); color: var(--amber); }
+.spill.running { background: var(--blue-bg); color: var(--blue); }
+.spill.queued, .spill.idle, .spill.done, .spill.notice { background: var(--grey-bg); color: var(--muted); }
+.spill.ready { background: var(--green-bg); color: var(--green); }
+.spill.failed { background: var(--red-bg); color: var(--red); }
+
+/* ---------- detail ---------- */
+.detail { overflow-y: auto; background: var(--bg); }
+.dwrap { max-width: 860px; padding: 22px 28px 60px; }
+.placeholder { height: 100%; display: grid; place-items: center; color: var(--faint); text-align: center; }
+.placeholder .big { font-size: 15px; color: var(--muted); font-weight: 550; margin-bottom: 6px; }
+.placeholder .keys { justify-content: center; margin-top: 12px; }
+.dhead { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.dhead .ids { color: var(--faint); font: 11.5px var(--mono); }
+.dtitle { font-size: 19px; line-height: 1.35; font-weight: 650; letter-spacing: -.015em; margin: 0 0 6px; word-break: break-word; }
+.dsub { color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 4px 14px; margin-bottom: 18px; }
+.dsub .k { color: var(--faint); margin-right: 4px; }
+.close { margin-left: auto; border: 0; background: none; color: var(--faint); cursor: pointer; font-size: 12px; display: inline-flex; gap: 6px; align-items: center; }
+.close:hover { color: var(--text); }
+.card { background: var(--panel); border-radius: 8px; box-shadow: var(--shadow); margin-bottom: 12px; overflow: hidden; }
+.card > .ch { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--border); font-size: 12px; font-weight: 600; color: var(--muted); }
+.card > .ch .r { margin-left: auto; font-weight: 500; color: var(--faint); font-variant-numeric: tabular-nums; }
+.card > .cb { padding: 12px 14px; }
+.links { display: grid; gap: 8px; }
+.link { display: grid; grid-template-columns: 52px 1fr; gap: 10px; align-items: baseline; }
+.link .lk { color: var(--faint); font-size: 12px; }
+.link .lv { min-width: 0; }
+.link .ref { font: 600 12px var(--mono); margin-right: 8px; }
+.link .tags { display: inline-flex; gap: 6px; margin-left: 8px; vertical-align: 1px; }
+.tag { font-size: 11px; padding: 0 6px; border-radius: 4px; background: var(--grey-bg); color: var(--muted); line-height: 17px; display: inline-block; }
+.tag.p0, .tag.p1 { background: var(--red-bg); color: var(--red); }
+.q { border: 1px solid var(--amber-line); background: var(--amber-bg); border-radius: 10px; padding: 12px 14px; margin-bottom: 10px; }
+.q:last-child { margin-bottom: 0; }
+.q .qt { font-weight: 600; margin-bottom: 4px; word-break: break-word; }
+.q .qm { font-size: 11.5px; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.q .qm .mono { font-family: var(--mono); }
+.choices { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.choice { height: 26px; padding: 0 10px; border-radius: 13px; border: 1px solid var(--border-2); background: var(--panel); cursor: pointer; font-size: 12px; display: inline-flex; align-items: center; gap: 6px; color: var(--text); }
+.choice:hover { border-color: var(--faint); }
+.choice.on { border-color: var(--amber); box-shadow: 0 0 0 2px var(--amber-line); }
+.choice .rec { font-size: 10px; font-weight: 700; color: var(--green); background: var(--green-bg); border-radius: 7px; padding: 0 5px; line-height: 14px; }
+.steps { list-style: none; margin: 0; padding: 0; }
+.steps li { display: grid; grid-template-columns: 18px 1fr; gap: 8px; padding: 4px 0; align-items: start; }
+.steps .sg { font-size: 12px; text-align: center; line-height: 19px; }
+.steps li.completed .sg { color: var(--green); font-weight: 800; }
+.steps li.completed .st { color: var(--muted); text-decoration: line-through; text-decoration-color: var(--faint); }
+.steps li.in_progress .sg { color: var(--blue); }
+.steps li.in_progress .st { font-weight: 600; }
+.steps li.pending .sg { color: var(--faint); }
+.steps li.canceled .st { color: var(--faint); text-decoration: line-through; }
+.prog { display: inline-flex; align-items: center; gap: 8px; }
+.prog .track { width: 80px; height: 5px; border-radius: 3px; background: var(--border-2); overflow: hidden; }
+.prog .track span { display: block; height: 100%; background: var(--green); border-radius: 3px; }
+.kv { display: grid; grid-template-columns: 76px 1fr; gap: 7px 12px; font-size: 12.5px; }
+.kv .k { color: var(--faint); }
+.kv .v { min-width: 0; word-break: break-word; }
+.mono { font-family: var(--mono); font-size: 12px; }
+.quote { border-left: 2px solid var(--border-2); padding: 2px 0 2px 10px; color: var(--text); white-space: pre-wrap; word-break: break-word; }
+.atext { white-space: pre-wrap; word-break: break-word; color: var(--text); max-height: 7.5em; overflow: hidden; position: relative; }
+.atext.clamp::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 2.2em; background: linear-gradient(transparent, var(--panel)); }
+.atext.open { max-height: none; }
+.atext.open::after { display: none; }
+.linkbtn { border: 0; background: none; color: var(--blue); cursor: pointer; padding: 0; font-size: 12px; margin-top: 4px; }
+.tool { display: flex; gap: 8px; align-items: baseline; min-width: 0; }
+.tool .tn { font: 600 11.5px var(--mono); padding: 1px 6px; border-radius: 4px; background: var(--blue-bg); color: var(--blue); flex: none; }
+.tool .tt { font: 12px var(--mono); color: var(--muted); word-break: break-all; }
+.diffstat { font: 12px var(--mono); }
+.diffstat .add { color: var(--green); } .diffstat .del { color: var(--red); }
+.commits { list-style: none; margin: 6px 0 0; padding: 0; }
+.commits li { display: grid; grid-template-columns: 62px 1fr; gap: 8px; padding: 3px 0; font-size: 12.5px; border-top: 1px dashed var(--border); }
+.commits li:first-child { border-top: 0; }
+.commits .sha { font: 11.5px var(--mono); color: var(--faint); }
+.commits .msg { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.err { color: var(--red); }
+.muted { color: var(--muted); }
+.faint { color: var(--faint); }
+.toast { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%) translateY(20px); opacity: 0; background: var(--text); color: var(--panel); padding: 6px 12px; border-radius: 6px; font-size: 12px; transition: all .18s; pointer-events: none; }
+.toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+.list::-webkit-scrollbar, .detail::-webkit-scrollbar { width: 10px; }
+.list::-webkit-scrollbar-thumb, .detail::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 5px; border: 3px solid transparent; background-clip: padding-box; }
+</style>
+</head>
+<body>
+<script src="wb-bridge.js"></script>
+<script src="nav.js"></script>
+<script src="outline.js"></script>
+<div class="app">
+  <header class="top wbn-hide" id="top"><div class="brand"><span class="dot" id="live"></span>loome 收件箱</div><span class="spacer"></span><span class="updated" id="updated">加载中…</span></header>
+  <div class="bar" id="bar"><span class="dc" id="barA"></span><span class="searchwrap agent-only" id="barS"></span><span class="dc agent-only" id="barB"></span></div>
+  <div class="main">
+    <div class="list" id="list" tabindex="0"></div>
+    <div class="detail" id="detail"></div>
+  </div>
+  <div class="decide" id="decide"></div>
+</div>
+<div class="toast" id="toast"></div>
+<script src="actions.js"></script>
+<script src="questions.js"></script>
+<script>
+'use strict';
+const POLL_MS = 15000;
+const ORDER = ['needs', 'notice', 'running', 'ready', 'queued', 'idle', 'failed', 'done'];
+const STATE = {
+  needs:   { label: '等输入的任务',  glyph: '◆' },
+  notice:  { label: '通知',    glyph: '' },
+  running: { label: '运行中',  glyph: '' },
+  ready:   { label: '已就绪',  glyph: '✓' },
+  queued:  { label: '排队',    glyph: '' },
+  idle:    { label: '空闲',    glyph: '' },
+  failed:  { label: '失败',    glyph: '✕' },
+  done:    { label: '已完成',  glyph: '✓' },
+};
+const HOSTS = { C: 'Claude Code', X: 'Codex', A: 'Antigravity', L: 'loome 记录' };
+const HITL_TYPE = { acceptance_release: '验收', triage_decision: '分诊', permission_admin: '人工处理' };
+const KINDS = [
+  { id: 'triage', label: '分拣', tip: '分拣（intake 要不要做）' },
+  { id: 'accept', label: '分支待验收', tip: 'H4 分支待验收' },
+  { id: 'stuck', label: 'run 卡住', tip: 'H6 run 卡住，需人工处理' },
+  { id: 'denied', label: '被拒请求', tip: 'GATE 被拒请求待确认' },
+  { id: 'bug', label: 'Bug 未复现', tip: 'H1 Bug 未自动复现' },
+  { id: 'other', label: '其他', tip: '其他问题' },
+];
+const STUCK = { runner: '运行器异常', no_session: '没有会话', no_commits: '没有提交' };
+const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
+const SUB_ORDER = ['triage', 'accept', 'stuck/runner', 'stuck/no_session', 'stuck/no_commits', 'stuck/x', 'denied', 'bug', 'other'];
+const HITL_RANK = { acceptance_release: 0, triage_decision: 1, permission_admin: 2 };
+
+let DATA = null, AGENTS = [], VISIBLE = [], lastOk = 0, fetchErr = null;
+const ui = load() || {};
+ui.f = Object.assign({ mine: false, hosts: [], repo: 'all', types: [], done: false, q: '' }, ui.f || {});
+if (!Array.isArray(ui.f.hosts)) ui.f.hosts = [];
+if (!Array.isArray(ui.f.types)) ui.f.types = [];
+ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
+ui.collapsed = ui.collapsed || {};
+ui.sel = ui.sel || null; ui.open = !!ui.open; ui.mode = ui.mode === 'decide' ? 'decide' : 'agents';
+let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
+const choiceSel = {}; const expanded = {};
+
+function load() { try { return JSON.parse(localStorage.getItem('wb-inbox') || 'null'); } catch (e) { return null; } }
+function save() { try { localStorage.setItem('wb-inbox', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode })); } catch (e) {} }
+
+/* ---------- DOM helpers (never innerHTML with data) ---------- */
+function h(tag, props, ...kids) {
+  const el = document.createElement(tag);
+  if (props) for (const [k, v] of Object.entries(props)) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'style') el.style.cssText = v;
+    else el.setAttribute(k, v === true ? '' : String(v));
+  }
+  for (const c of kids.flat(Infinity)) { if (c == null || c === false || c === '') continue; el.append(c instanceof Node ? c : String(c)); }
+  return el;
+}
+const ICONS = {
+  copy: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2"/></svg>',
+  check: '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 8.5l3.2 3L13 4.5"/></svg>',
+  search: '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></svg>',
+};
+function icon(name) { const t = document.createElement('template'); t.innerHTML = ICONS[name]; return t.content.firstChild; }
+
+/* ---------- formatting ---------- */
+function ts(v) { if (v == null || v === '') return 0; if (typeof v === 'number') return v; const t = Date.parse(v); return isNaN(t) ? 0 : t; }
+function rel(t) {
+  if (!t) return '';
+  const s = (Date.now() - t) / 1000;
+  if (s < 0) return until(t);
+  if (s < 45) return '刚刚';
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + ' 分钟前';
+  if (s < 86400) return Math.round(s / 3600) + ' 小时前';
+  return Math.round(s / 86400) + ' 天前';
+}
+function until(t) {
+  const s = (t - Date.now()) / 1000;
+  if (s <= 0) return '已到';
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + ' 分钟后';
+  if (s < 86400) return (s / 3600).toFixed(s < 36000 ? 1 : 0) + ' 小时后';
+  return Math.round(s / 86400) + ' 天后';
+}
+function abs(t) { if (!t) return ''; const d = new Date(t); const p = n => String(n).padStart(2, '0'); return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
+function clip(s, n) { s = String(s || '').replace(/\s+/g, ' ').trim(); return s.length > n ? s.slice(0, n - 1) + '…' : s; }
+function shq(s) { s = String(s); return /^[\w@%+=:,./~-]+$/.test(s) ? s : "'" + s.replace(/'/g, "'\\''") + "'"; }
+function shortstat(s) {
+  if (!s) return null;
+  const m = /(\d+) files? changed(?:, (\d+) insertions?\(\+\))?(?:, (\d+) deletions?\(-\))?/.exec(s);
+  return m ? { files: +m[1], add: +(m[2] || 0), del: +(m[3] || 0) } : null;
+}
+function hostCode(run, hasSession) {
+  const hst = (run && run.host) || '';
+  if (/claude/i.test(hst)) return 'C';
+  if (/codex/i.test(hst)) return 'X';
+  if (/antigravity|agy|gemini/i.test(hst) || /agy/.test((run && run.pool) || '')) return 'A';
+  return hasSession ? 'C' : 'L';
+}
+function repoOf(path) {
+  if (!path) return null;
+  let p = String(path).replace(/\/+$/, '');
+  const wt = p.indexOf('/.claude/worktrees/');
+  if (wt >= 0) p = p.slice(0, wt);
+  let base = p.split('/').pop() || p;
+  const m = /^(.+?)-IN-[0-9a-f]{6,}-[0-9a-f]{4,}$/.exec(base);
+  if (m) base = m[1];
+  return base;
+}
+
+/* ---------- model: unify runs, sessions, HITL into agents ---------- */
+function build(d) {
+  const L = d.loome || {}, links = d.links || {}, act = d.activity || {};
+  const intakeOpen = new Map(((L.intake || {}).open || []).map(i => [i.id, i]));
+  const iters = new Map((L.iterations || []).map(i => [i.id, i]));
+  const sessions = new Map((d.sessions || []).map(s => [s.sessionId, s]));
+  // a notice is a HITL item the decision panel does not offer an answer form for (same rule as questions.js)
+  const normalized = WBQuestions.normalize(d);
+  const summaries = new Map(normalized.map(q => [q.id, q.triage]));
+  const archived = new Map((d.triage?.history || []).map(x => [x.run_id, x]));
+  const answerable = new Map(normalized.map(q => [q.id, q.answerable && !q.managed]));
+  const isNotice = q => answerable.has(q.id) ? !answerable.get(q.id) : !(q.choices || []).length;
+  const runs = []; for (const [st, arr] of Object.entries(L.runs || {})) for (const r of arr || []) runs.push(Object.assign({ status: st }, r));
+  const runById = new Map(runs.map(r => [r.run_id, r]));
+  const sessRun = Object.assign({}, links.session_run || {});
+  for (const r of runs) if (r.session_id) sessRun[r.session_id] = r.run_id;
+
+  function intakeInfo(id) {
+    if (!id) return null;
+    const o = intakeOpen.get(id); const l = (links.intake_by_id || {})[id];
+    if (!o && !l) return { id, alias: null, number: null, title: null };
+    return Object.assign({ id }, l || {}, o || {});
+  }
+  function runIntake(r) {
+    if (r.intake_ref) return intakeInfo(r.intake_ref);
+    const v = (links.run_intake || {})[r.run_id];
+    if (!v) return null;
+    return typeof v === 'string' ? intakeInfo(v) : Object.assign({ id: null }, v);
+  }
+
+  const hitlByRun = new Map(), loose = [];
+  for (const raw of normalized) {
+    const q = {...raw, triage:summaries.get(raw.id)};
+    const rid = (q.origin && q.origin.run_id) || (links.hitl_run || {})[q.id];
+    if (rid && runById.has(rid)) { if (!hitlByRun.has(rid)) hitlByRun.set(rid, []); hitlByRun.get(rid).push(q); }
+    else loose.push(q);
+  }
+
+  const agents = [];
+  for (const r of runs) {
+    const sid = r.session_id;
+    agents.push(mk({ key: 'run:' + r.run_id, run: r, session: sid ? sessions.get(sid) : null, act: sid ? act[sid] : null,
+      hitl: hitlByRun.get(r.run_id) || [], intake: runIntake(r) }));
+  }
+  const seen = new Set(runs.map(r => r.session_id).filter(Boolean));
+  for (const s of d.sessions || []) {
+    if (seen.has(s.sessionId) || sessRun[s.sessionId]) continue;
+    seen.add(s.sessionId);
+    agents.push(mk({ key: 's:' + s.sessionId, session: s, act: act[s.sessionId] || null, hitl: [] }));
+  }
+  for (const [sid, a] of Object.entries(act)) {
+    if (seen.has(sid) || sessRun[sid]) continue;
+    agents.push(mk({ key: 's:' + sid, session: null, act: a, hitl: [], gone: true, sid }));
+  }
+  // loose questions of the same run collapse into one agent row
+  const looseBy = new Map();
+  for (const q of loose) {
+    const o = q.origin || {};
+    const gk = o.run_id ? 'r:' + o.run_id : q.id;
+    if (!looseBy.has(gk)) looseBy.set(gk, []);
+    looseBy.get(gk).push(q);
+  }
+  for (const qs of looseBy.values()) {
+    const o = qs[0].origin || {};
+    const intake = o.record_kind === 'intake' && o.ref ? intakeInfo(o.ref) : null;
+    agents.push(mk({ key: 'h:' + qs[0].id, hitl: qs, intake }));
+  }
+
+  function mk(a) {
+    const r = a.run, s = a.session, ac = a.act;
+    a.sid = a.sid || (r && r.session_id) || (s && s.sessionId) || null;
+    a.host = hostCode(r, !!(s || ac));
+    a.hitl.sort((x, y) => (HITL_RANK[x.hitl_type] ?? 9) - (HITL_RANK[y.hitl_type] ?? 9) || ts(y.created_at) - ts(x.created_at));
+    if (a.intake && a.intake.work_items) a.iterations = a.intake.work_items.map(id => iters.get(id)).filter(Boolean);
+    a.cwd = (s && s.cwd) || (ac && ac.cwd) || (r && r.worktree) || null;
+    a.repo = repoOf((r && r.worktree) || a.cwd) || null;
+    // name
+    const ref = a.intake ? (a.intake.number || a.intake.alias) : null;
+    const itTitle = a.intake && a.intake.title;
+    if (ref || itTitle) { a.ref = ref; a.name = itTitle || (s && s.name) || (ac && ac.title) || ''; }
+    else if (s && s.name) a.name = s.name;
+    else if (ac && (ac.title || ac.first_prompt)) a.name = clip(ac.title || ac.first_prompt, 80);
+    else if (a.hitl.length && !r) a.name = a.hitl[0].title;
+    else a.name = r ? (r.kind === 'chat' ? '对话 run' : (r.task_type || 'run')) + ' ' + r.run_id : '未命名';
+    // state
+    const now = Date.now();
+    const sst = s ? String(s.status || '') : '';
+    const lastEv = ts(ac && ac.last_event_at);
+    let st;
+    const ask = a.ask = a.hitl.filter(q => !isNotice(q));
+    const brief = (ask[0] || a.hitl.find(q => q.triage))?.triage;
+    const closed = archived.get(r?.run_id);
+    if (brief || closed) a.name = (brief || closed).task;
+    if (!ask.length && r?.status === 'manual' && (closed || brief)) st = 'notice';
+    else if (!ask.length && r?.status === 'manual') st = 'idle';
+    else if (ask.length || /wait|input|block|permission/i.test(sst) || (ac && /wait|input/i.test(ac.state || ''))) st = 'needs';
+    else if (r && r.status === 'running') st = 'running';
+    else if (r && ['queued', 'interrupted', 'waiting'].includes(r.status)) st = 'queued';
+    else if (r && r.status === 'ready') st = 'ready';
+    else if (r && r.status === 'failed') st = 'failed';
+    else if (r && r.status === 'done') st = 'done';
+    else if (sst === 'busy' || (ac && !ac.ends_turn && now - lastEv < 120000 && !a.gone)) st = 'running';
+    else if (a.gone) st = 'done';
+    else st = 'idle';
+    if ((st === 'idle' || st === 'done') && a.hitl.length) st = 'notice';  // only notices open: not yours to decide
+    a.state = st;
+    if (st === 'needs') a.kind = kindOf(a);
+    // time
+    if ((st === 'needs' || st === 'notice') && a.hitl.length) a.t = Math.min(...a.hitl.map(q => ts(q.created_at)));
+    else a.t = Math.max(ts(r && r.updated_at), lastEv, (s && !lastEv) ? ts(s.startedAt) : 0) || ts(r && r.created_at);
+    a.summary = brief ? {text:brief.note || brief.decision || '背景资料核查中'} :
+      closed && !ask.length ? {text:'旧提醒已归档，原目录保留'} :
+      st === 'idle' && r?.status === 'manual' ? {text:'任务已暂停，暂无待答问题'} : summarize(a);
+    a.search = [a.name, a.ref, a.intake && a.intake.alias, a.intake && a.intake.number, a.intake && a.intake.title, s && s.name, ac && ac.title,
+      a.summary.text, r && r.run_id, r && r.branch, a.sid, a.repo, ...a.hitl.map(q => q.id + ' ' + q.title)].filter(Boolean).join(' ').toLowerCase();
+    return a;
+  }
+  agents.sort((x, y) => ORDER.indexOf(x.state) - ORDER.indexOf(y.state) || y.t - x.t);
+  return agents;
+}
+
+function kindOf(a) {
+  const q = (a.ask || a.hitl)[0], r = a.run;
+  const stuck = c => ({ cat: 'stuck', sub: 'stuck/' + (STUCK[c] ? c : 'x'), label: 'run 卡住 · ' + (STUCK[c] || c || '其他') });
+  if (!q) return stuck(r && r.error_code);
+  const g = q.gate || '';
+  if (g === 'H4' || q.hitl_type === 'acceptance_release') return { cat: 'accept', sub: 'accept', label: KIND_BY_ID.accept.label };
+  if (g === 'H1') return { cat: 'bug', sub: 'bug', label: KIND_BY_ID.bug.label };
+  if (g === 'GATE' || /denied request/.test(q.title || '')) return { cat: 'denied', sub: 'denied', label: KIND_BY_ID.denied.label };
+  if (g === 'H6' || /needs a person/.test(q.title || '')) {
+    const m = /\((\w+)\)\s*$/.exec(q.title || '');
+    return stuck(m ? m[1] : (r && r.error_code));
+  }
+  if (q.hitl_type === 'triage_decision') return { cat: 'triage', sub: 'triage', label: KIND_BY_ID.triage.label };
+  return { cat: 'other', sub: 'other', label: KIND_BY_ID.other.label };
+}
+function qTitle(q, a) {
+  const short = a.ref || (a.run && a.run.run_id) || '';
+  return String(q.title || '').replace(/<id>/g, short || '…');
+}
+function qPlain(q, a) {
+  let s = qTitle(q, a).replace(/^Run \S+?:?\s+/, '');
+  s = s.replace(/^needs a person \((\w+)\)$/, (m, c) => '需要人工处理（' + c + '）')
+       .replace(/^(\d+) denied request\(s\)$/, (m, n) => n + ' 个请求被拒绝，需确认')
+       .replace(/^Branch ready for .*$/, '分支已就绪，等你验收');
+  return s;
+}
+function qSummary(q, a) {
+  const label = HITL_TYPE[q.hitl_type] || '问题';
+  if (q.hitl_type === 'triage_decision') {
+    if (!(q.choices || []).length) return '通知 · ' + qTitle(q, a);
+    return '分诊：要不要做？' + (q.recommended ? ' 推荐 ' + q.recommended : '') + ' · ' + (q.choices || []).join(' / ');
+  }
+  if (q.hitl_type === 'acceptance_release') {
+    const r = a.run, git = r && r.git, ss = git && shortstat(git.shortstat);
+    const bits = ['验收分支 ' + ((r && r.branch) || '')];
+    if (git && git.commits_ahead != null) bits.push(git.commits_ahead + ' 个提交');
+    if (ss) bits.push('+' + ss.add + ' −' + ss.del);
+    return bits.join(' · ');
+  }
+  return label + '：' + qPlain(q, a);
+}
+function currentTodo(ac) { return ac && ac.todos ? ac.todos.find(t => t.status === 'in_progress') : null; }
+function summarize(a) {
+  const r = a.run, ac = a.act;
+  const git = r && r.git;
+  switch (a.state) {
+    case 'notice': return { text: qSummary(a.hitl[0], a) };
+    case 'needs': {
+      if (a.hitl.length) return { text: qSummary(a.hitl[0], a) };
+      if (r && r.status === 'manual') return { text: '需要人工处理' + (r.error_code ? '：' + r.error_code : '') };
+      return { text: '等待你的输入' };
+    }
+    case 'running': {
+      const td = currentTodo(ac);
+      if (td) return { text: td.content };
+      if (ac && ac.last_tool) return { text: ac.last_tool.name + ' · ' + clip(ac.last_tool.target, 120), mono: true };
+      if (r) return { text: (HOSTS[a.host] || r.host) + ' 运行中' + (r.task_type ? ' · ' + r.task_type : '') + (r.branch ? ' · ' + r.branch : '') };
+      return { text: '运行中' };
+    }
+    case 'ready': {
+      const parts = [r.branch || '分支就绪'];
+      const ss = git && shortstat(git.shortstat);
+      if (git && git.commits_ahead != null) parts.push(git.commits_ahead + ' 个提交');
+      if (ss) parts.push('+' + ss.add + ' −' + ss.del);
+      return { text: parts.join(' · ') };
+    }
+    case 'queued': return { text: r.wait_reason ? '等待：' + r.wait_reason : (r.status === 'interrupted' ? '已中断，等待续跑' : '排队，等待槽位或准入') };
+    case 'failed': return { text: [r.error_code, r.error_detail].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i).join('：') || '失败' };
+    default: {
+      if (ac && ac.last_assistant_text) return { text: clip(ac.last_assistant_text, 160) };
+      if (ac && ac.last_prompt) return { text: '› ' + clip(ac.last_prompt, 160) };
+      if (a.cwd) return { text: a.cwd, mono: true };
+      return { text: '' };
+    }
+  }
+}
+
+/* ---------- filters ---------- */
+function match(a, skip) {
+  const f = ui.f, q = f.q.trim().toLowerCase();
+  if (f.mine && a.state !== 'needs') return false;
+  if (!f.done && a.state === 'done') return false;
+  if (skip !== 'hosts' && f.hosts.length && !f.hosts.includes(a.host)) return false;
+  if (skip !== 'repo' && f.repo !== 'all' && (a.repo || '—') !== f.repo) return false;
+  if (skip !== 'types' && f.types.length && !(a.kind && f.types.includes(a.kind.cat))) return false;
+  if (q && !a.search.includes(q)) return false;
+  return true;
+}
+function visible() { return AGENTS.filter(a => match(a)); }
+function activeN() { const f = ui.f; return (f.q.trim() ? 1 : 0) + (f.hosts.length ? 1 : 0) + (f.repo !== 'all' ? 1 : 0) + (f.types.length ? 1 : 0) + (f.mine ? 1 : 0); }
+function clearFilters() { Object.assign(ui.f, { q: '', hosts: [], repo: 'all', types: [], mine: false }); SEARCH.value = ''; save(); renderBar(); renderList(); }
+
+/* ---------- header strip ---------- */
+function renderTop() {
+  const top = document.getElementById('top');
+  const L = DATA.loome || {};
+  const kids = [];
+  const dotCls = fetchErr ? 'dot err' : (Date.now() - lastOk > POLL_MS * 2.5 ? 'dot stale' : 'dot');
+  kids.push(h('div', { class: 'brand' }, h('span', { class: dotCls, id: 'live', title: fetchErr ? '拉取失败：' + fetchErr : '实时' }), 'loome 收件箱'));
+  kids.push(h('span', { class: 'sep' }));
+  const cnt = s => AGENTS.filter(a => a.state === s).length;
+  const nNeeds = cnt('needs');
+  kids.push(h('span', { class: 'stat', style: nNeeds ? 'color:var(--amber)' : '' }, h('b', { style: nNeeds ? 'color:var(--amber)' : '', text: nNeeds }), '需要你'));
+  kids.push(h('span', { class: 'stat' }, h('b', { text: cnt('running') }), '运行'));
+  kids.push(h('span', { class: 'stat' }, h('b', { text: cnt('ready') }), '待验收'));
+  kids.push(h('span', { class: 'stat' }, h('b', { text: cnt('queued') }), '排队'));
+  kids.push(h('span', { class: 'sep' }));
+  // admission
+  const adm = L.admission || {};
+  const reasons = (adm.reasons || []).map(x => typeof x === 'string' ? x : JSON.stringify(x));
+  if (L.enabled === false) kids.push(h('span', { class: 'pill off', title: '自动驾驶已关闭' }, '自动驾驶 关'));
+  else kids.push(h('span', { class: 'pill ' + (adm.admit ? 'ok' : 'bad'), title: reasons.length ? reasons.join('\n') : '准入：放行' }, adm.admit ? '准入 放行' : '准入 暂停' + (reasons.length ? ' · ' + clip(reasons[0], 28) : '')));
+  // slots
+  const slots = L.slots || {};
+  for (const [k, lbl] of [['background', '后台'], ['chat', '对话']]) {
+    const s = slots[k]; if (!s) continue;
+    const dots = []; for (let i = 0; i < (s.limit || 0); i++) dots.push(h('i', { class: i < (s.used || 0) ? 'on' : '' }));
+    kids.push(h('span', { class: 'stat', title: `${lbl}槽位 已用 ${s.used}/${s.limit}` }, lbl, h('span', { class: 'slotdots' }, dots), h('b', { text: `${s.used}/${s.limit}` })));
+  }
+  kids.push(h('span', { class: 'sep' }));
+  // quota
+  const pools = ((L.quota || {}).pools) || {};
+  const qwrap = h('span', { class: 'quotas' });
+  for (const [name, p] of Object.entries(pools)) {
+    const code = hostCode({ host: p.host, pool: name }, false);
+    const bks = p.buckets || [];
+    const order = { '5h': 0, weekly: 1 };
+    const stale = p.stale || bks.some(b => b.stale);
+    const readAt = Math.max(0, ...bks.map(b => ts(b.read_at)));
+    const box = h('span', { class: 'quota' + (stale ? ' stale' : '') + (p.enabled === false ? ' disabled' : ''),
+      title: `${name}（${p.host}）` + (p.enabled === false ? ' 未启用' : '') + (stale ? `\n快照已过期${readAt ? '，读取于 ' + rel(readAt) : ''}` : '') },
+      h('span', { class: 'pname' }, h('span', { class: 'hb ' + code, text: code }), name));
+    if (p.enabled === false || !bks.length) box.append(h('span', { class: 'faint', text: p.enabled === false ? '未启用' : '无数据' }));
+    for (const b of bks.slice().sort((x, y) => (order[x.window] ?? 5) - (order[y.window] ?? 5))) {
+      const pct = Math.max(0, Math.min(1, +b.remaining_fraction || 0));
+      const lvl = pct < .2 ? ' low' : pct < .5 ? ' mid' : '';
+      box.append(h('span', { class: 'qb', title: `${b.window} 剩余 ${Math.round(pct * 100)}%` + (b.reset_at ? `，${until(ts(b.reset_at))}重置` : '') },
+        h('span', { class: 'lbl', text: b.window === 'weekly' ? '周' : b.window }),
+        h('span', { class: 'qbar' + lvl }, h('span', { style: `width:${(pct * 100).toFixed(1)}%` })),
+        Math.round(pct * 100) + '%'));
+    }
+    if (stale && p.enabled !== false && bks.length) box.append(h('span', { class: 'tag-stale', text: '旧' }));
+    qwrap.append(box);
+  }
+  kids.push(qwrap);
+  kids.push(h('span', { class: 'updated', id: 'updated' }));
+  top.replaceChildren(...kids);
+  tickUpdated();
+}
+function tickUpdated() {
+  const el = document.getElementById('updated'); if (!el || !DATA) return;
+  const g = ts(DATA.generated_at) || lastOk;
+  const s = Math.max(0, Math.round((Date.now() - g) / 1000));
+  el.textContent = (fetchErr ? '拉取失败 · ' : '') + '更新于 ' + (s < 60 ? s + ' 秒前' : rel(g));
+  const lt = DATA.loome && DATA.loome.last_tick && ts(DATA.loome.last_tick.at);
+  el.title = '数据生成于 ' + abs(g) + (lt ? '\n上次 autopilot tick：' + rel(lt) + '（' + abs(lt) + '）' : '');
+}
+
+
+/* ---------- toolbar ---------- */
+const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 IN 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderList(); } });
+document.getElementById('barS').append(icon('search'), SEARCH);
+function toggleIn(k, v) { const arr = ui.f[k], i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); save(); renderBar(); renderList(); }
+function renderBar() {
+  const bar = document.getElementById('bar');
+  const f = ui.f;
+  bar.classList.toggle('decide', ui.mode === 'decide');
+  const nDec = DATA ? WBQuestions.count(DATA) : 0;
+  const modeSeg = h('span', { class: 'seg', title: '切换视图（t）' },
+    h('button', { class: ui.mode === 'agents' ? 'on' : '', onclick: () => setMode('agents') }, 'Agent'),
+    h('button', { class: ui.mode === 'decide' ? 'on' : '', onclick: () => setMode('decide') }, h('span', { style: 'color:var(--amber)', text: '◆' }), '待决策', h('b', { text: nDec })));
+  const keyHint = (...pairs) => h('span', { class: 'keys' }, pairs.map(([k, t]) => h('span', null, h('kbd', { text: k }), ' ' + t)));
+  if (ui.mode === 'decide') {
+    document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['1-4', '选'], ['Enter', '复查'], ['t', '切换']));
+    return;
+  }
+  const hostN = {}, typeN = {}, repoN = {};
+  for (const a of AGENTS) if (match(a, 'hosts')) hostN[a.host] = (hostN[a.host] || 0) + 1;
+  for (const a of AGENTS) if (a.kind && match(a, 'types')) typeN[a.kind.cat] = (typeN[a.kind.cat] || 0) + 1;
+  for (const a of AGENTS) if (match(a, 'repo')) { const r = a.repo || '—'; repoN[r] = (repoN[r] || 0) + 1; }
+  const allRepos = new Set(AGENTS.map(a => a.repo || '—'));
+  const nNeeds = AGENTS.filter(a => a.state === 'needs').length;
+  const mine = h('span', { class: 'chip' + (f.mine ? ' on amber' : ''), title: '只看需要我（m）', onclick: () => setF('mine', !f.mine) }, '只看需要我', h('b', { text: nNeeds }));
+  const hosts = h('span', { class: 'grp', title: '宿主（可多选）' }, h('span', { class: 'lbl faint', text: '宿主' }),
+    ['C', 'X', 'A', 'L'].filter(c => AGENTS.some(a => a.host === c)).map(c => h('span', { class: 'chip' + (f.hosts.includes(c) ? ' on' : '') + (!hostN[c] ? ' zero' : ''), title: HOSTS[c], onclick: () => toggleIn('hosts', c) }, h('span', { class: 'hb ' + c, text: c }), h('b', { text: hostN[c] || 0 }))));
+  const sel = h('select', { class: f.repo !== 'all' ? 'on' : '', title: '按仓库（cwd）', onchange: e => setF('repo', e.target.value) },
+    h('option', { value: 'all', text: '全部仓库' }),
+    [...allRepos].sort((a, b) => (repoN[b] || 0) - (repoN[a] || 0) || a.localeCompare(b)).map(r => h('option', { value: r, text: `${r === '—' ? '无仓库' : r}  ${repoN[r] || 0}` })));
+  sel.value = allRepos.has(f.repo) || f.repo === 'all' ? f.repo : 'all';
+  const types = h('span', { class: 'grp', title: '问题类型（只含需要你的，可多选）' }, h('span', { class: 'lbl faint', text: '类型' }),
+    KINDS.filter(k => AGENTS.some(a => a.kind && a.kind.cat === k.id) || f.types.includes(k.id)).map(k => h('span', { class: 'chip' + (f.types.includes(k.id) ? ' on amber' : '') + (!typeN[k.id] ? ' zero' : ''), title: k.tip, onclick: () => toggleIn('types', k.id) }, k.label, h('b', { text: typeN[k.id] || 0 }))));
+  const done = h('span', { class: 'chip' + (f.done ? ' on' : ''), title: '含已完成（d）', onclick: () => setF('done', !f.done) }, '含已完成');
+  const subSeg = h('span', { class: 'grp', title: '每个状态组内的二级分组' }, h('span', { class: 'lbl faint', text: '二级分组' }),
+    h('span', { class: 'seg' }, [['type', '按类型'], ['repo', '按仓库'], ['none', '不分']].map(([v, t]) => h('button', { class: ui.sub === v ? 'on' : '', onclick: () => { ui.sub = v; save(); renderBar(); renderList(); } }, t))));
+  const n = activeN();
+  const fx = n ? h('span', { class: 'fx' }, '有效筛选 ' + n, h('button', { title: '清除所有筛选', onclick: clearFilters }, '清除')) : null;
+  document.getElementById('barA').replaceChildren(modeSeg);
+  document.getElementById('barB').replaceChildren(...[hosts, h('span', { class: 'selwrap' }, sel), types, mine, done, h('span', { class: 'sep' }), subSeg, fx, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['Enter', '打开'], ['/', '搜索'], ['[', '导航'])].filter(Boolean));
+}
+function setMode(m) {
+  ui.mode = m; save();
+  document.querySelector('.app').classList.toggle('mode-decide', m === 'decide');
+  if (m === 'decide' && !DECIDE && DATA) DECIDE = WBQuestions.mount(document.getElementById('decide'), DATA, { mode: 'inline', keyboard: true });
+  renderBar();
+}
+function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderList(); }
+
+/* ---------- list ---------- */
+const OL = WBOutline.mount(document.querySelector('.main'), { id: 'inbox', title: '分组' });
+let olInit = false, spyRaf = 0;
+function subGroups(s, items) {
+  if (ui.sub === 'none') return [];
+  const map = new Map();
+  const add = (key, label, a) => { if (!map.has(key)) map.set(key, { key, label, items: [] }); map.get(key).items.push(a); };
+  const byKind = s === 'needs' && ui.sub === 'type';
+  for (const a of items) { if (byKind) add('needs/' + a.kind.sub, a.kind.label, a); else add(s + '/r:' + (a.repo || '—'), a.repo || '无仓库', a); }
+  const arr = [...map.values()];
+  if (byKind) arr.sort((x, y) => SUB_ORDER.indexOf(x.key.slice(6)) - SUB_ORDER.indexOf(y.key.slice(6)));
+  else arr.sort((x, y) => y.items.length - x.items.length || x.label.localeCompare(y.label));
+  if (arr.length <= 1 && !byKind) return [];
+  return arr;
+}
+function renderList() {
+  const list = document.getElementById('list');
+  const scroll = list.scrollTop;
+  VISIBLE = visible();
+  const byState = {}; for (const a of VISIBLE) (byState[a.state] = byState[a.state] || []).push(a);
+  const frag = document.createDocumentFragment();
+  const showStates = ORDER.filter(s => s === 'needs' || (byState[s] && byState[s].length));
+  if (!VISIBLE.length && !ui.f.mine) frag.append(h('div', { class: 'noresult', text: '没有符合筛选条件的 agent' }));
+  const outline = [];
+  for (const s of showStates) {
+    const items = byState[s] || [];
+    const gk = 'g:' + s;
+    const g = h('section', { class: 'group g-' + s + (ui.collapsed[gk] ? ' collapsed' : ''), 'data-gk': gk });
+    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[gk] = !ui.collapsed[gk]; save(); renderList(); } },
+      h('span', { class: 'caret', text: '▾' }), STATE[s].label, h('span', { class: 'n', text: items.length })));
+    const rows = h('div', { class: 'rows' });
+    if (s === 'needs' && !items.length) rows.append(h('div', { class: 'empty-needs' }, h('span', { class: 'ok', text: '✓' }), activeN() ? h('span', null, h('b', { style: 'color:var(--text);font-weight:600', text: '当前筛选下没有' }), '  需要你的问题') : h('span', null, h('b', { style: 'color:var(--text);font-weight:600', text: '全部处理完了' }), '  没有在等你的问题')));
+    const subs = subGroups(s, items);
+    const kids = [];
+    if (!subs.length) for (const a of items) rows.append(row(a));
+    for (const sg of subs) {
+      const sk = 's:' + sg.key;
+      rows.append(h('div', { class: 'sub' + (ui.collapsed[sk] ? ' collapsed' : ''), 'data-gk': sk, 'data-parent': gk },
+        h('div', { class: 'shead', onclick: () => { ui.collapsed[sk] = !ui.collapsed[sk]; save(); renderList(); } }, h('span', { class: 'caret', text: '▾' }), sg.label, h('span', { class: 'n', text: sg.items.length })),
+        h('div', { class: 'srows' }, sg.items.map(row))));
+      kids.push({ key: sk, label: sg.label + ' · ' + sg.items.length, state: s === 'needs' ? 'needs' : undefined });
+    }
+    g.append(rows);
+    frag.append(g);
+    outline.push(Object.assign({ key: gk, label: STATE[s].label, count: items.length }, s === 'needs' && items.length ? { hot: '待处理' } : {}, kids.length ? { children: kids } : {}));
+  }
+  list.replaceChildren(frag);
+  list.scrollTop = scroll;
+  OL.set(outline);
+  if (!olInit) { olInit = true; const b = OL.root.querySelector('.wbol-tools button'); if (b) b.click(); }
+  spy();
+}
+OL.onPick(key => {
+  const list = document.getElementById('list');
+  const find = () => list.querySelector(`[data-gk="${CSS.escape(key)}"]`);
+  let el = find(), changed = false;
+  const par = el && el.dataset.parent;
+  if (par && ui.collapsed[par]) { ui.collapsed[par] = false; changed = true; }
+  if (ui.collapsed[key]) { ui.collapsed[key] = false; changed = true; }
+  if (changed) { save(); renderList(); el = find(); }
+  if (!el) return;
+  const off = el.classList.contains('sub') ? 32 : 0;
+  list.scrollTo({ top: list.scrollTop + el.getBoundingClientRect().top - list.getBoundingClientRect().top - off, behavior: 'smooth' });
+});
+function spy() {
+  cancelAnimationFrame(spyRaf);
+  spyRaf = requestAnimationFrame(() => {
+    const list = document.getElementById('list'), top = list.getBoundingClientRect().top + 36;
+    let cur = null;
+    for (const el of list.querySelectorAll('[data-gk]')) { if (el.getBoundingClientRect().top <= top) cur = el; else break; }
+    if (cur) OL.current(cur.dataset.parent || cur.dataset.gk);
+  });
+}
+document.getElementById('list').addEventListener('scroll', spy, { passive: true });
+function glyph(state) { return h('span', { class: 'glyph ' + state, title: STATE[state].label, text: STATE[state].glyph }); }
+function row(a) {
+  const el = h('div', { class: 'row' + (ui.sel === a.key ? ' sel' : ''), 'data-key': a.key, onclick: () => select(a.key, true) },
+    h('span', { class: 'g' }, glyph(a.state)),
+    h('span', { class: 'hb ' + a.host, title: HOSTS[a.host] + (a.run && a.run.pool ? ' · ' + a.run.pool : ''), text: a.host }),
+    h('div', { class: 'body' },
+      h('div', { class: 'name', title: a.name }, a.ref ? h('span', { class: 'ref', text: a.ref }) : null, a.name),
+      h('div', { class: 'sum', title: a.summary.text }, a.summary.mono ? h('span', { class: 'mono', text: a.summary.text }) : a.summary.text || ' ')),
+    h('div', { class: 'meta' },
+      h('span', { 'data-t': a.t, title: abs(a.t), text: (a.state === 'needs' && a.hitl.length ? '等 ' : '') + rel(a.t).replace(/前$/, a.state === 'needs' && a.hitl.length ? '' : '前') }),
+      a.hitl.length > 1 ? h('span', { class: 'qcount', title: a.hitl.length + ' 个待答问题（同一 run 已合并）', text: '×' + a.hitl.length + ' 个问题' }) : null));
+  return el;
+}
+function select(key, open) {
+  ui.sel = key; if (open) ui.open = true; save();
+  for (const el of document.querySelectorAll('.row.sel')) el.classList.remove('sel');
+  const el = document.querySelector(`.row[data-key="${CSS.escape(key)}"]`);
+  if (el) { el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); }
+  renderDetail(true);
+}
+
+/* ---------- detail ---------- */
+let toastT; function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1200); }
+function card(title, right, ...body) { return h('section', { class: 'card' }, h('div', { class: 'ch' }, title, right != null ? h('span', { class: 'r' }, right) : null), h('div', { class: 'cb' }, body)); }
+
+function renderDetail(reset) {
+  const box = document.getElementById('detail');
+  const a = ui.open && AGENTS.find(x => x.key === ui.sel);
+  document.querySelector('.app').classList.toggle('detail-open', !!a);
+  const prevKey = box.dataset.key, scroll = box.scrollTop;
+  if (!a) {
+    box.dataset.key = '';
+    const n = AGENTS.filter(x => x.state === 'needs').length;
+    box.replaceChildren(h('div', { class: 'placeholder' }, h('div', null,
+      h('div', { class: 'big', text: n ? `${n} 个 agent 在等你` : '全部处理完了' }),
+      h('div', { text: '从左侧选一个查看计划、问题、git 与命令' }),
+      h('div', { class: 'keys' }, h('span', null, h('kbd', { text: 'j' }), ' ', h('kbd', { text: 'k' }), ' 移动'), h('span', null, h('kbd', { text: 'Enter' }), ' 打开'), h('span', null, h('kbd', { text: 'Esc' }), ' 关闭')))));
+    return;
+  }
+  const r = a.run, s = a.session, ac = a.act || {};
+  const w = h('div', { class: 'dwrap' });
+
+  // head
+  w.append(h('div', { class: 'dhead' },
+    h('span', { class: 'spill ' + a.state }, glyph(a.state), STATE[a.state].label),
+    h('span', { class: 'hb ' + a.host, text: a.host, title: HOSTS[a.host] }),
+    h('span', { class: 'muted', style: 'font-size:12px', text: HOSTS[a.host] + (r && r.pool ? ' · ' + r.pool : '') + (r && r.kind ? ' · ' + (r.kind === 'background' ? '后台' : r.kind === 'chat' ? '对话' : r.kind) : '') + (s ? ' · ' + (s.kind === 'interactive' ? '交互会话' : s.kind) : a.gone ? ' · 会话已结束' : '') }),
+    h('button', { class: 'close', title: '关闭（Esc）', onclick: closeDetail }, h('kbd', { class: 'mono', style: 'font-size:10.5px', text: 'Esc' }), '关闭')));
+  w.append(h('h1', { class: 'dtitle' }, a.name));
+  const sub = h('div', { class: 'dsub' });
+  if (r) sub.append(h('span', null, h('span', { class: 'k', text: 'run' }), h('span', { class: 'mono', text: r.run_id })));
+  if (a.sid) sub.append(h('span', null, h('span', { class: 'k', text: '会话' }), h('span', { class: 'mono', text: a.sid })));
+  if (a.repo) sub.append(h('span', null, h('span', { class: 'k', text: '仓库' }), a.repo));
+  if (a.t) sub.append(h('span', { title: abs(a.t) }, h('span', { class: 'k', text: a.state === 'needs' && a.hitl.length ? '等待自' : '活动' }), rel(a.t)));
+  w.append(sub);
+
+  // open questions first (that's what needs you)
+  const ask = a.ask || a.hitl.filter(q => q.choices && q.choices.length), notes = a.hitl.filter(q => !ask.includes(q));
+  if (ask.length) {
+    const ids = ask.map(q => q.id);
+    if (!QINST) QINST = WBQuestions.mount(QHOST, DATA, { mode: 'panel', keyboard: false, filter: { ids } });
+    else if (QHOST.dataset.key !== a.key) QINST.setFilter({ ids });
+    QHOST.dataset.key = a.key;
+    w.append(card('待你回答', ask.length + ' 个', QHOST));
+  }
+  if (notes.length) w.append(card('通知', notes.length + ' 条（无需回答）', notes.map(q => h('div', { class: 'q' },
+    h('div', { class: 'qt', text: qPlain(q, a) }),
+    h('div', { class: 'qm' }, h('span', { class: 'mono', text: q.id }), h('span', { text: HITL_TYPE[q.hitl_type] || q.hitl_type }),
+      h('span', { title: abs(ts(q.created_at)), text: '提出于 ' + rel(ts(q.created_at)) }))))));
+
+  // links
+  if (a.intake || (a.iterations && a.iterations.length)) {
+    const rows = [];
+    if (a.intake) {
+      const i = a.intake;
+      rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '需求' }), h('div', { class: 'lv' },
+        h('span', { class: 'ref', text: i.number || i.alias || '—' }), i.title || '',
+        h('span', { class: 'tags' }, i.priority ? h('span', { class: 'tag ' + String(i.priority).toLowerCase(), text: i.priority }) : null, i.kind ? h('span', { class: 'tag', text: i.kind }) : null, i.status ? h('span', { class: 'tag', text: i.status }) : null))));
+    }
+    for (const it of a.iterations || []) rows.push(h('div', { class: 'link' }, h('span', { class: 'lk', text: '迭代' }), h('div', { class: 'lv' },
+      h('span', { class: 'ref', text: it.number || it.alias }), it.title || '', h('span', { class: 'tags' }, it.phase ? h('span', { class: 'tag', text: it.phase }) : null, it.status ? h('span', { class: 'tag', text: it.status }) : null))));
+    w.append(card('关联', null, h('div', { class: 'links' }, rows)));
+  }
+
+  // plan (todos)
+  if (ac.todos && ac.todos.length) {
+    const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
+    const G = { completed: '✓', in_progress: '●', pending: '○', canceled: '–' };
+    w.append(card('计划', h('span', { class: 'prog' }, h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })), `${done}/${n}`),
+      h('ul', { class: 'steps' }, ac.todos.map(t => h('li', { class: t.status }, h('span', { class: 'sg', text: G[t.status] || '○' }), h('span', { class: 'st', text: t.content }))))));
+  }
+
+  // activity
+  if (a.act) {
+    const parts = [];
+    if (ac.last_tool) parts.push(h('div', { class: 'kv' }, h('span', { class: 'k', text: '最后工具' }), h('div', { class: 'v tool' }, h('span', { class: 'tn', text: ac.last_tool.name }), h('span', { class: 'tt', text: ac.last_tool.target || '' }))));
+    const prompt = ac.last_prompt || ac.first_prompt;
+    if (prompt) parts.push(h('div', { class: 'kv', style: 'margin-top:10px' }, h('span', { class: 'k', text: ac.last_prompt ? '最后提问' : '首条提问' }), h('div', { class: 'v quote', text: clip(prompt, 600) })));
+    if (ac.last_assistant_text) {
+      const k = a.key + ':at';
+      const long = ac.last_assistant_text.length > 280;
+      const t = h('div', { class: 'atext' + (expanded[k] ? ' open' : long ? ' clamp' : ''), text: ac.last_assistant_text });
+      const more = long ? h('button', { class: 'linkbtn', text: expanded[k] ? '收起' : '展开全部', onclick: () => { expanded[k] = !expanded[k]; renderDetail(); } }) : null;
+      parts.push(h('div', { class: 'kv', style: 'margin-top:10px' }, h('span', { class: 'k', text: '最后回复' }), h('div', { class: 'v' }, t, more)));
+    }
+    const meta = [];
+    if (ac.assistant_turns != null) meta.push(ac.assistant_turns + ' 轮');
+    if (ac.tool_calls != null) meta.push(ac.tool_calls + ' 次工具');
+    if (ac.last_event_at) meta.push(rel(ts(ac.last_event_at)));
+    w.append(card('最近活动', meta.join(' · '), parts.length ? parts : h('span', { class: 'faint', text: '无记录' })));
+  }
+
+  // git
+  const git = r && r.git;
+  if (r && (r.branch || git)) {
+    const ss = git && shortstat(git.shortstat);
+    const kv = h('div', { class: 'kv' });
+    const add = (k, v) => kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
+    if (r.branch) add('分支', h('span', { class: 'mono', text: r.branch }));
+    if (git && git.commits_ahead != null) add('领先', `${git.commits_ahead} 个提交` + (git.base_ref ? `（相对 ${git.base_ref}）` : ''));
+    if (ss) add('改动', h('span', { class: 'diffstat' }, `${ss.files} 文件  `, h('span', { class: 'add', text: '+' + ss.add }), ' ', h('span', { class: 'del', text: '−' + ss.del })));
+    else if (git && git.shortstat) add('改动', h('span', { class: 'mono', text: git.shortstat }));
+    if (git && git.last_commit_at) add('最后提交', h('span', { title: abs(ts(git.last_commit_at)), text: rel(ts(git.last_commit_at)) }));
+    if (r.worktree) add('worktree', h('span', { class: 'mono', style: 'color:var(--muted)', text: r.worktree }));
+    const body = [kv];
+    if (git && git.log && git.log.length) body.push(h('div', { style: 'margin-top:10px' }, h('div', { class: 'faint', style: 'font-size:11.5px', text: '最近提交' }),
+      h('ul', { class: 'commits' }, git.log.slice(0, 6).map(l => { const i = String(l).indexOf(' '); return h('li', null, h('span', { class: 'sha', text: i > 0 ? l.slice(0, i) : l }), h('span', { class: 'msg', title: l, text: i > 0 ? l.slice(i + 1) : '' })); }))));
+    if (!git) body.push(h('div', { class: 'faint', style: 'margin-top:8px;font-size:12px', text: '此 run 没有 git 快照' }));
+    w.append(card('Git', null, body));
+  }
+
+  // run facts
+  if (r) {
+    const kv = h('div', { class: 'kv' });
+    const add = (k, v) => v != null && v !== '' && kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
+    add('状态', h('span', { class: 'mono', text: r.status }));
+    add('类型', [r.task_type, r.kind].filter(Boolean).join(' · '));
+    add('等待原因', r.wait_reason);
+    if (r.error_code || r.error_detail) add('错误', h('span', { class: 'err' }, [r.error_code, r.error_detail].filter((v, i, arr) => v && arr.indexOf(v) === i).join('：')));
+    if (r.attempts) add('重试次数', String(r.attempts));
+    if (r.resume_after) add('续跑于', until(ts(r.resume_after)));
+    add('创建', h('span', { title: abs(ts(r.created_at)), text: rel(ts(r.created_at)) }));
+    add('更新', h('span', { title: abs(ts(r.updated_at)), text: rel(ts(r.updated_at)) }));
+    w.append(card('Run', null, kv));
+  }
+
+  // actions (buttons; the server performs them through loome's CLI / the agent host)
+  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
+  const abox = WBActions.buttons(null, { run: r, session: ses, intake: a.intake });
+  if (abox.querySelector('button')) w.append(card('操作', null, abox));
+
+  box.replaceChildren(w);
+  box.dataset.key = a.key;
+  box.scrollTop = (!reset && prevKey === a.key) ? scroll : 0;
+}
+function closeDetail() { ui.open = false; save(); renderDetail(); }
+
+/* ---------- keyboard ---------- */
+document.addEventListener('keydown', e => {
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
+    if (e.key === 'Escape') { if (e.target === SEARCH && SEARCH.value) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderList(); } e.target.blur(); e.preventDefault(); }
+    return;
+  }
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  if (e.key === 't') { setMode(ui.mode === 'decide' ? 'agents' : 'decide'); e.preventDefault(); return; }
+  if (ui.mode === 'decide') return;
+  const rows = [...document.querySelectorAll('.row')].filter(r => r.offsetParent !== null);
+  const idx = rows.findIndex(r => r.dataset.key === ui.sel);
+  if (e.key === 'j' || e.key === 'ArrowDown') { const n = rows[Math.min(rows.length - 1, idx + 1)] || rows[0]; if (n) select(n.dataset.key, false); e.preventDefault(); }
+  else if (e.key === 'k' || e.key === 'ArrowUp') { const n = rows[Math.max(0, idx - 1)] || rows[0]; if (n) select(n.dataset.key, false); e.preventDefault(); }
+  else if (e.key === 'Enter') { if (ui.sel) { ui.open = true; save(); renderDetail(true); } else if (rows[0]) select(rows[0].dataset.key, true); e.preventDefault(); }
+  else if (e.key === 'Escape') { if (ui.f.q) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderList(); } else closeDetail(); e.preventDefault(); }
+  else if (e.key === '/') { SEARCH.focus(); SEARCH.select(); e.preventDefault(); }
+  else if (e.key === 'm') setF('mine', !ui.f.mine);
+  else if (e.key === 'd') setF('done', !ui.f.done);
+});
+
+/* ---------- polling ---------- */
+function poll(snapshot) {
+  try {
+    DATA = snapshot;
+    AGENTS = build(DATA);
+    lastOk = Date.now(); fetchErr = null;
+    WBQuestions.update(DATA);
+    if (ui.mode === 'decide' && !DECIDE) setMode('decide');
+    renderTop(); renderBar(); renderList(); if (!QHOST.contains(document.activeElement)) renderDetail(false);
+  } catch (e) {
+    fetchErr = String(e.message || e);
+    if (DATA) renderTop(); else document.getElementById('updated').textContent = '加载失败：' + fetchErr;
+  }
+}
+setInterval(tickUpdated, 1000);
+setInterval(() => { for (const el of document.querySelectorAll('.row [data-t]')) { const t = +el.dataset.t; if (!t) continue; el.textContent = el.textContent.startsWith('等 ') ? '等 ' + rel(t).replace(/前$/, '') : rel(t); } }, 30000);
+
+WBData.watch(poll); 
+</script>
+</body>
+</html>

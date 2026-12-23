@@ -3,6 +3,7 @@
 Adapter package for [Orca](https://github.com/sigloome/orca) implementing `D-4904b03c` ("loome as background management core; reuse external capabilities via adapters except the unified Workbench"):
 
 - **Cockpit UI hosting unified Workbench** (`workbench/links.py`): opens a run's worktree (`orca worktree activate`) and launches the shared Workbench dashboard URL in an Orca browser tab (`orca tab create`).
+- **Workbench Orca plugin** (`workbench-plugin/`): canonical Orca `trusted-worker` plugin (`orca-plugin.json`, `src/worker.ts`, `src/wb/`) that renders the loome Workbench inside Orca's sidebar and status bar. Load locally for development with `orca plugin dev load <path-to-loome>/adapters/orca/workbench-plugin` (see [workbench-plugin/README.md](workbench-plugin/README.md)).
 - **Diff review** (`workbench/links.py`): opens git-changed diffs (`orca file open-changed --mode diff --focus`) or single-file diffs (`orca file diff --path ... --focus`) directly inside Orca.
 - **Worktree metadata sync & adoption** (`worktree/sync.py`): binds loome issue/MR/title/status metadata onto Orca worktrees (`orca worktree set`, `orca reference add`) and lists/discovers manual Orca worktrees (`orca worktree list --json`) for adoption.
 - **Browser verification executor** (`verify/browser.py`): delegates URL navigation, accessibility snapshot capture, and JS assertions to Orca's embedded browser CLI (`orca tab create|list|close`, `orca goto`, `orca snapshot`, `orca eval`).

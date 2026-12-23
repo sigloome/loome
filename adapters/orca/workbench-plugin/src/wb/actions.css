@@ -1,0 +1,116 @@
+/* WBActions / WBMd: Plan A (Linear 极简高密度) palette (light/dark). */
+.wba, .wbmd {
+  --a-bg: var(--lin-panel, #ffffff);
+  --a-bg2: var(--lin-subtle, #f3f4f6);
+  --a-line: var(--lin-line, #e6e8ec);
+  --a-line2: var(--lin-line-strong, #d4d8e0);
+  --a-ink: var(--lin-ink, #141518);
+  --a-ink2: var(--lin-ink2, #525866);
+  --a-ink3: var(--lin-ink3, #8c93a3);
+  --a-blue: var(--lin-accent, #5e6ad2);
+  --a-blue-bg: var(--lin-accent-soft, rgba(94, 106, 210, .10));
+  --a-green: var(--lin-ok, #15803d);
+  --a-green-bg: var(--lin-ok-bg, rgba(22, 163, 74, .11));
+  --a-red: var(--lin-bad, #dc2626);
+  --a-red-bg: var(--lin-bad-bg, rgba(220, 38, 38, .11));
+  --a-red-line: var(--lin-bad-line, rgba(220, 38, 38, .35));
+  --a-mono: var(--lin-mono, "SF Mono", ui-monospace, SFMono-Regular, Menlo, monospace);
+}
+@media (prefers-color-scheme: dark) {
+  html:not(.light) .wba, html:not(.light) .wbmd {
+    --a-bg: var(--lin-panel, #111318);
+    --a-bg2: var(--lin-subtle, #181b22);
+    --a-line: var(--lin-line, #21252e);
+    --a-line2: var(--lin-line-strong, #2f3542);
+    --a-ink: var(--lin-ink, #eceef2);
+    --a-ink2: var(--lin-ink2, #9ba3b4);
+    --a-ink3: var(--lin-ink3, #636b7d);
+    --a-blue: var(--lin-accent, #7c86f5);
+    --a-blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+    --a-green: var(--lin-ok, #4ade80);
+    --a-green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+    --a-red: var(--lin-bad, #f87171);
+    --a-red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+    --a-red-line: var(--lin-bad-line, rgba(248, 113, 113, .38));
+  }
+}
+html.dark .wba, html.dark .wbmd {
+  --a-bg: var(--lin-panel, #111318);
+  --a-bg2: var(--lin-subtle, #181b22);
+  --a-line: var(--lin-line, #21252e);
+  --a-line2: var(--lin-line-strong, #2f3542);
+  --a-ink: var(--lin-ink, #eceef2);
+  --a-ink2: var(--lin-ink2, #9ba3b4);
+  --a-ink3: var(--lin-ink3, #636b7d);
+  --a-blue: var(--lin-accent, #7c86f5);
+  --a-blue-bg: var(--lin-accent-soft, rgba(124, 134, 245, .14));
+  --a-green: var(--lin-ok, #4ade80);
+  --a-green-bg: var(--lin-ok-bg, rgba(74, 222, 128, .13));
+  --a-red: var(--lin-bad, #f87171);
+  --a-red-bg: var(--lin-bad-bg, rgba(248, 113, 113, .14));
+  --a-red-line: var(--lin-bad-line, rgba(248, 113, 113, .38));
+}
+.wba { font: 12.5px/1.5 var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif); color: var(--a-ink); }
+.wba * { box-sizing: border-box; }
+.wba-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.wba-btn {
+  appearance: none;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--a-ink2);
+  background: var(--a-bg);
+  border: 1px solid var(--a-line2);
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+  transition: border-color .12s, color .12s, background .12s;
+}
+.wba-btn:hover:not(:disabled) { border-color: var(--a-blue); color: var(--a-ink); }
+.wba-btn.on { background: var(--a-blue-bg); border-color: var(--a-blue); color: var(--a-blue); font-weight: 550; }
+.wba-btn.danger { border-color: var(--a-red-line); color: var(--a-red); }
+.wba-btn.danger:hover:not(:disabled), .wba-btn.danger.on { color: var(--a-red); border-color: var(--a-red); background: var(--a-red-bg); }
+.wba-btn:disabled { opacity: .45; cursor: default; }
+.wba-busy, .wba-hint { color: var(--a-ink3); font-size: 11.5px; }
+.wba-pop {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--a-red-line);
+  background: var(--a-bg2);
+  border-radius: 8px;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, .10);
+}
+.wba-q { margin-bottom: 6px; font-weight: 600; }
+.wba-compose { margin-top: 6px; }
+.wba-compose textarea {
+  width: 100%;
+  font: inherit;
+  color: var(--a-ink);
+  background: var(--a-bg);
+  border: 1px solid var(--a-line2);
+  border-radius: 6px;
+  padding: 6px 8px;
+  resize: vertical;
+  margin-bottom: 6px;
+}
+.wba-compose textarea:focus { outline: none; border-color: var(--a-blue); }
+.wba-chip { display: inline-block; margin-top: 6px; padding: 2px 9px; border-radius: 999px; font-size: 11.5px; max-width: 100%; overflow-wrap: anywhere; }
+.wba-chip.ok { color: var(--a-green); background: var(--a-green-bg); }
+.wba-chip.bad { color: var(--a-red); background: var(--a-red-bg); }
+.wba-reply { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--a-line); border-radius: 8px; background: var(--a-bg2); max-height: 360px; overflow: auto; }
+.wba-rl { font-size: 11px; color: var(--a-ink3); margin-bottom: 4px; }
+.wba-intake { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--a-line); border-radius: 8px; background: var(--a-bg2); }
+.wba-it { font-weight: 600; margin-bottom: 4px; overflow-wrap: anywhere; }
+.wba-intake dl { display: grid; grid-template-columns: max-content 1fr; gap: 1px 10px; margin: 0; }
+.wba-intake dt { color: var(--a-ink3); }
+.wba-intake dd { margin: 0; overflow-wrap: anywhere; }
+.wba-notes { margin-top: 6px; white-space: pre-wrap; color: var(--a-ink2); overflow-wrap: anywhere; }
+
+/* markdown */
+.wbmd { color: inherit; overflow-wrap: anywhere; font-size: inherit; line-height: 1.55; }
+.wbmd p { margin: 0 0 .55em; }
+.wbmd p:last-child, .wbmd ul:last-child, .wbmd ol:last-child, .wbmd pre:last-child { margin-bottom: 0; }
+.wbmd ul, .wbmd ol { margin: 0 0 .55em; padding-left: 1.4em; }
+.wbmd code { font-family: var(--a-mono); font-size: .92em; background: var(--a-bg2); border: 1px solid var(--a-line); border-radius: 4px; padding: 0 4px; }
+.wbmd pre { margin: 0 0 .55em; padding: 8px 10px; background: var(--a-bg2); border: 1px solid var(--a-line); border-radius: 6px; overflow: auto; }
+.wbmd pre code { background: none; border: 0; padding: 0; white-space: pre; }

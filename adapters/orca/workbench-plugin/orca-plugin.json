@@ -1,0 +1,50 @@
+{
+  "manifestVersion": 2,
+  "id": "orca-loome-workbench",
+  "name": "loome Workbench",
+  "version": "0.1.0",
+  "description": "Live loome delivery cockpit: blocking HITL decisions, active issues & runs, fleet health, and self-upgrades.",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "orca-loome-workbench",
+        "title": "loome Workbench",
+        "icon": "layers",
+        "entry": "src/wb/decide.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-workbench",
+        "title": "Open loome Workbench"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "loome-status",
+        "text": "loome: loading…",
+        "icon": "layers",
+        "tone": "neutral",
+        "tooltip": "loome Workbench — click to open",
+        "command": "open-workbench"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

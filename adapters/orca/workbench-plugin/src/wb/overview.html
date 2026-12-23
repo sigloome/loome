@@ -1,0 +1,1213 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>大盘 · loome</title>
+<link rel="stylesheet" href="linear.css">
+<link rel="stylesheet" href="nav.css">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--lin-bg, #fafafb);
+    --ink: var(--lin-ink, #141518);
+    --ink2: var(--lin-ink2, #525866);
+    --ink3: var(--lin-ink3, #8c93a3);
+    --line: var(--lin-line, #e6e8ec);
+    --panel: var(--lin-panel, #ffffff);
+    --ov-bar: rgba(94, 106, 210, .42);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not(.light) {
+      --bg: var(--lin-bg, #0c0d10);
+      --ink: var(--lin-ink, #eceef2);
+      --ink2: var(--lin-ink2, #9ba3b4);
+      --ink3: var(--lin-ink3, #636b7d);
+      --line: var(--lin-line, #21252e);
+      --panel: var(--lin-panel, #111318);
+      --ov-bar: rgba(124, 134, 245, .48);
+    }
+  }
+  html.dark {
+    --bg: var(--lin-bg, #0c0d10);
+    --ink: var(--lin-ink, #eceef2);
+    --ink2: var(--lin-ink2, #9ba3b4);
+    --ink3: var(--lin-ink3, #636b7d);
+    --line: var(--lin-line, #21252e);
+    --panel: var(--lin-panel, #111318);
+    --ov-bar: rgba(124, 134, 245, .48);
+  }
+  * { box-sizing: border-box; }
+  html, body { overflow-x: clip; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font: 13px/1.48 var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+  }
+  button { font: inherit; color: inherit; }
+  a { color: inherit; text-decoration: none; }
+  header.wbn-hide {
+    position: sticky; top: 0; z-index: 10; display: flex; align-items: center; gap: 14px;
+    height: 42px; padding: 0 18px; background: var(--panel); border-bottom: 1px solid var(--line);
+  }
+  header.wbn-hide b { font-size: 13.5px; }
+  header.wbn-hide nav a { color: var(--ink3); margin-left: 10px; font-size: 12px; }
+  header.wbn-hide nav a:hover { color: var(--ink); }
+  #updated { margin-left: auto; color: var(--ink3); font-size: 12px; }
+
+  .ov-main {
+    max-width: 1320px;
+    margin: 0 auto;
+    padding: 14px 16px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    min-width: 0;
+  }
+
+  .ov-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    justify-content: space-between;
+  }
+  .ov-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .ov-h1 {
+    font-size: 15px;
+    font-weight: 650;
+    letter-spacing: -.015em;
+    margin: 0;
+  }
+  .ov-sub {
+    font-size: 11.5px;
+    color: var(--lin-ink3);
+  }
+  .ov-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .seg-group {
+    display: inline-flex;
+    align-items: center;
+    background: var(--lin-subtle);
+    border: 1px solid var(--lin-line);
+    border-radius: var(--lin-r-md);
+    padding: 2px;
+    gap: 1px;
+  }
+  .seg-btn {
+    border: 0;
+    background: transparent;
+    color: var(--lin-ink2);
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 11.5px;
+    font-weight: 550;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .seg-btn:hover { color: var(--lin-ink); }
+  .seg-btn.on {
+    background: var(--lin-panel);
+    color: var(--lin-ink);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, .08);
+  }
+
+  .pill-filter {
+    border: 1px solid var(--lin-line);
+    background: var(--lin-panel);
+    color: var(--lin-ink2);
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 550;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .pill-filter:hover { border-color: var(--lin-line-strong); color: var(--lin-ink); }
+  .pill-filter.on {
+    background: var(--lin-accent-soft);
+    border-color: var(--lin-accent);
+    color: var(--lin-accent);
+  }
+
+  .lin-card {
+    background: var(--lin-panel);
+    border: 1px solid var(--lin-line);
+    border-radius: var(--lin-r-lg);
+    min-width: 0;
+    overflow: hidden;
+  }
+  .lin-card-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--lin-line);
+    min-width: 0;
+  }
+  .lin-card-title {
+    font-size: 12px;
+    font-weight: 650;
+    color: var(--lin-ink);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .lin-card-sub {
+    font-size: 11px;
+    color: var(--lin-ink3);
+    white-space: nowrap;
+  }
+  .lin-card-bd {
+    padding: 11px 12px;
+    min-width: 0;
+  }
+
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 10.5px;
+    font-weight: 550;
+    padding: 1px 6px;
+    border-radius: 4px;
+    white-space: nowrap;
+    line-height: 16px;
+    background: var(--lin-subtle);
+    color: var(--lin-ink2);
+  }
+  .tag.ok { background: var(--lin-ok-bg); color: var(--lin-ok); }
+  .tag.warn { background: var(--lin-warn-bg); color: var(--lin-warn); }
+  .tag.bad { background: var(--lin-bad-bg); color: var(--lin-bad); }
+  .tag.info { background: var(--lin-info-bg); color: var(--lin-info); }
+  .tag.accent { background: var(--lin-accent-soft); color: var(--lin-accent); }
+  .tag.violet { background: var(--lin-violet-bg); color: var(--lin-violet); }
+
+  .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    display: inline-block;
+    flex: none;
+  }
+  .dot.todo { background: var(--lin-info); }
+  .dot.doing { background: var(--lin-accent); }
+  .dot.done { background: var(--lin-ok); }
+  .dot.future { background: var(--lin-violet); }
+  .dot.muted { background: var(--lin-ink3); }
+
+  /* KPI Strip (Scheme 1: Pipeline & Velocity) */
+  .s1-kpis {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .kpi-card {
+    background: var(--lin-panel);
+    border: 1px solid var(--lin-line);
+    border-radius: var(--lin-r-lg);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    text-align: left;
+    transition: border-color .12s, background .12s;
+  }
+  .kpi-card.clickable { cursor: pointer; }
+  .kpi-card.clickable:hover { border-color: var(--lin-line-strong); background: var(--lin-hover); }
+  .kpi-card.active { border-color: var(--lin-accent); box-shadow: inset 0 0 0 1px var(--lin-accent); }
+  .kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--lin-ink2);
+    font-weight: 550;
+  }
+  .kpi-top-lbl {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi-val-row {
+    display: flex;
+    align-items: baseline;
+    gap: 6px;
+    min-width: 0;
+    flex-wrap: wrap;
+  }
+  .kpi-val {
+    font-size: 22px;
+    font-weight: 700;
+    letter-spacing: -.025em;
+    line-height: 1.15;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-delta {
+    font-size: 11px;
+    font-family: var(--lin-mono);
+    color: var(--lin-ink3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .kpi-delta.ok { color: var(--lin-ok); }
+  .kpi-delta.accent { color: var(--lin-accent); }
+  .kpi-foot {
+    font-size: 11px;
+    color: var(--lin-ink3);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Interactive Funnel */
+  .funnel-track {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .funnel-stage {
+    border: 1px solid var(--lin-line);
+    border-radius: var(--lin-r-md);
+    padding: 9px 10px;
+    background: var(--lin-subtle);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+    text-align: left;
+    transition: border-color .12s, background .12s;
+  }
+  .funnel-stage:hover { border-color: var(--lin-line-strong); }
+  .funnel-stage.on {
+    background: var(--lin-panel);
+    border-color: var(--lin-accent);
+    box-shadow: 0 0 0 1px var(--lin-accent);
+  }
+  .funnel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--lin-ink2);
+  }
+  .funnel-num {
+    font-size: 19px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--lin-ink);
+  }
+  .funnel-bar {
+    height: 5px;
+    border-radius: 3px;
+    background: var(--lin-line);
+    overflow: hidden;
+  }
+  .funnel-fill {
+    height: 100%;
+    border-radius: 3px;
+  }
+  .funnel-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: var(--lin-ink3);
+  }
+  .funnel-foot {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 9px;
+    padding-top: 8px;
+    border-top: 1px dashed var(--lin-line);
+    font-size: 11px;
+    color: var(--lin-ink3);
+  }
+  .funnel-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--lin-line);
+    background: var(--lin-panel);
+    color: var(--lin-ink2);
+    cursor: pointer;
+    font-size: 11px;
+  }
+  .funnel-chip:hover { border-color: var(--lin-line-strong); color: var(--lin-ink); }
+  .funnel-chip.on {
+    border-color: var(--lin-accent);
+    color: var(--lin-accent);
+    background: var(--lin-accent-soft);
+  }
+
+  .preview-list {
+    margin-top: 10px;
+    border: 1px solid var(--lin-line);
+    border-radius: var(--lin-r-md);
+    background: var(--lin-bg);
+    overflow: hidden;
+  }
+  .preview-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--lin-line);
+    font-size: 11px;
+    color: var(--lin-ink2);
+    background: var(--lin-subtle);
+  }
+  .ov-go {
+    font-size: 11px;
+    color: var(--lin-accent);
+    font-weight: 600;
+    white-space: nowrap;
+    flex: none;
+  }
+  .ov-go:hover { text-decoration: underline; }
+  .item-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--lin-line);
+    font-size: 12px;
+    min-width: 0;
+  }
+  .item-row:last-child { border-bottom: 0; }
+  .item-row:hover { background: var(--lin-hover); }
+  .item-ref {
+    font-family: var(--lin-mono);
+    font-size: 11px;
+    color: var(--lin-ink3);
+    flex: none;
+    width: 84px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .item-pri {
+    font-family: var(--lin-mono);
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 3px;
+    flex: none;
+    background: var(--lin-subtle);
+    color: var(--lin-ink2);
+  }
+  .item-pri.P1 { background: var(--lin-bad-bg); color: var(--lin-bad); }
+  .item-pri.P2 { background: var(--lin-warn-bg); color: var(--lin-warn); }
+  .item-pri.P3 { background: var(--lin-info-bg); color: var(--lin-info); }
+  .item-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--lin-ink);
+  }
+  .item-day {
+    font-family: var(--lin-mono);
+    font-size: 10.5px;
+    color: var(--lin-ink3);
+    flex: none;
+  }
+
+  /* Mid Split: 14d Dual-Track Chart + Repo Health Table */
+  .s1-mid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  .chart-wrap {
+    position: relative;
+    width: 100%;
+    min-width: 0;
+  }
+  .chart-svg {
+    display: block;
+    width: 100%;
+    height: auto;
+  }
+  .chart-tip {
+    margin-top: 6px;
+    padding: 5px 8px;
+    border-radius: var(--lin-r-sm);
+    background: var(--lin-subtle);
+    border: 1px solid var(--lin-line);
+    font-size: 11px;
+    color: var(--lin-ink2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px 8px;
+    min-height: 28px;
+  }
+  .chart-legend {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--lin-ink2);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .legend-swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .legend-line {
+    width: 12px;
+    height: 2px;
+    display: inline-block;
+    border-radius: 1px;
+  }
+
+  .repo-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .repo-table th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--lin-ink3);
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--lin-line);
+    white-space: nowrap;
+  }
+  .repo-table td {
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--lin-line);
+    vertical-align: middle;
+  }
+  .repo-table tr:last-child td { border-bottom: 0; }
+  .repo-table tbody tr:hover { background: var(--lin-hover); }
+  .repo-table .num-col {
+    text-align: right;
+    font-family: var(--lin-mono);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .repo-name {
+    font-weight: 600;
+    color: var(--lin-ink);
+    white-space: nowrap;
+  }
+  .repo-name-wrap {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .repo-cards-mobile { display: none; }
+
+  .ov-empty {
+    padding: 28px 16px;
+    text-align: center;
+    color: var(--lin-ink2);
+    font-size: 12.5px;
+  }
+
+  @media (max-width: 960px) {
+    .s1-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .s1-mid { grid-template-columns: minmax(0, 1fr); }
+  }
+
+  @media (max-width: 680px) {
+    .ov-main { padding: 10px 10px 18px; gap: 10px; }
+    .s1-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; }
+    .s1-kpis .kpi-card:last-child { grid-column: span 2; }
+    .kpi-val { font-size: 19px; }
+    .funnel-track { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .repo-table-wrap { display: none; }
+    .repo-cards-mobile { display: flex; flex-direction: column; gap: 6px; padding: 8px; }
+    .repo-mcard {
+      padding: 8px 10px;
+      border: 1px solid var(--lin-line);
+      border-radius: var(--lin-r-md);
+      background: var(--lin-bg);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .repo-mcard-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .repo-mcard-sub {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 11px;
+      color: var(--lin-ink3);
+      font-family: var(--lin-mono);
+    }
+    .item-ref { width: auto; min-width: 0; white-space: nowrap; font-size: 10px; }
+    .item-day { display: none; }
+  }
+</style>
+</head>
+<body>
+<script src="wb-bridge.js"></script>
+<script src="nav.js"></script>
+<header class="wbn-hide"><b>◈ 大盘</b><nav id="nav"></nav><span id="updated">加载中…</span></header>
+<main class="ov-main" id="ov-root">
+  <div class="lin-card"><div class="ov-empty">正在读取工作台大盘指标…</div></div>
+</main>
+<script>
+(function () {
+  'use strict';
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+  const WIN_LABELS = { today: '今日', '7d': '7 天', '30d': '30 天', all: '全部' };
+  const STAGE_TITLES = {
+    triage: '待分拣',
+    accepted: '已接受/待开工',
+    doing: '进行中',
+    done: '已完成',
+    future: '未来要做',
+    excluded: '已关闭/取消',
+  };
+
+  const qs = location.search;
+  const fallbackNav = document.getElementById('nav');
+  if (fallbackNav) {
+    for (const [f, t] of [['decide.html', '待决策'], ['inbox.html', '收件箱'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
+      const a = document.createElement('a');
+      a.href = f + qs;
+      a.textContent = t;
+      fallbackNav.append(a);
+    }
+  }
+
+  const state = {
+    win: '7d',
+    includeTel: false,
+    funnelStage: 'doing',
+    chartHoverIdx: -1,
+    snapshot: null,
+  };
+
+  function el(tag, cls, text) {
+    const e = document.createElement(tag);
+    if (cls) e.className = cls;
+    if (text != null) e.textContent = String(text);
+    return e;
+  }
+
+  function svgEl(tag, attrs, text) {
+    const e = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, String(v));
+    }
+    if (text != null) e.textContent = String(text);
+    return e;
+  }
+
+  function fmtShortDay(d) {
+    return typeof d === 'string' && d.length >= 10 ? d.slice(5) : (d || '');
+  }
+
+  function numAt(arr, idx) {
+    return Array.isArray(arr) ? (Number(arr[idx]) || 0) : 0;
+  }
+
+  function repoCommitsForWin(r, win) {
+    if (win === 'today') return Number(r.c24) || 0;
+    if (win === '7d') return Number(r.c7) || 0;
+    return Number(r.c30) || 0;
+  }
+
+  function syncTag(sync, behind, ahead) {
+    if (sync === 'synced' || sync === 'up_to_date') return el('span', 'tag ok', '已同步');
+    if (sync === 'local') return el('span', 'tag info', '本地');
+    if (sync === 'diverged') return el('span', 'tag bad', '分叉 +' + (ahead || 0) + '/-' + (behind || 0));
+    if (sync === 'dirty') return el('span', 'tag warn', behind > 0 ? '未提交 -' + behind : '未提交');
+    if (sync === 'ahead') return el('span', 'tag info', '领先 +' + (ahead || 0));
+    if (behind > 0) return el('span', 'tag warn', '落后 -' + behind);
+    return el('span', 'tag', sync || '-');
+  }
+
+  function buildSparkline(values, color) {
+    const arr = Array.isArray(values) && values.length ? values : [0, 0];
+    const w = 68, h = 18;
+    const svg = svgEl('svg', { viewBox: '0 0 ' + w + ' ' + h, width: w, height: h, 'aria-hidden': 'true' });
+    const max = Math.max(1, ...arr.map(v => Number(v) || 0));
+    const pts = arr.map((v, i) => {
+      const x = (i / Math.max(1, arr.length - 1)) * (w - 4) + 2;
+      const y = h - 2 - ((Number(v) || 0) / max) * (h - 5);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    svg.append(svgEl('polyline', {
+      points: pts,
+      fill: 'none',
+      stroke: color || 'var(--lin-accent)',
+      'stroke-width': '1.5',
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+    }));
+    return svg;
+  }
+
+  function updateChartTip(tip, series, idx) {
+    tip.replaceChildren();
+    const days = Array.isArray(series.days) ? series.days : [];
+    if (!days.length) {
+      tip.append(el('span', 'ov-sub', '暂无 14 天趋势数据'));
+      return;
+    }
+    const i = Math.max(0, Math.min(days.length - 1, idx));
+    tip.append(
+      el('span', 'mono', (days[i] || '-') + ' · 代码提交 ' + numAt(series.commits, i)),
+      el('span', 'mono', '交付 ' + numAt(series.deliveries, i) + '（Intake ' + numAt(series.done_in, i) + ' / 迭代 ' + numAt(series.done_it, i) + ' / Run ' + numAt(series.done_run, i) + '）')
+    );
+  }
+
+  function buildDualTrackChart(series, tipEl) {
+    const W = 560, H = 178;
+    const padL = 34, padR = 26, padT = 16, padB = 26;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const days = Array.isArray(series.days) ? series.days : [];
+    const commits = Array.isArray(series.commits) ? series.commits : [];
+    const dels = Array.isArray(series.deliveries) ? series.deliveries : [];
+    const n = days.length;
+    const maxC = Math.max(10, ...commits.map(v => Number(v) || 0));
+    const maxD = Math.max(4, ...dels.map(v => Number(v) || 0));
+
+    const svg = svgEl('svg', {
+      viewBox: '0 0 ' + W + ' ' + H,
+      class: 'chart-svg',
+      role: 'img',
+      'aria-label': '14 天提交与交付双轨图',
+    });
+
+    for (let i = 0; i <= 3; i++) {
+      const y = padT + (plotH * i) / 3;
+      const val = Math.round(maxC * (1 - i / 3));
+      svg.append(svgEl('line', { x1: padL, y1: y, x2: W - padR, y2: y, stroke: 'var(--lin-line)', 'stroke-width': 1 }));
+      svg.append(svgEl('text', {
+        x: padL - 5, y: y + 3, 'text-anchor': 'end',
+        fill: 'var(--lin-ink3)', 'font-size': 9.5, 'font-family': 'var(--lin-mono)',
+      }, val));
+    }
+
+    if (!n) return svg;
+
+    const step = plotW / n;
+    if (state.win === '7d' && n >= 7) {
+      const x7 = padL + step * (n - 7);
+      svg.append(svgEl('rect', { x: x7, y: padT, width: step * 7, height: plotH, fill: 'var(--lin-accent-soft)', rx: 3 }));
+    } else if (state.win === 'today') {
+      const xt = padL + step * (n - 1);
+      svg.append(svgEl('rect', { x: xt, y: padT, width: step, height: plotH, fill: 'var(--lin-accent-soft)', rx: 3 }));
+    }
+
+    const barW = Math.max(10, step * 0.56);
+    const barEls = [];
+    const dotEls = [];
+    const lblEls = new Map();
+    const linePts = [];
+
+    // Update hover highlight and tooltip strictly in-place without rebuilding the SVG/DOM.
+    function selectDay(nextIdx) {
+      const clamped = Math.max(0, Math.min(n - 1, nextIdx));
+      state.chartHoverIdx = clamped;
+      for (let j = 0; j < n; j++) {
+        const active = j === clamped;
+        if (barEls[j]) barEls[j].setAttribute('fill', active ? 'var(--lin-accent)' : 'var(--ov-bar)');
+        if (dotEls[j]) dotEls[j].setAttribute('r', active ? '4.2' : (numAt(dels, j) > 0 ? '3' : '2'));
+        const lbl = lblEls.get(j);
+        if (lbl) {
+          lbl.setAttribute('fill', active ? 'var(--lin-ink)' : 'var(--lin-ink3)');
+          lbl.setAttribute('font-weight', active ? '700' : '400');
+        }
+      }
+      updateChartTip(tipEl, series, clamped);
+    }
+
+    for (let i = 0; i < n; i++) {
+      const cx = padL + step * i + step / 2;
+      const cVal = numAt(commits, i);
+      const dVal = numAt(dels, i);
+      const bh = (cVal / maxC) * plotH;
+      const by = padT + plotH - bh;
+      const isHover = i === state.chartHoverIdx;
+
+      const bar = svgEl('rect', {
+        x: (cx - barW / 2).toFixed(1),
+        y: by.toFixed(1),
+        width: barW.toFixed(1),
+        height: Math.max(1.5, bh).toFixed(1),
+        rx: 2.5,
+        fill: isHover ? 'var(--lin-accent)' : 'var(--ov-bar)',
+        'pointer-events': 'none',
+      });
+      barEls.push(bar);
+      svg.append(bar);
+
+      const dy = padT + plotH - (dVal / maxD) * (plotH - 6);
+      linePts.push(cx.toFixed(1) + ',' + dy.toFixed(1));
+
+      if (i % 2 === 0 || i === n - 1) {
+        const lbl = svgEl('text', {
+          x: cx.toFixed(1), y: H - 7,
+          'text-anchor': 'middle',
+          fill: isHover ? 'var(--lin-ink)' : 'var(--lin-ink3)',
+          'font-size': 9.5, 'font-family': 'var(--lin-mono)',
+          'font-weight': isHover ? '700' : '400',
+          'pointer-events': 'none',
+        }, fmtShortDay(days[i]));
+        lblEls.set(i, lbl);
+        svg.append(lbl);
+      }
+    }
+
+    svg.append(svgEl('polyline', {
+      points: linePts.join(' '),
+      fill: 'none',
+      stroke: 'var(--lin-ok)',
+      'stroke-width': 2,
+      'stroke-linecap': 'round',
+      'stroke-linejoin': 'round',
+      'pointer-events': 'none',
+    }));
+    for (let i = 0; i < n; i++) {
+      const [px, py] = linePts[i].split(',');
+      const dVal = numAt(dels, i);
+      const isHover = i === state.chartHoverIdx;
+      const dot = svgEl('circle', {
+        cx: px, cy: py, r: isHover ? 4.2 : (dVal > 0 ? 3 : 2),
+        fill: dVal > 0 ? 'var(--lin-ok)' : 'var(--lin-panel)',
+        stroke: 'var(--lin-ok)',
+        'stroke-width': 1.5,
+        'pointer-events': 'none',
+      });
+      dotEls.push(dot);
+      svg.append(dot);
+    }
+
+    // Full-column hit targets for reliable hover, click, and keyboard inspection (even on 0-commit days).
+    for (let i = 0; i < n; i++) {
+      const colX = padL + step * i;
+      const hit = svgEl('rect', {
+        x: colX.toFixed(1),
+        y: padT,
+        width: step.toFixed(1),
+        height: plotH + 18,
+        fill: 'transparent',
+        style: 'cursor:pointer',
+        tabindex: '0',
+        role: 'button',
+        'aria-label': (days[i] || '') + ' 代码提交 ' + numAt(commits, i) + ' 交付 ' + numAt(dels, i),
+        'data-day-idx': String(i),
+      });
+      hit.addEventListener('mouseenter', () => selectDay(i));
+      hit.addEventListener('focus', () => selectDay(i));
+      hit.addEventListener('click', () => selectDay(i));
+      hit.addEventListener('keydown', (e) => {
+        if (e.key === 'ArrowLeft' && i > 0) { e.preventDefault(); selectDay(i - 1); }
+        else if (e.key === 'ArrowRight' && i < n - 1) { e.preventDefault(); selectDay(i + 1); }
+      });
+      svg.append(hit);
+    }
+
+    svg.append(svgEl('text', { x: W - padR + 4, y: padT + 6, fill: 'var(--lin-ok)', 'font-size': 9.5, 'font-family': 'var(--lin-mono)' }, maxD));
+    svg.append(svgEl('text', { x: W - padR + 4, y: padT + plotH + 3, fill: 'var(--lin-ok)', 'font-size': 9.5, 'font-family': 'var(--lin-mono)' }, '0'));
+    return svg;
+  }
+
+  function render() {
+    const mount = document.getElementById('ov-root');
+    if (!mount) return;
+    mount.replaceChildren();
+
+    const snap = state.snapshot;
+    const ov = snap && snap.overview;
+    if (!ov || typeof ov !== 'object') {
+      const card = el('div', 'lin-card');
+      const msg = snap && snap.errors && snap.errors.overview
+        ? '大盘指标读取失败：' + snap.errors.overview
+        : '暂无大盘快照数据，请点击右上角刷新状态。';
+      card.append(el('div', 'ov-empty', msg));
+      mount.append(card);
+      return;
+    }
+
+    const bucketsRaw = ov.buckets || {};
+    const funnel = ov.funnel || {};
+    const futureSplit = ov.future_split || {};
+    const iters = ov.iterations || {};
+    const runs = ov.runs || {};
+    const todoPri = ov.todo_pri || {};
+    const repos = Array.isArray(ov.repos) ? ov.repos : [];
+    const items = Array.isArray(ov.items) ? ov.items : [];
+    const series = ov.series_14d || { days: [], commits: [], deliveries: [], done_in: [], done_it: [], done_run: [] };
+    const daysLen = Array.isArray(series.days) ? series.days.length : 0;
+    if (daysLen > 0 && (state.chartHoverIdx < 0 || state.chartHoverIdx >= daysLen)) {
+      state.chartHoverIdx = daysLen - 1;
+    }
+
+    const telTotal = Number(bucketsRaw.telemetry_total) || 0;
+    const telNew = Number(bucketsRaw.telemetry_new) || 0;
+    const telArch = Number(bucketsRaw.telemetry_archived) || 0;
+    const workTotal = Number(bucketsRaw.work_total) || 0;
+    const allTotal = Number(bucketsRaw.all_total) || workTotal;
+    const triageCnt = (Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0);
+    const acceptedCnt = Number(funnel.accepted) || 0;
+    const doingCnt = Number(funnel.doing) || 0;
+    const doneCnt = Number(funnel.done) || 0;
+    const futureCnt = Number(funnel.future) || 0;
+    const excludedCnt = (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0);
+    const bk = {
+      todo: state.includeTel ? ((Number(bucketsRaw.todo) || 0) + telNew) : (Number(bucketsRaw.todo) || 0),
+      doing: Number(bucketsRaw.doing) || 0,
+      done: Number(bucketsRaw.done) || 0,
+      future: Number(bucketsRaw.future) || 0,
+      excluded: excludedCnt,
+    };
+    const wData = (ov.done_by_win && ov.done_by_win[state.win]) || { done_intakes: 0, done_iters: 0, done_runs: 0, commits: 0, sync_commits: 0 };
+    const isAll = state.win === 'all';
+
+    // 1. Toolbar
+    const tb = el('div', 'ov-toolbar');
+    const hd = el('div', 'ov-heading');
+    hd.append(el('h1', 'ov-h1', '交付漏斗与吞吐大盘'));
+    hd.append(el('span', 'ov-sub', '快照 ' + (ov.captured_at || '-') + ' · ' + repos.length + ' 仓库 · ' + (iters.total || 0) + ' 迭代'));
+
+    const controls = el('div', 'ov-controls');
+    if (telTotal > 0) {
+      const telBtn = el('button', 'pill-filter' + (state.includeTel ? ' on' : ''),
+        state.includeTel
+          ? '口径：含遥测 (' + allTotal + ')'
+          : '口径：工作项 (' + workTotal + ') · 隐藏遥测 ' + telTotal
+      );
+      telBtn.type = 'button';
+      telBtn.dataset.testid = 'tel-toggle';
+      telBtn.title = '切换是否将 telemetry 自动捕获的 ' + telTotal + ' 条工具错误纳入待办与漏斗统计';
+      telBtn.onclick = () => { state.includeTel = !state.includeTel; render(); };
+      controls.append(telBtn);
+    }
+
+    const winSeg = el('div', 'seg-group');
+    winSeg.setAttribute('role', 'group');
+    winSeg.setAttribute('aria-label', '统计时间窗口');
+    for (const key of ['today', '7d', '30d', 'all']) {
+      const b = el('button', 'seg-btn' + (state.win === key ? ' on' : ''), WIN_LABELS[key]);
+      b.type = 'button';
+      b.dataset.win = key;
+      b.onclick = () => { state.win = key; render(); };
+      winSeg.append(b);
+    }
+    controls.append(winSeg);
+    tb.append(hd, controls);
+    mount.append(tb);
+
+    // 2. Top 5 KPI Strip
+    const kpis = el('div', 's1-kpis');
+    const workDenom = Math.max(1, workTotal - (Number(bucketsRaw.excluded) || 0));
+    const doneRate = Math.round((Number(bucketsRaw.done) || 0) * 100 / workDenom);
+    const activeReposCnt = repos.filter(r => repoCommitsForWin(r, state.win) > 0).length;
+    const kpiDefs = [
+      {
+        key: 'todo', label: '应该要做', val: bk.todo,
+        delta: '待分拣 ' + triageCnt + ' · 待开工 ' + acceptedCnt,
+        foot: '工作项 P1 ' + (todoPri.P1 || 0) + ' · P2 ' + (todoPri.P2 || 0) + ' · P3 ' + (todoPri.P3 || 0),
+        dot: 'todo', stage: 'triage',
+      },
+      {
+        key: 'doing', label: '正在做', val: bk.doing,
+        delta: (iters.in_progress || 0) + ' 活跃迭代',
+        foot: (runs.ready || 0) + ' ready 分支 · ' + (runs.waiting || 0) + ' waiting',
+        dot: 'doing', stage: 'doing',
+      },
+      {
+        key: 'done', label: '已做（' + WIN_LABELS[state.win] + '）', val: isAll ? bk.done : (wData.done_intakes || 0),
+        delta: isAll ? ('累计迭代 ' + (iters.done || 0)) : ('+' + (wData.done_iters || 0) + ' 迭代 · +' + (wData.done_runs || 0) + ' Run'),
+        deltaCls: 'ok',
+        foot: '工作项完成率 ' + doneRate + '%（累计 ' + bk.done + '）',
+        dot: 'done', stage: 'done',
+      },
+      {
+        key: 'future', label: '未来要做', val: bk.future,
+        delta: 'Deferred ' + (futureSplit.deferred || 0) + ' · 条件触发 ' + (futureSplit.gated || 0),
+        foot: '含 revisit_at / trigger / 依赖门控',
+        dot: 'future', stage: 'future',
+      },
+      {
+        key: 'commits', label: '代码提交（' + WIN_LABELS[state.win] + '）', val: wData.commits || 0,
+        delta: state.win === '7d' ? ('日均 ' + Math.round((wData.commits || 0) / 7) + '/d') : (state.win === 'today' ? '当日净代码' : '近 30d 净代码'),
+        deltaCls: 'accent',
+        foot: (wData.sync_commits || 0) > 0
+          ? ('另含自动 sync ' + wData.sync_commits + ' 次')
+          : ('活跃仓库 ' + activeReposCnt + '/' + repos.length),
+        dot: 'doing', stage: null,
+      },
+    ];
+    for (const k of kpiDefs) {
+      const card = el(k.stage ? 'button' : 'div', 'kpi-card' + (k.stage ? ' clickable' : '') + (k.stage && state.funnelStage === k.stage ? ' active' : ''));
+      if (k.stage) card.type = 'button';
+      card.dataset.kpi = k.key;
+      const top = el('div', 'kpi-top');
+      const left = el('span', 'kpi-top-lbl');
+      left.append(el('span', 'dot ' + k.dot), el('span', null, k.label));
+      top.append(left);
+      const valRow = el('div', 'kpi-val-row');
+      valRow.append(el('span', 'kpi-val num', k.val));
+      valRow.append(el('span', 'kpi-delta' + (k.deltaCls ? ' ' + k.deltaCls : ''), k.delta));
+      card.append(top, valRow, el('div', 'kpi-foot', k.foot));
+      if (k.stage) {
+        card.onclick = () => { state.funnelStage = k.stage; render(); };
+      }
+      kpis.append(card);
+    }
+    mount.append(kpis);
+
+    // 3. Interactive Horizontal Intake Lifecycle Funnel (synchronized with includeTel)
+    const funnelCard = el('div', 'lin-card');
+    const fhd = el('div', 'lin-card-hd');
+    const mainFlowSum = triageCnt + acceptedCnt + doingCnt + doneCnt;
+    const scopeLabel = state.includeTel ? ('全部 ' + allTotal) : ('工作项 ' + workTotal);
+    const fhdSub = el('div', 'lin-card-sub mono', '主流程 ' + mainFlowSum + ' / ' + scopeLabel);
+    fhdSub.dataset.testid = 'funnel-summary';
+    fhd.append(el('div', 'lin-card-title', 'Intake 生命周期漏斗'), fhdSub);
+    const fbd = el('div', 'lin-card-bd');
+    const mainDenom = Math.max(1, mainFlowSum);
+    const stages = [
+      { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: state.includeTel ? '含遥测 new' : 'new 待确认' },
+      { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: 'accepted / draft' },
+      { id: 'doing', label: '3. 进行中', count: doingCnt, color: 'var(--lin-accent)', desc: '活跃迭代 / ready' },
+      { id: 'done', label: '4. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: '已交付闭环' },
+    ];
+    const track = el('div', 'funnel-track');
+    for (const st of stages) {
+      const pct = Math.round(st.count * 100 / mainDenom);
+      const box = el('button', 'funnel-stage' + (state.funnelStage === st.id ? ' on' : ''));
+      box.type = 'button';
+      box.dataset.stage = st.id;
+      const sh = el('div', 'funnel-head');
+      sh.append(el('span', null, st.label), el('span', 'mono', pct + '%'));
+      const bar = el('div', 'funnel-bar');
+      const fill = el('div', 'funnel-fill');
+      fill.style.width = Math.max(st.count > 0 ? 8 : 0, pct) + '%';
+      fill.style.background = st.color;
+      bar.append(fill);
+      const sm = el('div', 'funnel-meta');
+      sm.append(el('span', null, st.desc), el('span', null, '点击查看'));
+      box.append(sh, el('div', 'funnel-num', st.count), bar, sm);
+      box.onclick = () => { state.funnelStage = st.id; render(); };
+      track.append(box);
+    }
+    fbd.append(track);
+
+    const ffoot = el('div', 'funnel-foot');
+    ffoot.append(el('span', null, '侧支与口径对账：'));
+    for (const sc of [
+      { id: 'future', label: '未来要做 · ' + futureCnt },
+      { id: 'excluded', label: '已关闭/取消 · ' + excludedCnt },
+    ]) {
+      const c = el('button', 'funnel-chip' + (state.funnelStage === sc.id ? ' on' : ''), sc.label);
+      c.type = 'button';
+      c.dataset.stage = sc.id;
+      c.onclick = () => { state.funnelStage = sc.id; render(); };
+      ffoot.append(c);
+    }
+    if (telTotal > 0) {
+      ffoot.append(el('span', 'tag', '遥测噪声 ' + telTotal + '（new ' + telNew + ' / arch ' + telArch + '）'));
+    }
+    fbd.append(ffoot);
+
+    // Filtered items preview
+    const matched = items.filter(x => x && x.stage === state.funnelStage);
+    const prev = el('div', 'preview-list');
+    prev.dataset.testid = 'funnel-preview';
+    const phd = el('div', 'preview-hd');
+    const goInbox = el('a', 'ov-go', '去收件箱查看全部 →');
+    goInbox.href = 'inbox.html' + qs;
+    const telNote = state.includeTel && (state.funnelStage === 'triage' || state.funnelStage === 'excluded')
+      ? ' · 明细仅列工作项'
+      : '';
+    phd.append(
+      el('span', null, '当前筛选：' + (STAGE_TITLES[state.funnelStage] || state.funnelStage) + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + telNote + '）'),
+      goInbox
+    );
+    prev.append(phd);
+    if (!matched.length) {
+      prev.append(el('div', 'item-row', '该阶段暂无工作项'));
+    } else {
+      for (const item of matched.slice(0, 8)) {
+        const row = el('div', 'item-row');
+        row.append(
+          el('span', 'item-ref', item.ref || '-'),
+          el('span', 'item-pri ' + (item.pri || 'P?'), item.pri || 'P?'),
+          el('span', 'item-title', item.title || ''),
+          el('span', 'tag', item.kind || 'feature'),
+          el('span', 'item-day', item.upd_day || '')
+        );
+        prev.append(row);
+      }
+    }
+    fbd.append(prev);
+    funnelCard.append(fhd, fbd);
+    mount.append(funnelCard);
+
+    // 4. Mid Split: 14d Dual-Track Velocity Chart + Repo Delivery & Branch Health
+    const mid = el('div', 's1-mid');
+
+    const chartCard = el('div', 'lin-card');
+    const chd = el('div', 'lin-card-hd');
+    const sum14c = (Array.isArray(series.commits) ? series.commits : []).reduce((a, b) => a + (Number(b) || 0), 0);
+    const sum14d = (Array.isArray(series.deliveries) ? series.deliveries : []).reduce((a, b) => a + (Number(b) || 0), 0);
+    chd.append(
+      el('div', 'lin-card-title', '14 天交付吞吐双轨图'),
+      el('div', 'lin-card-sub mono', sum14c + ' commits · ' + sum14d + ' 交付')
+    );
+    const cbd = el('div', 'lin-card-bd');
+    const tip = el('div', 'chart-tip');
+    tip.dataset.testid = 'chart-tip';
+    updateChartTip(tip, series, state.chartHoverIdx);
+
+    const cwrap = el('div', 'chart-wrap');
+    cwrap.append(buildDualTrackChart(series, tip));
+    cbd.append(cwrap, tip);
+
+    const leg = el('div', 'chart-legend');
+    const l1 = el('span', 'legend-item');
+    const sw1 = el('span', 'legend-swatch'); sw1.style.background = 'var(--lin-accent)';
+    l1.append(sw1, el('span', null, '每日代码提交（不含 loome sync）'));
+    const l2 = el('span', 'legend-item');
+    const sw2 = el('span', 'legend-line'); sw2.style.background = 'var(--lin-ok)';
+    l2.append(sw2, el('span', null, '每日完成交付（Intake+迭代+Run）'));
+    leg.append(l1, l2);
+    cbd.append(leg);
+    chartCard.append(chd, cbd);
+
+    // Right: Repo Delivery & Branch Health
+    const repoCard = el('div', 'lin-card');
+    const rhd = el('div', 'lin-card-hd');
+    const attentionCnt = repos.filter(r => r.sync === 'dirty' || r.sync === 'diverged' || r.sync === 'behind' || r.sync === 'ahead').length;
+    const deskLimit = 12;
+    const repoSubText = (repos.length > deskLimit ? '前 ' + deskLimit + '/' + repos.length + ' 仓' : repos.length + ' 仓') + ' · ' + attentionCnt + ' 待同步';
+    rhd.append(
+      el('div', 'lin-card-title', '各仓库交付与分支健康'),
+      el('div', 'lin-card-sub mono', repoSubText)
+    );
+    const rbd = el('div', 'lin-card-bd');
+    rbd.style.padding = '0';
+
+    if (!repos.length) {
+      rbd.append(el('div', 'ov-empty', '未检测到本地仓库'));
+    } else {
+      const tblWrap = el('div', 'repo-table-wrap');
+      const tbl = el('table', 'repo-table');
+      const thead = el('thead');
+      const htr = el('tr');
+      for (const [txt, cls] of [['仓库', ''], ['7d', 'num-col'], ['30d', 'num-col'], ['14d 走势', ''], ['同步状态', ''], ['迭代', 'num-col']]) {
+        htr.append(el('th', cls, txt));
+      }
+      thead.append(htr);
+      const tbody = el('tbody');
+      for (const r of repos.slice(0, deskLimit)) {
+        const tr = el('tr');
+        const tdName = el('td');
+        const nameWrap = el('div', 'repo-name-wrap');
+        nameWrap.append(el('span', 'repo-name', r.repo));
+        if (r.has_cm) nameWrap.append(el('span', 'tag accent', 'mall'));
+        tdName.append(nameWrap);
+
+        const tdSpark = el('td');
+        tdSpark.append(buildSparkline(r.daily, (Number(r.c7) || 0) > 0 ? 'var(--lin-accent)' : 'var(--lin-ink3)'));
+
+        const tdSync = el('td');
+        tdSync.append(syncTag(r.sync, r.behind, r.ahead));
+
+        tr.append(
+          tdName,
+          el('td', 'num-col', r.c7 || 0),
+          el('td', 'num-col', r.c30 || 0),
+          tdSpark,
+          tdSync,
+          el('td', 'num-col', r.iters || '-')
+        );
+        tbody.append(tr);
+      }
+      tbl.append(thead, tbody);
+      tblWrap.append(tbl);
+      rbd.append(tblWrap);
+
+      const mcards = el('div', 'repo-cards-mobile');
+      for (const r of repos.slice(0, 10)) {
+        const mc = el('div', 'repo-mcard');
+        const top = el('div', 'repo-mcard-top');
+        top.append(el('span', 'repo-name', r.repo), syncTag(r.sync, r.behind, r.ahead));
+        const sub = el('div', 'repo-mcard-sub');
+        sub.append(
+          el('span', null, '7d ' + (r.c7 || 0) + ' · 30d ' + (r.c30 || 0) + (r.has_cm ? ' · mall' : '')),
+          el('span', null, r.branch || '-')
+        );
+        mc.append(top, sub);
+        mcards.append(mc);
+      }
+      rbd.append(mcards);
+    }
+    repoCard.append(rhd, rbd);
+
+    mid.append(chartCard, repoCard);
+    mount.append(mid);
+
+    document.title = '大盘 ' + bk.doing + '/' + workTotal + ' · loome';
+  }
+
+  WBData.watch(function (snapshot) {
+    state.snapshot = snapshot;
+    render();
+  });
+})();
+</script>
+</body>
+</html>

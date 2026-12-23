@@ -20,6 +20,9 @@ ORCA_DIR = REPO / "adapters" / "orca"
 sys.path.insert(0, str(REPO))
 
 from core.workflow import plugins  # noqa: E402
+from install.loome_install import common as install_common  # noqa: E402
+
+WORKBENCH_PLUGIN_DIR = ORCA_DIR / "workbench-plugin"
 
 
 def _load(rel: str, name: str):
@@ -98,9 +101,51 @@ class OrcaPluginManifestTests(unittest.TestCase):
 
         raw = json.loads((ORCA_DIR / "plugin.json").read_text(encoding="utf-8"))
         self.assertEqual(raw["extensions"]["loome"]["requires_core"], ">=1,<2")
-        for cap in ("workbench_links", "diff_review", "worktree_sync", "browser_verify", "cockpit_ui"):
+        for cap in ("workbench_links", "diff_review", "worktree_sync", "browser_verify", "cockpit_ui", "workbench_plugin"):
             self.assertIn(cap, raw["capabilities"])
             self.assertTrue((ORCA_DIR / raw["capabilities"][cap]).is_file())
+
+
+class OrcaWorkbenchPluginTests(unittest.TestCase):
+    def test_workbench_plugin_manifest_and_pages_present(self):
+        manifest_path = WORKBENCH_PLUGIN_DIR / "orca-plugin.json"
+        self.assertTrue(manifest_path.is_file())
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["manifestVersion"], 2)
+        self.assertEqual(manifest["id"], "orca-loome-workbench")
+        self.assertEqual(manifest["execution"], "trusted-worker")
+        self.assertTrue((WORKBENCH_PLUGIN_DIR / manifest["main"]).is_file())
+
+        panels = manifest.get("contributes", {}).get("panels", [])
+        self.assertTrue(panels)
+        for panel in panels:
+            self.assertTrue((WORKBENCH_PLUGIN_DIR / panel["entry"]).is_file())
+
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        for page in ("overview.html", "decide.html", "inbox.html", "swarm.html", "graph.html"):
+            page_path = wb_dir / page
+            self.assertTrue(page_path.is_file(), f"missing {page}")
+            self.assertIn("wb-bridge.js", page_path.read_text(encoding="utf-8"))
+        for asset in ("index.html", "wb-bridge.js", "linear.css", "nav.js", "questions.js", "vendor/cytoscape.min.js"):
+            self.assertTrue((wb_dir / asset).is_file(), f"missing {asset}")
+
+    def test_workbench_plugin_has_no_hardcoded_user_paths(self):
+        for path in sorted(ORCA_DIR.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(ORCA_DIR)
+            if ".orca" in rel.parts or "node_modules" in rel.parts or "__pycache__" in rel.parts:
+                continue
+            if path.suffix in {".min.js"} or "vendor" in rel.parts:
+                continue
+            text = path.read_text(encoding="utf-8")
+            self.assertNotIn("/Users/", text, f"hardcoded /Users/ path in {rel}")
+
+    def test_install_excludes_orca_and_node_modules(self):
+        self.assertIn(".orca", install_common.EXCLUDED_NAMES)
+        self.assertIn("node_modules", install_common.EXCLUDED_NAMES)
+        self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/.orca/types/tsconfig.json")))
+        self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/node_modules/pkg/index.js")))
 
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):

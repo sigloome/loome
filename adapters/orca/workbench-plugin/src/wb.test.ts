@@ -1,0 +1,217 @@
+import { existsSync } from 'node:fs'
+import { readdir, readFile } from 'node:fs/promises'
+import path from 'node:path'
+import vm from 'node:vm'
+import { assert, test } from 'orca/testing'
+
+const WB_FILES = [
+  'overview.html',
+  'decide.html',
+  'inbox.html',
+  'swarm.html',
+  'graph.html',
+  'index.html',
+  'linear.css',
+  'nav.js',
+  'nav.css',
+  'actions.js',
+  'actions.css',
+  'questions.js',
+  'questions.css',
+  'outline.js',
+  'outline.css',
+  'needs.css',
+  'wb-bridge.js'
+]
+
+test('src/wb assets, vendor/cytoscape.min.js, and orca-plugin.json entry points exist', async () => {
+  const manifest = JSON.parse(await readFile('orca-plugin.json', 'utf8')) as {
+    main?: string
+    contributes?: { panels?: Array<{ id?: string; entry?: string }> }
+  }
+  assert.ok(manifest.main && existsSync(manifest.main), `missing plugin main: ${manifest.main}`)
+  const panels = manifest.contributes?.panels || []
+  assert.ok(panels.length > 0, 'orca-plugin.json must contribute at least one panel')
+  for (const panel of panels) {
+    assert.ok(panel.entry && existsSync(panel.entry), `missing panel entry: ${panel.entry}`)
+  }
+
+  for (const file of WB_FILES) {
+    const content = await readFile(path.join('src', 'wb', file), 'utf8')
+    assert.ok(content.trim().length > 0, `src/wb/${file} must be non-empty`)
+  }
+
+  const pluginVendor = (await readdir(path.join('src', 'wb', 'vendor')))
+    .filter((f) => !f.startsWith('.'))
+    .sort()
+  assert.ok(pluginVendor.includes('cytoscape.min.js'), 'src/wb/vendor/ missing cytoscape.min.js')
+  for (const file of pluginVendor) {
+    const pluginBytes = await readFile(path.join('src', 'wb', 'vendor', file))
+    assert.ok(pluginBytes.length > 0, `src/wb/vendor/${file} must be non-empty`)
+  }
+
+  const siteDir = process.env.LOOME_WB_SITE?.trim()
+  if (siteDir) {
+    for (const file of WB_FILES) {
+      const pluginCopy = await readFile(path.join('src', 'wb', file), 'utf8')
+      const canonical = await readFile(path.join(siteDir, file), 'utf8')
+      assert.equal(pluginCopy, canonical, `Mismatch in src/wb/${file} vs LOOME_WB_SITE`)
+    }
+    const siteVendor = (await readdir(path.join(siteDir, 'vendor')))
+      .filter((f) => !f.startsWith('.'))
+      .sort()
+    assert.deepEqual(pluginVendor, siteVendor, 'vendor/ file list mismatch vs LOOME_WB_SITE/vendor')
+    for (const file of siteVendor) {
+      const pluginBytes = await readFile(path.join('src', 'wb', 'vendor', file))
+      const canonicalBytes = await readFile(path.join(siteDir, 'vendor', file))
+      assert.equal(Buffer.compare(pluginBytes, canonicalBytes), 0, `Byte mismatch in src/wb/vendor/${file}`)
+    }
+  }
+})
+
+test('zero external CDN script/link URLs exist in any of the 5 synced workbench HTML pages', async () => {
+  const externalAssetRe = /<(?:script|link)\b[^>]*(?:src|href)\s*=\s*["']\s*(?:https?:|\/\/)[^"']+["']/gi
+  for (const page of ['overview.html', 'decide.html', 'inbox.html', 'swarm.html', 'graph.html']) {
+    const html = await readFile(path.join('src', 'wb', page), 'utf8')
+    const matches = html.match(externalAssetRe) || []
+    assert.deepEqual(matches, [], `${page} contains external CDN asset reference(s): ${matches.join(', ')}`)
+  }
+  const graphHtml = await readFile(path.join('src', 'wb', 'graph.html'), 'utf8')
+  assert.ok(
+    graphHtml.includes('<script src="./vendor/cytoscape.min.js"></script>'),
+    'graph.html must load Cytoscape from ./vendor/cytoscape.min.js'
+  )
+})
+
+test('all 5 workbench HTML views load wb-bridge.js, linear.css and support html.dark + narrow breakpoints', async () => {
+  for (const page of ['overview.html', 'decide.html', 'inbox.html', 'swarm.html', 'graph.html']) {
+    const html = await readFile(path.join('src', 'wb', page), 'utf8')
+    assert.ok(html.includes('<script src="wb-bridge.js"></script>'), `${page} missing wb-bridge.js`)
+    assert.ok(html.includes('<link rel="stylesheet" href="linear.css">'), `${page} missing linear.css`)
+    assert.ok(html.includes('html.dark'), `${page} missing html.dark`)
+    assert.ok(html.includes('max-width: 680px') || html.includes('max-width:680px'), `${page} missing 680px breakpoint`)
+  }
+  const linearCss = await readFile(path.join('src', 'wb', 'linear.css'), 'utf8')
+  assert.ok(linearCss.includes('#5e6ad2') && linearCss.includes('#7c86f5'), 'linear.css missing Plan A Linear accents')
+  const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
+  assert.ok(navCss.includes('@media (max-width: 480px)'))
+  const qCss = await readFile(path.join('src', 'wb', 'questions.css'), 'utf8')
+  assert.ok(qCss.includes('@media(max-width: 480px)'))
+  assert.ok(qCss.includes('html.dark .wbq'))
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  assert.ok(qJs.includes('provider_label') && qJs.includes('Antigravity') && qJs.includes('active_label'), 'questions.js missing dynamic provider labels')
+})
+
+function assertStrictJsonValue(val: unknown, where = 'root'): void {
+  if (val === null) return
+  const t = typeof val
+  if (t === 'string' || t === 'boolean') return
+  if (t === 'number') {
+    assert.ok(Number.isFinite(val), `${where}: non-finite number`)
+    return
+  }
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      assertStrictJsonValue(val[i], `${where}[${i}]`)
+    }
+    return
+  }
+  if (t === 'object') {
+    for (const key of Object.keys(val as Record<string, unknown>)) {
+      const prop = (val as Record<string, unknown>)[key]
+      assert.notEqual(prop, undefined, `${where}.${key}: undefined violates JsonValue`)
+      assertStrictJsonValue(prop, `${where}.${key}`)
+    }
+    return
+  }
+  assert.fail(`${where}: invalid JsonValue type ${t}`)
+}
+
+test('wb-bridge.js sends strict JsonValue payloads and handles GET data.json + POST + 204', async () => {
+  const bridgeSrc = await readFile(path.join('src', 'wb', 'wb-bridge.js'), 'utf8')
+  const requests: Array<{ name: string; input: unknown }> = []
+  const origCalls: string[] = []
+
+  const mockWindow: Record<string, unknown> = {
+    location: { origin: 'null', href: 'about:srcdoc' },
+    fetch: async (input: unknown) => {
+      origCalls.push(String(input))
+      return new Response('external', { status: 200 })
+    },
+    orca: {
+      on: () => ({ dispose() {} }),
+      plugin: {
+        request: async (name: string, input: unknown) => {
+          assertStrictJsonValue(input, 'wb.fetch.input')
+          requests.push({ name, input })
+          const req = input as { url: string; method: string }
+          if (req.url.startsWith('/data.json')) {
+            return {
+              status: 200,
+              headers: {
+                'content-type': 'application/json',
+                'content-length': '999999',
+                'transfer-encoding': 'chunked'
+              },
+              body: JSON.stringify({ questions: [{ id: 'H-1', status: 'open', choices: ['ok'] }], errors: {} })
+            }
+          }
+          if (req.url === '/api/empty') {
+            return { status: 204, headers: { connection: 'close' }, body: '' }
+          }
+          return {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ ok: true })
+          }
+        }
+      }
+    }
+  }
+
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      documentElement: { classList: { toggle() {} }, setAttribute() {} },
+      addEventListener() {}
+    },
+    location: mockWindow.location,
+    Response,
+    Headers,
+    Set,
+    console: { error: () => {} }
+  }
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(bridgeSrc, sandbox, { filename: 'wb-bridge.js' })
+  const bridgedFetch = mockWindow.fetch as (input: unknown, init?: Record<string, unknown>) => Promise<Response>
+
+  // 1. GET data.json with no body (body must NOT be present as undefined)
+  const res = await bridgedFetch('data.json?t=123', { cache: 'no-store' })
+  assert.equal(res.ok, true)
+  assert.equal(res.status, 200)
+  const parsed = (await res.json()) as { questions: Array<{ id: string }>; errors: Record<string, unknown> }
+  assert.equal(parsed.questions[0].id, 'H-1')
+  assert.deepEqual(parsed.errors, {})
+  assert.equal(requests.length, 1)
+  assert.equal('body' in (requests[0].input as Record<string, unknown>), false)
+
+  // 2. POST /api/answer with string body
+  const postRes = await bridgedFetch('/api/answer', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id: 'H-1', choice: 'ok' })
+  })
+  assert.equal(postRes.ok, true)
+  assert.deepEqual(await postRes.json(), { ok: true })
+  assert.equal((requests[1].input as Record<string, unknown>).body, '{"id":"H-1","choice":"ok"}')
+
+  // 3. Null-body status 204 must not throw in new Response()
+  const emptyRes = await bridgedFetch('/api/empty')
+  assert.equal(emptyRes.status, 204)
+
+  // 4. External URL falls through to original fetch
+  const extRes = await bridgedFetch('https://example.com/ping')
+  assert.equal(await extRes.text(), 'external')
+  assert.deepEqual(origCalls, ['https://example.com/ping'])
+})

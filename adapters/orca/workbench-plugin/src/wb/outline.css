@@ -1,0 +1,115 @@
+/* Shared collapsible left rail (Plan A · Linear 极简高密度; see outline.js). */
+.wbol {
+  --ol-w: 216px;
+  width: var(--ol-w);
+  flex: none;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  background: var(--lin-panel, var(--panel, #ffffff));
+  border-right: 1px solid var(--lin-line, var(--line, #e6e8ec));
+  font: 12.5px/1.4 var(--lin-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", system-ui, sans-serif);
+  color: var(--lin-ink, var(--ink, #141518));
+  transition: width .15s ease;
+  overflow: hidden;
+}
+.wbol-head { display: flex; align-items: center; gap: 4px; padding: 9px 8px 5px 12px; white-space: nowrap; }
+.wbol-title { font-size: 12px; font-weight: 650; letter-spacing: -.005em; }
+.wbol-meta { color: var(--lin-ink3, #8c93a3); font-size: 11px; font-variant-numeric: tabular-nums; flex: 1; }
+.wbol-tog {
+  appearance: none;
+  border: 1px solid var(--lin-line, #e6e8ec);
+  background: transparent;
+  color: var(--lin-ink2, #525866);
+  border-radius: var(--lin-r-md, 6px);
+  width: 24px;
+  height: 22px;
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 0;
+}
+.wbol-tog:hover { background: var(--lin-hover, rgba(15, 23, 42, .035)); color: var(--lin-ink, #141518); }
+.wbol-tools { display: flex; gap: 10px; padding: 0 12px 7px; border-bottom: 1px solid var(--lin-line, #e6e8ec); }
+.wbol-link { appearance: none; border: 0; background: none; padding: 0; color: var(--lin-accent, #5e6ad2); cursor: pointer; font-size: 11px; font-weight: 500; }
+.wbol-link:hover { text-decoration: underline; }
+.wbol-list, .wbol-kids { list-style: none; margin: 0; padding: 0; }
+.wbol-list { flex: 1; overflow-y: auto; padding: 6px; }
+.wbol-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border-radius: var(--lin-r-md, 6px);
+  cursor: pointer;
+  white-space: nowrap;
+  color: var(--lin-ink2, #525866);
+  transition: background .1s ease, color .1s ease;
+}
+.wbol-row:hover { background: var(--lin-hover, rgba(15, 23, 42, .035)); color: var(--lin-ink, #141518); }
+.wbol-row.cur {
+  background: var(--lin-accent-soft, rgba(94, 106, 210, .10));
+  color: var(--lin-ink, #141518);
+  box-shadow: inset 2px 0 0 var(--lin-accent, #5e6ad2);
+}
+.wbol-tw { appearance: none; border: 0; background: none; padding: 0; width: 13px; flex: none; color: var(--lin-ink3, #8c93a3); cursor: pointer; font-size: 11px; }
+.wbol-lab { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 540; }
+.wbol-hot { flex: none; font-size: 10.5px; font-weight: 650; color: var(--lin-warn, #c26a00); font-family: var(--lin-mono, monospace); font-variant-numeric: tabular-nums; }
+.wbol-n {
+  flex: none;
+  font: 600 10.5px/1 var(--lin-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-variant-numeric: tabular-nums;
+  color: var(--lin-ink3, #8c93a3);
+  background: var(--lin-subtle, #f3f4f6);
+  border-radius: 999px;
+  padding: 2px 6px;
+}
+.wbol-kids { margin: 2px 0 6px 18px; border-left: 1px solid var(--lin-line, #e6e8ec); }
+.wbol-kid {
+  display: flex;
+  gap: 6px;
+  padding: 3px 6px;
+  cursor: pointer;
+  color: var(--lin-ink2, #525866);
+  border-radius: 0 var(--lin-r-md, 6px) var(--lin-r-md, 6px) 0;
+  white-space: nowrap;
+  font-size: 12px;
+}
+.wbol-kid:hover { background: var(--lin-hover, rgba(15, 23, 42, .035)); color: var(--lin-ink, #141518); }
+.wbol-kdot { width: 10px; flex: none; text-align: center; color: var(--lin-ink3, #8c93a3); }
+.wbol-kid.needs .wbol-kdot { color: var(--lin-warn, #c26a00); }
+.wbol-kid.running .wbol-kdot { color: var(--lin-accent, #5e6ad2); }
+.wbol-klab { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.wbol-warn { flex: none; font-size: 11px; color: var(--lin-bad, #dc2626); }
+.wbol-bar { height: 2px; margin: 1px 7px 4px 23px; border-radius: 2px; background: var(--lin-line, #e6e8ec); overflow: hidden; }
+.wbol-bar > i { display: block; height: 100%; background: var(--lin-accent, #5e6ad2); }
+.wbol-kid.cur { background: var(--lin-accent-soft, rgba(94, 106, 210, .10)); color: var(--lin-ink, #141518); }
+.wbol-kid.open .wbol-kdot { color: var(--lin-warn, #c26a00); }
+.wbol-kid.picked .wbol-kdot { color: var(--lin-accent, #5e6ad2); }
+.wbol-kid.done .wbol-kdot { color: var(--lin-ok, #15803d); }
+.wbol-kid.bad .wbol-kdot { color: var(--lin-bad, #dc2626); }
+
+/* Collapsed: thin rail keeping only the toggle. */
+.wbol.collapsed { --ol-w: 36px; }
+.wbol.collapsed .wbol-title, .wbol.collapsed .wbol-meta, .wbol.collapsed .wbol-tools, .wbol.collapsed .wbol-list { display: none; }
+.wbol.collapsed .wbol-head { padding: 8px 6px; justify-content: center; }
+
+@media (prefers-color-scheme: dark) {
+  html:not(.light) .wbol {
+    background: var(--lin-panel, #111318);
+    border-color: var(--lin-line, #21252e);
+    color: var(--lin-ink, #eceef2);
+  }
+  html:not(.light) .wbol-n { color: var(--lin-ink2, #9ba3b4); }
+  html:not(.light) .wbol-link { color: var(--lin-accent, #7c86f5); }
+}
+html.dark .wbol {
+  background: var(--lin-panel, #111318);
+  border-color: var(--lin-line, #21252e);
+  color: var(--lin-ink, #eceef2);
+}
+html.dark .wbol-n { color: var(--lin-ink2, #9ba3b4); }
+html.dark .wbol-link { color: var(--lin-accent, #7c86f5); }
+
+@media (max-width: 680px) { .wbol { display: none; } }
