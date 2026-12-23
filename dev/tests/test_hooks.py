@@ -87,25 +87,28 @@ class RegistrationTests(LoomeTestCase):
             "PermissionRequest", "PostToolUse", "PostToolUseFailure",
             "PreToolUse", "SessionStart", "Stop", "UserPromptSubmit",
         ])
-        rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host claude-code'
+        rules_cmd = ('f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; '
+                     'LOOME_HOST=claude-code exec python3 "$f" --host claude-code')
         # No matcher: Claude runs it for every source, including "compact".
-        bind_cmd = 'f="$HOME/.loome/core/hooks/stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" bind'
+        bind_cmd = ('f="$HOME/.loome/core/hooks/stop_judge.py"; [ -f "$f" ] || exit 0; '
+                    'LOOME_HOST=claude-code exec python3 "$f" bind')
         self.assertEqual(claude["SessionStart"], [{"hooks": [{"type": "command", "command": rules_cmd}]},
                                                   {"hooks": [{"type": "command", "command": bind_cmd}]}])
         self.assertEqual([e["matcher"] for e in claude["PreToolUse"]],
                          ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
                           "AskUserQuestion|mcp__ccd_turn__wrap_up|SendMessage|mcp__ccd_session_mgmt__send_message"])
-        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" ask',
+        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; LOOME_HOST=claude-code exec python3 "$f" ask',
                       self.commands(claude["PreToolUse"])[3])
         self.assertEqual(self.commands(claude["PreToolUse"])[:3], [
-            'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
-            'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"',
-            'f="$HOME/.loome/core/hooks/secret_guard.py"; [ -f "$f" ] || exit 0; exec python3 "$f"'])
+            'f="$HOME/.loome/core/hooks/commit_gate.py"; [ -f "$f" ] || exit 0; LOOME_HOST=claude-code exec python3 "$f"',
+            'f="$HOME/.loome/core/hooks/rm_guard.py"; [ -f "$f" ] || exit 0; LOOME_HOST=claude-code exec python3 "$f"',
+            'f="$HOME/.loome/core/hooks/secret_guard.py"; [ -f "$f" ] || exit 0; LOOME_HOST=claude-code exec python3 "$f"'])
         self.assertEqual([e.get("matcher") for e in claude["PostToolUse"]],
-                         ["Write|Edit|MultiEdit", "AskUserQuestion", None])
+                         ["Write|Edit|MultiEdit", "AskUserQuestion", None, "Write|Edit|MultiEdit"])
         self.assertIn('exec python3 "$f" hook', self.commands(claude["PostToolUse"])[0])
         self.assertIn('capture_ledger.py', self.commands(claude["PostToolUse"])[1])
         self.assertIn('signal_hook.py', self.commands(claude["PostToolUse"])[2])
+        self.assertIn('exec python3 "$f" edit', self.commands(claude["PostToolUse"])[3])
         self.assertIn('signal_hook.py', self.commands(claude["PostToolUseFailure"])[0])
         self.assertIn('signal_hook.py', self.commands(claude["PermissionRequest"])[0])
         self.assertIn('capture_ledger.py', self.commands(claude["UserPromptSubmit"])[0])
@@ -118,17 +121,27 @@ class RegistrationTests(LoomeTestCase):
         ])
         self.assertEqual([e["matcher"] for e in codex["PreToolUse"]],
                          ["Bash", "Bash", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash"])
-        self.assertEqual(self.commands(codex["PreToolUse"]), self.commands(claude["PreToolUse"])[:3])
-        codex_rules_cmd = 'f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; exec python3 "$f" --host codex'
-        self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd, bind_cmd])
+        self.assertEqual([c.replace("LOOME_HOST=codex ", "LOOME_HOST=claude-code ")
+                          for c in self.commands(codex["PreToolUse"])],
+                         self.commands(claude["PreToolUse"])[:3])
+        codex_rules_cmd = ('f="$HOME/.loome/core/hooks/session_rules.py"; [ -f "$f" ] || exit 0; '
+                           'LOOME_HOST=codex exec python3 "$f" --host codex')
+        codex_bind_cmd = ('f="$HOME/.loome/core/hooks/stop_judge.py"; [ -f "$f" ] || exit 0; '
+                          'LOOME_HOST=codex exec python3 "$f" bind')
+        self.assertEqual(self.commands(codex["SessionStart"]), [codex_rules_cmd, codex_bind_cmd])
         # [IT-5088f73b.AC1] The same issue lifecycle, without the host-specific question tool.
-        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; exec python3 "$f" prompt',
+        self.assertIn('stop_judge.py"; [ -f "$f" ] || exit 0; LOOME_HOST=claude-code exec python3 "$f" prompt',
                       self.commands(claude["UserPromptSubmit"])[-1])
-        self.assertEqual(self.commands(codex["UserPromptSubmit"]), self.commands(claude["UserPromptSubmit"]))
+        self.assertEqual([c.replace("LOOME_HOST=codex ", "LOOME_HOST=claude-code ")
+                          for c in self.commands(codex["UserPromptSubmit"])],
+                         self.commands(claude["UserPromptSubmit"]))
         self.assertIn('exec python3 "$f" stop', self.commands(claude["Stop"])[-1])
         self.assertIn("stop_judge.py", self.commands(claude["Stop"])[-1])
-        self.assertEqual(self.commands(codex["Stop"]), self.commands(claude["Stop"]))
+        self.assertEqual([c.replace("LOOME_HOST=codex ", "LOOME_HOST=claude-code ")
+                          for c in self.commands(codex["Stop"])],
+                         self.commands(claude["Stop"]))
         self.assertIn('signal_hook.py', self.commands(codex["PostToolUse"])[0])
+        self.assertIn('exec python3 "$f" edit', self.commands(codex["PostToolUse"])[1])
         self.assertIn('signal_hook.py', self.commands(codex["PermissionRequest"])[0])
         # Codex runs only trusted hooks: install trusts commit gate, rm guard, secret guard, rules, capture and signal hooks.
         state = tomllib.loads((self.codex_home / "config.toml").read_text())["hooks"]["state"]
@@ -152,11 +165,11 @@ class RegistrationTests(LoomeTestCase):
         codex = json.loads((self.repo / ".codex/hooks.json").read_text())["hooks"]
         self.assertEqual(self.commands(codex["PreToolUse"]), [
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/commit_gate.py"; '
-            '[ -f "$f" ] || exit 0; exec python3 "$f"',
+            '[ -f "$f" ] || exit 0; LOOME_HOST=codex exec python3 "$f"',
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/rm_guard.py"; '
-            '[ -f "$f" ] || exit 0; exec python3 "$f"',
+            '[ -f "$f" ] || exit 0; LOOME_HOST=codex exec python3 "$f"',
             'f="$(git rev-parse --show-toplevel)/.loome/core/hooks/secret_guard.py"; '
-            '[ -f "$f" ] || exit 0; exec python3 "$f"'])
+            '[ -f "$f" ] || exit 0; LOOME_HOST=codex exec python3 "$f"'])
 
     def test_codex_rm_guard_is_registered_trusted_and_blocks_on_codex_payload(self):
         """[D-02a97955] Codex registers and trusts rm-guard on PreToolUse Bash and blocks non-temp rm."""

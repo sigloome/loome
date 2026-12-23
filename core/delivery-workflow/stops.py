@@ -109,9 +109,18 @@ def report(sr: Path, *, days: int | None = None, issue: str | None = None, now: 
     issues = {ref: {**row, "by_cause": dict(sorted(row["by_cause"].items())),
                     "no_criteria": ref in known and not known[ref].get("criteria")}
               for ref, row in sorted(per_issue.items())}
+    cps = store.list_checkpoints(sr, states=store.OPEN_CHECKPOINT_STATES)
+    cp_summary = {
+        "open": len(cps),
+        "stalled": sum(1 for c in cps if c.get("state") == "stalled"),
+        "replanning": sum(1 for c in cps if c.get("state") == "replanning"),
+        "escalated_hitl": sum(1 for c in cps if c.get("state") == "escalated_hitl"),
+        "refs": [c["ref"] for c in cps],
+    }
     out = {"stops": total, "days": days, "modes": store.load_modes(sr), "issues": issues,
            "by_cause": dict(sorted(per_cause.items())), "coverage": coverage(sr, days=days, now=now),
-           "work": store.work_rows(sr, ref=issue, include_done=True)}
+           "work": store.work_rows(sr, ref=issue, include_done=True),
+           "checkpoints": cp_summary}
     out["text"] = render_report(out)
     return out
 
@@ -158,6 +167,9 @@ def render_report(r: dict) -> str:
         lines.append(f"binding coverage: {cov['bound']} of {cov['sessions']} sessions bound, "
                      f"{cov['unbound']} unbound ({cov['unbound_share']:.0%})")
         lines += [f"  {src}\t{n}" for src, n in cov["by_source"].items()]
+    cps = r.get("checkpoints") or {}
+    if cps.get("open"):
+        lines.append(f"checkpoints: {cps['open']} open ({cps.get('stalled', 0)} stalled)")
     return "\n".join(lines)
 
 
@@ -536,12 +548,12 @@ def _summary(issue):
             "needs_retest": steps.count("retest"), "remaining": [c["id"] for c in store.unmet(issue)]}
 
 
-def _reconcile(issues, item, project):
+def _reconcile(issues, item, project, sr: Path | None = None):
     """Resolve by immutable ID before using a record's current display number."""
     ref = label(item)
     previous = next((key for key, row in issues.items() if row.get("work", {}).get("id") == item["id"]), None)
     if previous and previous != ref:
-        store.move_work(issues, previous, ref)
+        store.move_work(issues, previous, ref, sr=sr)
     issue = issues.get(ref) or {}
     work = issue.get("work")
     if work and (work["id"] != item["id"] or (project and work.get("project") not in (None, project))):
@@ -580,10 +592,31 @@ def session_work(sr, db, project, args):
             raise StopsError("the scheduler owns this run; use its existing issue")
         if args.stcmd == "progress":
             item = _work_item(db, args.work_item, project)
-            _reconcile(issues, item, project)
+            _reconcile(issues, item, project, sr=sr)
             if item["data"].get("parent"):
                 _work_item(db, item["data"]["parent"], project, parent=True)
             result = store.progress(issues, label(item), item["id"], session, args)
+            if (not args.dry_run and args.stage in store.HANDOFF_STAGES
+                    and any(getattr(args, k, None) for k in ("handle", "retry_condition", "queued_ref"))):
+                existing_cp = store.read_checkpoint(sr, result["ref"], fail_open=True) or {}
+                handles = list(existing_cp.get("handles") or [])
+                entry: dict[str, Any] = {"stage": args.stage, "at": store.now_iso()}
+                if getattr(args, "handle", None):
+                    entry["handle"] = args.handle.strip()
+                if getattr(args, "retry_condition", None):
+                    entry["retry_condition"] = args.retry_condition.strip()
+                if getattr(args, "queued_ref", None):
+                    entry["queued_ref"] = args.queued_ref.strip()
+                handles.append(entry)
+                store.write_checkpoint(
+                    sr, result["ref"], session=session,
+                    state=existing_cp.get("state") or "active",
+                    incomplete=bool(existing_cp.get("incomplete", False)),
+                    needs_replan=bool(existing_cp.get("needs_replan", False)),
+                    summary=existing_cp.get("summary") or args.evidence.strip(),
+                    handles=handles[-20:],
+                    _locked=True,
+                )
         else:
             item, result = _register(db, project, session, held, issues, args)
             if not item:
@@ -770,3 +803,67 @@ def ask(sr: Path, ref: str, *, gate: str, title: str, body: str = "", choices: l
         except Exception:  # noqa: BLE001 - an outlet problem never loses the item
             pass
     return {"item": item["id"], "issue": ref, "gate": gate, "title": item["title"]}
+
+
+# -- checkpoints ------------------------------------------------------------------------------------
+
+
+def _resolve_checkpoint_ref(sr: Path, a, db=None) -> tuple[str, str | None]:
+    explicit = (getattr(a, "work_item", None) or getattr(a, "issue", None) or "").strip()
+    session = (getattr(a, "session", None) or host_env("session_id_env") or "").strip() or None
+    if explicit:
+        issues = store.load_issues(sr)
+        if explicit in issues:
+            return explicit, session
+        for ref, row in issues.items():
+            if explicit in store.work_item_refs(row):
+                return ref, session
+        if db is not None:
+            try:
+                return label(db.get(explicit)), session
+            except Exception:  # noqa: BLE001 - ref need not exist in Data store yet
+                pass
+        return explicit, session
+    if session:
+        found = store.lookup(sr, session, getattr(a, "cwd", None), learn=False)
+        if found:
+            return found["issue"]["ref"], session
+        return f"session-{session}", session
+    raise StopsError("pass --work-item, --issue, or --session (or --list)", "usage")
+
+
+def checkpoint_cmd(sr: Path, a, *, db=None) -> dict:
+    """Write, show, list, or resolve a structured stop checkpoint."""
+    if getattr(a, "list", False):
+        cps = store.list_checkpoints(sr, include_resolved=bool(getattr(a, "all", False)))
+        return {"checkpoints": cps, "count": len(cps)}
+    ref, session = _resolve_checkpoint_ref(sr, a, db=db)
+    if getattr(a, "show", False):
+        cp = store.read_checkpoint(sr, ref)
+        if cp is None:
+            raise StopsError(f"no checkpoint for {ref}", "invalid")
+        return {"ref": ref, "path": str(store.checkpoint_path(sr, ref)), "checkpoint": cp}
+    if getattr(a, "resolve", False):
+        cp = store.resolve_checkpoint(sr, ref)
+        if cp is None:
+            raise StopsError(f"no checkpoint for {ref}", "invalid")
+        return {"resolved": True, "ref": ref, "path": str(store.checkpoint_path(sr, ref)), "checkpoint": cp}
+    summary = (getattr(a, "summary", None) or "").strip()
+    if not summary:
+        raise StopsError("--summary is required to write a checkpoint", "usage")
+    cwd = getattr(a, "cwd", None) or os.getcwd()
+    cp = store.write_checkpoint(
+        sr,
+        ref,
+        session=session,
+        state="active",
+        incomplete=False,
+        needs_replan=False,
+        summary=summary,
+        done_so_far=getattr(a, "done", None) or (),
+        remaining=getattr(a, "remaining", None) or (),
+        follow_ups=getattr(a, "follow_up", None) or (),
+        next_command_or_prompt=getattr(a, "next_step", None) or "",
+        cwd=cwd,
+    )
+    return {"ref": ref, "path": str(store.checkpoint_path(sr, ref)), "checkpoint": cp}

@@ -324,12 +324,18 @@ class AntigravityCaptureEndToEndTests(AntigravityTestCase):
             ("print('invalid JSON')", {}), ('print(\'{"decision":"block"}\')', {}),
             ('print(\'{"decision":"block","reason":"  "}\')', {}),
             (block, {"terminationReason": "USER_CANCELED"}), (block, {"conversationId": "child"}),
-            (block, {"fullyIdle": False}), (block, {"executionNum": 1}),
+            (block, {"fullyIdle": False}), (block, {"terminationReason": "MAX_FORCED_INVOCATIONS"}),
         ):
             with self.subTest(script=script, extra=extra):
                 judge.write_text(script + "\n")
                 result = self.run_hook(command, {**payload, **extra})
                 self.assertEqual((result.returncode, json.loads(result.stdout)), (0, {"decision": "stop"}))
+        # When persistent stop control delegates reminder counting to stop_judge.py, hook_bridge
+        # forwards executionNum > 0 continuations if the judge itself decides to block.
+        judge.write_text(block + "\n")
+        result = self.run_hook(command, {**payload, "executionNum": 1, "continuationActive": True})
+        self.assertEqual((result.returncode, json.loads(result.stdout)),
+                         (0, {"decision": "continue", "reason": "continue repair"}))
 
     def test_installed_hooks_register_capture_and_signal_hooks_with_correct_shapes(self):
         hooks = json.loads((self.gemini_cfg / "hooks.json").read_text())["loome"]

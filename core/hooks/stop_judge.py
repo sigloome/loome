@@ -203,13 +203,13 @@ def _cli() -> str:
         return str(path)
 
 
-def _work_context(stops, sr, session, payload):
+def _work_context(stops, sr, session, payload, *, start_git_state=None):
     """Classifying a request belongs to the agent. Only a validated opaque ID enters this prompt."""
     event = payload.get("hook_event_name")
     if not event or not stops.safe_session(session) or not _str(payload, "prompt", "user_prompt"):
         return None
     # A transient scheduler failure must not let Stop reuse the previous prompt's authority.
-    if not stops.begin_prompt(sr, session, _turn_id(stops, payload)):
+    if not stops.begin_prompt(sr, session, _turn_id(stops, payload), start_git_state=start_git_state):
         return None
     held = stops.lookup(sr, session, learn=False)
     if stops.managed_run(sr, session, held):
@@ -286,16 +286,52 @@ def _first_prompt(stops, sr: Path, session: str, cwd: str, payload: dict) -> Non
     return None
 
 
+def _inspect_git(cwd: str) -> dict | None:
+    if str(INSTALL_ROOT) not in sys.path:
+        sys.path.insert(0, str(INSTALL_ROOT))
+    from core.workflow import worktree_state  # noqa: PLC0415
+    return worktree_state.inspect_worktree_state(cwd)
+
+
+def _edited_path(payload: dict) -> str:
+    ti = payload.get("tool_input")
+    if not isinstance(ti, dict):
+        return ""
+    for key in ("file_path", "notebook_path", "path", "TargetFile", "AbsolutePath", "Path"):
+        val = ti.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
+def _host_name(payload: dict) -> str:
+    return _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown"
+
+
 def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict | None:
     """Judge one hook payload. Returns the hook output to print (a bounce) or None (pass)."""
     if not isinstance(payload, dict):
         return None
-    if payload.get("stop_ineligible") or payload.get("agent_id"):
+    if payload.get("agent_id"):
+        return None
+    if payload.get("stop_ineligible") and not (mode == "stop" and payload.get("host_limit_hit")):
         return None
     if mode == "stop" and (payload.get("hook_event_name") not in (None, "Stop")
                            or payload.get("background_tasks") or payload.get("session_crons")):
         return None
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
+    if mode == "edit":
+        if state_root is None:
+            import session_rules  # noqa: PLC0415
+            if session_rules.repo_install_elsewhere(cwd, CORE):
+                return None
+        stops = _stops()
+        sr = Path(state_root) if state_root is not None else _state_root()
+        session = _str(payload, "session_id", "sessionId") or "unknown"
+        path = _edited_path(payload)
+        if path and stops.safe_session(session):
+            stops.record_turn_edit(sr, session, path, cwd=cwd)
+        return None
     if mode in ("bind", "prompt"):  # session start or a prompt: bind the session to its issue, judge nothing
         if state_root is None:
             import session_rules  # noqa: PLC0415
@@ -308,18 +344,43 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
             blocked = _precheck(sr, payload)  # before any turn state: a blocked run leaves none
             if blocked:
                 return blocked
-            context = _work_context(stops, sr, session, payload)
+            pcfg = stops.load_persistent_config(sr)
+            start_git = None
+            if pcfg.get("enabled") and stops.safe_session(session) and stops.git_place(cwd).get("linked"):
+                start_git = _inspect_git(cwd)
+            context = _work_context(stops, sr, session, payload, start_git_state=start_git)
             if context or not payload.get("hook_event_name"):
                 _first_prompt(stops, sr, session, cwd, payload)
+            if context is not None and stops.safe_session(session):
+                found = stops.lookup(sr, session, cwd, learn=False, listed=_listed_id())
+                cp = stops.find_open_checkpoint(
+                    sr, ref=found["issue"]["ref"] if found else None, session=session, cwd=cwd
+                )
+                if cp and not stops.checkpoint_banner_shown(sr, session):
+                    stops.mark_checkpoint_banner_shown(sr, session)
+                    banner = stops.format_checkpoint_banner(sr, cp, one_line=True)
+                    hso = context["hookSpecificOutput"]
+                    hso["additionalContext"] = banner + "\n" + hso["additionalContext"]
             return context
-        if _bound(stops, sr, session, cwd, payload, force=True):
-            return None
-        if stops.managed_run(sr, session, None):
+        found = _bound(stops, sr, session, cwd, payload, force=True)
+        managed = stops.managed_run(sr, session, found)
+        event = payload.get("hook_event_name")
+        hook_event = event if isinstance(event, str) and event else "SessionStart"
+        if not managed:
+            cp = stops.find_open_checkpoint(
+                sr, ref=found["issue"]["ref"] if found else None, session=session, cwd=cwd
+            )
+            if cp is not None:
+                stops.mark_checkpoint_banner_shown(sr, session)
+                return {"hookSpecificOutput": {
+                    "hookEventName": hook_event,
+                    "additionalContext": stops.format_checkpoint_banner(sr, cp, one_line=False),
+                }}
+        if found or managed:
             return None
         if payload.get("source") not in (None, "startup"):
             return None  # the line is said once, at the start; not again after a resume or a compaction
-        event = payload.get("hook_event_name")
-        return {"hookSpecificOutput": {"hookEventName": event if isinstance(event, str) and event else "SessionStart",
+        return {"hookSpecificOutput": {"hookEventName": hook_event,
                                        "additionalContext": DECLARE_HINT.format(cli=_cli())}}
     event = event_of(mode, payload)
     if event is None:
@@ -354,22 +415,102 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
     elif issue and cls == "avoidable:idle" and stops.handed_off(sr, session):
         cls = "uncertain:handed_off"
         verdict["rule"] = "handed_off"
-    bound = (bool(found) and stops.safe_session(session) and not stops.managed_run(sr, session, found)
-             and stops.owns_work(issue, binding))
-    d = stops.decide(sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),
-                     asked=verdict["rule"] == "asked_this_turn")
+
+    pcfg = stops.load_persistent_config(sr)
+    git_state = None
+    git_inspected = False
+
+    def get_git(target_cwd: str | None = None) -> dict | None:
+        nonlocal git_state, git_inspected
+        if not git_inspected:
+            git_inspected = True
+            git_state = _inspect_git(target_cwd or cwd)
+        return git_state
+
+    if is_stop:
+        if cls == "done" and issue is not None:
+            gs = get_git(cwd)
+            if gs and gs.get("dirty_files"):
+                cp = stops.lookup_checkpoint_for_issue(sr, issue)
+                if not stops.checkpoint_is_fresh(cp, gs):
+                    cls = "avoidable:idle"
+                    verdict["rule"] = "dirty_worktree"
+        elif cls == "avoidable:idle" and issue is not None:
+            cp = stops.lookup_checkpoint_for_issue(sr, issue)
+            if cp and cp.get("state") == "active" and cp.get("incomplete") is False:
+                gs = get_git(cwd)
+                if stops.checkpoint_is_fresh(cp, gs):
+                    cls = "checkpointed"
+                    verdict["rule"] = "checkpoint_fresh"
+        elif cls == "uncertain:unbound" and verdict["rule"] == "no_binding" and pcfg.get("enabled"):
+            if stops.safe_session(session) and stops.turn_has_edits(sr, session, cwd, git_state_fn=get_git):
+                cp = stops.read_checkpoint(sr, f"session-{session}", fail_open=True)
+                if cp and cp.get("state") == "active" and cp.get("incomplete") is False and stops.checkpoint_is_fresh(cp, get_git(cwd)):
+                    cls = "checkpointed"
+                    verdict["rule"] = "checkpoint_fresh"
+                else:
+                    cls = "avoidable:idle"
+                    verdict["rule"] = "unbound_edits"
+
+    if verdict["rule"] == "unbound_edits":
+        bound = stops.safe_session(session) and not stops.managed_run(sr, session, None)
+    else:
+        bound = (bool(found) and stops.safe_session(session) and not stops.managed_run(sr, session, found)
+                 and stops.owns_work(issue, binding))
+
+    host_limit_hit = bool(payload.get("host_limit_hit"))
+    stop_attempt = payload.get("execution_num") if isinstance(payload.get("execution_num"), int) else None
+    fingerprint = None
+    if is_stop and pcfg.get("enabled") and bound and (cls.startswith("avoidable:") or host_limit_hit):
+        fingerprint = stops.compute_progress_fingerprint(issue, get_git(cwd))
+
+    d = stops.decide(
+        sr, cls, session=session, bound=bound, stop_hook_active=bool(event.get("stop_hook_active")),
+        asked=verdict["rule"] == "asked_this_turn", issue=issue, fingerprint=fingerprint,
+        host_limit_hit=host_limit_hit, stop_attempt=stop_attempt, persistent_cfg=pcfg,
+        channel=event["channel"],
+    )
+    host = _host_name(payload)
     bounce = stops.record_judgement(sr, {
-        "ts": stops.now_iso(), "host": _str(payload, "host") or os.environ.get("LOOME_HOST") or "unknown",
+        "ts": stops.now_iso(), "host": host,
         "session": session, "issue": issue["ref"] if issue else None, "bound_via": found["via"] if found else None,
         "channel": event["channel"], "class": cls, "rule": verdict["rule"], "would": d["would"],
-        "decision": d["decision"], "mode": d["mode"], "guard": d["guard"]}, _turn_id(stops, payload))
+        "decision": d["decision"], "mode": d["mode"], "guard": d["guard"]},
+        _turn_id(stops, payload), persistent_cfg=pcfg, decision_detail=d,
+        issue_ref=issue["ref"] if issue else None)
+
+    if d.get("exhausted"):
+        stall_ref = issue["ref"] if issue is not None else f"session-{session}"
+        stops.write_stall_escalation(
+            sr,
+            stall_ref,
+            session=session,
+            host=host,
+            stall_reason=str(d.get("stall_reason") or "reminder_cap"),
+            mode=d.get("mode"),
+            git_state=get_git(cwd),
+            fingerprint=fingerprint,
+            reminder_count=int(d.get("reminder_count") or 0),
+            no_progress_streak=int(d.get("no_progress_streak") or 0),
+            failure_trace=[f"stop {verdict['rule']}: {cls}"],
+        )
+
     if not bounce:
         # Native hooks keep their mark until the next prompt, including across replays.
         if is_stop and not payload.get("hook_event_name") and not payload.get("turn_id"):
             stops.end_turn(sr, session)
         return None
-    reason = stops.reason_for(cls, issue)
-    if cls == "avoidable:idle" and issue and issue.get("work"):
+    reason = stops.reason_for(
+        cls,
+        issue,
+        rule=verdict["rule"],
+        checkpoint_only=bool(d.get("checkpoint_only")),
+        reminder_num=d.get("reminder_num"),
+        max_reminders=d.get("max_reminders"),
+        dirty_files=(git_state or {}).get("dirty_files"),
+        session=session,
+    )
+    if cls == "avoidable:idle" and issue and issue.get("work") and not d.get("checkpoint_only") and verdict["rule"] != "dirty_worktree":
         reason += (" SC-1 (required): inspect stops report --work-item for this task. Reproduce and fix in-scope "
                    "failures, retest each under the same conditions, review, and record stops progress with evidence. "
                    "Do not override a pause, report-only scope or safety boundary.")
@@ -382,7 +523,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     mode = argv[0] if argv else ""
-    if mode not in ("stop", "ask", "bind", "prompt"):
+    if mode not in ("stop", "ask", "bind", "prompt", "edit"):
         return 0
     try:
         raw = sys.stdin.read()

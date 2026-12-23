@@ -279,6 +279,12 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
             out["last_assistant_message"] = (
                 assistant[-_MAX_ASSISTANT_TAIL:] if len(assistant) > _MAX_ASSISTANT_TAIL else assistant
             )
+        if "executionNum" in payload and type(payload.get("executionNum")) is int and payload["executionNum"] >= 0:
+            out["execution_num"] = payload["executionNum"]
+        if isinstance(active, bool):
+            out["continuation_active"] = active
+        if payload.get("terminationReason") == "MAX_FORCED_INVOCATIONS" and not out.get("stop_ineligible"):
+            out["host_limit_hit"] = True
         if (payload.get("terminationReason") != "NO_TOOL_CALL" or payload.get("fullyIdle") is not True
                 or payload.get("error", "") != ""):
             out["stop_ineligible"] = True
@@ -432,7 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         # Never inject a command error as a system instruction. Capture and user
         # extensions keep their own exit-code contract.
         if judge and (proc.returncode != 0 or not result.get("reason", "").strip()
-                      or inner_payload.get("stop_ineligible") or inner_payload.get("stop_hook_active")):
+                      or inner_payload.get("stop_ineligible") or inner_payload.get("host_limit_hit")):
             result = _FALLBACK["stop"]
     except OSError:
         result = _FALLBACK.get(event, {})

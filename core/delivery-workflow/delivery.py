@@ -687,6 +687,9 @@ def build_parser() -> argparse.ArgumentParser:
             s.add_argument("--evidence", required=True, help="short sanitized result or proof reference")
             s.add_argument("--gate", choices=stops_mod.store.GATES, help="required when blocked")
             s.add_argument("--met", action="append", default=[], help="verified criterion ID, repeatable")
+            s.add_argument("--handle", help="structured handoff handle (dispatch/run/session/task id) for delegated")
+            s.add_argument("--retry-condition", help="structured retry condition for pending_dispatch")
+            s.add_argument("--queued-ref", help="optional queued work ref for pending_dispatch")
     s = stsub.add_parser("bind", help="bind a session to a work item")
     s.add_argument("work_item")
     s.add_argument("--session", help="the host's session id, as its hooks report it")
@@ -734,6 +737,20 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--days", type=int, default=3, help="sessions active in the last N days (default 3)")
     s = stsub.add_parser("task", help="print the prompt of a host scheduled task (never creates it)")
     s.add_argument("--print", dest="task_name", required=True, choices=stops_mod.TASKS)
+    s = stsub.add_parser("checkpoint", help="write, inspect, list, or resolve a structured stop checkpoint")
+    s.add_argument("--work-item", help="bound work item ref")
+    s.add_argument("--issue", help="alias for --work-item")
+    s.add_argument("--session", help="session ID (used for unbound session-<id> checkpoints)")
+    s.add_argument("--summary", help="short progress summary (G1-redacted)")
+    s.add_argument("--done", action="append", default=[], help="completed item (repeatable)")
+    s.add_argument("--remaining", action="append", default=[], help="remaining action item (repeatable)")
+    s.add_argument("--follow-up", action="append", default=[], help="deferred follow-up suggestion (repeatable)")
+    s.add_argument("--next", dest="next_step", default="", help="next command or prompt for recovery")
+    s.add_argument("--cwd", help="working directory to inspect git state (default: current directory)")
+    s.add_argument("--show", action="store_true", help="show the checkpoint for the target")
+    s.add_argument("--list", action="store_true", help="list open checkpoints")
+    s.add_argument("--all", action="store_true", help="with --list, include resolved checkpoints")
+    s.add_argument("--resolve", action="store_true", help="mark the target checkpoint as resolved")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -3239,6 +3256,8 @@ def run_stops(a):
             except Exception:  # noqa: BLE001 - a stale index only delays automatic binding
                 pass
         return stops_mod.watchdog(sr, a.session, mark=a.mark)
+    if a.stcmd == "checkpoint":
+        return stops_mod.checkpoint_cmd(sr, a, db=data_mod.Data(a.db))
     return stops_mod.task_prompt(a.task_name)
 
 

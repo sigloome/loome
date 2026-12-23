@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -20,6 +21,8 @@ NEUTRAL_GIT_CONFIG = (
     "core.splitIndex=false",
     "commit.gpgSign=false",
     "protocol.ext.allow=never",
+    "diff.external=",
+    "core.pager=cat",
 )
 
 
@@ -113,21 +116,28 @@ def _lstat_rel(root: Path, rel: str) -> os.stat_result | None:
 
 def _run_git_bytes(
     wt: Path, neutral: list[str], git_env: dict[str, str], *args: str, input_bytes: bytes | None = None,
+    timeout: float = 15,
 ) -> subprocess.CompletedProcess[bytes] | None:
     try:
-        return subprocess.run(
-            ["git", "-C", str(wt), *neutral, *args],
-            input=input_bytes, capture_output=True, timeout=15, env=git_env,
-        )
+        kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "timeout": timeout,
+            "env": git_env,
+        }
+        if input_bytes is None:
+            kwargs["stdin"] = subprocess.DEVNULL
+        else:
+            kwargs["input"] = input_bytes
+        return subprocess.run(["git", "-C", str(wt), *neutral, *args], **kwargs)
     except (OSError, subprocess.SubprocessError):
         return None
 
 
 def _inspect_dirty_files(
-    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str],
+    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str], *, timeout: float = 15,
 ) -> tuple[list[str], str | None]:
     """Compute dirty paths via neutralized plumbing (`--no-filters`) without running clean filters."""
-    ls_tree = _run_git_bytes(wt, neutral, git_env, "ls-tree", "-r", "-z", "--full-tree", head_sha)
+    ls_tree = _run_git_bytes(wt, neutral, git_env, "ls-tree", "-r", "-z", "--full-tree", head_sha, timeout=timeout)
     if ls_tree is None or ls_tree.returncode != 0:
         return [], "status_failed"
     before: dict[str, tuple[str, str]] = {}
@@ -138,9 +148,9 @@ def _inspect_dirty_files(
         mode_b, _kind_b, sha_b = meta.split(b" ")
         before[raw_path.decode("utf-8", "surrogateescape")] = (mode_b.decode(), sha_b.decode())
 
-    cached = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--cached")
-    others = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--others", "--exclude-standard")
-    diff_idx = _run_git_bytes(wt, neutral, git_env, "diff-index", "--cached", "--name-only", "-z", head_sha)
+    cached = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--cached", timeout=timeout)
+    others = _run_git_bytes(wt, neutral, git_env, "ls-files", "-z", "--others", "--exclude-standard", timeout=timeout)
+    diff_idx = _run_git_bytes(wt, neutral, git_env, "diff-index", "--cached", "--name-only", "-z", head_sha, timeout=timeout)
     if any(p is None or p.returncode != 0 for p in (cached, others, diff_idx)):
         return [], "status_failed"
 
@@ -170,7 +180,8 @@ def _inspect_dirty_files(
                 dirty.add(rel)
                 continue
             target = os.readlink(wt / rel).encode("utf-8", "surrogateescape")
-            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin", input_bytes=target)
+            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
+                               input_bytes=target, timeout=timeout)
             if h is None or h.returncode != 0 or h.stdout.decode().strip() != exp_sha:
                 dirty.add(rel)
         elif stat.S_ISREG(st.st_mode):
@@ -185,7 +196,8 @@ def _inspect_dirty_files(
     plain = [(rel, sha) for rel, sha in regular_check if not (rel.startswith('"') or any(c in rel for c in "\n\r"))]
     if plain:
         stdin_b = "".join(f"{rel}\n" for rel, _ in plain).encode("utf-8", "surrogateescape")
-        batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths", input_bytes=stdin_b)
+        batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths",
+                               input_bytes=stdin_b, timeout=timeout)
         if batch is None or batch.returncode != 0:
             return [], "status_failed"
         got = batch.stdout.decode().split()
@@ -201,11 +213,137 @@ def _inspect_dirty_files(
             except OSError:
                 dirty.add(rel)
                 continue
-            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin", input_bytes=data)
+            h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
+                               input_bytes=data, timeout=timeout)
             if h is None or h.returncode != 0 or h.stdout.decode().strip() != exp_sha:
                 dirty.add(rel)
 
     return sorted(dirty), None
+
+
+def _find_worktree_root(cwd: Path | str) -> Path | None:
+    if not cwd:
+        return None
+    try:
+        raw = Path(cwd).expanduser()
+        if raw.is_symlink() and os.path.lexists(raw / ".git"):
+            return raw
+        here = raw.resolve()
+    except OSError:
+        return None
+    for d in (here, *here.parents):
+        if os.path.lexists(d / ".git"):
+            return d
+    return None
+
+
+def _repo_root_for_worktree(wt: Path) -> str:
+    dot = wt / ".git"
+    if dot.is_dir():
+        return str(wt)
+    try:
+        raw = dot.read_text(encoding="utf-8").strip()
+        if raw.startswith("gitdir:"):
+            raw_gd = raw[len("gitdir:"):].strip()
+            gd = (wt / raw_gd) if not Path(raw_gd).is_absolute() else Path(raw_gd)
+            cm = gd / "commondir"
+            if cm.is_file():
+                raw_cd = cm.read_text(encoding="utf-8").strip()
+                cd = ((gd / raw_cd) if not Path(raw_cd).is_absolute() else Path(raw_cd)).resolve()
+                if cd.name == ".git":
+                    return str(cd.parent)
+                return str(cd)
+    except (OSError, UnicodeDecodeError):
+        pass
+    return str(wt)
+
+
+def _dirty_digest(
+    wt: Path, dirty_files: list[str], neutral: list[str], git_env: dict[str, str], *, timeout: float = 5,
+) -> str:
+    """Hash current working-tree state for `dirty_files` using neutralized `--no-filters` plumbing."""
+    entries: list[list[str]] = []
+    regular: list[str] = []
+    for rel in dirty_files[:200]:
+        st = _lstat_rel(wt, rel)
+        if st is None:
+            entries.append([rel, "missing", ""])
+        elif stat.S_ISLNK(st.st_mode):
+            try:
+                entries.append([rel, "symlink", os.readlink(wt / rel)])
+            except OSError:
+                entries.append([rel, "symlink", ""])
+        elif stat.S_ISREG(st.st_mode):
+            mode = "100755" if st.st_mode & 0o111 else "100644"
+            if rel.startswith('"') or any(c in rel for c in "\n\r"):
+                try:
+                    data = (wt / rel).read_bytes()
+                    h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
+                                       input_bytes=data, timeout=timeout)
+                    sha = h.stdout.decode().strip() if h and h.returncode == 0 else ""
+                except OSError:
+                    sha = ""
+                entries.append([rel, mode, sha])
+            else:
+                regular.append(rel)
+        else:
+            entries.append([rel, "other", str(st.st_mode)])
+    if regular:
+        stdin_b = "".join(f"{rel}\n" for rel in regular).encode("utf-8", "surrogateescape")
+        batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths",
+                               input_bytes=stdin_b, timeout=timeout)
+        got = batch.stdout.decode().split() if batch and batch.returncode == 0 else []
+        for idx, rel in enumerate(regular):
+            sha = got[idx] if idx < len(got) else ""
+            entries.append([rel, "reg", sha])
+    entries.sort()
+    raw = "\n".join("\t".join(item) for item in entries).encode("utf-8", "surrogateescape")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
+    """Lightweight, neutralized, symlink-safe worktree inspection (no `base_sha` required).
+
+    Returns `None` when `cwd` is not inside a git worktree; otherwise returns
+    `{repo, worktree, branch, head_sha, dirty_files, diff_stat_sha, error}`.
+    """
+    wt = _find_worktree_root(cwd) if cwd else None
+    if wt is None:
+        return None
+    if wt.is_symlink() or not wt.is_dir():
+        return {"repo": str(wt), "worktree": str(wt), "branch": None, "head_sha": None,
+                "dirty_files": [], "diff_stat_sha": None, "error": "git_symlink"}
+    git_err = validate_worktree_git(wt)
+    if git_err == "not_a_git_repo":
+        return None
+    repo_path = _repo_root_for_worktree(wt)
+    if git_err is not None:
+        return {"repo": repo_path, "worktree": str(wt), "branch": None, "head_sha": None,
+                "dirty_files": [], "diff_stat_sha": None, "error": git_err}
+    neutral = neutral_git_args()
+    git_env = neutral_git_env()
+    head = _run_git_bytes(wt, neutral, git_env, "rev-parse", "--verify", "HEAD", timeout=5)
+    if head is None or head.returncode != 0 or not head.stdout.strip():
+        return {"repo": repo_path, "worktree": str(wt), "branch": None, "head_sha": None,
+                "dirty_files": [], "diff_stat_sha": None, "error": "head_unreadable"}
+    head_sha = head.stdout.decode("utf-8", "replace").strip()
+    br = _run_git_bytes(wt, neutral, git_env, "symbolic-ref", "--short", "-q", "HEAD", timeout=5)
+    branch = br.stdout.decode("utf-8", "replace").strip() if br and br.returncode == 0 else None
+    branch = branch or None
+    dirty_files, dirty_err = _inspect_dirty_files(wt, head_sha, neutral, git_env, timeout=5)
+    if dirty_err is not None:
+        return {"repo": repo_path, "worktree": str(wt), "branch": branch, "head_sha": head_sha,
+                "dirty_files": [], "diff_stat_sha": None, "error": dirty_err}
+    diff_stat_sha = _dirty_digest(wt, dirty_files, neutral, git_env, timeout=5) if dirty_files else None
+    return {
+        "repo": repo_path,
+        "worktree": str(wt),
+        "branch": branch,
+        "head_sha": head_sha,
+        "dirty_files": dirty_files[:50],
+        "diff_stat_sha": diff_stat_sha,
+        "error": None,
+    }
 
 
 def verify_observed_handoff(worktree: str | Path | None, base_sha: str | None = None) -> dict[str, Any]:

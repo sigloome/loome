@@ -4,109 +4,116 @@
       "kind": "hook",
       "id": "session-rules",
       "event": "session_start",
-      "command": "f=\"{loome}/core/hooks/session_rules.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" --host {host}"
+      "command": "f=\"{loome}/core/hooks/session_rules.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" --host {host}"
     },
     {
       "kind": "hook",
       "id": "commit-gate",
       "event": "pre_tool_use",
       "matcher": "Bash",
-      "command": "f=\"{loome}/core/hooks/commit_gate.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/commit_gate.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\""
     },
     {
       "kind": "hook",
       "id": "rm-guard",
       "event": "pre_tool_use",
       "matcher": "Bash",
-      "command": "f=\"{loome}/core/hooks/rm_guard.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/rm_guard.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\""
     },
     {
       "kind": "hook",
       "id": "secret-guard",
       "event": "pre_tool_use",
       "matcher": "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash",
-      "command": "f=\"{loome}/core/hooks/secret_guard.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/secret_guard.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\""
     },
     {
       "kind": "hook",
       "id": "doc-size",
       "event": "post_tool_use",
       "matcher": "Write|Edit|MultiEdit",
-      "command": "f=\"{loome}/core/hooks/doc_size.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" hook"
+      "command": "f=\"{loome}/core/hooks/doc_size.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" hook"
     },
     {
       "kind": "hook",
       "id": "capture-prompt",
       "event": "user_prompt_submit",
-      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" prompt"
     },
     {
       "kind": "hook",
       "id": "capture-stop",
       "event": "stop",
-      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop"
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" stop"
     },
     {
       "kind": "hook",
       "id": "feedback-trigger",
       "event": "stop",
-      "command": "f=\"{loome}/core/hooks/feedback_trigger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/feedback_trigger.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\""
     },
     {
       "kind": "hook",
       "id": "records-sync",
       "event": "stop",
-      "command": "f=\"{loome}/core/hooks/records_sync_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\""
+      "command": "f=\"{loome}/core/hooks/records_sync_hook.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\""
     },
     {
       "kind": "hook",
       "id": "capture-ask",
       "event": "post_tool_use",
       "matcher": "AskUserQuestion",
-      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" ask"
+      "command": "f=\"{loome}/core/hooks/capture_ledger.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" ask"
     },
     {
       "kind": "hook",
       "id": "signal-post-tool",
       "event": "post_tool_use",
-      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" tool"
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" tool"
+    },
+    {
+      "kind": "hook",
+      "id": "stop-track-edit",
+      "event": "post_tool_use",
+      "matcher": "Write|Edit|MultiEdit",
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" edit"
     },
     {
       "kind": "hook",
       "id": "signal-tool-failure",
       "event": "post_tool_use_failure",
-      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" tool-failure"
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" tool-failure"
     },
     {
       "kind": "hook",
       "id": "signal-permission",
       "event": "permission_request",
-      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" permission"
+      "command": "f=\"{loome}/core/hooks/signal_hook.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" permission"
     },
     {
       "kind": "hook",
       "id": "stop-judge",
       "event": "stop",
-      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" stop"
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" stop"
     },
     {
       "kind": "hook",
       "id": "stop-judge-ask",
       "event": "pre_tool_use",
       "matcher": "AskUserQuestion|mcp__ccd_turn__wrap_up|SendMessage|mcp__ccd_session_mgmt__send_message",
-      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" ask"
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" ask"
     },
     {
       "kind": "hook",
       "id": "stop-bind",
       "event": "session_start",
-      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" bind"
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" bind"
     },
     {
       "kind": "hook",
       "id": "stop-bind-prompt",
       "event": "user_prompt_submit",
-      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; exec python3 \"$f\" prompt"
+      "command": "f=\"{loome}/core/hooks/stop_judge.py\"; [ -f \"$f\" ] || exit 0; LOOME_HOST={host} exec python3 \"$f\" prompt"
     }
   ]
 }
