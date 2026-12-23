@@ -896,21 +896,41 @@ class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
             "--title", "Bot duplicate via summary URL", "--requester", "carol", "--kind", "bug",
             "--summary", "See https://gitlab.example.com/demo-org/prd-docs/-/issues/235/.",
         )
-        # Incoming new item whose alias is cited by canon_linked's summary.
-        dup_alias = self.ok(
-            "intake", "add", "--source", "bot", "--ref", "bot-alias-dup",
-            "--title", "Original bot report", "--requester", "dave", "--kind", "feature",
+        # Incoming new item whose `ref` is a canonical tracker URL matching canon_linked's `links`.
+        dup_ref = self.ok(
+            "intake", "add", "--source", "bot", "--ref",
+            "https://gitlab.example.com/demo-org/prd-docs/-/issues/235#note_9",
+            "--title", "Ref URL duplicate", "--requester", "dave", "--kind", "feature",
+        )
+        # Active linked item citing a new item's alias in prose MUST NOT auto-dedup it!
+        prose_cited = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot-prose-only",
+            "--title", "Follow-up task", "--requester", "dave", "--kind", "feature",
         )
         db = data_mod.Data(self.env["LOOME_DATA_DB"])
         rec_linked = db.get(canon_linked["id"])
         db.update(
             rec_linked["id"],
-            {**rec_linked["data"], "summary": f"Tracks {dup_alias['alias']} in GitLab"},
+            {**rec_linked["data"], "summary": f"Related to {prose_cited['alias']}; not a duplicate of {prose_cited['alias']}"},
             expect_rev=rec_linked["rev"],
         )
 
-        # Two new items sharing a link: earlier received_at stays, later becomes duplicate.
-        url_shared = "https://gitlab.example.com/demo-org/prd-docs/-/issues/500"
+        # Two new items sharing a non-tracker doc/Figma/repo URL MUST NOT auto-dedup!
+        doc_url = "https://gitlab.example.com/demo-org/prd-docs/-/blob/main/followup-to-1.1.2-release.md"
+        figma_url = "https://www.figma.com/design/abc123/Mall-UI"
+        doc_a = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "doc-a",
+            "--title", "Doc task A", "--requester", "bob", "--received-at", "2026-12-01T09:00:00Z",
+            "--link", doc_url, "--link", figma_url,
+        )
+        doc_b = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "doc-b",
+            "--title", "Doc task B", "--requester", "carol", "--received-at", "2026-12-01T09:30:00Z",
+            "--summary", f"See {doc_url} and {figma_url}",
+        )
+
+        # Two new items sharing a canonical TAPD tracker URL: earlier received_at stays, later becomes duplicate.
+        url_shared = "https://www.tapd.cn/12345/bugtrace/bugs/view?bug_id=500"
         early_new = self.ok(
             "intake", "add", "--source", "bot", "--ref", "early-500",
             "--title", "Early 500", "--requester", "bob", "--received-at", "2026-12-01T10:00:00Z",
@@ -919,7 +939,7 @@ class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
         late_new = self.ok(
             "intake", "add", "--source", "bot", "--ref", "late-500",
             "--title", "Late 500", "--requester", "carol", "--received-at", "2026-12-01T11:00:00Z",
-            "--link", url_shared,
+            "--link", "https://www.tapd.cn/12345/bugtrace/bugs/view/500",
         )
         # New item matching ONLY declined item stays new.
         not_dup = self.ok(
@@ -942,8 +962,11 @@ class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
 
         self.assertEqual(self.ok("intake", "show", dup_url["alias"])["status"], "duplicate")
         self.assertEqual(self.ok("intake", "show", dup_url["alias"])["duplicate_of"], canon_linked["id"])
-        self.assertEqual(self.ok("intake", "show", dup_alias["alias"])["status"], "duplicate")
-        self.assertEqual(self.ok("intake", "show", dup_alias["alias"])["duplicate_of"], canon_linked["id"])
+        self.assertEqual(self.ok("intake", "show", dup_ref["alias"])["status"], "duplicate")
+        self.assertEqual(self.ok("intake", "show", dup_ref["alias"])["duplicate_of"], canon_linked["id"])
+        self.assertEqual(self.ok("intake", "show", prose_cited["alias"])["status"], "new")
+        self.assertEqual(self.ok("intake", "show", doc_a["alias"])["status"], "new")
+        self.assertEqual(self.ok("intake", "show", doc_b["alias"])["status"], "new")
         self.assertEqual(self.ok("intake", "show", early_new["alias"])["status"], "new")
         self.assertEqual(self.ok("intake", "show", late_new["alias"])["status"], "duplicate")
         self.assertEqual(self.ok("intake", "show", late_new["alias"])["duplicate_of"], early_new["id"])
@@ -952,17 +975,17 @@ class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
         # Linked item merged reports from duplicates and early dedup prevented prep runs on dup_*!
         canon_shown = self.ok("intake", "show", canon_linked["alias"])
         merged_ids = {m["intake"] for m in canon_shown["merged"]}
-        self.assertEqual(merged_ids, {dup_url["id"], dup_alias["id"]})
-        self.assertEqual({d["id"] for d in out["auto_deduped"]}, {dup_url["id"], dup_alias["id"], late_new["id"]})
+        self.assertEqual(merged_ids, {dup_url["id"], dup_ref["id"]})
+        self.assertEqual({d["id"] for d in out["auto_deduped"]}, {dup_url["id"], dup_ref["id"], late_new["id"]})
         launched_refs = {r["intake_ref"] for r in self.store().list_runs(kind="background")}
-        self.assertFalse(launched_refs & {dup_url["id"], dup_alias["id"], late_new["id"]})
+        self.assertFalse(launched_refs & {dup_url["id"], dup_ref["id"], late_new["id"]})
 
         # Non-blocking notice only (no blocking HITL questions).
         self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
         notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
         self.assertEqual(len(notices), 1)
         self.assertIn(dup_url["alias"], notices[0]["body"])
-        self.assertIn(dup_alias["alias"], notices[0]["body"])
+        self.assertIn(dup_ref["alias"], notices[0]["body"])
 
     def test_prep_finished_auto_dedups_high_confidence_only_and_leaves_medium_for_triage(self):
         self.set_ap_config(enabled=True, slots={"background": 4}, prep_max_concurrent=4)

@@ -24,7 +24,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qs, urlsplit, urlunsplit
 
 from data import Data, DataError, label, numbers
 import callbacks as callbacks_mod
@@ -1183,10 +1183,16 @@ def is_ready(item: dict, blockers: list[dict]) -> bool:
 
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；：！？）】》」』、]+")
 _CANONICAL_RANK = {"linked": 0, "accepted": 1, "needs_info": 2, "deferred": 2, "new": 3}
+_GITLAB_ENTITY_RE = re.compile(r"^/.+/-/((?:issues|work_items|merge_requests)/\d+)$")
+_GITHUB_ENTITY_RE = re.compile(r"^/([^/]+)/([^/]+)/(issues|pull)/(\d+)$")
+_TAPD_VIEW_RE = re.compile(r"^/(\d+)/(?:prong/(?:stories|tasks)|bugtrace/bugs)/view/(\d+)$")
+_TAPD_BUG_QS_RE = re.compile(r"^/(\d+)/bugtrace/bugs/view$")
+_SENTRY_ORG_ISSUE_RE = re.compile(r"^/organizations/[^/]+/issues/(\d+)$")
+_SENTRY_HOST_ISSUE_RE = re.compile(r"^(?:/[^/]+/[^/]+)?/issues/(\d+)$")
 
 
-def normalize_external_url(url: str) -> str | None:
-    """Normalize an external HTTP(S) URL for exact cross-reference duplicate matching."""
+def canonical_tracker_url(url: str) -> str | None:
+    """Normalize a single-entity issue/PR/MR/bug tracker URL; return None for generic/doc/repo URLs."""
     if not isinstance(url, str):
         return None
     raw = url.strip().rstrip(".,;:!?)'\"]}>")
@@ -1197,20 +1203,43 @@ def normalize_external_url(url: str) -> str | None:
     except ValueError:
         return None
     scheme = parts.scheme.lower()
-    if scheme not in ("http", "https") or not parts.netloc:
+    netloc = parts.netloc.lower()
+    if scheme not in ("http", "https") or not netloc:
         return None
     path = parts.path.rstrip("/")
-    return urlunsplit((scheme, parts.netloc.lower(), path, parts.query, parts.fragment))
+    if _GITLAB_ENTITY_RE.fullmatch(path):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    gh = _GITHUB_ENTITY_RE.fullmatch(path)
+    if gh and gh.group(2) != "-":
+        return urlunsplit((scheme, netloc, path, "", ""))
+    host = netloc.split(":", 1)[0]
+    if host == "tapd.cn" or host.endswith(".tapd.cn"):
+        if _TAPD_VIEW_RE.fullmatch(path):
+            return urlunsplit((scheme, netloc, path, "", ""))
+        m_bug = _TAPD_BUG_QS_RE.fullmatch(path)
+        qs = parse_qs(parts.query)
+        if m_bug:
+            bug_id = (qs.get("bug_id") or [None])[0]
+            if isinstance(bug_id, str) and bug_id.isdigit():
+                return urlunsplit((scheme, netloc, f"/{m_bug.group(1)}/bugtrace/bugs/view/{bug_id}", "", ""))
+        if path.endswith("/bug_detail") or "/bug_detail/" in path:
+            for key in ("bug_id", "id"):
+                val = (qs.get(key) or [None])[0]
+                if isinstance(val, str) and val.isdigit():
+                    return urlunsplit((scheme, netloc, path, f"{key}={val}", ""))
+    if _SENTRY_ORG_ISSUE_RE.fullmatch(path) or ("sentry" in host and _SENTRY_HOST_ISSUE_RE.fullmatch(path)):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    return None
 
 
 def extract_urls(text: str) -> list[str]:
-    """Extract normalized HTTP(S) URLs from free-text summary/body."""
+    """Extract canonical single-entity tracker URLs from free-text summary/body."""
     if not isinstance(text, str) or not text:
         return []
     found: list[str] = []
     seen: set[str] = set()
     for m in _URL_RE.finditer(text):
-        norm = normalize_external_url(m.group(0))
+        norm = canonical_tracker_url(m.group(0))
         if norm and norm not in seen:
             seen.add(norm)
             found.append(norm)
@@ -1231,11 +1260,9 @@ def find_structural_duplicate(
 ) -> dict | None:
     """Find a deterministic cross-ref duplicate target for a `new` work item.
 
-    Matches:
-      1. Normalized external link URL in `item.links` or `item.summary` matching another
-         open/active-linked work item's `links` (or URL `ref`).
-      2. Another active `linked`/`accepted` work item's `summary`/`links`/`title` explicitly
-         citing this item's `alias` or `number` (e.g. `IN-88d74d19`).
+    Matches ONLY exact canonical single-entity tracker URLs (GitLab issues/work_items/MRs,
+    GitHub issues/PRs, TAPD bugs/stories/tasks, Sentry issues) in `links`, `ref`, or `summary`
+    against another open/active-linked work item's `links` or `ref`.
     Always keeps the more-progressed canonical item (`linked` > `accepted` > earlier `received_at`).
     """
     if (item.get("status") != "new"
@@ -1245,20 +1272,13 @@ def find_structural_duplicate(
 
     item_key = _canonical_key(item)
     item_urls = {
-        u for raw in [*(item.get("links") or []), *extract_urls(item.get("summary") or "")]
-        if (u := normalize_external_url(raw))
+        u for raw in [*(item.get("links") or []), item.get("ref") or "", *extract_urls(item.get("summary") or "")]
+        if (u := canonical_tracker_url(raw))
     }
-    nums = item.get("_numbers") or {}
-    item_refs = [
-        r.strip() for r in (item.get("_alias"), nums.get("number"), nums.get("full_number"))
-        if isinstance(r, str) and r.strip()
-    ]
-    ref_patterns = [
-        (ref, re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(ref)}(?![A-Za-z0-9_-])", re.IGNORECASE))
-        for ref in item_refs
-    ]
+    if not item_urls:
+        return None
 
-    matches: list[tuple[tuple[int, float, str], dict, str, str]] = []
+    matches: list[tuple[tuple[int, float, str], dict, str]] = []
     for other in candidates:
         if other.get("_id") == item.get("_id"):
             continue
@@ -1273,37 +1293,21 @@ def find_structural_duplicate(
         if not (other_key < item_key):
             continue
 
-        if item_urls:
-            other_urls = {
-                u for raw in [*(other.get("links") or []), other.get("ref") or ""]
-                if (u := normalize_external_url(raw))
-            }
-            shared = sorted(item_urls & other_urls)
-            if shared:
-                matches.append((other_key, other, "url", shared[0]))
-                continue
-
-        if status in ("linked", "accepted") and ref_patterns:
-            haystack = "\n".join([
-                other.get("title") or "",
-                other.get("summary") or "",
-                *(other.get("links") or []),
-            ])
-            for ref, pat in ref_patterns:
-                if pat.search(haystack):
-                    matches.append((other_key, other, "alias_ref", ref))
-                    break
+        other_urls = {
+            u for raw in [*(other.get("links") or []), other.get("ref") or ""]
+            if (u := canonical_tracker_url(raw))
+        }
+        shared = sorted(item_urls & other_urls)
+        if shared:
+            matches.append((other_key, other, shared[0]))
 
     if not matches:
         return None
     matches.sort(key=lambda m: m[0])
-    _, target, match_type, matched = matches[0]
+    _, target, matched = matches[0]
     target_ref = label(ident(target))
-    if match_type == "url":
-        reason = f"exact link match ({matched}) with {target_ref}"
-    else:
-        reason = f"explicitly referenced ({matched}) by {target['status']} item {target_ref}"
-    return {"target": target, "match_type": match_type, "matched": matched, "reason": reason}
+    reason = f"exact link match ({matched}) with {target_ref}"
+    return {"target": target, "match_type": "url", "matched": matched, "reason": reason}
 
 
 def sort_key(item: dict):
@@ -2304,9 +2308,10 @@ class Intake:
             only_fixed_in = bool(fixed_in) and not any(
                 (a.title, a.kind, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, a.review)
             )
-            linked_metadata_only = item["status"] == "linked" and not any(
-                (a.title, a.kind, due, a.assignee, trigger, clear_trigger, a.review)
-            )
+            linked_metadata_only = item["status"] == "linked" and not any((
+                a.title is not None, a.kind is not None, due is not None, a.assignee is not None,
+                getattr(a, "trigger", None) is not None, bool(clear_trigger), bool(a.review),
+            ))
             # New information on a bug whose one repro attempt gave no reproduction allows one more attempt,
             # also when it was declined for that.
             retry = bool(a.review and (a.note or "").strip() and item.get("repro_attempt") and not item.get("repro")

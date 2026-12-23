@@ -2553,6 +2553,45 @@ def _deadline(seconds: int, what: str):
     return guard()
 
 
+def _linked_requirement_branches_for(conf, db_conn, rec: dict | None,
+                                     repo_names: list[str] | None = None) -> list[str]:
+    raw = ((conf.delivery.get("branches") or {}).get("requirements") or {})
+    req_map = raw if isinstance(raw, dict) else {}
+    if not req_map or not isinstance(rec, dict):
+        return []
+    out_edges = (rec.get("links") or {}).get("out") or []
+    req_keys: list[str] = []
+    for edge in out_edges:
+        if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on", "led_to"):
+            continue
+        try:
+            target = db_conn.get(edge["dst"])
+        except data_mod.DataError:
+            continue
+        if target.get("kind") != "iteration":
+            continue
+        td = target.get("data") or {}
+        for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
+            if isinstance(k, str) and k in req_map and k not in req_keys:
+                req_keys.append(k)
+    branches: list[str] = []
+    allowed_repos = set(repo_names) if repo_names else None
+    for rk in req_keys:
+        for pat in req_map.get(rk) or []:
+            if not isinstance(pat, str):
+                continue
+            head, sep, tail = pat.partition(":")
+            if sep:
+                if allowed_repos is not None and head not in allowed_repos:
+                    continue
+                branch = tail
+            else:
+                branch = head
+            if autopilot_mod.is_safe_branch_name(branch) and branch not in branches:
+                branches.append(branch)
+    return branches
+
+
 def autopilot_hooks(a) -> dict:
     """The tick's intake and repository hooks, built from the global flags in `a`."""
     glob = [x for flag, v in (("--config", a.config), ("--db", a.db)) if v for x in (flag, v)]
@@ -2570,41 +2609,8 @@ def autopilot_hooks(a) -> dict:
         return raw if isinstance(raw, dict) else {}
 
     def _linked_requirement_branches(rec: dict | None, repo_names: list[str] | None = None) -> list[str]:
-        req_map = _requirement_branches_map()
-        if not req_map or not isinstance(rec, dict):
-            return []
-        db_conn = project()["q"].data
-        out_edges = (rec.get("links") or {}).get("out") or []
-        req_keys: list[str] = []
-        for edge in out_edges:
-            if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on", "led_to"):
-                continue
-            try:
-                target = db_conn.get(edge["dst"])
-            except data_mod.DataError:
-                continue
-            if target.get("kind") != "iteration":
-                continue
-            td = target.get("data") or {}
-            for k in (target.get("alias"), target.get("number"), target.get("full_number"), *(td.get("legacy") or [])):
-                if isinstance(k, str) and k in req_map and k not in req_keys:
-                    req_keys.append(k)
-        branches: list[str] = []
-        allowed_repos = set(repo_names) if repo_names else None
-        for rk in req_keys:
-            for pat in req_map.get(rk) or []:
-                if not isinstance(pat, str):
-                    continue
-                head, sep, tail = pat.partition(":")
-                if sep:
-                    if allowed_repos is not None and head not in allowed_repos:
-                        continue
-                    branch = tail
-                else:
-                    branch = head
-                if autopilot_mod.is_safe_branch_name(branch) and branch not in branches:
-                    branches.append(branch)
-        return branches
+        p = project()
+        return _linked_requirement_branches_for(p["conf"], p["q"].data, rec, repo_names)
 
     def repo_branches(repo_name: str, item: dict | None = None) -> list[str]:
         """Active requirement branches for `repo_name` plus explicit branches mentioned on `item`."""
@@ -2756,8 +2762,7 @@ def autopilot_hooks(a) -> dict:
         return out
 
     def auto_dedup(item_id: str | None = None, *, target: str | None = None,
-                   attach_to: str | None = None, reason: str | None = None,
-                   mode: str = "structural") -> list[dict]:
+                   attach_to: str | None = None, reason: str | None = None) -> list[dict]:
         """Auto-close clear duplicate intake items via structural cross-ref or high-confidence prep."""
         p = project()
         try:
@@ -2890,11 +2895,16 @@ def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
         rules = intake.load_rules(conf.rules_path) if conf.rules_path else None
         q = intake.Intake(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery)
         item, _rev = q.load(row["intake_ref"])
+        rec = q.data.get(row["intake_ref"])
+        repos = list(item.get("repos") or [])
+        req_branches = _linked_requirement_branches_for(conf, q.data, rec, repos or None)
         return {
             **intake.ident(item),
             "status": item["status"],
-            "repos": list(item.get("repos") or []),
+            "summary": item.get("summary"),
+            "repos": repos,
             **({"branch": item["branch"]} if item.get("branch") else {}),
+            **({"requirement_branches": req_branches} if req_branches else {}),
             "answers": intake.owner_answers(item),
         }
     except Exception:  # noqa: BLE001 - retry still works without intake refresh when config/db is absent

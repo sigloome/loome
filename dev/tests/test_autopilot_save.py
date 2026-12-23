@@ -838,6 +838,53 @@ class NothingToDoAutoCleanTests(SaveBase):
         self.assertEqual(h6["choices"], [SAVE, KEEP])
         self.assertIn("1 uncommitted or untracked file(s)", h6["body"])
 
+    def test_multi_repo_stray_root_file_prevents_nothing_to_do_autoclean_and_retry_refresh(self):
+        import run_outcome
+        ra = self.make_repo("mr-a")
+        rb = self.make_repo("mr-b")
+        cwd = self.sr / "autopilot" / "worktrees" / "multi-ntd"
+        cwd.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for repo in (ra, rb):
+            clone = cwd / repo.name
+            subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)], check=True)
+            git("checkout", "-q", "-b", "autopilot/m-ntd", cwd=clone)
+            base = out("rev-parse", "HEAD", cwd=clone).strip()
+            entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
+                            "base": base, "branch": "autopilot/m-ntd"})
+        (cwd / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already done", "evidence": "commit xyz"}),
+            encoding="utf-8",
+        )
+        # Projected connector/loome files alone are allowed; stray user file must block cleanup/refresh.
+        (cwd / ".mcp.json").write_text("{}", encoding="utf-8")
+        (cwd / "stray-notes.md").write_text("keep me\n", encoding="utf-8")
+        self.mk("rm-ntd", "ready", intake_ref="im-ntd", worktree=str(cwd), branch="autopilot/m-ntd",
+                start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
+                            "autopilot": {"item": {"id": "im-ntd", "alias": "IN-M", "repos": ["mr-a", "mr-b"]},
+                                          "repos": entries}})
+        tick_out = self.tick()
+        self.assertTrue(cwd.exists())
+        self.assertNotIn("rm-ntd", tick_out["cleaned"])
+        self.assertEqual(self.row("rm-ntd")["status"], "manual")
+        h6, = self.open_items("H6")
+        self.assertIn("1 uncommitted or untracked file(s)", h6["body"])
+
+        # Retrying with updated repos must refuse while stray-notes.md is in the multi-repo workspace root.
+        with self.assertRaisesRegex(autopilot.AutopilotError, "unsaved work"):
+            autopilot.retry(self.sr, "rm-ntd", intake_item={"id": "im-ntd", "status": "linked", "repos": ["mr-a"]})
+
+        # Once stray file is removed, only projected `.mcp.json` + `.loome-result.json` remain -> clean!
+        (cwd / "stray-notes.md").unlink()
+        self.store().transition("rm-ntd", ["manual"], "ready", start_args={
+            **self.row("rm-ntd")["start_args"],
+            "autopilot": {**self.row("rm-ntd")["start_args"]["autopilot"], "processed": None},
+        })
+        tick_out2 = self.tick()
+        self.assertFalse(cwd.exists())
+        self.assertIn("rm-ntd", tick_out2["cleaned"])
+        self.assertEqual(self.row("rm-ntd")["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

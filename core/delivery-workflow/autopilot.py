@@ -2056,6 +2056,33 @@ def _save_work(row: dict, ap: dict, brought_back: bool | set[str] = False) -> di
     }
 
 
+_PROJECTED_WS_ENTRIES = frozenset({
+    run_outcome.RESULT_FILE, ".mcp.json", ".agents", ".codex", ".claude", ".metadata_never_index",
+})
+
+
+def _multi_repo_stray_count(row: dict, entries: list[dict]) -> int | None:
+    """Count unexpected files/dirs directly inside a multi-repo workspace root; None if unreadable."""
+    wt = row.get("worktree")
+    if not wt:
+        return None
+    wt_path = Path(wt)
+    if not wt_path.is_dir():
+        return None
+    try:
+        wt_res = wt_path.resolve()
+        if any(e.get("clone") and Path(e["clone"]).resolve() == wt_res for e in entries):
+            return 0
+        allowed = set(_PROJECTED_WS_ENTRIES)
+        for e in entries:
+            clone = e.get("clone")
+            if clone and Path(clone).parent.resolve() == wt_res:
+                allowed.add(Path(clone).name)
+        return sum(1 for p in wt_res.iterdir() if p.name not in allowed)
+    except OSError:
+        return None
+
+
 def _work_report(row: dict, ap: dict) -> dict | None:
     """What a folder holds that is not in the repository yet, for the H6 question; None if unreadable."""
     entries = _repo_entries(row, ap)
@@ -2078,6 +2105,10 @@ def _work_report(row: dict, ap: dict) -> dict | None:
             for name in snap["ignored"]:
                 if name != run_outcome.RESULT_FILE and name not in ignored:
                     ignored.append(name)
+        stray = _multi_repo_stray_count(row, entries)
+        if stray is None:
+            return None
+        total_files += stray
         return {"commits": total_commits, "files": total_files, "ignored": ignored[:5]}
     except Exception:  # noqa: BLE001 - a question is still opened; its body says the folder was not read
         return None
@@ -2504,7 +2535,6 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
             shutil.rmtree(path, ignore_errors=True)
             raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
         c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
-    ap.pop("reprepare", None)
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     if not prep["plain"]:
         for entry in entries:
@@ -2838,6 +2868,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             return "fetch_failed"
         if "item" in ap and exc.code in ("item_not_ready", "no_repo", "no_remote_branch", "clone_failed",
                                          "intake_start_failed", "fetch_failed"):
+            if ap.get("already_linked"):
+                _fail_row(c, row, exc.code)
+                return "manual"
             c.store.delete_run(row["run_id"], ("running",))
             c.out["skipped"].append({"item": ap["item"]["id"], "reason": exc.code})
             _prepare_failed(c, row, ap["item"]["id"], exc.code)
@@ -3513,7 +3546,7 @@ def _auto_dedup(sr: Path, items: _Items, out: dict,
         _dedup_notice(items, deduped)
 
 
-def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict) -> dict:
+def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_worktree: bool = True) -> dict:
     """Open a concise non-blocking notice when a clean `nothing_to_do` run is auto-cleaned."""
     ref = items.ref(row)
     parts = []
@@ -3521,9 +3554,13 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict) -> dict:
         parts.append(str(outcome["summary"]).strip())
     if outcome.get("evidence"):
         parts.append(f"Evidence: {str(outcome['evidence']).strip()}")
-    parts.append(
-        f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); "
+    tail = (
         "clean worktree was removed automatically."
+        if removed_worktree
+        else "no unsaved work remained."
+    )
+    parts.append(
+        f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); {tail}"
     )
     return items.open(
         hitl_type="triage_decision",
@@ -3579,14 +3616,11 @@ def _prep_finished(sr: Path, row: dict, status: str,
                                     target=target_ref,
                                     attach_to=digest.get("attach_to"),
                                     reason=digest.get("reason") or "High-confidence duplicate detected during prep",
-                                    mode="prep",
                                 ) or []
-                            else:
-                                deduped = intake_auto_dedup(item_id=item["id"], mode="structural") or []
-                            if deduped:
-                                out["auto_deduped"].extend(deduped)
-                                if items is not None:
-                                    _dedup_notice(items, deduped)
+                                if deduped:
+                                    out["auto_deduped"].extend(deduped)
+                                    if items is not None:
+                                        _dedup_notice(items, deduped)
                         except Exception as exc:  # noqa: BLE001 - auto-dedup failure never fails prep recording
                             out["warnings"].append(
                                 f"{row['run_id']}: auto-dedup for {ref} failed: {type(exc).__name__}: {exc}"
@@ -3988,9 +4022,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if code == "nothing_to_do" and ap.get("custody") not in ("releasing", "released"):
                         report = _work_report(row, ap)
                         if report is not None and report["commits"] == 0 and report["files"] == 0:
-                            removed = True
-                            if _inside(sr, row.get("worktree")):
-                                removed = _remove_clone(sr, row, ap, out, lambda: None)
+                            had_dir = bool(_inside(sr, row.get("worktree")) and Path(row["worktree"]).exists())
+                            removed = _remove_clone(sr, row, ap, out, lambda: None) if had_dir else True
                             if removed:
                                 if store.transition(row["run_id"], ["ready"], "done",
                                                     error_code="nothing_to_do", error_detail="nothing_to_do",
@@ -3998,7 +4031,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     ap["cleaned"] = True
                                     out["cleaned"].append(row["run_id"])
                                     final = "done"
-                                    opened.append(_nothing_to_do_notice(items, row, ap["outcome"])["id"])
+                                    opened.append(_nothing_to_do_notice(
+                                        items, row, ap["outcome"], removed_worktree=had_dir,
+                                    )["id"])
                                     code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
@@ -4844,15 +4879,21 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
                 old_item["branch"] = new_branch
             else:
                 old_item.pop("branch", None)
-            if intake_item.get("requirement_branches") is not None:
+            if "summary" in intake_item:
+                if intake_item.get("summary") is not None:
+                    old_item["summary"] = intake_item["summary"]
+                else:
+                    old_item.pop("summary", None)
+            if intake_item.get("requirement_branches"):
                 old_item["requirement_branches"] = list(intake_item["requirement_branches"])
+            else:
+                old_item.pop("requirement_branches", None)
             if intake_item.get("answers") is not None:
                 old_item["answers"] = intake_item["answers"]
             for key in ("cwd", "plain_directory", "directory_id", "session_id"):
                 sa.pop(key, None)
             for key in ("resume", "repo", "repos", "clone", "base", "cleaned"):
                 ap.pop(key, None)
-            ap["reprepare"] = True
             ap["already_linked"] = intake_item.get("status") == "linked"
             extra_fields = {"worktree": None, "branch": None, "session_id": None}
             refreshed = True

@@ -415,6 +415,40 @@ class RetryTests(Cli):
         self.assertEqual(new_row["start_args"]["autopilot"]["repo"], str(new_repo))
         self.assertTrue((Path(new_row["worktree"]) / "feat.txt").is_file())
 
+    def test_runctl_ac3_already_linked_prepare_failure_moves_to_manual_instead_of_deleting_run(self):
+        """[RUNCTL.AC3] if a refreshed `already_linked` run fails workspace prep, keep it as `manual` for retry."""
+        bad_repo = self.make_repo("r-no-remote", remote=False)
+        good_repo = self.make_repo("r-good", remote=True)
+        self.mk(
+            "r-linked-fail", "manual", intake_ref="in-2", error_code="no_commits",
+            start_args={
+                "autopilot": {
+                    "item": {"id": "in-2", "alias": "IN-2", "title": "Fix", "kind": "bug", "repos": ["other"]},
+                },
+            },
+        )
+        res = autopilot.retry(
+            self.sr, "r-linked-fail",
+            intake_item={"id": "in-2", "alias": "IN-2", "status": "linked", "repos": ["r-no-remote"]},
+        )
+        self.assertTrue(res["refreshed"])
+        repos = {"r-no-remote": bad_repo, "r-good": good_repo}
+        out = self.tick(intake_ready=lambda: [], resolve_repo=lambda name: repos.get(name))
+        row = self.row("r-linked-fail")
+        self.assertIsNotNone(row)
+        self.assertEqual((row["status"], row["error_code"]), ("manual", "no_remote_branch"))
+        self.assertIn({"run_id": "r-linked-fail", "code": "no_remote_branch"}, out["manual"])
+
+        # Owner corrects repo and retries again cleanly!
+        res2 = autopilot.retry(
+            self.sr, "r-linked-fail",
+            intake_item={"id": "in-2", "alias": "IN-2", "status": "linked", "repos": ["r-good"]},
+        )
+        self.assertTrue(res2["refreshed"])
+        self.tick(intake_ready=lambda: [], resolve_repo=lambda name: repos.get(name))
+        self.assertEqual(self.row("r-linked-fail")["status"], "running")
+        self.assertEqual(self.launched[-1][0][:2], ["run", "start"])
+
 
 class StopTests(Cli):
     """Start times are stubbed, so these checks do not depend on reading other processes."""
