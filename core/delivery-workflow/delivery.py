@@ -57,6 +57,7 @@ import acceptance  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import telemetry as telemetry_mod  # noqa: E402
+import telemetry_triage as telemetry_triage_mod  # noqa: E402
 import testing  # noqa: E402
 import workbench_server  # noqa: E402
 import worktree_bind as worktree_bind_mod  # noqa: E402
@@ -256,6 +257,12 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--include-work", action="store_true")
     s.add_argument("--confirm", action="store_true")
+
+    s = _wi_sub("triage-telemetry", help="auto-archive noise, cluster similar telemetry items, and promote loome clusters at low priority")
+    s.add_argument("--stale-days", type=int, help="archive idle telemetry older than N days (default: config or 30)")
+    s.add_argument("--priority", choices=work_items.PRIORITIES, help="promotion priority (default: config or P3)")
+    s.add_argument("--by", default="autopilot:telemetry")
+    s.add_argument("--dry-run", action="store_true")
 
     s = _wi_sub("callback-add", help="attach or replace a declarative callback on a work item's private feedback sidecar")
     s.add_argument("id")
@@ -2528,6 +2535,29 @@ def run(a):
         if do_sync and not a.dry_run and res.get("archived"):
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
+    if a.icmd == "triage-telemetry":
+        sr_tt = cfg.state_root()
+        tt_cfg = dict(telemetry_triage_mod.DEFAULT_CONFIG)
+        if sr_tt is not None:
+            try:
+                loaded_ap = autopilot_config.load(sr_tt)
+                tt_cfg = telemetry_triage_mod.effective_config(loaded_ap)
+            except autopilot_config.AutopilotConfigError as exc:
+                warnings.append(str(exc))
+        if a.stale_days is not None:
+            tt_cfg["stale_days"] = a.stale_days
+        if a.priority is not None:
+            tt_cfg["priority"] = a.priority
+        hitl_open_fn = None
+        if sr_tt is not None and not a.dry_run:
+            def hitl_open_fn(**kw):
+                return hitl_items.open_item(sr_tt, **kw)
+        res = telemetry_triage_mod.triage(
+            q, sr=sr_tt, config=tt_cfg, apply=not a.dry_run, by=a.by, hitl_open=hitl_open_fn,
+        )
+        if do_sync and not a.dry_run and (res.get("archived") or res.get("promoted")):
+            warnings.extend(work_item_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "callback-add":
         res = q.add_callback(a.id, a.callback, by=a.by)
         if do_sync:
@@ -3073,6 +3103,26 @@ def autopilot_hooks(a) -> dict:
                 pass
         return res
 
+    def triage_telemetry(*, sr: Path | None = None, config: dict | None = None,
+                         now_dt: dt.datetime | None = None, hitl_open=None) -> dict:
+        p = project()
+        try:
+            with _deadline(60, "work-item sync"):
+                work_item_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
+        with _deadline(90, "work-item triage-telemetry"):
+            res = telemetry_triage_mod.triage(
+                p["q"], sr=sr, config=config, apply=True, now_dt=now_dt, hitl_open=hitl_open,
+            )
+        if res.get("archived") or res.get("promoted"):
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
     def record_prep(item_id: str, data: dict) -> dict:
         with _deadline(60, "work-item prep-record"):
             res = project()["q"].prep_record(SimpleNamespace(id=item_id, data=data, by="autopilot:prep"))
@@ -3207,7 +3257,7 @@ def autopilot_hooks(a) -> dict:
             "project_root": project_root, "available_repos": available_repos, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
-            "intake_auto_dedup": auto_dedup, "intake_label": label,
+            "intake_auto_dedup": auto_dedup, "intake_telemetry_triage": triage_telemetry, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db, no_sync=True), "intake_collect": collect_intake,
             "intake_archive_stale": archive_stale_items, "intake_split": split_work_item}

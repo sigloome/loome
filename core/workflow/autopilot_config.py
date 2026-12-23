@@ -65,6 +65,17 @@ DEFAULTS: dict[str, Any] = {
         "stale_days": 21,
         "artifact_strip_days": 7,
     },
+    "telemetry_triage": {
+        "enabled": True,
+        "interval_s": 3600,
+        "priority": "P3",
+        "stale_days": 30,
+        "disabled_hosts": [],
+        "auto_promote_repos": ["loome"],
+        "proposal_kinds": ["permission_denial", "permission_prompt", "policy_boundary"],
+        "min_cluster_items": 1,
+        "max_active_clusters": 1,
+    },
 }
 
 
@@ -80,7 +91,7 @@ _SECTION_TYPES = {
     "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "auto_continue": dict,
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
-    "intake_collect_enabled": bool, "worktree_gc": dict,
+    "intake_collect_enabled": bool, "worktree_gc": dict, "telemetry_triage": dict,
 }
 
 
@@ -248,4 +259,32 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'auto_continue.max_attempts' must be a non-negative integer"
                 )
+    if "telemetry_triage" in data:
+        tt = data["telemetry_triage"]
+        if "enabled" in tt and not isinstance(tt["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'telemetry_triage.enabled' must be bool")
+        if "interval_s" in tt:
+            iv = tt["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'telemetry_triage.interval_s' must be a finite non-negative number"
+                )
+        if "priority" in tt and tt["priority"] not in ("P0", "P1", "P2", "P3"):
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'telemetry_triage.priority' must be one of P0, P1, P2, P3"
+            )
+        for int_key, min_val in (("stale_days", 1), ("min_cluster_items", 1), ("max_active_clusters", 0)):
+            if int_key in tt:
+                val = tt[int_key]
+                if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                    raise AutopilotConfigError(
+                        f"autopilot config {path}: 'telemetry_triage.{int_key}' must be an integer >= {min_val}"
+                    )
+        for list_key in ("disabled_hosts", "auto_promote_repos", "proposal_kinds"):
+            if list_key in tt:
+                lst = tt[list_key]
+                if not isinstance(lst, list) or not all(isinstance(x, str) and x.strip() for x in lst):
+                    raise AutopilotConfigError(
+                        f"autopilot config {path}: 'telemetry_triage.{list_key}' must be a list of non-empty strings"
+                    )
     return _merge(DEFAULTS, data)

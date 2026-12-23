@@ -68,6 +68,7 @@ import branch_sync  # noqa: E402
 import env_health  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
+import telemetry_triage  # noqa: E402
 import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
 from core.handoff import hitl  # noqa: E402
@@ -6904,6 +6905,28 @@ def _worktree_gc_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any
     out["worktree_gc"] = summary
 
 
+def _telemetry_triage_phase(
+    sr: Path, cfg: dict, items: _Items, now: dt.datetime, out: dict,
+    intake_telemetry_triage: Callable[..., dict | None] | None,
+) -> None:
+    if intake_telemetry_triage is None:
+        return
+    enabled, interval_s = _periodic_cfg(cfg, "telemetry_triage", telemetry_triage.DEFAULT_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "telemetry_triage", interval_s, now):
+        return
+    res = intake_telemetry_triage(sr=sr, config=cfg, now_dt=now, hitl_open=items.open)
+    if not isinstance(res, dict):
+        return
+    summary = {
+        "priority": res.get("priority"),
+        "counts": res.get("counts"),
+        "promoted": [p.get("cluster_ref") for p in (res.get("promoted") or []) if isinstance(p, dict)],
+        "proposals": [p.get("cluster_key") for p in (res.get("proposals") or []) if isinstance(p, dict)],
+    }
+    _record_periodic(sr, "telemetry_triage", now, summary)
+    out["telemetry_triage"] = summary
+
+
 def _escalate_tick_error(sr: Path, phase: str, exc: Exception, *, out: dict | None = None,
                          now: dt.datetime | None = None) -> None:
     """SQLite-independent direct JSONL HITL escalation when the tick itself (e.g. RunStore) fails."""
@@ -7952,7 +7975,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_auto_dedup: Callable[..., Any] | None = None,
          intake_archive_stale: Callable[..., dict | None] | None = None,
          intake_split: Callable[[str, list[dict]], list[dict]] | None = None,
-         available_repos: Callable[[], list[dict]] | None = None) -> dict:
+         available_repos: Callable[[], list[dict]] | None = None,
+         intake_telemetry_triage: Callable[..., dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -7969,7 +7993,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
                      intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup,
-                     intake_archive_stale, intake_split, available_repos)
+                     intake_archive_stale, intake_split, available_repos,
+                     intake_telemetry_triage)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -8380,7 +8405,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_collect=None, project_root=None,
           intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
           intake_auto_dedup=None, intake_archive_stale=None, intake_split=None,
-          available_repos=None) -> dict:
+          available_repos=None, intake_telemetry_triage=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -8388,7 +8413,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
-        "worktree_gc": None, "active_maintenance": None, "starvation": None,
+        "worktree_gc": None, "active_maintenance": None, "starvation": None, "telemetry_triage": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -8438,6 +8463,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
             _phase(out, sr, "auto_dedup", _auto_dedup, sr, items, out, intake_auto_dedup)
+            _phase(out, sr, "telemetry_triage", _telemetry_triage_phase, sr, cfg, items, now, out, intake_telemetry_triage)
             _phase(out, sr, "archive_stale_suggestions", _archive_stale_suggestions, cfg, now, out, intake_archive_stale)
         adm_enabled = bool((cfg.get("admission") or {}).get("enabled", True))
         decision = _phase(out, sr, "admission", lambda: admission.check(
