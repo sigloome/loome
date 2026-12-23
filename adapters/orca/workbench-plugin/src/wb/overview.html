@@ -1002,10 +1002,19 @@
     const ov = snap && snap.overview;
     if (!ov || typeof ov !== 'object') {
       const card = el('div', 'lin-card');
+      const empty = el('div', 'ov-empty');
       const msg = snap && snap.errors && snap.errors.overview
         ? '大盘指标读取失败：' + snap.errors.overview
-        : '暂无大盘快照数据，请点击右上角刷新状态。';
-      card.append(el('div', 'ov-empty', msg));
+        : '暂无大盘快照数据';
+      empty.append(document.createTextNode(msg));
+      const refreshBtn = el('button', 'pill-filter', '立即刷新');
+      refreshBtn.type = 'button';
+      refreshBtn.style.marginLeft = '8px';
+      refreshBtn.addEventListener('click', () => {
+        if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed(false);
+      });
+      empty.append(refreshBtn);
+      card.append(empty);
       mount.append(card);
       return;
     }

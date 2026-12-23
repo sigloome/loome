@@ -357,6 +357,23 @@ console.log('OK');
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("OK", proc.stdout)
 
+    def test_it_f975455f_workbench_nav_removes_updated_at(self):
+        """IT-f975455f: nav.js removes 更新于 freshness indicator, nav.css hides [hidden], and overview.html uses an in-card refresh button."""
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        nav_css = (wb_dir / "nav.css").read_text(encoding="utf-8")
+        overview_html = (wb_dir / "overview.html").read_text(encoding="utf-8")
+
+        self.assertNotIn("更新于", nav_js)
+        self.assertNotRegex(nav_js, r"setInterval\s*\(\s*tick\s*,\s*1000\s*\)")
+        self.assertIn("upd.hidden = true;", nav_js)
+        self.assertIn("updateErrorState", nav_js)
+
+        self.assertRegex(nav_css, r"\.wbnav\s+\.wbn-upd\[hidden\]\s*\{\s*display:\s*none\b")
+
+        self.assertNotIn("点击右上角刷新", overview_html)
+        self.assertIn("WBData.changed(false)", overview_html)
+
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):
     def setUp(self):

@@ -95,7 +95,7 @@
     syncNavHeight();
   }
 
-  let err = null;
+  let err = null, retrying = false;
   function countQuestions(d) {
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
@@ -122,7 +122,7 @@
     } catch (e) {
       if (version === revision) err = '状态未更新，保留上次结果。点击重试';
     } finally {
-      if (version === revision) { pending = null; updateErrorState(); }
+      if (version === revision) { pending = null; retrying = false; updateErrorState(); }
     }
   }
   function poll() {
@@ -131,6 +131,7 @@
   }
   function changed(broadcast = true) {
     if (broadcast) channel?.postMessage('changed');
+    retrying = Boolean(err);
     err = null;
     updateErrorState();
     pending = fetchSnapshot(++revision);
@@ -152,9 +153,10 @@
   upd.onclick = () => changed(false);
   upd.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.stopPropagation(); changed(false); } };
   function updateErrorState() {
-    upd.hidden = !err;
-    dot.className = err ? 'wbn-dot err' : 'wbn-dot';
-    updT.textContent = err || '';
+    const msg = err || (retrying ? '正在重试…' : '');
+    upd.hidden = !msg;
+    dot.className = 'wbn-dot';
+    updT.textContent = msg;
   }
   // g then o / d / i / s / r switches view (ignored while typing).
   let gAt = 0;

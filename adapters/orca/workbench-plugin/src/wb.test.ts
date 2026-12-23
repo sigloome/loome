@@ -252,7 +252,7 @@ test('inbox.html uses flex-column viewport layout so hidden .top header never le
   assert.match(fillRule, /min-height:\s*0\b/i)
 })
 
-test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fetch error occurs', async () => {
+test('IT-f975455f: nav.js removes 更新于 freshness display and hides .wbn-upd unless a fetch error occurs', async () => {
   const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
   const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
 
@@ -281,6 +281,7 @@ test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fet
     replaceChildren: (...nodes: MockEl[]) => void
     getBoundingClientRect: () => { height: number }
     onclick?: () => unknown
+    onkeydown?: (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => unknown
   }
 
   const makeEl = (tag: string): MockEl => {
@@ -342,8 +343,20 @@ test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fet
     return null
   }
 
+  const okResponse = () => ({
+    ok: true,
+    json: async () => ({
+      generated_at: new Date().toISOString(),
+      questions: [],
+      sessions: [],
+      errors: {},
+      loome: { enabled: true, admission: { admit: true } }
+    })
+  })
+
   let navBar: MockEl | null = null
-  let shouldFail = false
+  let fetchImpl: () => Promise<unknown> = async () => okResponse()
+  let deferredResolve: ((val: unknown) => void) | null = null
   const intervals: Array<number> = []
   const mockWindow: Record<string, unknown> = {
     addEventListener() {}
@@ -365,19 +378,7 @@ test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fet
       addEventListener() {}
     },
     location: { pathname: '/decide.html', search: '', href: '' },
-    fetch: async () => {
-      if (shouldFail) throw new Error('network down')
-      return {
-        ok: true,
-        json: async () => ({
-          generated_at: new Date().toISOString(),
-          questions: [],
-          sessions: [],
-          errors: {},
-          loome: { enabled: true, admission: { admit: true } }
-        })
-      }
-    },
+    fetch: () => fetchImpl(),
     setInterval: (_fn: unknown, ms: number) => {
       intervals.push(ms)
       return intervals.length
@@ -387,6 +388,12 @@ test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fet
   }
   sandbox.globalThis = sandbox
 
+  // Hold initial poll() in flight so we can assert initial hidden/empty state before completion.
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
+
   vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' })
   assert.ok(navBar, 'nav.js must prepend the nav bar')
   const bar = navBar as MockEl
@@ -395,25 +402,92 @@ test('nav.js removes 更新于 freshness display and hides .wbn-upd unless a fet
   assert.ok(upd && dot, 'nav.js must create .wbn-upd and .wbn-dot')
   assert.deepEqual(intervals, [15000], 'nav.js should only schedule the 15s poll interval')
 
-  const wbData = mockWindow.WBData as { poll: () => Promise<unknown> }
+  const wbData = mockWindow.WBData as { poll: () => Promise<unknown>; changed: (broadcast?: boolean) => Promise<unknown> }
 
-  // 1. Normal fetch succeeds -> .wbn-upd remains hidden and has no freshness text
+  // 0. Initial state before first poll() completes -> hidden and empty
+  assert.equal(upd.hidden, true, '.wbn-upd must be hidden before initial poll completes')
+  assert.equal(upd.textContent, '')
+
+  // 1. Initial poll succeeds -> .wbn-upd remains hidden and has no freshness text
+  assert.ok(deferredResolve)
+  deferredResolve(okResponse())
+  deferredResolve = null
   await wbData.poll()
   assert.equal(upd.hidden, true, '.wbn-upd must be hidden when fetch succeeds')
   assert.equal(upd.textContent, '')
   assert.equal(bar.textContent.includes('更新于'), false)
 
-  // 2. Fetch fails -> .wbn-upd becomes visible with error dot and retry prompt
-  shouldFail = true
+  // Normal changed() without prior error keeps .wbn-upd hidden
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
+  const normalChangedP = wbData.changed(false)
+  assert.equal(upd.hidden, true, '.wbn-upd must stay hidden during normal changed()')
+  assert.equal(upd.textContent, '')
+  assert.ok(deferredResolve)
+  deferredResolve(okResponse())
+  deferredResolve = null
+  await normalChangedP
+
+  // 2a. Fetch fails with !r.ok -> .wbn-upd becomes visible with retry prompt
+  fetchImpl = async () => ({ ok: false, json: async () => ({}) })
   await wbData.poll()
-  assert.equal(upd.hidden, false, '.wbn-upd must be visible on fetch failure')
-  assert.equal(dot.classList.contains('err'), true, '.wbn-dot must have err class on fetch failure')
+  assert.equal(upd.hidden, false, '.wbn-upd must be visible on !r.ok response')
   assert.match(upd.textContent, /重试/)
 
-  // 3. Clicking .wbn-upd retries and hides it again on recovery
-  shouldFail = false
+  // 2b. Fetch fails with d.errors.loome -> .wbn-upd becomes visible with retry prompt
+  fetchImpl = async () => okResponse()
+  await wbData.poll()
+  assert.equal(upd.hidden, true)
+  fetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ errors: { loome: 'timeout' } })
+  })
+  await wbData.poll()
+  assert.equal(upd.hidden, false, '.wbn-upd must be visible on d.errors.loome')
+  assert.match(upd.textContent, /重试/)
+
+  // 3. Clicking .wbn-upd shows '正在重试…' while in flight, then hides on recovery
+  fetchImpl = () =>
+    new Promise((resolve) => {
+      deferredResolve = resolve
+    })
   assert.equal(typeof upd.onclick, 'function', '.wbn-upd must remain clickable for retry')
-  await (upd.onclick as () => Promise<unknown>)()
+  const retryP = (upd.onclick as () => Promise<unknown>)()
+  assert.equal(upd.hidden, false, '.wbn-upd must remain visible during retry')
+  assert.equal(upd.textContent, '正在重试…')
+  assert.ok(deferredResolve)
+  deferredResolve(okResponse())
+  deferredResolve = null
+  await retryP
   assert.equal(upd.hidden, true, '.wbn-upd must hide again once retry succeeds')
   assert.equal(upd.textContent, '')
+
+  // 4. Keyboard Enter and Space trigger retry on .wbn-upd after a fetch error
+  assert.equal(typeof upd.onkeydown, 'function', '.wbn-upd must support keyboard retry')
+  for (const key of ['Enter', ' ']) {
+    fetchImpl = async () => {
+      throw new Error('network down')
+    }
+    await wbData.poll()
+    assert.equal(upd.hidden, false)
+
+    fetchImpl = async () => okResponse()
+    let prevented = false
+    let stopped = false
+    ;(upd.onkeydown as (e: { key: string; preventDefault: () => void; stopPropagation: () => void }) => unknown)({
+      key,
+      preventDefault: () => {
+        prevented = true
+      },
+      stopPropagation: () => {
+        stopped = true
+      }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.equal(prevented, true, `${key} retry must call preventDefault()`)
+    assert.equal(stopped, true, `${key} retry must call stopPropagation()`)
+    assert.equal(upd.hidden, true, `${key} retry must hide .wbn-upd once recovered`)
+  }
 })
