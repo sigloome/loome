@@ -1449,7 +1449,7 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str, *,
 
 
 def _rmtree_force(path: Path) -> None:
-    """Remove `path` recursively, adding owner permissions on unwritable dirs/files before retrying."""
+    """Remove `path` recursively, adding owner permissions on unwritable dirs before retrying."""
     if not path.exists() and not path.is_symlink():
         return
     if path.is_symlink() or not path.is_dir():
@@ -1465,8 +1465,8 @@ def _rmtree_force(path: Path) -> None:
                     os.chmod(parent, stat.S_IMODE(pst.st_mode) | stat.S_IRWXU)
             if not os.path.islink(target):
                 st = os.lstat(target)
-                add = stat.S_IRWXU if stat.S_ISDIR(st.st_mode) else (stat.S_IWUSR | stat.S_IRUSR)
-                os.chmod(target, stat.S_IMODE(st.st_mode) | add)
+                if stat.S_ISDIR(st.st_mode):
+                    os.chmod(target, stat.S_IMODE(st.st_mode) | stat.S_IRWXU)
         except OSError:
             pass
         if func in (os.unlink, os.remove, os.rmdir):
@@ -1481,6 +1481,8 @@ def _rmtree_force(path: Path) -> None:
                 raise
         if not path.exists() and not path.is_symlink():
             return
+    if path.exists() or path.is_symlink():
+        raise OSError(f"failed to remove {path}")
 
 
 def _raise_walk_error(exc: OSError) -> None:
@@ -2690,9 +2692,15 @@ def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
     prep_meta = ap.get("prep")
     if isinstance(item_meta, dict):
         meta = item_meta
-        kind = meta.get("kind")
-        ktt = (c.sched_cfg.get("kind_task_type") or {})
-        task_type = sa.get("task_type") or (ktt[kind] if kind in ktt else "implement")
+        ktt = c.sched_cfg.get("kind_task_type") or {}
+        item_kind = meta.get("kind")
+        sa_kind = sa.get("kind")
+        if item_kind in ktt:
+            task_type = ktt[item_kind]
+        elif sa_kind in ktt:
+            task_type = ktt[sa_kind]
+        else:
+            task_type = sa.get("task_type") or "implement"
     elif isinstance(repro_meta, dict):
         meta = repro_meta
         task_type = sa.get("task_type") or "repro"

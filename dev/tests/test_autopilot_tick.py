@@ -12,6 +12,8 @@ import hashlib
 import json
 import os
 import plistlib
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -2752,6 +2754,151 @@ class CowCloneAndQuotaPrecheckTests(Base):
         self.assertTrue(objs)
         self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
 
+    def test_rmtree_force_preserves_hardlinked_source_object_mode(self):
+        """[IT-50598696] cleaning a 0555 subdir with 0444 hardlinked objects keeps source object mode 0444."""
+        repo = self.make_repo("cow-hardlink-mode")
+        git("gc", "--quiet", cwd=repo)
+        src_objs = [p for p in (repo / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(src_objs)
+        src_obj = src_objs[0]
+        os.chmod(src_obj, 0o444)
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+        clone = self.tmp / "clone-hardlink-mode"
+        real_run = subprocess.run
+        hardlinked_verified = False
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal hardlinked_verified
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                rel = src_obj.relative_to(repo / ".git" / "objects")
+                cloned_obj = objects_dir / rel
+                st_clone = os.lstat(cloned_obj)
+                st_src = os.lstat(src_obj)
+                self.assertEqual(st_clone.st_ino, st_src.st_ino)
+                self.assertGreaterEqual(st_clone.st_nlink, 2)
+                self.assertEqual(stat.S_IMODE(st_clone.st_mode), 0o444)
+                os.chmod(cloned_obj.parent, 0o555)
+                hardlinked_verified = True
+                return subprocess.CompletedProcess(cmd, 1, "", "cp failed")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            ok = autopilot._cow_clone_dir(repo, clone)
+
+        self.assertFalse(ok)
+        self.assertTrue(hardlinked_verified)
+        self.assertFalse(clone.exists())
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+    def test_rmtree_force_and_cow_clone_dir_fail_closed_on_unremovable_dir(self):
+        """[IT-50598696] unremovable directory raises OSError from _rmtree_force and returns False from _cow_clone_dir."""
+        d = self.tmp / "unremovable-dir"
+        (d / "sub").mkdir(parents=True)
+        (d / "sub" / "file").write_text("x", encoding="utf-8")
+
+        with mock.patch.object(autopilot.shutil, "rmtree", return_value=None):
+            with self.assertRaises(OSError):
+                autopilot._rmtree_force(d)
+        self.assertTrue(d.exists())
+
+        repo = self.make_repo("cow-unremovable-old")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-unremovable-old"
+        real_rmtree = shutil.rmtree
+
+        def sticky_old_rmtree(p, *args, **kwargs):
+            if Path(p).name.startswith("objects.old."):
+                return None
+            return real_rmtree(p, *args, **kwargs)
+
+        with mock.patch.object(autopilot.shutil, "rmtree", side_effect=sticky_old_rmtree):
+            ok = autopilot._cow_clone_dir(repo, clone)
+        self.assertFalse(ok)
+        self.assertFalse(clone.exists())
+
+    def test_cow_clone_dir_fails_closed_when_cp_c_leaves_hardlink_and_falls_back(self):
+        """[IT-50598696] mocked /bin/cp -c returning 0 with st_nlink > 1 fails closed and falls back to --no-hardlinks."""
+        repo = self.make_repo("cow-st-nlink")
+        git("gc", "--quiet", cwd=repo)
+        clone_direct = self.tmp / "clone-direct-nlink"
+        clone_run = self.tmp / "clone-run-nlink"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_cp_leaving_hardlink(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                tmp_objects = Path(cmd[6])
+                shutil.copytree(objects_dir, tmp_objects)
+                src_files = [p for p in objects_dir.rglob("*") if p.is_file()]
+                self.assertTrue(src_files)
+                os.link(src_files[0], tmp_objects / "leaked-hardlink")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_cp_leaving_hardlink):
+            self.assertFalse(autopilot._cow_clone_dir(repo, clone_direct))
+            self.assertFalse(clone_direct.exists())
+            autopilot._clone_run_dir(repo, clone_run, "autopilot/nlink-fallback")
+
+        self.assertTrue(any(c[:5] == ["/bin/cp", "-c", "-R", "-p", "--"] for c in seen_cmds))
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone_run / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_quota_precheck_task_type_precedence(self):
+        """[IT-50598696] _precheck_quota_eligible resolves item kind before sa.task_type, matching _prepare_item_row."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 1})
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "pb": {"host": "codex", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["pa"], "chore": ["pb"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "pb", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+
+        out = {"skipped": []}
+        ctx = autopilot._Ctx(self.sr, None, {}, None, {}, None, None, None, None, sched, t0, out)
+        # item_meta.kind="chore" -> "chore" (pb is healthy), even if sa has stale task_type="implement".
+        sa_item_wins = {"task_type": "implement"}
+        ap_item_wins = {"item": {"id": "it-prec-1", "kind": "chore"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_item_wins, ap_item_wins))
+        # item_meta.kind unmapped -> sa.kind="chore" in ktt wins over sa.task_type="implement".
+        sa_kind_wins = {"kind": "chore", "task_type": "implement"}
+        ap_sa_kind = {"item": {"id": "it-prec-2", "kind": "unknown"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_kind_wins, ap_sa_kind))
+        # Neither kind in ktt -> falls back to sa.task_type="implement" (pa exhausted -> False).
+        sa_tt = {"task_type": "implement"}
+        ap_tt = {"item": {"id": "it-prec-3", "kind": "unknown"}}
+        self.assertFalse(autopilot._precheck_quota_eligible(ctx, sa_tt, ap_tt))
+        self.assertEqual(out["skipped"], [{"item": "it-prec-3", "reason": "no_eligible_pool"}])
+
     def test_cow_clone_dir_unreadable_subdir_fails_closed_and_falls_back(self):
         """[IT-50598696] os.walk onerror re-raises OSError on unreadable subdirs so hardlinks never leak."""
         repo = self.make_repo("cow-walk-err")
@@ -2777,6 +2924,151 @@ class CowCloneAndQuotaPrecheckTests(Base):
         objs = [p for p in (clone / ".git" / "objects").rglob("*") if p.is_file()]
         self.assertTrue(objs)
         self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_rmtree_force_preserves_hardlinked_source_object_mode(self):
+        """[IT-50598696] cleaning a 0555 subdir with 0444 hardlinked objects keeps source object mode 0444."""
+        repo = self.make_repo("cow-hardlink-mode")
+        git("gc", "--quiet", cwd=repo)
+        src_objs = [p for p in (repo / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(src_objs)
+        src_obj = src_objs[0]
+        os.chmod(src_obj, 0o444)
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+        clone = self.tmp / "clone-hardlink-mode"
+        real_run = subprocess.run
+        hardlinked_verified = False
+
+        def fake_run(cmd, *args, **kwargs):
+            nonlocal hardlinked_verified
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                rel = src_obj.relative_to(repo / ".git" / "objects")
+                cloned_obj = objects_dir / rel
+                st_clone = os.lstat(cloned_obj)
+                st_src = os.lstat(src_obj)
+                self.assertEqual(st_clone.st_ino, st_src.st_ino)
+                self.assertGreaterEqual(st_clone.st_nlink, 2)
+                self.assertEqual(stat.S_IMODE(st_clone.st_mode), 0o444)
+                os.chmod(cloned_obj.parent, 0o555)
+                hardlinked_verified = True
+                return subprocess.CompletedProcess(cmd, 1, "", "cp failed")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_run):
+            ok = autopilot._cow_clone_dir(repo, clone)
+
+        self.assertFalse(ok)
+        self.assertTrue(hardlinked_verified)
+        self.assertFalse(clone.exists())
+        self.assertEqual(stat.S_IMODE(os.lstat(src_obj).st_mode), 0o444)
+
+    def test_rmtree_force_and_cow_clone_dir_fail_closed_on_unremovable_dir(self):
+        """[IT-50598696] unremovable directory raises OSError from _rmtree_force and returns False from _cow_clone_dir."""
+        d = self.tmp / "unremovable-dir"
+        (d / "sub").mkdir(parents=True)
+        (d / "sub" / "file").write_text("x", encoding="utf-8")
+
+        with mock.patch.object(autopilot.shutil, "rmtree", return_value=None):
+            with self.assertRaises(OSError):
+                autopilot._rmtree_force(d)
+        self.assertTrue(d.exists())
+
+        repo = self.make_repo("cow-unremovable-old")
+        git("gc", "--quiet", cwd=repo)
+        clone = self.tmp / "clone-unremovable-old"
+        real_rmtree = shutil.rmtree
+
+        def sticky_old_rmtree(p, *args, **kwargs):
+            if Path(p).name.startswith("objects.old."):
+                return None
+            return real_rmtree(p, *args, **kwargs)
+
+        with mock.patch.object(autopilot.shutil, "rmtree", side_effect=sticky_old_rmtree):
+            ok = autopilot._cow_clone_dir(repo, clone)
+        self.assertFalse(ok)
+        self.assertFalse(clone.exists())
+
+    def test_cow_clone_dir_fails_closed_when_cp_c_leaves_hardlink_and_falls_back(self):
+        """[IT-50598696] mocked /bin/cp -c returning 0 with st_nlink > 1 fails closed and falls back to --no-hardlinks."""
+        repo = self.make_repo("cow-st-nlink")
+        git("gc", "--quiet", cwd=repo)
+        clone_direct = self.tmp / "clone-direct-nlink"
+        clone_run = self.tmp / "clone-run-nlink"
+        real_run = subprocess.run
+        seen_cmds: list[list[str]] = []
+
+        def fake_cp_leaving_hardlink(cmd, *args, **kwargs):
+            seen_cmds.append(list(cmd))
+            if cmd[:5] == ["/bin/cp", "-c", "-R", "-p", "--"]:
+                objects_dir = Path(cmd[5])
+                tmp_objects = Path(cmd[6])
+                shutil.copytree(objects_dir, tmp_objects)
+                src_files = [p for p in objects_dir.rglob("*") if p.is_file()]
+                self.assertTrue(src_files)
+                os.link(src_files[0], tmp_objects / "leaked-hardlink")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                mock.patch.object(autopilot.subprocess, "run", side_effect=fake_cp_leaving_hardlink):
+            self.assertFalse(autopilot._cow_clone_dir(repo, clone_direct))
+            self.assertFalse(clone_direct.exists())
+            autopilot._clone_run_dir(repo, clone_run, "autopilot/nlink-fallback")
+
+        self.assertTrue(any(c[:5] == ["/bin/cp", "-c", "-R", "-p", "--"] for c in seen_cmds))
+        self.assertTrue(any("--no-hardlinks" in c for c in seen_cmds))
+        objs = [p for p in (clone_run / ".git" / "objects").rglob("*") if p.is_file()]
+        self.assertTrue(objs)
+        self.assertTrue(all(os.lstat(p).st_nlink == 1 for p in objs))
+
+    def test_quota_precheck_task_type_precedence(self):
+        """[IT-50598696] _precheck_quota_eligible resolves item kind before sa.task_type, matching _prepare_item_row."""
+        import quota_runs
+
+        self.config(enabled=True, slots={"background": 1})
+        t0 = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "pa": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "pb": {"host": "codex", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["pa"], "chore": ["pb"]},
+            "kind_task_type": {"feature": "implement", "chore": "chore"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "pa", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "pb", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+
+        out = {"skipped": []}
+        ctx = autopilot._Ctx(self.sr, None, {}, None, {}, None, None, None, None, sched, t0, out)
+        # item_meta.kind="chore" -> "chore" (pb is healthy), even if sa has stale task_type="implement".
+        sa_item_wins = {"task_type": "implement"}
+        ap_item_wins = {"item": {"id": "it-prec-1", "kind": "chore"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_item_wins, ap_item_wins))
+        # item_meta.kind unmapped -> sa.kind="chore" in ktt wins over sa.task_type="implement".
+        sa_kind_wins = {"kind": "chore", "task_type": "implement"}
+        ap_sa_kind = {"item": {"id": "it-prec-2", "kind": "unknown"}}
+        self.assertTrue(autopilot._precheck_quota_eligible(ctx, sa_kind_wins, ap_sa_kind))
+        # Neither kind in ktt -> falls back to sa.task_type="implement" (pa exhausted -> False).
+        sa_tt = {"task_type": "implement"}
+        ap_tt = {"item": {"id": "it-prec-3", "kind": "unknown"}}
+        self.assertFalse(autopilot._precheck_quota_eligible(ctx, sa_tt, ap_tt))
+        self.assertEqual(out["skipped"], [{"item": "it-prec-3", "reason": "no_eligible_pool"}])
 
     def test_quota_precheck_skips_cloning_and_attempts_when_no_eligible_pool(self):
         """[IT-50598696] exhausted pool skips cloning/attempts without burning repro/prep or failures."""
