@@ -7,10 +7,10 @@ Python standard library only.
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
-import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -19,92 +19,63 @@ LOOME_ROOT = HERE.parents[1]
 from data import DataError, label  # noqa: E402
 import work_items as work_items_mod  # noqa: E402
 
-
-def _load_install():
-    install_dir = str(LOOME_ROOT / "install")
-    if install_dir not in sys.path:
-        sys.path.insert(0, install_dir)
-    from loome_install import common, extensions, sync  # noqa: PLC0415
-    return common, extensions, sync
+_WI_ENV_VARS = ("LOOME_WORK_ITEM_SYNC", "LOOME_INTAKE_SYNC")
+_WI_TTL_VARS = ("LOOME_WORK_ITEM_PULL_TTL", "LOOME_INTAKE_PULL_TTL")
 
 
-def _sync_disabled_by_env() -> bool:
-    val = (os.environ.get("LOOME_WORK_ITEM_SYNC") or os.environ.get("LOOME_INTAKE_SYNC") or "").strip().lower()
-    return val in ("0", "false", "off", "no")
+def _load_records_pull():
+    path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("loome_git_records_pull_wi", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def resolve_context(db_arg: str | None) -> tuple[tuple | None, list[str]]:
     """Return ((user_scope, env_name, sync_cfg, env_repo_path, sync_mod), warnings).
 
-    Returns (None, warnings) when disabled, when no user install or env repo exists, or when
-    the effective store (from `--db`, `LOOME_DATA_DB`, or `common.active_scope(Path.cwd())`)
-    is not the active user install's default store (protecting repo-scope installs and isolated
-    tests from touching the user's env repo).
+    Delegates to `adapters/git/records_pull.py` while keeping the historical 5-tuple shape
+    and `work-item sync skipped` warning prefix for callers and tests.
     """
-    if _sync_disabled_by_env():
+    mod = _load_records_pull()
+    if mod is None:
         return None, []
-    try:
-        common, extensions, sync = _load_install()
-    except ImportError:
-        return None, []
-    user = common.user_scope()
-    if not user.ledger.is_file():
-        return None, []
-    try:
-        default_db = (common.resolve_state_root(user)[0] / "data" / "loome.db").resolve()
-        raw_db = db_arg or os.environ.get("LOOME_DATA_DB")
-        if raw_db:
-            effective_db = Path(raw_db).expanduser().resolve()
-        else:
-            active = common.active_scope(Path.cwd())
-            if active is None:
-                return None, []
-            effective_db = (common.resolve_state_root(active)[0] / "data" / "loome.db").resolve()
-    except common.LoomeError as exc:
-        return None, [f"work-item sync skipped: {exc}"]
-    if effective_db != default_db:
-        return None, []
-    cfg = sync.settings(user.root)
-    raw_force = (os.environ.get("LOOME_WORK_ITEM_SYNC") or os.environ.get("LOOME_INTAKE_SYNC") or "").strip().lower()
-    forced = raw_force in ("1", "true", "on", "yes")
-    if not cfg.get("intake_auto", True) and not forced:
-        return None, []
-    person = sync.env_repo(user)
-    if person is None:
-        return None, []
-    env_name = extensions.environment(user.root).get("env") or "local"
-    return (user, env_name, cfg, person, sync), []
+    ctx, warnings = mod.resolve_context(
+        db_arg,
+        loome_root=LOOME_ROOT,
+        require_flag="intake_auto",
+        warn_prefix="work-item sync skipped",
+        env_vars=_WI_ENV_VARS,
+    )
+    if ctx is None:
+        return None, warnings
+    user, env_name, cfg, repos, sync = ctx
+    person = sync.env_repo(user) or repos[0]
+    return (user, env_name, cfg, person, sync), warnings
 
 
 def _effective_ttl(cfg: dict) -> float:
-    env_val = os.environ.get("LOOME_WORK_ITEM_PULL_TTL") or os.environ.get("LOOME_INTAKE_PULL_TTL")
-    if env_val is not None:
-        try:
-            v = float(env_val)
-            if v >= 0:
-                return v
-        except ValueError:
-            pass
-    return float(cfg["pull_ttl_seconds"])
+    mod = _load_records_pull()
+    if mod is None:
+        return float(cfg["pull_ttl_seconds"])
+    return mod.effective_ttl(cfg, env_vars=_WI_TTL_VARS)
 
 
 def pull_if_stale(db_arg: str | None) -> tuple[bool, list[str]]:
-    """Pull remote user records into local DB when stale. Returns (pulled, warnings)."""
-    ctx, ctx_warn = resolve_context(db_arg)
-    if ctx is None:
-        return False, ctx_warn
-    user, _env_name, cfg, person, sync = ctx
-    if not sync.upstream(person):
-        return False, ctx_warn
-    eff_ttl = _effective_ttl(cfg)
-    if eff_ttl > 0:
-        state = sync.read_records_sync_state(user)
-        last_pull = state.get("last_pull_at")
-        if isinstance(last_pull, (int, float)) and (time.time() - float(last_pull)) < eff_ttl:
-            return False, ctx_warn
-    res = sync.records_sync(user, pull_only=True)
-    warnings = ctx_warn + list(res["problems"]) + list(res["needs"])
-    return bool(res["pulled"]), warnings
+    """Pull remote user/central records into local DB when stale. Returns (pulled, warnings)."""
+    mod = _load_records_pull()
+    if mod is None:
+        return False, []
+    return mod.pull_if_stale(
+        db_arg,
+        loome_root=LOOME_ROOT,
+        require_flag="intake_auto",
+        warn_prefix="work-item sync skipped",
+        env_vars=_WI_ENV_VARS,
+        ttl_vars=_WI_TTL_VARS,
+    )
 
 
 def conflict_warnings(db) -> list[str]:

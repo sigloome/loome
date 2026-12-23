@@ -8,6 +8,7 @@ strictly to `delivery.py` subcommands (CF-1). Python standard library only; no t
 from __future__ import annotations
 
 import hmac
+import importlib.util
 import json
 import os
 import subprocess
@@ -24,6 +25,7 @@ import dashboard
 import telemetry
 
 HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
 DELIVERY_PY = HERE / "delivery.py"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_HOST = "127.0.0.1"
@@ -694,6 +696,23 @@ refresh();
 """
 
 
+_RECORDS_PULL_MOD = None
+
+
+def _load_records_pull():
+    global _RECORDS_PULL_MOD
+    if _RECORDS_PULL_MOD is not None:
+        return _RECORDS_PULL_MOD
+    path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("loome_git_records_pull_wb", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _RECORDS_PULL_MOD = mod
+    return mod
+
+
 class WorkbenchHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -856,6 +875,12 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
     def build_dashboard(self) -> dict:
+        try:
+            records_pull = _load_records_pull()
+            if records_pull is not None:
+                records_pull.pull_if_stale_async(self.db_path)
+        except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads
+            pass
         return dashboard.build(
             self.state_root,
             db=self.db,

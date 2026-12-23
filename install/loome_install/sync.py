@@ -690,8 +690,8 @@ def _store(user: Scope, *args: str) -> tuple[int, dict]:
     script = user.root / "core" / "store" / "loome_data.py"
     # A neutral cwd: the store notes the git branch of its cwd on versions it is asked to write.
     p = subprocess.run([sys.executable, "-B", str(script), "--db", str(db), *args],
-                       capture_output=True, text=True, env=_clean_env(), stdin=subprocess.DEVNULL,
-                       cwd=tempfile.gettempdir())
+                       capture_output=True, text=True, env={**_clean_env(), ACTIVE: "1"},
+                       stdin=subprocess.DEVNULL, cwd=tempfile.gettempdir())
     try:
         data = json.loads(p.stdout)
     except ValueError:
@@ -746,8 +746,8 @@ def _records_core(user: Scope, repo: Path, part: str, slug: str | None = None,
         # promoted from private to shared in this store.
         p = subprocess.run([sys.executable, "-B", str(user.root / "core/store/loome_data.py"), "--db",
                             str(resolve_state_root(user)[0] / "data" / "loome.db"), "export", *flag,
-                            "--stable"], capture_output=True, text=True, env=_clean_env(),
-                           stdin=subprocess.DEVNULL)
+                            "--stable"], capture_output=True, text=True,
+                           env={**_clean_env(), ACTIVE: "1"}, stdin=subprocess.DEVNULL)
         if p.returncode == 0 and not _record_count(p.stdout):
             if not (part == "user" and _all_promoted_to_shared(user, _head_ids(before))):
                 return False, notes, [f"{path}: the store has none of {'the user' if part == 'user' else slug}'s "
@@ -986,8 +986,8 @@ def unsynced(user: Scope) -> list[str]:
         flag = ["--user"] if part == "user" else ["--project", slug or project_slug(repo)]
         p = subprocess.run([sys.executable, "-B", str(user.root / "core/store/loome_data.py"), "--db",
                             str(resolve_state_root(user)[0] / "data" / "loome.db"), "export", *flag,
-                            "--stable"], capture_output=True, text=True, env=_clean_env(),
-                           stdin=subprocess.DEVNULL)
+                            "--stable"], capture_output=True, text=True,
+                           env={**_clean_env(), ACTIVE: "1"}, stdin=subprocess.DEVNULL)
         if p.returncode != 0:
             continue
         want = p.stdout.rstrip("\n") + "\n"

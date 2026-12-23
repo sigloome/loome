@@ -3345,6 +3345,14 @@ def run_landscape(a):
             srv.stop_event.set()
             srv.server_close()
         return {"served": url}, warnings
+    if a.cmd == "workbench":
+        try:
+            records_pull = work_item_sync._load_records_pull()
+            if records_pull is not None:
+                _pulled, pull_warnings = records_pull.pull_if_stale(a.db)
+                warnings.extend(pull_warnings)
+        except Exception as exc:  # noqa: BLE001 - workbench render degrades gracefully offline
+            warnings.append(f"records pull skipped: {type(exc).__name__}: {exc}")
     snap_repro_cannot = repro_cannot(conf_loaded, sr)
     snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
                              full=getattr(a, "full", False), repro_cannot=snap_repro_cannot)

@@ -391,6 +391,16 @@ def load_git():
     return mod
 
 
+def load_records_pull():
+    path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("loome_git_records_pull", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def write_report(db, report: dict, target: Path, source: str, mode: str) -> Path | None:
     """Every merge leaves a report for the user to review: summary plus both sides of each conflict."""
     in_driver = mode == "git-driver"
@@ -457,6 +467,14 @@ def run(args, adapter) -> tuple[object, list[str], int]:
 
     readonly = args.cmd in ("get", "q", "history", "conflicts", "export", "projects")
     export_file = db_path if db_path.is_file() and not adapter.is_store_file(db_path) else None
+    if readonly and export_file is None:
+        try:
+            records_pull = load_records_pull()
+            if records_pull is not None:
+                _pulled, pull_warnings = records_pull.pull_if_stale(str(db_path))
+                warnings.extend(pull_warnings)
+        except Exception as exc:  # noqa: BLE001 - auto-pull must never break read commands
+            warnings.append(f"records pull skipped: {type(exc).__name__}: {exc}")
     if export_file:
         # A JSONL export (e.g. one git left conflicted) works as a store: loaded in memory,
         # written back after a successful write command.
