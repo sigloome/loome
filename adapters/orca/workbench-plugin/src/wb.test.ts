@@ -218,23 +218,36 @@ test('wb-bridge.js sends strict JsonValue payloads and handles GET data.json + P
 
 test('inbox.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {
   const html = await readFile(path.join('src', 'wb', 'inbox.html'), 'utf8')
+  const ruleBody = (selectorRe: RegExp): string => {
+    const m = html.match(new RegExp(`(?:^|[\\n}])\\s*${selectorRe.source}\\s*\\{([^}]*)\\}`, 'i'))
+    assert.ok(m, `inbox.html missing CSS rule matching ${selectorRe}`)
+    return m[1]
+  }
+
   assert.ok(
     !/\.app\s*\{[^}]*grid-template-rows:\s*auto\s+auto\s+1fr/i.test(html),
     'inbox.html .app must not use grid-template-rows: auto auto 1fr (breaks when .top.wbn-hide is hidden)'
   )
-  assert.match(
-    html,
-    /body\s*\{[^}]*display:\s*flex;\s*flex-direction:\s*column;[^}]*overflow:\s*hidden;/i,
-    'inbox.html body must be a flex column with overflow: hidden'
+
+  const bodyRule = ruleBody(/body/)
+  assert.match(bodyRule, /display:\s*flex\b/i)
+  assert.match(bodyRule, /flex-direction:\s*column\b/i)
+  assert.match(bodyRule, /overflow:\s*hidden\b/i)
+
+  const appRule = ruleBody(/\.app/)
+  assert.match(appRule, /flex:\s*1\s+1\s+auto\b/i)
+  assert.match(appRule, /min-height:\s*0\b/i)
+  assert.match(appRule, /display:\s*flex\b/i)
+  assert.match(appRule, /flex-direction:\s*column\b/i)
+
+  const topBarRule = ruleBody(/\.top,\s*\.bar/)
+  assert.match(topBarRule, /flex:\s*none\b/i)
+
+  assert.ok(
+    !/\.main,\s*(?:\.app\s*>\s*)?\.decide\s*\{/i.test(html),
+    'inbox.html must exclude .bar from .decide flex-fill rule (use .app > .decide:not(.bar) or #decide)'
   )
-  assert.match(
-    html,
-    /\.app\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;[^}]*display:\s*flex;\s*flex-direction:\s*column;/i,
-    'inbox.html .app must flex-fill remaining height with min-height: 0'
-  )
-  assert.match(
-    html,
-    /\.main,\s*\.app\s*>\s*\.decide\s*\{[^}]*flex:\s*1\s+1\s+auto;[^}]*min-height:\s*0;/i,
-    'inbox.html .main and .app > .decide must flex-fill .app with min-height: 0'
-  )
+  const fillRule = ruleBody(/\.main,\s*(?:\.app\s*>\s*\.decide:not\(\.bar\)|#decide)/)
+  assert.match(fillRule, /flex:\s*1\s+1\s+auto\b/i)
+  assert.match(fillRule, /min-height:\s*0\b/i)
 })

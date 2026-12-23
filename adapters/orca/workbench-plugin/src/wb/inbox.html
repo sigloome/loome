@@ -129,8 +129,8 @@ button, select, input { font: inherit; color: inherit; }
 .keys kbd { font: 10.5px var(--mono); padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); }
 
 /* ---------- main split ---------- */
-.main, .app > .decide { flex: 1 1 auto; min-height: 0; }
-.app > .decide { overflow-y: auto; background: var(--bg); padding: 0; }
+.main, .app > .decide:not(.bar) { flex: 1 1 auto; min-height: 0; }
+.app > .decide:not(.bar) { overflow-y: auto; background: var(--bg); padding: 0; }
 .decide > .wbq:not(.has-wbol) { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
 .decide .wbq-ghead { background: color-mix(in srgb, var(--bg) 92%, transparent); }
 .app.mode-decide .main { display: none; }
