@@ -147,6 +147,13 @@ def _instantiate_local(
         ) from exc
 
 
+def _has_orchestration_provider(plugin: Any) -> bool:
+    return any(
+        isinstance(entry, dict) and entry.get("provider") == "orchestration"
+        for entry in (getattr(plugin, "provides", ()) or ())
+    )
+
+
 def _raise_provider_problem(
     res: Any,
     problems: list[str],
@@ -176,6 +183,12 @@ def _raise_provider_problem(
                 code="orchestration_plugin_load_failed",
                 detail={"backend": selected_id, "reasons": reasons, "problems": problems},
             )
+        if not _has_orchestration_provider(plugin):
+            raise OrchestrationError(
+                f"plugin {selected_id!r} does not declare an 'orchestration' provider",
+                code="orchestration_invalid_provider",
+                detail={"backend": selected_id, "problems": problems},
+            )
     elif selected_id == "local" and "local" in plugin_map:
         plugin = plugin_map["local"]
         if not getattr(plugin, "enabled", False):
@@ -192,12 +205,23 @@ def _raise_provider_problem(
                 code="orchestration_plugin_load_failed",
                 detail={"backend": "local", "reasons": reasons, "problems": problems},
             )
+        if not _has_orchestration_provider(plugin):
+            raise OrchestrationError(
+                "plugin 'local' does not declare an 'orchestration' provider",
+                code="orchestration_invalid_provider",
+                detail={"backend": "local", "problems": problems},
+            )
     if orch_problems:
         raise OrchestrationError(
             orch_problems[0],
             code="orchestration_provider_not_selected",
             detail={"backend": selected_id, "problems": problems},
         )
+    raise OrchestrationError(
+        f"orchestration backend {selected_id or 'unknown'!r} did not provide an 'orchestration' executor",
+        code="orchestration_invalid_provider",
+        detail={"backend": selected_id, "problems": problems},
+    )
 
 
 def resolve_executor(

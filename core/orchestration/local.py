@@ -755,43 +755,46 @@ class LocalOrchestrationExecutor:
 
         receipt_mode = "queued"
         if status_now == "done":
-            msgs = wake.queued_inbox_messages(self.state_root, dispatch_id)
             prompt_file = self._orch_dir() / "prompts" / f"{dispatch_id}-followup-{ts_ns}.md"
-            _write_text_atomic(prompt_file, "\n\n".join(t for _p, t in msgs), root=self.state_root)
-            ap["follow_up"] = True
-            ap["follow_up_count"] = int(ap.get("follow_up_count") or 0) + 1
-            ap.pop("processed", None)
-            ap.pop("hold_messages", None)
-            ap.pop("save", None)
-            ap.pop("cleaned", None)
-            ap["resume"] = {
-                "prompt_file": str(prompt_file),
-                "reason": "follow_up",
-                "messages": [str(p) for p, _t in msgs],
-            }
-            sa["autopilot"] = ap
-            if not store.transition(
-                dispatch_id,
-                ["done"],
-                "queued",
-                wait_reason=None,
-                resume_after=None,
-                error_code=None,
-                error_detail=None,
-                retryable=False,
-                start_args=sa,
-                exclude_custody=("stopped", "stop_unknown", "abandoned", "releasing", "released"),
-            ):
+            try:
+                msgs = wake.queued_inbox_messages(self.state_root, dispatch_id)
+                _write_text_atomic(prompt_file, "\n\n".join(t for _p, t in msgs), root=self.state_root)
+                ap["follow_up"] = True
+                ap["follow_up_count"] = int(ap.get("follow_up_count") or 0) + 1
+                ap.pop("processed", None)
+                ap.pop("hold_messages", None)
+                ap.pop("save", None)
+                ap.pop("cleaned", None)
+                ap["resume"] = {
+                    "prompt_file": str(prompt_file),
+                    "reason": "follow_up",
+                    "messages": [str(p) for p, _t in msgs],
+                }
+                sa["autopilot"] = ap
+                if not store.transition(
+                    dispatch_id,
+                    ["done"],
+                    "queued",
+                    wait_reason=None,
+                    resume_after=None,
+                    error_code=None,
+                    error_detail=None,
+                    retryable=False,
+                    start_args=sa,
+                    exclude_custody=("stopped", "stop_unknown", "abandoned", "releasing", "released"),
+                ):
+                    raise OrchestrationError(
+                        f"{dispatch_id} changed state while queuing follow-up",
+                        code="invalid_state",
+                        dispatch_id=dispatch_id,
+                    )
+            except BaseException:
                 _rollback_msg()
                 try:
                     prompt_file.unlink()
                 except OSError:
                     pass
-                raise OrchestrationError(
-                    f"{dispatch_id} changed state while queuing follow-up",
-                    code="invalid_state",
-                    dispatch_id=dispatch_id,
-                )
+                raise
             receipt_mode = "follow_up"
         elif status_now == "ready":
             if not store.mark_ready_follow_up(dispatch_id):
@@ -924,30 +927,37 @@ class LocalOrchestrationExecutor:
             fresh = store.get_run(dispatch_id) or row
             fresh_sa = dict(fresh.get("start_args") or {})
             fresh_ap = dict(fresh_sa.get("autopilot") or {})
-            fresh_ap["custody"] = "stop_unknown"
-            fresh_sa["autopilot"] = fresh_ap
-            store.set_fields(
-                dispatch_id,
-                error_code="stop_unknown",
-                error_detail="process remained live after stop signal",
-                start_args=fresh_sa,
-            )
+            if fresh.get("status") == "manual" and fresh_ap.get("custody") not in ("abandoned", "releasing", "released"):
+                fresh_ap["custody"] = "stop_unknown"
+                fresh_sa["autopilot"] = fresh_ap
+                store.set_fields_if_custody_not(
+                    dispatch_id,
+                    "manual",
+                    ("abandoned", "releasing", "released"),
+                    error_code="stop_unknown",
+                    error_detail="process remained live after stop signal",
+                    start_args=fresh_sa,
+                )
             return self._row_to_status(store.get_run(dispatch_id) or fresh)
 
         if retrying_stop_unknown:
             fresh = store.get_run(dispatch_id) or row
             fresh_sa = dict(fresh.get("start_args") or {})
             fresh_ap = dict(fresh_sa.get("autopilot") or {})
-            fresh_ap["processed"] = "manual"
-            fresh_ap["custody"] = "stopped"
-            fresh_ap["stopped_at"] = fresh_ap.get("stopped_at") or _now_iso()
-            fresh_sa["autopilot"] = fresh_ap
-            store.set_fields(
-                dispatch_id,
-                error_code="stopped",
-                error_detail="stopped by stop_worker",
-                start_args=fresh_sa,
-            )
+            if fresh.get("status") == "manual" and fresh_ap.get("custody") not in ("abandoned", "releasing", "released"):
+                fresh_ap["processed"] = "manual"
+                fresh_ap["custody"] = "stopped"
+                fresh_ap["stopped_at"] = fresh_ap.get("stopped_at") or _now_iso()
+                fresh_sa["autopilot"] = fresh_ap
+                store.set_fields_if_custody_not(
+                    dispatch_id,
+                    "manual",
+                    ("abandoned", "releasing", "released"),
+                    error_code="stopped",
+                    error_detail="stopped by stop_worker",
+                    start_args=fresh_sa,
+                )
+            return self._row_to_status(store.get_run(dispatch_id) or fresh)
 
         fresh = store.get_run(dispatch_id) or row
         return self._row_to_status(fresh)

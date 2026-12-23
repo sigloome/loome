@@ -298,12 +298,12 @@ def stop_verified_processes(
                 late_killed = True
     if late_killed:
         _reap_ours(ours_set, identity_fn)
-    for p, _t in tracked_set:
-        try_reap_child(p)
     sa = fresh.get("start_args") if isinstance(fresh.get("start_args"), dict) else {}
     launcher = (sa.get("autopilot") or {}).get("launcher") or {}
     l_pid = launcher.get("pid")
     if l_pid and int(l_pid) != os.getpid():
         tracked_set.add((int(l_pid), launcher.get("started_at")))
+    for p, _t in tracked_set:
+        try_reap_child(p)
     all_exited = all(identity_fn(p, t) == "gone" for p, t in tracked_set)
     return signalled, killed, launcher_signalled, launcher_killed, all_exited

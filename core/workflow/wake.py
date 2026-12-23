@@ -381,15 +381,23 @@ def queued_inbox_messages(state_root: Path | str, run_id: str) -> list[tuple[Pat
     check_no_symlinks_under(sr, d)
     if not d.is_dir():
         return []
-    out: list[tuple[Path, str]] = []
+    candidates: list[tuple[int, str, Path]] = []
     try:
-        names = sorted(d.glob("*.msg"), key=lambda p: (p.stat().st_mtime_ns, p.name))
+        entries = list(d.glob("*.msg"))
     except OSError:
         return []
-    for p in names:
+    for p in entries:
         try:
-            if p.is_file() and not p.is_symlink():
-                out.append((p, p.read_text(encoding="utf-8")))
+            if p.is_symlink() or not p.is_file():
+                continue
+            candidates.append((p.lstat().st_mtime_ns, p.name, p))
+        except OSError:
+            continue
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    out: list[tuple[Path, str]] = []
+    for _mtime, _name, p in candidates:
+        try:
+            out.append((p, p.read_text(encoding="utf-8")))
         except (OSError, UnicodeDecodeError):
             continue
     return out

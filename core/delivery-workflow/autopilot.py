@@ -5424,14 +5424,20 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
         warnings.append(str(exc))
     if orch_backend != "local":
         plug = plugin_res.plugins.get(orch_backend)
+        has_orch = bool(
+            plug is not None
+            and any(isinstance(e, dict) and e.get("provider") == "orchestration" for e in (plug.provides or ()))
+        )
         if plug is None:
             warnings.append(f"orchestration provider {orch_backend!r} is configured in plugins.providers, but no plugin with that id was found")
         elif not plug.enabled:
             warnings.append(f"orchestration provider {orch_backend!r} is configured in plugins.providers, but plugin {orch_backend!r} is disabled")
         elif plug.reasons:
             warnings.append(f"orchestration provider {orch_backend!r} has plugin errors: {'; '.join(plug.reasons)}")
+        elif not has_orch:
+            warnings.append(f"plugin {orch_backend!r} is configured in plugins.providers.orchestration, but does not declare an 'orchestration' provider")
         warnings.append(
-            f"`plugins.providers.orchestration` is set to {orch_backend!r} but autopilot.tick() does not apply it yet"
+            f"orchestration backend {orch_backend!r} (from plugins.providers.orchestration or enabled orchestration plugin) is not applied by autopilot.tick() yet"
         )
     for prob in plugin_res.problems:
         if "orchestration" not in prob or prob in warnings:

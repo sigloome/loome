@@ -362,6 +362,50 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         store.create_run("disp-ab-nopid", kind="background", status="manual", start_args={"autopilot": {"custody": "abandoned"}})
         self.assertEqual(exec_live.release_worker("disp-ab-nopid").state, "released")
 
+        # 3d. Concurrent abandon_worker / release_worker during stop_worker never clobbers fenced custody.
+        r_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (r_proc.kill(), r_proc.wait()) if r_proc.poll() is None else None)
+        r_started = liveness.process_started_at(r_proc.pid)
+        store.create_run("disp-race-fail", kind="background", status="running", pid=r_proc.pid, pid_started_at=r_started)
+
+        def _abandon_mid_stop(*args, **kwargs):
+            exec_live.abandon_worker("disp-race-fail")
+            return ([], [], [], [], False)
+
+        with mock.patch.object(liveness, "stop_verified_processes", side_effect=_abandon_mid_stop):
+            race_res = exec_live.stop_worker("disp-race-fail")
+        self.assertEqual(race_res.state, "abandoned")
+        self.assertEqual(store.get_run("disp-race-fail")["start_args"]["autopilot"]["custody"], "abandoned")
+
+        # Same fence when retrying manual + stop_unknown concurrently transitioned to releasing/released.
+        store.create_run(
+            "disp-race-retry",
+            kind="background",
+            status="manual",
+            pid=r_proc.pid,
+            pid_started_at=r_started,
+            error_code="stop_unknown",
+            start_args={"autopilot": {"custody": "stop_unknown"}},
+        )
+
+        def _release_mid_retry(*args, **kwargs):
+            r_proc.kill()
+            r_proc.wait(timeout=5)
+            exec_live.release_worker("disp-race-retry")
+            return ([], [], [], [], True)
+
+        with mock.patch.object(liveness, "stop_verified_processes", side_effect=_release_mid_retry):
+            retry_race = exec_live.stop_worker("disp-race-retry")
+        self.assertEqual(retry_race.state, "released")
+        self.assertEqual(store.get_run("disp-race-retry")["start_args"]["autopilot"]["custody"], "released")
+
+        # 3e. Broken *.msg symlink in inbox is skipped cleanly without dropping valid queued messages.
+        wake.write_inbox_message(self.sr, "disp-broken-sym", "valid first")
+        inbox_d = wake.inbox_dir(self.sr, "disp-broken-sym")
+        (inbox_d / "broken.msg").symlink_to(self.tmp / "does-not-exist.msg")
+        msgs_q = wake.queued_inbox_messages(self.sr, "disp-broken-sym")
+        self.assertEqual([t for _p, t in msgs_q], ["valid first"])
+
         # 4. release_worker fences before git checks and refuses multi-repo dirty worktrees / unpushed commits.
         wt1 = self.tmp / "multi-r1"
         wt2 = self.tmp / "multi-r2"
@@ -752,6 +796,39 @@ class PluginProviderResolverTests(unittest.TestCase):
         unloaded_local_res.providers["orchestration"] = [("local", None)]
         self.assertIsInstance(resolve_executor(unloaded_local_res, state_root=self.sr), LocalOrchestrationExecutor)
 
+        # Enabled, loaded non-orchestration plugin fails closed with orchestration_invalid_provider
+        # both via plugins.load() and via pre-loaded plugins_resolution + plugin_layers.
+        runner_dir = plugin_root / "only-runner"
+        runner_dir.mkdir(parents=True, exist_ok=True)
+        (runner_dir / "plugin.json").write_text(
+            json.dumps({
+                "name": "only-runner",
+                "version": "0.1.0",
+                "extensions": {
+                    "loome": {
+                        "id": "only-runner",
+                        "requires_core": ">=1,<2",
+                        "provides": [{"provider": "runner", "impl": "impl:DummyRunner"}],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        (runner_dir / "impl.py").write_text("class DummyRunner:\n    pass\n", encoding="utf-8")
+        runner_layers = [plugins.Layer(plugins.PROJECT, "p.json", {
+            "enabled": ["only-runner"],
+            "providers": {"orchestration": "only-runner"},
+        })]
+        with self.assertRaises(OrchestrationError) as non_orch_err1:
+            resolve_executor(plugin_roots=[("test", plugin_root)], plugin_layers=runner_layers)
+        self.assertEqual(non_orch_err1.exception.code, "orchestration_invalid_provider")
+
+        preloaded_runner = plugins.load([("test", plugin_root)], [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["only-runner"]})])
+        self.assertTrue(preloaded_runner.plugins["only-runner"].loaded)
+        with self.assertRaises(OrchestrationError) as non_orch_err2:
+            resolve_executor(preloaded_runner, plugin_layers=runner_layers)
+        self.assertEqual(non_orch_err2.exception.code, "orchestration_invalid_provider")
+
     def test_resolve_real_orca_plugin_via_plugin_loader(self):
         res = plugins.load(
             [("adapters", REPO / "adapters")],
@@ -861,7 +938,12 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
         self.assertEqual(after_level, 2)
 
     def test_autopilot_status_and_cli_surface_orchestration_plugin_provider(self):
-        st_default = autopilot.status(self.sr)
+        orig_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, orig_cwd)
+        clean_env = {k: v for k, v in os.environ.items() if k != "LOOME_PROJECT_CONFIG"}
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            st_default = autopilot.status(self.sr)
         self.assertEqual(st_default["orchestration"], {"backend": "local"})
         self.assertTrue(st_default["admission"]["enabled"])
         self.assertIn("orchestration: local", st_default["text"])
@@ -872,12 +954,13 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
             json.dumps({"plugins": {"enabled": ["orca"], "providers": {"orchestration": "orca"}}}),
             encoding="utf-8",
         )
-        st_orca = autopilot.status(self.sr)
+        with mock.patch.dict(os.environ, clean_env, clear=True):
+            st_orca = autopilot.status(self.sr)
         self.assertEqual(st_orca["orchestration"], {"backend": "orca"})
         self.assertIn("orchestration: orca", st_orca["text"])
         self.assertTrue(any("plugins.providers.orchestration" in w and "orca" in w for w in st_orca["warnings"]))
 
-        env = {**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)}
+        env = {**clean_env, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)}
         proc = subprocess.run(
             [sys.executable, "-B", str(DELIVERY), "autopilot", "status"],
             capture_output=True, text=True, env=env, cwd=str(self.tmp),
@@ -889,6 +972,9 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
         self.assertTrue(any("orca" in w for w in payload["data"]["warnings"]))
 
     def test_autopilot_plugin_layers_precedence_path_traversal_project_and_disabled_warning(self):
+        orig_cwd = os.getcwd()
+        os.chdir(self.tmp)
+        self.addCleanup(os.chdir, orig_cwd)
         # 1. Custom state_root environment.json takes precedence over ~/.loome/local/environment.json.
         home_env = self.home / ".loome" / "local" / "environment.json"
         home_env.parent.mkdir(parents=True, exist_ok=True)
@@ -940,6 +1026,32 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
             st_proj = autopilot.status(self.sr)
         self.assertEqual(st_proj["orchestration"], {"backend": "orca"})
         self.assertTrue(any("disabled" in w or "not enabled" in w for w in st_proj["warnings"]))
+
+        # 5. Non-orchestration plugin configured as orchestration provider produces mismatch warning.
+        user_p = self.home / ".loome" / "user" / "plugins" / "non-orch-plug"
+        user_p.mkdir(parents=True, exist_ok=True)
+        (user_p / "plugin.json").write_text(
+            json.dumps({
+                "name": "non-orch-plug",
+                "version": "0.1.0",
+                "extensions": {
+                    "loome": {
+                        "id": "non-orch-plug",
+                        "requires_core": ">=1,<2",
+                        "provides": [{"provider": "runner", "impl": "m:R"}],
+                    }
+                },
+            }),
+            encoding="utf-8",
+        )
+        proj_cfg.write_text(
+            json.dumps({"plugins": {"enabled": ["non-orch-plug"], "providers": {"orchestration": "non-orch-plug"}}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"LOOME_PROJECT_CONFIG": str(proj_cfg)}):
+            st_mismatch = autopilot.status(self.sr)
+        self.assertEqual(st_mismatch["orchestration"], {"backend": "non-orch-plug"})
+        self.assertTrue(any("does not declare an 'orchestration' provider" in w for w in st_mismatch["warnings"]))
 
 
 if __name__ == "__main__":
