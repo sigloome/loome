@@ -217,18 +217,18 @@ class AnswerTests(Base):
         self.assertEqual(self.calls(), [])  # nothing is resumed or sent here
 
     def test_unsupported_origin_stays_open(self):  # [HITL1.AC3]
-        it = self.item(origin={"kind": "intake", "ref": "IN-1"})
+        it = self.item(origin={"kind": "work_item", "ref": "WI-1"})
         with self.assertRaises(hitl.HitlError) as cm:
             hitl.answer(self.sr, it["id"], "yes", by="me", **self.ctx())
         self.assertIn("unsupported origin kind", str(cm.exception))
         self.assertEqual(hitl.get(self.sr, it["id"])["status"], "open")
 
     def test_record_origin_closes_and_hands_the_answer_back(self):  # [HITL1.AC3]
-        origin = {"kind": "record", "record_kind": "intake", "ref": "in-1", "basis": "b1"}
+        origin = {"kind": "record", "record_kind": "work_item", "ref": "wi-1", "basis": "b1"}
         it = self.item(origin=origin, choices=["accept", "defer"], urgency="normal", recommended="accept")
         out = hitl.answer(self.sr, it["id"], "accept", text="why", by="me", **self.ctx())
         self.assertEqual(out["item"]["status"], "closed")
-        self.assertEqual(out["dispatch"], {"kind": "record", "record_kind": "intake", "ref": "in-1",
+        self.assertEqual(out["dispatch"], {"kind": "record", "record_kind": "work_item", "ref": "wi-1",
                                            "basis": "b1", "answer": "accept", "text": "why", "meta": None})
         self.assertEqual(self.calls(), [])  # nothing is sent, resumed or woken here
         self.assertFalse((self.sr / "autopilot").exists())
@@ -236,7 +236,7 @@ class AnswerTests(Base):
         self.assertEqual(again["dispatch"]["answer"], "accept")
 
     def test_answer_meta_is_stored_and_must_not_change_on_a_re_answer(self):  # [HITL1.AC3]
-        origin = {"kind": "record", "record_kind": "intake", "ref": "in-1", "basis": "b1"}
+        origin = {"kind": "record", "record_kind": "work_item", "ref": "wi-1", "basis": "b1"}
         it = self.item(origin=origin, choices=["accept", "defer"], urgency="normal", recommended="accept")
         meta ={"priority": "P1", "reason": "r"}
         out = hitl.answer(self.sr, it["id"], "accept", by="me", meta=meta, **self.ctx())
@@ -250,7 +250,7 @@ class AnswerTests(Base):
             hitl.answer(self.sr, it["id"], "accept", by="me", meta={"priority": "P2", "reason": "r"}, **self.ctx())
 
     def test_record_origin_needs_a_record_kind_and_ref(self):  # [HITL1.AC3]
-        for bad in ({"kind": "record", "ref": "in-1"}, {"kind": "record", "record_kind": "intake"},
+        for bad in ({"kind": "record", "ref": "wi-1"}, {"kind": "record", "record_kind": "work_item"},
                     {"kind": "record", "record_kind": "", "ref": "x"}):
             it = self.item(origin=bad)
             with self.assertRaises(hitl.HitlError) as cm:
@@ -647,7 +647,7 @@ class NotifyTests(Base):
         self.config(outlets=["local", "stubflaky"])
         notice = self.item(
             hitl_type="triage_decision", choices=[], recommended=None, urgency="normal",
-            origin={"kind": "notice", "record_kind": "intake"},
+            origin={"kind": "notice", "record_kind": "work_item"},
         )
         hitl.notify(self.sr, notice, **self.ctx())
         first = hitl.flush(self.sr, **self.ctx())
@@ -664,7 +664,7 @@ class NotifyTests(Base):
         self.assertEqual(len(self.calls("send")), 1)
 
     def test_other_notices_are_left_to_their_opener(self):
-        """[IN-a3bdcc86] only the intake overview closes by itself once delivered."""
+        """[IN-a3bdcc86] only the work item overview closes by itself once delivered."""
         self.config(outlets=["stubchat"])
         for origin in ({"kind": "notice", "record_kind": "feedback"}, {"kind": "notice"}):
             it = self.item(hitl_type="triage_decision", choices=[], recommended=None, urgency="normal", origin=origin)

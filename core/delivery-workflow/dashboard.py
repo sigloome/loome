@@ -1,6 +1,6 @@
 """Unified workbench dashboard view-model (`delivery.py status --view dashboard`).
 
-Projects the read-only landscape snapshot (autopilot, runs, HITL, stops, iterations, intake, quota)
+Projects the read-only landscape snapshot (autopilot, runs, HITL, stops, work items, quota)
 plus optional `<state-root>/evolve/brief.json` and `results.tsv` into an actionability-first JSON
 view-model for the local web UI and external workbench clients. Python standard library only; no tool names.
 """
@@ -34,7 +34,7 @@ def _run_summary(run: dict) -> dict:
         "run_id": run.get("run_id"),
         "kind": run.get("kind"),
         "status": run.get("status"),
-        "intake_ref": run.get("intake_ref"),
+        "work_item_ref": run.get("work_item_ref"),
         "host": run.get("host"),
         "pool": run.get("pool"),
         "branch": run.get("branch"),
@@ -140,7 +140,7 @@ def _read_evolve(state_root: Path, warnings: list[str]) -> list[dict]:
 
 def _build_needs_and_notices(
     hitl_items: list[dict],
-    session_issues: list[dict],
+    session_work_items: list[dict],
     runs_by_id: dict[str, dict],
 ) -> tuple[list[dict], list[dict]]:
     needs_me: list[dict] = []
@@ -182,7 +182,7 @@ def _build_needs_and_notices(
             }
         )
 
-    for issue in session_issues:
+    for issue in session_work_items:
         gate = issue.get("gate")
         ref = issue.get("ref")
         if not gate or gate == "user_pause" or issue.get("paused") or not ref or ref in represented_refs:
@@ -217,28 +217,21 @@ def _build_needs_and_notices(
 
 
 def _build_issues(
-    session_issues: list[dict],
-    iterations: list[dict],
+    session_work_items: list[dict],
     all_runs: list[dict],
-    intake_open: list[dict],
+    work_items_open: list[dict],
     needs_me: list[dict],
     *,
-    intake_extra: list[dict] | None = None,
+    work_items_extra: list[dict] | None = None,
     worktrees: list[dict] | None = None,
 ) -> list[dict]:
-    intake_by_ref: dict[str, dict] = {}
-    for i in [*(intake_open or ()), *(intake_extra or ())]:
+    wi_by_ref: dict[str, dict] = {}
+    for i in [*(work_items_open or ()), *(work_items_extra or ())]:
         if not isinstance(i, dict):
             continue
         for key in (i.get("id"), i.get("alias"), i.get("number"), i.get("full_number")):
             if key:
-                intake_by_ref[str(key)] = i
-
-    iter_by_ref: dict[str, dict] = {}
-    for it in iterations:
-        for key in (it.get("alias"), it.get("number"), it.get("full_number"), it.get("id")):
-            if key:
-                iter_by_ref[str(key)] = it
+                wi_by_ref[str(key)] = i
 
     hitl_by_ref: dict[str, list[str]] = {}
     hitl_by_run: dict[str, list[str]] = {}
@@ -252,15 +245,15 @@ def _build_issues(
             hitl_by_run.setdefault(str(origin["run_id"]), []).append(h["id"])
 
     active_runs = [r for r in all_runs if r.get("status") in ACTIVE_RUN_STATUSES]
-    runs_by_intake: dict[str, list[dict]] = {}
+    runs_by_wi: dict[str, list[dict]] = {}
     for r in active_runs:
-        key = str(r.get("intake_ref") or r.get("run_id") or "")
-        runs_by_intake.setdefault(key, []).append(_run_summary(r))
+        key = str(r.get("work_item_ref") or r.get("run_id") or "")
+        runs_by_wi.setdefault(key, []).append(_run_summary(r))
 
     entries: dict[str, dict] = {}
     entry_aliases: dict[str, dict] = {}
 
-    for row in session_issues:
+    for row in session_work_items:
         ref = str(row["ref"])
         stage = "paused" if row.get("paused") else (row.get("gate") or row.get("stage") or "active")
         entry = {
@@ -277,15 +270,21 @@ def _build_issues(
         entries[ref] = entry
         entry_aliases[ref] = entry
 
-    for it in iterations:
-        ref = str(it.get("alias") or it.get("number") or it.get("id"))
+    for wi in work_items_open or ():
+        if not isinstance(wi, dict):
+            continue
+        if wi.get("status") not in ("ready", "in_progress", "verifying"):
+            continue
+        ref = str(wi.get("alias") or wi.get("number") or wi.get("id") or "")
+        if not ref:
+            continue
         if ref in entries:
             entry = entries[ref]
         else:
             entry = {
                 "ref": ref,
-                "title": it.get("title") or ref,
-                "stage": it.get("phase") or it.get("status") or "active",
+                "title": wi.get("title") or ref,
+                "stage": wi.get("phase") or wi.get("status") or "active",
                 "gate": None,
                 "paused": False,
                 "remaining_ac": [],
@@ -294,38 +293,27 @@ def _build_issues(
                 "blocking_hitl_ids": list(hitl_by_ref.get(ref, [])),
             }
             entries[ref] = entry
-        for key in (it.get("alias"), it.get("number"), it.get("full_number"), it.get("id")):
+        for key in (wi.get("alias"), wi.get("number"), wi.get("full_number"), wi.get("id")):
             if key:
                 entry_aliases.setdefault(str(key), entry)
 
-    def _resolve_target_entry(key: str, intake_item: dict) -> dict | None:
+    def _resolve_target_entry(key: str, wi_item: dict) -> dict | None:
         if key in entry_aliases:
             return entry_aliases[key]
-        for wi in intake_item.get("work_items") or []:
-            wkey = wi.get("id") or wi.get("ref") or wi.get("number") or wi.get("alias") if isinstance(wi, dict) else wi
-            if not wkey:
-                continue
-            if str(wkey) in entry_aliases:
-                return entry_aliases[str(wkey)]
-            it = iter_by_ref.get(str(wkey))
-            if it:
-                iref = str(it.get("alias") or it.get("number") or it.get("id"))
-                if iref in entries:
-                    return entries[iref]
-        for cand in (intake_item.get("number"), intake_item.get("alias"), intake_item.get("id")):
+        for cand in (wi_item.get("number"), wi_item.get("alias"), wi_item.get("id")):
             if cand and str(cand) in entry_aliases:
                 return entry_aliases[str(cand)]
         return None
 
-    for intake_key, run_list in runs_by_intake.items():
-        intake_item = intake_by_ref.get(intake_key) or {}
-        target_ref = str(intake_item.get("alias") or intake_item.get("number") or intake_key)
-        matched = _resolve_target_entry(intake_key, intake_item)
+    for wi_key, run_list in runs_by_wi.items():
+        wi_item = wi_by_ref.get(wi_key) or {}
+        target_ref = str(wi_item.get("alias") or wi_item.get("number") or wi_key)
+        matched = _resolve_target_entry(wi_key, wi_item)
         if matched is None:
             first_status = run_list[0].get("status") or "active"
             matched = {
                 "ref": target_ref,
-                "title": intake_item.get("title") or run_list[0].get("branch") or target_ref,
+                "title": wi_item.get("title") or run_list[0].get("branch") or target_ref,
                 "stage": first_status,
                 "gate": None,
                 "paused": False,
@@ -349,11 +337,11 @@ def _build_issues(
             continue
         if wt.get("path") in seen_wt_paths:
             continue
-        ref = str(wt.get("iteration_ref") or wt.get("issue_ref") or wt.get("intake_ref") or wt.get("path") or "")
+        ref = str(wt.get("work_item_ref") or wt.get("path") or "")
         if not ref:
             continue
-        intake_item = intake_by_ref.get(str(wt.get("intake_ref") or ref)) or {}
-        matched = _resolve_target_entry(ref, intake_item)
+        wi_item = wi_by_ref.get(ref) or {}
+        matched = _resolve_target_entry(ref, wi_item)
         if matched is None:
             matched = {
                 "ref": ref,
@@ -372,7 +360,7 @@ def _build_issues(
             "run_id": wt.get("run_id") or f"wt:{wt.get('branch') or Path(str(wt.get('path'))).name}",
             "kind": "adopted",
             "status": "adopted",
-            "intake_ref": wt.get("intake_ref"),
+            "work_item_ref": wt.get("work_item_ref"),
             "host": wt.get("host"),
             "pool": None,
             "branch": wt.get("branch"),
@@ -405,14 +393,13 @@ def from_snapshot(
 
     hitl_items = linked.get("hitl") or []
     snap_notices = linked.get("notices") or []
-    session_issues = linked.get("session_issues") or []
-    iterations = linked.get("iterations") or []
-    intake_section = linked.get("intake") or {}
-    intake_open = intake_section.get("open") or []
-    intake_referenced = intake_section.get("referenced") or []
+    session_work_items = linked.get("session_work_items") or []
+    wi_section = linked.get("work_items") or {}
+    wi_open = wi_section.get("open") or []
+    wi_referenced = wi_section.get("referenced") or []
     worktrees = linked.get("worktrees") or []
 
-    needs_me, notices = _build_needs_and_notices(hitl_items, session_issues, runs_by_id)
+    needs_me, notices = _build_needs_and_notices(hitl_items, session_work_items, runs_by_id)
     seen_notices = {n["id"] for n in notices}
     for n in snap_notices:
         if isinstance(n, dict) and n.get("id") and n["id"] not in seen_notices:
@@ -429,12 +416,11 @@ def from_snapshot(
             )
     notices.sort(key=lambda item: item.get("created_at") or "", reverse=True)
     issues = _build_issues(
-        session_issues,
-        iterations,
+        session_work_items,
         all_runs,
-        intake_open,
+        wi_open,
         needs_me,
-        intake_extra=intake_referenced,
+        work_items_extra=wi_referenced,
         worktrees=worktrees,
     )
     ready_branches = [

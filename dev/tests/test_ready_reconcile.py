@@ -113,13 +113,13 @@ class ReadyReconcileTests(unittest.TestCase):
     def _store(self) -> RunStore:
         return RunStore(default_db_path(self.sr))
 
-    def _add_ready_run(self, run_id: str, *, branch: str, worktree: str | None, intake_ref: str | None = None,
+    def _add_ready_run(self, run_id: str, *, branch: str, worktree: str | None, work_item_ref: str | None = None,
                        repo: Path | None = None) -> None:
         self._store().create_run(
             run_id,
             kind="background",
             status="ready",
-            intake_ref=intake_ref,
+            work_item_ref=work_item_ref,
             branch=branch,
             worktree=worktree,
             start_args={"autopilot": {"repo": str(repo or self.repo), "base": "origin/main"}},
@@ -206,12 +206,11 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self._store().get_run("run-cherry")["status"], "done")
 
     def test_cancelled_work_saves_ref_backup_and_archives_only_when_hitl_closed(self):
-        it = self.db.add("iteration", {"title": "Cancelled iter", "status": "cancelled", "project": "demo"}, key="IT-cancel")["record"]
-        inc = self.db.add("intake", {"title": "Cancelled intake", "status": "linked", "work_items": [it["id"]]}, key="IN-cancel")["record"]
+        wi = self.db.add("work_item", {"title": "Cancelled work", "type": "feature", "status": "cancelled", "visibility": "shared", "project": "demo"}, key="WI-cancel")["record"]
 
         wt = self._add_worktree("autopilot/cancel-1")
         tip = self._commit(wt, "wip.txt", "wip\n", "wip work")
-        self._add_ready_run("run-cancel-1", branch="autopilot/cancel-1", worktree=str(wt), intake_ref=inc["id"])
+        self._add_ready_run("run-cancel-1", branch="autopilot/cancel-1", worktree=str(wt), work_item_ref=wi["id"])
 
         res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
         self.assertEqual(res["counts"]["cancelled"], 1)
@@ -226,7 +225,7 @@ class ReadyReconcileTests(unittest.TestCase):
         # Cancelled work WITH an open HITL item stays undecided (not archived yet)
         wt2 = self._add_worktree("autopilot/cancel-hitl")
         self._commit(wt2, "wip2.txt", "wip2\n", "wip2 work")
-        self._add_ready_run("run-cancel-hitl", branch="autopilot/cancel-hitl", worktree=str(wt2), intake_ref=inc["id"])
+        self._add_ready_run("run-cancel-hitl", branch="autopilot/cancel-hitl", worktree=str(wt2), work_item_ref=wi["id"])
         hitl.open_item(
             self.sr,
             hitl_type="acceptance_release",
@@ -262,14 +261,14 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self._store().get_run("run-dirty")["status"], "ready")
 
     def test_undecided_retains_ready_with_rich_decision_context_and_cli(self):
-        it = self.db.add("iteration", {"title": "Active feature", "status": "in_progress", "project": "demo"}, key="IT-live")["record"]
-        inc = self.db.add("intake", {"title": "Live intake", "status": "linked", "work_items": [it["id"]]}, key="IN-live")["record"]
+        parent = self.db.add("work_item", {"title": "Active epic", "type": "epic", "status": "in_progress", "visibility": "shared", "project": "demo"}, key="WI-live-p")["record"]
+        wi = self.db.add("work_item", {"title": "Live feature", "type": "feature", "status": "in_progress", "visibility": "shared", "parent": parent["id"], "project": "demo"}, key="WI-live")["record"]
         wt = self._add_worktree("autopilot/live-feat")
         self._commit(wt, "live.txt", "line1\nline2\n", "implement live feature")
         self._commit(self.repo, "main-ahead.txt", "ahead\n", "main moved forward")
         self.git(self.repo, "push", "-q", "origin", "main")
 
-        self._add_ready_run("run-live", branch="autopilot/live-feat", worktree=str(wt), intake_ref=inc["id"])
+        self._add_ready_run("run-live", branch="autopilot/live-feat", worktree=str(wt), work_item_ref=wi["id"])
         # Also test via CLI `delivery.py branches reconcile`
         out = self.cli("branches", "reconcile")["data"]
         self.assertFalse(out["applied"])
@@ -279,7 +278,9 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(ctx["commits_behind"], 1)
         self.assertEqual(ctx["commit_subjects"], ["implement live feature"])
         self.assertIn("1 file changed", ctx["shortstat"])
-        self.assertEqual(ctx["iteration_ref"], it["alias"])
+        self.assertEqual(ctx["work_item_ref"], wi["alias"])
+        self.assertEqual(ctx["work_item_status"], "in_progress")
+        self.assertEqual(ctx["parent_ref"], parent["alias"])
         self.assertEqual(ctx["hitl_status"], "none")
         self.assertTrue(ctx["worktree_exists"])
         self.assertTrue(ctx["branch_exists"])
@@ -380,8 +381,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(hitl.get(self.sr, gate_item["id"])["status"], "open")
 
     def test_standalone_autopilot_clone_protects_unique_commits_and_requires_distinct_repo(self):
-        it = self.db.add("iteration", {"title": "Cancelled clone work", "status": "cancelled", "project": "demo"}, key="IT-clone")["record"]
-        inc = self.db.add("intake", {"title": "Cancelled clone intake", "status": "linked", "work_items": [it["id"]]}, key="IN-clone")["record"]
+        wi = self.db.add("work_item", {"title": "Cancelled clone work", "type": "feature", "status": "cancelled", "visibility": "shared", "project": "demo"}, key="WI-clone")["record"]
         ap_wts = self.sr / "autopilot" / "worktrees"
         ap_wts.mkdir(parents=True)
 
@@ -392,7 +392,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.git(clone_nodist, "checkout", "-q", "-b", "autopilot/clone-nodist")
         self._commit(clone_nodist, "only-here.txt", "unique\n", "unique commit without distinct repo")
         self._store().create_run(
-            "run-clone-nodist", kind="background", status="ready", intake_ref=inc["id"],
+            "run-clone-nodist", kind="background", status="ready", work_item_ref=wi["id"],
             branch="autopilot/clone-nodist", worktree=str(clone_nodist),
             start_args={"autopilot": {"repo": str(clone_nodist)}},
         )
@@ -412,7 +412,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.git(clone_uniq, "checkout", "-q", "-b", "autopilot/clone-uniq")
         unique_sha = self._commit(clone_uniq, "precious.txt", "precious work\n", "unique commit in clone")
         self._add_ready_run("run-clone-uniq", branch="autopilot/clone-uniq", worktree=str(clone_uniq),
-                            intake_ref=inc["id"], repo=self.repo)
+                            work_item_ref=wi["id"], repo=self.repo)
         res_b = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
         archived_ids = [a["run_id"] for a in res_b["archived"]]
         self.assertEqual(archived_ids, ["run-clone-uniq"])
@@ -479,7 +479,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(interval, 3600.0)
 
     def _make_multi_ready_run(self, run_id: str, repos: list[Path], branch: str,
-                              commits: tuple[int, ...], intake_ref: str | None = None):
+                              commits: tuple[int, ...], work_item_ref: str | None = None):
         cwd = self.sr / "autopilot" / "worktrees" / f"multi-{run_id}"
         cwd.mkdir(parents=True, exist_ok=True)
         entries = []
@@ -497,7 +497,7 @@ class ReadyReconcileTests(unittest.TestCase):
             entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
                             "base": base, "branch": branch})
         self._store().create_run(
-            run_id, kind="background", status="ready", intake_ref=intake_ref,
+            run_id, kind="background", status="ready", work_item_ref=work_item_ref,
             branch=branch, worktree=str(cwd),
             start_args={"autopilot": {"repos": entries}},
         )
@@ -544,10 +544,10 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertFalse(cwd2.exists())
 
         # 3. Cancelled multi-repo run backs up both branches before deleting
-        inc = self.cli("intake", "add", "--source", "manual", "--ref", "c-m", "--title", "cancel multi")["data"]
-        self.cli("intake", "decide", inc["alias"], "--decision", "decline", "--reason", "no", "--by", "owner")
+        wi_cancel = self.cli("work-item", "add", "--source", "manual", "--ref", "c-m", "--title", "cancel multi")["data"]
+        self.cli("work-item", "decide", wi_cancel["alias"], "--decision", "decline", "--reason", "no", "--by", "owner")
         cwd3, _ = self._make_multi_ready_run("run-multi-cancel", [self.repo, repo_b],
-                                             "autopilot/m-cancel", (1, 1), intake_ref=inc["id"])
+                                             "autopilot/m-cancel", (1, 1), work_item_ref=wi_cancel["id"])
         res3 = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
         self.assertEqual([a["run_id"] for a in res3["archived"]], ["run-multi-cancel"])
         self.assertFalse(cwd3.exists())

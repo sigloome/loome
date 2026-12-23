@@ -480,8 +480,8 @@ class IntakeTickTests(Base):
         self.assertEqual(out["skipped"], [{"item": "IN-1", "reason": "autopilot_disabled"}])
 
     def test_runctl_ac4_cli_flag_is_accepted(self):
-        """[RUNCTL.AC4] `autopilot tick --intake` is a registered flag."""
-        code, out = Cli.cli(self, "autopilot", "tick", "--intake", "IN-1")
+        """[RUNCTL.AC4] `autopilot tick --work-item` is a registered flag."""
+        code, out = Cli.cli(self, "autopilot", "tick", "--work-item", "WI-1")
         self.assertEqual(code, 0, out)
 
 

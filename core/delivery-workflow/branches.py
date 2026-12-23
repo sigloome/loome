@@ -532,13 +532,10 @@ def _all_readable(root: Path, *, parse: bool) -> None:
 
 def _records(db: Any) -> list[dict]:
     """The records stop control indexes, all of them or an error."""
-    out = []
-    for kind in ("iteration", "task", "intake"):
-        rows = db.q(kind=kind, limit=MAX_RECORDS) or []
-        if len(rows) >= MAX_RECORDS:
-            raise BranchesError(f"more than {MAX_RECORDS} records of kind {kind}: some would be missed")
-        out += rows
-    return out
+    rows = db.q(kind="work_item", limit=MAX_RECORDS) or []
+    if len(rows) >= MAX_RECORDS:
+        raise BranchesError(f"more than {MAX_RECORDS} records of kind work_item: some would be missed")
+    return list(rows)
 
 
 def record_entries(sr: Path, db: Any) -> list[dict]:
@@ -1249,8 +1246,8 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
     opts, warnings = Options(conf), []
     entries = record_entries(sr, db)
     records: dict[str, dict] = {}
-    for kind in ("iteration", "task", "intake") if db is not None else ():
-        for rec in db.q(kind=kind, limit=2000) or []:
+    if db is not None:
+        for rec in db.q(kind="work_item", limit=2000) or []:
             records[rec["id"]] = rec
     name_of = {e["id"]: e["ref"] for e in entries if e.get("id")}
     alias = {str(a): i for i, r in records.items() for a in (i, r.get("number"), r.get("full_number"), r.get("alias")) if a}
@@ -1271,17 +1268,14 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
     placed = {b["branch"]: ref for ref, i in issues.items() for b in i["sessions"] if b.get("branch")}
     path = default_db_path(sr)
     if path.is_file():
-        placed.update({r["branch"]: r["intake_ref"] for r in RunStore(path, read_only=True).list_runs(limit=10 ** 6)
-                       if r.get("branch") and r.get("intake_ref")})
+        placed.update({r["branch"]: r["work_item_ref"] for r in RunStore(path, read_only=True).list_runs(limit=10 ** 6)
+                       if r.get("branch") and r.get("work_item_ref")})
     for binding in worktree_bind.load_bindings(sr).values():
         bname = binding.get("branch")
         if not bname:
             continue
-        iter_ref = binding.get("iteration_ref")
-        bref = iter_ref or binding.get("issue_ref") or binding.get("intake_ref")
-        if iter_ref:
-            placed[bname] = iter_ref
-        elif bref:
+        bref = binding.get("work_item_ref")
+        if bref:
             placed.setdefault(bname, bref)
     keys = [(k, e["ref"]) for e in entries for k in e.get("keys") or []]
     story_ref = {}

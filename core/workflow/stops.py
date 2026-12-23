@@ -390,7 +390,7 @@ def track(issues, ref, item, parent, session, role, criteria, *, project=None, d
 
 
 def progress(issues, ref, record_id, session, args):
-    """Advance only this issue's local checks. No business iteration or release is closed here."""
+    """Advance only this work item's local checks. No business work item or release is closed here."""
     stage, case, proof = args.stage, args.case, args.evidence.strip()
     if not proof or len(proof) > 500 or not re.fullmatch(r"[\w.-]{1,96}", case):
         raise StopsError("provide a short proof (1-500 characters) and a case ID (1-96 letters, digits, _ . -)", "usage")
@@ -548,7 +548,7 @@ def lookup(sr: Path | str, session: str | None, cwd: str | None = None, *, learn
                 except Exception:  # noqa: BLE001 - remembering the id is an optimisation
                     pass
             return {"issue": best[0], "via": "cwd", "binding": best[1]}
-    ref = (_session_run(sr, session or "") or {}).get("intake_ref")
+    ref = (_session_run(sr, session or "") or {}).get("work_item_ref")
     if ref:
         return {"issue": issues.get(ref) or {"ref": ref, "status": "draft", "criteria": [], "sessions": []},
                 "via": "run_store", "binding": None}
@@ -660,7 +660,7 @@ def _within(here: Path | None, root: Path | None) -> bool:
 
 
 def _run_store_places(sr: Path | str) -> list[tuple[str, str | None, str | None]]:
-    """(intake_ref, worktree, branch) of the runs that name an intake item (read-only)."""
+    """(work_item_ref, worktree, branch) of the runs that name a work item (read-only)."""
     db = Path(sr) / "workflow" / "runs.db"
     if not db.is_file():
         return []
@@ -669,7 +669,7 @@ def _run_store_places(sr: Path | str) -> list[tuple[str, str | None, str | None]
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
         try:
             return [(r[0], r[1], r[2]) for r in conn.execute(
-                "SELECT intake_ref, worktree, branch FROM runs WHERE intake_ref IS NOT NULL "
+                "SELECT work_item_ref, worktree, branch FROM runs WHERE work_item_ref IS NOT NULL "
                 "AND (worktree IS NOT NULL OR branch IS NOT NULL) AND status NOT IN ('done', 'failed', 'cancelled') "
                 "ORDER BY created_at DESC LIMIT 500")]
         finally:
@@ -869,7 +869,7 @@ def declare(sr: Path | str, key: str, *, session: str | None, listed: str | None
     key = (key or "").strip()
     known = [e for e in load_index(sr)["issues"] if isinstance(e, dict) and (e.get("ref") == key or key in (e.get("keys") or []))]
     if not known:
-        raise StopsError(f"{key!r} is not a known iteration or intake item (run `stops index` after creating one)", "invalid")
+        raise StopsError(f"{key!r} is not a known work item (run `stops index` after creating one)", "invalid")
     entries = [e for e in known if e.get("status") not in CLOSED_STATUSES]
     if not entries:
         raise StopsError(f"{key!r} is closed ({known[0].get('status')}); nothing to bind", "invalid")
@@ -1035,14 +1035,17 @@ def should_run(issue: dict) -> bool:
             and not issue.get("work", {}).get("gate") and not issue.get("work", {}).get("closed"))
 
 
-def issue_refs(issue: dict) -> set[str]:
-    """HITL items and stop history may predate the current issue number."""
+def work_item_refs(issue: dict) -> set[str]:
+    """HITL items and stop history may predate the current work item number."""
     work = issue.get("work") or {}
     return {r for r in (issue["ref"], work.get("alias"), work.get("id"), *work.get("previous_refs", [])) if r}
 
 
+issue_refs = work_item_refs
+
+
 def open_items_for(sr: Path | str, issue: dict | str) -> list[dict]:
-    """Open HITL items whose origin names this issue (core/handoff/hitl.py; folded read-only)."""
+    """Open HITL items whose origin names this work item (core/handoff/hitl.py; folded read-only)."""
     path = Path(sr) / "hitl" / "items.jsonl"
     if not path.is_file():
         return []
@@ -1052,10 +1055,10 @@ def open_items_for(sr: Path | str, issue: dict | str) -> list[dict]:
         sys.path.insert(0, root)
     from core.handoff import hitl  # noqa: PLC0415 - only when a HITL store exists
     out = []
-    refs = issue_refs(issue) if isinstance(issue, dict) else {issue}
+    refs = work_item_refs(issue) if isinstance(issue, dict) else {issue}
     for item in hitl.list_items(Path(sr), status="open"):
         origin = item.get("origin") or {}
-        if origin.get("ref") in refs or origin.get("issue") in refs:
+        if origin.get("ref") in refs or origin.get("work_item") in refs or origin.get("issue") in refs:
             out.append(item)
     return out
 

@@ -15,9 +15,9 @@ All shared state goes through `loome data` (see `core/store/README.md`). Neither
 
 | Role | loome record | Notes |
 | --- | --- | --- |
-| requirement | `iteration` | stable ID; title changes never affect links |
-| task | `task` with `parent` = its iteration | one iteration, many tasks and repos |
-| external identity | `external_refs` on the iteration or task | see Stable identity |
+| requirement / epic | `work_item` (`WI-`) | stable ID; title changes never affect links |
+| child task / item | `work_item` with `parent` = its parent `WI-` | one parent, many children and repos |
+| external identity | `external_refs` on the `work_item` | see Stable identity |
 | work session | `note`, `note_type: work_session` | private, stays on the machine |
 | manual correction | `note`, `note_type: adjustment` | never edits the original session |
 | daily allocation | `note`, `note_type: allocation` | one per person + date + timezone, versioned |
@@ -43,7 +43,7 @@ Pure computations run through `delivery.py` with a JSON payload on stdin; they r
 | `snapshot` | `repo_path` | HEAD, fingerprint, tracked and changed files, repo identity |
 | `check-specs` | `repo_path`, `profile`, `attestations` | `passed`, `blocked` or `stale`, with issues |
 
-Data stays on the machine for private kinds (`note`, `intake`); export and merge leave them out unless `--include-private` is given. Removing a worktree removes no records. When a repo path in a record goes stale, rebind it and verify the git origin. Devices collect work independently; bringing history from another device is an explicit `loome data merge … --include-private` that keeps event, allocation and receipt IDs. Remote write authority is separate from local collection (see Multi-device contributions).
+Data stays on the machine for private records (`note`, `feedback`, and `work_item` records with `visibility: "private"`); project export leaves them out (and `work_item` raw unpromoted `telemetry` stays machine-local unless `--include-telemetry`). Removing a worktree removes no records. When a repo path in a record goes stale, rebind it and verify the git origin. Devices collect work independently; bringing history from another device is an explicit `loome data merge … --include-private` that keeps event, allocation and receipt IDs. Remote write authority is separate from local collection (see Multi-device contributions).
 
 ## Stable identity and binding revision
 

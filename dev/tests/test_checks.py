@@ -44,13 +44,13 @@ class ChecksTestCase(TestsTestCase):
 class WalkthroughTaskTests(ChecksTestCase):
     def test_walkthrough_bug_task_hangs_under_its_iteration_and_sources_a_check(self):
         # The record shape skill `handling-walkthrough-feedback` relies on (WF-4, WF-7).
-        it = self.data_cli("add", "iteration", "--title", "Feature", "--project", "demo")["record"]
+        it = self.data_cli("add", "work_item", "--type", "feature", "--title", "Feature", "--project", "demo")["record"]
         words = "the total is `wrong` by $5"
         fields = self.repo / "fields.json"
         fields.write_text(json.dumps({"work_type": "bug", "walkthrough_round": 1, "base_branch": "feat/x",
                                       "user_words": words}), encoding="utf-8")
         task = self.data_cli(
-            "add", "task", "--title", "Total is wrong", "--project", "demo", "--parent", it["id"],
+            "add", "work_item", "--type", "task", "--title", "Total is wrong", "--project", "demo", "--parent", it["id"],
             "--status", "in_progress", "--repo", "app", "--data", f"@{fields}")["record"]
         self.assertEqual(
             [task["data"][k] for k in ("work_type", "walkthrough_round", "base_branch", "user_words")],
@@ -302,7 +302,7 @@ class CheckLifecycleAndApprovalTests(ChecksTestCase):
             sys.path.remove(str(WORKFLOW))
 
         # Private intake record rejected as a shared check source.
-        inc = self.ok("intake", "add", "--source", "manual", "--ref", "m-1", "--title", "Private note")
+        inc = self.ok("work-item", "add", "--source", "manual", "--ref", "m-1", "--title", "Private note")
         self.fails(
             "checks", "add", "--kind", "rubric", "--title", "Bad private ref",
             "--statement", "passes when x", "--derived-from", inc["alias"],
@@ -613,8 +613,8 @@ class CountsAndVerifyTests(ChecksTestCase):
         self.git("branch", "base")
 
         bug = self.item(
-            "iteration", "Fix login crash",
-            work_type="bug",
+            "work_item", "Fix login crash",
+            type="bug",
             created_at="2026-12-01T00:00:00Z",
             acceptance=[
                 {"id": "AC1", "text": "login succeeds for valid password"},

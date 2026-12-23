@@ -355,7 +355,7 @@ def quota_pick(state_root: Path, cfg: dict, task_type: str, impl_host: str | Non
 
 def _summary(row: dict) -> dict:
     keys = ("run_id", "kind", "status", "wait_reason", "resume_after", "attempts", "task_type", "pool",
-            "host", "model", "session_id", "intake_ref", "worktree", "error_detail", "updated_at")
+            "host", "model", "session_id", "work_item_ref", "worktree", "error_detail", "updated_at")
     summary = {k: row.get(k) for k in keys}
     sa = row.get("start_args") or {}
     ap = sa.get("autopilot") if isinstance(sa, dict) else {}
@@ -705,13 +705,12 @@ def _workspace_code(row: dict, *, direct_commit: str | None = None) -> str | Non
 
 
 def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind: str | None = None,
-              cwd: str, prompt_file: str, intake: str | None = None, pool: str | None = None,
+              cwd: str, prompt_file: str, work_item: str | None = None, pool: str | None = None,
               impl_host: str | None = None, write_access: bool | None = None,
               dry_run: bool = False, timeout: int | None = None, tools: tuple[str, ...] = (),
               now: datetime.datetime | None = None, rng: random.Random | None = None,
               root: Path | None = None, out: str | None = None, run_id: str | None = None,
               nonce: str | None = None, scheduled: bool = False,
-              issue: str | None = None, iteration: str | None = None,
               adhoc: bool = False, require_binding: bool = False,
               deps: list[str] | tuple[str, ...] = (), parent_run_id: str | None = None,
               enqueue: bool = False) -> dict:
@@ -738,14 +737,14 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
     """
     if scheduled and out is not None:
         raise _usage("--scheduled does not support --out; read last_result with run list")
-    if scheduled and (run_id or nonce or intake or kind or task_type != "chore"):
+    if scheduled and (run_id or nonce or work_item or kind or task_type != "chore"):
         raise _usage("--scheduled requires a standalone --task-type chore")
     try:
         return _start_run(state_root, cfg, task_type=task_type, kind=kind, cwd=cwd, prompt_file=prompt_file,
-                          intake=intake, pool=pool, impl_host=impl_host, write_access=write_access,
+                          work_item=work_item, pool=pool, impl_host=impl_host, write_access=write_access,
                           dry_run=dry_run, timeout=timeout, tools=tools, now=now, rng=rng, root=root,
                           run_id=run_id, out=out, nonce=nonce, scheduled=scheduled,
-                          issue=issue, iteration=iteration, adhoc=adhoc, require_binding=require_binding,
+                          adhoc=adhoc, require_binding=require_binding,
                           deps=deps, parent_run_id=parent_run_id, enqueue=enqueue)
     except QuotaRunsError as exc:
         if run_id and nonce and not dry_run and not getattr(exc, "keep_row", False):  # an adopted row must never be left `running` without a process
@@ -756,9 +755,9 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
         raise
 
 
-def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, intake, pool, impl_host,
+def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, work_item, pool, impl_host,
                write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce, scheduled,
-               issue=None, iteration=None, adhoc=False, require_binding=False,
+               adhoc=False, require_binding=False,
                deps=(), parent_run_id=None, enqueue=False) -> dict:
     now, rng = _clock(now), rng or random.Random()
     tt = scheduling.task_type_for(kind, task_type, cfg)
@@ -781,7 +780,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         raise _usage(f"unknown or disabled pool {pool!r}")
     write = tt in WRITE_TASK_TYPES if write_access is None else bool(write_access)
     direct_commit = None
-    if not (branch or run_id or scheduled or intake or _plain_directory(work)):
+    if not (branch or run_id or scheduled or work_item or _plain_directory(work)):
         direct_commit = _detached_commit(work)
     snap = ensure_snapshot(state_root, cfg, now, refresh=not dry_run and _balancing_on(cfg), root=root)
     if pool:
@@ -799,12 +798,12 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         return {"dry_run": True, **plan}
 
     adopt = run_id is not None
-    has_binding = bool(intake or issue or iteration)
+    has_binding = bool(work_item)
     must_bind = bool(require_binding or (cfg.get("worktree_binding") or {}).get("required", False))
     if not adopt and not scheduled and not has_binding and not adhoc and must_bind:
-        raise _usage("worktree binding required: pass --intake, --issue, or --iteration (or --adhoc for maintenance runs)")
+        raise _usage("worktree binding required: pass --work-item (or --adhoc for maintenance runs)")
     binding_warning = (
-        "run has no issue/intake binding; pass --intake/--issue/--iteration or --adhoc"
+        "run has no work-item binding; pass --work-item or --adhoc"
         if (not adopt and not scheduled and not has_binding and not adhoc) else None
     )
     store = RunStore(db_path(state_root))
@@ -841,7 +840,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     except ValueError as exc:
         raise _usage(str(exc)) from exc
     args = {**prior, "cwd": str(work.resolve()), "prompt_file": str(pfile.resolve()), "task_type": tt,
-            "pool": sel["pool"], "host": sel["host"], "model": model, "intake": intake,
+            "pool": sel["pool"], "host": sel["host"], "model": model, "work_item": work_item,
             "impl_host": impl_host, "pinned_pool": bool(pool), "timeout": timeout or DEFAULT_TIMEOUT, "tools": list(tools),
             "write_access": write, "dev_run": dev_run, "sandbox": bool(write and use_sandbox), "session_id": None}
     if deps_list:
@@ -857,9 +856,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     args["autopilot"] = ap_meta
     if has_binding or adhoc:
         args["binding"] = {
-            "issue_ref": issue,
-            "intake_ref": intake,
-            "iteration_ref": iteration,
+            "work_item_ref": work_item,
             "adhoc": bool(adhoc),
         }
     if not adopt or row["kind"] == "background":
@@ -891,9 +888,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             worktree_bind.bind_worktree(
                 state_root,
                 target_wt,
-                issue_ref=issue or iteration or intake,
-                intake_ref=intake,
-                iteration_ref=iteration,
+                work_item_ref=work_item,
                 run_id=run_id,
                 session_id=args.get("session_id"),
                 host=sel.get("host"),
@@ -913,7 +908,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             err_code = "dep_blocked" if dep_st["blocked"] else None
             store.open_background(
                 run_id, scheduled=scheduled, branch=branch, status="queued",
-                intake_ref=intake, error_code=err_code, error_detail=err_code,
+                work_item_ref=work_item, error_code=err_code, error_detail=err_code,
                 **queued_common,
             )
             queue_reason = (
@@ -939,7 +934,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             _final(store, run_id, nonce, "waiting", wait_reason="quota", resume_after=after, **common)
         else:
             store.open_background(run_id, scheduled=scheduled, branch=branch, status="waiting", wait_reason="quota", resume_after=after,
-                                  intake_ref=intake, **common)
+                                  work_item_ref=work_item, **common)
         res_out = {"started": False, **plan, "run": _summary(store.get_run(run_id))}
         if binding_warning:
             res_out["binding_warning"] = binding_warning
@@ -954,7 +949,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             lost.keep_row = True  # the row belongs to the launcher that won: do not fail it
             raise lost
     else:
-        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", intake_ref=intake, **common)
+        store.open_background(run_id, scheduled=scheduled, branch=branch, status="queued", work_item_ref=work_item, **common)
         slot = "scheduled" if scheduled else "background"
         claimed = slots.claim(store, slot, slot_limit(state_root, slot),
                               lambda: store.transition(run_id, ["queued"], "running", **ident))
@@ -1570,11 +1565,10 @@ def _run_start_from_args(a, state_root: Path, cfg: dict, *, enqueue: bool = Fals
     res = start_run(
         state_root, cfg,
         task_type=a.task_type, kind=a.kind, cwd=a.cwd, prompt_file=a.prompt_file,
-        intake=a.intake, pool=a.pool, scheduled=bool(getattr(a, "scheduled", False)),
+        work_item=getattr(a, "work_item", None), pool=a.pool, scheduled=bool(getattr(a, "scheduled", False)),
         impl_host=a.impl_host, write_access=a.write, dry_run=bool(getattr(a, "dry_run", False)),
         timeout=a.timeout, tools=tools, out=getattr(a, "out", None),
         run_id=getattr(a, "run_id", None), nonce=getattr(a, "nonce", None),
-        issue=getattr(a, "issue", None), iteration=getattr(a, "iteration", None),
         adhoc=bool(getattr(a, "adhoc", False)),
         require_binding=bool(getattr(a, "require_binding", False)),
         deps=getattr(a, "deps", None) or (),

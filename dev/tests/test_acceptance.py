@@ -87,7 +87,7 @@ class GateCliTests(DeliveryTestCase):
         self.policies(review_gate=POLICY)
         self.data_cli("init")
         for key in ("1.1.2", "IN-1"):
-            self.data_cli("add", "iteration", "--title", key, "--data", json.dumps(
+            self.data_cli("add", "work_item", "--title", key, "--data", json.dumps(
                 {"legacy": [key], "project": "demo", "phase": "test_deployed", "status": "verifying"}))
 
     def policies(self, **policies):
@@ -129,16 +129,16 @@ class GateCliTests(DeliveryTestCase):
 
     def test_review_gate_ac4_an_unknown_requirement_keeps_the_person(self):
         """[REVIEW-GATE.AC4] a requirement id the store does not know is not assumed to be small."""
-        self.data_cli("add", "task", "--title", "elsewhere", "--data",
-                      json.dumps({"legacy": ["1199999001000012345"]}))  # known, not an iteration
+        self.data_cli("add", "decision", "--title", "elsewhere", "--data",
+                      json.dumps({"legacy": ["1199999001000012345"]}))  # known, not a work_item
         f = self.evidence("1199999001000012345", agent_acceptance=self.AGENT)
         self.assertIn("human_acceptance", self.fails("gate", "check", "--evidence", f, error="gate")["message"])
 
     def test_review_gate_ac3_the_stage_gate_also_looks_at_the_item_behind_the_iteration(self):
         """[REVIEW-GATE.AC3] an item of 1.1.2 started as its own iteration needs a person at `accepted` too."""
-        item = self.add("m1", "shelf switch", "chat", "--kind", "feature", "--repo", "svc")
-        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-        self.ok("intake", "start", item["alias"], "--key", "IN-9", "--by", "alice")
+        item = self.add("m1", "shelf switch", "chat", "--type", "feature", "--repo", "svc")
+        self.ok("work-item", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "start", item["alias"], "--key", "IN-9", "--by", "alice")
         self.data_cli("update", "IN-9", "--data", json.dumps({"phase": "test_deployed"}))
         self.data_cli("link", item["alias"], "derived_from", "1.1.2")
         f = self.evidence("IN-9", agent_acceptance=self.AGENT)
@@ -146,7 +146,7 @@ class GateCliTests(DeliveryTestCase):
         self.fails("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent", error="gate")
         self.data_cli("update", "IN-9", "--set", "review_gate=auto")  # this requirement alone is exempted
         self.ok("gate", "check", "--evidence", f)
-        other = self.add("m2", "another", "chat", "--kind", "feature", "--repo", "svc")
+        other = self.add("m2", "another", "chat", "--type", "feature", "--repo", "svc")
         self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"], other["id"]]}))
         self.fails("gate", "check", "--evidence", f, error="gate")  # shared by two items: the field is not one item's own
         self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"]]}))
@@ -226,15 +226,15 @@ class HookTests(DeliveryTestCase):
         write_json(self.repo / ".loome" / "config" / "project.json", {
             "delivery": {"project": "demo", "policies": {"review_gate": POLICY}}})
         self.data_cli("init")
-        self.data_cli("add", "iteration", "--title", "mall", "--data", json.dumps({"legacy": ["1.1.2"], "project": "demo"}))
-        small, mall = (self.add(r, t, "chat", "--kind", "feature", "--repo", "svc", "--summary", "do " + t)
+        self.data_cli("add", "work_item", "--title", "mall", "--data", json.dumps({"legacy": ["1.1.2"], "project": "demo"}))
+        small, mall = (self.add(r, t, "chat", "--type", "feature", "--repo", "svc", "--summary", "do " + t)
                        for r, t in (("m1", "small"), ("m2", "shelf switch")))
         for n, a in enumerate((small, mall)):
-            self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
-            self.ok("intake", "start", a["alias"], "--key", f"IN-{n}", "--by", "alice")
+            self.ok("work-item", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+            self.ok("work-item", "start", a["alias"], "--key", f"IN-{n}", "--by", "alice")
         self.data_cli("link", mall["alias"], "relates", "1.1.2")
         # Seen on real data: a small item related to another small but long iteration.
-        self.data_cli("add", "iteration", "--title", "other", "--data", json.dumps(
+        self.data_cli("add", "work_item", "--title", "other", "--data", json.dumps(
             {"legacy": ["desk"], "project": "demo", "acceptance": [{"id": "KC-01", "text": "courses can be sold"}]}))
         self.data_cli("link", small["alias"], "relates", "desk")
         self.data_cli("update", "IN-0", "--data", json.dumps({"acceptance": ["the file is ignored"]}))

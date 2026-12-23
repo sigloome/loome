@@ -1,9 +1,9 @@
 """Decision recheck for review (docs/stages.md, review dimension DV-11).
 
-Pulls the decisions that bind a change: those linked to its iteration and those whose
+Pulls the decisions that bind a change: those linked to its work item and those whose
 scopes cover a changed path. It then flags what can be found mechanically:
 
-- a linked decision that has been superseded (the iteration follows a replaced rule);
+- a linked decision that has been superseded (the work item follows a replaced rule);
 - a revised decision (read the reviser before applying the old text);
 - a decision that is not `decided` (proposed or rejected);
 - two decisions in force that answer the same question differently, or that a
@@ -302,10 +302,10 @@ def _find_cross_stage_candidates(
     return candidates
 
 
-def check(db, iteration: str, paths: list[str] | None = None) -> dict:
-    it = db.get(iteration)
-    if it["kind"] != "iteration":
-        raise DecisionCheckError(f"{iteration} is a {it['kind']}, not an iteration", "usage")
+def check(db, work_item: str, paths: list[str] | None = None) -> dict:
+    it = db.get(work_item)
+    if it["kind"] != "work_item":
+        raise DecisionCheckError(f"{work_item} is a {it['kind']}, not a work_item", "usage")
     found: dict[str, dict] = {}
     via: dict[str, list[str]] = {}
 
@@ -315,7 +315,7 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
             if how not in via.setdefault(rec["id"], []):
                 via[rec["id"]].append(how)
 
-    # Superseded ones too: an iteration still linked to a replaced decision is a finding.
+    # Superseded ones too: a work item still linked to a replaced decision is a finding.
     take(db.run("q", "--kind", "decision", "--linked", it["id"], "--include-superseded"), "linked")
     by_repo: dict[str, list[str]] = {}
     for p in paths or []:
@@ -335,7 +335,7 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
         if rec.get("superseded_by"):
             findings.append({"kind": "superseded", "decision": label(rec),
                              "by": rec["superseded_by"],
-                             "action": "the iteration follows a replaced decision: apply the replacement "
+                             "action": "the work item follows a replaced decision: apply the replacement "
                                        "and relink, or say why the old one still holds"})
             continue
         if rec.get("revised_by"):
@@ -380,7 +380,7 @@ def check(db, iteration: str, paths: list[str] | None = None) -> dict:
     cross_stage = _find_cross_stage_candidates(db, in_force, full_by_id)
 
     return {
-        "iteration": {**numbers(it), "alias": it["alias"], "title": it["data"].get("title")},
+        "work_item": {**numbers(it), "alias": it["alias"], "title": it["data"].get("title")},
         "decisions": [{**_short(r), "via": via[r["id"]]} for r in found.values()],
         "findings": findings,
         "conflicts": conflicts,

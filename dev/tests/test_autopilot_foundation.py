@@ -40,7 +40,7 @@ class RunStoreV2Tests(TmpCase):
 
     def test_ap1_ac2_transition_fields_and_whitelist(self):
         """[AP1.AC2] transition is conditional, writes fields; unknown fields rejected."""
-        self.store.create_run("b1", kind="background", intake_ref="i-1", start_args={"a": [1]})
+        self.store.create_run("b1", kind="background", work_item_ref="i-1", start_args={"a": [1]})
         self.assertEqual(self.store.get_run("b1")["start_args"], {"a": [1]})
         self.assertFalse(self.store.transition("b1", ["waiting"], "running"))
         self.assertTrue(self.store.transition("b1", ["queued"], "running", pid=42, worktree="/w"))

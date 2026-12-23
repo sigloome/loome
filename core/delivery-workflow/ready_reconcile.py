@@ -5,7 +5,7 @@ Every classification uses pure git facts and store states:
 - `ghost`: worktree does not exist AND local branch does not exist (and no open HITL).
 - `merged`: local branch tip is an ancestor of default/remote main (`git merge-base --is-ancestor`)
   OR patch-equivalent (`git cherry` has zero `+` commits on a shared history).
-- `cancelled`: linked intake or iteration has a settled/closed status (`cancelled`, `declined`,
+- `cancelled`: linked work_item has a settled/closed status (`cancelled`, `declined`,
   `duplicate`, `done`, `released`, `archived`) AND no open HITL item remains.
 - `undecided`: local branch still exists with unmerged unique commits and active/open work (or
   cannot be safely settled yet); kept in `ready` with rich structured decision context.
@@ -240,71 +240,54 @@ def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[
 
 
 class _WorkIndex:
-    """Read-only lookup of intake and iteration records from `data.Data` (or a callable)."""
+    """Read-only lookup of unified `work_item` records from `data.Data` (or a callable)."""
 
     def __init__(self, db: Any = None):
-        self.intakes: dict[str, dict] = {}
-        self.iterations: dict[str, dict] = {}
+        self.work_items: dict[str, dict] = {}
         self._lookup_fn: Callable[[str], dict | None] | None = db if callable(db) else None
         if db is None or self._lookup_fn is not None:
             return
-        for kind, bucket in (("intake", self.intakes), ("iteration", self.iterations)):
-            try:
-                rows = db.q(kind=kind, limit=2000) or []
-            except Exception:  # noqa: BLE001
-                rows = []
-            for rec in rows:
-                if not isinstance(rec, dict):
-                    continue
-                for key in (rec.get("id"), rec.get("alias"), rec.get("number"), rec.get("full_number")):
-                    if key:
-                        bucket[str(key)] = rec
+        try:
+            rows = db.q(kind="work_item", limit=2000) or []
+        except Exception:  # noqa: BLE001
+            rows = []
+        for rec in rows:
+            if not isinstance(rec, dict):
+                continue
+            for key in (rec.get("id"), rec.get("alias"), rec.get("number"), rec.get("full_number")):
+                if key:
+                    self.work_items[str(key)] = rec
 
-    def lookup(self, intake_ref: str | None) -> dict[str, Any]:
-        empty = {"intake_ref": intake_ref, "intake_status": None, "iteration_ref": None, "iteration_status": None}
-        if not intake_ref:
+    def lookup(self, work_item_ref: str | None) -> dict[str, Any]:
+        empty = {"work_item_ref": work_item_ref, "work_item_status": None, "parent_ref": None}
+        if not work_item_ref:
             return empty
         if self._lookup_fn is not None:
             try:
-                got = self._lookup_fn(str(intake_ref))
+                got = self._lookup_fn(str(work_item_ref))
                 if isinstance(got, dict):
                     return {**empty, **got}
             except Exception:  # noqa: BLE001
                 return empty
             return empty
-        rec = self.intakes.get(str(intake_ref))
+        rec = self.work_items.get(str(work_item_ref))
         if rec is None:
-            it_rec = self.iterations.get(str(intake_ref))
-            if it_rec is not None:
-                data = it_rec.get("data") or {}
-                iref = it_rec.get("number") or it_rec.get("alias") or it_rec.get("id")
-                return {
-                    "intake_ref": str(intake_ref),
-                    "intake_status": None,
-                    "iteration_ref": str(iref) if iref else None,
-                    "iteration_status": data.get("status"),
-                }
             return empty
         data = rec.get("data") or {}
         display_ref = rec.get("number") or rec.get("alias") or rec.get("id")
-        intake_status = data.get("status") or data.get("state")
-        iter_ref = None
-        iter_status = None
-        for wi in data.get("work_items") or []:
-            key = wi.get("id") or wi.get("ref") if isinstance(wi, dict) else wi
-            if not key:
-                continue
-            it = self.iterations.get(str(key))
-            if it is not None:
-                idata = it.get("data") or {}
-                iter_ref = str(it.get("number") or it.get("alias") or it.get("id"))
-                iter_status = idata.get("status")
-                break
+        wi_status = data.get("status")
+        parent_id = data.get("parent")
+        parent_ref = None
+        if parent_id:
+            parent_rec = self.work_items.get(str(parent_id))
+            if parent_rec is not None:
+                parent_ref = str(parent_rec.get("number") or parent_rec.get("alias") or parent_rec.get("id"))
+            else:
+                parent_ref = str(parent_id)
         return {
-            "intake_ref": str(display_ref) if display_ref else str(intake_ref),
-            "intake_status": str(intake_status) if intake_status else None,
-            "iteration_ref": iter_ref,
-            "iteration_status": str(iter_status) if iter_status else None,
+            "work_item_ref": str(display_ref) if display_ref else str(work_item_ref),
+            "work_item_status": str(wi_status) if wi_status else None,
+            "parent_ref": parent_ref,
         }
 
 
@@ -395,10 +378,9 @@ def _decision_context(
         "base_ref": base_ref,
         "shortstat": shortstat,
         "commit_subjects": subjects,
-        "intake_ref": work_info.get("intake_ref"),
-        "intake_status": work_info.get("intake_status"),
-        "iteration_ref": work_info.get("iteration_ref"),
-        "iteration_status": work_info.get("iteration_status"),
+        "work_item_ref": work_info.get("work_item_ref"),
+        "work_item_status": work_info.get("work_item_status"),
+        "parent_ref": work_info.get("parent_ref"),
         "hitl_status": hitl_status,
         "hitl_ids": hitl_ids,
         "dirty_files": dirty_files,
@@ -633,16 +615,13 @@ def _inspect_run(
     wt_path = Path(wt_str).expanduser() if isinstance(wt_str, str) and wt_str else None
     wt_exists = bool(wt_path and wt_path.is_dir())
 
-    work_info = work_index.lookup(row.get("intake_ref"))
+    work_info = work_index.lookup(row.get("work_item_ref"))
     run_hitl = hitl_map.get(run_id, [])
     open_hitl = [i for i in run_hitl if i.get("status") == "open"]
     hitl_status = "open" if open_hitl else ("closed" if run_hitl else "none")
     hitl_ids = [i["id"] for i in open_hitl] if open_hitl else [i["id"] for i in run_hitl]
     pending_msgs = _pending_messages(sr, run_id)
-    work_settled = (
-        work_info.get("intake_status") in SETTLED_WORK_STATUSES
-        or work_info.get("iteration_status") in SETTLED_WORK_STATUSES
-    )
+    work_settled = work_info.get("work_item_status") in SETTLED_WORK_STATUSES
     open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
 
     raw_repos = ap.get("repos")
@@ -976,8 +955,8 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
         "branch": branch,
         "worktree": str(wt_path) if wt_path else None,
         "repo": str(repo) if repo else None,
-        "intake_ref": info["work_info"].get("intake_ref"),
-        "iteration_ref": info["work_info"].get("iteration_ref"),
+        "work_item_ref": info["work_info"].get("work_item_ref"),
+        "parent_ref": info["work_info"].get("parent_ref"),
     }
     if info["merge_reason"]:
         base_entry["merge_reason"] = info["merge_reason"]
@@ -1204,8 +1183,8 @@ def reconcile(
                 "branch": info["branch"],
                 "worktree": str(info["wt_path"]) if info["wt_path"] else None,
                 "repo": str(info["repo"]) if info["repo"] else None,
-                "intake_ref": info["work_info"].get("intake_ref"),
-                "iteration_ref": info["work_info"].get("iteration_ref"),
+                "work_item_ref": info["work_info"].get("work_item_ref"),
+                "parent_ref": info["work_info"].get("parent_ref"),
             }
             if info["merge_reason"]:
                 entry["merge_reason"] = info["merge_reason"]

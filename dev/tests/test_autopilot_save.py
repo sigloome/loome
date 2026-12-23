@@ -758,10 +758,10 @@ class MultiRepoSaveTests(SaveBase):
                 git("commit", "-q", "-m", f"c{idx}-{n}", cwd=clone)
             entries.append({"name": repo.name, "repo": str(repo), "clone": str(clone),
                             "base": base, "branch": "autopilot/m"})
-        self.mk(run_id, "manual", intake_ref="im1", worktree=str(cwd), branch="autopilot/m",
+        self.mk(run_id, "manual", work_item_ref="im1", worktree=str(cwd), branch="autopilot/m",
                 error_code="branch_pushed",
                 start_args={"cwd": str(cwd), "directory_id": autopilot._directory_id(cwd),
-                            "autopilot": {"item": {"id": "im1", "alias": "IN-M"}, "repos": entries}})
+                            "autopilot": {"item": {"id": "im1", "alias": "WI-M"}, "repos": entries}})
         return cwd, ra, rb, entries
 
     def test_multi_repo_work_report_and_save_and_remove(self):

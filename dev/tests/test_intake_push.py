@@ -30,7 +30,7 @@ sys.path.insert(0, str(WORKFLOW))
 import config as cfg_mod  # noqa: E402
 import data as data_mod  # noqa: E402
 import delivery as delivery_mod  # noqa: E402
-import intake as intake_mod  # noqa: E402
+import work_items as work_items_mod  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 
 RULES = {"schema_version": 1, "owner": "alice", "default_priority": "P2", "rules": []}
@@ -121,7 +121,7 @@ class PushBase(unittest.TestCase):
         return env["error"]
 
     def add(self, ref, title, *extra, source="chat"):
-        return self.ok("intake", "add", "--source", source, "--ref", ref, "--title", title,
+        return self.ok("work-item", "add", "--source", source, "--ref", ref, "--title", title,
                        "--requester", "alice", *extra)
 
     def record(self, ref, digest=None, summary="a short summary", ptype="feature", questions=None):
@@ -130,7 +130,7 @@ class PushBase(unittest.TestCase):
         if questions is not None:
             prep["questions"] = questions
         write_json(path, prep)
-        return self.ok("intake", "prep-record", ref, "--data", f"@{path}", "--by", "agent:processor")
+        return self.ok("work-item", "prep-record", ref, "--data", f"@{path}", "--by", "agent:processor")
 
     def processed(self, ref, title, digest=None, *extra, **kw):
         item = self.add(ref, title, *extra)
@@ -138,10 +138,10 @@ class PushBase(unittest.TestCase):
         return item
 
     def decide_rows(self):
-        return self.ok("intake", "list", "--view", "decide")
+        return self.ok("work-item", "list", "--view", "decide")
 
     def push(self, *extra):
-        return self.ok("intake", "push", "--by", "agent:intake-processor", *extra)
+        return self.ok("work-item", "push", "--by", "agent:intake-processor", *extra)
 
     def hitl_open(self):
         return [hitl.get(self.state, i["id"]) for i in hitl.list_items(self.state, status="open")]
@@ -163,8 +163,8 @@ class PushBase(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         conf = cfg_mod.load(str(self.config_path))
-        rules = intake_mod.load_rules(conf.rules_path)
-        return conf, intake_mod.Intake(data_mod.Data(None), conf.project, rules)
+        rules = work_items_mod.load_rules(conf.rules_path)
+        return conf, work_items_mod.WorkItems(data_mod.Data(None), conf.project, rules)
 
     def calls(self):
         if not self.log.exists():
@@ -184,14 +184,14 @@ class OwnerQuestionsFirstTests(PushBase):
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", self.AUTO)
 
     def ready(self):
-        return [r["id"] for r in self.ok("intake", "list", "--ready", "--auto-start")]
+        return [r["id"] for r in self.ok("work-item", "list", "--ready", "--auto-start")]
 
     def test_open_questions_hold_the_start_and_go_to_the_owner(self):
         item = self.add("q1", "pick a storage", "--repo", "repo")
         self.assertEqual(self.ready(), [item["id"]])  # nothing is known to be open yet
         self.record(item["alias"], questions=self.QUESTIONS)
         self.assertEqual(self.ready(), [])
-        self.assertFalse(self.ok("intake", "show", item["alias"])["ready"])
+        self.assertFalse(self.ok("work-item", "show", item["alias"])["ready"])
         row = self.decide_rows()[0]
         self.assertEqual((row["id"], row["questions_open"]), (item["id"], 2))
         self.assertEqual(sorted(row["offer"]["choices"]), ["accept", "defer"])
@@ -217,15 +217,15 @@ class OwnerQuestionsFirstTests(PushBase):
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", RULES)
         item = self.processed("q2", "pick a storage", questions=self.QUESTIONS)
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", self.AUTO)
-        self.ok("intake", "apply-rules")
-        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "accepted")
+        self.ok("work-item", "apply-rules")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["status"], "ready")
         self.assertEqual(self.ready(), [])
         self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
 
     def test_an_agent_accepting_again_answers_nothing(self):
         item = self.add("q5", "pick a storage", "--repo", "repo")
         self.record(item["alias"], questions=self.QUESTIONS)
-        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--reason", "x",
+        self.ok("work-item", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--reason", "x",
                 "--by", "agent:triage")
         self.assertEqual(self.ready(), [])
 
@@ -233,7 +233,7 @@ class OwnerQuestionsFirstTests(PushBase):
         rules = {**self.AUTO, "rules": [{"id": "chat", "when": {"source": ["chat"]},
                                          "then": {"priority": "P1", "auto_start": True}}]}
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", rules)
-        item = self.ok("intake", "add", "--source", "chat", "--ref", "q4", "--title", "t", "--requester", "bob")
+        item = self.ok("work-item", "add", "--source", "chat", "--ref", "q4", "--title", "t", "--requester", "bob")
         self.record(item["alias"], questions=self.QUESTIONS)
         self.assertEqual(self.ready(), [])
         self.assertEqual([r["id"] for r in self.decide_rows()], [item["id"]])
@@ -243,7 +243,7 @@ class OwnerQuestionsFirstTests(PushBase):
         self.record(item["alias"])
         self.assertEqual(self.ready(), [item["id"]])
         self.assertEqual(self.decide_rows(), [])
-        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.ok("work-item", "decide", item["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
         self.assertEqual(self.ready(), [item["id"]])
         self.record(item["alias"], questions=self.QUESTIONS[:1])  # processed again: a new question
         self.assertEqual(self.ready(), [])
@@ -253,17 +253,17 @@ class DecideViewTests(PushBase):
     def test_view_selects_owner_related_fresh_new_or_needs_info(self):
         fresh = self.processed("d1", "fresh item", SUGGEST)
         needs = self.processed("d2", "needs info item", SUGGEST)
-        self.ok("intake", "decide", needs["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", needs["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
         self.add("d3", "never processed")
         stale = self.processed("d4", "stale prep", SUGGEST)
-        self.ok("intake", "edit", stale["alias"], "--note", "more detail", "--by", "alice")
-        other = self.ok("intake", "add", "--source", "chat", "--ref", "d5", "--title", "someone else",
+        self.ok("work-item", "edit", stale["alias"], "--note", "more detail", "--by", "alice")
+        other = self.ok("work-item", "add", "--source", "chat", "--ref", "d5", "--title", "someone else",
                         "--requester", "bob")
         self.record(other["alias"], SUGGEST)
-        accepted = self.processed("d6", "already accepted", {"decision": None, "priority": None})
-        self.ok("intake", "decide", accepted["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        accepted = self.processed("d6", "already ready", {"decision": None, "priority": None})
+        self.ok("work-item", "decide", accepted["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
         declined = self.processed("d7", "declined", SUGGEST)
-        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.ok("work-item", "decide", declined["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         rows = self.decide_rows()
         # The needs_info item was decided after its prep, so it is not offered again ...
         self.assertEqual(sorted(r["title"] for r in rows), ["fresh item"])
@@ -271,7 +271,7 @@ class DecideViewTests(PushBase):
         self.assertEqual(row["prep"], {"summary": "a short summary", "digest": SUGGEST, "questions": [], "detail": None, "pushed": None})
         self.assertEqual((row["prep_state"], row["alias"]), ("fresh", fresh["alias"]))
         # ... until its content changes and it is processed again.
-        self.ok("intake", "edit", needs["alias"], "--note", "the answer came", "--by", "alice")
+        self.ok("work-item", "edit", needs["alias"], "--note", "the answer came", "--by", "alice")
         self.assertEqual(sorted(r["title"] for r in self.decide_rows()), ["fresh item"])
         self.record(needs["alias"], SUGGEST)
         self.assertEqual(sorted(r["title"] for r in self.decide_rows()), ["fresh item", "needs info item"])
@@ -281,7 +281,7 @@ class DecideViewTests(PushBase):
         row = self.decide_rows()[0]
         self.assertEqual(row["prep"]["digest"], {"decision": None, "priority": None, "reason": None})
         write_json(self.repo / "project" / "delivery" / "intake-rules.json", {**RULES, "owner": None})
-        rc, env = self.run_cli("intake", "list", "--view", "decide")
+        rc, env = self.run_cli("work-item", "list", "--view", "decide")
         self.assertEqual((rc, env["data"]), (0, []))
         self.assertTrue(any("owner" in w for w in env["warnings"]), env)
 
@@ -294,35 +294,35 @@ class DecideViewTests(PushBase):
         hitl.close_item(self.state, pushed["hitl_id"], reason="dropped", by="me")
         self.assertEqual(self.decide_rows()[0]["prep"]["pushed"]["current"], False)
         # Processing again replaces the prep, so there is no push on record until the next one.
-        self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
+        self.ok("work-item", "edit", item["alias"], "--note", "new facts", "--by", "alice")
         self.record(item["alias"], SUGGEST)
         self.assertIsNone(self.decide_rows()[0]["prep"]["pushed"])
 
     def test_detail_is_the_prep_file_on_this_host_or_null(self):
         item = self.processed("p1", "with details", SUGGEST)
         self.assertIsNone(self.decide_rows()[0]["prep"]["detail"])
-        detail = self.state / "research" / "intake" / item["alias"] / "prep.md"
+        detail = self.state / "research" / "work-items" / item["alias"] / "prep.md"
         detail.parent.mkdir(parents=True)
         detail.write_text("# details\n", encoding="utf-8")
         path = self.tmp / "prep.json"
         write_json(path, {"type": "feature", "summary": "s", "digest": SUGGEST,
-                          "path": f"research/intake/{item['alias']}/prep.md"})
-        self.ok("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:processor")
+                          "path": f"research/work-items/{item['alias']}/prep.md"})
+        self.ok("work-item", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:processor")
         self.assertEqual(self.decide_rows()[0]["prep"]["detail"], str(detail.resolve()))
         # A path recorded on another host (file absent here) shows as null.
         detail.unlink()
         self.assertIsNone(self.decide_rows()[0]["prep"]["detail"])
 
     def test_config_defaults_and_validation(self):
-        cfg = intake_mod.processor_config(None)
+        cfg = work_items_mod.processor_config(None)
         self.assertEqual(cfg, {"push": {"times": ["09:30", "13:30"], "weekdays_only": True}})
-        merged = intake_mod.processor_config({"push": {"weekdays_only": False}})
+        merged = work_items_mod.processor_config({"push": {"weekdays_only": False}})
         self.assertEqual((merged["push"]["weekdays_only"], merged["push"]["times"][0]), (False, "09:30"))
         for bad in ("x", {"other": 1}, {"push": []}, {"push": {"times": []}}, {"push": {"times": ["25:00"]}},
                     {"push": {"weekdays_only": "yes"}}, {"push": {"renotify_days": 3}},
                     {"push": {"auto_send_to_owner": True}}, {"reply_channels": ["session"]}):
-            with self.assertRaises(intake_mod.IntakeError, msg=bad) as ctx:
-                intake_mod.processor_config(bad)
+            with self.assertRaises(work_items_mod.WorkItemError, msg=bad) as ctx:
+                work_items_mod.processor_config(bad)
             self.assertEqual(ctx.exception.code, "usage")
 
 
@@ -340,25 +340,25 @@ class PushTests(PushBase):
         ha = by_ref[a["id"]]
         self.assertEqual((ha["hitl_type"], ha["choices"], ha["recommended"]),
                          ("triage_decision", ["accept", "decline", "defer", "needs_info"], "accept"))
-        prep_a = self.ok("intake", "show", a["alias"])["prep"]
-        self.assertEqual(ha["origin"], {"kind": "record", "record_kind": "intake", "ref": a["id"],
-                                        "basis": prep_a["basis"], "prep_hash": intake_mod.prep_hash(prep_a),
+        prep_a = self.ok("work-item", "show", a["alias"])["prep"]
+        self.assertEqual(ha["origin"], {"kind": "record", "record_kind": "work_item", "ref": a["id"],
+                                        "basis": prep_a["basis"], "prep_hash": work_items_mod.prep_hash(prep_a),
                                         "blocked": {"duplicate": "no_duplicate_target"},
                                         "inputs": {"decline": ["reason"], "defer": ["reason"], "needs_info": ["reason"]}})
-        self.assertRegex(ha["title"], r"^IN-\S+ first item$")
+        self.assertRegex(ha["title"], r"^WI-\S+ first item$")
         for text in ("建议 接受 P2", "理由：small and clear", "摘要：why it matters"):
             self.assertIn(text, ha["body"])
         self.assertEqual(by_ref[b["id"]]["recommended"], "defer")
         overview = hitl.get(self.state, first["overview"])
         self.assertEqual((overview["status"], overview["close_reason"], overview["choices"]), ("closed", "notice", []))
-        self.assertEqual(overview["title"], "待决定 intake：2 条")
+        self.assertEqual(overview["title"], "待决定工作项：2 条")
         # Both pending items are in the overview, and each carries the push record.
         self.assertEqual(len(overview["body"].split("\n")), 2)
-        self.assertRegex(overview["body"], r"IN-\S+ first item — 建议 接受 P2")
+        self.assertRegex(overview["body"], r"WI-\S+ first item — 建议 接受 P2")
         pushed = {r["title"]: r["prep"]["pushed"] for r in self.decide_rows()}
         self.assertEqual(pushed["first item"]["hitl_id"], ha["id"])
         self.assertTrue(all(p["current"] for p in pushed.values()))
-        history = self.ok("intake", "show", a["alias"])["history"]
+        history = self.ok("work-item", "show", a["alias"])["history"]
         self.assertEqual(history[-1]["event"], "prep_pushed")
         # The same basis keeps its HITL item; the overview still lists everything.
         second = self.push()
@@ -369,7 +369,7 @@ class PushTests(PushBase):
         self.assertEqual(again["body"], overview["body"])
         self.assertEqual(len(self.hitl_open()), 2)
         # New facts and a new prep: the old item is superseded and a new one opened.
-        self.ok("intake", "edit", a["alias"], "--note", "the facts changed", "--by", "alice")
+        self.ok("work-item", "edit", a["alias"], "--note", "the facts changed", "--by", "alice")
         self.record(a["alias"], {**SUGGEST, "priority": "P1"})
         third = self.push()
         self.assertEqual((len(third["opened"]), third["superseded"], len(third["kept"])), (1, [ha["id"]], 1))
@@ -405,8 +405,8 @@ class PushTests(PushBase):
         self.fails("hitl", "answer", hid, "accept", "--by", "me", code=3, error="stale")
         self.assertEqual(hitl.get(self.state, hid)["status"], "open")
         new = self.push()["opened"][0]
-        self.assertEqual(self.ok("hitl", "answer", new, "accept", "--by", "me", "--text", "yes")["intake"]["status"],
-                         "accepted")
+        self.assertEqual(self.ok("hitl", "answer", new, "accept", "--by", "me", "--text", "yes")["work_item"]["status"],
+                         "ready")
 
     def test_items_and_overview_carry_quick_replies(self):
         a = self.processed("r1", "suggested", SUGGEST, questions=["Who reviews it?"])
@@ -414,7 +414,7 @@ class PushTests(PushBase):
         out = self.push()
         by_ref = {h["origin"]["ref"]: h for h in self.hitl_open()}
         ha = by_ref[a["id"]]
-        ref = self.ok("intake", "show", a["alias"])
+        ref = self.ok("work-item", "show", a["alias"])
         name = ref.get("number") or ref["alias"]
         labels = [q["label"] for q in ha["quick_replies"]]
         self.assertEqual(labels, ["接受 P2（建议）", "拒绝", "推迟", "待补充", "💬 展开说说"])
@@ -425,19 +425,19 @@ class PushTests(PushBase):
         self.assertEqual(overview["quick_replies"], [{"label": "✅ 全部按建议（1 条）", "text": f"全部按建议：{name}"}])
 
     def test_the_all_suggested_reply_is_left_out_when_it_cannot_name_every_item(self):
-        rows = [{"alias": f"IN-{i:08x}", "offer": {"recommended": "accept"}} for i in range(60)]
-        self.assertEqual(intake_mod.overview_quick_replies(rows), [])
-        self.assertEqual(len(intake_mod.overview_quick_replies(rows[:3])), 1)
+        rows = [{"alias": f"WI-{i:08x}", "offer": {"recommended": "accept"}} for i in range(60)]
+        self.assertEqual(work_items_mod.overview_quick_replies(rows), [])
+        self.assertEqual(len(work_items_mod.overview_quick_replies(rows[:3])), 1)
 
     def test_questions_are_validated(self):
         item = self.add("q3", "bad questions")
         for bad in ("one", [""], [1], ["q"] * 6, ["x" * 201]):
             path = self.tmp / "bad.json"
             write_json(path, {"type": "feature", "summary": "s", "questions": bad})
-            rc, env = self.run_cli("intake", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:p")
+            rc, env = self.run_cli("work-item", "prep-record", item["alias"], "--data", f"@{path}", "--by", "agent:p")
             self.assertEqual((rc, env["ok"], env["error"]["code"]), (2, False, "usage"), bad)
         self.record(item["alias"], SUGGEST, questions=[])
-        self.assertNotIn("questions", self.ok("intake", "show", item["alias"])["prep"])
+        self.assertNotIn("questions", self.ok("work-item", "show", item["alias"])["prep"])
 
     def test_duplicate_is_offered_only_with_a_kept_item(self):
         keep = self.add("k0", "kept")
@@ -449,23 +449,23 @@ class PushTests(PushBase):
     def test_an_unchanged_push_records_nothing_new_and_overviews_are_closed(self):
         item = self.processed("u1", "steady", SUGGEST)
         stale_overview = hitl.open_item(self.state, hitl_type="triage_decision", title="old overview", body="x",
-                                        origin={"kind": "notice", "record_kind": "intake"})
+                                        origin={"kind": "notice", "record_kind": "work_item"})
         first = self.push()
         self.assertEqual(first["pushed"], 1)
         second = self.push()
         self.assertEqual((second["pushed"], len(second["kept"])), (0, 1))
-        events = [e for e in self.ok("intake", "show", item["alias"])["history"] if e.get("event") == "prep_pushed"]
+        events = [e for e in self.ok("work-item", "show", item["alias"])["history"] if e.get("event") == "prep_pushed"]
         self.assertEqual(len(events), 1)
         self.assertEqual(hitl.get(self.state, stale_overview["id"])["status"], "closed")
         overviews = [h for h in self.hitl_all() if (h.get("origin") or {}).get("kind") == "notice"]
         self.assertEqual(len(overviews), 3)
-        self.assertTrue(all(h["status"] == "closed" and h["origin"]["record_kind"] == "intake" for h in overviews))
+        self.assertTrue(all(h["status"] == "closed" and h["origin"]["record_kind"] == "work_item" for h in overviews))
 
     def test_dry_run_writes_nothing(self):
         a = self.processed("r1", "kept later", SUGGEST)
         self.processed("r2", "plain", SUGGEST)
         self.push()
-        self.ok("intake", "edit", a["alias"], "--note", "new facts", "--by", "alice")
+        self.ok("work-item", "edit", a["alias"], "--note", "new facts", "--by", "alice")
         self.record(a["alias"], SUGGEST)
         self.processed("r3", "brand new", SUGGEST)
         before = (self.state / "hitl" / "items.jsonl").read_text()
@@ -486,7 +486,7 @@ class PushTests(PushBase):
     def test_items_no_longer_pending_are_closed(self):
         item = self.processed("z1", "decided elsewhere", SUGGEST)
         self.push()
-        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
         out = self.push()
         self.assertEqual((out["pending"], out["reason"], len(out["closed"])), (0, "nothing_due", 1))
         self.assertEqual(self.hitl_open(), [])
@@ -501,13 +501,13 @@ class PushTests(PushBase):
         sent = {c["title"]: c for c in self.calls() if c["kind"] == "send"}
         self.assertEqual(len(sent), 3)  # two items and the overview, together
         self.assertEqual(sorted(f["id"] for f in out["flushed"]), sorted(c["id"] for c in sent.values()))
-        self.assertIn("待决定 intake：2 条", sent)
+        self.assertIn("待决定工作项：2 条", sent)
         self.assertNotIn("bob@example.com", sent[next(t for t in sent if "send one" in t)]["body"])
         self.assertIn("<email>", sent[next(t for t in sent if "send one" in t)]["body"])
         # A second run re-sends only the overview: each item goes once per outlet (G4).
         delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
         titles = [c["title"] for c in self.calls() if c["kind"] == "send"]
-        self.assertEqual(titles.count("待决定 intake：2 条"), 2)
+        self.assertEqual(titles.count("待决定工作项：2 条"), 2)
         self.assertEqual(len(titles), 4)
         self.assertIsNotNone(a)
 
@@ -531,7 +531,7 @@ class PushTests(PushBase):
         retried = hitl.flush(self.state, **ctx)
         self.assertEqual(len(retried), 2)
         titles = [c["title"] for c in self.calls() if c["kind"] == "send"]
-        self.assertIn("待决定 intake：1 条", titles)
+        self.assertIn("待决定工作项：1 条", titles)
         ov_after = hitl.get(self.state, out["overview"])
         self.assertEqual((ov_after["status"], ov_after["close_reason"], ov_after["queued"]),
                          ("closed", "notice", False))
@@ -555,8 +555,8 @@ class PushTests(PushBase):
         second = delivery_mod.intake_push(conf, q, self.state, args, now_dt=T0, loome_root=root)
         self.assertEqual(hitl.get(self.state, first["overview"])["status"], "closed")
         self.assertEqual(hitl.get(self.state, second["overview"])["status"], "closed")
-        sent_overviews = [c["title"] for c in self.calls() if "待决定 intake" in c["title"]]
-        self.assertEqual(sent_overviews, ["待决定 intake：2 条"])
+        sent_overviews = [c["title"] for c in self.calls() if "待决定工作项" in c["title"]]
+        self.assertEqual(sent_overviews, ["待决定工作项：2 条"])
 
     def test_an_overview_the_policy_holds_or_drops_closes_at_once(self):
         """[IN-a3bdcc86] only an overview waiting for an outlet stays open; no flush ever sends a held one."""
@@ -574,7 +574,7 @@ class PushTests(PushBase):
     def test_bad_config_is_a_usage_error(self):
         self.processed("b1", "item", SUGGEST)
         self.configure(processor={"push": {"auto_send_to_owner": True}})
-        self.fails("intake", "push", "--by", "x", "--dry-run", code=2, error="usage")
+        self.fails("work-item", "push", "--by", "x", "--dry-run", code=2, error="usage")
 
 
 class HitlAnswerTests(PushBase):
@@ -591,26 +591,26 @@ class HitlAnswerTests(PushBase):
         out = self.answer(h, "accept")
         self.assertEqual((out["item"]["status"], out["item"]["answer"]), ("closed", "accept"))
         self.assertEqual(out["dispatch"]["kind"], "record")
-        self.assertEqual((out["intake"]["status"], out["intake"]["applied"]), ("accepted", ["decision accept P2"]))
-        shown = self.ok("intake", "show", item["alias"])
-        self.assertEqual((shown["status"], shown["priority"]), ("accepted", "P2"))
+        self.assertEqual((out["work_item"]["status"], out["work_item"]["applied"]), ("ready", ["decision accept P2"]))
+        shown = self.ok("work-item", "show", item["alias"])
+        self.assertEqual((shown["status"], shown["priority"]), ("ready", "P2"))
         self.assertEqual(self.decide_rows(), [])
         # The same answer again applies nothing twice.
         again = self.answer(h, "accept")
-        self.assertIsNone(again["intake"])
+        self.assertIsNone(again["work_item"])
 
     def test_priority_override_decline_reason_and_text_fallback(self):
         item = self.processed("a2", "override", SUGGEST)
         out = self.answer(self.pushed_hitl(item), "accept", "--priority", "P0")
-        self.assertEqual(out["intake"]["applied"], ["decision accept P0"])
+        self.assertEqual(out["work_item"]["applied"], ["decision accept P0"])
         other = self.processed("a3", "decline me", SUGGEST)
         out = self.answer(self.pushed_hitl(other), "decline", "--reason", "not now")
-        self.assertEqual(out["intake"]["status"], "declined")
-        self.assertEqual(self.ok("intake", "show", other["alias"])["history"][-2]["reason"], "not now")
+        self.assertEqual(out["work_item"]["status"], "declined")
+        self.assertEqual(self.ok("work-item", "show", other["alias"])["history"][-2]["reason"], "not now")
         third = self.processed("a4", "by text", SUGGEST)
         out = self.answer(self.pushed_hitl(third), "defer", "--text", "after the release")
-        self.assertEqual(out["intake"]["status"], "deferred")
-        self.assertEqual(self.ok("intake", "show", third["alias"])["history"][-2]["reason"], "after the release")
+        self.assertEqual(out["work_item"]["status"], "deferred")
+        self.assertEqual(self.ok("work-item", "show", third["alias"])["history"][-2]["reason"], "after the release")
 
     def test_the_suggestion_reason_goes_only_with_the_suggested_decision(self):
         item = self.processed("a5", "no reason for a decline", SUGGEST)
@@ -622,32 +622,32 @@ class HitlAnswerTests(PushBase):
     def test_a_changed_prep_is_stale_and_the_hitl_item_stays_open(self):
         item = self.processed("t1", "will change", SUGGEST)
         h = self.pushed_hitl(item)
-        self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
+        self.ok("work-item", "edit", item["alias"], "--note", "new facts", "--by", "alice")
         self.record(item["alias"], {**SUGGEST, "priority": "P3"})  # processed again: a new basis
         err = self.fails("hitl", "answer", h["id"], "accept", "--by", "alice", code=3, error="stale")
         self.assertEqual(err["prep_state"], "changed")
         self.assertEqual(hitl.get(self.state, h["id"])["status"], "open")
-        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["status"], "intake")
 
     def test_a_failed_validation_leaves_the_hitl_item_open(self):
         item = self.processed("f1", "no priority", {"decision": "accept", "priority": None, "reason": "r"})
         h = self.pushed_hitl(item)
         self.fails("hitl", "answer", h["id"], "accept", "--by", "alice", code=2, error="usage")
         self.assertEqual(hitl.get(self.state, h["id"])["status"], "open")
-        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["status"], "intake")
         out = self.answer(h, "accept", "--priority", "P2")  # the owner supplies it and it goes through
-        self.assertEqual(out["intake"]["status"], "accepted")
-        bug = self.processed("f2", "a bug", SUGGEST, "--kind", "bug", ptype="bug")
+        self.assertEqual(out["work_item"]["status"], "ready")
+        bug = self.processed("f2", "a bug", SUGGEST, "--type", "bug", ptype="bug")
         hb = self.pushed_hitl(bug)
         self.fails("hitl", "answer", hb["id"], "accept", "--by", "alice", code=1, error="gate")
         self.assertEqual(hitl.get(self.state, hb["id"])["status"], "open")
 
     def test_the_decision_fires_the_same_callbacks_as_prep_apply(self):
         item = self.processed("c1", "with a callback", SUGGEST)
-        self.ok("intake", "callback-add", item["alias"], "--by", "alice",
-                "--callback", json.dumps({"kind": "unblock", "on": "intake.accepted"}))
+        self.ok("work-item", "callback-add", item["alias"], "--by", "alice",
+                "--callback", json.dumps({"kind": "unblock", "on": "work_item.ready"}))
         out = self.answer(self.pushed_hitl(item), "accept")
-        self.assertEqual([c["event"] for c in out["intake"]["callbacks"]], ["intake.accepted"])
+        self.assertEqual([c["event"] for c in out["work_item"]["callbacks"]], ["work_item.ready"])
 
     def test_the_effective_priority_and_reason_are_recorded_with_the_answer(self):
         item = self.processed("m1", "recorded", SUGGEST)
@@ -665,18 +665,18 @@ class HitlAnswerTests(PushBase):
         h = self.pushed_hitl(item)
         # The item was closed (with the recorded effective values) but the decision never landed.
         hitl.answer(self.state, h["id"], "accept", by="alice", meta={"priority": "P0", "reason": "r"})
-        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["status"], "intake")
         out = self.answer(h, "accept")
-        self.assertEqual(out["intake"]["applied"], ["decision accept P0"])
-        self.assertEqual(self.ok("intake", "show", item["alias"])["priority"], "P0")
-        self.assertIsNone(self.answer(h, "accept")["intake"])  # now it is applied: nothing twice
+        self.assertEqual(out["work_item"]["applied"], ["decision accept P0"])
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["priority"], "P0")
+        self.assertIsNone(self.answer(h, "accept")["work_item"])  # now it is applied: nothing twice
 
     def test_non_intake_answers_are_unchanged(self):
         it = hitl.open_item(self.state, hitl_type="permission_admin", title="Allow?", choices=["yes", "no"],
                             origin={"kind": "run", "mode": "question", "run_id": "r1"})
         out = self.ok("hitl", "answer", it["id"], "yes", "--by", "alice")
         self.assertEqual((out["item"]["status"], out["dispatch"]["kind"]), ("closed", "run"))
-        self.assertNotIn("intake", out)
+        self.assertNotIn("work_item", out)
 
 
 class ReproFirstTests(PushBase):
@@ -692,25 +692,25 @@ class ReproFirstTests(PushBase):
         write_json(self.state / "autopilot" / "last_tick.json", {"at": at.isoformat(timespec="seconds")})
 
     def bug(self, ref, digest=SUGGEST, *extra, requester=None):
-        item = self.ok("intake", "add", "--source", "manual", "--ref", ref, "--title", f"bug {ref}", "--kind", "bug",
+        item = self.ok("work-item", "add", "--source", "manual", "--ref", ref, "--title", f"bug {ref}", "--type", "bug",
                        "--repo", "svc", *(("--requester", requester) if requester else ()), *extra)
         self.record(item["alias"], digest, ptype="bug")
         return item
 
     def basis(self, item):
         _conf, q = self.inproc()
-        return intake_mod.repro_basis(q.load(item["id"])[0])
+        return work_items_mod.repro_basis(q.load(item["id"])[0])
 
     def result(self, item, outcome, run_id="run-1", **fields):
         _conf, q = self.inproc()
-        fields.setdefault("basis", intake_mod.repro_basis(q.load(item["id"])[0]))
+        fields.setdefault("basis", work_items_mod.repro_basis(q.load(item["id"])[0]))
         return q.repro_result(item["id"], {"outcome": outcome, "run_id": run_id, **fields}, by="autopilot")
 
     def question(self, item):
         return next((h for h in self.hitl_open() if (h["origin"] or {}).get("ref") == item["id"]), None)
 
     def show(self, item):
-        return self.ok("intake", "show", item["alias"])
+        return self.ok("work-item", "show", item["alias"])
 
     def test_a_bug_without_a_reproduction_is_held_then_asked_with_the_evidence(self):
         """The IN-9057c83c case: manual bug, no requester, no rule, suggestion "accept", an old open question."""
@@ -719,19 +719,19 @@ class ReproFirstTests(PushBase):
         prep = self.show(item)["prep"]
         old = hitl.open_item(self.state, hitl_type="triage_decision", title="t", recommended="accept",
                              choices=["accept", "decline", "defer", "needs_info"],
-                             origin={"kind": "record", "record_kind": "intake", "ref": item["id"],
-                                     "basis": prep["basis"], "prep_hash": intake_mod.prep_hash(prep)})
+                             origin={"kind": "record", "record_kind": "work_item", "ref": item["id"],
+                                     "basis": prep["basis"], "prep_hash": work_items_mod.prep_hash(prep)})
         out = self.push()
         self.assertEqual((out["pending"], out["opened"], out["superseded"], [h["id"] for h in out["held"]]),
                          (0, [], [old["id"]], [item["id"]]))
         self.assertEqual(self.hitl_open(), [])
-        rc, env = self.run_cli("intake", "list", "--view", "decide")
+        rc, env = self.run_cli("work-item", "list", "--view", "decide")
         self.assertEqual((rc, env["data"]), (0, []))
         self.assertTrue(any(item["alias"] in w for w in env["warnings"]), env)
 
         self.result(item, "reproduced", evidence="tests/test_stats.py fails with a timeout", commit="abc123")
         shown = self.show(item)
-        self.assertEqual((shown["status"], shown["prep_state"], shown["repro"]["run_id"]), ("new", "fresh", "run-1"))
+        self.assertEqual((shown["status"], shown["prep_state"], shown["repro"]["run_id"]), ("intake", "fresh", "run-1"))
         self.assertEqual(self.push()["pending"], 1)
         asked = self.question(item)
         self.assertEqual((asked["choices"], asked["recommended"]), (["accept", "decline", "defer"], "accept"))
@@ -741,7 +741,7 @@ class ReproFirstTests(PushBase):
         self.assertIn("待补充（没有可以询问的人）", asked["body"])
         self.assertEqual(self.push()["kept"], [asked["id"]])
         done = self.ok("hitl", "answer", asked["id"], "accept", "--by", "alice")
-        self.assertEqual(done["intake"]["status"], "accepted")
+        self.assertEqual(done["work_item"]["status"], "ready")
 
     def test_without_an_autopilot_the_question_comes_without_accept(self):
         item = self.bug("b2", requester="alice")
@@ -757,10 +757,10 @@ class ReproFirstTests(PushBase):
         self.assertEqual((row["repro"], row["prep"]["pushed"]["current"]),
                          ({"state": "not_attempted", "code": "autopilot_off"}, True))
         self.fails("hitl", "answer", asked["id"], "accept", "--by", "alice", code=1, error="gate")
-        err = self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=1, error="gate")
+        err = self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", code=1, error="gate")
         self.assertEqual(err["blocked"], "needs_repro")
         # A reproduction recorded by hand makes the old choices wrong: the question is asked again.
-        self.ok("intake", "repro", item["alias"], "--evidence", "failing test", "--by", "alice")
+        self.ok("work-item", "repro", item["alias"], "--evidence", "failing test", "--by", "alice")
         out = self.push()
         self.assertEqual(out["superseded"], [asked["id"]])
         self.assertEqual(self.question(item)["recommended"], "accept")
@@ -768,18 +768,18 @@ class ReproFirstTests(PushBase):
     def test_a_bug_the_autopilot_cannot_take_is_asked_about(self):
         self.autopilot_on()
         # 0-repo and 2-repo resolvable bugs are eligible for autopilot repro (held in decide view).
-        item0 = self.ok("intake", "add", "--source", "manual", "--ref", "b3", "--title", "no repo", "--kind", "bug")
+        item0 = self.ok("work-item", "add", "--source", "manual", "--ref", "b3", "--title", "no repo", "--type", "bug")
         self.record(item0["alias"], SUGGEST, ptype="bug")
         multi_ok = self.bug("b3m")
         (self.tmp / "other").mkdir(exist_ok=True)
-        self.ok("intake", "edit", multi_ok["alias"], "--repo", "svc", "--repo", "other", "--by", "alice")
+        self.ok("work-item", "edit", multi_ok["alias"], "--repo", "svc", "--repo", "other", "--by", "alice")
         self.record(multi_ok["alias"], SUGGEST, ptype="bug")
         # 1-repo unresolvable and 2-repo with one unresolvable fail with repo_not_resolvable.
         gone = self.bug("b4")
-        self.ok("intake", "edit", gone["alias"], "--repo", "nowhere", "--by", "alice")
+        self.ok("work-item", "edit", gone["alias"], "--repo", "nowhere", "--by", "alice")
         self.record(gone["alias"], SUGGEST, ptype="bug")
         gone_multi = self.bug("b5")
-        self.ok("intake", "edit", gone_multi["alias"], "--repo", "svc", "--repo", "nowhere", "--by", "alice")
+        self.ok("work-item", "edit", gone_multi["alias"], "--repo", "svc", "--repo", "nowhere", "--by", "alice")
         self.record(gone_multi["alias"], SUGGEST, ptype="bug")
         codes = {r["id"]: r["repro"]["code"] for r in self.decide_rows()}
         self.assertEqual(codes, {gone["id"]: "repo_not_resolvable", gone_multi["id"]: "repo_not_resolvable"})
@@ -791,17 +791,17 @@ class ReproFirstTests(PushBase):
 
     def test_push_prep_apply_and_decide_agree_on_what_works(self):
         kept, closed = self.add("k1", "kept"), self.add("k2", "closed")
-        self.ok("intake", "decide", closed["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.ok("work-item", "decide", closed["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         plain = {"decision": None, "priority": None, "reason": None}
         cases = [self.processed("m1", "feature", SUGGEST), self.bug("m2"), self.bug("m3", requester="alice"),
-                 self.processed("m4", "turns out a bug", {**SUGGEST, "kind": "bug"}),
+                 self.processed("m4", "turns out a bug", {**SUGGEST, "type": "bug"}),
                  self.processed("m5", "dup", {**plain, "duplicate_of": kept["alias"]}),
                  self.processed("m6", "closed dup", {**plain, "attach_to": closed["alias"]})]
         fixed = self.bug("m7")
-        self.ok("intake", "repro", fixed["alias"], "--evidence", "x", "--by", "a")
+        self.ok("work-item", "repro", fixed["alias"], "--evidence", "x", "--by", "a")
         cases.append(fixed)
         waiting = self.processed("m8", "asked", SUGGEST)
-        self.ok("intake", "decide", waiting["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        self.ok("work-item", "decide", waiting["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
         self.record(waiting["alias"], SUGGEST)
         cases.append(waiting)
         self.push()
@@ -811,7 +811,7 @@ class ReproFirstTests(PushBase):
         for item in cases:
             offer = rows[item["id"]]["offer"]
             self.assertEqual(self.question(item)["choices"], offer["choices"])
-            for decision in intake_mod.DECISIONS:
+            for decision in work_items_mod.DECISIONS:
                 args = SimpleNamespace(id=item["id"], by="alice", decision=decision, priority="P1", reason="r", dry_run=True)
                 code = offer["blocked"].get(decision)
                 seen.add(code)
@@ -820,12 +820,12 @@ class ReproFirstTests(PushBase):
                         self.assertEqual(q.prep_apply(args)["effective"]["decision"], decision)
                         continue
                     self.assertNotIn(decision, offer["choices"])
-                    with self.assertRaises(intake_mod.IntakeError) as caught:
+                    with self.assertRaises(work_items_mod.WorkItemError) as caught:
                         q.prep_apply(args)
                     self.assertEqual(caught.exception.extra["blocked"], code)
                     # A kind correction is `prep-apply`'s own; `decide` sees the bug once the kind is changed.
-                    if decision == "accept" and rows[item["id"]].get("kind") == "bug":
-                        with self.assertRaises(intake_mod.IntakeError) as caught:
+                    if decision == "accept" and rows[item["id"]].get("type") == "bug":
+                        with self.assertRaises(work_items_mod.WorkItemError) as caught:
                             q.decide(SimpleNamespace(
                                 id=item["id"], decision=decision, by="alice", priority="P1", reason="r", duplicate_of=None,
                                 auto_start=False, due=None, revisit_at=None, waiting_on=None, repro=None))
@@ -842,7 +842,7 @@ class ReproFirstTests(PushBase):
         self.autopilot_on()
         blocked, failed = self.bug("r1"), self.bug("r2", requester="alice")
         res = self.result(blocked, "blocked", needs="a DEV database", evidence="no stub shows it")
-        self.assertEqual((res["status"], res["recorded"], res["asks_owner"]), ("new", True, True))
+        self.assertEqual((res["status"], res["recorded"], res["asks_owner"]), ("intake", True, True))
         self.result(failed, "failed", run_id="run-2", code="timeout")
         self.push()
         asked = self.question(blocked)
@@ -850,14 +850,14 @@ class ReproFirstTests(PushBase):
         self.assertIn("缺少：a DEV database", asked["body"])
         self.assertIn("--review --note", asked["body"])
         self.assertIn("执行超时", self.question(failed)["body"])
-        self.assertEqual({self.show(i)["status"] for i in (blocked, failed)}, {"new"})
-        self.assertEqual(self.ok("intake", "list", "--reason-code", "cannot_reproduce"), [])
+        self.assertEqual({self.show(i)["status"] for i in (blocked, failed)}, {"intake"})
+        self.assertEqual(self.ok("work-item", "list", "--reason-code", "cannot_reproduce"), [])
 
     def test_not_reproduced_declines_is_listed_and_announced_once(self):
         self.autopilot_on()
         item = self.bug("n1", SUGGEST, "--callback", json.dumps(
-            {"id": "cb1", "kind": "notify", "on": ["intake.declined"], "target": "reporter"}), requester="alice")
-        self.ok("intake", "attach-report", item["alias"], "--source", "chat", "--ref", "rep-1", "--requester", "bob")
+            {"id": "cb1", "kind": "notify", "on": ["work_item.declined"], "target": "reporter"}), requester="alice")
+        self.ok("work-item", "attach-report", item["alias"], "--source", "chat", "--ref", "rep-1", "--requester", "bob")
         self.record(item["alias"], SUGGEST, ptype="bug")
         res = self.result(item, "not_reproduced", evidence="ran the steps, page loads", environment="node 20",
                           commit="abc123")
@@ -872,15 +872,15 @@ class ReproFirstTests(PushBase):
         self.assertEqual(attempt["reporters_not_told"], ["bob"])
         self.assertFalse((self.state / "callbacks" / "outbox.jsonl").exists())
 
-        row, = self.ok("intake", "list", "--reason-code", "cannot_reproduce")
+        row, = self.ok("work-item", "list", "--reason-code", "cannot_reproduce")
         self.assertEqual((row["alias"], row["title"], row["reason_code"], row["repro_attempt"]["run_id"]),
                          (item["alias"], "bug n1", "cannot_reproduce", "run-1"))
         self.assertTrue(row["repro_attempt"]["at"])
-        self.assertIn(f"intake edit {item['alias']} --review --note", row["reopen"])
+        self.assertIn(f"work-item edit {item['alias']} --review --note", row["reopen"])
 
         import landscape
         _conf, q = self.inproc()
-        snap = landscape._intake(q.data, q.project, False, set())
+        snap = landscape._work_items(q.data, q.project, False, set())
         self.assertEqual([i["repro_attempt"]["run_id"] for i in snap["auto_declined"]], ["run-1"])
 
         out = self.push()  # nothing to decide, but the owner still hears of it, once
@@ -891,7 +891,7 @@ class ReproFirstTests(PushBase):
         self.assertIn(item["alias"], overview["body"])
         self.assertIn("--reason-code cannot_reproduce", overview["body"])
         self.assertEqual(self.push()["reason"], "nothing_due")
-        self.assertEqual(len(self.ok("intake", "list", "--reason-code", "cannot_reproduce")), 1)
+        self.assertEqual(len(self.ok("work-item", "list", "--reason-code", "cannot_reproduce")), 1)
 
     def test_an_undelivered_overview_names_the_declined_bug_again(self):
         item = self.bug("n2")
@@ -904,12 +904,12 @@ class ReproFirstTests(PushBase):
         self.autopilot_on()
         item = self.bug("o1")
         self.result(item, "not_reproduced", evidence="passes")
-        err = self.fails("intake", "edit", item["alias"], "--review", "--title", "x", "--by", "alice",
+        err = self.fails("work-item", "edit", item["alias"], "--review", "--title", "x", "--by", "alice",
                          code=1, error="state")
         self.assertIn("--review --note", err["message"])
-        self.fails("intake", "edit", item["alias"], "--note", "x", "--by", "alice", code=1, error="state")
-        out = self.ok("intake", "edit", item["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
-        self.assertEqual((out["status"], out["repro_retry"]), ("new", True))
+        self.fails("work-item", "edit", item["alias"], "--note", "x", "--by", "alice", code=1, error="state")
+        out = self.ok("work-item", "edit", item["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        self.assertEqual((out["status"], out["repro_retry"]), ("intake", True))
         shown = self.show(item)
         self.assertEqual((shown.get("repro_attempt"), shown.get("reason_code"), shown["repro_released"]),
                          (None, None, ["run-1"]))
@@ -918,26 +918,26 @@ class ReproFirstTests(PushBase):
         self.assertEqual(self.result(item, "not_reproduced", run_id="run-2", evidence="again")["status"], "declined")
         # A person's own decline is not reopened this way.
         other = self.bug("o2")
-        self.ok("intake", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
-        self.fails("intake", "edit", other["alias"], "--review", "--note", "x", "--by", "alice", code=1, error="state")
+        self.ok("work-item", "decide", other["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.fails("work-item", "edit", other["alias"], "--review", "--note", "x", "--by", "alice", code=1, error="state")
 
     def test_a_run_never_declines_an_item_that_changed_since_it_started(self):
         """A person's `needs_info` on a rule-matched bug without a prep, new information, or no basis at all."""
         self.autopilot_on()
-        asked = self.ok("intake", "add", "--source", "manual", "--ref", "c1", "--title", "t", "--kind", "bug",
+        asked = self.ok("work-item", "add", "--source", "manual", "--ref", "c1", "--title", "t", "--type", "bug",
                         "--repo", "svc")
         noted, unknown = self.bug("c2"), self.bug("c3")
         asked_basis, noted_basis = self.basis(asked), self.basis(noted)
-        self.ok("intake", "decide", asked["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
-        edited = self.ok("intake", "edit", noted["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
+        self.ok("work-item", "decide", asked["alias"], "--decision", "needs_info", "--waiting-on", "bob", "--by", "alice")
+        edited = self.ok("work-item", "edit", noted["alias"], "--review", "--note", "only with 300 classes", "--by", "alice")
         self.assertNotIn("repro_retry", edited)
-        for item, basis, status in ((asked, asked_basis, "needs_info"), (noted, noted_basis, "new"), (unknown, None, "new")):
+        for item, basis, status in ((asked, asked_basis, "needs_info"), (noted, noted_basis, "intake"), (unknown, None, "intake")):
             res = self.result(item, "not_reproduced", evidence="passes", basis=basis)
             self.assertEqual((res["status"], res["recorded"]), (status, True))
             self.assertEqual(self.show(item)["repro_attempt"]["outcome"], "not_reproduced")
         theirs = self.bug("c4", requester="bob")  # its question does not go to the owner: the tick opens a notice
         res = self.result(theirs, "not_reproduced", evidence="passes", basis="old")
-        self.assertEqual((res["status"], res["asks_owner"]), ("new", False))
+        self.assertEqual((res["status"], res["asks_owner"]), ("intake", False))
         self.record(noted["alias"], SUGGEST, ptype="bug")
         self.push()
         self.assertIn("没有自动拒绝", self.question(noted)["body"])
@@ -963,22 +963,22 @@ class ReproFirstTests(PushBase):
 
     def test_a_result_never_overrides_a_person_or_a_reproduction(self):
         later, fixed = self.bug("p1"), self.bug("p2")
-        self.ok("intake", "decide", later["alias"], "--decision", "defer", "--reason", "later", "--by", "alice")
+        self.ok("work-item", "decide", later["alias"], "--decision", "defer", "--reason", "later", "--by", "alice")
         self.assertEqual(self.result(later, "not_reproduced", evidence="passes")["status"], "deferred")
-        self.ok("intake", "repro", fixed["alias"], "--evidence", "fails", "--by", "alice")
+        self.ok("work-item", "repro", fixed["alias"], "--evidence", "fails", "--by", "alice")
         self.assertFalse(self.result(fixed, "not_reproduced", evidence="passes")["recorded"])
-        self.assertEqual(self.show(fixed)["status"], "new")
+        self.assertEqual(self.show(fixed)["status"], "intake")
 
 
 class PrepApplyTests(PushBase):
     def apply(self, ref, *extra):
-        return self.ok("intake", "prep-apply", ref, "--by", "alice", *extra)
+        return self.ok("work-item", "prep-apply", ref, "--by", "alice", *extra)
 
     def test_accept_with_the_suggested_priority(self):
         item = self.processed("x1", "accept me", SUGGEST)
         out = self.apply(item["alias"])
-        self.assertEqual((out["id"], out["status"], out["applied"]), (item["id"], "accepted", ["decision accept P2"]))
-        shown = self.ok("intake", "show", item["alias"])
+        self.assertEqual((out["id"], out["status"], out["applied"]), (item["id"], "ready", ["decision accept P2"]))
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual((shown["priority"], shown["history"][-1]["event"]), ("P2", "prep_applied"))
         self.assertEqual(shown["history"][-1]["applied"], ["decision accept P2"])
 
@@ -992,23 +992,23 @@ class PrepApplyTests(PushBase):
 
     def test_missing_pieces_are_refused_by_decide(self):
         item = self.processed("x4", "needs priority", {"decision": "accept", "priority": None, "reason": "r"})
-        self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=2, error="usage")
+        self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", code=2, error="usage")
         item = self.processed("x5", "defer without reason", {"decision": "defer", "priority": None, "reason": None})
-        self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=2, error="usage")
-        bug = self.processed("x6", "a bug", SUGGEST, "--kind", "bug", ptype="bug")
-        self.fails("intake", "prep-apply", bug["alias"], "--by", "alice", code=1, error="gate")
-        self.assertEqual(self.ok("intake", "show", bug["alias"])["status"], "new")
+        self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", code=2, error="usage")
+        bug = self.processed("x6", "a bug", SUGGEST, "--type", "bug", ptype="bug")
+        self.fails("work-item", "prep-apply", bug["alias"], "--by", "alice", code=1, error="gate")
+        self.assertEqual(self.ok("work-item", "show", bug["alias"])["status"], "intake")
 
     def test_needs_info_waits_on_the_requester(self):
         item = self.processed("x7", "ask", {"decision": "needs_info", "priority": None, "reason": "which repo?"})
         out = self.apply(item["alias"])
         self.assertEqual(out["status"], "needs_info")
-        self.assertEqual(self.ok("intake", "show", item["alias"])["waiting_on"], "alice")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["waiting_on"], "alice")
         noreason = self.processed("x8", "ask again", {"decision": "needs_info", "priority": None, "reason": None})
-        self.fails("intake", "prep-apply", noreason["alias"], "--by", "alice", code=2, error="usage")
-        nobody = self.ok("intake", "add", "--source", "manual", "--ref", "x9", "--title", "no requester")
+        self.fails("work-item", "prep-apply", noreason["alias"], "--by", "alice", code=2, error="usage")
+        nobody = self.ok("work-item", "add", "--source", "manual", "--ref", "x9", "--title", "no requester")
         self.record(nobody["alias"], {"decision": "needs_info", "priority": None, "reason": "why"})
-        self.fails("intake", "prep-apply", nobody["alias"], "--by", "alice", code=2, error="usage")
+        self.fails("work-item", "prep-apply", nobody["alias"], "--by", "alice", code=2, error="usage")
 
     def test_links_are_applied_once(self):
         other = self.add("l0", "other")
@@ -1017,20 +1017,20 @@ class PrepApplyTests(PushBase):
         out = self.apply(item["alias"])
         self.assertEqual(out["applied"], [f"link relates {other['alias']}", f"link depends_on {other['alias']}",
                                           "decision accept P2"])
-        shown = self.ok("intake", "show", item["alias"])
+        shown = self.ok("work-item", "show", item["alias"])
         self.assertEqual(len(shown["relates"]), 1)
         self.assertEqual(len(shown["depends_on"]), 1)
 
     def test_attach_to_attaches_the_report_then_marks_a_duplicate(self):
-        keep = self.add("k1", "kept", "--kind", "feature")
+        keep = self.add("k1", "kept", "--type", "feature")
         dup = self.processed("k2", "same request", {"decision": "duplicate", "priority": None,
                                                     "reason": "same as kept", "attach_to": keep["alias"]})
         out = self.apply(dup["alias"])
         self.assertEqual((out["status"], out["applied"]),
                          ("duplicate", [f"attach-report {keep['alias']}", "decision duplicate"]))
-        kept = self.ok("intake", "show", keep["alias"])
+        kept = self.ok("work-item", "show", keep["alias"])
         self.assertEqual([(r["source"], r["ref"]) for r in kept["reports"]], [("chat", "k2")])
-        shown = self.ok("intake", "show", dup["alias"])
+        shown = self.ok("work-item", "show", dup["alias"])
         self.assertEqual(shown["duplicate_of"], keep["id"])
 
     def test_duplicate_of_marks_a_duplicate_without_attaching(self):
@@ -1043,33 +1043,33 @@ class PrepApplyTests(PushBase):
         keep = self.add("o1", "kept")
         item = self.processed("o2", "maybe dup", {"duplicate_of": keep["alias"], "reason": "same"})
         out = self.apply(item["alias"], "--decision", "accept", "--priority", "P3")
-        self.assertEqual((out["status"], out["applied"]), ("accepted", ["decision accept P3"]))
+        self.assertEqual((out["status"], out["applied"]), ("ready", ["decision accept P3"]))
 
     def test_kind_correction_goes_through_edit(self):
-        item = self.processed("c1", "really a chore", {**SUGGEST, "kind": "chore"})
+        item = self.processed("c1", "really a chore", {**SUGGEST, "type": "chore"})
         out = self.apply(item["alias"])
-        self.assertEqual(out["applied"], ["decision accept P2", "kind chore"])
-        self.assertEqual(self.ok("intake", "show", item["alias"])["kind"], "chore")
+        self.assertEqual(out["applied"], ["decision accept P2", "type chore"])
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["type"], "chore")
 
     def test_a_kind_correction_to_bug_without_repro_changes_nothing(self):
         other = self.add("n0", "other")
-        item = self.processed("n1", "turns out a bug", {**SUGGEST, "kind": "bug", "relates": [other["alias"]]})
-        before = self.ok("intake", "show", item["alias"])
-        self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=1, error="gate")
-        after = self.ok("intake", "show", item["alias"])
-        self.assertEqual((after["status"], after.get("kind"), after["history"], after.get("relates")),
-                         (before["status"], before.get("kind"), before["history"], before.get("relates")))
+        item = self.processed("n1", "turns out a bug", {**SUGGEST, "type": "bug", "relates": [other["alias"]]})
+        before = self.ok("work-item", "show", item["alias"])
+        self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", code=1, error="gate")
+        after = self.ok("work-item", "show", item["alias"])
+        self.assertEqual((after["status"], after.get("type"), after["history"], after.get("relates")),
+                         (before["status"], before.get("type"), before["history"], before.get("relates")))
 
     def test_dry_run_returns_the_plan_and_writes_nothing(self):
         other = self.add("dr0", "other")
         item = self.processed("dr1", "plan only", {**SUGGEST, "relates": [other["alias"]]})
         conf, q = self.inproc()
-        before = self.ok("intake", "show", item["alias"])
+        before = self.ok("work-item", "show", item["alias"])
         plan = q.prep_apply(SimpleNamespace(id=item["id"], by="alice", decision=None, priority=None, reason=None,
                                             dry_run=True))
         self.assertEqual((plan["dry_run"], plan["applied"]), (True, [f"link relates {other['alias']}",
                                                                       "decision accept P2"]))
-        self.assertEqual(self.ok("intake", "show", item["alias"])["history"], before["history"])
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["history"], before["history"])
 
     def test_nothing_is_written_when_any_check_fails(self):
         other = self.add("v0", "other")
@@ -1080,44 +1080,44 @@ class PrepApplyTests(PushBase):
                                      "relates": [other["alias"]]})):
             item = self.processed(f"v-bad-{n}", "will refuse", digest)
             if n == 2:
-                self.ok("intake", "decide", gone["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
-            code, env = self.run_cli("intake", "prep-apply", item["alias"], "--by", "alice")
+                self.ok("work-item", "decide", gone["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+            code, env = self.run_cli("work-item", "prep-apply", item["alias"], "--by", "alice")
             self.assertFalse(env["ok"], env)
-            shown = self.ok("intake", "show", item["alias"])
-            self.assertEqual((shown["status"], shown.get("relates")), ("new", None), digest)
+            shown = self.ok("work-item", "show", item["alias"])
+            self.assertEqual((shown["status"], shown.get("relates")), ("intake", None), digest)
             self.assertEqual(shown["history"][-1]["event"], "prep_recorded")
         # A decision the state does not allow is refused before any link is written.
         item = self.processed("v-state", "already declined later", {**SUGGEST, "relates": [other["alias"]]})
-        self.ok("intake", "decide", item["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
-        self.fails("intake", "prep-apply", item["alias"], "--by", "alice", "--decision", "accept", "--priority", "P1",
+        self.ok("work-item", "decide", item["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
+        self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", "--decision", "accept", "--priority", "P1",
                    code=1, error="state")
-        self.assertIsNone(self.ok("intake", "show", item["alias"]).get("relates"))
+        self.assertIsNone(self.ok("work-item", "show", item["alias"]).get("relates"))
 
     def test_stale_or_missing_prep_is_refused_as_a_conflict(self):
         item = self.processed("t1", "will change", SUGGEST)
-        self.ok("intake", "edit", item["alias"], "--note", "new facts", "--by", "alice")
-        err = self.fails("intake", "prep-apply", item["alias"], "--by", "alice", code=3, error="stale")
+        self.ok("work-item", "edit", item["alias"], "--note", "new facts", "--by", "alice")
+        err = self.fails("work-item", "prep-apply", item["alias"], "--by", "alice", code=3, error="stale")
         self.assertEqual(err["prep_state"], "stale")
-        self.assertEqual(self.ok("intake", "show", item["alias"])["status"], "new")
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["status"], "intake")
         bare = self.add("t2", "never processed")
-        self.assertEqual(self.fails("intake", "prep-apply", bare["alias"], "--by", "alice",
+        self.assertEqual(self.fails("work-item", "prep-apply", bare["alias"], "--by", "alice",
                                     code=3, error="stale")["prep_state"], "none")
 
     def test_an_accepted_item_skips_the_decision_but_keeps_links(self):
         other = self.add("a0", "other")
         item = self.processed("a1", "already in", {"relates": [other["alias"]], "reason": "fyi"})
-        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("work-item", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
         out = self.apply(item["alias"])
         self.assertEqual((out["status"], out["applied"]),
-                         ("accepted", [f"link relates {other['alias']}", "decision skipped: already accepted"]))
-        self.assertEqual(self.ok("intake", "show", item["alias"])["priority"], "P1")
+                         ("ready", [f"link relates {other['alias']}", "decision skipped: already ready"]))
+        self.assertEqual(self.ok("work-item", "show", item["alias"])["priority"], "P1")
 
     def inproc(self):
         patcher = mock.patch.dict(os.environ, self.env, clear=False)
         patcher.start()
         self.addCleanup(patcher.stop)
         conf = cfg_mod.load(str(self.config_path))
-        return conf, intake_mod.Intake(data_mod.Data(None), conf.project, intake_mod.load_rules(conf.rules_path))
+        return conf, work_items_mod.WorkItems(data_mod.Data(None), conf.project, work_items_mod.load_rules(conf.rules_path))
 
 
 if __name__ == "__main__":

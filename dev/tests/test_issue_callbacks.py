@@ -40,7 +40,7 @@ if str(WORKFLOW_DIR) not in sys.path:
 import callbacks as callbacks_mod  # noqa: E402
 import config as cfg_mod  # noqa: E402
 import data as data_mod  # noqa: E402
-import intake as intake_mod  # noqa: E402
+import work_items as work_items_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 
 
@@ -147,7 +147,7 @@ class TestArchitectureBoundaries(unittest.TestCase):
     def test_core_modules_name_no_gitlab_ext-suite_or_tapd(self) -> None:
         core_files = [
             REPO / "core" / "delivery-workflow" / "callbacks.py",
-            REPO / "core" / "delivery-workflow" / "intake.py",
+            REPO / "core" / "delivery-workflow" / "work_items.py",
             REPO / "core" / "delivery-workflow" / "autopilot.py",
             REPO / "core" / "handoff" / "drafts.py",
         ]
@@ -163,21 +163,21 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
 
     def test_intake_add_gitlab_auto_attaches_draft_callback_without_firing_on_create(self) -> None:
         added = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#190",
             "--title", "Fix login redirect on callback",
             "--requester", "pm_zhang",
             "--assignee", "dev_li",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
             "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/190",
         )
-        self.assertEqual(added["status"], "new")
-        # Must NOT fire external drafts on intake.created.
+        self.assertEqual(added["status"], "intake")
+        # Must NOT fire external drafts on work_item.created.
         self.assertEqual(self.ok("handoff", "list"), [])
 
-        shown = self.ok("intake", "show", added["id"])
+        shown = self.ok("work-item", "show", added["id"])
         cbs = shown.get("callbacks") or []
         self.assertEqual(len(cbs), 1)
         cb = cbs[0]
@@ -189,14 +189,14 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(cb["target_meta"]["iid"], 190)
         self.assertEqual(cb["mode"], "auto")
         self.assertEqual(cb["trust_zone"], "internal_git")
-        self.assertIn("intake.done", cb["on"])
-        self.assertIn("iteration.accepted", cb["on"])
-        self.assertIn("iteration.released", cb["on"])
+        self.assertIn("work_item.done", cb["on"])
+        self.assertIn("work_item.accepted", cb["on"])
+        self.assertIn("work_item.released", cb["on"])
 
-        # Complete the intake in headless env (no live token/client) -> gracefully defers to pending draft.
-        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        # Complete the work item in headless env (no live token/client) -> gracefully defers to pending draft.
+        self.ok("work-item", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
         done_res = self.ok(
-            "intake", "complete", added["id"],
+            "work-item", "complete", added["id"],
             "--by", "alice",
             "--result", "Fixed redirect query preservation and added unit tests.",
         )
@@ -207,7 +207,7 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(notify_entries[0]["mode"], "auto")
         self.assertEqual(notify_entries[0]["auto_deliver_deferred"], "no_live_client")
 
-        drafts = self.ok("handoff", "list", "--status", "pending", "--intake-id", added["id"])
+        drafts = self.ok("handoff", "list", "--status", "pending", "--work-item-id", added["id"])
         self.assertEqual(len(drafts), 1)
         draft = drafts[0]
         self.assertEqual(draft["adapter"], "gitlab")
@@ -223,28 +223,27 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(sc["proposed_updates"], {"state_event": "close"})
 
     def test_retro_resolution_for_already_imported_gitlab_item(self) -> None:
-        """Existing source=gitlab items (like IN-e5777d65) with callbacks=[] still draft on completion."""
+        """Existing source=gitlab items (like IN-e5777d65) with no stored callbacks still draft on completion."""
         db = data_mod.Data(str(self.db_path))
         db.ensure()
-        legacy = db.add("intake", {
+        legacy = db.add("work_item", {
             "title": "Legacy ExternalSuite PRD issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#190",
             "requester": "pm_wang",
             "assignee": "dev_li",
-            "kind": "feature",
-            "status": "accepted",
+            "type": "feature",
+            "status": "ready",
+            "visibility": "private",
             "priority": "P1",
-            "callbacks": [],
-            "work_items": [],
             "repos": ["prd-docs"],
             "links": [],
             "history": [],
         })["record"]
 
-        started = self.ok("intake", "start", legacy["id"], "--key", "prd-190", "--by", "alice")
-        it_id = started["iteration"]["id"]
+        started = self.ok("work-item", "start", legacy["id"], "--key", "prd-190", "--by", "alice")
+        wi_id = started["work_item"]["id"]
 
         ctx = json.dumps({
             "summary": "Implemented handbook callback section",
@@ -255,8 +254,8 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         })
         emitted = self.ok(
             "callbacks", "emit",
-            "--event", "iteration.merged",
-            "--iteration", it_id,
+            "--event", "work_item.merged",
+            "--parent", wi_id,
             "--context", ctx,
         )
         gl_entries = [e for e in emitted["fired"] if e.get("adapter") == "gitlab"]
@@ -275,25 +274,25 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         # Re-emitting is strictly idempotent.
         emitted2 = self.ok(
             "callbacks", "emit",
-            "--event", "iteration.merged",
-            "--iteration", it_id,
+            "--event", "work_item.merged",
+            "--parent", wi_id,
             "--context", ctx,
         )
         self.assertEqual([e for e in emitted2["fired"] if e.get("adapter") == "gitlab"], [])
 
     def test_gitlab_confirmed_deliver_g3_and_tamper_protection(self) -> None:
         added = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#190",
             "--title", "Close after verification",
             "--requester", "pm_zhang",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
         )
-        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        self.ok("intake", "complete", added["id"], "--by", "alice", "--result", "All checks pass.")
-        draft = self.ok("handoff", "list", "--intake-id", added["id"])[0]
+        self.ok("work-item", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        self.ok("work-item", "complete", added["id"], "--by", "alice", "--result", "All checks pass.")
+        draft = self.ok("handoff", "list", "--work-item-id", added["id"])[0]
 
         conf = cfg_mod.load(str(self.cfg_path))
         hcfg = conf.delivery["handoff"]
@@ -386,17 +385,17 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
 
     def test_tapd_bug_auto_attach_and_resolved_tester_check(self) -> None:
         added = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "tapd",
             "--ref", "bug:1154321001000011111",
             "--title", "Crash when exporting parent CSV",
             "--requester", "qa_lin",
             "--assignee", "dev_wu",
-            "--kind", "bug",
+            "--type", "bug",
             "--priority", "P1",
             "--link", "https://www.tapd.cn/54321/bugtrace/bugs/view?bug_id=1154321001000011111",
         )
-        shown = self.ok("intake", "show", added["id"])
+        shown = self.ok("work-item", "show", added["id"])
         cb = shown["callbacks"][0]
         self.assertEqual(cb["id"], "cb-tapd-completion")
         self.assertEqual(cb["adapter"], "tapd")
@@ -406,11 +405,11 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(cb["target_meta"]["entity_id"], "1154321001000011111")
         self.assertEqual(cb["mode"], "auto")
 
-        # Reproduce, accept, start iteration, and emit iteration.merged -> draft proposes resolved + tester.
-        self.ok("intake", "repro", added["id"], "--evidence", "tests/test_csv.py fails on empty phone", "--by", "dev_wu")
-        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        started = self.ok("intake", "start", added["id"], "--key", "bug-csv-crash", "--by", "alice")
-        it_id = started["iteration"]["id"]
+        # Reproduce, accept, start, and emit work_item.merged -> draft proposes resolved + tester.
+        self.ok("work-item", "repro", added["id"], "--evidence", "tests/test_csv.py fails on empty phone", "--by", "dev_wu")
+        self.ok("work-item", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        started = self.ok("work-item", "start", added["id"], "--key", "bug-csv-crash", "--by", "alice")
+        wi_id = started["work_item"]["id"]
 
         ctx = json.dumps({
             "summary": "Guarded null phone field in CSV exporter",
@@ -418,7 +417,7 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
             "verification": ["python3 -m unittest test_csv: PASS"],
             "current_status": "in_progress",
         })
-        emitted = self.ok("callbacks", "emit", "--event", "iteration.merged", "--iteration", it_id, "--context", ctx)
+        emitted = self.ok("callbacks", "emit", "--event", "work_item.merged", "--parent", wi_id, "--context", ctx)
         tapd_entries = [e for e in emitted["fired"] if e.get("adapter") == "tapd"]
         self.assertEqual(len(tapd_entries), 1)
         draft = self.ok("handoff", "show", tapd_entries[0]["draft_id"])
@@ -467,31 +466,31 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual(sent["receipt"]["external_ref"], "cmt-77")
 
     def test_tapd_story_and_task_auto_attach_workflow_check_and_deliver(self) -> None:
-        # Story with short ref (workspace_id inherited from iteration external_refs on completion).
+        # Story with short ref (workspace_id inherited from external_refs on completion).
         story = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "tapd",
             "--ref", "story:1154321001000022222",
             "--title", "Support course bundle discount",
             "--requester", "pm_zhao",
-            "--kind", "feature",
+            "--type", "feature",
             "--priority", "P2",
         )
-        self.assertEqual(self.ok("intake", "show", story["id"])["callbacks"][0]["target"], "story:1154321001000022222")
-        self.ok("intake", "decide", story["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        self.assertEqual(self.ok("work-item", "show", story["id"])["callbacks"][0]["target"], "story:1154321001000022222")
+        self.ok("work-item", "decide", story["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
         started = self.ok(
-            "intake", "start", story["id"],
+            "work-item", "start", story["id"],
             "--key", "bundle-discount",
             "--external-ref", "tapd:54321:story:1154321001000022222",
             "--by", "alice",
         )
-        it_id = started["iteration"]["id"]
+        wi_id = started["work_item"]["id"]
 
-        # Emit iteration.released with allowed_transitions restricting status -> respects workflow transitions!
+        # Emit work_item.released with allowed_transitions restricting status -> respects workflow transitions!
         emitted = self.ok(
             "callbacks", "emit",
-            "--event", "iteration.released",
-            "--iteration", it_id,
+            "--event", "work_item.released",
+            "--parent", wi_id,
             "--context", json.dumps({
                 "summary": "Released bundle discount feature",
                 "current_status": "developing",
@@ -527,15 +526,15 @@ class TestTapdCompletionCallbacks(IssueCallbackTestBase):
 
         # Task auto-attach + completion proposes status="done".
         task = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "tapd",
             "--ref", "tapd:54321:task:1154321001000033333",
             "--title", "Add discount telemetry metric",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P2",
         )
-        self.ok("intake", "decide", task["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
-        done = self.ok("intake", "complete", task["id"], "--by", "alice", "--result", "Metric shipped.")
+        self.ok("work-item", "decide", task["id"], "--decision", "accept", "--by", "alice", "--priority", "P2")
+        done = self.ok("work-item", "complete", task["id"], "--by", "alice", "--result", "Metric shipped.")
         task_entry = next(c for c in done["callbacks"] if c.get("adapter") == "tapd")
         task_draft = self.ok("handoff", "show", task_entry["draft_id"])
         self.assertEqual(task_draft["metadata"]["status_check"]["suggested_status"], "done")
@@ -576,29 +575,29 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         self.assertEqual(tp_dry["operations"][0]["tool"], "create_comments")
 
     def test_autopilot_acceptance_triggers_issue_callback_draft(self) -> None:
-        """When an autopilot run is accepted, on_completed fires iteration.accepted -> pending draft."""
+        """When an autopilot run is accepted, on_completed fires work_item.accepted -> pending draft."""
         added = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "group/proj#42",
             "--title", "Fix pagination offset",
             "--requester", "pm_liu",
-            "--kind", "feature",
+            "--type", "feature",
             "--priority", "P1",
         )
-        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        started = self.ok("intake", "start", added["id"], "--key", "fix-pagination", "--by", "alice")
+        self.ok("work-item", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        started = self.ok("work-item", "start", added["id"], "--key", "fix-pagination", "--by", "alice")
 
         conf = cfg_mod.load(str(self.cfg_path))
         db = data_mod.Data(str(self.db_path))
-        q = intake_mod.Intake(db, conf.project, None)
+        q = work_items_mod.WorkItems(db, conf.project, None)
         item, _ = q.load(added["id"])
-        it_rec = db.get(started["iteration"]["id"])
+        parent_rec = db.get(started["work_item"]["id"])
 
         res = callbacks_mod.emit_event(
-            conf, db, self.state_root, "iteration.accepted",
-            intake_item=item,
-            iteration_rec=it_rec,
+            conf, db, self.state_root, "work_item.accepted",
+            work_item=item,
+            parent_rec=parent_rec,
             context={
                 "run_id": "run-ap-1",
                 "repo": "proj",
@@ -648,79 +647,76 @@ class TestBackfillCompletedCallbacks(IssueCallbackTestBase):
         db = data_mod.Data(str(self.db_path))
         db.ensure()
 
-        # 1. Previously completed GitLab chore (created before auto-attach: callbacks=[]).
-        gl_done = db.add("intake", {
+        # 1. Previously completed GitLab chore (created before auto-attach: no stored callbacks).
+        gl_done = db.add("work_item", {
             "title": "Legacy completed GitLab issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#190",
             "requester": "pm_zhang",
             "assignee": "dev_li",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "done_at": "2026-12-10T10:00:00Z",
             "result": "Updated handbook schema and verified locally.",
-            "callbacks": [],
-            "work_items": [],
             "repos": ["prd-docs"],
             "links": [],
             "history": [],
         })["record"]
 
-        # 2. Previously completed TAPD story via a linked released iteration (callbacks=[]).
-        tp_it = db.add("iteration", {
-            "title": "TAPD story iteration",
+        # 2. Previously completed TAPD story under a released parent work item (no stored callbacks).
+        tp_parent = db.add("work_item", {
+            "title": "TAPD story parent",
             "project": "demo",
+            "type": "epic",
             "status": "released",
+            "visibility": "shared",
             "phase": "released",
-            "work_type": "feature",
             "external_refs": ["tapd:54321:story:1154321001000044444"],
             "phase_history": [{"phase": "released", "at": "2026-12-11T10:00:00Z", "by": "alice", "evidence": "release-ok.json"}],
             "repos": [],
         })["record"]
-        tp_linked = db.add("intake", {
+        tp_linked = db.add("work_item", {
             "title": "Legacy released TAPD story",
             "project": "demo",
             "source": "tapd",
             "ref": "story:1154321001000044444",
             "requester": "pm_zhao",
             "assignee": "dev_wu",
-            "kind": "feature",
-            "status": "linked",
-            "callbacks": [],
-            "work_items": [tp_it["id"]],
+            "type": "feature",
+            "status": "in_progress",
+            "visibility": "shared",
+            "parent": tp_parent["id"],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
-        db.link(tp_linked["id"], "led_to", tp_it["id"])
 
         # 3. Completed manual item (no callback adapter) -> MUST NOT appear in backfill.
-        db.add("intake", {
+        db.add("work_item", {
             "title": "Manual chore",
             "project": "demo",
             "source": "manual",
             "ref": "manual-1",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "done",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })
 
         # 4. Open (not completed) GitLab item -> MUST NOT appear in backfill.
-        db.add("intake", {
+        db.add("work_item", {
             "title": "Still open GitLab issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#999",
-            "kind": "feature",
-            "status": "accepted",
-            "callbacks": [],
-            "work_items": [],
+            "type": "feature",
+            "status": "ready",
+            "visibility": "shared",
             "repos": [],
             "links": [],
             "history": [],
@@ -742,7 +738,7 @@ class TestBackfillCompletedCallbacks(IssueCallbackTestBase):
         self.assertIn("Updated handbook schema", by_source["gitlab"]["proposed_comment"]["body"])
 
         self.assertEqual(by_source["tapd"]["id"], tp_linked["id"])
-        self.assertEqual(by_source["tapd"]["event"], "iteration.released")
+        self.assertEqual(by_source["tapd"]["event"], "work_item.released")
         self.assertEqual(by_source["tapd"]["target"], "54321:story:1154321001000044444")
         self.assertEqual(by_source["tapd"]["status_check"]["suggested_status"], "resolved")
         self.assertIn("release-ok.json", by_source["tapd"]["proposed_comment"]["body"])
@@ -905,14 +901,20 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
         db.ensure()
 
         # 1. Tampered GitLab target_meta pointing at evil/repo#99 when stored ref is group/proj#10 -> MUST fail G2.
-        gl_item = db.add("intake", {
+        gl_item = db.add("work_item", {
             "title": "Tampered GitLab callback",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#10",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "private",
             "result": "done",
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        work_items_mod.update_feedback(db, gl_item["id"], "Tampered GitLab callback", {
             "callbacks": [{
                 "id": "cb-gitlab-completion",
                 "kind": "notify",
@@ -920,42 +922,37 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
                 "target_kind": "issue",
                 "target": "evil/repo#99",
                 "target_meta": {"project": "evil/repo", "iid": 99},
-                "on": ["intake.done"],
+                "on": ["work_item.done"],
                 "mode": "draft",
             }],
-            "work_items": [],
-            "repos": [],
-            "links": [],
-            "history": [],
-        })["record"]
+        })
         conf = cfg_mod.load(str(self.cfg_path))
-        q = intake_mod.Intake(db, conf.project, None)
+        q = work_items_mod.WorkItems(db, conf.project, None)
         loaded_gl, _ = q.load(gl_item["id"])
-        res_gl = callbacks_mod.emit_event(conf, db, self.state_root, "intake.done", intake_item=loaded_gl)
+        res_gl = callbacks_mod.emit_event(conf, db, self.state_root, "work_item.done", work_item=loaded_gl)
         gl_fired = next(e for e in res_gl["fired"] if e.get("adapter") == "gitlab")
         gl_draft = handoff_drafts.get_draft(self.state_root, gl_fired["draft_id"])
         self.assertIsNone(gl_draft["channel_origin"])
         self.assertFalse(gl_draft["g2_allowlist"]["allowed"])
 
         # 2. Tampered TAPD context workspace_id on short ref story:123 -> target becomes 99999:story:123 != story:123 -> MUST fail G2.
-        tp_item = db.add("intake", {
+        tp_item = db.add("work_item", {
             "title": "TAPD short ref with caller workspace_id",
             "project": "demo",
             "source": "tapd",
             "ref": "story:123",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "done",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
         loaded_tp, _ = q.load(tp_item["id"])
         res_tp = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done",
-            intake_item=loaded_tp,
+            conf, db, self.state_root, "work_item.done",
+            work_item=loaded_tp,
             context={"workspace_id": "99999"},
         )
         tp_fired = next(e for e in res_tp["fired"] if e.get("adapter") == "tapd")
@@ -964,22 +961,21 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
         self.assertFalse(tp_draft["g2_allowlist"]["allowed"])
 
         # 3. Untampered stored GitLab ref matching canonical target passes allow_origin_targets=True.
-        legit_gl = db.add("intake", {
+        legit_gl = db.add("work_item", {
             "title": "Legit GitLab ref",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#11",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "done",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
         loaded_legit, _ = q.load(legit_gl["id"])
-        res_legit = callbacks_mod.emit_event(conf, db, self.state_root, "intake.done", intake_item=loaded_legit)
+        res_legit = callbacks_mod.emit_event(conf, db, self.state_root, "work_item.done", work_item=loaded_legit)
         legit_fired = next(e for e in res_legit["fired"] if e.get("adapter") == "gitlab")
         legit_draft = handoff_drafts.get_draft(self.state_root, legit_fired["draft_id"])
         self.assertEqual(legit_draft["channel_origin"], {
@@ -1100,45 +1096,46 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
             )
 
     def test_must_fix_5_backfill_ignores_non_completion_drafts_respects_limit_and_guards_corrupt(self) -> None:
-        """Earlier iteration.mr_ready draft does NOT suppress completion backfill; --limit & corrupt guards hold."""
+        """Earlier work_item.mr_ready draft does NOT suppress completion backfill; --limit & corrupt guards hold."""
         db = data_mod.Data(str(self.db_path))
         db.ensure()
 
-        it_rec = db.add("iteration", {
+        p_rec = db.add("work_item", {
             "title": "Released GitLab feature",
             "project": "demo",
+            "type": "epic",
             "status": "released",
+            "visibility": "shared",
             "phase": "released",
-            "work_type": "feature",
             "phase_history": [],
             "repos": [],
         })["record"]
-        gl_item = db.add("intake", {
+        gl_item = db.add("work_item", {
             "title": "Had mr_ready draft earlier",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#301",
-            "kind": "feature",
-            "status": "linked",
-            "callbacks": [
-                {"bad": "corrupt-legacy-callback"},  # must NOT crash backfill!
-            ],
-            "work_items": [it_rec["id"]],
+            "type": "feature",
+            "status": "in_progress",
+            "visibility": "private",
+            "parent": p_rec["id"],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
-        db.link(gl_item["id"], "led_to", it_rec["id"])
+        work_items_mod.update_feedback(db, gl_item["id"], "Had mr_ready draft earlier", {
+            "callbacks": [{"bad": "corrupt-legacy-callback"}],  # must NOT crash backfill!
+        })
 
-        # Emit an earlier non-completion event (`iteration.mr_ready`) on the same adapter + callback_id!
-        self.ok("callbacks", "emit", "--event", "iteration.mr_ready", "--iteration", it_rec["id"])
-        self.assertEqual(len(self.ok("handoff", "list", "--intake-id", gl_item["id"])), 1)
+        # Emit an earlier non-completion event (`work_item.mr_ready`) on the same adapter + callback_id!
+        self.ok("callbacks", "emit", "--event", "work_item.mr_ready", "--parent", p_rec["id"])
+        self.assertEqual(len(self.ok("handoff", "list", "--work-item-id", gl_item["id"])), 1)
 
-        # Backfill MUST still detect the missing completion callback (`iteration.released`)!
+        # Backfill MUST still detect the missing completion callback (`work_item.released`)!
         dry = self.ok("callbacks", "backfill")
         self.assertEqual(dry["missing_count"], 1)
         self.assertEqual(dry["missing"][0]["id"], gl_item["id"])
-        self.assertEqual(dry["missing"][0]["event"], "iteration.released")
+        self.assertEqual(dry["missing"][0]["event"], "work_item.released")
         self.assertEqual(dry["already_covered_count"], 0)
 
         # Drafting via backfill creates the completion draft, and a subsequent backfill marks it covered.
@@ -1149,14 +1146,20 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
         self.assertEqual(rerun["already_covered_count"], 1)
 
         # --limit accurately caps drafted_count even when a single item has 2 pending callbacks.
-        multi_item = db.add("intake", {
+        multi_item = db.add("work_item", {
             "title": "Multi-callback done item",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#302",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "private",
             "result": "done",
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        work_items_mod.update_feedback(db, multi_item["id"], "Multi-callback done item", {
             "callbacks": [
                 {
                     "id": "cb-gl-1",
@@ -1164,7 +1167,7 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
                     "adapter": "gitlab",
                     "target_kind": "issue",
                     "target": "group/proj#302",
-                    "on": ["intake.done"],
+                    "on": ["work_item.done"],
                     "mode": "draft",
                 },
                 {
@@ -1173,15 +1176,11 @@ class TestReviewMustFixRegressions(IssueCallbackTestBase):
                     "adapter": "gitlab",
                     "target_kind": "issue",
                     "target": "group/proj#302",
-                    "on": ["intake.done"],
+                    "on": ["work_item.done"],
                     "mode": "draft",
                 },
             ],
-            "work_items": [],
-            "repos": [],
-            "links": [],
-            "history": [],
-        })["record"]
+        })
         limited = self.ok("callbacks", "backfill", "--limit", "1", "--draft")
         self.assertEqual(limited["missing_count"], 1)
         self.assertEqual(limited["drafted_count"], 1)
@@ -1226,26 +1225,26 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
 
     def test_mode_auto_delivers_when_g1_g2_pass_writes_g4_receipt_and_is_idempotent(self) -> None:
         gl = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#190",
             "--title", "Auto-write GitLab completion",
             "--requester", "pm_zhang",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
         )
         tp = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "tapd",
             "--ref", "tapd:54321:bug:1154321001000099999",
             "--title", "Auto-write TAPD completion",
             "--requester", "qa_lin",
-            "--kind", "bug",
+            "--type", "bug",
             "--priority", "P1",
         )
         conf = cfg_mod.load(str(self.cfg_path))
         db = data_mod.Data(str(self.db_path))
-        q = intake_mod.Intake(db, conf.project, None)
+        q = work_items_mod.WorkItems(db, conf.project, None)
         gl_item, _ = q.load(gl["id"])
         tp_item, _ = q.load(tp["id"])
 
@@ -1263,8 +1262,8 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
             return {"id": "tp-cmt-501"}
 
         res_gl = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done",
-            intake_item=gl_item,
+            conf, db, self.state_root, "work_item.done",
+            work_item=gl_item,
             context={"summary": "Shipped fix", "client": fake_gl_client},
         )
         gl_fired = next(e for e in res_gl["fired"] if e.get("adapter") == "gitlab")
@@ -1277,8 +1276,8 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         self.assertEqual(handoff_drafts.get_draft(self.state_root, gl_fired["draft_id"])["status"], "sent")
 
         res_tp = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done",
-            intake_item=tp_item,
+            conf, db, self.state_root, "work_item.done",
+            work_item=tp_item,
             context={"summary": "Fixed crash", "clients": {"tapd": fake_tp_client}},
         )
         tp_fired = next(e for e in res_tp["fired"] if e.get("adapter") == "tapd")
@@ -1293,8 +1292,8 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
 
         # Retry emit_event is strictly idempotent (zero duplicate posts).
         res_gl_retry = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done",
-            intake_item=gl_item,
+            conf, db, self.state_root, "work_item.done",
+            work_item=gl_item,
             context={"summary": "Shipped fix", "client": fake_gl_client},
         )
         self.assertEqual([e for e in res_gl_retry["fired"] if e.get("adapter") == "gitlab"], [])
@@ -1317,22 +1316,22 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         }), encoding="utf-8")
 
         gl = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#190",
             "--title", "Real #190 callback with IM-only adapters list",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
         )
         conf = cfg_mod.load(str(self.cfg_path))
         db = data_mod.Data(str(self.db_path))
-        q = intake_mod.Intake(db, conf.project, None)
+        q = work_items_mod.WorkItems(db, conf.project, None)
         gl_item, _ = q.load(gl["id"])
 
         posted: list[str] = []
         res = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done",
-            intake_item=gl_item,
+            conf, db, self.state_root, "work_item.done",
+            work_item=gl_item,
             context={
                 "summary": "Delivered cleanly",
                 "client": lambda tool, args: posted.append(tool) or {"id": 1901},
@@ -1383,7 +1382,7 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         db = data_mod.Data(str(self.db_path))
         db.ensure()
         conf = cfg_mod.load(str(self.cfg_path))
-        q = intake_mod.Intake(db, conf.project, None)
+        q = work_items_mod.WorkItems(db, conf.project, None)
         sent_calls: list[dict] = []
 
         def spy_sender(draft, dry_run=False):
@@ -1391,23 +1390,22 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
             return {"ok": True, "external_ref": "should-never-happen"}
 
         # 1. G1 secret in completion summary -> MUST block auto-delivery.
-        sec_item_rec = db.add("intake", {
+        sec_item_rec = db.add("work_item", {
             "title": "Secret leak test",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#401",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Leaked token ghp_123456789012345678901234567890123456 in summary",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
         sec_item, _ = q.load(sec_item_rec["id"])
         res_sec = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done", intake_item=sec_item, sender=spy_sender,
+            conf, db, self.state_root, "work_item.done", work_item=sec_item, sender=spy_sender,
         )
         f_sec = next(e for e in res_sec["fired"] if e.get("adapter") == "gitlab")
         self.assertEqual(f_sec["status"], "drafted")
@@ -1417,14 +1415,20 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         self.assertEqual(sent_calls, [])
 
         # 2. public_oss trust_zone (even when G1 clean and G2 allowlisted) -> MUST block auto-delivery.
-        oss_item_rec = db.add("intake", {
+        oss_item_rec = db.add("work_item", {
             "title": "Public OSS issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#402",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "private",
             "result": "Clean public summary",
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        work_items_mod.update_feedback(db, oss_item_rec["id"], "Public OSS issue", {
             "callbacks": [{
                 "id": "cb-gitlab-completion",
                 "kind": "notify",
@@ -1432,18 +1436,14 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
                 "target_kind": "issue",
                 "target": "group/proj#402",
                 "target_meta": {"project": "group/proj", "iid": 402},
-                "on": ["intake.done"],
+                "on": ["work_item.done"],
                 "trust_zone": "public_oss",
                 "mode": "auto",
             }],
-            "work_items": [],
-            "repos": [],
-            "links": [],
-            "history": [],
-        })["record"]
+        })
         oss_item, _ = q.load(oss_item_rec["id"])
         res_oss = callbacks_mod.emit_event(
-            conf, db, self.state_root, "intake.done", intake_item=oss_item, sender=spy_sender,
+            conf, db, self.state_root, "work_item.done", work_item=oss_item, sender=spy_sender,
         )
         f_oss = next(e for e in res_oss["fired"] if e.get("adapter") == "gitlab")
         self.assertEqual(f_oss["status"], "drafted")
@@ -1464,23 +1464,22 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
             },
         }), encoding="utf-8")
         strict_conf = cfg_mod.load(str(self.cfg_path))
-        g2_item_rec = db.add("intake", {
+        g2_item_rec = db.add("work_item", {
             "title": "Unallowlisted repo issue",
             "project": "demo",
             "source": "gitlab",
             "ref": "untrusted/repo#403",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Clean summary",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
         g2_item, _ = q.load(g2_item_rec["id"])
         res_g2 = callbacks_mod.emit_event(
-            strict_conf, db, self.state_root, "intake.done", intake_item=g2_item, sender=spy_sender,
+            strict_conf, db, self.state_root, "work_item.done", work_item=g2_item, sender=spy_sender,
         )
         f_g2 = next(e for e in res_g2["fired"] if e.get("adapter") == "gitlab")
         self.assertEqual(f_g2["status"], "drafted")
@@ -1492,15 +1491,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
 
     def test_mode_auto_defers_without_live_client_and_flushes_on_backfill_apply(self) -> None:
         item = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#195",
             "--title", "Deferred then flushed",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
         )
-        self.ok("intake", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
-        done = self.ok("intake", "complete", item["id"], "--by", "alice", "--result", "Done headless.")
+        self.ok("work-item", "decide", item["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
+        done = self.ok("work-item", "complete", item["id"], "--by", "alice", "--result", "Done headless.")
         entry = next(c for c in done["callbacks"] if c.get("adapter") == "gitlab")
         self.assertEqual(entry["status"], "drafted")
         self.assertEqual(entry["auto_deliver_deferred"], "no_live_client")
@@ -1536,29 +1535,34 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         db = data_mod.Data(str(self.db_path))
         db.ensure()
         # Item 1: default mode='auto'.
-        auto_rec = db.add("intake", {
+        auto_rec = db.add("work_item", {
             "title": "Auto item",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#501",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Auto result",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
         })["record"]
         # Item 2: explicit mode='draft'.
-        draft_rec = db.add("intake", {
+        draft_rec = db.add("work_item", {
             "title": "Draft-only item",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#502",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "private",
             "result": "Draft result",
+            "repos": [],
+            "links": [],
+            "history": [],
+        })["record"]
+        work_items_mod.update_feedback(db, draft_rec["id"], "Draft-only item", {
             "callbacks": [{
                 "id": "cb-gitlab-completion",
                 "kind": "notify",
@@ -1566,14 +1570,10 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
                 "target_kind": "issue",
                 "target": "group/proj#502",
                 "target_meta": {"project": "group/proj", "iid": 502},
-                "on": ["intake.done"],
+                "on": ["work_item.done"],
                 "mode": "draft",
             }],
-            "work_items": [],
-            "repos": [],
-            "links": [],
-            "history": [],
-        })["record"]
+        })
 
         conf = cfg_mod.load(str(self.cfg_path))
         sent_targets: list[str] = []
@@ -1594,16 +1594,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         self.assertEqual(sent_targets, ["group/proj#501"])
 
         # Add a third mode='auto' item and verify CLI --apply --draft overrides to draft-only!
-        db.add("intake", {
+        db.add("work_item", {
             "title": "Override to draft item",
             "project": "demo",
             "source": "gitlab",
             "ref": "group/proj#503",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Done",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
@@ -1658,16 +1657,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
 
         db = data_mod.Data(str(self.db_path))
         db.ensure()
-        db.add("intake", {
+        db.add("work_item", {
             "title": "Historical completed #190",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#190",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Backfilled via live REST transport.",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
@@ -1686,16 +1684,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         self.assertEqual(received, [])
 
         # Reset draft/outbox on a fresh item to verify --apply performs real HTTP POST + PUT.
-        db.add("intake", {
+        db.add("work_item", {
             "title": "Historical completed #191",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#191",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Backfilled via live REST transport.",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
@@ -1919,19 +1916,19 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         }, ensure_ascii=False, indent=2), encoding="utf-8")
 
         added = self.ok(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "demo-org/prd-docs#250",
             "--title", "Opted-out draft-only GitLab issue",
-            "--kind", "chore",
+            "--type", "chore",
             "--priority", "P1",
             extra_env=live_env,
         )
-        shown = self.ok("intake", "show", added["id"], extra_env=live_env)
+        shown = self.ok("work-item", "show", added["id"], extra_env=live_env)
         self.assertEqual(shown["callbacks"][0]["mode"], "draft")
 
-        self.ok("intake", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1", extra_env=live_env)
-        done = self.ok("intake", "complete", added["id"], "--by", "alice", "--result", "Done with opt-out.", extra_env=live_env)
+        self.ok("work-item", "decide", added["id"], "--decision", "accept", "--by", "alice", "--priority", "P1", extra_env=live_env)
+        done = self.ok("work-item", "complete", added["id"], "--by", "alice", "--result", "Done with opt-out.", extra_env=live_env)
         gl_cb = next(c for c in done["callbacks"] if c.get("adapter") == "gitlab")
         self.assertEqual(gl_cb["status"], "drafted")
         self.assertEqual(gl_cb["mode"], "draft")
@@ -1941,16 +1938,15 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         # Also verify a pre-existing deferred pending draft with metadata.mode='auto' is NOT auto-flushed
         # by backfill --apply when delivery.callbacks.adapters.gitlab.mode='draft'!
         db = data_mod.Data(str(self.db_path))
-        deferred_rec = db.add("intake", {
+        deferred_rec = db.add("work_item", {
             "title": "Previously deferred auto item",
             "project": "demo",
             "source": "gitlab",
             "ref": "demo-org/prd-docs#251",
-            "kind": "chore",
+            "type": "chore",
             "status": "done",
+            "visibility": "shared",
             "result": "Completed before opt-out.",
-            "callbacks": [],
-            "work_items": [],
             "repos": [],
             "links": [],
             "history": [],
@@ -1963,9 +1959,9 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
             body="Deferred completion comment",
             trust_zone="internal_git",
             metadata={"mode": "auto", "target_meta": {"project": "demo-org/prd-docs", "iid": 251}},
-            intake_id=deferred_rec["id"],
+            work_item_id=deferred_rec["id"],
             callback_id="cb-gitlab-completion",
-            event_name="intake.done",
+            event_name="work_item.done",
             channel_origin={"adapter": "gitlab", "conversation_type": "issue", "conversation_id": "demo-org/prd-docs#251"},
             handoff_cfg={"allow_origin_targets": True, "allowed_targets": {"adapters": ["gitlab"], "repos": ["demo-org/prd-docs"]}},
         )

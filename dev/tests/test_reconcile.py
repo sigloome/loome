@@ -52,7 +52,7 @@ class ReconcileTests(TestsTestCase):
             "preset": "full@1",
             "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
         })
-        it = self.item("iteration", "Checkout")
+        it = self.item("work_item", "Checkout")
 
         # 1. Two failed testruns (2 sessions) + one passed run on same commit -> test_failure + flake.
         self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
@@ -124,9 +124,9 @@ class ReconcileTests(TestsTestCase):
         self.assertEqual(r2["signals"]["appended"], 0)
         self.assertEqual(r2["intake"]["created"], [])
         self.assertEqual(r2["intake"]["updated"], 0)
-        # Store-level idempotency: seen list on created intake item stayed untouched.
+        # Store-level idempotency: seen list on created work item stayed untouched.
         first_in = r1["intake"]["created"][0]
-        shown = self.ok("intake", "show", first_in["alias"])
+        shown = self.ok("work-item", "show", first_in["alias"])
         self.assertEqual(shown.get("seen", []), [])
         # Summary uses integer session count (not a Python list literal) and includes non-empty detail.
         self.assertIn("across 2 session(s)", shown["summary"])
@@ -140,7 +140,7 @@ class ReconcileTests(TestsTestCase):
             "preset": "full@1",
             "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
         })
-        it = self.item("iteration", "Payments")
+        it = self.item("work_item", "Payments")
         # Dirty fail + clean pass on same commit must NOT produce a flake.
         self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest a",
                   "--outcome", "failed", "--commit", "c001", "--transcript", "s1", "--total", "1", "--failed", "1")
@@ -165,9 +165,9 @@ class ReconcileTests(TestsTestCase):
         tf_groups = [g for g in groups_doc["groups"] if g["kind"] == "test_failure"]
         self.assertEqual(len(tf_groups), 3)
 
-        # Close the crossing intake item with fixed_in=v1.0.0, then record a newer failure in v1.1.0 -> regressed!
+        # Close the crossing telemetry work item with fixed_in=v1.0.0, then record a newer failure in v1.1.0 -> regressed!
         created = r1["intake"]["created"][0]
-        self.ok("intake", "decide", created["alias"], "--decision", "decline",
+        self.ok("work-item", "decide", created["alias"], "--decision", "decline",
                 "--by", "alice", "--reason", "fixed", "--fixed-in", "v1.0.0")
         time.sleep(1.1)
         self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest b",
@@ -175,7 +175,7 @@ class ReconcileTests(TestsTestCase):
         r2 = self.ok("feedback", "reconcile")
         self.assertEqual(len(r2["intake"]["regressed"]), 1)
         self.assertEqual(r2["intake"]["regressed"][0]["alias"], created["alias"])
-        self.assertEqual(r2["intake"]["regressed"][0]["status"], "new")
+        self.assertEqual(r2["intake"]["regressed"][0]["status"], "intake")
 
         # PS-5: provider=external on checks skips derive_checks_for_decisions.
         self.data_cli("add", "decision", "--data", json.dumps({
@@ -275,7 +275,7 @@ class ReconcileTests(TestsTestCase):
         created_by_ref = {
             shown["ref"]: shown
             for item in res["intake"]["created"]
-            for shown in (self.ok("intake", "show", item["alias"]),)
+            for shown in (self.ok("work-item", "show", item["alias"]),)
         }
         self.assertIn(f"fp:{bash_group['fingerprint']}", created_by_ref)
         self.assertIn(f"fp:{glob_group['fingerprint']}", created_by_ref)
@@ -428,7 +428,7 @@ class ReconcileTests(TestsTestCase):
             "preset": "standard@1",
             "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
         })
-        it = self.item("iteration", "Obs")
+        it = self.item("work_item", "Obs")
         self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",
                   "--outcome", "failed", "--commit", "c1", "--transcript", "s1", "--total", "1", "--failed", "1")
         self.tcli("record", "--repo", "app", "--for", it["alias"], "--command", "pytest",

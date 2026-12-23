@@ -1,6 +1,6 @@
 # Tests as the definition of done
 
-A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. This applies to every work item (iteration or task) and every bug, in every repo the project builds, and to loome itself (its config is `dev/loome-project.json`: `delivery.py --config dev/loome-project.json test … --repo loome`).
+A feature is ready, and a bug is fixed, exactly when the tests that encode it pass. This applies to every `work_item` (epic, feature, bug, improvement, chore or task), in every repo the project builds, and to loome itself (its config is `dev/loome-project.json`: `delivery.py --config dev/loome-project.json test … --repo loome`).
 
 Basis: decisions.md, "2026-11-28 (tests as the definition of done for project work)" (the user's request) and "… the user's answers". The survey is kept in the workspace that asked for it.
 
@@ -57,12 +57,12 @@ The `tests` gate evidence (and a bug's `regression_test`) must list the run alia
 ## Naming tests after work items
 
 A test names the item it proves **in the test itself**: the item's alias in the test's name, tag or marker. The alias is only that token: reports name the item by the user's number, which `test select` and `test status` list beside each alias in `item_names`.
-- `[T-1a2b3c4d]` names a task, and `[IT-1a2b3c4d]` an iteration or bug.
-- `[IT-1a2b3c4d.AC2]` names acceptance criterion AC2 of that item.
+- `[WI-1a2b3c4d]` names a work item (epic, feature, bug, chore or task).
+- `[WI-1a2b3c4d.AC2]` names acceptance criterion AC2 of that item.
 
-Aliases are matched case-insensitively and need no brackets: `@Tag("T-1a2b3c4d")` counts too.
+Aliases are matched case-insensitively and need no brackets: `@Tag("WI-1a2b3c4d")` counts too.
 
-- **Scanning.** loome finds an item's tests by scanning the repo's test files for its alias and its tasks' aliases. So the link survives moves, renames and a rebuilt store.
+- **Scanning.** loome finds an item's tests by scanning the repo's test files for its alias and its direct children's aliases. So the link survives moves, renames and a rebuilt store.
 - **Selection is file-level.** A selected file runs whole, so keep one item's tests together in their own file or class where the framework allows. Stack recipes are in `adapters/test-runners/README.md`.
 - **Criteria.** An item's acceptance criteria are its `acceptance` list, in order: `AC1`, `AC2`, … (an entry may also be `{"id": "AC3", "text": …}`). With one criterion, the plain alias is enough.
 - **Durable features.** Tests outlive iterations, and the alias stays as the trace from test to requirement. A later change to the same feature adds its own item's alias next to the old one; it doesn't replace it.
@@ -75,7 +75,7 @@ Tests live where the repo already keeps them, in its own framework and style (th
 
 | Mode | Picks |
 | --- | --- |
-| `--item <ref>` | test files naming the item or, for an iteration, any of its tasks |
+| `--item <ref>` | test files naming the work item or any of its direct children |
 | `--diff <base>` | changes since the merge base with `<base>`, plus uncommitted and untracked files. Applies `SEL-1`, `SEL-2`, `SEL-4`..`SEL-8`, `SEL-11`, `SEL-12` (`SEL-3` transitive dependents and `SEL-10` escape comparison remain build-tool/full-run follow-ups): `full_triggers` escalate to the full suite (`SEL-1`); union of changed test files, `map`-derived tests and open-item/decision/check `scopes` (`SEL-2`), last diff-run failures (`SEL-4`), `@smoke`/`[smoke]` tests (`SEL-5`), and `risk:<tag>` tests matching changed paths' `risk` tags (`SEL-6`). Quarantined files are excluded and always listed in `quarantined` (`SEL-8`). Each selected file records `sel_reasons`, and unselected risk-tagged tests are counted in `risk_omitted` (`SEL-11`). Files nothing covers are listed in `unmapped` (`SEL-7`). |
 | `--full` | the repo's full-suite command |
 
@@ -99,7 +99,7 @@ Each repo sets `full_suite` in its test config:
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
 | TT-1 | Trigger setup is offered only when a repo sets `full_suite: "scheduled"` or when the user asks to configure or change it (silent otherwise) | Init / trigger setup | Must-fix |
-| TT-2 | `agent-cron` (host scheduled task running `commands.full` and recording any failure or newly skipped test in `loome intake`) is recommended as the default; `launchd`, `cron`, and `manual` are optional alternatives | Init / trigger setup | Suggestion |
+| TT-2 | `agent-cron` (host scheduled task running `commands.full` and recording any failure or newly skipped test with `delivery.py work-item add`) is recommended as the default; `launchd`, `cron`, and `manual` are optional alternatives | Init / trigger setup | Suggestion |
 | TT-3 | Output is strictly print-only; neither `loome init --test-trigger` nor `delivery.py test trigger` installs OS plists, crontab entries, or host schedules automatically | Init / trigger setup | Must-fix |
 
 - **During setup:** `loome init` checks `.loome/config/project.json` for repos with `full_suite: "scheduled"`, defaults to `agent-cron` (override with `--test-trigger agent-cron|launchd|cron|manual` or `test_trigger` in `--answers`), saves the choice clone-locally, and prints a concise setup note.

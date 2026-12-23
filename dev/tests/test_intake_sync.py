@@ -30,8 +30,8 @@ if str(REPO / "core" / "store") not in sys.path:
 from loome_install import common, sync  # noqa: E402
 import config as delivery_cfg  # noqa: E402
 import data as data_mod  # noqa: E402
-import intake as intake_mod  # noqa: E402
-import intake_sync  # noqa: E402
+import work_items as work_items_mod  # noqa: E402
+import work_item_sync  # noqa: E402
 
 
 class IntakeSyncTestCase(SyncTestCase):
@@ -87,9 +87,9 @@ class IntakeSyncTestCase(SyncTestCase):
 
         # Validate loome_data --key determinism and canonical --id validation directly.
         data_a = self.home / ".loome" / "core" / "store" / "loome_data.py"
-        for bad_id in ("dec-not-intake", "in-{01a23129-4891-774e-a4ab-e441507bff85}",
-                       "in-01A23129-4891-774E-A4AB-E441507BFF85"):
-            bad = subprocess.run([sys.executable, "-B", str(data_a), "add", "intake",
+        for bad_id in ("dec-not-wi", "wi-{01a23129-4891-774e-a4ab-e441507bff85}",
+                       "wi-01A23129-4891-774E-A4AB-E441507BFF85"):
+            bad = subprocess.run([sys.executable, "-B", str(data_a), "add", "work_item",
                                   "--title", "bad", "--id", bad_id],
                                  cwd=self.target, env=self.env, capture_output=True, text=True)
             self.assertNotEqual(bad.returncode, 0, bad_id)
@@ -97,7 +97,7 @@ class IntakeSyncTestCase(SyncTestCase):
         # Both machines add the exact same external TAPD story offline across DIFFERENT timezones
         # (Mac +08:00 vs Cloud UTC), matching auto-accept rule.
         add_args = (
-            "intake", "add", "--no-sync",
+            "work-item", "add", "--no-sync",
             "--source", "tapd", "--ref", "story:1001",
             "--title", "Shared external story",
             "--summary", "From TAPD",
@@ -109,8 +109,8 @@ class IntakeSyncTestCase(SyncTestCase):
         time.sleep(0.05)  # ensure wall-clock differs between A and B
         res_b = self.delivery(target_b, dict(env_b, TZ="UTC"), *add_args)["data"]
         self.assertEqual(res_a["id"], res_b["id"])
-        self.assertEqual(res_a["status"], "accepted")
-        self.assertEqual(res_b["status"], "accepted")
+        self.assertEqual(res_a["status"], "ready")
+        self.assertEqual(res_b["status"], "ready")
 
         # Machine A pushes, then Machine B syncs via git pull --rebase + merge-driver: 0 conflicts, 1 record.
         self.ok(self.loome("sync", "--records-only", env=self.env))
@@ -119,7 +119,7 @@ class IntakeSyncTestCase(SyncTestCase):
 
         for cwd, env in ((self.target, self.env), (target_b, env_b)):
             # Verify leaf-subcommand `--no-sync` placement (CLI-1).
-            items = self.delivery(cwd, env, "intake", "list", "--no-sync")["data"]
+            items = self.delivery(cwd, env, "work-item", "list", "--no-sync")["data"]
             matched = [i for i in items if i.get("ref") == "story:1001"]
             self.assertEqual(len(matched), 1, matched)
             conflicts = self.delivery(cwd, env, "data", "conflicts")["data"]
@@ -131,7 +131,7 @@ class IntakeSyncTestCase(SyncTestCase):
 
         # Create one shared item and sync to both machines.
         created = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "chat", "--ref", "msg-42", "--title", "Flaky export",
             "--received-at", "2026-12-01T11:00:00+08:00",
         )["data"]
@@ -140,12 +140,12 @@ class IntakeSyncTestCase(SyncTestCase):
 
         # Both machines record independent `_seen` observations offline.
         self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "chat", "--ref", "msg-42", "--title", "Flaky export",
             "--summary", "seen on A", "--subject-version", "v1.0.1",
         )
         self.delivery(
-            target_b, env_b, "intake", "--no-sync", "add",
+            target_b, env_b, "work-item", "--no-sync", "add",
             "--source", "chat", "--ref", "msg-42", "--title", "Flaky export",
             "--summary", "seen on B", "--subject-version", "v1.0.2",
         )
@@ -156,24 +156,24 @@ class IntakeSyncTestCase(SyncTestCase):
         # Zero conflicts and both machines hold the union of `seen` and `seen_versions`.
         for cwd, env in ((self.target, self.env), (target_b, env_b)):
             self.assertEqual(self.delivery(cwd, env, "data", "conflicts")["data"], [])
-            shown = self.delivery(cwd, env, "intake", "--no-sync", "show", created["alias"])["data"]
+            shown = self.delivery(cwd, env, "work-item", "--no-sync", "show", created["alias"])["data"]
             notes = {s.get("note") for s in shown.get("seen", [])}
             self.assertEqual(notes, {"seen on A", "seen on B"})
             self.assertEqual(shown.get("seen_versions"), ["v1.0.1", "v1.0.2"])
 
-        # Negative case: divergent business decisions MUST remain a real conflict and warn on `intake list`.
+        # Negative case: divergent business decisions MUST remain a real conflict and warn on `work-item list`.
         self.delivery(
-            self.target, self.env, "intake", "--no-sync", "decide", created["alias"],
+            self.target, self.env, "work-item", "--no-sync", "decide", created["alias"],
             "--decision", "accept", "--priority", "P1", "--by", "alice",
         )
         self.delivery(
-            target_b, env_b, "intake", "--no-sync", "decide", created["alias"],
+            target_b, env_b, "work-item", "--no-sync", "decide", created["alias"],
             "--decision", "defer", "--reason", "wait next sprint", "--by", "alice",
         )
         self.ok(self.loome("sync", "--records-only", env=self.env))
         res_b = self.loome("sync", "--records-only", env=env_b)
         self.assertEqual(res_b.returncode, 3, res_b.stdout + res_b.stderr)
-        list_env = self.delivery(target_b, env_b, "intake", "--no-sync", "list")
+        list_env = self.delivery(target_b, env_b, "work-item", "--no-sync", "list")
         self.assertTrue(any("unresolved merge conflicts" in w for w in list_env["warnings"]), list_env["warnings"])
 
     def test_records_only_bot_and_dirty_env_repo_safety(self):
@@ -199,12 +199,12 @@ class IntakeSyncTestCase(SyncTestCase):
         # Bot adds an intake item while A also pushed a new item to remote: bot's very first
         # `--records-only` registers the merge driver BEFORE pulling, so diverged commits merge cleanly.
         self.delivery(
-            self.target, self.env, "intake", "add", "--no-sync",
+            self.target, self.env, "work-item", "add", "--no-sync",
             "--source", "manual", "--ref", "2026-12-01-owner-diverge", "--title", "Owner diverged item",
         )
         self.ok(self.loome("sync", "--records-only", env=self.env))
         bot_item = self.delivery(
-            target_bot, env_bot, "intake", "add", "--no-sync",
+            target_bot, env_bot, "work-item", "add", "--no-sync",
             "--source", "bot", "--ref", "run:abc123456789", "--title", "From bot host",
             "--received-at", "2026-12-01T12:00:00+08:00",
         )["data"]
@@ -215,7 +215,7 @@ class IntakeSyncTestCase(SyncTestCase):
         (self.env_repo / "README.md").write_text("local uncommitted wip\n")
         self.ok(self.loome("sync", "--records-only", env=self.env))
         self.assertEqual((self.env_repo / "README.md").read_text(), "local uncommitted wip\n")
-        a_items = self.delivery(self.target, self.env, "intake", "--no-sync", "list")["data"]
+        a_items = self.delivery(self.target, self.env, "work-item", "--no-sync", "list")["data"]
         self.assertIn(bot_item["id"], {i["id"] for i in a_items})
 
         # 3. Dirty OVERLAPPING file in Machine A's env_repo: refuses pull safely without touching local WIP.
@@ -249,21 +249,21 @@ class IntakeSyncTestCase(SyncTestCase):
         home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-ac4")
 
         raw_tel = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "telemetry", "--ref", "fp:raw111", "--title", "[tool_error] transient noise",
-            "--kind", "bug", "--received-at", "2026-12-01T13:00:00+08:00",
+            "--type", "bug", "--received-at", "2026-12-01T13:00:00+08:00",
         )["data"]
         promoted_tel = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "telemetry", "--ref", "fp:real222", "--title", "[tool_error] promoted bug",
-            "--kind", "bug", "--received-at", "2026-12-01T13:01:00+08:00",
+            "--type", "bug", "--received-at", "2026-12-01T13:01:00+08:00",
         )["data"]
         self.delivery(
-            self.target, self.env, "intake", "--no-sync", "decide", promoted_tel["alias"],
+            self.target, self.env, "work-item", "--no-sync", "decide", promoted_tel["alias"],
             "--decision", "accept", "--priority", "P1", "--repro", "pytest tests/test_x.py", "--by", "alice",
         )
         human_item = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "manual", "--ref", "2026-12-01-real-task", "--title", "Human task",
         )["data"]
 
@@ -274,20 +274,20 @@ class IntakeSyncTestCase(SyncTestCase):
         self.assertIn(human_item["id"], exported_text)
 
         self.ok(self.loome("sync", "--records-only", "--pull-only", env=env_b))
-        b_ids = {i["id"] for i in self.delivery(target_b, env_b, "intake", "list", "--no-sync", "--bucket", "all")["data"]}
+        b_ids = {i["id"] for i in self.delivery(target_b, env_b, "work-item", "list", "--no-sync", "--bucket", "all")["data"]}
         self.assertNotIn(raw_tel["id"], b_ids)
         self.assertIn(promoted_tel["id"], b_ids)
         self.assertIn(human_item["id"], b_ids)
 
-        # Demoting a previously promoted telemetry item (`accepted` -> `deferred`) MUST still sync so
-        # Machine B does not keep a stale `accepted` copy (no split-brain).
+        # Demoting a previously promoted telemetry item (`ready` -> `deferred`) MUST still sync so
+        # Machine B does not keep a stale `ready` copy (no split-brain).
         self.delivery(
-            self.target, self.env, "intake", "decide", "--no-sync", promoted_tel["alias"],
+            self.target, self.env, "work-item", "decide", "--no-sync", promoted_tel["alias"],
             "--decision", "defer", "--reason", "postponed after triage", "--by", "alice",
         )
         self.ok(self.loome("sync", "--records-only", env=self.env))
         self.ok(self.loome("sync", "--records-only", "--pull-only", env=env_b))
-        b_shown = self.delivery(target_b, env_b, "intake", "show", "--no-sync", promoted_tel["alias"])["data"]
+        b_shown = self.delivery(target_b, env_b, "work-item", "show", "--no-sync", promoted_tel["alias"])["data"]
         self.assertEqual(b_shown["status"], "deferred")
 
         # Explicit --include-telemetry export still includes raw telemetry for full backups.
@@ -301,9 +301,9 @@ class IntakeSyncTestCase(SyncTestCase):
         """[IT-5d48a84c.AC4] Records reads and claims must not alter the installed person layer."""
         home, env, target, repo = self.setup_machine("records-boundary")
         self.set_sync_cfg(home, {"auto": True, "push": True, "intake_auto": True, "pull_ttl_seconds": 0})
-        item = self.delivery(self.target, self.env, "intake", "--no-sync", "add", "--source", "manual",
+        item = self.delivery(self.target, self.env, "work-item", "--no-sync", "add", "--source", "manual",
                              "--ref", "records-only", "--title", "Claimable")["data"]
-        self.delivery(self.target, self.env, "intake", "--no-sync", "decide", item["alias"],
+        self.delivery(self.target, self.env, "work-item", "--no-sync", "decide", item["alias"],
                       "--decision", "accept", "--priority", "P1", "--auto-start", "--by", "alice")
         self.ok(self.loome("sync", "--records-only"))
         skill = self.tmp / "pending-skill"
@@ -313,7 +313,7 @@ class IntakeSyncTestCase(SyncTestCase):
         meta = home / ".loome/local/person-landed.json"
         policy = home / ".loome/local/environment.json"
         before = (meta.read_bytes(), policy.read_bytes())
-        items = self.delivery(target, env, "intake", "list")["data"]
+        items = self.delivery(target, env, "work-item", "list")["data"]
         self.assertIn(item["id"], {i["id"] for i in items})
         self.assertTrue((repo / "skills/pending-skill/SKILL.md").exists())
 
@@ -323,7 +323,7 @@ class IntakeSyncTestCase(SyncTestCase):
             self.assertEqual((meta.read_bytes(), policy.read_bytes()), before)
 
         unchanged()
-        claim = self.delivery(target, env, "intake", "start", item["alias"],
+        claim = self.delivery(target, env, "work-item", "start", item["alias"],
                               "--key", "records-only", "--by", "bob")["data"]
         self.assertTrue(claim["claim"]["pushed"])
         unchanged()
@@ -342,48 +342,45 @@ class IntakeSyncTestCase(SyncTestCase):
             state_file.unlink()
 
         item1 = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "manual", "--ref", "2026-12-01-ttl-1", "--title", "First remote item",
         )["data"]
         self.ok(self.loome("sync", "--records-only", env=self.env))
 
         # First read on B is stale -> auto-pulls item1.
-        b_list1 = self.delivery(target_b, env_b, "intake", "list")["data"]
+        b_list1 = self.delivery(target_b, env_b, "work-item", "list")["data"]
         self.assertIn(item1["id"], {i["id"] for i in b_list1})
 
         # Push item2 from A; B reads within 300s TTL -> skips network pull, does not see item2 yet.
         item2 = self.delivery(
-            self.target, self.env, "intake", "--no-sync", "add",
+            self.target, self.env, "work-item", "--no-sync", "add",
             "--source", "manual", "--ref", "2026-12-01-ttl-2", "--title", "Second remote item",
         )["data"]
         self.ok(self.loome("sync", "--records-only", env=self.env))
-        b_list2 = self.delivery(target_b, env_b, "intake", "list")["data"]
+        b_list2 = self.delivery(target_b, env_b, "work-item", "list")["data"]
         self.assertNotIn(item2["id"], {i["id"] for i in b_list2})
 
         # With TTL=0 -> pulls immediately and sees item2.
-        b_list3 = self.delivery(target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "intake", "list")["data"]
+        b_list3 = self.delivery(target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "work-item", "list")["data"]
         self.assertIn(item2["id"], {i["id"] for i in b_list3})
 
         # LOOME_INTAKE_SYNC=0 disables read pull even with TTL=0.
         item3 = self.delivery(
-            self.target, self.env, "intake", "add", "--no-sync",
+            self.target, self.env, "work-item", "add", "--no-sync",
             "--source", "manual", "--ref", "2026-12-01-ttl-3", "--title", "Third remote item",
         )["data"]
         self.ok(self.loome("sync", "--records-only", env=self.env))
         b_disabled = self.delivery(target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0", LOOME_INTAKE_SYNC="0"),
-                                   "intake", "list")["data"]
+                                   "work-item", "list")["data"]
         self.assertNotIn(item3["id"], {i["id"] for i in b_disabled})
 
         # Offline degradation: break remote URL, read with TTL=0 -> still exits 0 with local items + warning.
         self.g(env_repo_b, "remote", "set-url", "origin", str(self.tmp / "nonexistent-remote.git"), env=env_b)
-        offline_env = self.delivery(target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "intake", "list")
+        offline_env = self.delivery(target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "work-item", "list")
         self.assertTrue(offline_env["ok"])
         self.assertIn(item2["id"], {i["id"] for i in offline_env["data"]})
         self.assertTrue(offline_env["warnings"], "expected offline pull warning")
 
-        # Malformed loome.json never crashes delivery.py with a raw traceback:
-        # - with explicit DB path, intake_sync degrades gracefully to local read + warning;
-        # - without explicit DB path, delivery.py returns a structured JSON error envelope (exit 1).
         cfg_b = home_b / ".loome" / "config" / "loome.json"
         orig_cfg = cfg_b.read_text(encoding="utf-8")
         cfg_b.write_text("{broken json", encoding="utf-8")
@@ -391,13 +388,13 @@ class IntakeSyncTestCase(SyncTestCase):
             malformed_db = self.delivery(
                 target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"),
                 "--db", str(home_b / ".loome" / "local" / "data" / "loome.db"),
-                "intake", "list",
+                "work-item", "list",
             )
             self.assertTrue(malformed_db["ok"])
             self.assertIn(item2["id"], {i["id"] for i in malformed_db["data"]})
-            self.assertTrue(any("intake sync skipped" in w for w in malformed_db["warnings"]), malformed_db["warnings"])
+            self.assertTrue(any("work-item sync skipped" in w for w in malformed_db["warnings"]), malformed_db["warnings"])
             malformed_no_db = self.delivery(
-                target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "intake", "list", expect=1,
+                target_b, dict(env_b, LOOME_INTAKE_PULL_TTL="0"), "work-item", "list", expect=1,
             )
             self.assertFalse(malformed_no_db["ok"])
             self.assertIn("loome.json", malformed_no_db["error"]["message"])
@@ -411,7 +408,7 @@ class IntakeSyncTestCase(SyncTestCase):
         # 1. Bot write pushes immediately before returning (both `add` and non-`add` `decide`).
         head_before = self.g(self.env_remote, "rev-parse", "main").stdout
         bot_item = self.delivery(
-            target_bot, env_bot, "intake", "add",
+            target_bot, env_bot, "work-item", "add",
             "--source", "bot", "--ref", "run:deadbeef0001", "--title", "Urgent bot request",
             "--received-at", "2026-12-01T14:00:00+08:00",
         )["data"]
@@ -419,7 +416,7 @@ class IntakeSyncTestCase(SyncTestCase):
         self.assertNotEqual(head_after_bot, head_before)
 
         self.delivery(
-            target_bot, env_bot, "intake", "decide", bot_item["alias"],
+            target_bot, env_bot, "work-item", "decide", bot_item["alias"],
             "--decision", "accept", "--priority", "P1", "--by", "alice",
         )
         head_after_decide = self.g(self.env_remote, "rev-parse", "main").stdout
@@ -427,9 +424,9 @@ class IntakeSyncTestCase(SyncTestCase):
 
         # Raw telemetry add in bot does NOT push to remote.
         self.delivery(
-            target_bot, env_bot, "intake", "add",
+            target_bot, env_bot, "work-item", "add",
             "--source", "telemetry", "--ref", "fp:botnoise", "--title", "[nudge] local only",
-            "--kind", "bug",
+            "--type", "bug",
         )
         self.assertEqual(self.g(self.env_remote, "rev-parse", "main").stdout, head_after_decide)
 
@@ -437,11 +434,11 @@ class IntakeSyncTestCase(SyncTestCase):
         self.set_sync_cfg(self.home, {"auto": True, "push": True, "intake_auto": True,
                                       "pull_ttl_seconds": 60, "push_debounce_seconds": 0.4})
         m1 = self.delivery(
-            self.target, self.env, "intake", "add",
+            self.target, self.env, "work-item", "add",
             "--source", "manual", "--ref", "2026-12-01-deb-1", "--title", "Debounced 1",
         )["data"]
         m2 = self.delivery(
-            self.target, self.env, "intake", "add",
+            self.target, self.env, "work-item", "add",
             "--source", "manual", "--ref", "2026-12-01-deb-2", "--title", "Debounced 2",
         )["data"]
 
@@ -463,16 +460,16 @@ class IntakeSyncTestCase(SyncTestCase):
             self.set_sync_cfg(h, {"auto": True, "push": True, "intake_auto": True,
                                   "pull_ttl_seconds": 60, "push_debounce_seconds": 0})
 
-        # Create three accepted auto_start items and sync them to both A and B.
+        # Create three ready auto_start items and sync them to both A and B.
         items = []
         for idx, prio in ((1, "P1"), (2, "P2"), (3, "P3")):
             it = self.delivery(
-                self.target, self.env, "intake", "--no-sync", "add",
+                self.target, self.env, "work-item", "--no-sync", "add",
                 "--source", "manual", "--ref", f"2026-12-01-claim-{idx}", "--title", f"Claimable {idx}",
                 "--received-at", f"2026-12-01T15:0{idx}:00+08:00",
             )["data"]
             self.delivery(
-                self.target, self.env, "intake", "--no-sync", "decide", it["alias"],
+                self.target, self.env, "work-item", "--no-sync", "decide", it["alias"],
                 "--decision", "accept", "--priority", prio, "--auto-start", "--by", "alice",
             )
             items.append(it)
@@ -481,14 +478,14 @@ class IntakeSyncTestCase(SyncTestCase):
 
         # Case 1: Pre-pull detection — A claims item 1 and pushes; B tries to claim item 1 -> exit 3 `claimed` + next=item 2.
         won_a = self.delivery(
-            self.target, self.env, "intake", "start", items[0]["alias"],
+            self.target, self.env, "work-item", "start", items[0]["alias"],
             "--key", "claim-feat-1", "--by", "alice",
         )["data"]
-        self.assertEqual(won_a["status"], "linked")
+        self.assertEqual(won_a["status"], "in_progress")
         self.assertTrue(won_a["claim"]["pushed"])
 
         lost_b = self.delivery(
-            target_b, env_b, "intake", "start", items[0]["alias"],
+            target_b, env_b, "work-item", "start", items[0]["alias"],
             "--key", "claim-feat-1-b", "--by", "bob", expect=3,
         )
         self.assertFalse(lost_b["ok"])
@@ -505,7 +502,7 @@ class IntakeSyncTestCase(SyncTestCase):
                 raced = True
                 # Simulate Machine A winning the remote push right before Machine B pushes.
                 self.delivery(
-                    self.target, self.env, "intake", "start", items[1]["alias"],
+                    self.target, self.env, "work-item", "start", items[1]["alias"],
                     "--key", "claim-feat-2-winner", "--by", "alice",
                 )
             return orig_records_sync(user_scope, pull_only=pull_only, no_push=no_push, out=out)
@@ -515,19 +512,17 @@ class IntakeSyncTestCase(SyncTestCase):
         os.environ.update(env_b)
         os.environ["LOOME_DATA_CLI"] = str(home_b / ".loome" / "core" / "store" / "loome_data.py")
         sync.records_sync = raced_sync
-        # Run as machine B does, from its project: the data CLI finds its store from the cwd,
-        # so a checkout with its own .loome/ must not stand in for B's.
         os.chdir(target_b)
         try:
             conf_b = delivery_cfg.load(str(target_b / ".loome" / "config" / "project.json"), cwd=target_b)
             db_b = data_mod.Data(None)
-            q_b = intake_mod.Intake(db_b, conf_b.project, None)
+            q_b = work_items_mod.WorkItems(db_b, conf_b.project, None)
             args_b = SimpleNamespace(
                 id=items[1]["alias"], by="bob", key="claim-feat-2-loser",
-                iteration=None, title=None, status="ready", external_ref=None,
+                parent=None, title=None, status="in_progress", external_ref=None,
             )
-            with self.assertRaises(intake_mod.IntakeError) as ctx:
-                intake_sync.claim_start(q_b, args_b, conf_b.workdir, conf_b.root, None)
+            with self.assertRaises(work_items_mod.WorkItemError) as ctx:
+                work_item_sync.claim_start(q_b, args_b, conf_b.workdir, conf_b.root, None)
         finally:
             os.chdir(old_cwd)
             sync.records_sync = orig_records_sync
@@ -536,37 +531,31 @@ class IntakeSyncTestCase(SyncTestCase):
 
         self.assertEqual(ctx.exception.code, "claimed")
         self.assertEqual(ctx.exception.extra["next_item"]["id"], items[2]["id"])
-        # Both machines have 0 open conflicts and agree item 2 is linked to A's winner iteration.
+        # Both machines have 0 open conflicts and agree item 2 is in_progress under A's winner key.
         self.assertEqual(self.delivery(target_b, env_b, "data", "conflicts")["data"], [])
         self.ok(self.loome("sync", "--records-only", env=self.env))
         self.assertEqual(self.delivery(self.target, self.env, "data", "conflicts")["data"], [])
-        a_show = self.delivery(self.target, self.env, "intake", "--no-sync", "show", items[1]["alias"])["data"]
-        b_show = self.delivery(target_b, env_b, "intake", "--no-sync", "show", items[1]["alias"])["data"]
-        self.assertEqual(a_show["work_items"], b_show["work_items"])
-        self.assertEqual(len(a_show["work_items"]), 1)
-        # B's local orphan iteration was cancelled.
-        b_iters = self.delivery(target_b, env_b, "data", "q", "--kind", "iteration")["data"]
-        loser_it = next(i for i in b_iters if "claim-feat-2-loser" in i["data"].get("legacy", []))
-        self.assertEqual(loser_it["data"]["status"], "cancelled")
+        a_show = self.delivery(self.target, self.env, "work-item", "--no-sync", "show", items[1]["alias"])["data"]
+        b_show = self.delivery(target_b, env_b, "work-item", "--no-sync", "show", items[1]["alias"])["data"]
+        self.assertEqual(a_show["status"], "in_progress")
+        self.assertEqual(b_show["status"], "in_progress")
+        self.assertEqual(a_show.get("legacy"), b_show.get("legacy"))
 
         # Case 3: Pre-pull conflict (B edited item 3 locally unpushed while A claimed item 3 and pushed)
-        # -> B returns `claimed` WITHOUT creating an orphan iteration.
+        # -> B returns `claimed` with 0 conflicts.
         self.delivery(
-            target_b, env_b, "intake", "edit", "--no-sync", items[2]["alias"],
+            target_b, env_b, "work-item", "edit", "--no-sync", items[2]["alias"],
             "--by", "bob", "--note", "local unpushed note",
         )
         self.delivery(
-            self.target, self.env, "intake", "start", items[2]["alias"],
+            self.target, self.env, "work-item", "start", items[2]["alias"],
             "--key", "claim-feat-3-winner", "--by", "alice",
         )
-        iters_before = len(self.delivery(target_b, env_b, "data", "q", "--kind", "iteration")["data"])
         lost_conflict = self.delivery(
-            target_b, env_b, "intake", "start", items[2]["alias"],
+            target_b, env_b, "work-item", "start", items[2]["alias"],
             "--key", "claim-feat-3-orphan", "--by", "bob", expect=3,
         )
         self.assertEqual(lost_conflict["error"]["code"], "claimed")
-        iters_after = len(self.delivery(target_b, env_b, "data", "q", "--kind", "iteration")["data"])
-        self.assertEqual(iters_after, iters_before, "pre-pull conflict must not create an orphan iteration")
         self.assertEqual(self.delivery(target_b, env_b, "data", "conflicts")["data"], [])
 
 

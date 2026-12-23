@@ -26,7 +26,7 @@ interrupted row; `stop` marks a running row `manual` (code `stopped`) before it 
 A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
 D-4ba728c7) instead of waiting for acceptance, once its check and an independent review pass
 (D-2d0de44c); H4 opens only when one of them or a later step stops it. A branch of another
-repository is accepted by the `accept` hook (acceptance.py) when its iteration's review gate is `auto`:
+repository is accepted by the `accept` hook (acceptance.py) when its work item's review gate is `auto`:
 the verdict is recorded and nothing is merged; H4 opens when a person accepts or the verdict is not clean.
 
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
@@ -85,9 +85,9 @@ NOTICE = "autopilot_notice"     # `origin.purpose` of items that are information
 TRIGGER_ENV = "LOOME_AUTOPILOT_TRIGGER"
 
 BACKGROUND_PROMPT = """\
-Implement this accepted work item up to "branch ready, not pushed".
+Implement this ready work item up to "branch ready, not pushed".
 
-Item: {ref} ({kind})
+Item: {ref} ({type})
 Title: {title}
 {summary}
 Rules for this run:
@@ -140,7 +140,7 @@ Rules for this run:
   external service that no unit or stubbed test can stand in for, a denied command, a setup that does not
   build, steps too unclear to run, or a reported branch or version that is not in this directory. When in
   doubt between the two, it is `blocked`.
-- Do not change the intake item, push, merge, deploy, or send anything outside this worktree.
+- Do not change the work item, push, merge, deploy, or send anything outside this worktree.
 - Edit files with file-edit/write tools and read or search them with file-read/search tools, not with a shell
   heredoc or a one-line interpreter script. A script with several steps goes in a file under `.tmp/`
   in this directory (written with a file-write tool, not committed) and runs as one plain command. Keep each shell
@@ -154,10 +154,10 @@ Rules for this run:
 """
 
 PREP_PROMPT = """\
-Preprocess and digest this intake item using read-only inspection only. Do NOT modify or create any files,
+Preprocess and digest this work item using read-only inspection only. Do NOT modify or create any files,
 and do NOT run any shell commands or external tools.
 
-Item: {ref} ({kind}, status: {status}, prep_kind: {prep_kind})
+Item: {ref} ({type}, status: {status}, prep_kind: {prep_kind})
 Title: {title}
 {summary}
 {context}
@@ -170,7 +170,7 @@ Rules for this run:
     "summary": "<concise conclusion in <= 300 characters>",
     "confidence": "high" | "medium" | "low",
     "basis": "{basis}",
-    "kind": "bug" | "feature" | "improvement" | "chore",
+    "item_type": "epic" | "feature" | "bug" | "improvement" | "chore" | "task",
     "repos": {repos_json},
     "branch": "<target branch name or null>",
     "digest": {{
@@ -182,7 +182,7 @@ Rules for this run:
       "depends_on": [],
       "blocks_release": [],
       "warns_release": [],
-      "kind": null,
+      "type": null,
       "priority": "P0" | "P1" | "P2" | "P3" | null,
       "decision": "accept" | "defer" | "decline" | "duplicate" | "needs_info" | null,
       "reason": "<one sentence or null>"
@@ -192,8 +192,8 @@ Rules for this run:
     "suggested_priority": null,
     "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
     "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
-- Only reference intake/iteration IDs explicitly listed in Context above; leave ref lists empty if unsure.
-- If the item status is already `accepted`, leave `digest.decision`, `digest.priority`,
+- Only reference work_item IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- If the item status is already `ready`, leave `digest.decision`, `digest.priority`,
   `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
   genuine blocking ambiguity prevents implementation.
 """
@@ -356,11 +356,11 @@ class _Items:
         self.opened: list[dict] = []
 
     def ref(self, row: dict) -> str:
-        """How a run is named in a title: its intake item's number (else alias), else the run id.
+        """How a run is named in a title: its work item's number (else alias), else the run id.
 
-        `intake_ref` is the internal record id, which `hitl.redact` masks as a long secret, so it is
+        `work_item_ref` is the internal record id, which `hitl.redact` masks as a long secret, so it is
         never shown; a failed lookup falls back to the run id."""
-        item_id = row.get("intake_ref")
+        item_id = row.get("work_item_ref")
         if item_id and self.intake_label is not None:
             try:
                 label = self.intake_label(item_id)
@@ -1331,11 +1331,26 @@ def is_safe_branch_name(name: Any) -> bool:
     return bool(SAFE_BRANCH_RE.fullmatch(name))
 
 
+def _item_type(item: dict | None) -> str | None:
+    """Return the semantic work_item type (`epic|feature|bug|improvement|chore|task`)."""
+    if not isinstance(item, dict):
+        return None
+    t = item.get("type")
+    if isinstance(t, str) and t:
+        return t
+    k = item.get("kind")
+    if isinstance(k, str) and k and k != "work_item":
+        return k
+    return None
+
+
 def _extract_item_branches(item: dict | None, known_branches: Iterable[str] = ()) -> list[str]:
-    """Extract explicit safe branch names referenced by `item` (`branch`, `title`, `summary`)."""
+    """Extract explicit safe branch names referenced by `item` (`branch`, `title`, `summary`, `legacy`)."""
     if not isinstance(item, dict):
         return []
     found: list[str] = []
+    known_list = list(known_branches)
+    known_set = set(known_list)
 
     def add(b: str) -> None:
         if is_safe_branch_name(b) and b not in found:
@@ -1343,10 +1358,16 @@ def _extract_item_branches(item: dict | None, known_branches: Iterable[str] = ()
 
     if item.get("branch"):
         add(str(item["branch"]).strip())
+    for leg in (item.get("legacy") or []):
+        if isinstance(leg, str) and leg.strip():
+            leg_slug = _slug(leg.strip())
+            for cand in (f"autopilot/{leg_slug}", f"autopilot/repro-{leg_slug}"):
+                if cand in known_set:
+                    add(cand)
     text = "\n".join(str(item.get(k) or "") for k in ("title", "summary") if item.get(k))
     if not text:
         return found
-    for b in known_branches:
+    for b in known_list:
         if not is_safe_branch_name(b):
             continue
         if re.search(rf"(?<![A-Za-z0-9._/-]){re.escape(b)}(?![A-Za-z0-9._/-])", text):
@@ -2355,29 +2376,29 @@ def _multi_repo_prompt_block(entries: list[dict], result_file: str) -> str:
 
 
 def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Re-check the item, clone and branch (or workspace), `intake start` (the T2 exception), prompt file.
+    """Re-check the item, clone and branch (or workspace), `work-item start` (the T2 exception), prompt file.
 
     Raises AutopilotError before anything external stays behind (the caller deletes the row); the
-    clone is removed again when `intake start` fails.
+    clone is removed again when `work-item start` fails.
     """
     ap = _ap(sa)
     item = ap["item"]
     if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
-        raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
+        raise AutopilotError("the item is no longer ready and auto-start", "item_not_ready")
     key = _slug(str(item.get("alias") or item["id"]))
     prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     if c.intake_start is None:
         shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("no intake start hook", "intake_start_failed")
-    _log(c.sr, "t2_exception", what="intake start", item=item["id"], run_id=row["run_id"],
-         note="creates and pushes the shared iteration record")
+        raise AutopilotError("no work-item start hook", "intake_start_failed")
+    _log(c.sr, "t2_exception", what="work-item start", item=item["id"], run_id=row["run_id"],
+         note="transitions and pushes the shared work_item record")
     try:
         c.intake_start(item["id"], key)
     except Exception as exc:
         shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
-    c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
+        raise AutopilotError(f"work-item start failed: {type(exc).__name__}", "intake_start_failed") from exc
+    c.out["t2_exceptions"].append({"what": "work-item start", "item": item["id"]})
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     if not prep["plain"]:
         for entry in entries:
@@ -2385,8 +2406,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
                 worktree_bind.bind_worktree(
                     c.sr,
                     entry["clone"],
-                    issue_ref=item.get("alias") or item["id"],
-                    intake_ref=item["id"],
+                    work_item_ref=item.get("alias") or item["id"],
                     run_id=row["run_id"],
                     title=item.get("title"),
                     source="loome",
@@ -2405,9 +2425,10 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     elif len(entries) >= 2:
         summary += _multi_repo_prompt_block(entries, run_outcome.RESULT_FILE)
     summary += _branch_prompt_block(entries)
+    item_type = _item_type(item)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], BACKGROUND_PROMPT.format(
-        ref=item.get("alias") or item["id"], kind=item.get("kind") or "work", title=item.get("title") or "",
+        ref=item.get("alias") or item["id"], type=item_type or "work", title=item.get("title") or "",
         summary=summary))
     sa["write_access"] = True
     sa["dev_run"] = True  # every later start or resume builds the same development request
@@ -2417,14 +2438,14 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     else:
         sa.pop("mcp_config", None)
     sa.setdefault("timeout", DEV_TIMEOUT)
-    if item.get("kind") in ((c.sched_cfg or {}).get("kind_task_type") or {}):
-        sa["kind"] = item["kind"]
+    if item_type in ((c.sched_cfg or {}).get("kind_task_type") or {}):
+        sa["kind"] = item_type
     else:
         sa.setdefault("task_type", "implement")
 
 
 def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
-    """Clone and branch (or workspace) for a repro run, and its prompt. No `intake start`: the item is still `new`."""
+    """Clone and branch (or workspace) for a repro run, and its prompt. No `work-item start`: the item is still `intake`."""
     ap = _ap(sa)
     item = ap["repro"]
     key = _slug(str(item.get("alias") or item["id"]))
@@ -2505,24 +2526,24 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     ctx_data = item.get("context")
     ctx_lines: list[str] = []
     if isinstance(ctx_data, dict):
-        open_in = ctx_data.get("open_intake") or []
-        iters = ctx_data.get("recent_iterations") or []
-        if open_in:
-            ctx_lines.append("Open intake items (for duplicate/attach/link checks):")
-            for r in open_in[:30]:
+        open_wi = ctx_data.get("open_work_items") or ctx_data.get("open_intake") or []
+        parents = ctx_data.get("recent_work_items") or ctx_data.get("recent_iterations") or []
+        if open_wi:
+            ctx_lines.append("Open work items (for duplicate/attach/link checks):")
+            for r in open_wi[:30]:
                 ref = r.get("number") or r.get("alias") or r.get("id")
-                ctx_lines.append(f"- {ref} [{r.get('status')}/{r.get('kind') or '?'}]: {r.get('title')}")
-        if iters:
-            ctx_lines.append("Active/recent iterations:")
-            for it in iters[:20]:
+                ctx_lines.append(f"- {ref} [{r.get('status')}/{_item_type(r) or '?'}]: {r.get('title')}")
+        if parents:
+            ctx_lines.append("Active/recent parent work items:")
+            for it in parents[:20]:
                 leg = f" legacy={','.join(it['legacy'])}" if it.get("legacy") else ""
                 ctx_lines.append(f"- {it.get('ref')} [{it.get('status')}]{leg}: {it.get('title')}")
     context_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], PREP_PROMPT.format(
         ref=item.get("label") or item.get("alias") or item["id"],
-        kind=item.get("kind") or "feature",
-        status=item.get("status") or "new",
+        type=_item_type(item) or "feature",
+        status=item.get("status") or "intake",
         prep_kind=item.get("prep_kind") or "feature",
         title=item.get("title") or "",
         summary=summary,
@@ -2548,8 +2569,8 @@ def _start_args_for(row: dict, sa: dict, nonce: str) -> list[str]:
         argv += ["--pool", sa["pool"]]
     if sa.get("impl_host"):
         argv += ["--impl-host", sa["impl_host"]]
-    if row.get("intake_ref"):
-        argv += ["--intake", row["intake_ref"]]
+    if row.get("work_item_ref"):
+        argv += ["--work-item", row["work_item_ref"]]
     if sa.get("write_access") is not None:
         argv.append("--write" if sa["write_access"] else "--no-write")
     if sa.get("timeout"):
@@ -2801,7 +2822,7 @@ def _quota_resume(c: _Ctx) -> None:
 
 def _busy(store: RunStore) -> set:
     """Items an open row holds. A repro/prep row the tick has handled holds nothing: its item may start."""
-    return {r.get("intake_ref") for s in OPEN_STATUSES for r in _rows(store, s)
+    return {r.get("work_item_ref") for s in OPEN_STATUSES for r in _rows(store, s)
             if not _ap(_sa(r)).get("repro_done") and not _ap(_sa(r)).get("prep_done")}
 
 
@@ -2907,9 +2928,9 @@ def _new_background(c: _Ctx) -> None:
             return
         tried.add(picked["id"])
         run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
-        c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
+        c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
                            task_type="implement", start_args={"autopilot": {"item": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos",
+                               k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
                                                           "branch", "requirement_branches", "answers")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
@@ -2949,7 +2970,7 @@ def _repro_rows(store: RunStore) -> dict[str, list[dict]]:
     for status in (*OPEN_STATUSES, "ready", "done", "failed"):
         for row in _rows(store, status):
             if _ap(_sa(row)).get("repro"):
-                out.setdefault(row.get("intake_ref"), []).append(row)
+                out.setdefault(row.get("work_item_ref"), []).append(row)
     return out
 
 
@@ -2990,9 +3011,9 @@ def _new_repro(c: _Ctx) -> None:
         earlier = attempts.get(picked["id"])
         attempts[picked["id"]] = {"run_id": run_id, "at": _iso(c.now)}
         _write_private(_attempts_path(c.sr), json.dumps(attempts))
-        c.store.create_run(run_id, kind="background", status="queued", intake_ref=picked["id"],
+        c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
                            task_type="repro", start_args={"autopilot": {"repro": {
-                               k: picked.get(k) for k in ("id", "alias", "title", "kind", "summary", "repos",
+                               k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
                                                           "branch", "requirement_branches", "basis")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
@@ -3026,13 +3047,13 @@ def _load_prep_attempts(sr: Path) -> dict | None:
 
 
 def _prep_rows(store: RunStore) -> dict[str, list[dict]]:
-    """Unhandled prep rows by intake_ref."""
+    """Unhandled prep rows by work_item_ref."""
     out: dict[str, list[dict]] = {}
     for status in (*OPEN_STATUSES, "ready"):
         for row in _rows(store, status):
             ap = _ap(_sa(row))
             if ap.get("prep") and not ap.get("prep_done"):
-                out.setdefault(row.get("intake_ref"), []).append(row)
+                out.setdefault(row.get("work_item_ref"), []).append(row)
     return out
 
 
@@ -3089,13 +3110,13 @@ def _new_prep(c: _Ctx) -> None:
         _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
         prep_meta = {
             k: picked.get(k) for k in (
-                "id", "alias", "number", "full_number", "label", "title", "kind", "status",
+                "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
                 "summary", "repos", "branch", "requester", "source", "ref", "prep_kind", "basis",
                 "requirement_branches", "context",
             ) if picked.get(k) is not None
         }
         c.store.create_run(
-            run_id, kind="background", status="queued", intake_ref=picked["id"],
+            run_id, kind="background", status="queued", work_item_ref=picked["id"],
             task_type="research", start_args={"autopilot": {"prep": prep_meta}},
         )
         result = _launch_row(c, c.store.get_run(run_id))
@@ -3199,17 +3220,17 @@ def _extract_discovered_repos_branch(
 def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | None, *,
                         resolve_repo: Callable[[str], Path | None] | None = None,
                         sr: Path | None = None, out: dict | None = None) -> dict | None:
-    """Validate and project agent JSON output onto `intake.PREP_KEYS` + `DIGEST_KEYS`."""
-    import intake as intake_mod
+    """Validate and project agent JSON output onto `work_items.PREP_KEYS` + `DIGEST_KEYS`."""
+    import work_items as work_items_mod
 
-    summary = _clip_str(raw.get("summary"), intake_mod.PREP_SUMMARY_MAX)
+    summary = _clip_str(raw.get("summary"), work_items_mod.PREP_SUMMARY_MAX)
     if not summary:
         return None
     ptype = raw.get("type")
-    if ptype not in intake_mod.PREP_TYPES:
-        ptype = item.get("prep_kind") if item.get("prep_kind") in intake_mod.PREP_TYPES else "feature"
+    if ptype not in work_items_mod.PREP_TYPES:
+        ptype = item.get("prep_kind") if item.get("prep_kind") in work_items_mod.PREP_TYPES else "feature"
     out_data: dict[str, Any] = {"type": ptype, "summary": summary, "path": rel_path}
-    if raw.get("confidence") in intake_mod.PREP_CONFIDENCE:
+    if raw.get("confidence") in work_items_mod.PREP_CONFIDENCE:
         out_data["confidence"] = raw["confidence"]
     repos, branch = _extract_discovered_repos_branch(
         raw, resolve_repo=resolve_repo, sr=sr, out=out,
@@ -3232,7 +3253,7 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
         out_data["commits"] = merged_commits
     raw_qs = raw.get("questions")
     if isinstance(raw_qs, list):
-        qs = [q for q in (_clip_str(x, intake_mod.PREP_QUESTION_CHARS) for x in raw_qs) if q][:intake_mod.PREP_QUESTIONS_MAX]
+        qs = [q for q in (_clip_str(x, work_items_mod.PREP_QUESTION_CHARS) for x in raw_qs) if q][:work_items_mod.PREP_QUESTIONS_MAX]
         if qs:
             out_data["questions"] = qs
     digest_in = dict(raw.get("digest")) if isinstance(raw.get("digest"), dict) else {}
@@ -3240,23 +3261,31 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
         digest_in["decision"] = raw.get("suggested_decision")
     if "priority" not in digest_in and raw.get("suggested_priority") is not None:
         digest_in["priority"] = raw.get("suggested_priority")
-    if "kind" not in digest_in and raw.get("kind") in intake_mod.KINDS and raw.get("kind") != item.get("kind"):
-        digest_in["kind"] = raw.get("kind")
+    suggested_type = raw.get("item_type") or raw.get("kind")
+    cur_type = _item_type(item)
+    if "type" not in digest_in and suggested_type in work_items_mod.TYPES and suggested_type != cur_type:
+        digest_in["type"] = suggested_type
+    if "type" not in digest_in and digest_in.get("kind") in work_items_mod.TYPES:
+        digest_in["type"] = digest_in.pop("kind")
     digest_out: dict[str, Any] = {}
     for k in ("group", "reason", "duplicate_of", "attach_to"):
         v = digest_in.get(k)
         if isinstance(v, str) and v.strip():
             digest_out[k] = v.strip()
-    for k in intake_mod.DIGEST_REF_LISTS:
+    for k in work_items_mod.DIGEST_REF_LISTS:
         v = digest_in.get(k)
         if isinstance(v, list):
             refs = [r.strip() for r in v if isinstance(r, str) and r.strip()]
             if refs:
                 digest_out[k] = refs
-    for k, allowed in (("kind", intake_mod.KINDS), ("priority", intake_mod.PRIORITIES), ("decision", tuple(intake_mod.DECISIONS))):
+    for k, allowed in (
+        ("type", work_items_mod.TYPES),
+        ("priority", work_items_mod.PRIORITIES),
+        ("decision", tuple(work_items_mod.DECISIONS)),
+    ):
         if digest_in.get(k) in allowed:
             digest_out[k] = digest_in[k]
-    if item.get("status") == "accepted":
+    if item.get("status") == "ready":
         digest_out.pop("decision", None)
         digest_out.pop("priority", None)
     if digest_out:
@@ -3265,8 +3294,8 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
 
 
 def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data: dict) -> str:
-    """Write `<state-root>/research/intake/<safe_ref>/prep.md` safely inside `research/intake/`."""
-    base = (Path(sr) / "research" / "intake").resolve()
+    """Write `<state-root>/research/work-items/<safe_ref>/prep.md` safely inside `research/work-items/`."""
+    base = (Path(sr) / "research" / "work-items").resolve()
     target = (base / safe_ref / "prep.md").resolve()
     if base not in target.parents:
         raise AutopilotError("unsafe prep detail path", "invalid")
@@ -3274,7 +3303,7 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
         f"# {item.get('label') or item.get('alias') or item['id']} — {item.get('title') or ''}",
         "",
         f"- **Type:** {prep_data['type']}",
-        f"- **Status:** {item.get('status') or 'new'}",
+        f"- **Status:** {item.get('status') or 'intake'}",
     ]
     if prep_data.get("confidence"):
         lines.append(f"- **Confidence:** {prep_data['confidence']}")
@@ -3293,7 +3322,7 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
     if prep_data.get("digest"):
         lines.extend(["## Digest", "", "```json", json.dumps(prep_data["digest"], ensure_ascii=False, indent=2), "```", ""])
     _write_private(target, "\n".join(lines))
-    return f"research/intake/{safe_ref}/prep.md"
+    return f"research/work-items/{safe_ref}/prep.md"
 
 
 def _prep_finished(sr: Path, row: dict, status: str,
@@ -3316,7 +3345,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
             out["warnings"].append(f"{row['run_id']}: prep for {ref} returned malformed or missing JSON")
         else:
             safe_ref = _safe_prep_ref_dir(item.get("number") or item.get("alias") or item["id"])
-            rel_path = f"research/intake/{safe_ref}/prep.md"
+            rel_path = f"research/work-items/{safe_ref}/prep.md"
             prep_data = _sanitize_prep_data(
                 raw, item, rel_path, ap.get("commits"),
                 resolve_repo=resolve_repo, sr=sr, out=out,
@@ -3503,8 +3532,8 @@ def _repro_notice(items: _Items, run_id: str, ref: str, reason: str) -> str:
     notice = items.open(
         hitl_type="triage_decision", title=f"Bug {ref} was not reproduced automatically",
         body=(f"{reason} Run {run_id}; the autopilot does not try again by itself. Add what is missing with "
-              f"`delivery.py intake edit {ref} --review --note … --by <who>` to allow one more attempt, "
-              f"or record a reproduction yourself with `intake repro`."),
+              f"`delivery.py work-item edit {ref} --review --note … --by <who>` to allow one more attempt, "
+              f"or record a reproduction yourself with `work-item repro`."),
         choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(run_id), gate="H1")
     return notice["id"]
 
@@ -3523,11 +3552,11 @@ def _repro_out(out: dict, run_id: str, item_id: str, result: dict, res: dict) ->
 
 
 def _repro_reason(result: dict) -> str:
-    import intake
+    import work_items as work_items_mod
 
-    said = f" It reported: {intake.run_text(result['evidence'][:500])}" if result.get("evidence") else ""
+    said = f" It reported: {work_items_mod.run_text(result['evidence'][:500])}" if result.get("evidence") else ""
     if result["outcome"] == "blocked":
-        return f"The repro run was blocked; it needs: {intake.run_text(result['needs'])}.{said}"
+        return f"The repro run was blocked; it needs: {work_items_mod.run_text(result['needs'])}.{said}"
     if result["outcome"] == "not_reproduced":
         return ("The repro run could not reproduce it, but the item changed since the run started (or its start "
                 f"state is unknown), so it was not declined.{said}")
@@ -3774,7 +3803,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
                             if on_completed is not None:
                                 try:
-                                    on_completed(ap["item"]["id"], "iteration.merged", {
+                                    on_completed(ap["item"]["id"], "work_item.merged", {
                                         "run_id": row["run_id"],
                                         "repo": target["repo"],
                                         "branch": target["branch"],
@@ -3787,7 +3816,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
+                                         event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
                         elif accepted is not None and accepted.get("ok"):
                             ap["accepted"] = "agent"
                             out["accepted"].append({
@@ -3799,7 +3828,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 try:
                                     cb_repo = (target["repo"] if len(changed) == 1
                                                else ", ".join(e["name"] for e in changed))
-                                    on_completed(ap["item"]["id"], "iteration.accepted", {
+                                    on_completed(ap["item"]["id"], "work_item.accepted", {
                                         "run_id": row["run_id"],
                                         "repo": cb_repo,
                                         **({"repos": [
@@ -3815,7 +3844,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
+                                         event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
                         else:
                             opened.append(items.h4(
                                 row, target["repo"], target["base"], applied, folder, accepted,
@@ -4520,7 +4549,7 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     if ap.get("repro_done"):  # its result is on the item and its clone is gone
         ref = ap["repro"].get("alias") or ap["repro"]["id"]
         raise AutopilotError(f"{run_id} was the repro attempt of {ref}, whose result is already recorded; allow "
-                             f"another with `intake edit {ref} --review --note … --by <who>`", "invalid")
+                             f"another with `work-item edit {ref} --review --note … --by <who>`", "invalid")
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
     if row.get("session_id") or sa.get("session_id"):
@@ -4963,7 +4992,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     by_status: dict[str, list[dict]] = {}
     for r in rows:
         by_status.setdefault(r["status"], []).append(
-            {**{k: r.get(k) for k in ("run_id", "kind", "intake_ref", "branch", "wait_reason", "error_code")},
+            {**{k: r.get(k) for k in ("run_id", "kind", "work_item_ref", "branch", "wait_reason", "error_code")},
              "save": _save_line(r), "outcome": _ap(_sa(r)).get("outcome"),
              **({"accepted": ap["accepted"]} if (ap := _ap(_sa(r))).get("accepted")
                  and r["status"] == "ready" else {}),
@@ -5005,7 +5034,7 @@ def render_status(s: dict) -> str:
                  for k, v in s["slots"].items())]
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")
-        lines += [f"  {r['run_id']} {r['intake_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
+        lines += [f"  {r['run_id']} {r['work_item_ref'] or '-'} {r['branch'] or '-'} {r['wait_reason'] or ''}".rstrip()
                   + (" accepted by loome on review, not run or merged" if r.get("accepted") else "")
                   + (f" merged to main, safety-relevant paths changed: {', '.join(r['safety_paths'])}"
                      if r.get("safety_paths") else "")

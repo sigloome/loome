@@ -1,7 +1,7 @@
 """Post-merge / post-release decision promotion (RFC §8.4, Track A).
 
-Finds active `decided` decisions at `stage in ("prototype", "dev")` linked to an
-iteration that have not yet been promoted, previews proposed `online` clones
+Finds active `decided` decisions at `stage in ("prototype", "dev")` linked to a
+work item that have not yet been promoted, previews proposed `online` clones
 (remapping branch refs in `repos`/`scopes` to the target online branch and
 checking git merge ancestry when local checkouts are available), and on
 `--confirm` creates the `online` records, adds `<online> promotes <source>`
@@ -282,19 +282,19 @@ def _promote_op_id(source_id: str, target_branch: str) -> str:
 def promote(
     conf,
     db,
-    iteration: str,
+    work_item: str,
     *,
     release: str | None = None,
     target_branch: str = DEFAULT_TARGET_BRANCH,
     confirm: bool = False,
     repo_roots: dict[str, Path] | None = None,
 ) -> tuple[dict, list[str]]:
-    """Preview (default) or execute (`confirm=True`) promotion of iteration decisions to `online`."""
+    """Preview (default) or execute (`confirm=True`) promotion of work item decisions to `online`."""
     target = validate_target_branch(target_branch)
 
-    it = db.get(iteration)
-    if it["kind"] != "iteration":
-        raise DecisionPromoteError(f"{iteration} is a {it['kind']}, not an iteration", "usage")
+    it = db.get(work_item)
+    if it["kind"] != "work_item":
+        raise DecisionPromoteError(f"{work_item} is a {it['kind']}, not a work_item", "usage")
 
     rel_rec = None
     if release:
@@ -390,7 +390,7 @@ def promote(
     result = {
         "dry_run": not confirm,
         "confirm": confirm,
-        "iteration": {**numbers(it), "id": it["id"], "alias": it["alias"], "title": it["data"].get("title")},
+        "work_item": {**numbers(it), "id": it["id"], "alias": it["alias"], "title": it["data"].get("title")},
         "release": (
             {**numbers(rel_rec), "id": rel_rec["id"], "alias": rel_rec["alias"], "title": rel_rec["data"].get("title")}
             if rel_rec is not None else None

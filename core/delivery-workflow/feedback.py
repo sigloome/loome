@@ -1,7 +1,7 @@
 """Deterministic half of feedback reconciliation (docs/design/automatic-feedback-chain.md §6).
 
 Collects signals from enabled sources, prunes >90d events (PV-4), rebuilds fingerprint groups,
-creates/reopens telemetry intake items past threshold (with regression detection), runs mechanical
+creates/reopens telemetry work items past threshold (with regression detection), runs mechanical
 check transitions (`checks.sync`), flags stalled chains, records `<state-root>/feedback/last-reconcile.json`,
 and returns `next_actions` filtered strictly by enabled stages (PS-1..PS-5).
 
@@ -34,7 +34,7 @@ from core.handoff import drafts as handoff_drafts
 import checks as checks_mod
 import decision_check
 import findings as findings_mod
-import intake as intake_mod
+import work_items as work_items_mod
 import pipeline as pipeline_mod
 import signals as signals_mod
 
@@ -199,16 +199,16 @@ def _collect_review_finding_events(roots: list[Path]) -> tuple[list[dict], list[
 
 
 def _collect_decision_conflict_events(db) -> list[dict]:
-    """Scan open iterations with decision_check and emit `decision_conflict` events."""
+    """Scan open work items with decision_check and emit `decision_conflict` events."""
     try:
-        iterations = db.q(kind="iteration")
+        items = db.q(kind="work_item")
     except DataError as exc:
         if exc.code == "uninitialized":
             return []
         raise
     events: list[dict] = []
-    for it in iterations:
-        if it["data"].get("status") in ("done", "cancelled", "released"):
+    for it in items:
+        if it["data"].get("status") in ("done", "cancelled", "released", "declined", "duplicate", "archived"):
             continue
         try:
             res = decision_check.check(db, it["id"])
@@ -239,7 +239,7 @@ def _collect_decision_conflict_events(db) -> list[dict]:
                     "repo": "",
                     "kind": "decision_conflict",
                     "features": features,
-                    "detail": f"iteration {it['alias']} linked to superseded decision {dec_name}",
+                    "detail": f"work item {it['alias']} linked to superseded decision {dec_name}",
                 })
     return events
 
@@ -347,6 +347,7 @@ def is_harness_group(group: dict) -> bool:
 def _add_intake_args(source: str, ref: str, title: str, summary: str, *,
                      repos: list[str] | None = None, received_at: str | None = None,
                      subject_version: str | None = None, by: str = "reconcile"):
+    is_tel = source == "telemetry"
     return SimpleNamespace(
         source=source,
         ref=ref,
@@ -354,7 +355,10 @@ def _add_intake_args(source: str, ref: str, title: str, summary: str, *,
         summary=summary,
         requester="reconcile",
         assignee=None,
-        kind="bug" if source == "telemetry" else None,
+        type="bug" if is_tel else None,
+        bucket="telemetry" if is_tel else "work",
+        visibility="private",
+        status="intake",
         repo=repos or [],
         priority=None,
         link=[],
@@ -368,13 +372,17 @@ def _add_intake_args(source: str, ref: str, title: str, summary: str, *,
     )
 
 
+def _is_telemetry_item(item: dict) -> bool:
+    return item.get("bucket") == "telemetry" or item.get("source") == "telemetry"
+
+
 def _should_touch_existing_intake(prev: dict, group: dict, *, reg_on: bool) -> bool:
     """True only when a new signal or a qualifying regression/reopen requires updating `prev`."""
     latest_ver = _group_latest_version(group)
     last_seen = group.get("last_seen")
-    if prev.get("status") not in intake_mod.OPEN_STATES:
-        if prev.get("status") == "archived" and prev.get("source") == "telemetry" and not prev.get("fixed_in"):
-            return bool(last_seen and not intake_mod.Intake._is_older_time(last_seen, prev.get("archived_at")))
+    if prev.get("status") not in work_items_mod.OPEN_STATES:
+        if prev.get("status") == "archived" and _is_telemetry_item(prev) and not prev.get("fixed_in"):
+            return bool(last_seen and not work_items_mod.WorkItems._is_older_time(last_seen, prev.get("archived_at")))
         if not reg_on:
             return False
         fixed_in = prev.get("fixed_in")
@@ -383,9 +391,9 @@ def _should_touch_existing_intake(prev: dict, group: dict, *, reg_on: bool) -> b
         prior_versions = set(prev.get("seen_versions") or [])
         if prev.get("subject_version"):
             prior_versions.add(prev["subject_version"])
-        if not intake_mod.Intake._is_newer_version(latest_ver, fixed_in, prior_versions):
+        if not work_items_mod.WorkItems._is_newer_version(latest_ver, fixed_in, prior_versions):
             return False
-        if intake_mod.Intake._is_older_time(last_seen, prev.get("fixed_in_at")):
+        if work_items_mod.WorkItems._is_older_time(last_seen, prev.get("fixed_in_at")):
             return False
         return True
     # Open intake item: only append to `seen` when the group has newer events than already recorded.
@@ -456,16 +464,16 @@ def _stalled_chains(conf, db, pipe: dict, *, intake_items: list[dict]) -> dict:
                     "title": d.get("title"), "scopes": d.get("scopes", []),
                 })
 
-    # 2. Telemetry intake items whose work is merged/done but `fixed_in` was never recorded.
+    # 2. Telemetry work items whose work is merged/done but `fixed_in` was never recorded.
     if stages["regression"]["mode"] != "off" and stages["regression"]["provider"] != "external":
         for item in intake_items:
-            if item.get("source") != "telemetry" or item.get("fixed_in"):
+            if not _is_telemetry_item(item) or item.get("fixed_in"):
                 continue
             st = item.get("status")
             done_linked = False
-            if st == "done":
+            if st in ("done", "released") or item.get("phase") in ("merged", "released", "completed"):
                 done_linked = True
-            elif st == "linked" and item.get("work_items"):
+            elif st == "in_progress" and item.get("work_items"):
                 done_linked = all(
                     (rec := _safe_get(db, wi)) is not None and (
                         rec["data"].get("status") in ("done", "released")
@@ -473,16 +481,27 @@ def _stalled_chains(conf, db, pipe: dict, *, intake_items: list[dict]) -> dict:
                     )
                     for wi in item["work_items"]
                 )
+            elif st == "in_progress":
+                try:
+                    children = db.q(kind="work_item", parent=item["_id"])
+                except DataError:
+                    children = []
+                if children:
+                    done_linked = all(
+                        c["data"].get("status") in ("done", "released")
+                        or c["data"].get("phase") in ("merged", "released", "completed")
+                        for c in children
+                    )
             if done_linked:
                 stalled["merged_without_fixed_in"].append({
                     **item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"],
                     "ref": item.get("ref"), "title": item.get("title"),
                 })
 
-    # 3. Backstop (§8.3): merged iteration without passing `checks` verdict when merge_check == enforce.
+    # 3. Backstop (§8.3): merged work item without passing `checks` verdict when merge_check == enforce.
     if stages["merge_check"]["mode"] == "enforce":
         mc_since = stages["merge_check"].get("since")
-        for it in db.q(kind="iteration"):
+        for it in db.q(kind="work_item"):
             d = it["data"]
             if d.get("phase") not in ("merged", "released", "completed"):
                 continue
@@ -600,16 +619,16 @@ def reconcile(
 
     # 3. Intake & Regression stages.
     intake_needed = stages["intake"]["mode"] != "off" or stages["regression"]["mode"] != "off"
-    rules = (intake_mod.load_rules(conf.rules_path)
+    rules = (work_items_mod.load_rules(conf.rules_path)
              if intake_needed and getattr(conf, "rules_path", None) else None)
     intake_q = (
-        intake_mod.Intake(db, getattr(conf, "project", None), rules, delivery_cfg=getattr(conf, "delivery", None))
+        work_items_mod.WorkItems(db, getattr(conf, "project", None), rules, delivery_cfg=getattr(conf, "delivery", None))
         if intake_needed else None
     )
     existing_intake = intake_q.all() if intake_q is not None else []
     existing_by_fp = {
         i.get("ref"): i for i in existing_intake
-        if i.get("source") == "telemetry" and isinstance(i.get("ref"), str)
+        if _is_telemetry_item(i) and isinstance(i.get("ref"), str)
     }
 
     intake_created: list[dict] = []
@@ -622,7 +641,7 @@ def reconcile(
             and stages["intake"]["mode"] != "off"
             and stages["intake"]["provider"] != "external"):
         reg_on = stages["regression"]["mode"] != "off" and stages["regression"]["provider"] != "external"
-        # Permission groups go to the audit (a next action below), not to one intake item per fingerprint.
+        # Permission groups go to the audit (a next action below), not to one work item per fingerprint.
         groups_to_process: dict[str, dict] = {
             g["fingerprint"]: g for g in groups_data.get("crossing") or [] if g.get("route") != "audit"}
         if reg_on:
@@ -631,7 +650,7 @@ def reconcile(
                     continue
                 ref = f"fp:{g['fingerprint']}"
                 prev = existing_by_fp.get(ref)
-                if prev and prev.get("fixed_in") and prev.get("status") not in intake_mod.OPEN_STATES:
+                if prev and prev.get("fixed_in") and prev.get("status") not in work_items_mod.OPEN_STATES:
                     groups_to_process.setdefault(g["fingerprint"], g)
 
         for fp, g in sorted(groups_to_process.items()):
@@ -656,7 +675,7 @@ def reconcile(
                     received_at=g.get("last_seen"),
                     subject_version=pass_ver,
                 ))
-            except (DataError, intake_mod.IntakeError) as exc:
+            except (DataError, work_items_mod.WorkItemError) as exc:
                 # One group the store rejects must not abort the whole run; report it and go on.
                 # Storage or setup failures still abort.
                 if exc.code != "invalid":
@@ -670,7 +689,7 @@ def reconcile(
             else:
                 intake_created.append(out)
 
-        # Hygiene pass: auto-archive idle telemetry `new` items; surface stale `work` items without mutating them.
+        # Hygiene pass: auto-archive idle telemetry `intake` items; surface stale `work` items without mutating them.
         hygiene_cfg = pipe.get("hygiene") or pipeline_mod.DEFAULT_HYGIENE
         stale_res = intake_q.archive_stale(
             bucket="telemetry",
@@ -683,7 +702,7 @@ def reconcile(
         existing_intake = intake_q.all()
         existing_by_fp = {
             i.get("ref"): i for i in existing_intake
-            if i.get("source") == "telemetry" and isinstance(i.get("ref"), str)
+            if _is_telemetry_item(i) and isinstance(i.get("ref"), str)
         }
 
         cur_utc = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
@@ -693,16 +712,16 @@ def reconcile(
             if item.get("bucket") != "work":
                 continue
             st = item.get("status")
-            if st == "new":
-                last_dt = intake_mod._last_activity_dt(item)
+            if st == "intake":
+                last_dt = work_items_mod._last_activity_dt(item)
                 if last_dt is not None and last_dt <= work_cutoff:
                     stale_work_candidates.append({
                         **item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"],
-                        "status": st, "title": item.get("title"), "reason": "idle_new",
+                        "status": st, "title": item.get("title"), "reason": "idle_intake",
                         "updated_at": item.get("updated_at"),
                     })
             elif st == "needs_info" and item.get("revisit_at"):
-                rev_dt = intake_mod._parse_iso_dt(item.get("revisit_at"))
+                rev_dt = work_items_mod._parse_iso_dt(item.get("revisit_at"))
                 if rev_dt is not None and rev_dt <= grace_cutoff:
                     stale_work_candidates.append({
                         **item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"],
@@ -764,7 +783,7 @@ def reconcile(
 
     # 6. Stalled chains (§6, §8.3).
     stalled = _stalled_chains(conf, db, pipe, intake_items=existing_intake)
-    # Backstop (§8.3): merged iteration without merge_check -> open telemetry intake once.
+    # Backstop (§8.3): merged work item without merge_check -> open telemetry work item once.
     if (stalled["merged_without_merge_check"]
             and intake_q is not None
             and stages["intake"]["mode"] != "off"
@@ -777,7 +796,7 @@ def reconcile(
             out = intake_q.add(_add_intake_args(
                 "telemetry", ref,
                 f"Merged without passing merge check: {item['alias']}",
-                f"Iteration {item['alias']} ({item.get('title')}) reached {item.get('phase')} without a passing checks verdict.",
+                f"Work item {item['alias']} ({item.get('title')}) reached {item.get('phase')} without a passing checks verdict.",
             ))
             if not out.get("duplicate_ref"):
                 intake_created.append(out)
@@ -861,7 +880,7 @@ def reconcile(
                                  "count": len(audit_groups), "items": audit_groups})
         new_telemetry = [
             {**i.get("_numbers", {}), "id": i["_id"], "alias": i["_alias"], "ref": i.get("ref"), "title": i.get("title")}
-            for i in existing_intake if i.get("source") == "telemetry" and i.get("status") == "new"
+            for i in existing_intake if _is_telemetry_item(i) and i.get("status") == "intake"
         ]
         if new_telemetry:
             next_actions.append({"action": "triage_telemetry_intake", "stage": "intake",

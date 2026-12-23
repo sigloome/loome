@@ -98,8 +98,8 @@ def build_action_command(body: dict[str, Any]) -> list[str]:
         return ["run", "retry", _safe_arg(body.get("run_id"), "run_id")]
     if action == "run_stop":
         return ["run", "stop", _safe_arg(body.get("run_id"), "run_id")]
-    if action == "autopilot_tick_intake":
-        return ["autopilot", "tick", f"--intake={_safe_arg(body.get('intake_ref'), 'intake_ref')}"]
+    if action == "autopilot_tick_work_item":
+        return ["autopilot", "tick", f"--work-item={_safe_arg(body.get('work_item_ref'), 'work_item_ref')}"]
     if action == "evolve_approve":
         by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
         return ["evolve", "approve", _safe_arg(body.get("proposal_id"), "proposal_id"), f"--by={by}"]
@@ -217,7 +217,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 <main>
   <div class="tabs">
     <button class="tab active" data-tab="needs">Needs Me (<span id="cnt-needs">0</span>)</button>
-    <button class="tab" data-tab="issues">Issues &amp; Agents (<span id="cnt-issues">0</span>)</button>
+    <button class="tab" data-tab="issues">Work Items &amp; Agents (<span id="cnt-issues">0</span>)</button>
     <button class="tab" data-tab="ready">Ready &amp; Upgrades (<span id="cnt-ready">0</span>)</button>
     <button class="tab" data-tab="archive">交付归档 (<span id="cnt-archive">0</span>)</button>
   </div>
@@ -332,7 +332,7 @@ function renderOpenLinks(links) {
 function renderIssues(d) {
   const el = document.getElementById('view-issues');
   const items = d.issues || [];
-  if (!items.length) { el.innerHTML = '<div class="card muted">No active issues or runs.</div>'; return; }
+  if (!items.length) { el.innerHTML = '<div class="card muted">No active work items or runs.</div>'; return; }
   el.innerHTML = items.map(it => {
     const runsHtml = (it.runs || []).map(r =>
       `<div class="run-row"><div><code>${esc(r.run_id)}</code> <span class="badge">${esc(r.status)}</span> ` +
@@ -382,7 +382,7 @@ function renderArchive(d) {
     `<div class="muted">${esc(r.title || r.relay_id)} · mode: ${esc(r.mode || 'auto')}${r.error ? ' · ' + esc(r.error) : ''}</div></div>`
   )].join('');
   const archHtml = items.map(a => {
-    const label = a.intake_label || a.intake_number || a.intake_alias || a.intake_id || a.archive_id;
+    const label = a.work_item_label || a.work_item_number || a.work_item_alias || a.work_item_id || a.archive_id;
     const cbs = (a.callbacks || []).map(c =>
       `<span class="badge ${c.status === 'sent' || c.status === 'executed' ? 'ok' : (c.status === 'failed' || c.status === 'blocked' ? 'bad' : 'warn')}">${esc(c.adapter || c.kind)}:${esc(c.status)}</span>`
     ).join(' ');

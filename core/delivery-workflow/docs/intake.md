@@ -1,6 +1,8 @@
-# Intake
+# Work items & intake (Scheme B)
 
-The single queue before development: record incoming requests (from bots, chats, task platforms and people), personal to-dos, deferred items and follow-ups from finished work, then decide by rule or by a person whether to do them and at what priority. Accepted items either lead to iterations in the development workflow (`start`) or, for small non-bug chores, finish directly (`complete`). The [`triaging-intake`](../../skills/triaging-intake/SKILL.md) skill runs it.
+> Under Scheme B (`D-94bb5020`), `intake`, `iteration`, and `task` are unified into the single `work_item` tree (`WI-`, 12 states, `visibility: private|shared`) plus an always-private `feedback` sidecar (`FB- --sources--> WI-`) for raw channel/chat provenance (`channel_origin`, `reports`, `prep`, `callbacks`, `rule_match`, `repro_attempt`). The CLI entrypoint is `delivery.py work-item …` (hard cut from `delivery.py intake …`).
+
+The single queue before and during development: record incoming requests (from bots, chats, task platforms and people), personal to-dos, deferred items and follow-ups from finished work, then decide by rule or by a person whether to do them and at what priority. Ready items either move to `in_progress` directly (`start`), spawn a child `work_item` under a `parent`, or finish directly as `done` (`complete`). The [`triaging-intake`](../../skills/triaging-intake/SKILL.md) skill runs it.
 
 ## Sources
 
@@ -10,17 +12,18 @@ The single queue before development: record incoming requests (from bots, chats,
 | Upstream (discovery) Kanban | items before the commitment point can be dropped at any time; only past it is work to deliver |
 | GTD inbox | collect everything first; processing asks only "is action needed, and what is next"; collecting and deciding are separate |
 
-## States
+## States (unified 12-state `WORK_ITEM_STATES`)
 
 ```
-new ──┬─ accept ─────> accepted ──┬─ start ────> linked (led to one or more iterations)
-      │                  │  ↺ accept (priority)    ↺ start (another iteration)
-      │                  ├─ complete ─> done (small non-bug chore finished directly)
-      │                  └─ defer ──┐
-      ├─ needs_info ─> needs_info ──┤── (decide again) ──> accepted / deferred / declined / duplicate
-      ├─ defer ──────> deferred <───┘
-      ├─ decline ────> declined
-      └─ duplicate ──> duplicate (points to the kept intake item or work item; never itself)
+intake ──┬─ accept ─────> ready ──┬─ start ────> in_progress ──> verifying ──> released ──> done
+         │                  │     ├─ complete ─> done (small non-bug chore finished directly)
+         │                  │     └─ defer ──┐
+         ├─ needs_info ─> needs_info ────────┤── (decide again) ──> ready / deferred / declined / duplicate
+         ├─ defer ──────> deferred <─────────┘
+         ├─ decline ────> declined
+         ├─ duplicate ──> duplicate (points to the kept WI- work item; never itself)
+         ├─ cancel ─────> cancelled
+         └─ archive ────> archived
 ```
 
 - `accepted` is the commitment point: it will be done, has a priority, and waits to start or complete. Only accepted items can `start` or `complete`.
@@ -179,7 +182,7 @@ Configuration, in the project config under `delivery.intake_processor` (absent k
 `times` and `weekdays_only` describe when the scheduled run pushes (the host task is built from them; `push` itself does not read the clock for them). Where the pushes go is the HITL loop's configuration (outlets in the autopilot config, the owner route in `delivery.hitl`).
 ## Tool
 
-`delivery.py intake …` (see [the README](../README.md)) reads and writes intake records through `loome data`; never edit records by hand.
+`delivery.py work-item …` (see [the README](../README.md)) reads and writes `work_item` (`WI-`) and linked private `feedback` (`FB-`) records through `loome data`; never edit records by hand. Note: `stops track --work-item <WI-ref>` and `worktree bind --work-item <WI-ref>` use the same unified reference.
 
 | Command | Notes |
 | --- | --- |

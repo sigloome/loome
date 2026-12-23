@@ -60,8 +60,11 @@ class TestsTestCase(DeliveryTestCase):
     def write_test(self, rel, name="it", value="True", tag=""):
         self.write(rel, f"# {tag}\n" + PASSING.format(name=name, value=value))
 
-    def item(self, kind="iteration", title="Course mall", **fields):
-        args = ["add", kind, "--title", title, "--project", "demo"]
+    def item(self, kind="work_item", title="Course mall", **fields):
+        wtype = fields.pop("type", "task" if kind == "task" else "feature")
+        args = ["add", "work_item", "--type", wtype, "--title", title, "--project", "demo"]
+        if "status" not in fields:
+            args += ["--set", 'status="ready"']
         for k, v in fields.items():
             args += ["--set", f"{k}={json.dumps(v)}"]
         return self.data_cli(*args)["record"]
@@ -421,7 +424,7 @@ class RunAndStatusTests(TestsTestCase):
         self.assertEqual(out["outcome"], "no_tests")
 
     def test_bug_needs_red_then_green(self):
-        bug = self.item(title="Cart total wrong", work_type="bug")
+        bug = self.item(title="Cart total wrong", type="bug")
         self.write_test("tests/test_total.py", tag=f"[{bug['alias']}] repro", value="False")
         red = self.tcli("run", "--repo", "app", "--item", bug["alias"], "--expect", "fail")
         self.assertTrue(red["met_expectation"])
@@ -436,7 +439,7 @@ class RunAndStatusTests(TestsTestCase):
         self.assertTrue(st["done"], st)
 
     def test_crash_or_timeout_is_an_error_not_a_reproduction(self):
-        bug = self.item(title="Crash", work_type="bug")
+        bug = self.item(title="Crash", type="bug")
         self.write_test("tests/test_crash.py", tag=bug["alias"])
         self.write_config(commands={"files": "exit 3", "full": "exit 3"})
         red = self.tcli("run", "--repo", "app", "--item", bug["alias"], "--expect", "fail")
@@ -447,7 +450,7 @@ class RunAndStatusTests(TestsTestCase):
         self.assertFalse(self.tcli("status", bug["alias"])["red_then_green"])
 
     def test_bug_without_red_run_is_not_done(self):
-        bug = self.item(title="Crash", work_type="bug")
+        bug = self.item(title="Crash", type="bug")
         self.write_test("tests/test_crash.py", tag=bug["alias"])
         self.tcli("run", "--repo", "app", "--item", bug["alias"])
         st = self.tcli("status", bug["alias"])
@@ -500,7 +503,7 @@ class TriggerTests(TestsTestCase):
         self.assertEqual(default_out["command"], self.tests_conf["commands"]["full"])
         self.assertTrue(default_out["print_only"])
         self.assertIn(self.tests_conf["commands"]["full"], default_out["prompt"])
-        self.assertIn("loome intake", default_out["prompt"])
+        self.assertIn("work-item", default_out["prompt"])
         self.assertIn("instructions", default_out)
 
         # launchd produces valid XML plist (even with XML-special chars in repo_dir) and writes nothing to disk.
@@ -550,7 +553,7 @@ class TriggerTests(TestsTestCase):
         self.assertEqual(out["command"], "sh dev/check.sh --full")
         self.assertTrue(out["print_only"])
         self.assertIn("sh dev/check.sh --full", out["prompt"])
-        self.assertIn("loome intake", out["prompt"])
+        self.assertIn("work-item", out["prompt"])
 
         ld = self.ok("--config", conf, "test", "trigger", "--repo", "loome", "--mode", "launchd")
         self.assertEqual(ld["path"], "~/Library/LaunchAgents/com.loome.test.loome.plist")

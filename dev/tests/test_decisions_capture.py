@@ -93,7 +93,7 @@ class DecisionLabelsTests(LoomeTestCase):
         )
         res = self.data("import", "--from", "iteration-record", "--root", str(ws), "--project", "demo")["data"]
         self.assertEqual(res["issues"], [
-            {"key": "iteration:1.2.0", "reason": "iteration status is not in the source; set to in_progress"}
+            {"key": "work_item:1.2.0", "reason": "work_item status is not in the source; set to in_progress"}
         ])
         d1 = self.data("get", "1.2.0/D-01")["data"]["data"]
         d2 = self.data("get", "1.2.0/D-02")["data"]["data"]
