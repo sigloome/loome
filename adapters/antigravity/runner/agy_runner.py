@@ -31,9 +31,14 @@ QUOTA_NUMERIC = frozenset({429})
 NO_WINDOW_TIME = "1970-01-01T00:00:00Z"
 _GO_DURATION_RE = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
 _TRANSPORT_RE = re.compile(
-    r"tls handshake eof|stream disconnected before completion|connection reset by peer|"
-    r"unexpected eof|socket hang up|\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
+    r"tls handshake (?:eof|timeout)|stream disconnected before completion|connection reset by peer|"
+    r"unexpected eof|socket hang up|\b(?:get|post|put|delete|head)\s+\"[a-z][a-z0-9+.-]*://[^\"\n]+\":\s*eof\b|"
+    r"\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
     re.IGNORECASE,
+)
+_INVALID_MODEL_RE = re.compile(
+    r"(?:^|\berror:\s*)invalid model selection\s*\([^)\n]*\):\s*(.+)",
+    re.IGNORECASE | re.DOTALL | re.MULTILINE,
 )
 _WINDOW_ALIASES = {
     "5h": "5h",
@@ -175,8 +180,10 @@ class AgyRunner:
         # `-p` takes the prompt as its own value; the `=` form keeps a prompt that starts with
         # `-` from being read as a flag. A bare trailing prompt is ignored by agy 1.5.26.
         argv = [exe, f"-p={prompt}", "--output-format", "json"]
-        if request.model:
-            argv.extend(["--model", request.model])
+        model = request.model.strip()
+        if model:
+            # agy 1.6.x expects the full `<model>-<effort>` ID on `--model` without `--effort`.
+            argv.extend(["--model", model])
         if request.resume_session_id:
             argv.extend(["--conversation", request.resume_session_id])
         for directory in request.add_dirs:
@@ -225,8 +232,8 @@ class AgyRunner:
         return parse_json(stdout, exit_code=exit_code)
 
     def parse_error_stream(self, stderr: str) -> str:
-        """Classify structured or CLI-stream transport errors on stderr."""
-        return "transient_network" if isinstance(stderr, str) and _TRANSPORT_RE.search(stderr) else ""
+        """Classify structured CLI startup or transport errors on stderr."""
+        return _cli_error_code(stderr)
 
 
 def _parse_ts(value: Any) -> str | None:
@@ -378,6 +385,24 @@ def _service_code(sources: list[dict[str, Any]]) -> str:
     return ""
 
 
+def _cli_error_code(text: Any) -> str:
+    """Classify structured CLI startup/transport errors from agy JSON `error` or stderr."""
+    if not isinstance(text, str) or not text:
+        return ""
+    match = _INVALID_MODEL_RE.search(text)
+    if match:
+        detail = match.group(1).lower()
+        if "--effort is not supported for model" in detail:
+            return "unsupported_model"
+        if "is not recognized as a known model or custom model in settings" in detail:
+            # When agy's startup FetchAvailableModels fails (e.g. loadCodeAssist EOF), agy prints no
+            # "Available models:" section; a populated catalog lists the available display names.
+            return "model_not_found" if "available models:" in detail else "transient_network"
+    if _TRANSPORT_RE.search(text):
+        return "transient_network"
+    return ""
+
+
 def _session_id(obj: dict[str, Any]) -> str | None:
     for key in ("conversation_id", "conversationId", "session_id"):
         val = obj.get(key)
@@ -428,8 +453,8 @@ def parse_json(stdout: str, exit_code: int = 0) -> RunnerResult:
             quota_window=_quota_window(sources),
         )
     mapped = "" if ok else _service_code(sources)
-    if not ok and not mapped and _TRANSPORT_RE.search(err_msg):
-        mapped = "transient_network"
+    if not ok and not mapped:
+        mapped = _cli_error_code(err_msg)
     return RunnerResult(
         text=text, session_id=session_id, exit_code=exit_code, is_error=not ok, usage=usage,
         error_code=mapped,

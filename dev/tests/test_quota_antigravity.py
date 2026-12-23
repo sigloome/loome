@@ -211,6 +211,151 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(resumed[resumed.index("--model") + 1], "gemini-x")
         self.assertEqual(resumed[resumed.index("--add-dir") + 1], "/a")
         self.assertEqual(r.build_resume_argv("c-1", "go on", req), resumed)
+        # Model IDs carry effort suffix directly (e.g. gemini-4-hydrogen-medium); never emit --effort,
+        # and ignore whitespace-only model strings.
+        hy_argv = r.build_argv(RunnerRequest(prompt="hi", cwd=Path("/w"), model=" gemini-4-hydrogen-medium "),
+                               binary="/bin/agy")
+        self.assertEqual(hy_argv[hy_argv.index("--model") + 1], "gemini-4-hydrogen-medium")
+        self.assertNotIn("--effort", hy_argv)
+        blank_argv = r.build_argv(RunnerRequest(prompt="hi", cwd=Path("/w"), model="   "), binary="/bin/agy")
+        self.assertNotIn("--model", blank_argv)
+        self.assertNotIn("--effort", blank_argv)
+
+    def test_startup_invalid_model_and_transport_errors(self):
+        # Exact run-20261223040118-714b5a regression: startup loadCodeAssist/FetchAvailableModels EOF
+        # leaves agy's model catalog empty, so agy omits "Available models:" -> transient_network.
+        transient_payload = json.dumps({
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": (
+                'invalid model selection (--model "gemini-4-hydrogen-medium" --effort ""): '
+                "model gemini-4-hydrogen-medium is not recognized as a known model or custom model in settings"
+            ),
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0},
+            "finished_reason": "error",
+        })
+        res_transient = agy_runner.parse_json(transient_payload, exit_code=1)
+        self.assertEqual((res_transient.status, res_transient.is_error, res_transient.error_code),
+                         ("failed", True, "transient_network"))
+
+        # Populated model catalog with an unknown model -> model_not_found.
+        missing_payload = json.dumps({
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": (
+                'invalid model selection (--model "does-not-exist" --effort ""): '
+                "model does-not-exist is not recognized as a known model or custom model in settings\n"
+                "Available models:\n  Gemini Neon (High)\n  Gemini Hydrogen (Medium)"
+            ),
+            "duration_seconds": 0,
+            "num_turns": 0,
+            "usage": {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "total_tokens": 0},
+            "finished_reason": "error",
+        })
+        res_missing = agy_runner.parse_json(missing_payload, exit_code=1)
+        self.assertEqual((res_missing.status, res_missing.is_error, res_missing.error_code),
+                         ("failed", True, "model_not_found"))
+
+        # Explicit --effort rejection -> unsupported_model.
+        effort_payload = json.dumps({
+            "conversation_id": "",
+            "status": "ERROR",
+            "response": "",
+            "error": (
+                'invalid model selection (--model "gemini-4-hydrogen" --effort "medium"): '
+                '--effort is not supported for model "gemini-4-hydrogen"'
+            ),
+        })
+        res_effort = agy_runner.parse_json(effort_payload, exit_code=1)
+        self.assertEqual((res_effort.status, res_effort.error_code), ("failed", "unsupported_model"))
+
+        # Startup HTTP/TLS EOF errors in JSON and stderr -> transient_network.
+        elig_eof = (
+            'Eligibility check failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": EOF'
+        )
+        self.assertEqual(
+            agy_runner.parse_json(json.dumps({"status": "ERROR", "error": elig_eof}), exit_code=1).error_code,
+            "transient_network",
+        )
+        self.assertEqual(
+            agy_runner.parse_json(
+                json.dumps({"status": "ERROR", "error": "net/http: TLS handshake timeout"}), exit_code=1
+            ).error_code,
+            "transient_network",
+        )
+        r = agy_runner.AgyRunner()
+        self.assertEqual(r.parse_error_stream(f"error: {elig_eof}"), "transient_network")
+        self.assertEqual(
+            r.parse_error_stream(
+                'error: invalid model selection (--model "gemini-4-hydrogen-medium" --effort ""): '
+                "model gemini-4-hydrogen-medium is not recognized as a known model or custom model in settings"
+            ),
+            "transient_network",
+        )
+        self.assertEqual(
+            r.parse_error_stream(
+                'error: invalid model selection (--model "does-not-exist" --effort ""): '
+                "model does-not-exist is not recognized as a known model or custom model in settings\n"
+                "Available models:\n  Gemini Hydrogen (Medium)"
+            ),
+            "model_not_found",
+        )
+        # Ordinary free text mentioning model recognition without CLI prefix must stay uncoded.
+        self.assertEqual(
+            agy_runner.parse_json(
+                json.dumps({"status": "ERROR", "error": "model foo is not recognized as a known model or custom model in settings"}),
+                exit_code=1,
+            ).error_code,
+            "",
+        )
+        # Dict error with unknown code still classifies invalid model selection message.
+        self.assertEqual(
+            agy_runner.parse_json(
+                json.dumps({
+                    "status": "ERROR",
+                    "error": {
+                        "code": "UNKNOWN",
+                        "message": (
+                            'invalid model selection (--model "gemini-4-hydrogen-medium" --effort ""): '
+                            "model gemini-4-hydrogen-medium is not recognized as a known model or custom model in settings"
+                        ),
+                    },
+                }),
+                exit_code=1,
+            ).error_code,
+            "transient_network",
+        )
+        # Unrecognized invalid model selection detail returns "" instead of misclassifying.
+        self.assertEqual(
+            agy_runner.parse_json(
+                json.dumps({"status": "ERROR", "error": 'invalid model selection (--model "x" --effort ""): other error'}),
+                exit_code=1,
+            ).error_code,
+            "",
+        )
+        # Precedence & multi-line stderr: populated model_not_found beats coincidental HTTP EOF,
+        # unprefixed line 2+ invalid model selection matches, and --effort rejection works on stderr.
+        self.assertEqual(
+            r.parse_error_stream(
+                'warning: Get "https://www.googleapis.com/oauth2/v2/userinfo": EOF\n'
+                'invalid model selection (--model "does-not-exist" --effort ""): '
+                "model does-not-exist is not recognized as a known model or custom model in settings\n"
+                "Available models:\n  Gemini Hydrogen (Medium)"
+            ),
+            "model_not_found",
+        )
+        self.assertEqual(
+            r.parse_error_stream(
+                'warning: startup log\n'
+                'invalid model selection (--model "gemini-4-hydrogen" --effort "medium"): '
+                '--effort is not supported for model "gemini-4-hydrogen"'
+            ),
+            "unsupported_model",
+        )
 
     def test_parse_success(self):
         out = json.dumps({"conversation_id": "c-9", "status": "SUCCESS", "response": "done!",
