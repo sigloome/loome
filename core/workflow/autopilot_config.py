@@ -41,6 +41,13 @@ DEFAULTS: dict[str, Any] = {
     "intake_collect_enabled": True,
     "intake_collect_interval_seconds": 600,
     "prep_max_concurrent": 2,
+    "worktree_gc": {
+        "enabled": True,
+        "interval_s": 21600,
+        "roots": [],
+        "stale_days": 21,
+        "artifact_strip_days": 7,
+    },
 }
 
 
@@ -55,7 +62,7 @@ class AutopilotConfigSymlinkError(AutopilotConfigError):
 _SECTION_TYPES = {
     "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
-    "intake_collect_enabled": bool,
+    "intake_collect_enabled": bool, "worktree_gc": dict,
 }
 
 
@@ -171,4 +178,27 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'prep_max_concurrent' must be a non-negative integer"
             )
+    if "worktree_gc" in data:
+        wgc = data["worktree_gc"]
+        if "enabled" in wgc and not isinstance(wgc["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'worktree_gc.enabled' must be bool")
+        if "interval_s" in wgc:
+            iv = wgc["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'worktree_gc.interval_s' must be a finite non-negative number"
+                )
+        if "roots" in wgc:
+            roots = wgc["roots"]
+            if not isinstance(roots, list) or not all(isinstance(r, str) and r.strip() for r in roots):
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'worktree_gc.roots' must be a list of non-empty strings"
+                )
+        for day_key in ("stale_days", "artifact_strip_days"):
+            if day_key in wgc:
+                dv = wgc[day_key]
+                if isinstance(dv, bool) or not isinstance(dv, (int, float)) or not math.isfinite(dv) or dv <= 0:
+                    raise AutopilotConfigError(
+                        f"autopilot config {path}: 'worktree_gc.{day_key}' must be a positive finite number"
+                    )
     return _merge(DEFAULTS, data)

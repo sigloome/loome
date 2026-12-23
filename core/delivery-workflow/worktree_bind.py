@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -30,6 +31,7 @@ LOOME_ROOT = Path(__file__).resolve().parents[2]
 ADAPTERS_ENV = "LOOME_ADAPTERS_ROOT"
 BINDINGS_FILE = "worktree_bindings.json"
 CLOSED_RUN_STATUSES = frozenset({"done", "cancelled"})
+PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
 
 
 class WorktreeBindError(Exception):
@@ -263,6 +265,223 @@ def bind_worktree(
 
     sync_results = sync_worktree_metadata(binding, adapters_root=adapters_root)
     return {"binding": binding, "stops_bound": stops_bound, "sync": sync_results}
+
+
+def _slug(text: str) -> str:
+    s = re.sub(r"[^A-Za-z0-9._-]+", "-", text).strip("-.")
+    s = re.sub(r"\.{2,}", "-", s).strip("-.")
+    return s or "worktree"
+
+
+def _resolve_repo_root(repo: Path | str) -> Path:
+    repo_p = Path(repo).expanduser()
+    if not repo_p.is_dir():
+        raise WorktreeBindError(f"repository does not exist or is not a directory: {repo_p}", "usage")
+    common = _git(repo_p, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common is None or common.returncode != 0 or not common.stdout.strip():
+        raise WorktreeBindError(f"not a git repository: {repo_p}", "usage")
+    common_dir = Path(common.stdout.strip()).resolve()
+    return common_dir.parent if common_dir.name == ".git" else common_dir
+
+
+def _is_valid_worktree_dir(path: Path, expected_repo: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_dir():
+        return None
+    git_marker = path / ".git"
+    if git_marker.is_symlink() or not git_marker.exists():
+        return None
+    try:
+        info = inspect_worktree(path)
+    except WorktreeBindError:
+        return None
+    expected_res = str(expected_repo.resolve())
+    if info["repo"] != expected_res or info["path"] == expected_res:
+        return None
+    return info
+
+
+def _resolve_base_ref(repo_root: Path, explicit_base: str | None) -> str:
+    if explicit_base is not None:
+        b = explicit_base.strip()
+        if not b or b.startswith("-"):
+            raise WorktreeBindError(f"invalid base ref: {explicit_base!r}", "usage")
+        chk = _git(repo_root, "rev-parse", "--verify", "-q", f"{b}^{{commit}}")
+        if chk is None or chk.returncode != 0:
+            raise WorktreeBindError(f"base ref not found in repository: {b}", "usage")
+        return b
+    sym = _git(repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+    if sym is not None and sym.returncode == 0 and sym.stdout.strip():
+        target = sym.stdout.strip()
+        chk = _git(repo_root, "rev-parse", "--verify", "-q", f"{target}^{{commit}}")
+        if chk is not None and chk.returncode == 0:
+            return target
+    for cand in ("refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master", "HEAD"):
+        chk = _git(repo_root, "rev-parse", "--verify", "-q", f"{cand}^{{commit}}")
+        if chk is not None and chk.returncode == 0:
+            return cand
+    raise WorktreeBindError(f"cannot resolve base commit in repository: {repo_root}", "usage")
+
+
+def _validate_branch_name(repo_root: Path, branch: str) -> str:
+    b = branch.strip()
+    if not b or b.startswith("-") or b in PROTECTED_BRANCHES:
+        raise WorktreeBindError(f"invalid or protected branch name: {branch!r}", "usage")
+    chk = _git(repo_root, "check-ref-format", f"refs/heads/{b}")
+    if chk is None or chk.returncode != 0:
+        raise WorktreeBindError(f"invalid branch name: {branch!r}", "usage")
+    return b
+
+
+def unbind_worktree(state_root: Path | str, path: Path | str) -> dict[str, Any]:
+    """Remove a worktree binding entry from `<state-root>/data/worktree_bindings.json`."""
+    sr = Path(state_root)
+    raw_p = Path(path).expanduser()
+    resolved = str(raw_p.resolve())
+    unbound = False
+    with _lock(sr):
+        bindings = load_bindings(sr)
+        if resolved in bindings:
+            bindings.pop(resolved)
+            unbound = True
+        elif str(raw_p) in bindings:
+            bindings.pop(str(raw_p))
+            unbound = True
+        if unbound:
+            _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
+    return {"unbound": unbound, "path": resolved}
+
+
+def ensure_worktree(
+    state_root: Path | str,
+    repo: Path | str,
+    *,
+    issue_ref: str,
+    intake_ref: str | None = None,
+    iteration_ref: str | None = None,
+    branch: str | None = None,
+    base: str | None = None,
+    worktrees_root: Path | str | None = None,
+    session_id: str | None = None,
+    host: str | None = None,
+    title: str | None = None,
+    adapters_root: Path | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Ensure a single worktree exists and is bound for `(issue_ref, repo)`, reusing if valid."""
+    sr = Path(state_root)
+    if not isinstance(issue_ref, str) or not issue_ref.strip():
+        raise WorktreeBindError("issue_ref must be a non-empty string", "usage")
+    clean_issue = issue_ref.strip()
+    repo_root = _resolve_repo_root(repo)
+    repo_root_str = str(repo_root)
+
+    bindings = load_bindings(sr)
+    for key, b in sorted(bindings.items(), key=lambda kv: kv[1].get("bound_at") or "", reverse=True):
+        if b.get("issue_ref") != clean_issue:
+            continue
+        b_repo = b.get("repo")
+        if b_repo:
+            try:
+                if str(Path(b_repo).expanduser().resolve()) != repo_root_str:
+                    continue
+            except OSError:
+                continue
+        cand = Path(b.get("path") or key)
+        info = _is_valid_worktree_dir(cand, repo_root)
+        if info is None:
+            continue
+        res = bind_worktree(
+            sr,
+            info["path"],
+            issue_ref=clean_issue,
+            intake_ref=intake_ref or b.get("intake_ref"),
+            iteration_ref=iteration_ref or b.get("iteration_ref"),
+            run_id=b.get("run_id"),
+            session_id=session_id or b.get("session_id"),
+            host=host or b.get("host"),
+            title=title or b.get("title") or clean_issue,
+            source=b.get("source") or "ensure",
+            bind_stops=True,
+            adapters_root=adapters_root,
+            now=now,
+        )
+        return {
+            "reused": True,
+            "path": res["binding"]["path"],
+            "branch": res["binding"]["branch"],
+            "binding": res["binding"],
+            "stops_bound": res["stops_bound"],
+            "sync": res["sync"],
+        }
+
+    slug = _slug(clean_issue)
+    wt_root_raw = (
+        Path(worktrees_root).expanduser()
+        if worktrees_root is not None
+        else (repo_root.parent / f"{repo_root.name}-worktrees")
+    )
+    if wt_root_raw.is_symlink():
+        raise WorktreeBindError(f"refusing symlinked worktrees root: {wt_root_raw}", "security")
+    wt_root = wt_root_raw.resolve()
+    wt_root.mkdir(parents=True, exist_ok=True)
+    mni = wt_root / ".metadata_never_index"
+    if not os.path.lexists(mni):
+        mni.write_text("", encoding="utf-8")
+
+    target_branch = _validate_branch_name(repo_root, branch if branch is not None else f"feat/{slug}")
+    resolved_base = _resolve_base_ref(repo_root, base)
+
+    for wt_info in _repo_worktrees(repo_root):
+        if wt_info.get("branch") == target_branch:
+            raise WorktreeBindError(
+                f"branch {target_branch!r} is already checked out at {wt_info['path']}",
+                "conflict",
+            )
+
+    wt_dir: Path | None = None
+    for n in range(1, 21):
+        cand_name = slug if n == 1 else f"{slug}-{n}"
+        cand_dir = wt_root / cand_name
+        if cand_dir.is_symlink():
+            raise WorktreeBindError(f"refusing symlinked worktree target: {cand_dir}", "security")
+        if not os.path.lexists(cand_dir):
+            wt_dir = cand_dir
+            break
+    if wt_dir is None:
+        raise WorktreeBindError(f"cannot find unused worktree path under {wt_root} for {slug}", "conflict")
+
+    existing_br = _git(repo_root, "rev-parse", "--verify", "-q", f"refs/heads/{target_branch}^{{commit}}")
+    if existing_br is not None and existing_br.returncode == 0:
+        add = _git(repo_root, "worktree", "add", str(wt_dir), target_branch, timeout=60)
+    else:
+        add = _git(repo_root, "worktree", "add", "-b", target_branch, str(wt_dir), resolved_base, timeout=60)
+    if add is None or add.returncode != 0:
+        err = (add.stderr if add else "git worktree add failed").strip()[:300]
+        raise WorktreeBindError(f"git worktree add failed: {err}", "git")
+
+    res = bind_worktree(
+        sr,
+        wt_dir,
+        issue_ref=clean_issue,
+        intake_ref=intake_ref,
+        iteration_ref=iteration_ref,
+        session_id=session_id,
+        host=host,
+        title=title or clean_issue,
+        source="ensure",
+        bind_stops=True,
+        adapters_root=adapters_root,
+        now=now,
+    )
+    return {
+        "reused": False,
+        "path": res["binding"]["path"],
+        "branch": res["binding"]["branch"],
+        "base": resolved_base,
+        "binding": res["binding"],
+        "stops_bound": res["stops_bound"],
+        "sync": res["sync"],
+    }
 
 
 def _lookup_record(db: Any, ref: str) -> dict[str, Any] | None:

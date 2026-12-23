@@ -58,6 +58,7 @@ import stops as stops_mod  # noqa: E402
 import testing  # noqa: E402
 import workbench_server  # noqa: E402
 import worktree_bind as worktree_bind_mod  # noqa: E402
+import worktree_gc as worktree_gc_mod  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
@@ -1051,6 +1052,26 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--root", action="append", help="repository or folder of repositories (repeatable)")
     s.add_argument("--include-main", action="store_true", help="also include main checkouts")
     wtsub.add_parser("list", help="list all bound worktrees")
+    s = wtsub.add_parser("ensure", help="create or reuse a single issue-bound worktree")
+    s.add_argument("--issue", required=True, help="issue ref")
+    s.add_argument("--repo", required=True, help="target git repository path")
+    s.add_argument("--intake", help="optional intake ref")
+    s.add_argument("--iteration", help="optional iteration ref")
+    s.add_argument("--branch", help="branch name (default: feat/<slug(issue)>)")
+    s.add_argument("--base", help="base ref/commit (default: origin/HEAD, main, master, or HEAD)")
+    s.add_argument("--root", help="worktrees root directory (default: <repo.parent>/<repo.name>-worktrees)")
+    s.add_argument("--session", help="session id")
+    s.add_argument("--host", help="host identifier")
+    s.add_argument("--title", help="optional display title")
+    s = wtsub.add_parser("unbind", help="remove a worktree binding from tracking")
+    s.add_argument("--path", required=True, help="worktree directory path")
+    s = wtsub.add_parser("gc", help="reclaim settled/stale worktrees and strip old build artifacts")
+    gcmode = s.add_mutually_exclusive_group()
+    gcmode.add_argument("--apply", action="store_true", help="apply reclamation and trash stale items")
+    gcmode.add_argument("--dry-run", action="store_true", help="preview actions without mutating (default)")
+    s.add_argument("--root", action="append", help="worktree root directory to scan (repeatable)")
+    s.add_argument("--stale-days", type=float, help="idle days before reclaiming stale worktrees (default: 21)")
+    s.add_argument("--artifact-days", type=float, help="idle days before stripping node_modules/dist (default: 7)")
 
     s = sub.add_parser(
         "self-apply",
@@ -3070,12 +3091,37 @@ def run_branches(a):
 
 
 def run_worktree(a):
-    """`worktree adopt|bind|list-unbound|list`: worktree <-> issue/intake binding and adoption."""
+    """`worktree ensure|unbind|gc|adopt|bind|list-unbound|list`: worktree lifecycle & binding."""
     sr = cfg.state_root()
     if sr is None:
         raise worktree_bind_mod.WorktreeBindError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     if a.wtcmd == "list":
         return {"bindings": worktree_bind_mod.list_bindings(sr)}
+    if a.wtcmd == "ensure":
+        return worktree_bind_mod.ensure_worktree(
+            sr,
+            a.repo,
+            issue_ref=a.issue,
+            intake_ref=a.intake,
+            iteration_ref=a.iteration,
+            branch=a.branch,
+            base=a.base,
+            worktrees_root=a.root,
+            session_id=a.session,
+            host=a.host,
+            title=a.title,
+        )
+    if a.wtcmd == "unbind":
+        return worktree_bind_mod.unbind_worktree(sr, a.path)
+    if a.wtcmd == "gc":
+        return worktree_gc_mod.gc(
+            sr,
+            db=data_mod.Data(a.db),
+            apply=bool(a.apply and not a.dry_run),
+            roots=a.root,
+            stale_days=a.stale_days,
+            artifact_strip_days=a.artifact_days,
+        )
     if a.wtcmd == "list-unbound":
         roots = a.root
         if not roots:
@@ -3269,7 +3315,7 @@ def main(argv=None) -> int:
     except (ports.PortsError, handoff_drafts.HandoffError, callback_relay.RelayError, quota_runs.QuotaRunsError,
             autopilot_mod.AutopilotError, stops_mod.StopsError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
-            branch_sync_mod.BranchSyncError) as exc:
+            worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError) as exc:
         extra = getattr(exc, "extra", None) or {}
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **extra}})
         if exc.code in ("lease_held", "lease_needed"):

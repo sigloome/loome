@@ -66,6 +66,7 @@ import env_health  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
 import worktree_bind  # noqa: E402
+import worktree_gc  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, slots, wake, worktree_state  # noqa: E402
@@ -1958,7 +1959,8 @@ def _unsaved(c: _Clone, repo: str, handled_head: bool) -> dict:
             "names": names}
 
 
-def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_back: bool = False) -> dict:
+def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_back: bool = False,
+                     ref_prefix: str = SAVED_PREFIX) -> dict:
     """Save one clone's commits and uncommitted state in its real repository under a private ref.
 
     The ref's commit has the clone's HEAD as its first parent, then the tips of any other local branch,
@@ -1989,7 +1991,7 @@ def _save_clone_work(run_id: str, repo: str | None, clone: str | None, brought_b
         why = _secret_reason(c, commit, lost["excl"], head, lost["new"])
         if why:
             raise _SaveError(why, "the saved copy would contain a credential-looking file")
-        base_ref = SAVED_PREFIX + _slug(str(run_id))
+        base_ref = ref_prefix + _slug(str(run_id))
         common_repo = _real_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
         same_common = bool(common_repo and Path(common_repo).resolve() == c.common_gd.resolve())
         for n in range(1, 10):  # an existing ref with other work is never overwritten: the next free name is used
@@ -4396,6 +4398,16 @@ def _branch_sync_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None
     out["branch_sync"] = summary
 
 
+def _worktree_gc_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any = None) -> None:
+    enabled, interval_s = _periodic_cfg(cfg, "worktree_gc", worktree_gc.DEFAULT_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "worktree_gc", interval_s, now):
+        return
+    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg)
+    summary = {"counts": res["counts"], "roots": res["roots"]}
+    _record_periodic(sr, "worktree_gc", now, summary)
+    out["worktree_gc"] = summary
+
+
 # -- the tick ---------------------------------------------------------------------------------
 
 
@@ -4662,6 +4674,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
+        "worktree_gc": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -4756,6 +4769,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
+        _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
     if intake_only and not out["enabled"]:

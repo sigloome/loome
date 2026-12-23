@@ -1,0 +1,563 @@
+"""Tests for worktree lifecycle management and periodic GC ([IT-582ef677] / [D-4ce2ebca]).
+
+Covers:
+- `worktree_bind.ensure_worktree` and `unbind_worktree`
+- Dynamic adapter root discovery (`adapters/*/worktree/roots.py`) with symlink containment
+- Pass 1 (settled/merged bound worktrees), Pass 2 (broken/empty/>7d artifacts), Pass 3 (>21d stale)
+- Active run / stops / main checkout / symlink protection & fail-closed save/trash behavior
+- `autopilot._worktree_gc_phase` periodic execution and `delivery.py worktree` CLI commands
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(REPO))
+
+import autopilot  # noqa: E402
+import data as data_mod  # noqa: E402
+import worktree_bind  # noqa: E402
+import worktree_gc  # noqa: E402
+from core.workflow import autopilot_config, stops  # noqa: E402
+from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
+
+DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
+GIB = 1024 ** 3
+
+
+class _StubReader:
+    def read(self):
+        return {
+            "disk_free": 200 * GIB,
+            "disk_total": 500 * GIB,
+            "compressed": 0,
+            "swap_used": 0,
+            "pressure": "normal",
+            "load_1m": 0.2,
+            "cpu_count": 8,
+            "uptime_s": 3600,
+        }
+
+    def boot_time(self):
+        return "boot-1"
+
+
+class WorktreeGcTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="loome-wtgc-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.sr = self.tmp / "state"
+        self.proj = self.tmp / "proj"
+        self.code = self.tmp / "code"
+        self.adapters = self.tmp / "adapters"
+        for d in (self.home, self.sr, self.proj / ".loome" / "config", self.code, self.adapters):
+            d.mkdir(parents=True)
+        (self.proj / ".loome" / "config" / "project.json").write_text(
+            json.dumps({"delivery": {"project": "demo", "branches": {"roots": [str(self.code)]}}}),
+            encoding="utf-8",
+        )
+        self.env = {
+            **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LOOME_"))},
+            "HOME": str(self.home),
+            "LOOME_STATE_ROOT": str(self.sr),
+            "LOOME_DATA_DB": str(self.sr / "data" / "loome.db"),
+            "LOOME_ADAPTERS_ROOT": str(self.adapters),
+            "LOOME_PROJECT_CONFIG": str(self.proj / ".loome" / "config" / "project.json"),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": str(self.home / ".gitconfig"),
+        }
+        (self.home / ".gitconfig").write_text(
+            "[user]\n\tname = Test\n\temail = test@example.test\n[init]\n\tdefaultBranch = main\n",
+            encoding="utf-8",
+        )
+        patcher = mock.patch.dict(os.environ, self.env, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+        self.cli("data", "init")
+        self.db = data_mod.Data(str(self.sr / "data" / "loome.db"))
+        self.repo = self._make_repo("app")
+        (self.sr / "repos.json").write_text(
+            json.dumps({"repos": {"app": str(self.repo)}}),
+            encoding="utf-8",
+        )
+        self.trashed: list[Path] = []
+
+    def _stub_trasher(self, path: Path) -> None:
+        self.trashed.append(Path(path))
+        shutil.rmtree(path)
+
+    def git(self, cwd: Path, *args: str, env_extra: dict[str, str] | None = None) -> str:
+        env = {**self.env, **(env_extra or {})}
+        proc = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(proc.returncode, 0, f"git {args} failed: {proc.stderr}")
+        return proc.stdout.strip()
+
+    def cli(self, *args: str, rc: int = 0) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY), *args],
+            capture_output=True, text=True, env=self.env, cwd=str(self.proj),
+        )
+        self.assertEqual(proc.returncode, rc, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def _make_repo(self, name: str) -> Path:
+        origin = self.tmp / f"{name}-origin.git"
+        repo = self.code / name
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(origin), str(repo)], check=True, env=self.env)
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-q", "-m", "init")
+        self.git(repo, "push", "-q", "-u", "origin", "main")
+        self.git(repo, "remote", "set-head", "origin", "main")
+        return repo
+
+    def _finish_stops(self, ref: str) -> None:
+        stops.mark_ready(self.sr, ref, [{"id": "AC1", "text": "done"}])
+        stops.mark_criteria(self.sr, ref, met=["AC1"])
+        stops.mark_done(self.sr, ref)
+
+    def _age_worktree(self, wt: Path, days_ago: float) -> None:
+        """Backdate all files and HEAD commit in `wt` by `days_ago` days."""
+        ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days_ago)).timestamp()
+        iso = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.git(
+            wt, "commit", "--allow-empty", "-q", "-m", "aged commit",
+            env_extra={"GIT_AUTHOR_DATE": iso, "GIT_COMMITTER_DATE": iso},
+        )
+        for root_dir, dirs, files in os.walk(wt):
+            if ".git" in dirs:
+                dirs.remove(".git")
+            for name in files:
+                p = Path(root_dir) / name
+                if not p.is_symlink():
+                    os.utime(p, (ts, ts))
+            for name in dirs:
+                p = Path(root_dir) / name
+                if not p.is_symlink():
+                    os.utime(p, (ts, ts))
+        os.utime(wt, (ts, ts))
+
+    def test_ensure_and_unbind_worktree_lifecycle(self):
+        """[IT-582ef677] [D-4ce2ebca] ensure_worktree creates, binds, writes .metadata_never_index, and reuses."""
+        res1 = worktree_bind.ensure_worktree(
+            self.sr,
+            self.repo,
+            issue_ref="IT-101",
+            title="Ensure test",
+            session_id="sess-101",
+            adapters_root=self.adapters,
+        )
+        self.assertFalse(res1["reused"])
+        wt_path = Path(res1["path"])
+        expected_root = self.repo.parent / "app-worktrees"
+        self.assertEqual(wt_path, expected_root / "IT-101")
+        self.assertTrue(wt_path.is_dir())
+        self.assertTrue((expected_root / ".metadata_never_index").is_file())
+        self.assertEqual(res1["branch"], "feat/IT-101")
+        self.assertTrue(res1["stops_bound"])
+        self.assertIn(str(wt_path), worktree_bind.load_bindings(self.sr))
+
+        # Re-running ensure_worktree for same (issue_ref, repo) reuses existing worktree without duplicate.
+        res2 = worktree_bind.ensure_worktree(
+            self.sr,
+            self.repo,
+            issue_ref="IT-101",
+            adapters_root=self.adapters,
+        )
+        self.assertTrue(res2["reused"])
+        self.assertEqual(res2["path"], str(wt_path))
+        self.assertEqual(len(worktree_bind.load_bindings(self.sr)), 1)
+
+        # Unbind removes from tracking, then ensure_worktree can rebind/create cleanly for existing branch.
+        unb = worktree_bind.unbind_worktree(self.sr, wt_path)
+        self.assertTrue(unb["unbound"])
+        self.assertNotIn(str(wt_path), worktree_bind.load_bindings(self.sr))
+        self.assertFalse(worktree_bind.unbind_worktree(self.sr, wt_path)["unbound"])
+
+        # Protected branch rejected
+        with self.assertRaises(worktree_bind.WorktreeBindError):
+            worktree_bind.ensure_worktree(self.sr, self.repo, issue_ref="IT-102", branch="main")
+
+    def test_adapter_root_discovery_and_symlink_guard(self):
+        """[IT-582ef677] [D-4ce2ebca] discovers real adapter worktree roots and blocks escaping symlinks."""
+        claude_wt = self.home / ".claude" / "worktrees"
+        codex_wt = self.home / ".codex" / "worktrees"
+        claude_wt.mkdir(parents=True)
+        codex_wt.mkdir(parents=True)
+
+        roots, main_roots, _ = worktree_gc.discover_roots(
+            self.sr,
+            adapters_root=REPO / "adapters",
+            home=self.home,
+        )
+        root_strs = {str(r) for r in roots}
+        self.assertIn(str(claude_wt.resolve()), root_strs)
+        self.assertIn(str(codex_wt.resolve()), root_strs)
+        self.assertIn(str(self.repo.resolve()), main_roots)
+        self.assertNotIn(str(self.repo.resolve()), root_strs)
+
+        # Zero tool names in core worktree modules
+        for mod_name in ("worktree_gc.py", "worktree_bind.py"):
+            src = (REPO / "core" / "delivery-workflow" / mod_name).read_text(encoding="utf-8").lower()
+            for forbidden in ("claude", "codex", "antigravity", "cursor", "windsurf"):
+                self.assertNotIn(forbidden, src)
+
+        # Escaping symlinked adapter roots.py is ignored
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        marker = self.tmp / "evil_roots_ran.txt"
+        evil = outside / "evil_roots.py"
+        evil.write_text(
+            f"from pathlib import Path\n"
+            f"Path({str(marker)!r}).write_text('pwned', encoding='utf-8')\n"
+            f"def roots(home=None):\n    return [Path({str(outside)!r})]\n",
+            encoding="utf-8",
+        )
+        bad_dir = self.adapters / "evil" / "worktree"
+        bad_dir.mkdir(parents=True)
+        (bad_dir / "roots.py").symlink_to(evil)
+        found = worktree_gc.discover_adapter_roots(adapters_root=self.adapters, home=self.home)
+        self.assertEqual(found, [])
+        self.assertFalse(marker.exists())
+
+    def test_pass1_settled_merged_active_and_fail_closed_secret(self):
+        """[IT-582ef677] [D-4ce2ebca] Pass 1 reclaims settled/merged bound worktrees and protects active/secrets."""
+        # 1) Clean & merged bound worktree -> unforced remove + branch -d + unbind
+        r_merged = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-MERGED", adapters_root=self.adapters,
+        )
+        wt_merged = Path(r_merged["path"])
+        self._finish_stops("IT-MERGED")
+
+        # 2) Settled intake with dirty + unmerged commit -> saved to private ref, then trashed & unbound
+        created_done = self.cli("intake", "add", "--title", "Settled dirty", "--source", "manual", "--ref", "ref-done-1")["data"]
+        self.cli("intake", "decide", created_done["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        r_dirty = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-SETTLED-DIRTY",
+            intake_ref=created_done["id"], adapters_root=self.adapters,
+        )
+        wt_dirty = Path(r_dirty["path"])
+        self._finish_stops("IT-SETTLED-DIRTY")
+        (wt_dirty / "work.txt").write_text("uncommitted work\n", encoding="utf-8")
+        (wt_dirty / "committed.txt").write_text("committed work\n", encoding="utf-8")
+        self.git(wt_dirty, "add", "committed.txt")
+        self.git(wt_dirty, "commit", "-q", "-m", "unmerged commit")
+
+        # 3) Settled intake with secret `.env` -> fail-closed (NOT saved, NOT trashed)
+        created_sec = self.cli("intake", "add", "--title", "Settled secret", "--source", "manual", "--ref", "ref-sec-1")["data"]
+        self.cli("intake", "decide", created_sec["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        r_sec = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-SETTLED-SECRET",
+            intake_ref=created_sec["id"], adapters_root=self.adapters,
+        )
+        wt_sec = Path(r_sec["path"])
+        self._finish_stops("IT-SETTLED-SECRET")
+        (wt_sec / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
+
+        # 4) Active run in runs.db -> protected even if branch is merged
+        r_active_run = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-ACTIVE-RUN", adapters_root=self.adapters,
+        )
+        wt_active_run = Path(r_active_run["path"])
+        self._finish_stops("IT-ACTIVE-RUN")
+        RunStore(default_db_path(self.sr)).create_run(
+            "run-active-1", kind="background", status="running",
+            worktree=str(wt_active_run), branch=r_active_run["branch"],
+        )
+
+        # 5) Active non-done stops issue -> protected even if branch is merged
+        r_active_stops = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-ACTIVE-STOPS", adapters_root=self.adapters,
+        )
+        wt_active_stops = Path(r_active_stops["path"])
+
+        # 6) Missing path on disk -> unbound
+        wt_missing = self.repo.parent / "app-worktrees" / "IT-MISSING"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/IT-MISSING", str(wt_missing), "main")
+        worktree_bind.bind_worktree(self.sr, wt_missing, issue_ref="IT-MISSING", bind_stops=False, adapters_root=self.adapters)
+        shutil.rmtree(wt_missing)
+        self.git(self.repo, "worktree", "prune")
+
+        # Dry-run makes zero mutations
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertFalse(dry["apply"])
+        self.assertTrue(wt_merged.exists())
+        self.assertTrue(wt_dirty.exists())
+        self.assertEqual(len(self.trashed), 0)
+
+        # Apply
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(res["apply"])
+        self.assertFalse(wt_merged.exists())
+        self.assertFalse(wt_dirty.exists())
+        self.assertTrue(wt_sec.exists(), "secret worktree must fail closed and stay on disk")
+        self.assertTrue(wt_active_run.exists())
+        self.assertTrue(wt_active_stops.exists())
+
+        # Verify saved ref for wt_dirty exists and holds uncommitted + committed work
+        dirty_rec = next(r for r in res["reclaimed"] if r["path"] == str(wt_dirty))
+        saved_ref = dirty_rec["saved_ref"]
+        self.assertTrue(saved_ref.startswith(worktree_gc.SAVED_WORKTREE_PREFIX))
+        self.assertEqual(self.git(self.repo, "show", f"{saved_ref}:work.txt"), "uncommitted work")
+        self.assertEqual(self.git(self.repo, "show", f"{saved_ref}:committed.txt"), "committed work")
+
+        # Verify bindings updated
+        bindings = worktree_bind.load_bindings(self.sr)
+        self.assertNotIn(str(wt_merged), bindings)
+        self.assertNotIn(str(wt_dirty), bindings)
+        self.assertNotIn(str(wt_missing), bindings)
+        self.assertIn(str(wt_sec), bindings)
+        self.assertIn(str(wt_active_run), bindings)
+        self.assertIn(str(wt_active_stops), bindings)
+
+        # Verify fail-closed when `trash` binary is unavailable
+        self._finish_stops("IT-ACTIVE-STOPS")
+        (wt_active_stops / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+        created_s2 = self.cli("intake", "add", "--title", "No trash", "--source", "manual", "--ref", "ref-notrash-1")["data"]
+        self.cli("intake", "decide", created_s2["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        worktree_bind.bind_worktree(
+            self.sr, wt_active_stops, issue_ref="IT-ACTIVE-STOPS",
+            intake_ref=created_s2["id"], bind_stops=False, adapters_root=self.adapters,
+        )
+        with mock.patch("shutil.which", return_value=None):
+            res_notrash = worktree_gc.gc(
+                self.sr, db=self.db, apply=True, adapters_root=self.adapters, home=self.home,
+            )
+        self.assertTrue(wt_active_stops.exists())
+        self.assertTrue(any(s.get("skip_reason") == "trash_unavailable" for s in res_notrash["skipped"]))
+
+    def test_pass2_broken_empty_and_7d_artifact_stripping(self):
+        """[IT-582ef677] [D-4ce2ebca] Pass 2 removes broken .git, empty dirs, and >7d node_modules/dist."""
+        ext_root = self.home / ".codex" / "worktrees"
+        ext_root.mkdir(parents=True)
+
+        # Broken .git pointer
+        broken_wt = ext_root / "broken-wt"
+        broken_wt.mkdir()
+        (broken_wt / ".git").write_text("gitdir: /nonexistent/gitdir/path\n", encoding="utf-8")
+
+        # Empty dir (with .DS_Store only)
+        empty_wt = ext_root / "empty-wt"
+        empty_wt.mkdir()
+        (empty_wt / ".DS_Store").write_text("junk\n", encoding="utf-8")
+
+        # >7d worktree with node_modules & dist
+        old_wt = ext_root / "old-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/old-10d", str(old_wt), "main")
+        self._age_worktree(old_wt, 10)
+        (old_wt / "node_modules").mkdir()
+        (old_wt / "node_modules" / "pkg.js").write_text("1", encoding="utf-8")
+        (old_wt / "dist").mkdir()
+        (old_wt / "dist" / "out.js").write_text("1", encoding="utf-8")
+
+        # <=7d recent worktree with node_modules -> preserved
+        fresh_wt = ext_root / "fresh-2d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/fresh-2d", str(fresh_wt), "main")
+        self._age_worktree(fresh_wt, 2)
+        (fresh_wt / "node_modules").mkdir()
+        (fresh_wt / "node_modules" / "pkg.js").write_text("1", encoding="utf-8")
+
+        # Active >7d worktree -> node_modules preserved
+        active_old_wt = ext_root / "active-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/active-10d", str(active_old_wt), "main")
+        self._age_worktree(active_old_wt, 10)
+        (active_old_wt / "node_modules").mkdir()
+        RunStore(default_db_path(self.sr)).create_run(
+            "run-art-active", kind="background", status="running",
+            worktree=str(active_old_wt), branch="feat/active-10d",
+        )
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=REPO / "adapters",
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res["counts"]["broken_removed"], 1)
+        self.assertEqual(res["counts"]["empty_removed"], 1)
+        self.assertEqual(res["counts"]["artifacts_stripped"], 2)
+        self.assertFalse(broken_wt.exists())
+        self.assertFalse(empty_wt.exists())
+        self.assertTrue(old_wt.exists())
+        self.assertFalse((old_wt / "node_modules").exists())
+        self.assertFalse((old_wt / "dist").exists())
+        self.assertTrue((fresh_wt / "node_modules").exists())
+        self.assertTrue((active_old_wt / "node_modules").exists())
+
+    def test_pass3_stale_21d_reclamation_and_main_checkout_protection(self):
+        """[IT-582ef677] [D-4ce2ebca] Pass 3 reclaims >21d worktrees safely and never touches main checkout."""
+        ext_root = self.home / ".claude" / "worktrees"
+        ext_root.mkdir(parents=True)
+
+        # 1) Clean merged >21d worktree -> removed directly
+        stale_clean = ext_root / "stale-clean"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/stale-clean", str(stale_clean), "main")
+        self._age_worktree(stale_clean, 25)
+        # Merge its aged commit into main so it counts as merged
+        self.git(self.repo, "merge", "--ff-only", "-q", "feat/stale-clean")
+
+        # 2) Dirty + unmerged >21d worktree -> saved to private ref before trash
+        stale_dirty = ext_root / "stale-dirty"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/stale-dirty", str(stale_dirty), "main")
+        (stale_dirty / "idea.txt").write_text("saved draft\n", encoding="utf-8")
+        self.git(stale_dirty, "add", "idea.txt")
+        self.git(stale_dirty, "commit", "-q", "-m", "draft commit")
+        (stale_dirty / "scratch.txt").write_text("uncommitted scratch\n", encoding="utf-8")
+        self._age_worktree(stale_dirty, 25)
+
+        # 3) Clean unmerged >21d linked worktree -> also saved to private ref before trash
+        stale_unmerged = ext_root / "stale-unmerged"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/stale-unmerged", str(stale_unmerged), "main")
+        (stale_unmerged / "only_commit.txt").write_text("important\n", encoding="utf-8")
+        self.git(stale_unmerged, "add", "only_commit.txt")
+        self.git(stale_unmerged, "commit", "-q", "-m", "only commit")
+        self._age_worktree(stale_unmerged, 25)
+
+        # 4) Age main checkout >21d and explicitly pass its parent as --root -> NEVER touched!
+        self._age_worktree(self.repo, 30)
+
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[self.code],
+            adapters_root=REPO / "adapters", trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry["counts"]["reclaimed"], 3)
+        self.assertTrue(stale_clean.exists())
+        self.assertTrue(stale_dirty.exists())
+        self.assertTrue(stale_unmerged.exists())
+        self.assertTrue(self.repo.exists())
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[self.code],
+            adapters_root=REPO / "adapters", trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res["counts"]["reclaimed"], 3)
+        self.assertFalse(stale_clean.exists())
+        self.assertFalse(stale_dirty.exists())
+        self.assertFalse(stale_unmerged.exists())
+        self.assertTrue(self.repo.exists(), "main checkout must NEVER be touched")
+
+        by_path = {r["path"]: r for r in res["reclaimed"]}
+        self.assertEqual(by_path[str(stale_clean)]["action"], "remove")
+        dirty_ref = by_path[str(stale_dirty)]["saved_ref"]
+        self.assertEqual(self.git(self.repo, "show", f"{dirty_ref}:scratch.txt"), "uncommitted scratch")
+        self.assertEqual(self.git(self.repo, "show", f"{dirty_ref}:idea.txt"), "saved draft")
+        unmerged_ref = by_path[str(stale_unmerged)]["saved_ref"]
+        self.assertEqual(self.git(self.repo, "show", f"{unmerged_ref}:only_commit.txt"), "important")
+
+    def test_autopilot_periodic_worktree_gc_phase_and_config_validation(self):
+        """[IT-582ef677] [D-4ce2ebca] autopilot tick runs worktree_gc every 6h and validates config."""
+        (self.sr / "config").mkdir(exist_ok=True)
+        cfg_path = self.sr / "config" / "autopilot.json"
+
+        # Invalid worktree_gc config raises AutopilotConfigError
+        for bad in (
+            {"worktree_gc": "bad"},
+            {"worktree_gc": {"interval_s": -1}},
+            {"worktree_gc": {"roots": [123]}},
+            {"worktree_gc": {"stale_days": 0}},
+        ):
+            cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError):
+                autopilot_config.load(self.sr)
+
+        custom_root = self.tmp / "custom-wt-root"
+        custom_root.mkdir()
+        (custom_root / "empty-dir").mkdir()
+        cfg_path.write_text(
+            json.dumps({
+                "enabled": True,
+                "worktree_gc": {"enabled": True, "interval_s": 21600, "roots": [str(custom_root)]},
+            }),
+            encoding="utf-8",
+        )
+
+        t0 = dt.datetime(2026, 12, 23, 8, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch("shutil.which", return_value="/usr/bin/true"), \
+             mock.patch.object(worktree_gc, "_trash_path", side_effect=lambda p, trasher=None: (self._stub_trasher(p) or True, None)):
+            out1 = autopilot.tick(
+                self.sr, now=t0, reader=_StubReader(),
+                sched_cfg={"pools": {}, "task_types": {}}, ready_reconcile_db=self.db,
+            )
+        self.assertIsNotNone(out1["worktree_gc"])
+        self.assertEqual(out1["worktree_gc"]["counts"]["empty_removed"], 1)
+        self.assertFalse((custom_root / "empty-dir").exists())
+
+        # Second tick 1 hour later is throttled -> None
+        (custom_root / "empty-dir-2").mkdir()
+        t1 = t0 + dt.timedelta(hours=1)
+        out2 = autopilot.tick(
+            self.sr, now=t1, reader=_StubReader(),
+            sched_cfg={"pools": {}, "task_types": {}}, ready_reconcile_db=self.db,
+        )
+        self.assertIsNone(out2["worktree_gc"])
+        self.assertTrue((custom_root / "empty-dir-2").exists())
+
+        # Third tick 6+ hours later runs again
+        t2 = t0 + dt.timedelta(hours=6, minutes=1)
+        with mock.patch.object(worktree_gc, "_trash_path", side_effect=lambda p, trasher=None: (self._stub_trasher(p) or True, None)):
+            out3 = autopilot.tick(
+                self.sr, now=t2, reader=_StubReader(),
+                sched_cfg={"pools": {}, "task_types": {}}, ready_reconcile_db=self.db,
+            )
+        self.assertIsNotNone(out3["worktree_gc"])
+        self.assertEqual(out3["worktree_gc"]["counts"]["empty_removed"], 1)
+        self.assertFalse((custom_root / "empty-dir-2").exists())
+
+    def test_cli_worktree_ensure_unbind_and_gc_smoke(self):
+        """[IT-582ef677] [D-4ce2ebca] CLI `worktree ensure`, `unbind`, `gc --dry-run`, `gc --apply`."""
+        ens = self.cli("worktree", "ensure", "--issue", "IT-CLI-1", "--repo", str(self.repo))["data"]
+        self.assertFalse(ens["reused"])
+        wt = Path(ens["path"])
+        self.assertTrue(wt.is_dir())
+
+        ens2 = self.cli("worktree", "ensure", "--issue", "IT-CLI-1", "--repo", str(self.repo))["data"]
+        self.assertTrue(ens2["reused"])
+        self.assertEqual(ens2["path"], str(wt))
+
+        # While stops is active, dry-run gc protects it
+        dry_active = self.cli("worktree", "gc", "--dry-run")["data"]
+        self.assertFalse(dry_active["apply"])
+        self.assertEqual(dry_active["counts"]["reclaimed"], 0)
+        self.assertTrue(wt.exists())
+
+        # Once stops is done, dry-run gc previews reclamation without deleting it
+        self._finish_stops("IT-CLI-1")
+        dry = self.cli("worktree", "gc", "--dry-run")["data"]
+        self.assertFalse(dry["apply"])
+        self.assertEqual(dry["counts"]["reclaimed"], 1)
+        self.assertTrue(wt.exists())
+
+        # Apply gc reclaims clean merged worktree (git worktree remove; no trash binary needed)
+        app = self.cli("worktree", "gc", "--apply")["data"]
+        self.assertTrue(app["apply"])
+        self.assertEqual(app["counts"]["reclaimed"], 1)
+        self.assertFalse(wt.exists())
+
+        # Unbind on already-unbound path returns unbound=False cleanly
+        unb = self.cli("worktree", "unbind", "--path", str(wt))["data"]
+        self.assertFalse(unb["unbound"])
+
+
+if __name__ == "__main__":
+    unittest.main()
