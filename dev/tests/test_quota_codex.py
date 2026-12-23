@@ -186,6 +186,22 @@ class CodexQuotaWindowTest(unittest.TestCase):
         self.assertEqual(sandbox(tools=("Edit",), write_access=False), "read-only")
         self.assertEqual(sandbox(tools=("Edit",), write_access=False, sandbox=True), "read-only")
 
+    def test_unsandboxed_write_keeps_user_config_while_read_only_ignores_it(self):
+        """[D-02a97955] Unsandboxed dev runs keep $CODEX_HOME/config.toml & hooks.json; read-only stays isolated."""
+        runner = codex_runner.CodexRunner()
+        write_argv = runner.build_argv(
+            RunnerRequest(prompt="fix", cwd=Path("/w"), write_access=True), binary="codex")
+        self.assertEqual(write_argv[write_argv.index("--sandbox") + 1], "danger-full-access")
+        self.assertNotIn("--ignore-user-config", write_argv)
+        self.assertNotIn("--ignore-rules", write_argv)
+        self.assertNotIn("--dangerously-bypass-hook-trust", write_argv)
+
+        ro_argv = runner.build_argv(
+            RunnerRequest(prompt="inspect", cwd=Path("/w"), write_access=False), binary="codex")
+        self.assertEqual(ro_argv[ro_argv.index("--sandbox") + 1], "read-only")
+        self.assertIn("--ignore-user-config", ro_argv)
+        self.assertIn("--ignore-rules", ro_argv)
+
     def test_supports_read_only_binary_and_job_env(self):
         import os
         import stat
