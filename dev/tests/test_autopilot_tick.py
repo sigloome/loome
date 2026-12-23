@@ -2636,6 +2636,49 @@ class MultiAndZeroRepoTests(Base):
         self.assertIn("/.agents/mcp_config.json", exclude_m)
         self.assertIn("/.codex/config.toml", exclude_m)
 
+        # 3. Unchanged tracked .mcp.json (matching loome's own rendered record) + untracked .agents/mcp_config.json
+        #    MUST still be treated as skipped and NEVER populate start_args['mcp_config']!
+        sys.path.insert(0, str(REPO / "install"))
+        try:
+            from loome_install import common, pointers
+        finally:
+            if str(REPO / "install") in sys.path:
+                sys.path.remove(str(REPO / "install"))
+
+        repo_unchanged = self.make_repo("proj-mcp-unchanged")
+        servers_u = {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}}
+        (repo_unchanged / ".loome" / "config").mkdir(parents=True)
+        (repo_unchanged / ".loome" / "config" / "connectors.json").write_text(
+            json.dumps({"servers": servers_u}), encoding="utf-8",
+        )
+        user_scope = common.Scope("user", self.home, self.home / ".loome")
+        repo_scope = common.Scope("repo", repo_unchanged, user_scope.root)
+        mcp_rec = next(r for r in pointers.connector_desired(REPO, repo_scope, servers_u)
+                       if r["file"] == ".mcp.json")
+        pointers.apply(repo_scope, mcp_rec)
+        original_unchanged_mcp = (repo_unchanged / ".mcp.json").read_bytes()
+        git("add", ".", cwd=repo_unchanged)
+        git("commit", "-q", "-m", "track matching mcp.json", cwd=repo_unchanged)
+        git("push", "-q", "origin", "main", cwd=repo_unchanged)
+
+        out_u = self.tick(
+            intake_ready=lambda: [{"id": "mcpu1", "alias": "IN-MCPU1", "title": "unchanged tracked mcp",
+                                   "kind": "feature", "summary": "s", "repos": ["proj-mcp-unchanged"]}]
+            if not any(i == "mcpu1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_unchanged if n == "proj-mcp-unchanged" else None,
+        )
+        self.assertTrue(any(".mcp.json" in w for w in out_u["warnings"]), out_u["warnings"])
+        row_u = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "mcpu1")
+        clone_u = Path(row_u["worktree"])
+        self.assertEqual((clone_u / ".mcp.json").read_bytes(), original_unchanged_mcp)
+        self.assertNotIn("mcp_config", row_u["start_args"])
+        agy_u = json.loads((clone_u / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_u["mcpServers"]), {"tapd"})
+        exclude_u = (clone_u / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_u)
+        self.assertIn("/.agents/mcp_config.json", exclude_u)
+
     def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
         """Optional repos (filtered via resolve_repo) and branch in .loome-repro.json flow to intake_repro."""
         repo = self.make_repo("real-app")

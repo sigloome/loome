@@ -2338,10 +2338,7 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                 )
             if exclude_git and (names or rules):
                 skipped_set = set(skipped_tracked)
-                tracked_proc = subprocess.run(
-                    ["git", "-C", str(target_dir), "ls-files", "-z"],
-                    capture_output=True, text=True, check=False,
-                )
+                tracked_proc = common.safe_git(target_dir, "ls-files", "-z", check=False)
                 if tracked_proc.returncode == 0:
                     skipped_set.update(p for p in tracked_proc.stdout.split("\0") if p)
                 host_files = [
@@ -2384,7 +2381,12 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                 projected_names, cwd_skipped_tracked = _project_one(
                     prep["cwd"], merged_servers, None, exclude_git=False)
 
-        if projected_names and ".mcp.json" not in cwd_skipped_tracked:
+        tracked_in_cwd: set[str] = set()
+        if (prep["cwd"] / ".git").exists():
+            tracked_proc = common.safe_git(prep["cwd"], "ls-files", "-z", check=False)
+            if tracked_proc.returncode == 0:
+                tracked_in_cwd = {p for p in tracked_proc.stdout.split("\0") if p}
+        if projected_names and ".mcp.json" not in cwd_skipped_tracked and ".mcp.json" not in tracked_in_cwd:
             mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names, cwd_skipped_tracked)
             if mcp_cfg:
                 prep["mcp_config"] = mcp_cfg

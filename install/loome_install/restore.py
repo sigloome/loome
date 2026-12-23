@@ -65,6 +65,7 @@ from .common import (
     git,
     repo_root,
     resolve_state_root,
+    safe_git,
     user_scope,
 )
 
@@ -369,20 +370,19 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
     pkeys = {pointers.key(r) for r in pwant} & {pointers.key(r) for r in pfound}
     premoves = [r for r in pfound if pointers.key(r) not in pkeys]
     pwrites = [r for r in pwant if pointers.key(r) not in pkeys]
-    tracked = set(git(clone, "ls-files", "-z", check=False).stdout.split("\0"))
-    tracked_host_files = sorted({r["file"] for r in writes + pwrites + removes + premoves} & tracked)
+    tracked = {p for p in safe_git(clone, "ls-files", "-z", check=False).stdout.split("\0") if p}
     if skip_tracked:
+        tracked_host_files = sorted({r["file"] for r in want + pwant + found + pfound} & tracked)
         skip_set = set(tracked_host_files)
-        if skipped_out is not None:
-            skipped_out.extend(tracked_host_files)
         writes = [r for r in writes if r["file"] not in skip_set]
         pwrites = [r for r in pwrites if r["file"] not in skip_set]
         removes = [r for r in removes if r["file"] not in skip_set]
         premoves = [r for r in premoves if r["file"] not in skip_set]
-        want_kept = [r for r in want if r["file"] not in tracked]
-        pwant_kept = [r for r in pwant if r["file"] not in tracked]
+        want_kept = [r for r in want if r["file"] not in skip_set]
+        pwant_kept = [r for r in pwant if r["file"] not in skip_set]
         conflicts = []
     else:
+        tracked_host_files = sorted({r["file"] for r in writes + pwrites + removes + premoves} & tracked)
         want_kept = want
         pwant_kept = pwant
         # Neither written nor edited nor deleted: a tracked file would become a change to commit.
@@ -416,6 +416,9 @@ def project_clone(source: Path, user: Scope, clone: Path, servers: dict,
         pointers.apply(pscope, rec)
     if not pwant_kept and pscope.root.is_dir() and not any(pscope.root.iterdir()):
         pscope.root.rmdir()
+    if skip_tracked and skipped_out is not None:
+        seen = set(skipped_out)
+        skipped_out.extend(f for f in tracked_host_files if f not in seen)
     rendered_names = sorted(servers) if want_kept else []
     return [], rendered_names, len(pwant_kept)
 
@@ -831,8 +834,10 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
                     blocked = True
                 continue
             for f in skipped_tracked:
-                print(f"NOTE    {root}: skipped tracked file {f}; projected remaining hosts", file=out)
-            rendered[str(root)] = servers
+                detail = "projected remaining hosts" if (names or rules) else "no remaining hosts to project"
+                print(f"NOTE    {root}: skipped tracked file {f}; {detail}", file=out)
+            if names:
+                rendered[str(root)] = servers
         # Trust only clones loome rendered connectors for: trusting also lets the host run
         # whatever the clone's own committed host settings declare. (Rules alone don't:
         # ask/deny rules of an untrusted clone simply wait for the user's trust.)
@@ -847,10 +852,11 @@ def run(source: Path, env: str, person: Path | None, clones: list[Path],
         modes = retention.project_modes(root, override)
         if not has_install:
             _remember(user, root)
+        excluded_host_files = set(skipped_tracked) | (retention.tracked(root) if skip_conflicts else set())
         res = retention.apply(root, modes, retention.filter_command(user.root),
                               retention.doctor_command(user.root),
                               host_files=[f for f in clone_host_files(source, user, root)
-                                          if f not in set(skipped_tracked)])
+                                          if f not in excluded_host_files])
         for note in res["notes"]:
             print(f"NOTE    {root}: {note}", file=out)
         if not borrowed and not has_install and sync.is_project_repo(root):
