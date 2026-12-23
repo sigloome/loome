@@ -142,7 +142,7 @@ class AgyRunnerTest(unittest.TestCase):
                             self.assertNotIn("enableTerminalSandbox", parsed_settings)
                             self.assertEqual(parsed_settings["toolPermission"], "request-review")
                             self.assertEqual(parsed_settings["agentMode"], "plan")
-                            self.assertEqual(parsed_settings["permissions"]["allow"], ["read_file(/Users/someone/.loome)"])
+                            self.assertEqual(parsed_settings["permissions"]["allow"], [])
                             self.assertEqual(parsed_settings["permissions"]["deny"], expected_deny)
                 # slash_command must be rejected when write_access=False (cannot pass --disable-slash-commands with --mode plan).
                 with self.assertRaises(agy_runner.UnsupportedRequest):
@@ -157,6 +157,7 @@ class AgyRunnerTest(unittest.TestCase):
         self.assertEqual(settings["permissions"]["deny"], ["custom(*)"])
 
     def test_read_only_allow_whitelist_and_symlink_sensitive_deny(self):
+        """[IN-a10dc3fe] Enforce safe read_file allowlist, restricted isolation, and symlink-safe sensitive denies."""
         from unittest import mock
 
         r = agy_runner.AgyRunner()
@@ -224,6 +225,11 @@ class AgyRunnerTest(unittest.TestCase):
                         "read_file(/tmp/a\nb)",
                         f"read_file({link_to_dirty})",
                         f"read_file({link_to_wildcard})",
+                        f"read_file({fake_home / '.ssh'})",
+                        f"read_file({fake_home / '.ssh' / 'id_rsa'})",
+                        f"read_file({fake_home / '.loome' / 'secrets.env'})",
+                        f"read_file({real_secrets})",
+                        f"read_file({real_ssh})",
                         f"read_file({loome_dir})",
                         f"read_file({link_to_proj})",
                     ],
@@ -234,6 +240,7 @@ class AgyRunnerTest(unittest.TestCase):
                 prompt="review",
                 cwd=proj_dir,
                 write_access=False,
+                restricted=False,
                 settings={"permissions": {"allow": [f"read_file({proj_dir}/sub/../docs)", f"read_file({loome_dir})"]}},
             )
             with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
@@ -251,6 +258,46 @@ class AgyRunnerTest(unittest.TestCase):
             self.assertIn(f"read_file({fake_home / '.ssh'})", deny)
             self.assertIn(f"read_file({fake_home.resolve() / '.ssh'})", deny)
             self.assertIn(f"read_file({real_ssh.resolve()})", deny)
+
+            # restricted=True must keep permissions.allow == [] even with valid user/caller allow rules.
+            restricted_req = RunnerRequest(
+                prompt="review",
+                cwd=proj_dir,
+                write_access=False,
+                restricted=True,
+                settings={"permissions": {"allow": [f"read_file({proj_dir})"]}},
+            )
+            with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                restricted_argv = r.build_argv(restricted_req, binary="/bin/agy")
+            restricted_parsed = json.loads(restricted_argv[restricted_argv.index("--settings") + 1])
+            self.assertEqual(restricted_parsed["permissions"]["allow"], [])
+
+            # Symlinked HOME must still block HOME/sensitive paths and allow safe subtrees.
+            sym_home = root / "sym-home"
+            sym_home.symlink_to(fake_home)
+            with mock.patch.dict(os.environ, {"HOME": str(sym_home)}):
+                sym_argv = r.build_argv(req, binary="/bin/agy")
+            sym_parsed = json.loads(sym_argv[sym_argv.index("--settings") + 1])
+            self.assertEqual(sym_parsed["permissions"]["allow"], [
+                f"read_file({(proj_dir / 'docs').resolve()})",
+                f"read_file({loome_dir.resolve()})",
+                f"read_file({proj_dir.resolve()})",
+            ])
+            sym_deny = set(sym_parsed["permissions"]["deny"])
+            self.assertIn(f"read_file({sym_home / '.ssh'})", sym_deny)
+            self.assertIn(f"read_file({fake_home.resolve() / '.ssh'})", sym_deny)
+            self.assertIn(f"read_file({real_ssh.resolve()})", sym_deny)
+
+            # Malformed settings.json and non-list permissions.allow must not crash or leak.
+            for bad_content in ("{not json", json.dumps({"permissions": {"allow": f"read_file({proj_dir})"}})):
+                cli_settings.write_text(bad_content, encoding="utf-8")
+                with mock.patch.dict(os.environ, {"HOME": str(fake_home)}):
+                    bad_argv = r.build_argv(req, binary="/bin/agy")
+                bad_parsed = json.loads(bad_argv[bad_argv.index("--settings") + 1])
+                self.assertEqual(bad_parsed["permissions"]["allow"], [
+                    f"read_file({(proj_dir / 'docs').resolve()})",
+                    f"read_file({loome_dir.resolve()})",
+                ])
 
     def test_binary_job_env_and_preflight(self):
         from unittest import mock

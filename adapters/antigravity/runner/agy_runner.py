@@ -93,35 +93,58 @@ def _resolve_configured_bin(configured: str) -> Path | None:
 _FORBIDDEN_ALLOW_CHARS = frozenset("*?[])\x00\r\n")
 
 
-def _user_permission_rules(key: str) -> list[str]:
-    """Read `permissions.<key>` from `~/.gemini/antigravity-cli/settings.json` when present.
+def _user_permissions() -> dict[str, list[str]]:
+    """Read `permissions.allow` and `permissions.deny` from `~/.gemini/antigravity-cli/settings.json`.
 
     Verified on agy 1.6.1: `--settings` replaces `permissions.allow` and `permissions.deny`
     per sub-key instead of merging them, so read-only runs carry forward user deny rules and
-    safe `read_file(<abs-dir>)` allow rules.
+    (when not restricted) safe `read_file(<abs-dir>)` allow rules.
     """
     path = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return []
+        return {"allow": [], "deny": []}
     if not isinstance(data, dict):
-        return []
+        return {"allow": [], "deny": []}
     perms = data.get("permissions")
     if not isinstance(perms, dict):
-        return []
-    raw = perms.get(key)
-    if not isinstance(raw, list):
-        return []
-    return [r for r in raw if isinstance(r, str) and r.strip()]
+        return {"allow": [], "deny": []}
+    out: dict[str, list[str]] = {}
+    for key in ("allow", "deny"):
+        raw = perms.get(key)
+        out[key] = [r for r in raw if isinstance(r, str) and r.strip()] if isinstance(raw, list) else []
+    return out
 
 
-def _safe_read_only_allow_rule(rule: str, raw_home: Path, resolved_home: Path) -> str | None:
+def _sensitive_home_targets(raw_home: Path, resolved_home: Path) -> list[Path]:
+    """Deduplicated raw and symlink-resolved Paths for sensitive locations under `$HOME`."""
+    targets: list[Path] = []
+    for rel in _READ_ONLY_SENSITIVE_HOME_PATHS:
+        candidates = [raw_home / rel, resolved_home / rel]
+        for base in (raw_home, resolved_home):
+            try:
+                candidates.append((base / rel).resolve())
+            except (OSError, RuntimeError):
+                pass
+        for cand in candidates:
+            if cand not in targets:
+                targets.append(cand)
+    return targets
+
+
+def _safe_read_only_allow_rule(
+    rule: str,
+    raw_home: Path,
+    resolved_home: Path,
+    sensitive_targets: tuple[Path, ...] | list[Path] = (),
+) -> str | None:
     """Return a normalized `read_file(<resolved-abs-dir>)` allow rule, or None if unsafe.
 
     Rejects non-`read_file(...)` rules, wildcards/regex, delimiter/control chars (`)`, NUL, CR/LF)
-    on both raw and resolved paths, relative paths (including `~`), `/`, `$HOME`, and ancestors of
-    `$HOME` so read-only runs only read explicitly allowed subtrees.
+    on both raw and resolved paths, relative paths (including `~`), `/`, `$HOME`, ancestors of
+    `$HOME`, and sensitive home paths (or their descendants) so read-only runs only read
+    explicitly allowed non-sensitive subtrees.
     """
     text = rule.strip()
     if not (text.startswith("read_file(") and text.endswith(")")):
@@ -142,30 +165,22 @@ def _safe_read_only_allow_rule(rule: str, raw_home: Path, resolved_home: Path) -
         return None
     if resolved in resolved_home.parents or resolved in raw_home.parents:
         return None
+    for target in sensitive_targets:
+        if resolved == target or target in resolved.parents:
+            return None
     return f"read_file({resolved})"
 
 
-def _read_only_sensitive_deny_rules() -> list[str]:
+def _read_only_sensitive_deny_rules(sensitive_targets: list[Path] | None = None) -> list[str]:
     """Absolute `read_file(...)` prefix deny rules for sensitive paths under `$HOME`.
 
     Writes both the raw `$HOME/<rel>` path, `$HOME.resolve()/<rel>`, and `(home / rel).resolve()`
     (deduplicated) so symlinks on `$HOME` or on the sensitive target itself cannot bypass `deny`.
     """
-    raw_home = Path.home()
-    resolved_home = raw_home.resolve()
-    rules: list[str] = []
-    for rel in _READ_ONLY_SENSITIVE_HOME_PATHS:
-        candidates = [raw_home / rel, resolved_home / rel]
-        for base in (raw_home, resolved_home):
-            try:
-                candidates.append((base / rel).resolve())
-            except (OSError, RuntimeError):
-                pass
-        for cand in candidates:
-            rule = f"read_file({cand})"
-            if rule not in rules:
-                rules.append(rule)
-    return rules
+    if sensitive_targets is None:
+        raw_home = Path.home()
+        sensitive_targets = _sensitive_home_targets(raw_home, raw_home.resolve())
+    return [f"read_file({cand})" for cand in sensitive_targets]
 
 
 class AgyRunner:
@@ -243,24 +258,29 @@ class AgyRunner:
         if read_only:
             # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
             # enforce hard read-only at the engine permission layer via `permissions.allow`
-            # (carrying forward only safe `read_file(<abs-dir>)` rules) and `permissions.deny`.
+            # (empty when `restricted`, else only safe `read_file(<abs-dir>)` rules) and `permissions.deny`.
             argv.extend(["--mode", "plan"])
             settings["toolPermission"] = "request-review"
             settings["agentMode"] = "plan"
             perms = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
             raw_home = Path.home()
             resolved_home = raw_home.resolve()
-            raw_allow = perms.get("allow")
-            req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
-            allow: list[str] = []
-            for rule in (*req_allow, *_user_permission_rules("allow")):
-                safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home)
-                if safe and safe not in allow:
-                    allow.append(safe)
-            perms["allow"] = allow
+            sensitive_targets = _sensitive_home_targets(raw_home, resolved_home)
+            user_perms = _user_permissions()
+            if request.restricted:
+                perms["allow"] = []
+            else:
+                raw_allow = perms.get("allow")
+                req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
+                allow: list[str] = []
+                for rule in (*req_allow, *user_perms["allow"]):
+                    safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home, sensitive_targets)
+                    if safe and safe not in allow:
+                        allow.append(safe)
+                perms["allow"] = allow
             raw_deny = perms.get("deny")
             deny = [r for r in raw_deny if isinstance(r, str)] if isinstance(raw_deny, list) else []
-            for rule in (*_user_permission_rules("deny"), *READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules()):
+            for rule in (*user_perms["deny"], *READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules(sensitive_targets)):
                 if rule not in deny:
                     deny.append(rule)
             perms["deny"] = deny
