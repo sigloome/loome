@@ -543,7 +543,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
         p = Path(tmp) / "agy"
         p.write_text("#!/bin/sh\n" + body)
         p.chmod(p.stat().st_mode | stat.S_IEXEC)
-        return {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+        return {"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""}
 
     def _reader(self):
         mod = _load("adapters/antigravity/quota/agy_usage.py", "loome_agy_usage")
@@ -603,7 +603,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
                 encoding="utf-8",
             )
             agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
-            base_env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")}
+            base_env = {"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""}
             polluted = {k: f"leaked-{k}" for k in stripped}
             with mock.patch.dict(os.environ, polluted):
                 buckets = self._reader().read(base_env)
@@ -641,7 +641,7 @@ class AgyQuotaReaderTest(unittest.TestCase):
                     )
                     agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
                     with self.assertRaises(mod.AgyUsageError) as cm:
-                        reader.read({"PATH": tmp + os.pathsep + os.environ.get("PATH", "")})
+                        reader.read({"PATH": tmp + os.pathsep + os.environ.get("PATH", ""), "LOOME_AGY_BIN": ""})
                     msg = str(cm.exception)
                     self.assertIn("agy usage exited 1:", msg)
                     self.assertNotIn("\n", msg)
