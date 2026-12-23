@@ -986,6 +986,109 @@ class TelemetryTests(WorkbenchCase):
         self.assertEqual(len(real_next), 1)
         self.assertEqual(real_next[0]["duration_ms"], 5_000)
 
+        # info: null and all-zero token_count events must NOT clear api_turn_start_ms or pending tool_calls
+        t2 = t + 20_000
+        cx.parse_telemetry_line({"type": "turn_context", "timestamp": _iso(t2), "payload": {"model": "cx-m"}}, state)
+        cx.parse_telemetry_line({"type": "response_item", "timestamp": _iso(t2 + 1_000), "payload": {"type": "function_call", "call_id": "c2", "name": "shell"}}, state)
+        self.assertEqual(cx.parse_telemetry_line({"type": "event_msg", "ordinal": 5, "timestamp": _iso(t2 + 2_000), "payload": {"type": "token_count", "info": None}}, state), [])
+        self.assertEqual(cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 6,
+            "timestamp": _iso(t2 + 3_000),
+            "payload": {"type": "token_count", "info": {"last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0, "output_tokens": 0}}},
+        }, state), [])
+        real_after_null = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 7,
+            "timestamp": _iso(t2 + 6_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 500, "output_tokens": 100},
+                    "total_token_usage": {"input_tokens": 3200, "cached_input_tokens": 1400, "output_tokens": 420},
+                },
+            },
+        }, state)
+        self.assertEqual(len(real_after_null), 1)
+        self.assertEqual(real_after_null[0]["duration_ms"], 6_000)
+        self.assertEqual(real_after_null[0]["tool_calls"], 1)
+
+    def test_sse_disconnect_on_metrics_write_and_db_symlink_and_tok_s(self):
+        # _serve_sse must exit cleanly (not swallow BrokenPipeError) when writing event: metrics fails
+        writes = []
+
+        class _BrokenOnMetricsWFile:
+            def write(self, data: bytes):
+                writes.append(data)
+                if data.startswith(b"event: metrics"):
+                    raise BrokenPipeError("client gone")
+
+            def flush(self):
+                return None
+
+        handler = object.__new__(workbench_server.WorkbenchHandler)
+        handler.wfile = _BrokenOnMetricsWFile()
+        handler.send_response = lambda _s: None
+        handler.send_header = lambda _k, _v: None
+        handler.end_headers = lambda: None
+        stop_ev = threading.Event()
+
+        class _FakeServer:
+            stop_event = stop_ev
+
+            def build_dashboard(self):
+                return {"generated_at": "t", "needs_me": []}
+
+            def build_metrics(self):
+                return {"generated_at": "t", "sync": {}, "anomalies": []}
+
+        handler.server = _FakeServer()
+        handler._serve_sse()
+        self.assertEqual(len(writes), 2)
+        self.assertTrue(writes[0].startswith(b"event: dashboard"))
+        self.assertTrue(writes[1].startswith(b"event: metrics"))
+        self.assertFalse(stop_ev.is_set())
+
+        # Symlinked DB paths rejected by both _open_db and _open_db_readonly
+        real_db = self.tmp / "real.db"
+        real_db.write_bytes(b"")
+        sym_db = self.tmp / "sym.db"
+        sym_db.symlink_to(real_db)
+        with self.assertRaises(telemetry.TelemetryError):
+            telemetry._open_db(sym_db)
+        with self.assertRaises(telemetry.TelemetryError):
+            telemetry._open_db_readonly(sym_db)
+
+        # tok_s counts output_tokens only for calls with duration_ms > 0
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p = self.home / ".claude" / "projects" / "demo" / "cc-toks.jsonl"
+        _write_jsonl(p, [
+            {
+                "type": "user",
+                "sessionId": "cc-toks",
+                "timestamp": _iso(self.base_ms - 20_000),
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": "start"},
+            },
+            {
+                "type": "assistant",
+                "sessionId": "cc-toks",
+                "timestamp": _iso(self.base_ms - 18_000),  # duration_ms = 2000, output = 100 -> 50 tok/s
+                "message": {"id": "tk-1", "model": "claude-toks", "usage": {"input_tokens": 100, "output_tokens": 100}},
+            },
+            {
+                "type": "assistant",
+                "sessionId": "cc-toks",
+                "timestamp": _iso(self.base_ms - 10_000),  # predecessor is api -> duration_ms = 0, output = 900
+                "message": {"id": "tk-2", "model": "claude-toks", "usage": {"input_tokens": 100, "output_tokens": 900}},
+            },
+        ])
+        snap = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        m = {x["model"]: x for x in snap["models"]}["claude-toks"]
+        self.assertEqual(m["output_tokens"], 1000)
+        self.assertEqual(m["tok_s"], 50.0)
+
     def test_symlink_boundaries_all_three_adapters(self):
         outside = self.tmp / "outside"
         outside.mkdir(parents=True, exist_ok=True)

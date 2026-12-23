@@ -120,6 +120,8 @@ def _sync_lock(target_db: Path, *, chmod_parent: bool = False):
 
 
 def _open_db(path: Path, *, chmod_parent: bool = False) -> sqlite3.Connection:
+    if path.is_symlink():
+        raise TelemetryError(f"telemetry database path must not be a symlink: {path}", "invalid")
     existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
     if chmod_parent or not existed:
@@ -179,6 +181,8 @@ def _open_db(path: Path, *, chmod_parent: bool = False) -> sqlite3.Connection:
 
 
 def _open_db_readonly(path: Path) -> sqlite3.Connection:
+    if path.is_symlink():
+        raise TelemetryError(f"telemetry database path must not be a symlink: {path}", "invalid")
     conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
@@ -426,6 +430,7 @@ def sync(
                                 fh.readline()
                                 offset = fh.tell()
                             raw = fh.read()
+                            st = os.fstat(fh.fileno())
                     except OSError as exc:
                         errors.append(f"{adapter_name}: read {path.name}: {exc}")
                         continue
@@ -722,6 +727,7 @@ def snapshot(
                     "output_tokens": 0,
                     "cache_read_tokens": 0,
                     "cache_write_tokens": 0,
+                    "timed_output_tokens": 0,
                     "api_ms": 0,
                     "latencies": [],
                 },
@@ -733,6 +739,7 @@ def snapshot(
             mb["cache_write_tokens"] += cw_tok
             mb["api_ms"] += dur
             if dur > 0:
+                mb["timed_output_tokens"] += out_tok
                 mb["latencies"].append(dur)
         elif kind == "tool":
             tool_ms += dur
@@ -753,7 +760,7 @@ def snapshot(
     for mb in sorted(model_buckets.values(), key=lambda x: (-x["output_tokens"], -x["calls"], x["model"])):
         lats = mb["latencies"]
         ms = mb["api_ms"]
-        tok_s = round(mb["output_tokens"] / (ms / 1000.0), 2) if ms > 0 else 0.0
+        tok_s = round(mb["timed_output_tokens"] / (ms / 1000.0), 2) if ms > 0 else 0.0
         models_out.append({
             "host": mb["host"],
             "model": mb["model"],

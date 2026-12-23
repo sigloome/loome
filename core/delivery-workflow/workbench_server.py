@@ -925,19 +925,23 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     sent_any = True
                 if last_metrics is None or now - last_metrics_check >= METRICS_POLL_SEC:
                     last_metrics_check = now
+                    metrics_blob = None
+                    mkey = None
                     try:
                         msnap = self.server.build_metrics()
                         mcomp = {k: v for k, v in msnap.items() if k not in ("generated_at", "sync")}
                         mkey = json.dumps(mcomp, sort_keys=True, ensure_ascii=False)
                         if mkey != last_metrics:
                             mpayload = json.dumps(msnap, ensure_ascii=False)
-                            self.wfile.write(f"event: metrics\ndata: {mpayload}\n\n".encode("utf-8"))
-                            self.wfile.flush()
-                            last_metrics = mkey
-                            last_sent = now
-                            sent_any = True
+                            metrics_blob = f"event: metrics\ndata: {mpayload}\n\n".encode("utf-8")
                     except Exception:  # noqa: BLE001 - keep dashboard SSE healthy even if telemetry fails
-                        pass
+                        metrics_blob = None
+                    if metrics_blob is not None:
+                        self.wfile.write(metrics_blob)
+                        self.wfile.flush()
+                        last_metrics = mkey
+                        last_sent = now
+                        sent_any = True
                 if not sent_any and now - last_sent >= HEARTBEAT_SEC:
                     self.wfile.write(b": keepalive\n\n")
                     self.wfile.flush()

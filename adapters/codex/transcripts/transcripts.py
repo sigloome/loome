@@ -654,6 +654,8 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             if new_total is not None and prev_total and new_total == prev_total:
                 state["tail_seeked"] = False
                 return events
+            if last_usage is None and new_total is None:
+                return events
             raw_in = out_tok = cache_read = cache_write = 0
             if last_usage:
                 raw_in = _tel_int(last_usage.get("input_tokens"))
@@ -677,6 +679,8 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             # OpenAI convention: cached_input_tokens is a subset of input_tokens.
             uncached_in = max(0, raw_in - cache_read)
             ctx_tok = raw_in + cache_write
+            if not (uncached_in or out_tok or cache_read or cache_write):
+                return events
             pending_tc = _tel_int(state.get("pending_turn_tool_calls"))
             state["pending_turn_tool_calls"] = 0
             start_ms = state.pop("api_turn_start_ms", None)
@@ -685,22 +689,21 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 delta = ts_ms - start_ms
                 if 0 < delta <= _TEL_MAX_API_MS:
                     duration_ms = delta
-            if uncached_in or out_tok or cache_read or cache_write:
-                events.append({
-                    "ts_ms": ts_ms,
-                    "kind": "api",
-                    "model": state.get("last_model"),
-                    "dedup_key": f"tc:{ts_ms}:{raw_in}:{out_tok}" if rec.get("ordinal") is None else f"ord:{rec.get('ordinal')}",
-                    "duration_ms": duration_ms,
-                    "input_tokens": uncached_in,
-                    "output_tokens": out_tok,
-                    "cache_read_tokens": cache_read,
-                    "cache_write_tokens": cache_write,
-                    "context_tokens": ctx_tok,
-                    "tool_calls": pending_tc,
-                })
-                state["last_kind"] = "api"
-                state["last_ts_ms"] = ts_ms
+            events.append({
+                "ts_ms": ts_ms,
+                "kind": "api",
+                "model": state.get("last_model"),
+                "dedup_key": f"tc:{ts_ms}:{raw_in}:{out_tok}" if rec.get("ordinal") is None else f"ord:{rec.get('ordinal')}",
+                "duration_ms": duration_ms,
+                "input_tokens": uncached_in,
+                "output_tokens": out_tok,
+                "cache_read_tokens": cache_read,
+                "cache_write_tokens": cache_write,
+                "context_tokens": ctx_tok,
+                "tool_calls": pending_tc,
+            })
+            state["last_kind"] = "api"
+            state["last_ts_ms"] = ts_ms
         elif et == "task_started":
             state["api_turn_start_ms"] = ts_ms
             state["last_kind"] = "turn_start"
