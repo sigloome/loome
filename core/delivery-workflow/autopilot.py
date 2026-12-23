@@ -132,6 +132,7 @@ Rules for this run:
   {{"outcome": "blocked", "needs": [{{"kind": "access", "question": "<what is missing, in a few words>"}}],
   "evidence": "<what you tried and saw>"}}
   (`kind` is decision, info, access or permission; one entry for each missing thing)
+  Optional fields when discovered during reproduction: "repos": ["<repo-name>"], "branch": "<branch-name>".
 - `not_reproduced` declines the bug automatically. Use it only when you ran the reported steps, or a test
   that creates the reported condition, to the end and the fault did not appear. Reading the code is not a
   run. A stub that cannot show the reported condition proves nothing.
@@ -171,6 +172,7 @@ Rules for this run:
     "basis": "{basis}",
     "kind": "bug" | "feature" | "improvement" | "chore",
     "repos": {repos_json},
+    "branch": "<target branch name or null>",
     "digest": {{
       "group": "<short group label or null>",
       "duplicate_of": null,
@@ -1950,8 +1952,112 @@ def ensure_worktrees_dir(sr: Path) -> Path:
     return wt_root
 
 
+def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
+    """Project layered connectors + clone permissions and trust into an autopilot workspace.
+
+    Non-fatal when no connectors are configured or projection hits an unexpected error. Never mutates
+    the source repo or `restored-clones.json`.
+    """
+    install_dir = str(LOOME_ROOT / "install")
+    if install_dir not in sys.path:
+        sys.path.append(install_dir)
+    try:
+        from loome_install import common, extensions, mcp_config, permissions, projectcfg, restore
+
+        source = LOOME_ROOT
+        user = common.user_scope()
+        landed = user.root / common.USER_NAME
+        env_name = extensions.environment(user.root).get("env")
+        prof: dict[str, Any] = {}
+        if env_name and (source / restore.ENV_DIR / f"{env_name}.json").is_file():
+            try:
+                prof = restore.environment(source, env_name, landed if landed.is_dir() else None)
+            except common.LoomeError as exc:
+                c.out["warnings"].append(f"connector profile load skipped: {exc}")
+
+        by_name: dict[str, Any] = {}
+        if landed.is_dir() and (landed / "connectors.json").is_file():
+            person_servers = mcp_config.load_file(landed / "connectors.json", "person layer connectors.json")
+            off = {
+                n for n, e in extensions.collect(landed, user.root).items()
+                if e["kind"] == "connector" and not e["enabled"]
+            }
+            person_servers = {n: d for n, d in person_servers.items() if n not in off}
+            by_name = restore._filter(person_servers, prof, "person")
+        elif (user.root / common.CONFIG_NAME / "connectors.json").is_file():
+            by_name = restore._filter(mcp_config.load(user), prof, "person")
+
+        def _load_repo_connectors(repo_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+            found = projectcfg.project_config(repo_path, user.root)
+            if found is None:
+                proj_root = c.get_project_root()
+                if proj_root is not None and proj_root.resolve() != repo_path.resolve():
+                    found = projectcfg.project_config(proj_root, user.root)
+            cfg_root = found.project_root if found else repo_path
+            cfg_dir = found.config_dir if found else (repo_path / common.LOOME_DIRNAME / common.CONFIG_NAME)
+            project_servers = mcp_config.load_file(
+                cfg_dir / "connectors.json", f"{cfg_root.name}/connectors.json",
+            )
+            policy = permissions.config_policy(
+                common.Scope("repo", cfg_root, cfg_root / common.LOOME_DIRNAME), cfg_dir,
+            )
+            servers = {n: by_name.get(n, d) for n, d in project_servers.items()}
+            servers = restore._filter(servers, prof, "project")
+            own = {n: d for n, d in servers.items() if n not in by_name}
+            filtered_policy, _skipped = restore.clone_policy(policy, own)
+            return servers, filtered_policy
+
+        def _has_policy_rules(pol: dict[str, Any]) -> bool:
+            return any(pol[s][d] for s in permissions.SECTIONS for d in permissions.DECISIONS)
+
+        def _project_one(target_dir: Path, servers: dict[str, Any], policy: dict[str, Any] | None,
+                         *, exclude_git: bool) -> None:
+            conflicts, names, _rules = restore.project_clone(source, user, target_dir, servers, policy)
+            if conflicts:
+                for msg in conflicts:
+                    c.out["warnings"].append(f"connector projection skipped: {msg}")
+                return
+            if exclude_git:
+                host_files = restore.clone_host_files(source, user, target_dir)
+                _exclude_git_paths(target_dir, host_files)
+            if names:
+                for note in restore.trust_clone(source, user, target_dir, names):
+                    if note:
+                        _log(c.sr, "trust_clone_note", dir=str(target_dir), note=note)
+
+        entries = prep.get("entries") or []
+        if prep.get("plain"):
+            proj_root = c.get_project_root()
+            if proj_root is not None:
+                servers, _pol = _load_repo_connectors(proj_root)
+                if servers:
+                    _project_one(prep["cwd"], servers, None, exclude_git=False)
+        elif len(entries) == 1:
+            entry = entries[0]
+            servers, policy = _load_repo_connectors(Path(entry["repo"]))
+            if servers or _has_policy_rules(policy):
+                _project_one(Path(entry["clone"]), servers, policy, exclude_git=True)
+        else:
+            merged_servers: dict[str, Any] = {}
+            for entry in entries:
+                servers, policy = _load_repo_connectors(Path(entry["repo"]))
+                merged_servers.update(servers)
+                if servers or _has_policy_rules(policy):
+                    _project_one(Path(entry["clone"]), servers, policy, exclude_git=True)
+            if not merged_servers:
+                proj_root = c.get_project_root()
+                if proj_root is not None:
+                    merged_servers, _pol = _load_repo_connectors(proj_root)
+            if merged_servers:
+                _project_one(prep["cwd"], merged_servers, None, exclude_git=False)
+    except Exception as exc:  # noqa: BLE001 - connector projection never breaks a run
+        _log(c.sr, "connector_projection_failed", error=f"{type(exc).__name__}: {exc}")
+        c.out["warnings"].append(f"connector projection failed: {type(exc).__name__}: {exc}")
+
+
 def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool,
-                       item: dict | None = None, allow_project_root: bool = True) -> dict:
+                       item: dict | None = None, allow_project_root: bool = True,
+                       project_connectors: bool = True) -> dict:
     """Prepare an isolated workspace: 1-repo clone, multi-repo parent dir of clones, or 0-repo workspace."""
     ap = _ap(sa)
     if any(not r for r in raw_repos):
@@ -1975,7 +2081,10 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
             sa["directory_id"] = dir_id
             sa["plain_directory"] = True
             ap["repos"] = []
-            return {"cwd": path, "branch": None, "entries": [], "plain": True}
+            prep = {"cwd": path, "branch": None, "entries": [], "plain": True}
+            if project_connectors:
+                _project_workspace_connectors(c, prep)
+            return prep
     else:
         seen_paths: set[Path] = set()
         resolved_pairs = []
@@ -2017,7 +2126,10 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
             entry["branches"] = binfo["branches"]
         if binfo.get("base_branch"):
             entry["base_branch"] = binfo["base_branch"]
-        return {"cwd": path, "branch": branch, "entries": [entry], "plain": False}
+        prep = {"cwd": path, "branch": branch, "entries": [entry], "plain": False}
+        if project_connectors:
+            _project_workspace_connectors(c, prep)
+        return prep
 
     cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
     cwd.mkdir(parents=True, exist_ok=True)
@@ -2053,7 +2165,10 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
         raise
     sa["directory_id"] = dir_id
     ap["repos"] = entries
-    return {"cwd": cwd, "branch": branch, "entries": entries, "plain": False}
+    prep = {"cwd": cwd, "branch": branch, "entries": entries, "plain": False}
+    if project_connectors:
+        _project_workspace_connectors(c, prep)
+    return prep
 
 
 def _branch_prompt_block(entries: list[dict]) -> str:
@@ -2193,7 +2308,8 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     unresolvable = [r for r in raw_repos if r not in resolvable]
     try:
         prep = _prepare_workspace(
-            c, row, sa, resolvable, f"prep-{key}", repro=False, item=item, allow_project_root=(not raw_repos),
+            c, row, sa, resolvable, f"prep-{key}", repro=False, item=item,
+            allow_project_root=(not raw_repos), project_connectors=False,
         )
     except AutopilotError as exc:
         if resolvable:
@@ -2201,7 +2317,8 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
         if exc.code != "no_remote_branch":
             c.out["warnings"].append(f"{row['run_id']}: project workspace clone skipped ({exc.code}); using plain dir")
         prep = _prepare_workspace(
-            c, row, sa, [], f"prep-{key}", repro=False, item=item, allow_project_root=False,
+            c, row, sa, [], f"prep-{key}", repro=False, item=item,
+            allow_project_root=False, project_connectors=False,
         )
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
@@ -2510,15 +2627,62 @@ def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) 
     return None
 
 
-def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str]) -> dict | None:
+def _prep_deferral_state(c: _Ctx) -> tuple[dict[str, dict], dict, dict] | None:
+    """Return `(prep_pending_by_id, prep_attempts, active_prep_rows)` when prep can run, else None."""
+    if c.intake_prep_pending is None or c.intake_only:
+        return None
+    if int((c.cfg or {}).get("prep_max_concurrent", 2)) <= 0:
+        return None
+    attempts = _load_prep_attempts(c.sr)
+    if attempts is None:
+        return None
+    try:
+        pending = c.intake_prep_pending() or []
+    except Exception:  # noqa: BLE001 - never block repro/implement if prep queue is unreadable
+        return None
+    by_id = {item["id"]: item for item in pending if isinstance(item, dict) and item.get("id")}
+    return by_id, attempts, _prep_rows(c.store)
+
+
+def _should_defer_for_prep(c: _Ctx, item: dict, prep_cache: list) -> bool:
+    """Defer 0-repo unprepped items so `_new_prep` discovers `repos` & `branch` before repro/implement."""
+    if item.get("repos") or item.get("prep_state") not in (None, "none"):
+        return False
+    if c.intake_prep_pending is None or c.intake_only:
+        return False
+    if not prep_cache:
+        prep_cache.append(_prep_deferral_state(c))
+    state = prep_cache[0]
+    if state is None:
+        return False
+    pending_by_id, attempts, active_rows = state
+    prep_item = pending_by_id.get(item["id"])
+    if prep_item is None:
+        return False
+    basis = prep_item.get("basis") or ""
+    if any((_ap(_sa(r)).get("prep") or {}).get("basis") == basis for r in active_rows.get(item["id"], [])):
+        return True
+    prev = attempts.get(item["id"])
+    if isinstance(prev, dict) and prev.get("basis") == basis:
+        return False
+    return True
+
+
+def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str], *,
+          defer_for_prep: bool = False) -> dict | None:
     """The first candidate not busy or tried whose listed repos (if any) all resolve; the others are
     skipped with a reason and added to `tried`."""
+    prep_cache: list = []
     for item in candidates:
         if item["id"] in busy or item["id"] in tried:
             continue
         reason = _unstartable(c.resolve_repo, item)
         if reason:
             c.out["skipped"].append({"item": item["id"], "reason": reason})
+            tried.add(item["id"])
+            continue
+        if defer_for_prep and _should_defer_for_prep(c, item, prep_cache):
+            c.out["skipped"].append({"item": item["id"], "reason": "awaiting_prep"})
             tried.add(item["id"])
             continue
         return item
@@ -2548,7 +2712,7 @@ def _new_background(c: _Ctx) -> None:
             if candidates[0]["id"] in tried:
                 c.out["skipped"].append({"item": c.intake_only, "reason": "blocked"})
                 return
-        picked = _pick(c, candidates, busy, tried)
+        picked = _pick(c, candidates, busy, tried, defer_for_prep=not c.intake_only)
         if picked is None:
             if c.intake_only and not any(s.get("item") == candidates[0]["id"] for s in c.out["skipped"]):
                 c.out["skipped"].append({"item": candidates[0]["id"], "reason": "already_running"})
@@ -2630,7 +2794,7 @@ def _new_repro(c: _Ctx) -> None:
             return
         rows = _repro_rows(c.store)
         tried |= {i["id"] for i in candidates if _used_attempts(i, attempts, rows)}
-        picked = _pick(c, candidates, busy, tried)
+        picked = _pick(c, candidates, busy, tried, defer_for_prep=True)
         if picked is None:
             return
         tried.add(picked["id"])
@@ -2803,7 +2967,9 @@ def _clip_str(value: Any, limit: int) -> str | None:
     return s if len(s) <= limit else s[:limit - 1] + "…"
 
 
-def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | None) -> dict | None:
+def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | None, *,
+                        resolve_repo: Callable[[str], Path | None] | None = None,
+                        sr: Path | None = None, out: dict | None = None) -> dict | None:
     """Validate and project agent JSON output onto `intake.PREP_KEYS` + `DIGEST_KEYS`."""
     import intake as intake_mod
 
@@ -2813,9 +2979,33 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
     ptype = raw.get("type")
     if ptype not in intake_mod.PREP_TYPES:
         ptype = item.get("prep_kind") if item.get("prep_kind") in intake_mod.PREP_TYPES else "feature"
-    out: dict[str, Any] = {"type": ptype, "summary": summary, "path": rel_path}
+    out_data: dict[str, Any] = {"type": ptype, "summary": summary, "path": rel_path}
     if raw.get("confidence") in intake_mod.PREP_CONFIDENCE:
-        out["confidence"] = raw["confidence"]
+        out_data["confidence"] = raw["confidence"]
+    raw_repos = raw.get("repos")
+    if isinstance(raw_repos, list):
+        dedup_repos = list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
+        if resolve_repo is not None:
+            kept_repos: list[str] = []
+            dropped_repos: list[str] = []
+            for r in dedup_repos:
+                if resolve_repo(r) is not None:
+                    kept_repos.append(r)
+                else:
+                    dropped_repos.append(r)
+            if dropped_repos:
+                if sr is not None:
+                    _log(sr, "prep_dropped_repos", item=item.get("id"), repos=dropped_repos)
+                if out is not None and isinstance(out.get("warnings"), list):
+                    out["warnings"].append(f"prep dropped unresolvable repo(s): {', '.join(dropped_repos)}")
+            dedup_repos = kept_repos
+        if dedup_repos:
+            out_data["repos"] = dedup_repos
+    raw_branch = raw.get("branch")
+    if isinstance(raw_branch, str):
+        b = raw_branch.strip()
+        if b and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in b) and is_safe_branch_name(b):
+            out_data["branch"] = b
     merged_commits: dict[str, str] = {}
     if isinstance(commits, dict):
         for k, v in commits.items():
@@ -2826,12 +3016,12 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
             if isinstance(k, str) and k and isinstance(v, str) and v and k not in merged_commits:
                 merged_commits[k] = v[:12]
     if merged_commits:
-        out["commits"] = merged_commits
+        out_data["commits"] = merged_commits
     raw_qs = raw.get("questions")
     if isinstance(raw_qs, list):
         qs = [q for q in (_clip_str(x, intake_mod.PREP_QUESTION_CHARS) for x in raw_qs) if q][:intake_mod.PREP_QUESTIONS_MAX]
         if qs:
-            out["questions"] = qs
+            out_data["questions"] = qs
     digest_in = dict(raw.get("digest")) if isinstance(raw.get("digest"), dict) else {}
     if "decision" not in digest_in and raw.get("suggested_decision") is not None:
         digest_in["decision"] = raw.get("suggested_decision")
@@ -2857,8 +3047,8 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
         digest_out.pop("decision", None)
         digest_out.pop("priority", None)
     if digest_out:
-        out["digest"] = digest_out
-    return out
+        out_data["digest"] = digest_out
+    return out_data
 
 
 def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data: dict) -> str:
@@ -2894,7 +3084,8 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
 
 
 def _prep_finished(sr: Path, row: dict, status: str,
-                   intake_prep_record: Callable[[str, dict], Any] | None, out: dict) -> None:
+                   intake_prep_record: Callable[[str, dict], Any] | None, out: dict,
+                   resolve_repo: Callable[[str], Path | None] | None = None) -> None:
     """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`."""
     sa = _sa(row)
     ap = _ap(sa)
@@ -2913,7 +3104,10 @@ def _prep_finished(sr: Path, row: dict, status: str,
         else:
             safe_ref = _safe_prep_ref_dir(item.get("number") or item.get("alias") or item["id"])
             rel_path = f"research/intake/{safe_ref}/prep.md"
-            prep_data = _sanitize_prep_data(raw, item, rel_path, ap.get("commits"))
+            prep_data = _sanitize_prep_data(
+                raw, item, rel_path, ap.get("commits"),
+                resolve_repo=resolve_repo, sr=sr, out=out,
+            )
             if prep_data is None:
                 out["warnings"].append(f"{row['run_id']}: prep for {ref} lacked a valid summary")
             else:
@@ -2928,9 +3122,11 @@ def _prep_finished(sr: Path, row: dict, status: str,
         shutil.rmtree(row["worktree"], ignore_errors=True)
 
 
-def _ignore_result(clone: Path) -> None:
-    """Keep the result file out of `git add` and the unsaved-work count, through the clone's own exclude
-    file. The clone may be an agent's work already, so no link in it is followed."""
+def _exclude_git_paths(clone: Path, rel_paths: Iterable[str]) -> None:
+    """Append relative paths to `<clone>/.git/info/exclude` idempotently, without following symlinks."""
+    cleaned = [f"/{p.lstrip('/')}" for p in rel_paths if isinstance(p, str) and p.strip()]
+    if not cleaned:
+        return
     info = clone / ".git" / "info"
     if info.parent.is_symlink() or not info.parent.is_dir() or info.is_symlink():
         return
@@ -2942,11 +3138,25 @@ def _ignore_result(clone: Path) -> None:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 return
-            line = f"/{run_outcome.RESULT_FILE}".encode()
-            if line not in fh.read(1 << 20).splitlines():
-                fh.write(b"\n" + line + b"\n")
+            existing = fh.read(1 << 20)
+            existing_lines = set(existing.splitlines())
+            to_add: list[bytes] = []
+            for entry in dict.fromkeys(cleaned):
+                bline = entry.encode("utf-8")
+                if bline not in existing_lines:
+                    existing_lines.add(bline)
+                    to_add.append(bline)
+            if to_add:
+                prefix = b"\n" if existing and not existing.endswith(b"\n") else b""
+                fh.write(prefix + b"\n".join(to_add) + b"\n")
     except OSError:
         pass  # the file then only counts as untracked
+
+
+def _ignore_result(clone: Path) -> None:
+    """Keep the result file out of `git add` and the unsaved-work count, through the clone's own exclude
+    file. The clone may be an agent's work already, so no link in it is followed."""
+    _exclude_git_paths(clone, [run_outcome.RESULT_FILE])
 
 
 def _ignore_own_result(sr: Path, row: dict) -> None:
@@ -2995,7 +3205,9 @@ def _needs_text(needs: Any) -> str:
     return "; ".join(t.strip() for t in texts if isinstance(t, str) and t.strip())
 
 
-def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
+def _repro_outcome(row: dict, status: str, result: dict | None, *,
+                   resolve_repo: Callable[[str], Path | None] | None = None,
+                   sr: Path | None = None, tick_out: dict | None = None) -> dict:
     """How a repro run ended: `outcome`, `run_id`, `commit` and what the run wrote about it.
 
     Only a run that finished, was refused nothing, and says itself that the bug did
@@ -3009,6 +3221,32 @@ def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
         return {**out, "outcome": "failed", "code": row.get("error_code") or status,
                 **({"evidence": error} if error else {})}
     result = result or {}
+    raw_repos = result.get("repos")
+    if isinstance(raw_repos, list):
+        dedup_repos = list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
+        if resolve_repo is not None:
+            kept_repos: list[str] = []
+            dropped_repos: list[str] = []
+            for r in dedup_repos:
+                if resolve_repo(r) is not None:
+                    kept_repos.append(r)
+                else:
+                    dropped_repos.append(r)
+            if dropped_repos:
+                if sr is not None:
+                    _log(sr, "repro_dropped_repos", run_id=row["run_id"], repos=dropped_repos)
+                if tick_out is not None and isinstance(tick_out.get("warnings"), list):
+                    tick_out["warnings"].append(
+                        f"{row['run_id']}: repro dropped unresolvable repo(s): {', '.join(dropped_repos)}"
+                    )
+            dedup_repos = kept_repos
+        if dedup_repos:
+            out["repos"] = dedup_repos
+    raw_branch = result.get("branch")
+    if isinstance(raw_branch, str):
+        b = raw_branch.strip()
+        if b and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in b) and is_safe_branch_name(b):
+            out["branch"] = b
     result = {**result, "needs": _needs_text(result.get("needs"))}
     for key, limit in (("evidence", MAX_EVIDENCE), ("environment", MAX_RESULT_NOTE), ("needs", MAX_RESULT_NOTE)):
         if isinstance(result.get(key), str) and result[key].strip():
@@ -3029,7 +3267,8 @@ def _repro_outcome(row: dict, status: str, result: dict | None) -> dict:
 
 
 def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status: str,
-                    intake_repro: Callable[[str, dict], Any] | None, out: dict) -> list[str]:
+                    intake_repro: Callable[[str, dict], Any] | None, out: dict,
+                    resolve_repo: Callable[[str], Path | None] | None = None) -> list[str]:
     """Record how a repro run ended on its intake item: a reproduction lets the rule or the owner decide,
     `not_reproduced` declines the item, and anything else goes to the owner with the item's question. Only
     an item whose question does not go to the owner, or a result that could not be recorded, opens a
@@ -3037,7 +3276,10 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
     ap = _ap(_sa(row))
     item = ap["repro"]
     ref = item.get("alias") or item["id"]
-    result = _repro_outcome(row, status, _repro_result(sr, row) if status == "ready" else None)
+    result = _repro_outcome(
+        row, status, _repro_result(sr, row) if status == "ready" else None,
+        resolve_repo=resolve_repo, sr=sr, tick_out=out,
+    )
     ap["repro_outcome"] = result  # kept on the run, so `_settle_repro` can record it after a failure
     reason = None
     if intake_repro is None:
@@ -3186,7 +3428,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               accept: Callable[[str, str, str, str], dict | None] | None = None,
               sched_cfg: dict | None = None, now: dt.datetime | None = None,
               on_completed: Callable[[str, str, dict], Any] | None = None,
-              intake_prep_record: Callable[[str, dict], Any] | None = None) -> None:
+              intake_prep_record: Callable[[str, dict], Any] | None = None,
+              resolve_repo: Callable[[str], Path | None] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -3205,7 +3448,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("repro_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                opened += _repro_finished(sr, store, items, row, status, intake_repro, out)
+                opened += _repro_finished(sr, store, items, row, status, intake_repro, out, resolve_repo)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["repro_done"] = status, True, True
                 store.set_fields(row["run_id"], start_args=sa)
@@ -3214,7 +3457,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("prep_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                _prep_finished(sr, row, status, intake_prep_record, out)
+                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
                 if not store.transition(row["run_id"], [status], "done", start_args=sa):
@@ -3789,7 +4032,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)

@@ -2351,6 +2351,240 @@ class MultiAndZeroRepoTests(Base):
         self.assertEqual(ap["repo"], str(repo))
         self.assertNotIn("repos", ap)
 
+    def test_workspace_projects_mcp_configs_trust_and_git_exclude_single_and_multi_repo(self):
+        """Workspace prep projects .agents/mcp_config.json, .mcp.json, .codex/config.toml, trusts clones,
+        keeps git status clean via .git/info/exclude, and does not write restored-clones.json."""
+        import tomllib
+
+        # User/person layer override for `gitlab`
+        user_conn = self.home / ".loome" / "user" / "connectors.json"
+        user_conn.parent.mkdir(parents=True, exist_ok=True)
+        user_conn.write_text(json.dumps({
+            "servers": {
+                "gitlab": {"command": "npx", "args": ["-y", "user-gitlab-mcp"],
+                           "env": {"GITLAB_TOKEN": {"secret": "GITLAB_TOKEN"}}},
+            },
+        }), encoding="utf-8")
+        (self.home / ".loome" / "local").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome" / "local" / "environment.json").write_text(json.dumps({"env": "local"}), encoding="utf-8")
+
+        repo_a = self.make_repo("proj-a")
+        (repo_a / ".loome" / "config").mkdir(parents=True)
+        (repo_a / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {
+                "gitlab": {"command": "npx", "args": ["-y", "proj-gitlab"], "env": {}},
+                "tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {"MODE": {"value": "ro"}}},
+            },
+        }), encoding="utf-8")
+        git("add", ".", cwd=repo_a)
+        git("commit", "-q", "-m", "add connectors", cwd=repo_a)
+
+        repo_b = self.make_repo("proj-b")
+        (repo_b / ".loome" / "config").mkdir(parents=True)
+        (repo_b / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {
+                "figma": {"command": "npx", "args": ["-y", "figma-mcp"], "env": {}},
+            },
+        }), encoding="utf-8")
+        git("add", ".", cwd=repo_b)
+        git("commit", "-q", "-m", "add figma", cwd=repo_b)
+
+        # 1. Single-repo workspace
+        self.config(enabled=True, slots={"background": 4})
+        items_single = [{"id": "s1", "alias": "IN-S1", "title": "single", "kind": "feature",
+                         "summary": "s", "repos": ["proj-a"]}]
+        self.tick(
+            intake_ready=lambda: items_single if not self.started_items else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
+        )
+        row_s = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "s1")
+        clone_s = Path(row_s["worktree"])
+        mcp_s = json.loads((clone_s / ".mcp.json").read_text(encoding="utf-8"))
+        # Person connector `gitlab` overrides project `gitlab`; `tapd` comes from project.
+        self.assertEqual(set(mcp_s["mcpServers"]), {"gitlab", "tapd"})
+        self.assertIn("user-gitlab-mcp", mcp_s["mcpServers"]["gitlab"]["args"])
+        agy_s = json.loads((clone_s / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_s["mcpServers"]), {"gitlab", "tapd"})
+        codex_s = tomllib.loads((clone_s / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(set(codex_s["mcp_servers"]), {"gitlab", "tapd"})
+
+        # Git status in single clone MUST be 100% clean!
+        st_s = subprocess.run(["git", "-C", str(clone_s), "status", "--porcelain"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(st_s, "")
+
+        # Trust was written at machine layer for Claude, Codex, Antigravity; restored-clones.json untouched.
+        claude_cfg = json.loads((self.home / ".claude.json").read_text(encoding="utf-8"))
+        self.assertTrue(claude_cfg["projects"][str(clone_s)]["hasTrustDialogAccepted"])
+        self.assertEqual(sorted(claude_cfg["projects"][str(clone_s)]["enabledMcpjsonServers"]), ["gitlab", "tapd"])
+        codex_home = Path(os.environ.get("CODEX_HOME") or (self.home / ".codex"))
+        codex_cfg = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(codex_cfg["projects"][str(clone_s)]["trust_level"], "trusted")
+        agy_cfg = json.loads((self.home / ".gemini" / "antigravity-cli" / "settings.json").read_text(encoding="utf-8"))
+        self.assertIn(str(clone_s), agy_cfg["trustedWorkspaces"])
+        self.assertFalse((self.home / ".loome" / "local" / "restored-clones.json").exists())
+
+        # 2. Multi-repo workspace: wrapper dir AND each cloned sub-repo get MCPs & trust; clones stay clean.
+        items_multi = [{"id": "m1", "alias": "IN-M1", "title": "multi", "kind": "feature",
+                        "summary": "m", "repos": ["proj-a", "proj-b"]}]
+        self.tick(
+            intake_ready=lambda: items_multi if not any(i == "m1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: {"proj-a": repo_a, "proj-b": repo_b}.get(n),
+        )
+        row_m = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "m1")
+        wrap_m = Path(row_m["worktree"])
+        mcp_wrap = json.loads((wrap_m / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(mcp_wrap["mcpServers"]), {"gitlab", "tapd", "figma"})
+        self.assertTrue((wrap_m / ".agents" / "mcp_config.json").is_file())
+        self.assertTrue((wrap_m / ".codex" / "config.toml").is_file())
+        self.assertFalse((wrap_m / ".git").exists())
+
+        claude_cfg = json.loads((self.home / ".claude.json").read_text(encoding="utf-8"))
+        self.assertTrue(claude_cfg["projects"][str(wrap_m)]["hasTrustDialogAccepted"])
+        for sub_name in ("proj-a", "proj-b"):
+            sub_dir = wrap_m / sub_name
+            st_sub = subprocess.run(["git", "-C", str(sub_dir), "status", "--porcelain"],
+                                    check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(st_sub, "")
+            self.assertTrue(claude_cfg["projects"][str(sub_dir)]["hasTrustDialogAccepted"])
+        self.assertFalse((self.home / ".loome" / "local" / "restored-clones.json").exists())
+
+    def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
+        """Optional repos (filtered via resolve_repo) and branch in .loome-repro.json flow to intake_repro."""
+        repo = self.make_repo("real-app")
+        recorded: list[tuple[str, dict]] = []
+        self.config(enabled=True, slots={"background": 4})
+
+        # Reproduced case with resolvable + unresolvable repo and valid branch
+        p1 = self.sr / "autopilot" / "worktrees" / "repro-rr1"
+        p1.mkdir(parents=True)
+        git("init", "-q", "-b", "autopilot/repro-rr1", cwd=p1)
+        (p1 / autopilot.REPRO_RESULT).write_text(json.dumps({
+            "outcome": "reproduced",
+            "evidence": "failing test",
+            "repos": ["real-app", "ghost-repo"],
+            "branch": "feature/v2",
+        }), encoding="utf-8")
+        self.store().create_run(
+            "rr1", kind="background", status="ready", intake_ref="b-r1",
+            worktree=str(p1), branch="autopilot/repro-rr1",
+            start_args={"autopilot": {"repro": {"id": "b-r1", "alias": "IN-R1", "title": "bug1", "basis": "x1"}}},
+        )
+
+        # Blocked case with discovered repo and branch
+        p2 = self.sr / "autopilot" / "worktrees" / "repro-rr2"
+        p2.mkdir(parents=True)
+        git("init", "-q", "-b", "autopilot/repro-rr2", cwd=p2)
+        (p2 / autopilot.REPRO_RESULT).write_text(json.dumps({
+            "outcome": "blocked",
+            "needs": [{"kind": "access", "question": "need staging token"}],
+            "evidence": "401",
+            "repos": ["real-app"],
+            "branch": "fix/auth",
+        }), encoding="utf-8")
+        self.store().create_run(
+            "rr2", kind="background", status="ready", intake_ref="b-r2",
+            worktree=str(p2), branch="autopilot/repro-rr2",
+            start_args={"autopilot": {"repro": {"id": "b-r2", "alias": "IN-R2", "title": "bug2", "basis": "x2"}}},
+        )
+
+        out = self.tick(
+            intake_repro=lambda iid, res: recorded.append((iid, res)) or {"recorded": True, "status": "new", "asks_owner": True},
+            resolve_repo=lambda n: repo if n == "real-app" else None,
+        )
+        self.assertTrue(any("ghost-repo" in w for w in out["warnings"]))
+        by_id = dict(recorded)
+        self.assertEqual(by_id["b-r1"]["outcome"], "reproduced")
+        self.assertEqual(by_id["b-r1"]["repos"], ["real-app"])
+        self.assertEqual(by_id["b-r1"]["branch"], "feature/v2")
+        self.assertEqual(by_id["b-r2"]["outcome"], "blocked")
+        self.assertEqual(by_id["b-r2"]["repos"], ["real-app"])
+        self.assertEqual(by_id["b-r2"]["branch"], "fix/auth")
+
+    def test_zero_repo_unprepped_items_defer_for_prep_then_proceed(self):
+        """0-repo unprepped items defer to `_new_prep` first, then run repro/implement once prepped."""
+        self.config(enabled=True, slots={"background": 4}, prep_max_concurrent=2)
+        repo = self.make_repo("app")
+        ready_items = [
+            {"id": "f0", "alias": "IN-F0", "title": "0-repo feat", "kind": "feature",
+             "summary": "s", "repos": [], "prep_state": "none"},
+            {"id": "f1", "alias": "IN-F1", "title": "1-repo feat", "kind": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "none"},
+        ]
+        repro_items = [
+            {"id": "b0", "alias": "IN-B0", "title": "0-repo bug", "kind": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bb0"},
+        ]
+        prep_items = [
+            {"id": "f0", "alias": "IN-F0", "title": "0-repo feat", "kind": "feature",
+             "summary": "s", "repos": [], "status": "accepted", "prep_kind": "feature", "basis": "bf0"},
+            {"id": "b0", "alias": "IN-B0", "title": "0-repo bug", "kind": "bug",
+             "summary": "s", "repos": [], "status": "new", "prep_kind": "bug", "basis": "bb0"},
+        ]
+
+        # Tick 1: f1 (has repo) takes implement; f0 and b0 (0-repo, unprepped) defer and launch prep!
+        out1 = self.tick(
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: repro_items,
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        rows = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(rows["f1"]["task_type"], "implement")
+        self.assertEqual(rows["f0"]["task_type"], "research")
+        self.assertEqual(rows["b0"]["task_type"], "research")
+        self.assertIn({"item": "f0", "reason": "awaiting_prep"}, out1["skipped"])
+        self.assertIn({"item": "b0", "reason": "awaiting_prep"}, out1["skipped"])
+
+        # Complete prep runs -> prep_state becomes "fresh" (even with repos still [] for f0!)
+        for iid in ("f0", "b0"):
+            r = rows[iid]
+            sa = dict(r["start_args"])
+            sa["last_result"] = {"text": json.dumps({"type": "feature", "summary": "still no repo"})}
+            self.store().set_fields(r["run_id"], start_args=sa)
+            self.store().transition(r["run_id"], ["running"], "ready")
+        ready_items[0]["prep_state"] = "fresh"
+        repro_items[0]["prep_state"] = "fresh"
+        ready_items[:] = [ready_items[0]]  # f1 already running
+        prep_items.clear()
+
+        # Tick 2: prep settles, and now f0 starts implement & b0 starts repro (even with repos == []).
+        self.tick(
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: repro_items,
+            intake_prep_pending=lambda: prep_items,
+            intake_prep_record=lambda iid, data: {"recorded": True},
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        bg = self.store().list_runs(kind="background")
+        f0_runs = [r for r in bg if r["intake_ref"] == "f0" and r["task_type"] == "implement"]
+        b0_runs = [r for r in bg if r["intake_ref"] == "b0" and r["task_type"] == "repro"]
+        self.assertEqual(len(f0_runs), 1)
+        self.assertEqual(len(b0_runs), 1)
+
+        # Edge case: if prep already attempted this basis (e.g. prep crashed/malformed) and prep_state is still "none",
+        # _new_background / _new_repro MUST NOT deadlock.
+        ready_fail = [{"id": "f-fail", "alias": "IN-FF", "title": "failed prep", "kind": "feature",
+                       "summary": "s", "repos": [], "prep_state": "none"}]
+        prep_fail = [{"id": "f-fail", "alias": "IN-FF", "title": "failed prep", "kind": "feature",
+                      "summary": "s", "repos": [], "status": "accepted", "prep_kind": "feature", "basis": "bff"}]
+        attempts = json.loads((self.sr / "autopilot" / "prep-attempts.json").read_text(encoding="utf-8"))
+        attempts["f-fail"] = {"basis": "bff", "run_id": "run-old-prep", "at": "2026-12-02T12:00:00Z"}
+        (self.sr / "autopilot" / "prep-attempts.json").write_text(json.dumps(attempts), encoding="utf-8")
+        self.tick(
+            intake_ready=lambda: ready_fail,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_prep_pending=lambda: prep_fail,
+            project_root=self.tmp / "non-git-root",
+        )
+        self.assertTrue(any(r["intake_ref"] == "f-fail" and r["task_type"] == "implement"
+                            for r in self.store().list_runs(kind="background")))
+
 
 if __name__ == "__main__":
     unittest.main()

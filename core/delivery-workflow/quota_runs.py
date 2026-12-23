@@ -395,6 +395,31 @@ def _dev_sandbox_enabled(state_root: Path) -> bool:
     return bool(cfg.get("sandbox", False))
 
 
+def _read_mcp_servers(path: Path) -> dict[str, dict[str, Any]]:
+    """Read a JSON file's top-level `mcpServers` dict safely; return {} when absent or invalid."""
+    if path.is_symlink() or not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return {}
+    servers = data.get("mcpServers") if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        return {}
+    return {k: v for k, v in servers.items() if isinstance(k, str) and isinstance(v, dict)}
+
+
+def _resolve_mcp_config(cwd: Path | str) -> dict[str, Any] | None:
+    """Merge user `~/.claude.json` `mcpServers` with project `<cwd>/.mcp.json` `mcpServers`."""
+    claude_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(claude_dir).expanduser().resolve() if claude_dir else Path.home().resolve()
+    merged = {
+        **_read_mcp_servers(base / ".claude.json"),
+        **_read_mcp_servers(Path(cwd) / ".mcp.json"),
+    }
+    return {"mcpServers": merged} if merged else None
+
+
 def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequest:
     dev = bool(args.get("dev_run"))  # background development run (new runs persist sandbox per D-02a97955)
     write = True if dev else args.get("write_access")
@@ -406,9 +431,15 @@ def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequ
         # Pre-upgrade `dev_run=True` rows without a `"sandbox"` key (and non-dev `write_access=True`
         # callers without `"sandbox"`) stay sandboxed so in-flight sessions never silently downgrade.
         sandbox = True
+    if args.get("mcp_config") is not None:
+        mcp_config = args["mcp_config"]
+    elif write is True:
+        mcp_config = _resolve_mcp_config(args["cwd"])
+    else:
+        mcp_config = None
     return RunnerRequest(
         prompt=prompt, cwd=Path(args["cwd"]), model=args.get("model") or "",
-        tools=tuple(args.get("tools") or ()), sandbox=sandbox,
+        tools=tuple(args.get("tools") or ()), mcp_config=mcp_config, sandbox=sandbox,
         timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
         write_access=write,
         session_id=None if resume_id else args.get("session_id"), resume_session_id=resume_id)

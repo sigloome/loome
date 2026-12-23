@@ -807,6 +807,78 @@ class IntakeTests(DeliveryTestCase):
         out = self.ok("intake", "start", plain["alias"], "--key", "no-prep", "--by", "alice")
         self.assertEqual((out["prep_state"], out["prep_path"]), ("none", None))
 
+    def test_prep_record_and_repro_result_backfill_empty_repos_and_branch(self):
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import intake as intake_mod
+        from data import Data
+
+        # 1. prep_record validates repos/branch and backfills only when empty (preserving existing values).
+        item_empty = self.add("bf1", "missing repo and branch", "chat", "--requester", "alice")
+        for bad in ({"repos": "not-a-list"}, {"repos": [""]}, {"branch": ""}, {"branch": "bad branch"}):
+            p = self.tmp / "bad-prep-rf.json"
+            write_json(p, {"type": "feature", "summary": "ok", **bad})
+            self.fails("intake", "prep-record", item_empty["alias"], "--data", f"@{p}", "--by", "agent", error="usage")
+
+        out = self.prep(item_empty["alias"], {
+            "type": "feature", "summary": "found repo",
+            "repos": ["web", "api", "web"], "branch": "feature/demo-shop",
+        })
+        self.assertEqual(out["prep_state"], "fresh")
+        shown = self.ok("intake", "show", item_empty["alias"])
+        self.assertEqual(shown["repos"], ["web", "api"])
+        self.assertEqual(shown["branch"], "feature/demo-shop")
+        self.assertEqual(shown["prep_state"], "fresh")
+        self.assertEqual(shown["history"][-1]["repos"], ["web", "api"])
+        self.assertEqual(shown["history"][-1]["branch"], "feature/demo-shop")
+
+        # Existing non-empty repos and branch are never overwritten by prep_record.
+        item_set = self.add("bf2", "has repo", "chat", "--requester", "alice", "--repo", "existing-repo")
+        q = intake_mod.Intake(Data(self.tmp / "data.db"), project="demo", rules=None)
+        q.mutate(item_set["id"], lambda it: it.__setitem__("branch", "fix/keep-me") or {})
+        self.prep(item_set["alias"], {
+            "type": "feature", "summary": "new guess",
+            "repos": ["other-repo"], "branch": "feature/overwrite-attempt",
+        })
+        shown2 = self.ok("intake", "show", item_set["alias"])
+        self.assertEqual(shown2["repos"], ["existing-repo"])
+        self.assertEqual(shown2["branch"], "fix/keep-me")
+
+        # 2. repro_result backfills empty repos/branch on both `reproduced` and `blocked` outcomes.
+        bug_repro = self.add("bf3", "bug reproduced", "chat", "--requester", "alice", "--kind", "bug")
+        q.repro_result(
+            bug_repro["id"],
+            {"outcome": "reproduced", "run_id": "run-bf3", "evidence": "pytest failed"},
+            by="autopilot", repos=["backend", "backend"], branch="fix/login",
+        )
+        shown3 = self.ok("intake", "show", bug_repro["alias"])
+        self.assertEqual(shown3["repos"], ["backend"])
+        self.assertEqual(shown3["branch"], "fix/login")
+        self.assertIn("repro", shown3)
+
+        bug_blocked = self.add("bf4", "bug blocked", "chat", "--requester", "alice", "--kind", "bug")
+        q.repro_result(
+            bug_blocked["id"],
+            {"outcome": "blocked", "run_id": "run-bf4", "needs": "db access",
+             "repos": ["billing"], "branch": "feature/v2"},
+            by="autopilot",
+        )
+        shown4 = self.ok("intake", "show", bug_blocked["alias"])
+        self.assertEqual(shown4["repos"], ["billing"])
+        self.assertEqual(shown4["branch"], "feature/v2")
+        self.assertEqual(shown4["repro_attempt"]["outcome"], "blocked")
+
+        # Existing non-empty repos/branch are never overwritten by repro_result.
+        bug_keep = self.add("bf5", "bug preset", "chat", "--requester", "alice", "--kind", "bug", "--repo", "core")
+        q.repro_result(
+            bug_keep["id"],
+            {"outcome": "blocked", "run_id": "run-bf5", "needs": "vpn"},
+            by="autopilot", repos=["wrong"], branch="feat/new",
+        )
+        shown5 = self.ok("intake", "show", bug_keep["alias"])
+        self.assertEqual(shown5["repos"], ["core"])
+        self.assertEqual(shown5["branch"], "feat/new")
+
     def test_readiness_depends_on_triggers_and_next(self):
         self.assertIsNone(self.ok("intake", "next"))
         self.data_cli("init")

@@ -2631,6 +2631,7 @@ def autopilot_hooks(a) -> dict:
             req_branches = _linked_requirement_branches(rec, repos or None)
             out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"), "kind": b.get("kind"),
                         "summary": item.get("summary"), "repos": repos,
+                        "prep_state": intake.prep_state(item),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "answers": intake.owner_answers(item)})
@@ -2665,6 +2666,7 @@ def autopilot_hooks(a) -> dict:
             req_branches = _linked_requirement_branches(rec, repos or None)
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "kind": "bug", "summary": item.get("summary"), "repos": repos,
+                        "prep_state": intake.prep_state(item),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "released": list(item.get("repro_released") or []), "basis": intake.repro_basis(item),
@@ -2732,7 +2734,10 @@ def autopilot_hooks(a) -> dict:
     def record_repro(item_id: str, result: dict):
         """Store a repro run's result. No callback fires: an automatic decline tells no reporter."""
         with _deadline(60, "intake repro"):
-            res = project()["q"].repro_result(item_id, result, by="autopilot")
+            res = project()["q"].repro_result(
+                item_id, result, by="autopilot",
+                repos=result.get("repos"), branch=result.get("branch"),
+            )
         if res.get("recorded"):
             try:
                 with _deadline(60, "intake sync"):

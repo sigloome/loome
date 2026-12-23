@@ -77,7 +77,7 @@ class PrepAndBranchBase(DeliveryTestCase):
         self.sr = self.tmp / "state"
         self.sr.mkdir()
         self.env.update(LOOME_STATE_ROOT=str(self.sr))
-        self._env_patch = mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(self.sr)})
+        self._env_patch = mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(self.sr), "HOME": str(self.home)})
         self._env_patch.start()
         self.addCleanup(self._env_patch.stop)
         self.set_ap_config(enabled=True)
@@ -751,6 +751,84 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         prep_run = runs[prep_item["id"]]
         self.assertEqual(prep_run["start_args"]["autopilot"]["commits"]["DemoWebApp"], new_feature_sha[:12])
         self.assertEqual(prep_run["start_args"]["autopilot"]["prep"].get("branch"), "feature/demo-shop")
+
+    def test_sanitize_prep_data_and_prep_finished_backfill_repos_and_branch(self):
+        self.set_ap_config(enabled=True, slots={"background": 2})
+        repo, _origin, _m, _f = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        resolve = lambda n: repo if n == "DemoWebApp" else None  # noqa: E731
+
+        # _sanitize_prep_data drops unresolvable repos (warning) and invalid branch strings.
+        warn_out = {"warnings": []}
+        sanitized = autopilot._sanitize_prep_data(
+            {
+                "type": "bug",
+                "summary": "Found repo and branch",
+                "repos": ["DemoWebApp", "HallucinatedRepo", "DemoWebApp"],
+                "branch": "feature/demo-shop",
+            },
+            {"id": "x1", "kind": "bug", "status": "new", "prep_kind": "bug"},
+            "research/intake/x1/prep.md",
+            None,
+            resolve_repo=resolve,
+            sr=self.sr,
+            out=warn_out,
+        )
+        self.assertEqual(sanitized["repos"], ["DemoWebApp"])
+        self.assertEqual(sanitized["branch"], "feature/demo-shop")
+        self.assertTrue(any("HallucinatedRepo" in w for w in warn_out["warnings"]))
+
+        bad_branch = autopilot._sanitize_prep_data(
+            {"type": "feature", "summary": "ok", "branch": "bad branch\nname"},
+            {"id": "x2", "kind": "feature", "status": "new", "prep_kind": "feature"},
+            "research/intake/x2/prep.md",
+            None,
+        )
+        self.assertNotIn("branch", bad_branch)
+
+        # End-to-end: 0-repo item gets prepped, discovers repos + branch, stays prep_state == "fresh".
+        item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "discover-1",
+            "--title", "Unknown repo bug", "--requester", "bob", "--kind", "bug",
+        )
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=resolve,
+            project_root=hooks["project_root"],
+        )
+        row = self.store().list_runs(kind="background")[0]
+        payload = {
+            "type": "bug",
+            "summary": "Located in DemoWebApp feature/demo-shop.",
+            "repos": ["DemoWebApp", "FakeRepo"],
+            "branch": "feature/demo-shop",
+        }
+        sa = dict(row["start_args"])
+        sa["last_result"] = {"text": f"```json\n{json.dumps(payload)}\n```"}
+        self.store().set_fields(row["run_id"], start_args=sa)
+        self.store().transition(row["run_id"], ["running"], "ready")
+
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=resolve,
+        )
+        self.assertEqual(len(out["prepped"]), 1)
+        self.assertTrue(any("FakeRepo" in w for w in out["warnings"]))
+        shown = self.ok("intake", "show", item["alias"])
+        self.assertEqual(shown["repos"], ["DemoWebApp"])
+        self.assertEqual(shown["branch"], "feature/demo-shop")
+        self.assertEqual(shown["prep_state"], "fresh")
+        self.assertEqual(hooks["intake_prep_pending"](), [])
 
 
 if __name__ == "__main__":

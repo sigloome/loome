@@ -71,7 +71,7 @@ PREP_SUMMARY_MAX = 300
 # Open questions for the owner: shown in the HITL item and answered with `hitl answer --text`.
 PREP_QUESTIONS_MAX = 5
 PREP_QUESTION_CHARS = 200
-PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "questions")
+PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "questions", "repos", "branch")
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
@@ -2260,7 +2260,8 @@ class Intake:
                                            for r in item.get("reports") or []]
         return list(dict.fromkeys(n for n in names if n and n != owner))
 
-    def repro_result(self, ref: str, result: dict, *, by: str) -> dict:
+    def repro_result(self, ref: str, result: dict, *, by: str,
+                     repos: list[str] | None = None, branch: str | None = None) -> dict:
         """Record how the autopilot's repro run ended (`outcome`, `run_id` and what it left).
 
         `reproduced` records the reproduction like `repro`. `not_reproduced` declines the item with the
@@ -2280,16 +2281,38 @@ class Intake:
                 return {**out, "status": item["status"], "recorded": False, "asks_owner": True, "_unchanged": True}
             unchanged = result.get("basis") == repro_basis(item) and item["status"] in ("new", "needs_info")
             ts = now()
+            raw_repos = repos if repos is not None else result.get("repos")
+            clean_repos = (
+                list(dict.fromkeys(r.strip() for r in raw_repos if isinstance(r, str) and r.strip()))
+                if isinstance(raw_repos, list) else []
+            )
+            raw_branch = branch if branch is not None else result.get("branch")
+            clean_branch = (
+                raw_branch.strip()
+                if isinstance(raw_branch, str) and raw_branch.strip()
+                and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw_branch.strip())
+                else None
+            )
+            backfilled: dict[str, object] = {}
+            if clean_repos and not item.get("repos"):
+                item["repos"] = clean_repos
+                backfilled["repos"] = clean_repos
+            if clean_branch and not item.get("branch"):
+                item["branch"] = clean_branch
+                backfilled["branch"] = clean_branch
             attempt = {k: v for k, v in result.items() if v and k != "basis"}
             attempt.update(at=ts, by=by)
             if outcome == "reproduced":
                 attempt.pop("outcome")
                 self._reproduced(item, attempt)
+                if backfilled:
+                    item["history"].append({"at": ts, "by": by, "event": "repro_backfilled",
+                                            "run_id": result["run_id"], **backfilled})
                 return {**out, "status": item["status"], "recorded": True}
             item["repro_attempt"] = attempt
             item["updated_at"] = ts
             item["history"].append({"at": ts, "by": by, "event": "repro_attempted", "outcome": outcome,
-                                    "run_id": result["run_id"]})
+                                    "run_id": result["run_id"], **backfilled})
             if outcome == "not_reproduced" and unchanged:
                 others = self.other_reporters(item)
                 if others:
@@ -2548,6 +2571,21 @@ class Intake:
                 raise IntakeError(f"prep question(s) {long_q} exceed {PREP_QUESTION_CHARS} characters", "usage")
             if not questions:
                 data.pop("questions")
+        repos = data.get("repos")
+        if repos is not None:
+            if not (isinstance(repos, list) and all(isinstance(x, str) and x.strip() for x in repos)):
+                raise IntakeError("prep repos must be a list of non-empty strings", "usage")
+            cleaned_repos = list(dict.fromkeys(x.strip() for x in repos))
+            if cleaned_repos:
+                data["repos"] = cleaned_repos
+            else:
+                data.pop("repos")
+        branch = data.get("branch")
+        if branch is not None:
+            if not isinstance(branch, str) or not branch.strip() or any(
+                    ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in branch.strip()):
+                raise IntakeError("prep branch must be a non-empty string without whitespace", "usage")
+            data["branch"] = branch.strip()
         digest = data.get("digest")
         if digest is not None:
             if not isinstance(digest, dict):
@@ -2610,10 +2648,23 @@ class Intake:
                 raise IntakeError("an accepted item is already decided: digest decision and priority must be empty",
                                   "usage")
             ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            hist_entry: dict[str, object] = {"at": ts, "by": by, "event": "prep_recorded"}
+            backfilled = False
+            if data.get("repos") and not item.get("repos"):
+                dedup_repos = list(dict.fromkeys(data["repos"]))
+                item["repos"] = dedup_repos
+                hist_entry["repos"] = dedup_repos
+                backfilled = True
+            if data.get("branch") and not item.get("branch"):
+                item["branch"] = data["branch"]
+                hist_entry["branch"] = data["branch"]
+                backfilled = True
+            if backfilled:
+                item["updated_at"] = ts
             prep = {k: v for k, v in data.items() if v is not None}
             prep.update(at=ts, by=by, host=socket.gethostname(), basis=fingerprint(item))
             item["prep"] = prep
-            item["history"].append({"at": ts, "by": by, "event": "prep_recorded"})
+            item["history"].append(hist_entry)
             return {**ident(item), "status": item["status"], "prep_state": "fresh", "prep": prep}
 
         return self.mutate(a.id, fn)
