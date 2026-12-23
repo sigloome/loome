@@ -268,7 +268,7 @@ def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
     if not isinstance(raw_path, str) or not raw_path.strip():
         raise IntakeError(f"trusted_requesters_file in {rules_path} must be a non-empty string")
     wl_path = _resolve_trusted_requesters_path(raw_path, rules_path.parent)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     try:
         fd = os.open(wl_path, flags)
     except OSError as exc:

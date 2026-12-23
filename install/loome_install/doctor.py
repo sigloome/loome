@@ -488,7 +488,7 @@ def _validate_trusted_requesters(ir_data: dict, ir_path: Path) -> list[str]:
             if sym_err:
                 errors.append(sym_err)
             return errors
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(trf_path, flags)
         except OSError as exc:
