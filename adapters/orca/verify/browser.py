@@ -8,39 +8,19 @@ building or duplicating a browser engine in `core/`.
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+if (_REPO_ROOT / "adapters" / "orca" / "cli.py").is_file() and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from adapters.orca.cli import SELECTOR_PREFIXES, is_available, resolve_orca_bin  # noqa: E402
+
 DEFAULT_TIMEOUT = 30
-SELECTOR_PREFIXES = ("identity:", "id:", "folder:", "name:", "branch:", "issue:", "path:")
 SPECIAL_SELECTORS = ("active", "current", "all")
-
-
-def resolve_orca_bin(orca_bin: str | Path | None = None) -> str | None:
-    """Resolve the Orca CLI binary path from explicit override, $ORCA_BIN, or PATH."""
-    if orca_bin is not None:
-        raw = str(orca_bin).strip()
-        if not raw:
-            return None
-        path = Path(raw)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        return shutil.which(raw)
-    env_bin = os.environ.get("ORCA_BIN", "").strip()
-    if env_bin:
-        path = Path(env_bin)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        return shutil.which(env_bin)
-    return shutil.which("orca")
-
-
-def is_available(orca_bin: str | Path | None = None) -> bool:
-    """True when an executable Orca CLI binary is reachable."""
-    return resolve_orca_bin(orca_bin) is not None
 
 
 def _selector(worktree: str | Path | None) -> str | None:

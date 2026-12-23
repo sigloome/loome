@@ -418,17 +418,24 @@ def _build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="orca-orchestration-seam")
     p.add_argument("--orca-bin", help="Override Orca CLI binary path")
     p.add_argument("--environment", default="local", help="Orca environment selector (default: local)")
-    p.add_argument("--from", dest="from_handle", help="Coordinator sender terminal/session handle")
+    p.add_argument("--from", dest="from_handle", default=None, help="Coordinator sender terminal/session handle")
+    from_parent = argparse.ArgumentParser(add_help=False)
+    from_parent.add_argument(
+        "--from",
+        dest="from_handle",
+        default=argparse.SUPPRESS,
+        help="Coordinator sender terminal/session handle",
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    pf = sub.add_parser("preflight")
+    pf = sub.add_parser("preflight", parents=[from_parent])
     pf.add_argument("--agent")
 
-    ec = sub.add_parser("ensure-coordinator")
+    ec = sub.add_parser("ensure-coordinator", parents=[from_parent])
     ec.add_argument("--worktree")
     ec.add_argument("--title", default="loome-coordinator")
 
-    dp = sub.add_parser("dispatch")
+    dp = sub.add_parser("dispatch", parents=[from_parent])
     dp.add_argument("--item-ref", required=True)
     dp.add_argument("--objective", required=True)
     dp.add_argument("--repo", required=True)
@@ -453,20 +460,20 @@ def _build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--no-cleanup-on-start-failure", action="store_true")
     dp.add_argument("--read-only", action="store_true", help="Sets write_access=False (refused safely)")
 
-    cl = sub.add_parser("collect")
+    cl = sub.add_parser("collect", parents=[from_parent])
     cl.add_argument("--dispatch-id", required=True)
     cl.add_argument("--worktree-path")
     cl.add_argument("--base-ref", default=None)
     cl.add_argument("--read-limit", type=int, default=80)
 
-    rw = sub.add_parser("rework")
+    rw = sub.add_parser("rework", parents=[from_parent])
     rw.add_argument("--dispatch-id", required=True)
     rw.add_argument("--feedback", required=True)
     rw.add_argument("--subject", default="Rework requested")
     rw.add_argument("--interrupt", action="store_true")
 
     for act in ("stop", "abandon", "release"):
-        sp = sub.add_parser(act)
+        sp = sub.add_parser(act, parents=[from_parent])
         sp.add_argument("--dispatch-id", required=True)
 
     return p

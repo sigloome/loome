@@ -53,7 +53,7 @@ from pathlib import Path
 
 log = Path({str(log)!r})
 args = sys.argv[1:]
-stdin_data = sys.stdin.read() if "--spec-file" in args and "-" in args else ""
+stdin_data = sys.stdin.read() if (("--spec-file" in args or "--body-file" in args) and "-" in args) else ""
 with log.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"args": args, "stdin": stdin_data}}) + "\\n")
 
@@ -98,7 +98,10 @@ elif cmd == "agent" and len(args) > 1 and args[1] == "installed":
               for a in raw_agents.split(",") if a.strip()]
     emit_ok({{"agents": agents}})
 elif cmd == "terminal" and len(args) > 1 and args[1] == "list":
-    if os.environ.get("STUB_ORCA_EXISTING_TERM"):
+    custom_terms = os.environ.get("STUB_ORCA_TERMINALS_JSON")
+    if custom_terms is not None:
+        emit_ok({{"terminals": json.loads(custom_terms)}})
+    elif os.environ.get("STUB_ORCA_EXISTING_TERM"):
         emit_ok({{"terminals": [{{"handle": "term_coord_1", "title": "loome-coordinator"}}]}})
     else:
         emit_ok({{"terminals": []}})
@@ -282,13 +285,14 @@ elif sub == "worker-list":
 elif sub == "send":
     mode = os.environ.get("STUB_ORCA_SEND_MODE", "follow_up")
     key = os.environ.get("STUB_ORCA_SEND_KEY", "receiptMode")
+    body_val = stdin_data if ("--body-file" in args and "-" in args) else args[args.index("--body") + 1]
     payload = {{
         "message": {{
             "id": "msg_stub_1",
             "run_id": "run_stub_001",
             "delivery_contract": "current_delivery",
             "subject": args[args.index("--subject") + 1],
-            "body": args[args.index("--body") + 1],
+            "body": body_val,
         }},
         "next": "Delivered to worker.",
     }}
@@ -1101,6 +1105,132 @@ class OrcaThinSeamTests(unittest.TestCase):
             side_effect=subprocess.TimeoutExpired(["git"], 15),
         ):
             self.assertIsNone(observe_git(repo))
+
+    def test_wi_3cb68d35_dash_prefixed_spec_and_body_use_stdin_files(self):
+        dash_spec = "--force do not parse as flag"
+        dash_body = "- bullet feedback starting with dash"
+
+        self.exec.create_task("run_stub_001", dash_spec, title="dash-task")
+        self.exec.start_worker(WorkerSpec(prompt=dash_spec, run_id="run_stub_001", agent="codex"))
+        self.exec.send_message("ctx_stub_001", "subj", dash_body)
+
+        calls = self._calls()
+        task_call, start_call, send_call = calls[-3], calls[-2], calls[-1]
+        for c in (task_call, start_call):
+            self.assertIn("--spec-file", c["args"])
+            self.assertEqual(c["args"][c["args"].index("--spec-file") + 1], "-")
+            self.assertNotIn("--spec", c["args"])
+            self.assertEqual(c["stdin"], dash_spec)
+
+        self.assertIn("--body-file", send_call["args"])
+        self.assertEqual(send_call["args"][send_call["args"].index("--body-file") + 1], "-")
+        self.assertNotIn("--body", send_call["args"])
+        self.assertEqual(send_call["stdin"], dash_body)
+
+    def test_wi_3cb68d35_ensure_coordinator_propagates_errors_and_checks_liveness(self):
+        # Errors from `terminal list` must propagate instead of silently creating duplicates.
+        os.environ["STUB_ORCA_FAIL_CMD"] = "list"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx:
+                self.exec.ensure_coordinator_terminal("name:loome")
+        finally:
+            os.environ.pop("STUB_ORCA_FAIL_CMD", None)
+        self.assertEqual(ctx.exception.code, "simulated_failure")
+        self.assertEqual([c["args"][:2] for c in self._calls()], [["terminal", "list"]])
+
+        # Dead/exited/closed/released matching terminals are skipped and a fresh terminal is created.
+        for dead_term in (
+            {"handle": "term_dead_1", "title": "loome-coordinator", "alive": False},
+            {"handle": "term_dead_2", "title": "loome-coordinator", "live": False},
+            {"handle": "term_dead_3", "title": "loome-coordinator", "running": False},
+            {"handle": "term_dead_4", "title": "loome-coordinator", "closed": True},
+            {"handle": "term_dead_5", "title": "loome-coordinator", "exited": True},
+            {"handle": "term_dead_6", "title": "loome-coordinator", "exitCode": 0},
+            {"handle": "term_dead_7", "title": "loome-coordinator", "status": "exited"},
+            {"handle": "term_dead_8", "title": "loome-coordinator", "state": "stopped"},
+            {"handle": "term_dead_9", "title": "loome-coordinator", "releaseState": "released"},
+            {"handle": "term_dead_10", "title": "loome-coordinator", "liveness": "exited"},
+        ):
+            self.log.unlink()
+            os.environ["STUB_ORCA_TERMINALS_JSON"] = json.dumps([dead_term])
+            try:
+                handle = self.exec.ensure_coordinator_terminal("name:loome")
+            finally:
+                os.environ.pop("STUB_ORCA_TERMINALS_JSON", None)
+            self.assertEqual(handle, "term_coord_1")
+            self.assertEqual([c["args"][:2] for c in self._calls()], [["terminal", "list"], ["terminal", "create"]])
+
+        # A live matching terminal (after a dead one with the same title) is reused without create.
+        self.log.unlink()
+        os.environ["STUB_ORCA_TERMINALS_JSON"] = json.dumps([
+            {"handle": "term_old", "title": "loome-coordinator", "status": "exited"},
+            {"handle": "term_live_2", "title": "loome-coordinator", "status": "running", "alive": True},
+        ])
+        try:
+            reused = self.exec.ensure_coordinator_terminal("name:loome")
+        finally:
+            os.environ.pop("STUB_ORCA_TERMINALS_JSON", None)
+        self.assertEqual(reused, "term_live_2")
+        self.assertEqual([c["args"][:2] for c in self._calls()], [["terminal", "list"]])
+
+    def test_wi_3cb68d35_seam_cli_accepts_from_before_and_after_subcommands(self):
+        seam_py = ORCA_DIR / "orchestration" / "seam.py"
+        spec_dir = self.tmp / "cli-from-specs"
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(
+                [sys.executable, "-B", str(seam_py), "--orca-bin", str(self.stub), *args],
+                capture_output=True, text=True, check=False,
+            )
+
+        # --from BEFORE subcommand
+        p_before = run_cli(
+            "--from", "term_before",
+            "dispatch",
+            "--item-ref", "IN-BEFORE",
+            "--objective", "Test before",
+            "--repo", "name:loome",
+            "--agent", "codex",
+            "--spec-dir", str(spec_dir),
+        )
+        self.assertEqual(p_before.returncode, 0, p_before.stderr + p_before.stdout)
+        self.assertEqual(json.loads(p_before.stdout)["from_handle"], "term_before")
+
+        # --from AFTER dispatch subcommand
+        p_after = run_cli(
+            "dispatch",
+            "--from", "term_after",
+            "--item-ref", "IN-AFTER",
+            "--objective", "Test after",
+            "--repo", "name:loome",
+            "--agent", "codex",
+            "--spec-dir", str(spec_dir),
+        )
+        self.assertEqual(p_after.returncode, 0, p_after.stderr + p_after.stdout)
+        self.assertEqual(json.loads(p_after.stdout)["from_handle"], "term_after")
+
+        # --from AFTER rework subcommand
+        self.log.unlink()
+        p_rw = run_cli(
+            "rework",
+            "--dispatch-id", "ctx_stub_001",
+            "--feedback", "Please update",
+            "--from", "term_rw",
+        )
+        self.assertEqual(p_rw.returncode, 0, p_rw.stderr + p_rw.stdout)
+        send_args = self._calls()[-1]["args"]
+        self.assertEqual(send_args[send_args.index("--from") + 1], "term_rw")
+
+    def test_wi_3cb68d35_shared_orca_cli_helper_deduplicated(self):
+        from adapters.orca import cli as orca_cli
+        from adapters.orca.orchestration import executor as orca_executor
+        from adapters.orca.verify import browser as orca_browser
+        from adapters.orca.worktree import sync as orca_sync
+
+        for mod in (orca_executor, orca_browser, orca_sync):
+            self.assertIs(mod.resolve_orca_bin, orca_cli.resolve_orca_bin)
+            self.assertIs(mod.is_available, orca_cli.is_available)
+            self.assertIs(mod.SELECTOR_PREFIXES, orca_cli.SELECTOR_PREFIXES)
 
 
 if __name__ == "__main__":

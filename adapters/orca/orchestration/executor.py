@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -19,6 +18,11 @@ from typing import Any, Sequence
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if (_REPO_ROOT / "core").is_dir() and str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+if __package__:
+    from ..cli import SELECTOR_PREFIXES, is_available, resolve_orca_bin  # noqa: E402
+else:
+    from adapters.orca.cli import SELECTOR_PREFIXES, is_available, resolve_orca_bin  # noqa: E402
 
 from core.orchestration.port import (  # noqa: E402
     ExecutorPreflight,
@@ -32,32 +36,7 @@ from core.orchestration.port import (  # noqa: E402
 
 DEFAULT_TIMEOUT = 60
 _INLINE_SPEC_LIMIT = 32_000
-SELECTOR_PREFIXES = ("identity:", "id:", "folder:", "name:", "branch:", "issue:", "path:")
 SPECIAL_WORKTREES = ("current", "active", "new-child", "new-top-level")
-
-
-def resolve_orca_bin(orca_bin: str | Path | None = None) -> str | None:
-    """Resolve the Orca CLI binary path from explicit override, $ORCA_BIN, or PATH."""
-    if orca_bin is not None:
-        raw = str(orca_bin).strip()
-        if not raw:
-            return None
-        path = Path(raw)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        return shutil.which(raw)
-    env_bin = os.environ.get("ORCA_BIN", "").strip()
-    if env_bin:
-        path = Path(env_bin)
-        if path.is_file() and os.access(path, os.X_OK):
-            return str(path)
-        return shutil.which(env_bin)
-    return shutil.which("orca")
-
-
-def is_available(orca_bin: str | Path | None = None) -> bool:
-    """True when an executable Orca CLI binary is reachable."""
-    return resolve_orca_bin(orca_bin) is not None
 
 
 def _worktree_arg(worktree: Path | str | None) -> str | None:
@@ -105,6 +84,35 @@ def _as_int(value: Any) -> int | None:
 
 def _as_str(value: Any) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+_NON_LIVE_TERMINAL_STATES = (
+    "exited",
+    "stopped",
+    "released",
+    "dead",
+    "done",
+    "failed",
+    "closed",
+    "terminated",
+)
+
+
+def _is_terminal_live(term: dict[str, Any]) -> bool:
+    """Return True unless a `terminal list` entry reports itself as exited/closed/non-live."""
+    for flag in ("alive", "live", "running"):
+        if term.get(flag) is False:
+            return False
+    for flag in ("closed", "exited"):
+        if term.get(flag) is True:
+            return False
+    if term.get("exitCode") is not None or term.get("exit_code") is not None:
+        return False
+    for key in ("liveness", "status", "state", "releaseState"):
+        val = _as_str(term.get(key)).lower()
+        if val in _NON_LIVE_TERMINAL_STATES:
+            return False
+    return True
 
 
 def _normalize_liveness(raw: Any, *, state_hint: str = "") -> str:
@@ -576,17 +584,14 @@ class OrcaOrchestrationExecutor:
         list_args = ["terminal", "list"]
         if wt_arg:
             list_args.extend(["--worktree", wt_arg])
-        try:
-            listed = self._run_json(list_args, environment=env, full=False)
-            for term in listed.get("terminals") or []:
-                if not isinstance(term, dict):
-                    continue
-                handle = _as_str(term.get("handle")) or _as_str(term.get("id"))
-                term_title = _as_str(term.get("title")) or _as_str(term.get("tabTitle")) or _as_str(term.get("name"))
-                if handle and title and term_title == title:
-                    return handle
-        except OrchestrationError:
-            pass
+        listed = self._run_json(list_args, environment=env, full=False)
+        for term in listed.get("terminals") or []:
+            if not isinstance(term, dict):
+                continue
+            handle = _as_str(term.get("handle")) or _as_str(term.get("id"))
+            term_title = _as_str(term.get("title")) or _as_str(term.get("tabTitle")) or _as_str(term.get("name"))
+            if handle and title and term_title == title and _is_terminal_live(term):
+                return handle
 
         create_args = ["terminal", "create"]
         if wt_arg:
@@ -735,7 +740,7 @@ class OrcaOrchestrationExecutor:
     ) -> dict[str, Any]:
         args = ["orchestration", "task-create", "--run", run_id]
         stdin_text = None
-        if len(spec) > _INLINE_SPEC_LIMIT:
+        if len(spec) > _INLINE_SPEC_LIMIT or spec.startswith("-"):
             args.extend(["--spec-file", "-"])
             stdin_text = spec
         else:
@@ -783,7 +788,7 @@ class OrcaOrchestrationExecutor:
         stdin_text = None
         if spec.task_id:
             args.extend(["--task", spec.task_id])
-        elif len(spec.prompt) > _INLINE_SPEC_LIMIT:
+        elif len(spec.prompt) > _INLINE_SPEC_LIMIT or spec.prompt.startswith("-"):
             args.extend(["--spec-file", "-"])
             stdin_text = spec.prompt
         else:
@@ -979,8 +984,13 @@ class OrcaOrchestrationExecutor:
             "orchestration", "send",
             "--to", f"dispatch:{dispatch_id}",
             "--subject", subject,
-            "--body", body,
         ]
+        stdin_text = None
+        if body.startswith("-"):
+            args.extend(["--body-file", "-"])
+            stdin_text = body
+        else:
+            args.extend(["--body", body])
         if interrupt:
             args.append("--interrupt")
         if delivery:
@@ -993,7 +1003,7 @@ class OrcaOrchestrationExecutor:
         if sender:
             args.extend(["--from", sender])
 
-        res = self._run_json(args, full=True)
+        res = self._run_json(args, full=True, stdin_text=stdin_text)
         msg = res.get("message") if isinstance(res.get("message"), dict) else {}
         default_mode = "interrupted" if interrupt else "queued"
         return {

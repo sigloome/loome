@@ -33,4 +33,4 @@ All modules use the Python standard library only and shell out to the local `orc
 | Orchestration preflight | `orca status --environment <env> --json` and `orca agent installed --environment <env> --json` |
 | Orchestration run / task | `orca orchestration run-create --objective <text> --environment <env> --json --full` / `task-create --run <id> (--spec <text> \| --spec-file -) [--task-title ...] [--deps <json>] --environment <env> --json --full` |
 | Orchestration worker lifecycle | `orca orchestration worker-start ... --environment <env> [--on <server>] --json --full`, `worker-show`, `worker-read`, `worker-list`, `worker-stop`, `worker-abandon`, `worker-release` |
-| Orchestration messaging | `orca orchestration send --to dispatch:<id> --subject <text> --body <text> [--interrupt] --environment <env> --json --full` / `check [--run <id>] [--wait] [--peek] --environment <env> --json --full` |
+| Orchestration messaging | `orca orchestration send --to dispatch:<id> --subject <text> (--body <text> \| --body-file -) [--interrupt] --environment <env> --json --full` / `check [--run <id>] [--wait] [--peek] --environment <env> --json --full` |
