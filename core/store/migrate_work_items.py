@@ -41,6 +41,7 @@ ALL_ID_PREFIXES = frozenset(model.PREFIX_KIND) | LEGACY_PREFIXES
 PRIVATE_ONLY_FIELDS = frozenset(model.PRIVATE_ONLY_WORK_ITEM_FIELDS)
 RAW_INTAKE_PROVENANCE_FIELDS = ("summary", "requester", "links", "source", "ref", "history")
 SAFE_COARSE_SOURCES = frozenset(("manual", "gitlab", "tapd", "bot", "chat", "telemetry"))
+PRIVATE_CHANNEL_SOURCES = frozenset(("chat", "bot"))
 
 INTAKE_STATUS_MAP = {
     "new": "intake",
@@ -115,7 +116,12 @@ INTAKE_SCHEDULING_FIELDS = (
     "triggers",
     "revisit_at",
     "repro",
+    "repro_released",
     "bucket",
+    "waiting_on",
+    "reason",
+    "reason_code",
+    "input_ids",
     "received_at",
     "decided_at",
     "done_at",
@@ -124,6 +130,7 @@ INTAKE_SCHEDULING_FIELDS = (
     "archived_reason",
     "pre_release_mode_confirmed",
     "pre_release_mode_source",
+    "pre_release_mode_reason",
     "pre_release_modes",
     "fixed_in",
     "fixed_in_at",
@@ -255,6 +262,28 @@ def _clean_version_data_no_private(data: dict) -> dict:
     return {k: v for k, v in data.items() if k not in PRIVATE_ONLY_FIELDS and v is not None}
 
 
+def _rewrite_prep_path(prep: Any, in_rec: dict, wi_id: str) -> Any:
+    """Rewrite legacy `research/intake/<old_alias_or_id>/...` prep paths to `research/work-items/<WI-alias>/...`."""
+    if not isinstance(prep, dict):
+        return prep
+    path = prep.get("path")
+    if not isinstance(path, str) or not path.startswith("research/intake/"):
+        return prep
+    new_alias = model.alias_of(wi_id)
+    rest = path[len("research/intake/"):]
+    seg, sep, tail = rest.partition("/")
+    known_old = {
+        in_rec["alias"],
+        in_rec["id"],
+        *(x for x in (in_rec["data"].get("legacy") or []) if isinstance(x, str)),
+    }
+    if seg in known_old or seg.startswith(("IN-", "in-")):
+        new_path = f"research/work-items/{new_alias}" + (f"/{tail}" if sep else "")
+    else:
+        new_path = f"research/work-items/{new_alias}/{rest}" if rest else f"research/work-items/{new_alias}"
+    return {**prep, "path": new_path}
+
+
 def _build_feedback_sidecar(
     in_rec: dict,
     wi_id: str,
@@ -280,6 +309,7 @@ def _build_feedback_sidecar(
     fb_id = model.deterministic_id("feedback", f"migrate:fb:{in_rec['id']}")
     fb_data: dict[str, Any] = {
         "title": data.get("title") or in_rec["alias"],
+        "wi_id": wi_id,
         "source_intake_id": in_rec["id"],
         "source_intake_alias": in_rec["alias"],
         "target_work_item": wi_id,
@@ -290,7 +320,7 @@ def _build_feedback_sidecar(
         if _is_nonempty(data.get(key)):
             fb_data[key] = data[key]
     for key, val in nonempty_private.items():
-        fb_data[key] = val
+        fb_data[key] = _rewrite_prep_path(val, in_rec, wi_id) if key == "prep" else val
     for key, val in nonempty_raw.items():
         fb_data[key] = val
     clean = model.validate("feedback", fb_data)
@@ -338,6 +368,22 @@ def _merge_1to1(it_rec: dict, in_rec: dict, wi_id: str) -> tuple[dict, tuple[str
     if "project" not in out and in_data.get("project"):
         out["project"] = in_data["project"]
     _try_merge_repos(out, in_data.get("repos"))
+
+    # Keep non-private source and external collector ref on the shared work_item so external
+    # collector deduplication (`work-item add --source gitlab|tapd --ref ...`) continues working;
+    # raw chat/bot refs and private provenance (summary, requester, links, history) stay on FB-.
+    raw_src = in_data.get("source")
+    src_str = raw_src.strip() if isinstance(raw_src, str) and raw_src.strip() else None
+    if "source" not in out and src_str:
+        out["source"] = src_str
+    raw_ref = in_data.get("ref")
+    if (
+        "ref" not in out
+        and isinstance(raw_ref, str)
+        and raw_ref.strip()
+        and (src_str is None or src_str.lower() not in PRIVATE_CHANNEL_SOURCES)
+    ):
+        out["ref"] = raw_ref.strip()
 
     # Keep user-facing numbers first, followed by IT alias and IN alias (deduplicated).
     it_legacy = list(it_data.get("legacy") or [])
@@ -400,17 +446,28 @@ def _convert_intake(
         if key not in out and key in in_data and in_data[key] is not None:
             out[key] = in_data[key]
 
-    if is_tel:
-        # Preserve diagnostic fields on local-only telemetry work_item (none are PRIVATE_ONLY).
-        for key in ("source", "summary", "ref", "links"):
+    if out["visibility"] == "private":
+        # Keep operational fields (`ref`, `source`, `summary`, `requester`, `links`, `history`) on
+        # private work_items matching `work_items.add()`, while keeping PRIVATE_ONLY_FIELDS strictly
+        # on the linked `feedback` sidecar so future promotion to `shared` stays DAG-clean.
+        for key in RAW_INTAKE_PROVENANCE_FIELDS:
             if key in in_data and in_data[key] is not None:
                 out[key] = in_data[key]
-    elif out["visibility"] == "private":
-        # Keep only a safe coarse source enum on private work_items so overview/triage charts work;
-        # full raw source/ref/links/requester/summary and all PRIVATE_ONLY fields go to FB-.
-        src = in_data.get("source")
-        if isinstance(src, str) and src.lower() in SAFE_COARSE_SOURCES:
-            out["source"] = src.lower()
+    else:
+        # Shared work_item: keep non-private source and external collector ref on the work_item so
+        # dedup works across machines; raw provenance stays on the private `feedback` sidecar.
+        raw_src = in_data.get("source")
+        src_str = raw_src.strip() if isinstance(raw_src, str) and raw_src.strip() else None
+        if "source" not in out and src_str:
+            out["source"] = src_str
+        raw_ref = in_data.get("ref")
+        if (
+            "ref" not in out
+            and isinstance(raw_ref, str)
+            and raw_ref.strip()
+            and (src_str is None or src_str.lower() not in PRIVATE_CHANNEL_SOURCES)
+        ):
+            out["ref"] = raw_ref.strip()
 
     out["legacy"] = _dedup_legacy([*(in_data.get("legacy") or []), in_rec["alias"]])
     # Never place PRIVATE_ONLY_WORK_ITEM_FIELDS on any work_item (even private), so future
@@ -447,6 +504,48 @@ def _remap_text_ids(value: str, id_map: dict[str, str]) -> str:
     return out
 
 
+def _remap_ref_with_suffix(
+    value: str,
+    id_map: dict[str, str],
+    alias_map: dict[str, str],
+    alias_map_ci: dict[str, str],
+    *,
+    prefer_alias: bool = False,
+) -> str:
+    """Remap a ref string via id_map/alias_map, preserving any `:suffix` or `.suffix` (e.g. `.AC1`)."""
+    def _lookup(token: str) -> str | None:
+        if token in id_map:
+            return model.alias_of(id_map[token]) if prefer_alias else id_map[token]
+        if token in alias_map:
+            return alias_map[token]
+        upper = token.upper()
+        if upper in alias_map_ci:
+            return alias_map_ci[upper]
+        return None
+
+    direct = _lookup(value)
+    if direct is not None:
+        return direct
+    for sep in (":", "."):
+        if sep in value:
+            base, suffix = value.split(sep, 1)
+            mapped = _lookup(base)
+            if mapped is not None:
+                return f"{mapped}{sep}{suffix}"
+    return value
+
+
+def _is_purged_ref(value: str, purged_ids: set[str], purged_aliases_upper: set[str]) -> bool:
+    if value in purged_ids or value.upper() in purged_aliases_upper:
+        return True
+    for sep in (":", "."):
+        if sep in value:
+            base = value.split(sep, 1)[0]
+            if base in purged_ids or base.upper() in purged_aliases_upper:
+                return True
+    return False
+
+
 def _remap_other_record_data(
     kind: str,
     data: dict,
@@ -454,10 +553,14 @@ def _remap_other_record_data(
     alias_map: dict[str, str],
     purged_ids: set[str],
     new_heads: dict[str, str],
+    *,
+    purged_aliases: set[str] | None = None,
 ) -> tuple[dict, bool]:
     """Update internal ID references inside decision/check/testrun/release/research/note records."""
     changed = False
     out = dict(data)
+    alias_map_ci = {k.upper(): v for k, v in alias_map.items()}
+    purged_aliases_upper = {a.upper() for a in (purged_aliases or set())}
 
     # 1. `import_links`: list of [src, rel, dst]
     if isinstance(out.get("import_links"), list):
@@ -534,35 +637,80 @@ def _remap_other_record_data(
             new_df = []
             df_changed = False
             for entry in out["derived_from"]:
-                if isinstance(entry, str) and entry in id_map:
-                    new_df.append(id_map[entry])
-                    df_changed = True
+                if isinstance(entry, str):
+                    mapped = _remap_ref_with_suffix(entry, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                    if mapped != entry:
+                        df_changed = True
+                    new_df.append(mapped)
                 else:
                     new_df.append(entry)
             if df_changed:
                 out["derived_from"] = new_df
                 changed = True
 
-    # 3. Direct ref fields on non-work-item records (`intake_ref`, `iteration_ref`, `work_items`, `intake`)
-    for field in ("intake_ref", "iteration_ref", "work_item_ref"):
+    # 2b. `testrun` verifies targets (string or list of aliases/IDs matched directly against WI- aliases)
+    if kind == "testrun" and "verifies" in out:
+        raw_v = out.get("verifies")
+        if isinstance(raw_v, str):
+            mapped = _remap_ref_with_suffix(raw_v, id_map, alias_map, alias_map_ci, prefer_alias=True)
+            if mapped != raw_v:
+                out["verifies"] = mapped
+                changed = True
+        elif isinstance(raw_v, list):
+            new_v: list[Any] = []
+            seen_v: set[str] = set()
+            v_changed = False
+            for entry in raw_v:
+                if isinstance(entry, str):
+                    if _is_purged_ref(entry, purged_ids, purged_aliases_upper):
+                        v_changed = True
+                        continue
+                    mapped = _remap_ref_with_suffix(entry, id_map, alias_map, alias_map_ci, prefer_alias=True)
+                    if mapped != entry:
+                        v_changed = True
+                    if mapped not in seen_v:
+                        seen_v.add(mapped)
+                        new_v.append(mapped)
+                    else:
+                        v_changed = True
+                else:
+                    new_v.append(entry)
+            if v_changed:
+                out["verifies"] = new_v
+                changed = True
+
+    # 3. Direct ref fields on non-work-item records (`intake_ref`, `iteration_ref`, `work_item_ref`,
+    #    `intake`, `iteration`, `work_items`)
+    for field in ("intake_ref", "iteration_ref", "work_item_ref", "intake", "iteration"):
         val = out.get(field)
         if isinstance(val, str):
-            if val in id_map:
-                out[field] = id_map[val]
+            mapped = _remap_ref_with_suffix(val, id_map, alias_map, alias_map_ci, prefer_alias=False)
+            if mapped != val:
+                out[field] = mapped
                 changed = True
-            elif val in alias_map:
-                out[field] = alias_map[val]
+        elif isinstance(val, list):
+            new_vals = []
+            f_changed = False
+            for item in val:
+                if isinstance(item, str):
+                    mapped = _remap_ref_with_suffix(item, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                    if mapped != item:
+                        f_changed = True
+                    new_vals.append(mapped)
+                else:
+                    new_vals.append(item)
+            if f_changed:
+                out[field] = new_vals
                 changed = True
     if isinstance(out.get("work_items"), list):
         new_wis = []
         wi_changed = False
         for item in out["work_items"]:
-            if isinstance(item, str) and item in id_map:
-                new_wis.append(id_map[item])
-                wi_changed = True
-            elif isinstance(item, str) and item in alias_map:
-                new_wis.append(alias_map[item])
-                wi_changed = True
+            if isinstance(item, str):
+                mapped = _remap_ref_with_suffix(item, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                if mapped != item:
+                    wi_changed = True
+                new_wis.append(mapped)
             else:
                 new_wis.append(item)
         if wi_changed:
@@ -722,6 +870,10 @@ def build_migrated_store(
 
     remaining = {rid: rec for rid, rec in records.items() if rid not in purged}
     purged_ids = set(purged)
+    purged_aliases = {rec["alias"] for rec in purged.values() if rec.get("alias")}
+    purged_aliases_upper = {a.upper() for a in purged_aliases}
+    alias_to_old_id = {rec["alias"]: rid for rid, rec in remaining.items() if rec.get("alias")}
+    alias_to_old_id_ci = {k.upper(): v for k, v in alias_to_old_id.items()}
 
     # 2. Analyze active `led_to` graph among remaining records.
     led_out: dict[str, list[str]] = defaultdict(list)
@@ -837,6 +989,39 @@ def build_migrated_store(
         if len(targets) <= 1:
             continue
         in_rec = remaining[in_id]
+        if _is_telemetry_intake(in_rec["data"]):
+            # A private telemetry intake must never parent shared iterations (contract §2.4).
+            # Migrate each target iteration as a standalone shared work_item, then attach the
+            # telemetry intake as a private child of the first target and `relates` to the rest.
+            target_wi_ids: list[str] = []
+            for it_id in targets:
+                it_rec = remaining[it_id]
+                target_wi_id = model.deterministic_id("work_item", f"migrate:it:{it_id}")
+                target_clean = _convert_standalone_iteration(it_rec, exclude_legacy={in_rec["alias"]})
+                id_map[it_id] = target_wi_id
+                alias_map[it_rec["alias"]] = model.alias_of(target_wi_id)
+                handled_iterations.add(it_id)
+                staged_wis.append((target_wi_id, target_clean, it_rec["device"] or device_id, it_rec["at"]))
+                target_wi_ids.append(target_wi_id)
+                counts["standalone_iterations"] += 1
+
+            tel_wi_id = model.deterministic_id("work_item", f"migrate:in:{in_id}")
+            tel_clean, fb = _convert_intake(
+                in_rec, tel_wi_id, visibility="private", parent_id=target_wi_ids[0]
+            )
+            id_map[in_id] = tel_wi_id
+            alias_map[in_rec["alias"]] = model.alias_of(tel_wi_id)
+            handled_intakes.add(in_id)
+            staged_wis.append((tel_wi_id, tel_clean, in_rec["device"] or device_id, in_rec["at"]))
+            _stage_fb(in_id, tel_wi_id, fb)
+            for extra_t in target_wi_ids[1:]:
+                extra_relates_links.append((tel_wi_id, extra_t, in_rec["at"]))
+            counts["standalone_telemetry_intakes"] += 1
+            warnings.append(
+                f"1:N telemetry intake {in_rec['alias']} attached as private child of {target_wi_ids[0]} "
+                "with relates links to remaining targets (cannot parent shared work_items)"
+            )
+            continue
         parent_wi_id = model.deterministic_id("work_item", f"migrate:in:{in_id}")
         parent_alias = model.alias_of(parent_wi_id)
         parent_clean, fb = _convert_intake(in_rec, parent_wi_id, visibility="shared")
@@ -872,6 +1057,7 @@ def build_migrated_store(
         counts["standalone_iterations"] += 1
 
     # 3e. Standalone intakes (no handled led_to; includes any leftover N:M intakes defensively)
+    staged_visibility = {wid: c.get("visibility") for wid, c, _, _ in staged_wis}
     for in_id in sorted(rid for rid, r in remaining.items() if r["kind"] == "intake" and rid not in handled_intakes):
         in_rec = remaining[in_id]
         wi_id = model.deterministic_id("work_item", f"migrate:in:{in_id}")
@@ -882,12 +1068,14 @@ def build_migrated_store(
             warnings.append(f"N:M led_to intake {in_rec['alias']} attached to {parent_id}; extra targets linked via relates")
             for extra_t in extra_targets[1:]:
                 extra_relates_links.append((wi_id, extra_t, in_rec["at"]))
-        vis = "shared" if (parent_id and not _is_telemetry_intake(in_rec["data"])) else "private"
+        parent_is_shared = bool(parent_id and staged_visibility.get(parent_id) == "shared")
+        vis = "shared" if (parent_is_shared and not _is_telemetry_intake(in_rec["data"])) else "private"
         clean, fb = _convert_intake(in_rec, wi_id, visibility=vis, parent_id=parent_id)
         id_map[in_id] = wi_id
         alias_map[in_rec["alias"]] = model.alias_of(wi_id)
         handled_intakes.add(in_id)
         staged_wis.append((wi_id, clean, in_rec["device"] or device_id, in_rec["at"]))
+        staged_visibility[wi_id] = clean.get("visibility")
         _stage_fb(in_id, wi_id, fb)
         if _is_telemetry_intake(in_rec["data"]):
             counts["standalone_telemetry_intakes"] += 1
@@ -911,16 +1099,82 @@ def build_migrated_store(
         staged_wis.append((wi_id, clean, t_rec["device"] or device_id, t_rec["at"]))
         counts["tasks_migrated"] += 1
 
-    # 4. Fix internal `duplicate_of` field on staged work_items now that `id_map` is complete.
+    # 4. Fix internal ref fields (`duplicate_of`, `regressed_from`, `pre_release_modes`,
+    #    `work_items`, `merged`) on staged work_items now that `id_map` is complete.
+    alias_map_ci = {k.upper(): v for k, v in alias_map.items()}
     fixed_staged_wis: list[tuple[str, dict, str, str]] = []
     for wi_id, clean, dev, at in staged_wis:
-        dup = clean.get("duplicate_of")
-        if isinstance(dup, str):
-            if dup in id_map:
-                clean = {**clean, "duplicate_of": id_map[dup]}
-            elif dup in alias_map:
-                clean = {**clean, "duplicate_of": alias_map[dup]}
-        fixed_staged_wis.append((wi_id, clean, dev, at))
+        updated_clean = dict(clean)
+        wi_changed = False
+
+        for single_field in ("duplicate_of", "regressed_from"):
+            val = updated_clean.get(single_field)
+            if isinstance(val, str):
+                mapped = _remap_ref_with_suffix(val, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                if mapped != val:
+                    updated_clean[single_field] = mapped
+                    wi_changed = True
+
+        prm = updated_clean.get("pre_release_modes")
+        if isinstance(prm, dict):
+            new_prm: dict[str, Any] = {}
+            prm_changed = False
+            for k, v in prm.items():
+                if not isinstance(k, str):
+                    new_prm[k] = v
+                    continue
+                if k in purged_ids or k.upper() in purged_aliases_upper:
+                    prm_changed = True
+                    continue
+                nk = id_map.get(k)
+                if nk is None:
+                    old_id_for_alias = alias_to_old_id.get(k) or alias_to_old_id_ci.get(k.upper())
+                    if old_id_for_alias and old_id_for_alias in id_map:
+                        nk = id_map[old_id_for_alias]
+                if nk is None:
+                    nk = k
+                if nk != k:
+                    prm_changed = True
+                new_prm[nk] = v
+            if prm_changed:
+                if new_prm:
+                    updated_clean["pre_release_modes"] = new_prm
+                else:
+                    for pk in (
+                        "pre_release_modes",
+                        "pre_release_mode_source",
+                        "pre_release_mode_confirmed",
+                        "pre_release_mode_reason",
+                    ):
+                        updated_clean.pop(pk, None)
+                wi_changed = True
+
+        for list_field in ("work_items", "merged"):
+            vals = updated_clean.get(list_field)
+            if isinstance(vals, list):
+                new_vals = []
+                lv_changed = False
+                for entry in vals:
+                    if isinstance(entry, str):
+                        if _is_purged_ref(entry, purged_ids, purged_aliases_upper):
+                            lv_changed = True
+                            continue
+                        mapped = _remap_ref_with_suffix(entry, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                        if mapped != entry:
+                            lv_changed = True
+                        new_vals.append(mapped)
+                    else:
+                        new_vals.append(entry)
+                if lv_changed:
+                    updated_clean[list_field] = new_vals
+                    wi_changed = True
+            elif isinstance(vals, str) and list_field == "merged":
+                mapped = _remap_ref_with_suffix(vals, id_map, alias_map, alias_map_ci, prefer_alias=False)
+                if mapped != vals:
+                    updated_clean[list_field] = mapped
+                    wi_changed = True
+
+        fixed_staged_wis.append((wi_id, updated_clean if wi_changed else clean, dev, at))
 
     # 5. Write staged work_items (parents before children) and feedback sidecars to dst_db.
     new_heads: dict[str, str] = {}
@@ -965,7 +1219,13 @@ def build_migrated_store(
                 dst_db.put_version(ver)
             head_hash = rec["head"]
             new_data, data_changed = _remap_other_record_data(
-                kind, rec["data"], id_map, alias_map, purged_ids, new_heads
+                kind,
+                rec["data"],
+                id_map,
+                alias_map,
+                purged_ids,
+                new_heads,
+                purged_aliases=purged_aliases,
             )
             if data_changed:
                 v = _make_preserved_version(
@@ -1104,11 +1364,33 @@ def verify_migrated_store(
     legacy_expectations: dict[str, str] | None = None,
     purged_ids: set[str] | None = None,
     purge_projects: set[str] | None = None,
+    legacy_ids: set[str] | None = None,
+    legacy_aliases: set[str] | None = None,
 ) -> dict[str, Any]:
     """Run all post-migration invariant checks. Fails closed if any check finds violations."""
     errors: list[str] = []
     purged_id_set = set(purged_ids or set())
     purge_proj_set = {p for p in (purge_projects or set()) if p}
+    legacy_id_set = set(legacy_ids or set())
+    legacy_alias_upper = {a.upper() for a in (legacy_aliases or set())}
+    if legacy_expectations:
+        legacy_alias_upper |= {a.upper() for a in legacy_expectations}
+
+    def _has_legacy_ref(val: Any) -> bool:
+        if not isinstance(val, str):
+            return False
+        if val in legacy_id_set or val in purged_id_set or val.upper() in legacy_alias_upper:
+            return True
+        if _is_record_id(val) and val.split("-", 1)[0] in LEGACY_PREFIXES:
+            return True
+        for sep in (":", "."):
+            if sep in val:
+                base = val.split(sep, 1)[0]
+                if base in legacy_id_set or base in purged_id_set or base.upper() in legacy_alias_upper:
+                    return True
+                if _is_record_id(base) and base.split("-", 1)[0] in LEGACY_PREFIXES:
+                    return True
+        return False
 
     with db.tx():
         recs = db.records()
@@ -1161,8 +1443,34 @@ def verify_migrated_store(
                     shared_wi_count += 1
                 else:
                     private_wi_count += 1
+                prm = data.get("pre_release_modes")
+                if isinstance(prm, dict):
+                    for pk in prm:
+                        if _has_legacy_ref(pk) or (_is_record_id(pk) and pk not in rec_by_id):
+                            errors.append(f"work_item {rid} pre_release_modes has unremapped/missing key: {pk}")
+            if kind in ("feedback", "work_item"):
+                prep = data.get("prep")
+                if isinstance(prep, dict) and isinstance(prep.get("path"), str) and prep["path"].startswith("research/intake/"):
+                    errors.append(f"record {rid} ({kind}) still has legacy prep.path: {prep['path']}")
+            if kind == "testrun":
+                verifies = data.get("verifies")
+                v_items = [verifies] if isinstance(verifies, str) else (verifies if isinstance(verifies, list) else [])
+                for ve in v_items:
+                    if _has_legacy_ref(ve):
+                        errors.append(f"testrun {rid} verifies still has legacy ref: {ve}")
+            if kind == "check":
+                for df_entry in data.get("derived_from") or []:
+                    if _has_legacy_ref(df_entry):
+                        errors.append(f"check {rid} derived_from still has legacy ref: {df_entry}")
+            if kind == "decision":
+                for dfield in ("intake", "iteration", "intake_ref", "iteration_ref"):
+                    dv = data.get(dfield)
+                    d_items = [dv] if isinstance(dv, str) else (dv if isinstance(dv, list) else [])
+                    for de in d_items:
+                        if _has_legacy_ref(de):
+                            errors.append(f"decision {rid} {dfield} still has legacy ref: {de}")
 
-        # 3. Parent tree integrity (100% resolve to existing work_item, 0 cycles)
+        # 3. Parent tree integrity (100% resolve to existing work_item, 0 cycles, no shared->private parent)
         parent_edges = 0
         for rec in recs:
             data = ops.head_data(db, rec)
@@ -1176,6 +1484,12 @@ def verify_migrated_store(
             if parent not in rec_by_id or rec_by_id[parent]["kind"] != "work_item":
                 errors.append(f"work_item {rec['id']} parent {parent} missing or not a work_item")
                 continue
+            if data.get("visibility") == "shared":
+                parent_vis = ops.head_data(db, rec_by_id[parent]).get("visibility")
+                if parent_vis != "shared":
+                    errors.append(
+                        f"shared work_item {rec['id']} has non-shared parent {parent} (visibility={parent_vis!r})"
+                    )
             seen = {rec["id"]}
             cur = parent
             while cur:
@@ -1385,6 +1699,78 @@ def _backup_path(src: Path, backup_dst: Path) -> None:
         shutil.copytree(src, backup_dst, symlinks=True)
     else:
         shutil.copy2(src, backup_dst)
+
+
+def _backup_sqlite(src: Path, backup_dst: Path) -> None:
+    """Back up a SQLite database via sqlite3.Connection.backup() so uncheckpointed WAL frames are captured."""
+    if src.is_symlink():
+        raise MigrationError("security", f"refusing to back up symlinked SQLite database: {src}")
+    if not src.is_file():
+        return
+    backup_dst.parent.mkdir(parents=True, exist_ok=True)
+    if backup_dst.exists():
+        backup_dst.unlink()
+    src_conn = sqlite3.connect(str(src), timeout=30)
+    dst_conn = sqlite3.connect(str(backup_dst), timeout=30)
+    try:
+        src_conn.backup(dst_conn)
+    finally:
+        dst_conn.close()
+        src_conn.close()
+
+
+def _backup_exports(
+    export_user: Path | None,
+    export_project_dir: Path | None,
+    backup_dir: Path,
+) -> None:
+    """Back up existing JSONL export targets before any mutation."""
+    exports_bak = backup_dir / "exports"
+    if export_user is not None and export_user.exists() and not export_user.is_symlink():
+        _backup_path(export_user, exports_bak / export_user.name)
+    if export_project_dir is not None and export_project_dir.exists() and not export_project_dir.is_symlink():
+        _backup_path(export_project_dir, exports_bak / "projects")
+
+
+STATE_ROOT_SQLITE_RELS = (
+    Path("workflow/runs.db"),
+    Path("autopilot/runs.sqlite"),
+)
+
+STATE_ROOT_BACKUP_RELS = (
+    Path("hitl/items.jsonl"),
+    Path("workflow/runs.db"),
+    Path("autopilot/runs.sqlite"),
+    Path("autopilot/runs.jsonl"),
+    Path("autopilot/repro-attempts.json"),
+    Path("autopilot/prep-attempts.json"),
+    Path("autopilot/item-failures.json"),
+    Path("autopilot/reviews"),
+    Path("stops"),
+    Path("data/stops"),
+    Path("data/worktree_bindings.json"),
+    Path("research/intake"),
+    Path("inputs"),
+    Path("callbacks"),
+)
+
+
+def _backup_state_root(state_root: Path, backup_dir: Path) -> None:
+    """Back up all mutable auxiliary `<state-root>` targets (using SQLite online backup for DBs)."""
+    if state_root.is_symlink():
+        raise MigrationError("security", f"refusing symlinked state_root: {state_root}")
+    if not state_root.is_dir():
+        return
+    state_bak = backup_dir / "state"
+    sqlite_rels = set(STATE_ROOT_SQLITE_RELS)
+    for rel in STATE_ROOT_BACKUP_RELS:
+        src = state_root / rel
+        if not src.exists():
+            continue
+        if rel in sqlite_rels:
+            _backup_sqlite(src, state_bak / rel)
+        else:
+            _backup_path(src, state_bak / rel)
 
 
 # -- Auxiliary <state-root> migration ---------------------------------------
@@ -1738,7 +2124,13 @@ def _migrate_stops_index(
 
 
 def _migrate_stops_issues(
-    path: Path, id_map: dict[str, str], alias_map: dict[str, str], purged_ids: set[str], *, apply: bool
+    path: Path,
+    id_map: dict[str, str],
+    alias_map: dict[str, str],
+    purged_ids: set[str],
+    purged_aliases: set[str] | None = None,
+    *,
+    apply: bool,
 ) -> dict[str, Any]:
     if not path.is_file() or path.is_symlink():
         return {"present": False, "updated_entries": 0}
@@ -1749,18 +2141,33 @@ def _migrate_stops_issues(
     if not isinstance(raw, dict) or not isinstance(raw.get("issues"), dict):
         return {"present": True, "skipped": "unexpected shape"}
 
+    purged_al_upper = {a.upper() for a in (purged_aliases or set())}
     new_issues: dict[str, Any] = {}
     updated = 0
     dropped = 0
     for key, entry in raw["issues"].items():
-        if key in purged_ids:
+        if key in purged_ids or (isinstance(key, str) and key.upper() in purged_al_upper):
             dropped += 1
             continue
         nk = _remap_ref(key, id_map, alias_map)
         nv, vch = _remap_json_tree(entry, id_map, alias_map)
         if nk != key or vch:
             updated += 1
-        new_issues[nk] = nv
+        if nk in new_issues and isinstance(new_issues[nk], dict) and isinstance(nv, dict):
+            merged = dict(new_issues[nk])
+            for mk, mv in nv.items():
+                if mk not in merged or merged[mk] in (None, "", [], {}):
+                    merged[mk] = mv
+                elif isinstance(merged[mk], list) and isinstance(mv, list):
+                    for item in mv:
+                        if item not in merged[mk]:
+                            merged[mk].append(item)
+                elif mk in ("updated_at", "at") and str(mv) > str(merged[mk]):
+                    merged[mk] = mv
+            new_issues[nk] = merged
+            updated += 1
+        else:
+            new_issues[nk] = nv
     raw["issues"] = new_issues
     if apply and (updated or dropped):
         _atomic_write_text(path, json.dumps(raw, ensure_ascii=False, indent=1) + "\n", mode=0o600)
@@ -1833,6 +2240,7 @@ def migrate_state_root(
     *,
     apply: bool,
     backup_dir: Path | None = None,
+    already_backed_up: bool = False,
 ) -> dict[str, Any]:
     """Migrate auxiliary `<state-root>` files (read-only preview when `apply=False`)."""
     if state_root.is_symlink():
@@ -1843,28 +2251,9 @@ def migrate_state_root(
     purged_ids = {p["id"] for p in purged_report}
     purged_aliases = {p["alias"] for p in purged_report if p.get("alias")}
 
-    # Back up all mutable auxiliary targets first when applying.
-    if apply and backup_dir is not None:
-        state_bak = backup_dir / "state"
-        for rel in (
-            Path("hitl/items.jsonl"),
-            Path("workflow/runs.db"),
-            Path("autopilot/runs.sqlite"),
-            Path("autopilot/runs.jsonl"),
-            Path("autopilot/repro-attempts.json"),
-            Path("autopilot/prep-attempts.json"),
-            Path("autopilot/item-failures.json"),
-            Path("autopilot/reviews"),
-            Path("stops"),
-            Path("data/stops"),
-            Path("data/worktree_bindings.json"),
-            Path("research/intake"),
-            Path("inputs"),
-            Path("callbacks"),
-        ):
-            src = state_root / rel
-            if src.exists():
-                _backup_path(src, state_bak / rel)
+    # Back up all mutable auxiliary targets first when applying (unless run_migration already did).
+    if apply and backup_dir is not None and not already_backed_up:
+        _backup_state_root(state_root, backup_dir)
 
     report: dict[str, Any] = {}
     report["hitl/items.jsonl"] = _migrate_hitl_jsonl(
@@ -1920,10 +2309,10 @@ def migrate_state_root(
         state_root / "stops" / "index.json", id_map, alias_map, purged_ids, apply=apply
     )
     report["stops/issues.json"] = _migrate_stops_issues(
-        state_root / "stops" / "issues.json", id_map, alias_map, purged_ids, apply=apply
+        state_root / "stops" / "issues.json", id_map, alias_map, purged_ids, purged_aliases, apply=apply
     )
     report["data/stops/issues.json"] = _migrate_stops_issues(
-        state_root / "data" / "stops" / "issues.json", id_map, alias_map, purged_ids, apply=apply
+        state_root / "data" / "stops" / "issues.json", id_map, alias_map, purged_ids, purged_aliases, apply=apply
     )
     report["stops/records.jsonl"] = _migrate_jsonl_ref_file(
         state_root / "stops" / "records.jsonl", id_map, alias_map, apply=apply
@@ -2045,6 +2434,8 @@ def run_migration(
                     legacy_expectations=plan["legacy_expectations"],
                     purged_ids=set(plan["purged_ids"]),
                     purge_projects=purge_set,
+                    legacy_ids=set(plan["id_map"]),
+                    legacy_aliases=set(plan["alias_map"]),
                 )
             finally:
                 dst_db.close()
@@ -2083,12 +2474,21 @@ def run_migration(
             "state_root": state_report,
         }
 
-    # --apply path: back up first, build temp DB, verify ALL invariants, only then atomic replace.
+    # --apply path: back up ALL targets first (WAL-safe SQLite + exports + state_root), build
+    # temp DB, verify ALL invariants, atomically replace loome.db (+ clean stale -wal/-shm),
+    # and only then write exports and migrate <state-root>.
     bdir = Path(backup_dir).expanduser()
     if bdir.is_symlink():
         raise MigrationError("security", f"refusing symlinked --backup-dir: {bdir}")
     bdir.mkdir(parents=True, exist_ok=True)
-    _backup_path(db_path, bdir / db_path.name)
+    export_user_path = Path(export_user).expanduser() if export_user else None
+    export_proj_path = Path(export_project_dir).expanduser() if export_project_dir else None
+    state_root_path = Path(state_root).expanduser() if state_root else None
+
+    _backup_sqlite(db_path, bdir / db_path.name)
+    _backup_exports(export_user_path, export_proj_path, bdir)
+    if state_root_path is not None:
+        _backup_state_root(state_root_path, bdir)
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{db_path.name}.migrate.", suffix=".tmp", dir=str(db_path.parent))
     os.close(fd)
@@ -2105,6 +2505,8 @@ def run_migration(
             legacy_expectations=plan["legacy_expectations"],
             purged_ids=set(plan["purged_ids"]),
             purge_projects=purge_set,
+            legacy_ids=set(plan["id_map"]),
+            legacy_aliases=set(plan["alias_map"]),
         )
         if not verify["passed"]:
             dst_db.close()
@@ -2117,12 +2519,6 @@ def run_migration(
                 warnings=plan["warnings"],
             )
 
-        # Write exports from verified migrated DB before closing.
-        exports_report = _write_exports(
-            dst_db,
-            export_user=Path(export_user).expanduser() if export_user else None,
-            export_project_dir=Path(export_project_dir).expanduser() if export_project_dir else None,
-        )
         dst_db.close()
         dst_db = None
 
@@ -2144,26 +2540,45 @@ def run_migration(
             mode=0o600,
         )
 
-        # Atomic replacement of target loome.db.
+        # Atomic replacement of target loome.db, then clean any stale WAL/SHM sidecars.
         if db_path.is_symlink():
             raise MigrationError("security", f"refusing to overwrite symlinked --db: {db_path}")
         os.replace(tmp_db_path, db_path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = db_path.with_name(db_path.name + suffix)
+            if sidecar.exists() and not sidecar.is_symlink():
+                sidecar.unlink(missing_ok=True)
     except BaseException:
         if dst_db is not None:
             dst_db.close()
         tmp_db_path.unlink(missing_ok=True)
         raise
 
+    # Write exports only AFTER loome.db has been atomically replaced so a failure mid-export
+    # never leaves exports ahead of an unmigrated loome.db.
+    exports_report: dict[str, Any] = {}
+    if export_user_path is not None or export_proj_path is not None:
+        live_db = adapter.open_store(db_path)
+        try:
+            exports_report = _write_exports(
+                live_db,
+                export_user=export_user_path,
+                export_project_dir=export_proj_path,
+            )
+        finally:
+            live_db.close()
+
     state_report = (
         migrate_state_root(
-            Path(state_root).expanduser(),
+            state_root_path,
             plan["id_map"],
             plan["alias_map"],
             plan["purged"],
             apply=True,
             backup_dir=bdir,
+            already_backed_up=True,
         )
-        if state_root
+        if state_root_path is not None
         else None
     )
 

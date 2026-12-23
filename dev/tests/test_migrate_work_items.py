@@ -498,12 +498,15 @@ class TestMigrateWorkItems(unittest.TestCase):
                 self.assertEqual(wi1["workdir"], "local/requirements/course-export")
                 for pkey in model.PRIVATE_ONLY_WORK_ITEM_FIELDS:
                     self.assertNotIn(pkey, wi1)
-                for raw_key in ("requester", "links", "ref", "summary"):
+                # Shared work_item with private chat/bot ref keeps source and drops raw provenance
+                self.assertEqual(wi1["source"], "bot")
+                for raw_key in ("requester", "links", "ref", "summary", "history"):
                     self.assertNotIn(raw_key, wi1)
 
-                # Linked private feedback sidecar holds all private fields
+                # Linked private feedback sidecar holds wi_id + all private fields
                 fb1_id = fb_map[ids["in1"][0]]
                 fb1 = ops.head_data(db, db.get_record(fb1_id))
+                self.assertEqual(fb1["wi_id"], wi1_id)
                 self.assertEqual(fb1["channel_origin"]["conversation_id"], "cid-secret")
                 self.assertEqual(fb1["requester"], "alice@example.com")
                 self.assertEqual(fb1["prep"]["notes"], "private prep")
@@ -1037,6 +1040,491 @@ class TestMigrateWorkItems(unittest.TestCase):
                 self.assertIn({"rel": "relates", "dst": wi_id}, ops.links_of(db, res_id)["out"])
         finally:
             db.close()
+
+    def test_mf1_migrated_feedback_sidecars_visible_in_work_items_all_and_show(self):
+        """MF-1: migrated feedback sidecars write `wi_id` and are returned by WorkItems.all() and load_feedback_for()."""
+        sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+        import data as dw_data  # noqa: PLC0415
+        import work_items as dw_wi  # noqa: PLC0415
+
+        db_path = self.tmp / "mf1.db"
+        b = LegacyStoreBuilder(db_path)
+        in_id, in_al, _ = b.add_record(
+            "intake",
+            {
+                "title": "Feedback visibility bug",
+                "status": "new",
+                "kind": "bug",
+                "project": "proj-a",
+                "source": "chat",
+                "ref": "msg-mf1",
+                "channel_origin": {"adapter": "dingtalk", "actor_slug": "alice"},
+                "reports": [{"source": "chat", "ref": "msg-mf1", "note": "first report"}],
+                "prep": {"type": "bug", "summary": "investigated", "path": "research/intake/IN-deadbeef/notes.md"},
+                "rule_match": {"rule": "r-bug"},
+                "repro_attempt": {"outcome": "blocked", "needs": "account"},
+            },
+        )
+        b.close()
+
+        bak = self.tmp / "bak-mf1"
+        rep = mwi.run_migration(db_path, apply=True, backup_dir=bak)
+        self.assertTrue(rep["ok"], rep)
+        id_map_doc = json.loads((bak / "id_map.json").read_text(encoding="utf-8"))
+        wi_id = id_map_doc["id_map"][in_id]
+        fb_id = id_map_doc["feedback_map"][in_id]
+
+        # Also add two fallback sidecars: one with only `target_work_item`, one with only a `sources` link.
+        cli_db = dw_data.Data(db_path)
+        wi_twi = cli_db.add("work_item", {"title": "TargetWI fallback", "status": "intake", "visibility": "private"})["record"]
+        fb_twi = cli_db.add("feedback", {"title": "FB twi", "target_work_item": wi_twi["id"], "rule_match": {"rule": "r-twi"}})["record"]
+        cli_db.link(fb_twi["id"], "sources", wi_twi["id"])
+
+        wi_lnk = cli_db.add("work_item", {"title": "Sources-link fallback", "status": "intake", "visibility": "private"})["record"]
+        fb_lnk = cli_db.add("feedback", {"title": "FB link", "rule_match": {"rule": "r-lnk"}})["record"]
+        cli_db.link(fb_lnk["id"], "sources", wi_lnk["id"])
+
+        q = dw_wi.WorkItems(cli_db, None, None)
+        all_by_id = {i["_id"]: i for i in q.all()}
+        self.assertIn(wi_id, all_by_id)
+        migrated_item = all_by_id[wi_id]
+        self.assertEqual(migrated_item["channel_origin"]["actor_slug"], "alice")
+        self.assertEqual(migrated_item["rule_match"], {"rule": "r-bug"})
+        self.assertEqual(migrated_item["repro_attempt"]["outcome"], "blocked")
+        self.assertEqual(len(migrated_item["reports"]), 1)
+        self.assertEqual(migrated_item["prep"]["path"], f"research/work-items/{model.alias_of(wi_id)}/notes.md")
+
+        # Fallback lookups via target_work_item and sources link both work in WorkItems.all() and load_feedback_for()
+        self.assertEqual(all_by_id[wi_twi["id"]]["rule_match"], {"rule": "r-twi"})
+        self.assertEqual(all_by_id[wi_lnk["id"]]["rule_match"], {"rule": "r-lnk"})
+        self.assertEqual(dw_wi.load_feedback_for(cli_db, wi_id)["id"], fb_id)
+        self.assertEqual(dw_wi.load_feedback_for(cli_db, wi_twi["id"])["id"], fb_twi["id"])
+        self.assertEqual(dw_wi.load_feedback_for(cli_db, wi_lnk["id"])["id"], fb_lnk["id"])
+
+    def test_mf2_operational_fields_collector_dedup_and_no_shared_leak(self):
+        """MF-2: 6 scheduling fields + private provenance + shared external dedup survive migration without leaking."""
+        from types import SimpleNamespace  # noqa: PLC0415
+        sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+        import data as dw_data  # noqa: PLC0415
+        import work_items as dw_wi  # noqa: PLC0415
+
+        db_path = self.tmp / "mf2.db"
+        b = LegacyStoreBuilder(db_path)
+        # 1. Private intake with all 6 previously dropped fields + operational provenance
+        in_priv, _, _ = b.add_record(
+            "intake",
+            {
+                "title": "Cannot reproduce gitlab bug",
+                "status": "declined",
+                "kind": "bug",
+                "project": "proj-a",
+                "source": "gitlab",
+                "ref": "org/repo#42",
+                "summary": "Private summary on intake",
+                "requester": "bob",
+                "links": ["https://gitlab.example/org/repo/-/issues/42"],
+                "history": [{"at": "2026-12-01T10:00:00Z", "by": "collector", "state": "new"}],
+                "waiting_on": "bob",
+                "reason": "no repro steps",
+                "reason_code": "cannot_reproduce",
+                "repro_released": ["run-repro-1"],
+                "input_ids": ["inp-101"],
+                "pre_release_mode_reason": "auto P2 soft",
+                "channel_origin": {"adapter": "gitlab"},
+            },
+        )
+        # 2. Shared 1:1 merged gitlab intake -> iteration (must keep source/ref on shared WI for dedup,
+        #    keep summary/requester/links/history ONLY on private FB, never in --project JSONL)
+        in_sh, _, _ = b.add_record(
+            "intake",
+            {
+                "title": "Shared gitlab issue",
+                "status": "linked",
+                "kind": "feature",
+                "project": "proj-a",
+                "source": "gitlab",
+                "ref": "org/repo#99",
+                "summary": "Sensitive chat discussion summary",
+                "requester": "carol@private.example",
+                "links": ["https://private.chat/msg/99"],
+                "history": [{"at": "2026-12-02T10:00:00Z", "by": "carol", "state": "new"}],
+                "channel_origin": {"adapter": "dingtalk", "conversation_id": "secret-conv"},
+            },
+        )
+        it_sh, _, _ = b.add_record(
+            "iteration",
+            {"title": "Shared gitlab iteration", "status": "in_progress", "project": "proj-a"},
+        )
+        b.add_link(in_sh, "led_to", it_sh)
+        b.close()
+
+        bak = self.tmp / "bak-mf2"
+        exp_proj = self.tmp / "exp-mf2-proj"
+        rep = mwi.run_migration(db_path, export_project_dir=exp_proj, apply=True, backup_dir=bak)
+        self.assertTrue(rep["ok"], rep)
+        id_map = json.loads((bak / "id_map.json").read_text(encoding="utf-8"))["id_map"]
+        priv_wi_id = id_map[in_priv]
+        sh_wi_id = id_map[it_sh]
+
+        # Project JSONL export must NOT leak private provenance of the shared 1:1 item.
+        proj_jsonl = (exp_proj / "proj-a" / "records.loome.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("Sensitive chat discussion summary", proj_jsonl)
+        self.assertNotIn("carol@private.example", proj_jsonl)
+        self.assertNotIn("https://private.chat/msg/99", proj_jsonl)
+        self.assertNotIn("secret-conv", proj_jsonl)
+        self.assertIn("org/repo#99", proj_jsonl)  # non-private external collector ref preserved
+
+        # WorkItems.all() and show() read all fields cleanly on both private and shared items.
+        cli_db = dw_data.Data(db_path)
+        q = dw_wi.WorkItems(cli_db, "proj-a", None)
+        all_by_id = {i["_id"]: i for i in q.all()}
+
+        priv_item = all_by_id[priv_wi_id]
+        self.assertEqual(priv_item["waiting_on"], "bob")
+        self.assertEqual(priv_item["reason"], "no repro steps")
+        self.assertEqual(priv_item["reason_code"], "cannot_reproduce")
+        self.assertEqual(priv_item["repro_released"], ["run-repro-1"])
+        self.assertEqual(priv_item["input_ids"], ["inp-101"])
+        self.assertEqual(priv_item["pre_release_mode_reason"], "auto P2 soft")
+        self.assertEqual(priv_item["ref"], "org/repo#42")
+        self.assertEqual(priv_item["summary"], "Private summary on intake")
+        self.assertEqual(priv_item["requester"], "bob")
+        self.assertEqual(len(priv_item["history"]), 1)
+
+        sh_item = all_by_id[sh_wi_id]
+        self.assertEqual(sh_item["ref"], "org/repo#99")
+        self.assertEqual(sh_item["summary"], "Sensitive chat discussion summary")
+        self.assertEqual(sh_item["requester"], "carol@private.example")
+        self.assertEqual(len(sh_item["history"]), 1)
+        sh_shown = q.show(sh_wi_id)
+        self.assertEqual(sh_shown["summary"], "Sensitive chat discussion summary")
+        self.assertEqual(sh_shown["requester"], "carol@private.example")
+
+        # External collector dedup: re-adding existing gitlab ref must NOT create a duplicate!
+        before_count = len(q.all())
+        add_args = SimpleNamespace(
+            source="gitlab", ref="org/repo#99", title="Shared gitlab issue",
+            summary="re-polled", requester="carol", assignee=None, type="feature",
+            repo=[], priority=None, link=[], received_at=None, due=None, by="collector",
+        )
+        dedup_res = q.add(add_args)
+        self.assertEqual(dedup_res["id"], sh_wi_id)
+        self.assertEqual(len(q.all()), before_count)
+
+        # Mutating & saving the shared item must NEVER leak sidecar fallback provenance onto the shared DB record!
+        raw_shared_after = cli_db.get(sh_wi_id)["data"]
+        self.assertNotIn("summary", raw_shared_after)
+        self.assertNotIn("requester", raw_shared_after)
+        self.assertEqual(raw_shared_after.get("links") or [], [])
+        self.assertEqual(raw_shared_after.get("history") or [], [])
+
+    def test_mf3_prep_path_rewritten_and_verified(self):
+        """MF-3: prep.path is rewritten from research/intake/<old> -> research/work-items/<WI-alias> and checked."""
+        db_path = self.tmp / "mf3.db"
+        b = LegacyStoreBuilder(db_path)
+        in_id, in_al, _ = b.add_record(
+            "intake",
+            {
+                "title": "Prep item",
+                "status": "new",
+                "project": "proj-a",
+                "prep": {"type": "feature", "path": "research/intake/IN-11223344/details.md"},
+            },
+        )
+        b.close()
+        bak = self.tmp / "bak-mf3"
+        rep = mwi.run_migration(db_path, apply=True, backup_dir=bak)
+        self.assertTrue(rep["ok"], rep)
+        id_map_doc = json.loads((bak / "id_map.json").read_text(encoding="utf-8"))
+        wi_id = id_map_doc["id_map"][in_id]
+        fb_id = id_map_doc["feedback_map"][in_id]
+
+        db = self.adapter.open_store(db_path)
+        try:
+            with db.tx():
+                fb_d = ops.head_data(db, db.get_record(fb_id))
+                self.assertEqual(fb_d["prep"]["path"], f"research/work-items/{model.alias_of(wi_id)}/details.md")
+                # Negative check: verify_migrated_store rejects any remaining research/intake/ prep.path
+                ops.update(db, fb_id, {"prep": {"type": "feature", "path": "research/intake/IN-bad/x.md"}}, None)
+            vres = mwi.verify_migrated_store(db, self.adapter)
+            self.assertFalse(vres["passed"])
+            self.assertTrue(any("legacy prep.path" in e for e in vres["errors"]), vres["errors"])
+        finally:
+            db.close()
+
+    def test_mf4_remaps_testrun_verifies_check_derived_from_pre_release_modes_and_decision_intake(self):
+        """MF-4: testrun.verifies, check.derived_from (ID + alias + :suffix/.suffix), pre_release_modes, decision.intake."""
+        db_path = self.tmp / "mf4.db"
+        b = LegacyStoreBuilder(db_path)
+        it_id, it_al, _ = b.add_record("iteration", {"title": "Target Release", "status": "ready", "project": "proj-a"})
+        task_id, task_al, _ = b.add_record("task", {"title": "Child Task", "status": "ready", "parent": it_id, "project": "proj-a"})
+        tx_it, tx_it_al, _ = b.add_record("iteration", {"title": "Purged iter", "status": "ready", "project": "team-x"})
+        in_pre, in_pre_al, _ = b.add_record(
+            "intake",
+            {
+                "title": "Pre-release gate item",
+                "status": "new",
+                "project": "proj-a",
+                "pre_release_modes": {
+                    it_id: {"source": "explicit", "confirmed": True},
+                    tx_it: {"source": "auto", "confirmed": False},
+                },
+            },
+        )
+        tr_list, _, _ = b.add_record(
+            "testrun",
+            {"title": "Suite list", "verifies": [it_al, task_al, tx_it_al], "project": "proj-a"},
+        )
+        tr_str, _, _ = b.add_record(
+            "testrun",
+            {"title": "Suite str", "verifies": task_al, "project": "proj-a"},
+        )
+        ck_alias, _, _ = b.add_record(
+            "check",
+            {
+                "title": "Alias & suffix check",
+                "status": "active",
+                "kind": "test",
+                "statement": "Verifies remapped aliases",
+                "derived_from": [task_al, f"{task_al}:AC1", f"{it_al}.AC2", in_pre],
+                "project": "proj-a",
+            },
+        )
+        dec_in, _, _ = b.add_record(
+            "decision",
+            {
+                "title": "Decision referencing intake & iteration",
+                "status": "decided",
+                "decided_by": "human:owner",
+                "intake": in_pre_al,
+                "iteration": it_id,
+                "project": "proj-a",
+            },
+        )
+        b.close()
+
+        bak = self.tmp / "bak-mf4"
+        rep = mwi.run_migration(db_path, purge_projects=["team-x"], apply=True, backup_dir=bak)
+        self.assertTrue(rep["ok"], rep)
+        id_map_doc = json.loads((bak / "id_map.json").read_text(encoding="utf-8"))
+        id_map = id_map_doc["id_map"]
+        alias_map = id_map_doc["alias_map"]
+
+        wi_it = id_map[it_id]
+        wi_task = id_map[task_id]
+        wi_in = id_map[in_pre]
+
+        db = self.adapter.open_store(db_path)
+        try:
+            with db.tx():
+                prm = ops.head_data(db, db.get_record(wi_in))["pre_release_modes"]
+                self.assertEqual(list(prm.keys()), [wi_it])
+                self.assertNotIn(tx_it, prm)
+
+                tr_list_d = ops.head_data(db, db.get_record(tr_list))
+                self.assertEqual(tr_list_d["verifies"], [alias_map[it_al], alias_map[task_al]])
+                tr_str_d = ops.head_data(db, db.get_record(tr_str))
+                self.assertEqual(tr_str_d["verifies"], alias_map[task_al])
+
+                ck_d = ops.head_data(db, db.get_record(ck_alias))
+                self.assertEqual(
+                    ck_d["derived_from"],
+                    [alias_map[task_al], f"{alias_map[task_al]}:AC1", f"{alias_map[it_al]}.AC2", wi_in],
+                )
+
+                dec_d = ops.head_data(db, db.get_record(dec_in))
+                self.assertEqual(dec_d["intake"], alias_map[in_pre_al])
+                self.assertEqual(dec_d["iteration"], wi_it)
+        finally:
+            db.close()
+
+    def test_mf5_wal_sqlite_backup_and_pre_mutation_cutover_ordering(self):
+        """MF-5: WAL-mode SQLite backups capture uncheckpointed rows; backups happen before any mutation; DB replaced before exports."""
+        sr = self.tmp / "state-mf5"
+        db_path = sr / "data" / "loome.db"
+        self._build_rich_legacy_db(db_path)
+
+        # Put loome.db and workflow/runs.db into WAL mode with uncheckpointed WAL frames!
+        (sr / "workflow").mkdir(parents=True, exist_ok=True)
+        runs_db = sr / "workflow" / "runs.db"
+        rcon = sqlite3.connect(str(runs_db))
+        rcon.execute("PRAGMA journal_mode=WAL")
+        rcon.execute("PRAGMA wal_autocheckpoint=0")
+        rcon.execute("CREATE TABLE runs (run_id TEXT PRIMARY KEY, intake_ref TEXT, start_args TEXT)")
+        rcon.execute("INSERT INTO runs VALUES ('run-wal-1', 'IN-11111111', '{}')")
+        rcon.commit()
+        # Keep a reader connection open while writing a second row so WAL cannot auto-checkpoint.
+        rcon_reader = sqlite3.connect(str(runs_db))
+        rcon_reader.execute("SELECT COUNT(*) FROM runs").fetchone()
+        rcon.execute("INSERT INTO runs VALUES ('run-wal-2', 'IN-22222222', '{}')")
+        rcon.commit()
+        self.assertTrue(Path(str(runs_db) + "-wal").is_file())
+        self.assertGreater(Path(str(runs_db) + "-wal").stat().st_size, 0)
+
+        # Pre-existing export files that must be backed up BEFORE mutation.
+        export_user = self.tmp / "mf5-exports" / "records.loome.jsonl"
+        export_user.parent.mkdir(parents=True, exist_ok=True)
+        export_user.write_text('{"sentinel": "pre-migration-user"}\n', encoding="utf-8")
+        export_proj = self.tmp / "mf5-exports" / "projects"
+        (export_proj / "proj-a").mkdir(parents=True, exist_ok=True)
+        (export_proj / "proj-a" / "records.loome.jsonl").write_text('{"sentinel": "pre-migration-proj"}\n', encoding="utf-8")
+
+        # Also plant a stale -wal file on loome.db to verify cutover cleans it up.
+        lcon = sqlite3.connect(str(db_path))
+        lcon.execute("PRAGMA journal_mode=WAL")
+        lcon.execute("PRAGMA wal_autocheckpoint=0")
+        lcon.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('wal_marker', 'in-wal')")
+        lcon.commit()
+        lcon.close()
+
+        # Verify ordering: os.replace happens BEFORE _write_exports!
+        events: list[str] = []
+        orig_replace = os.replace
+        orig_write_exports = mwi._write_exports
+
+        def spy_replace(src, dst):
+            if Path(dst) == db_path:
+                events.append("replace_db")
+            return orig_replace(src, dst)
+
+        def spy_write_exports(*args, **kwargs):
+            events.append("write_exports")
+            return orig_write_exports(*args, **kwargs)
+
+        bak = self.tmp / "bak-mf5"
+        try:
+            with mock.patch.object(mwi.os, "replace", side_effect=spy_replace), \
+                 mock.patch.object(mwi, "_write_exports", side_effect=spy_write_exports):
+                rep = mwi.run_migration(
+                    db_path,
+                    state_root=sr,
+                    export_user=export_user,
+                    export_project_dir=export_proj,
+                    purge_projects=["team-x"],
+                    apply=True,
+                    backup_dir=bak,
+                )
+        finally:
+            rcon_reader.close()
+            rcon.close()
+
+        self.assertTrue(rep["ok"], rep)
+        self.assertEqual(events, ["replace_db", "write_exports"])
+
+        # Backed-up runs.db MUST contain the uncheckpointed WAL row `run-wal-2`!
+        bak_rcon = sqlite3.connect(str(bak / "state" / "workflow" / "runs.db"))
+        try:
+            bak_run_ids = {r[0] for r in bak_rcon.execute("SELECT run_id FROM runs").fetchall()}
+        finally:
+            bak_rcon.close()
+        self.assertEqual(bak_run_ids, {"run-wal-1", "run-wal-2"})
+
+        # Backed-up loome.db MUST contain the uncheckpointed WAL meta row!
+        bak_lcon = sqlite3.connect(str(bak / "loome.db"))
+        try:
+            marker = bak_lcon.execute("SELECT value FROM meta WHERE key='wal_marker'").fetchone()
+        finally:
+            bak_lcon.close()
+        self.assertEqual(marker, ("in-wal",))
+
+        # Stale WAL/SHM sidecars of replaced loome.db were removed.
+        self.assertFalse(Path(str(db_path) + "-wal").exists())
+        self.assertFalse(Path(str(db_path) + "-shm").exists())
+
+        # Prior exports were backed up before being overwritten.
+        self.assertIn("pre-migration-user", (bak / "exports" / "records.loome.jsonl").read_text(encoding="utf-8"))
+        self.assertIn(
+            "pre-migration-proj",
+            (bak / "exports" / "projects" / "proj-a" / "records.loome.jsonl").read_text(encoding="utf-8"),
+        )
+
+    def test_mf7_one_to_n_telemetry_intake_never_parents_shared_iterations(self):
+        """MF-7: 1:N telemetry intake -> shared iterations yields standalone shared WIs + private child + relates."""
+        db_path = self.tmp / "mf7.db"
+        b = LegacyStoreBuilder(db_path)
+        tel_in, tel_al, _ = b.add_record(
+            "intake",
+            {
+                "title": "Telemetry spike causing 2 fixes",
+                "status": "linked",
+                "kind": "bug",
+                "bucket": "telemetry",
+                "source": "telemetry",
+                "project": "proj-a",
+            },
+        )
+        it_a, it_a_al, _ = b.add_record(
+            "iteration",
+            {"title": "Fix A", "status": "ready", "project": "proj-a", "legacy": [tel_al]},
+        )
+        it_b, it_b_al, _ = b.add_record(
+            "iteration",
+            {"title": "Fix B", "status": "in_progress", "project": "proj-a"},
+        )
+        b.add_link(tel_in, "led_to", it_a)
+        b.add_link(tel_in, "led_to", it_b)
+        b.close()
+
+        bak = self.tmp / "bak-mf7"
+        exp_proj = self.tmp / "exp-mf7-proj"
+        rep = mwi.run_migration(db_path, export_project_dir=exp_proj, apply=True, backup_dir=bak)
+        self.assertTrue(rep["ok"], rep)
+        id_map = json.loads((bak / "id_map.json").read_text(encoding="utf-8"))["id_map"]
+        wi_tel = id_map[tel_in]
+        wi_a = id_map[it_a]
+        wi_b = id_map[it_b]
+
+        db = self.adapter.open_store(db_path)
+        try:
+            with db.tx():
+                d_tel = ops.head_data(db, db.get_record(wi_tel))
+                d_a = ops.head_data(db, db.get_record(wi_a))
+                d_b = ops.head_data(db, db.get_record(wi_b))
+                self.assertEqual(d_a["visibility"], "shared")
+                self.assertIsNone(d_a.get("parent"))
+                self.assertEqual(d_b["visibility"], "shared")
+                self.assertIsNone(d_b.get("parent"))
+                self.assertEqual(d_tel["visibility"], "private")
+                first_target = id_map[min(it_a, it_b)]
+                second_target = id_map[max(it_a, it_b)]
+                self.assertEqual(d_tel["parent"], first_target)
+                self.assertIn({"rel": "relates", "dst": second_target}, ops.links_of(db, wi_tel)["out"])
+
+                # Negative check: verify_migrated_store rejects any shared work_item with a private parent.
+                ops.update(db, second_target, {"parent": wi_tel}, None)
+            vres = mwi.verify_migrated_store(db, self.adapter)
+            self.assertFalse(vres["passed"])
+            self.assertTrue(any("non-shared parent" in e for e in vres["errors"]), vres["errors"])
+        finally:
+            db.close()
+
+    def test_stops_issues_purges_aliases_and_merges_1to1_collisions(self):
+        """Non-blocking suggestion: _migrate_stops_issues drops purged aliases and merges 1:1 colliding entries."""
+        p = self.tmp / "issues.json"
+        p.write_text(
+            json.dumps({
+                "schema": 1,
+                "issues": {
+                    "IN-11111111": {"ref": "IN-11111111", "criteria": ["AC1"], "updated_at": "2026-12-01Z"},
+                    "IT-22222222": {"ref": "IT-22222222", "criteria": ["AC2"], "updated_at": "2026-12-02Z"},
+                    "IN-99999999": {"ref": "IN-99999999", "criteria": ["purged"]},
+                },
+            }),
+            encoding="utf-8",
+        )
+        res = mwi._migrate_stops_issues(
+            p,
+            id_map={},
+            alias_map={"IN-11111111": "WI-aaaaaaaa", "IT-22222222": "WI-aaaaaaaa"},
+            purged_ids=set(),
+            purged_aliases={"IN-99999999"},
+            apply=True,
+        )
+        self.assertEqual(res["dropped_purged"], 1)
+        out = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(list(out["issues"].keys()), ["WI-aaaaaaaa"])
+        self.assertEqual(out["issues"]["WI-aaaaaaaa"]["criteria"], ["AC1", "AC2"])
+        self.assertEqual(out["issues"]["WI-aaaaaaaa"]["updated_at"], "2026-12-02Z")
 
 
 if __name__ == "__main__":

@@ -455,7 +455,13 @@ class IntakeSyncTestCase(SyncTestCase):
 
     def test_optimistic_claim_start_pre_pull_and_concurrent_push_race(self):
         """[IT-fec9040a.AC7] intake start detects remote claims on pre-pull and recovers from true push races."""
+        # Configure dedicated central worktrees on both hosts (production multi-machine sync
+        # architecture: `records_sync()` only syncs dedicated env + central repos, never active
+        # working project checkouts).
+        self.ok(self.loome("sync", "--central-from", str(self.target), "--no-push", env=self.env))
+        self.ok(self.loome("sync", env=self.env))
         home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-ac7")
+        self.ok(self.loome("sync", "--central-from", str(target_b), "--no-push", env=env_b))
         for h in (self.home, home_b):
             self.set_sync_cfg(h, {"auto": True, "push": True, "intake_auto": True,
                                   "pull_ttl_seconds": 60, "push_debounce_seconds": 0})
@@ -557,6 +563,27 @@ class IntakeSyncTestCase(SyncTestCase):
         )
         self.assertEqual(lost_conflict["error"]["code"], "claimed")
         self.assertEqual(self.delivery(target_b, env_b, "data", "conflicts")["data"], [])
+
+    def test_records_sync_never_pushes_unpushed_user_commits_in_project_repo(self):
+        """MF-6 regression: without a central worktree, records_sync() must never commit/rebase/push project_repo."""
+        remote_head_before = self.g(self.project_remote, "rev-parse", "main").stdout.strip()
+        (self.target / "wip-unreviewed.txt").write_text("do not push this from background hook\n", encoding="utf-8")
+        self.g(self.target, "add", "wip-unreviewed.txt")
+        self.g(self.target, "commit", "-qm", "wip: unreviewed user commit")
+        local_head = self.g(self.target, "rev-parse", "HEAD").stdout.strip()
+        self.assertNotEqual(local_head, remote_head_before)
+
+        # Create a shared work_item so the store has project-part changes, then run records_sync().
+        self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "add",
+            "--source", "manual", "--ref", "2026-12-01-shared-no-central",
+            "--title", "Shared item without central", "--visibility", "shared",
+        )
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        # Project remote MUST NOT have received the user's unpushed commit or any background sync commit.
+        self.assertEqual(self.g(self.project_remote, "rev-parse", "main").stdout.strip(), remote_head_before)
+        self.assertEqual(self.g(self.target, "rev-parse", "HEAD").stdout.strip(), local_head)
 
 
 if __name__ == "__main__":

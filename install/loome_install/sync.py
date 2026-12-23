@@ -1309,7 +1309,7 @@ def pull(repo: Path, *, records_only: bool = False, pull_only: bool = False,
             return "has uncommitted changes; not pulled"
         # In push-capable records-only mode, commit a dirty records file first; in pull-only mode
         # never create a commit and treat all dirty tracked files as protected WIP.
-        own = sorted(p for p in dirty if _is_records_file(p, central) or (not central and p == PROJECT_RECORDS))
+        own = sorted(p for p in dirty if _is_records_file(p, central))
         if not pull_only and own:
             _ok, err = commit(repo, own, "loome sync: records",
                               describe=_records_message if central else None)
@@ -1986,15 +1986,6 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             c_conflicts = lambda: _central_conflicts(central)  # noqa: E731
             if pull_and_merge(central, CENTRAL_PATTERN, CENTRAL_PATTERN, c_core, c_conflicts, kw={"central": True}):
                 ready.append(("central", central, CENTRAL_PATTERN, c_core, c_files, c_conflicts, {"central": True}))
-        elif env_name != "bot":
-            for proj in project_repos(user):
-                p_core = lambda *, _r=proj, merge=True, export=True: _records_core(  # noqa: E731
-                    user, _r, "project", export=export, merge=merge,
-                )
-                p_files = lambda _r=proj: [PROJECT_RECORDS]  # noqa: E731
-                p_conflicts = lambda _r=proj: _conflict_count(_r / PROJECT_RECORDS)  # noqa: E731
-                if pull_and_merge(proj, PROJECT_RECORDS, PROJECT_RECORDS, p_core, p_conflicts):
-                    ready.append(("project", proj, PROJECT_RECORDS, p_core, p_files, p_conflicts, None))
         if not pull_only:
             for kind_tag, repo, label, core, files, conflicts, kw in ready:
                 export_and_push(repo, label, core, files, conflicts, kw=kw)

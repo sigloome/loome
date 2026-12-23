@@ -74,6 +74,7 @@ PRIVATE_ONLY_FIELDS = (
     "repro_attempt",
 )
 PRIVATE_ONLY_SET = frozenset(PRIVATE_ONLY_FIELDS)
+SIDECAR_PROVENANCE_FALLBACK_FIELDS = ("summary", "requester", "links", "ref", "source", "history")
 DECISIONS = {
     "accept": "ready",
     "decline": "declined",
@@ -212,6 +213,10 @@ def merge_sidecar(wi_data: dict, fb_data: dict | None) -> dict:
         for k in PRIVATE_ONLY_FIELDS:
             if k in fb_data and fb_data[k] is not None:
                 out[k] = fb_data[k]
+        for k in SIDECAR_PROVENANCE_FALLBACK_FIELDS:
+            if out.get(k) in (None, "", []) and fb_data.get(k) not in (None, "", []):
+                val = fb_data[k]
+                out[k] = list(val) if isinstance(val, list) else val
     return out
 
 
@@ -261,10 +266,11 @@ def load_feedback_for(db: Data, wi_id_or_rec: str | dict) -> dict | None:
     recs = load_feedback_records(db, wi_id_or_rec)
     if not recs:
         return None
-    # Prefer the deterministic primary sidecar (carrying wi_id), else oldest/first id.
+    # Prefer the deterministic primary sidecar (carrying wi_id or legacy target_work_item), else oldest/first id.
     wi_id = wi_id_or_rec["id"] if isinstance(wi_id_or_rec, dict) else wi_id_or_rec
     for r in recs:
-        if (r.get("data") or {}).get("wi_id") == wi_id:
+        fb_data = r.get("data") or {}
+        if (fb_data.get("wi_id") or fb_data.get("target_work_item")) == wi_id:
             return r
     return sorted(recs, key=lambda r: r.get("id", ""))[0]
 
@@ -662,16 +668,28 @@ def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
     item.setdefault("repos", [])
     item.setdefault("links", [])
     item.setdefault("visibility", "private" if item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate") else "shared")
-    # Merge private-only fields from the linked feedback sidecar into the in-memory view.
+    # Merge private-only fields and missing provenance fallback fields from the linked feedback
+    # sidecar into the in-memory view. Track fallback keys on shared items so `stored()` never
+    # leaks them back onto the shared `work_item` record on save.
+    fb_filled: dict = {}
     if isinstance(fb_data, dict):
         for k in PRIVATE_ONLY_FIELDS:
             if k in fb_data and fb_data[k] is not None:
                 item[k] = fb_data[k]
+        for k in SIDECAR_PROVENANCE_FALLBACK_FIELDS:
+            if item.get(k) in (None, "", []) and fb_data.get(k) not in (None, "", []):
+                val = fb_data[k]
+                copied = list(val) if isinstance(val, list) else val
+                item[k] = copied
+                if item.get("visibility") == "shared":
+                    fb_filled[k] = list(val) if isinstance(val, list) else val
     item.setdefault("reports", [])
     item.setdefault("callbacks", [])
     item["_id"], item["_alias"] = rec["id"], rec["alias"]
     item["_numbers"] = numbers(rec)
     item["_fb_orig"] = _sidecar_snapshot(item)
+    if fb_filled:
+        item["_fb_filled"] = fb_filled
     return item, rec["rev"]
 
 
@@ -688,8 +706,16 @@ def portable(path: Path, root: Path | None) -> str:
 
 
 def stored(item: dict) -> dict:
-    """Strip internal `_` keys AND private-only sidecar fields so `work_item` records stay clean."""
-    return {k: v for k, v in item.items() if not k.startswith("_") and k not in PRIVATE_ONLY_SET}
+    """Strip internal `_` keys, private-only sidecar fields, and unmodified sidecar fallbacks on shared work_items."""
+    fb_filled = item.get("_fb_filled") if item.get("visibility") == "shared" else None
+    out: dict = {}
+    for k, v in item.items():
+        if k.startswith("_") or k in PRIVATE_ONLY_SET:
+            continue
+        if fb_filled and k in fb_filled and v == fb_filled[k]:
+            continue
+        out[k] = v
+    return out
 
 
 def ident(item: dict) -> dict:
@@ -1401,7 +1427,7 @@ class WorkItems:
 
     # -- sidecar helpers
     def _feedback_map(self) -> dict[str, dict]:
-        """Batch-load all linked private feedback sidecars keyed by `wi_id`."""
+        """Batch-load all linked private feedback sidecars keyed by target `work_item` ID."""
         try:
             fb_recs = self.data.q(kind="feedback", limit=10000)
         except DataError as exc:
@@ -1409,10 +1435,24 @@ class WorkItems:
                 return {}
             raise
         out: dict[str, dict] = {}
+        missing_wi_ids: list[str] = []
         for fb in fb_recs:
-            wi_id = (fb.get("data") or {}).get("wi_id")
-            if isinstance(wi_id, str) and wi_id and wi_id not in out:
-                out[wi_id] = fb.get("data") or {}
+            fb_data = fb.get("data") or {}
+            wi_id = fb_data.get("wi_id") or fb_data.get("target_work_item")
+            if isinstance(wi_id, str) and wi_id:
+                if wi_id not in out:
+                    out[wi_id] = fb_data
+            elif isinstance(fb.get("id"), str):
+                missing_wi_ids.append(fb["id"])
+        if missing_wi_ids:
+            for full_fb in self.data.get_many(missing_wi_ids):
+                if not isinstance(full_fb, dict) or "error" in full_fb:
+                    continue
+                fb_data = full_fb.get("data") or {}
+                for edge in (full_fb.get("links") or {}).get("out", []):
+                    if edge.get("rel") == "sources" and isinstance(edge.get("dst"), str) and edge["dst"].startswith("wi-"):
+                        if edge["dst"] not in out:
+                            out[edge["dst"]] = fb_data
         return out
 
     # -- reads
@@ -2221,7 +2261,7 @@ class WorkItems:
             + [e["src"] for e in in_edges if e["rel"] in ("derived_from", "depends_on")]
         ))
         related = self._fetch_map(rel_ids)
-        merged_view = {**stored(item), **merge_sidecar({}, fb_data)}
+        merged_view = merge_sidecar(stored(item), fb_data)
         res = {**merged_view, **ident(item), "rev": rev, "prep_state": prep_state(item)}
         if fb is not None:
             res["feedback_id"] = fb["id"]
