@@ -244,7 +244,11 @@ def add(source: Path, person: Path, kind: str, name: str, args) -> str:
         raise LoomeError(f"{name!r}: the env repo already has an extension with this name")
     entry = {"kind": kind}
     _apply_metadata(entry, kind, args, is_add=True)
-    src = Path(args.from_).expanduser().resolve() if args.from_ else None
+    src = None
+    if args.from_ is not None:
+        if not args.from_.strip():
+            raise LoomeError("--from must not be empty")
+        src = Path(args.from_).expanduser().resolve()
     if kind in ("skill", "hook", "rule") and src is None:
         raise LoomeError(f"ext add {kind} needs --from")
     if kind == "hook":
@@ -311,6 +315,8 @@ def update(source: Path, person: Path, name: str, args) -> str:
     if kind == "skill":
         dest = person / "skills" / name
         if args.from_ is not None:
+            if not args.from_.strip():
+                raise LoomeError("--from must not be empty")
             raw = Path(args.from_).expanduser()
             if raw.is_symlink():
                 raise LoomeError(f"--from {args.from_}: expected a directory, not a symlink")
@@ -322,6 +328,8 @@ def update(source: Path, person: Path, name: str, args) -> str:
             _validate_skill_dir(dest, name, label=str(dest))
     elif kind == "hook":
         if args.from_ is not None:
+            if not args.from_.strip():
+                raise LoomeError("--from must not be empty")
             raw = Path(args.from_).expanduser()
             if raw.is_symlink():
                 raise LoomeError(f"--from {args.from_}: expected a file, not a symlink")
@@ -338,6 +346,8 @@ def update(source: Path, person: Path, name: str, args) -> str:
     elif kind == "rule":
         dest = person / "rules" / f"{name}.md"
         if args.from_ is not None:
+            if not args.from_.strip():
+                raise LoomeError("--from must not be empty")
             raw = Path(args.from_).expanduser()
             if raw.is_symlink():
                 raise LoomeError(f"--from {args.from_}: expected a file, not a symlink")
@@ -400,12 +410,49 @@ def set_enabled(person: Path, name: str, on: bool) -> str:
     return f"{'enabled' if on else 'disabled'} {name}"
 
 
-def remove(person: Path, name: str) -> str:
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def _snapshot_paths(person: Path, paths: list[str], snap_dir: Path) -> dict[str, Path | None]:
+    saved: dict[str, Path | None] = {}
+    for rel in paths:
+        src = person / rel
+        if src.is_dir() and not src.is_symlink():
+            dst = snap_dir / rel
+            shutil.copytree(src, dst, symlinks=True)
+            saved[rel] = dst
+        elif src.is_file() or src.is_symlink():
+            dst = snap_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dst, follow_symlinks=False)
+            saved[rel] = dst
+        else:
+            saved[rel] = None
+    return saved
+
+
+def _restore_paths(person: Path, saved: dict[str, Path | None]) -> None:
+    for rel, snap in saved.items():
+        target = person / rel
+        _remove_path(target)
+        if snap is not None:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if snap.is_dir() and not snap.is_symlink():
+                shutil.copytree(snap, target, symlinks=True)
+            else:
+                shutil.copy2(snap, target, follow_symlinks=False)
+
+
+def remove(person: Path, name: str, bin_dir: Path | None = None) -> str:
     exts = extensions.collect(person)
     if name not in exts:
         raise LoomeError(f"no extension {name!r} in {person}")
     kind = exts[name]["kind"]
-    bin_ = resolve_state_root(user_scope())[0] / "ext-removed" / time.strftime("%Y%m%d-%H%M%S")
+    bin_ = bin_dir or (resolve_state_root(user_scope())[0] / "ext-removed" / time.strftime("%Y%m%d-%H%M%S"))
     moved = []
     for path in {"skill": [person / "skills" / name], "hook": [person / "hooks" / name],
                  "rule": [person / "rules" / f"{name}.md"]}.get(kind, []):
@@ -580,6 +627,8 @@ def _mutate(source: Path, scope, person: Path, args, out, *, installed: bool = F
     custom_msg = getattr(args, "message", None)
     if custom_msg is not None and not custom_msg.strip():
         raise LoomeError("--message must not be empty")
+    env = args.env or extensions.environment(scope.root).get("env") or "local"
+    restore.environment(source, env, None)
     restore.check_person(person)
     # Refuse before editing the env repo, not after (restore makes the same check).
     changed = restore.landed_changes(scope, person, automatic=installed)
@@ -610,43 +659,63 @@ def _mutate(source: Path, scope, person: Path, args, out, *, installed: bool = F
             _check_shared_json_overlap(person, extensions.MANIFEST, args.name, "extensions")
             if kind == "connector":
                 _check_shared_json_overlap(person, "connectors.json", args.name, "servers")
-    if args.action == "add":
-        msg = add(source, person, args.kind, args.name, args)
-        default_msg = f"loome ext: add {args.kind} {args.name}"
-    elif args.action == "update":
-        msg = update(source, person, args.name, args)
-        default_msg = f"loome ext: update {kind} {args.name}"
-    elif args.action in ("enable", "disable"):
-        msg = set_enabled(person, args.name, args.action == "enable")
-        default_msg = f"loome ext: {args.action} {args.name}"
-    else:
-        msg = remove(person, args.name)
-        default_msg = f"loome ext: remove {args.name}"
-    commit_msg = custom_msg.strip() if custom_msg is not None else default_msg
-    print(f"loome ext: {msg}", file=out)
-    env = args.env or extensions.environment(scope.root).get("env") or "local"
-    if installed:
-        code, issues, missing = restore.apply_person(scope, env, person)
-        for issue in issues:
-            label = "CONFLICT" if code == restore.EXIT_BLOCKED else "PROBLEM"
-            print(f"{label} {issue}", file=out)
-        for name_ in missing:
-            print(f"MISSING secret {name_} (add it to ~/.loome/secrets.env or a configured store)",
-                  file=out)
-        if code == restore.EXIT_OK:
-            print("loome restore: ok", file=out)
-        elif code == restore.EXIT_BLOCKED:
-            next_cmd = (f"python3 ~/.loome/install/loome.py ext update {args.name}"
-                        if args.action != "remove"
-                        else "python3 ~/.loome/install/loome.py sync")
-            print(f"loome ext: restore blocked by conflict(s) above; resolve them, then run `{next_cmd}`",
-                  file=out)
-        elif code != restore.EXIT_MISSING:
-            print(f"loome ext: restore failed (exit {code}); nothing committed or pushed", file=out)
-    else:
-        code = restore.run(source, env, person, [], None, out)
-    if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
-        return code
+
+    rollback_on_restore_fail = args.action != "update" or is_replacement
+    remove_bin = (resolve_state_root(scope)[0] / "ext-removed" / time.strftime("%Y%m%d-%H%M%S")
+                  if args.action == "remove" else None)
+    with tempfile.TemporaryDirectory(prefix="loome-ext-snap-") as snap_dir:
+        saved = _snapshot_paths(person, paths, Path(snap_dir)) if rollback_on_restore_fail else {}
+        if args.action == "add":
+            msg = add(source, person, args.kind, args.name, args)
+            default_msg = f"loome ext: add {args.kind} {args.name}"
+        elif args.action == "update":
+            msg = update(source, person, args.name, args)
+            default_msg = f"loome ext: update {kind} {args.name}"
+        elif args.action in ("enable", "disable"):
+            msg = set_enabled(person, args.name, args.action == "enable")
+            default_msg = f"loome ext: {args.action} {args.name}"
+        else:
+            msg = remove(person, args.name, bin_dir=remove_bin)
+            default_msg = f"loome ext: remove {args.name}"
+        commit_msg = custom_msg.strip() if custom_msg is not None else default_msg
+        print(f"loome ext: {msg}", file=out)
+        if installed:
+            code, issues, missing = restore.apply_person(scope, env, person)
+            for issue in issues:
+                label = "CONFLICT" if code == restore.EXIT_BLOCKED else "PROBLEM"
+                print(f"{label} {issue}", file=out)
+            for name_ in missing:
+                print(f"MISSING secret {name_} (add it to ~/.loome/secrets.env or a configured store)",
+                      file=out)
+            if code == restore.EXIT_OK:
+                print("loome restore: ok", file=out)
+            elif code == restore.EXIT_BLOCKED:
+                if rollback_on_restore_fail:
+                    _restore_paths(person, saved)
+                    if remove_bin is not None and remove_bin.exists():
+                        shutil.rmtree(remove_bin)
+                next_cmd = (f"python3 ~/.loome/install/loome.py ext {args.action} {args.name}"
+                            if args.action in ("enable", "disable", "remove")
+                            else f"python3 ~/.loome/install/loome.py ext update {args.name}"
+                            if args.action == "update" and not is_replacement
+                            else "the command again")
+                print(f"loome ext: restore blocked by conflict(s) above; env repo changes were "
+                      f"rolled back where safe — resolve the conflict(s), then rerun {next_cmd}",
+                      file=out)
+            elif code != restore.EXIT_MISSING:
+                if rollback_on_restore_fail:
+                    _restore_paths(person, saved)
+                    if remove_bin is not None and remove_bin.exists():
+                        shutil.rmtree(remove_bin)
+                print(f"loome ext: restore failed (exit {code}); nothing committed or pushed", file=out)
+        else:
+            code = restore.run(source, env, person, [], None, out)
+            if code not in (restore.EXIT_OK, restore.EXIT_MISSING) and rollback_on_restore_fail:
+                _restore_paths(person, saved)
+                if remove_bin is not None and remove_bin.exists():
+                    shutil.rmtree(remove_bin)
+        if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
+            return code
     if not (person / ".git").exists():
         return code
     sync_code = _sync_change(scope, person, paths, commit_msg,

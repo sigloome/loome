@@ -776,17 +776,18 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         blocker.mkdir(parents=True)
         (blocker / "keep").write_text("user")
         before = self._head(self.remote, "main")
-        p_conflict = self._installed_ext("add", "skill", "clash-skill", "--from",
-                                         str(self.skill_src("clash-skill")))
+        clash_src = self.skill_src("clash-skill")
+        p_conflict = self._installed_ext("add", "skill", "clash-skill", "--from", str(clash_src))
         self.assertEqual(p_conflict.returncode, 1, p_conflict.stdout + p_conflict.stderr)
         self.assertIn("CONFLICT", p_conflict.stdout)
         self.assertEqual(self._head(self.remote, "main"), before)
         self.assertFalse((self.home / ".loome/user/skills/clash-skill").exists())
 
-        # Removing the blocker lets in-place ext update finish restoring, committing, and pushing.
+        # Removing the blocker lets retrying ext add succeed cleanly (since person was rolled back).
         (blocker / "keep").unlink()
         blocker.rmdir()
-        self.ok(self._installed_ext("update", "clash-skill"))
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.ok(self._installed_ext("add", "skill", "clash-skill", "--from", str(clash_src)))
         self.assertIn("clash-skill", self.links()[1])
         self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
 
@@ -890,18 +891,28 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         self.assertNotIn("bad", (self.person / "extensions.json").read_text())
         stray.unlink()
 
-        # Host pointer conflict prints recovery command (`ext update`).
-        blocker = self.home / ".claude/skills/clash2"
+        # Host pointer conflict during installed-copy `ext remove` rolls back person cleanly so retrying succeeds.
+        self.ok(self._installed_ext("add", "skill", "rm-clash", "--from", str(self.skill_src("rm-clash"))))
+        blocker = self.home / ".agents/skills/bob-notes"
+        blocker.unlink()
         blocker.mkdir(parents=True)
         (blocker / "keep").write_text("user")
-        p_blk = self._installed_ext("add", "skill", "clash2", "--from", str(self.skill_src("clash2")))
+        p_blk = self._installed_ext("remove", "rm-clash")
         self.assertEqual(p_blk.returncode, 1)
-        self.assertIn("ext update clash2", p_blk.stdout)
-        sh(self.person, "git", "checkout", "HEAD", "--", "extensions.json", env=self.env)
-        (self.person / "skills/clash2/SKILL.md").unlink()
-        (self.person / "skills/clash2").rmdir()
+        self.assertIn("ext remove rm-clash", p_blk.stdout)
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.assertTrue((self.person / "skills/rm-clash/SKILL.md").is_file())
         (blocker / "keep").unlink()
         blocker.rmdir()
+        self.ok(self._installed_ext("remove", "rm-clash"))
+        self.assertFalse((self.person / "skills/rm-clash").exists())
+        self.assertEqual(self._head(self.person), self._head(self.remote, "main"))
+
+        # Invalid --env and empty --from fail with exit 2 BEFORE mutating person.
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--env", "nonexistent").returncode, 2)
+        self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+        self.assertEqual(self._installed_ext("update", "bob-notes", "--from", "").returncode, 2)
+        self.assertEqual(self._installed_ext("add", "rule", "r-empty", "--from", "   ").returncode, 2)
 
         # Whitespace --message, mismatched flags, symlink --from on hook/rule, clearing metadata, same-path --from.
         self.assertEqual(self._installed_ext("update", "bob-notes", "-m", "   ").returncode, 2)
