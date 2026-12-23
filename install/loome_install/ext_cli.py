@@ -417,16 +417,23 @@ def _remove_path(path: Path) -> None:
         shutil.rmtree(path)
 
 
+def _inside_dir(base: Path, target: Path) -> Path:
+    resolved_base = base.resolve()
+    resolved_target = (base / target).resolve() if not target.is_absolute() else target.resolve()
+    if not resolved_target.is_relative_to(resolved_base) or resolved_target == resolved_base:
+        raise LoomeError(f"{target}: path must stay inside {base}")
+    return resolved_target
+
+
 def _snapshot_paths(person: Path, paths: list[str], snap_dir: Path) -> dict[str, Path | None]:
     saved: dict[str, Path | None] = {}
     for rel in paths:
-        src = person / rel
+        src = _inside_dir(person, Path(rel))
+        dst = _inside_dir(snap_dir, Path(rel))
         if src.is_dir() and not src.is_symlink():
-            dst = snap_dir / rel
             shutil.copytree(src, dst, symlinks=True)
             saved[rel] = dst
         elif src.is_file() or src.is_symlink():
-            dst = snap_dir / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst, follow_symlinks=False)
             saved[rel] = dst
@@ -437,7 +444,7 @@ def _snapshot_paths(person: Path, paths: list[str], snap_dir: Path) -> dict[str,
 
 def _restore_paths(person: Path, saved: dict[str, Path | None]) -> None:
     for rel, snap in saved.items():
-        target = person / rel
+        target = _inside_dir(person, Path(rel))
         _remove_path(target)
         if snap is not None:
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -627,6 +634,8 @@ def _mutate(source: Path, scope, person: Path, args, out, *, installed: bool = F
     custom_msg = getattr(args, "message", None)
     if custom_msg is not None and not custom_msg.strip():
         raise LoomeError("--message must not be empty")
+    if not extensions.NAME_RE.match(args.name or ""):
+        raise LoomeError(f"{args.name!r}: names are lower-case letters, digits, '.', '_' or '-'")
     env = args.env or extensions.environment(scope.root).get("env") or "local"
     restore.environment(source, env, person)
     restore.check_person(person)
@@ -641,6 +650,11 @@ def _mutate(source: Path, scope, person: Path, args, out, *, installed: bool = F
     paths = _ext_paths(kind, args.name)
     is_replacement = args.action == "update" and any(
         getattr(args, attr, None) is not None for attr in ("from_", "server", "git", "ref")
+    )
+    has_metadata_flags = args.action == "update" and any(
+        getattr(args, attr, None) is not None
+        for attr in ("description", "version", "hosts", "requires_command",
+                     "requires_secret", "event", "matcher", "timeout", "path", "of")
     )
     check_overlap = args.action != "update" or is_replacement
     if (person / ".git").exists():
@@ -660,61 +674,65 @@ def _mutate(source: Path, scope, person: Path, args, out, *, installed: bool = F
             if kind == "connector":
                 _check_shared_json_overlap(person, "connectors.json", args.name, "servers")
 
-    rollback_on_restore_fail = args.action != "update" or is_replacement
+    # Non-replacement `ext update` snapshots only extensions.json so user-edited extension files
+    # stay intact while metadata edits are still rolled back cleanly if restore fails.
+    snap_paths = paths if (args.action != "update" or is_replacement) else [extensions.MANIFEST]
     remove_bin = (resolve_state_root(scope)[0] / "ext-removed"
                   / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{os.urandom(2).hex()}"
                   if args.action == "remove" else None)
     with tempfile.TemporaryDirectory(prefix="loome-ext-snap-") as snap_dir:
-        saved = _snapshot_paths(person, paths, Path(snap_dir)) if rollback_on_restore_fail else {}
+        saved = _snapshot_paths(person, snap_paths, Path(snap_dir))
 
         def rollback() -> None:
-            if not rollback_on_restore_fail:
-                return
             _restore_paths(person, saved)
             if remove_bin is not None and remove_bin.exists():
                 shutil.rmtree(remove_bin)
 
-        if args.action == "add":
-            msg = add(source, person, args.kind, args.name, args)
-            default_msg = f"loome ext: add {args.kind} {args.name}"
-        elif args.action == "update":
-            msg = update(source, person, args.name, args)
-            default_msg = f"loome ext: update {kind} {args.name}"
-        elif args.action in ("enable", "disable"):
-            msg = set_enabled(person, args.name, args.action == "enable")
-            default_msg = f"loome ext: {args.action} {args.name}"
-        else:
-            msg = remove(person, args.name, bin_dir=remove_bin)
-            default_msg = f"loome ext: remove {args.name}"
-        commit_msg = custom_msg.strip() if custom_msg is not None else default_msg
-        print(f"loome ext: {msg}", file=out)
-        if installed:
-            code, issues, missing = restore.apply_person(scope, env, person)
-            for issue in issues:
-                label = "CONFLICT" if code == restore.EXIT_BLOCKED else "PROBLEM"
-                print(f"{label} {issue}", file=out)
-            for name_ in missing:
-                print(f"MISSING secret {name_} (add it to ~/.loome/secrets.env or a configured store)",
-                      file=out)
-            if code == restore.EXIT_OK:
-                print("loome restore: ok", file=out)
-            elif code == restore.EXIT_BLOCKED:
-                rollback()
-                next_cmd = (f"python3 ~/.loome/install/loome.py ext {args.action} {args.name}"
-                            if args.action in ("enable", "disable", "remove")
-                            else f"python3 ~/.loome/install/loome.py ext update {args.name}"
-                            if args.action == "update" and not is_replacement
-                            else "the command")
-                print(f"loome ext: restore blocked by conflict(s) above; env repo changes were "
-                      f"rolled back where safe — resolve the conflict(s), then rerun {next_cmd}",
-                      file=out)
-            elif code != restore.EXIT_MISSING:
-                rollback()
-                print(f"loome ext: restore failed (exit {code}); nothing committed or pushed", file=out)
-        else:
-            code = restore.run(source, env, person, [], None, out)
-            if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
-                rollback()
+        try:
+            if args.action == "add":
+                msg = add(source, person, args.kind, args.name, args)
+                default_msg = f"loome ext: add {args.kind} {args.name}"
+            elif args.action == "update":
+                msg = update(source, person, args.name, args)
+                default_msg = f"loome ext: update {kind} {args.name}"
+            elif args.action in ("enable", "disable"):
+                msg = set_enabled(person, args.name, args.action == "enable")
+                default_msg = f"loome ext: {args.action} {args.name}"
+            else:
+                msg = remove(person, args.name, bin_dir=remove_bin)
+                default_msg = f"loome ext: remove {args.name}"
+            commit_msg = custom_msg.strip() if custom_msg is not None else default_msg
+            print(f"loome ext: {msg}", file=out)
+            if installed:
+                code, issues, missing = restore.apply_person(scope, env, person)
+                for issue in issues:
+                    label = "CONFLICT" if code == restore.EXIT_BLOCKED else "PROBLEM"
+                    print(f"{label} {issue}", file=out)
+                for name_ in missing:
+                    print(f"MISSING secret {name_} (add it to ~/.loome/secrets.env or a configured store)",
+                          file=out)
+                if code == restore.EXIT_OK:
+                    print("loome restore: ok", file=out)
+                elif code == restore.EXIT_BLOCKED:
+                    rollback()
+                    next_cmd = (f"python3 ~/.loome/install/loome.py ext {args.action} {args.name}"
+                                if args.action in ("enable", "disable", "remove")
+                                else f"python3 ~/.loome/install/loome.py ext update {args.name}"
+                                if args.action == "update" and not is_replacement and not has_metadata_flags
+                                else "the command")
+                    print(f"loome ext: restore blocked by conflict(s) above; env repo changes were "
+                          f"rolled back where safe — resolve the conflict(s), then rerun {next_cmd}",
+                          file=out)
+                elif code != restore.EXIT_MISSING:
+                    rollback()
+                    print(f"loome ext: restore failed (exit {code}); nothing committed or pushed", file=out)
+            else:
+                code = restore.run(source, env, person, [], None, out)
+                if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
+                    rollback()
+        except Exception:
+            rollback()
+            raise
         if code not in (restore.EXIT_OK, restore.EXIT_MISSING):
             return code
     if not (person / ".git").exists():

@@ -610,6 +610,7 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         return sh(repo, "git", "log", "-1", "--format=%s", env=self.env).stdout.strip()
 
     def test_ext_update_in_place_validates_restores_commits_and_pushes(self):
+        """[IT-1ec315fe] In-place ext update validates, restores, commits, and pushes edits."""
         self.ok(self.ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes"))))
         # Unrelated dirty file in env repo must stay uncommitted.
         (self.person / "README.md").write_text("# unrelated wip\n")
@@ -741,6 +742,7 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         self.assertEqual(self.ext("update", "bob-mcp", "--from", str(rule_v2)).returncode, 2)
 
     def test_installed_copy_runs_mutating_ext_commands(self):
+        """[IT-1ec315fe] Mutating ext commands run directly from ~/.loome/install/loome.py."""
         # All mutating ext commands work directly from ~/.loome/install/loome.py without <src>.
         p_add = self.ok(self._installed_ext("add", "skill", "bob-notes", "--from", str(self.skill_src("bob-notes")),
                                             "-m", "installed add"))
@@ -941,6 +943,58 @@ class ExtAutoSyncTests(ExtensionsTestCase):
         help_out = self.ok(self._installed_ext("--help")).stdout
         for code_str in ("0 ", "1 ", "2 ", "3 "):
             self.assertIn(code_str, help_out)
+
+    def test_ext_rejects_traversal_and_rolls_back_on_exception_and_metadata_failure(self):
+        """[IT-1ec315fe] Path traversal rejected before snapshot; exceptions & metadata updates roll back."""
+        # 1. Path traversal in NAME is rejected before snapshotting outside person (even without .git).
+        non_git_person = self.tmp / "plain-env"
+        non_git_person.mkdir()
+        outside_target = self.tmp / "outside-target"
+        outside_target.mkdir()
+        (outside_target / "keep.txt").write_text("precious")
+        p_trav = self._installed_ext("add", "skill", "../../outside-target", "--from",
+                                     str(self.skill_src("trav-src")), "--person", str(non_git_person))
+        self.assertEqual(p_trav.returncode, 2)
+        self.assertIn("lower-case letters", p_trav.stderr)
+        self.assertEqual((outside_target / "keep.txt").read_text(), "precious")
+
+        # 2. Source-checkout restore.run() exception (e.g. hand-written config/connectors.json) rolls back
+        #    ext add and ext remove cleanly and leaves no orphaned ext-removed backup.
+        self.ok(self.ext("add", "skill", "bob-keep", "--from", str(self.skill_src("bob-keep"))))
+        conn_cfg = self.home / ".loome/config/connectors.json"
+        saved_conn = conn_cfg.read_text()
+        conn_cfg.write_text(json.dumps({"servers": {}}))  # lacks generated_by: "loome restore"
+        try:
+            p_add_exc = self.ext("add", "skill", "bob-exc", "--from", str(self.skill_src("bob-exc")))
+            self.assertEqual(p_add_exc.returncode, 2)
+            self.assertFalse((self.person / "skills/bob-exc").exists())
+            self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+
+            p_rm_exc = self.ext("remove", "bob-keep")
+            self.assertEqual(p_rm_exc.returncode, 2)
+            self.assertTrue((self.person / "skills/bob-keep/SKILL.md").is_file())
+            self.assertEqual(sh(self.person, "git", "status", "--porcelain", env=self.env).stdout.strip(), "")
+            self.assertFalse(list((self.home / ".loome/local/ext-removed").glob("*/skills/bob-keep")))
+        finally:
+            conn_cfg.write_text(saved_conn)
+
+        # 3. Metadata-only ext update rolls back extensions.json on blocked restore while keeping user skill edits.
+        (self.person / "skills/bob-keep/extra.md").write_text("user edit\n")
+        blocker = self.home / ".agents/skills/bob-keep"
+        blocker.unlink()
+        blocker.mkdir(parents=True)
+        (blocker / "keep").write_text("user")
+        before_manifest = (self.person / "extensions.json").read_text()
+        p_meta = self._installed_ext("update", "bob-keep", "--description", "meta-should-rollback")
+        self.assertEqual(p_meta.returncode, 1)
+        self.assertIn("rerun the command", p_meta.stdout)
+        self.assertEqual((self.person / "extensions.json").read_text(), before_manifest)
+        self.assertEqual((self.person / "skills/bob-keep/extra.md").read_text(), "user edit\n")
+        (blocker / "keep").unlink()
+        blocker.rmdir()
+        self.ok(self._installed_ext("update", "bob-keep", "--description", "meta-applied"))
+        self.assertEqual(json.loads((self.person / "extensions.json").read_text())["extensions"]["bob-keep"]["description"],
+                         "meta-applied")
 
 
 if __name__ == "__main__":

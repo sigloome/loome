@@ -48,7 +48,7 @@ Read this before starting a task in an environment that uses loome. It holds the
 | A permission prompt just fired (short check on whether it can run automatically), or auditing recent permission prompts and "继续" nudges across hosts | `auditing-permission-prompts` |
 | The loome install looks broken or incomplete, or the pre-commit check fails | `loome-doctor` |
 | Setting up or recovering a loome environment (new machine, a project repo, an old workspace brought over) | `setting-up-loome` |
-| A user adds, lists, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
+| A user adds, lists, updates, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
 | Polishing Chinese prose or bot outbound replies to remove boilerplate and repetition (manual-only: `/humanizer-zh`) | `humanizer-zh` |
 | Designing, implementing, updating or reviewing a CLI that agents will invoke (plain commands, output flags, stable exit codes) | `writing-agent-clis` |
 
