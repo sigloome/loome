@@ -759,6 +759,91 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
         self.assertIn("broken callback_hooks reference", d.stdout)
 
+    def test_ac3_doctor_validates_trusted_requesters_whitelist(self):
+        self.ok(self.loome("init", "--to", str(self.proj), "--owner", "alice", "--yes"))
+        ir_path = self.proj / ".loome/config/intake-rules.json"
+        base_ir = json.loads(ir_path.read_text(encoding="utf-8"))
+
+        def run_doc():
+            return subprocess.run(
+                [sys.executable, "-B", str(self.home / ".loome/install/loome.py"), "doctor", "--user"],
+                cwd=self.proj, env=self.env, capture_output=True, text=True,
+            )
+
+        # Valid inline empty/populated + relative/absolute trusted_requesters_file -> exit 0.
+        wl_rel = ir_path.parent / "trusted.json"
+        wl_rel.write_text(json.dumps({"schema_version": 1, "requesters": []}), encoding="utf-8")
+        ir = json.loads(json.dumps(base_ir))
+        ir["trusted_requesters"] = ["$owner", "bob"]
+        ir["trusted_requesters_file"] = "trusted.json"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+
+        wl_abs = self.tmp / "abs-trusted.json"
+        wl_abs.write_text(json.dumps({"schema_version": 1, "requesters": ["carol"]}), encoding="utf-8")
+        ir["trusted_requesters"] = []
+        ir["trusted_requesters_file"] = str(wl_abs)
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+
+        # Invalid inline trusted_requesters -> PROBLEM (exit 1).
+        for bad_inline in ("bob", [123], [""], ["   "], None):
+            ir = json.loads(json.dumps(base_ir))
+            ir["trusted_requesters"] = bad_inline
+            ir_path.write_text(json.dumps(ir), encoding="utf-8")
+            d = run_doc()
+            self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+            self.assertIn("PROBLEM workflow", d.stdout)
+            self.assertIn("'trusted_requesters' must be a list of non-empty strings", d.stdout)
+
+        # Invalid trusted_requesters_file: empty/non-string, missing, symlink, bad JSON, non-object, schema, requesters.
+        for bad_ref in ("", "   ", 123, None):
+            ir = json.loads(json.dumps(base_ir))
+            ir["trusted_requesters_file"] = bad_ref
+            ir_path.write_text(json.dumps(ir), encoding="utf-8")
+            d = run_doc()
+            self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+            self.assertIn("'trusted_requesters_file' must be a non-empty string", d.stdout)
+
+        ir = json.loads(json.dumps(base_ir))
+        ir["trusted_requesters_file"] = "missing.json"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("does not exist", d.stdout)
+
+        sym_wl = ir_path.parent / "sym-trusted.json"
+        sym_wl.symlink_to(wl_rel)
+        ir["trusted_requesters_file"] = "sym-trusted.json"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("must not be a symlink", d.stdout)
+
+        bad_wl = ir_path.parent / "bad-trusted.json"
+        ir["trusted_requesters_file"] = "bad-trusted.json"
+        ir_path.write_text(json.dumps(ir), encoding="utf-8")
+        bad_wl.write_text("{not valid json", encoding="utf-8")
+        d = run_doc()
+        self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+        self.assertIn("invalid trusted_requesters_file", d.stdout)
+
+        for payload, needle in (
+            (["alice"], "must be a JSON object"),
+            (None, "must be a JSON object"),
+            ({"schema_version": True, "requesters": []}, "unsupported schema_version True"),
+            ({"schema_version": 2, "requesters": []}, "unsupported schema_version 2"),
+            ({"schema_version": 1}, "'requesters' must be a list of non-empty strings"),
+            ({"schema_version": 1, "requesters": "alice"}, "'requesters' must be a list of non-empty strings"),
+            ({"schema_version": 1, "requesters": [""]}, "'requesters' must be a list of non-empty strings"),
+        ):
+            bad_wl.write_text(json.dumps(payload), encoding="utf-8")
+            d = run_doc()
+            self.assertEqual(d.returncode, 1, d.stdout + d.stderr)
+            self.assertIn(needle, d.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

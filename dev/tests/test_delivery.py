@@ -2192,5 +2192,220 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertNotIn("the gate could not be judged", proc_explicit.stdout)
 
 
+class IntakeTrustedWhitelistTests(DeliveryTestCase):
+    @staticmethod
+    def _intake_mod():
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import intake as intake_mod  # noqa: PLC0415
+        return intake_mod
+
+    def test_load_rules_trusted_requesters_inline_file_merge_and_errors(self):
+        intake_mod = self._intake_mod()
+        rules_dir = self.repo / "project" / "delivery"
+
+        # Inline only (including $owner) and empty list [].
+        p_inline = rules_dir / "inline.json"
+        write_json(p_inline, {
+            "schema_version": 1, "owner": "alice",
+            "trusted_requesters": ["bob", "$owner", "bob"],
+            "rules": [],
+        })
+        loaded = intake_mod.load_rules(p_inline)
+        self.assertEqual(loaded["trusted_requesters"], ["bob", "$owner"])
+
+        p_empty = rules_dir / "empty.json"
+        write_json(p_empty, {"schema_version": 1, "owner": "alice", "trusted_requesters": [], "rules": []})
+        self.assertEqual(intake_mod.load_rules(p_empty)["trusted_requesters"], [])
+
+        # Relative external file (also empty [] allowed).
+        rel_wl = rules_dir / "trusted-rel.json"
+        write_json(rel_wl, {"schema_version": 1, "requesters": ["carol", "bob", "dave"]})
+        p_rel = rules_dir / "rel.json"
+        write_json(p_rel, {
+            "schema_version": 1, "owner": "alice",
+            "trusted_requesters": ["bob", "$owner"],
+            "trusted_requesters_file": "trusted-rel.json",
+            "rules": [],
+        })
+        self.assertEqual(
+            intake_mod.load_rules(p_rel)["trusted_requesters"],
+            ["bob", "$owner", "carol", "dave"],
+        )
+
+        # Absolute external file and ~ expansion.
+        abs_wl = self.tmp / "abs-trusted.json"
+        write_json(abs_wl, {"schema_version": 1, "requesters": []})
+        p_abs = rules_dir / "abs.json"
+        write_json(p_abs, {
+            "schema_version": 1, "owner": "alice",
+            "trusted_requesters_file": str(abs_wl),
+            "rules": [],
+        })
+        self.assertEqual(intake_mod.load_rules(p_abs)["trusted_requesters"], [])
+
+        home_wl = self.home / "home-trusted.json"
+        write_json(home_wl, {"schema_version": 1, "requesters": ["erin"]})
+        p_home = rules_dir / "home.json"
+        write_json(p_home, {
+            "schema_version": 1, "owner": "alice",
+            "trusted_requesters_file": "~/home-trusted.json",
+            "rules": [],
+        })
+        old_home = os.environ.get("HOME")
+        os.environ["HOME"] = str(self.home)
+        try:
+            self.assertEqual(intake_mod.load_rules(p_home)["trusted_requesters"], ["erin"])
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+
+        # Invalid inline trusted_requesters.
+        for bad_inline in ("bob", [123], [""], ["   "], None):
+            write_json(p_inline, {"schema_version": 1, "trusted_requesters": bad_inline, "rules": []})
+            with self.assertRaises(intake_mod.IntakeError):
+                intake_mod.load_rules(p_inline)
+
+        # Invalid trusted_requesters_file cases: missing, bad JSON, non-object, symlink, schema_version, requesters.
+        p_bad = rules_dir / "bad.json"
+        for bad_ref in ("missing.json", "", "   ", 123, None):
+            write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": bad_ref, "rules": []})
+            with self.assertRaises(intake_mod.IntakeError):
+                intake_mod.load_rules(p_bad)
+
+        bad_wl = rules_dir / "bad-wl.json"
+        write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "bad-wl.json", "rules": []})
+        bad_wl.write_text("{broken json", encoding="utf-8")
+        with self.assertRaises(intake_mod.IntakeError):
+            intake_mod.load_rules(p_bad)
+
+        for payload in (["alice"], None, {"schema_version": 2, "requesters": []},
+                        {"schema_version": True, "requesters": []},
+                        {"requesters": ["alice"]},
+                        {"schema_version": 1},
+                        {"schema_version": 1, "requesters": "alice"},
+                        {"schema_version": 1, "requesters": [123]},
+                        {"schema_version": 1, "requesters": [""]},
+                        {"schema_version": 1, "requesters": ["   "]}):
+            write_json(bad_wl, payload)
+            with self.assertRaises(intake_mod.IntakeError):
+                intake_mod.load_rules(p_bad)
+
+        sym_wl = rules_dir / "sym-wl.json"
+        sym_wl.symlink_to(rel_wl)
+        write_json(p_bad, {"schema_version": 1, "trusted_requesters_file": "sym-wl.json", "rules": []})
+        with self.assertRaises(intake_mod.IntakeError):
+            intake_mod.load_rules(p_bad)
+
+    def test_rule_matches_and_apply_rules_with_trusted_requesters(self):
+        intake_mod = self._intake_mod()
+        rule_req = {"id": "trusted", "when": {"requester": ["$trusted_requesters"]},
+                    "then": {"priority": "P1", "auto_start": True}}
+
+        # 3-arg backwards compatibility: $trusted_requesters without arg matches nothing.
+        self.assertFalse(intake_mod.rule_matches(rule_req, {"requester": "bob"}, "alice"))
+        self.assertTrue(intake_mod.rule_matches(
+            {"id": "o", "when": {"requester": ["$owner"]}}, {"requester": "alice"}, "alice"))
+
+        # Expanding $owner inside trusted_requesters and empty whitelist -> False.
+        self.assertTrue(intake_mod.rule_matches(rule_req, {"requester": "alice"}, "alice", ["$owner", "bob"]))
+        self.assertTrue(intake_mod.rule_matches(rule_req, {"requester": "bob"}, "alice", ["$owner", "bob"]))
+        self.assertFalse(intake_mod.rule_matches(rule_req, {"requester": "alice"}, None, ["$owner"]))
+        self.assertFalse(intake_mod.rule_matches(rule_req, {"requester": "bob"}, "alice", []))
+
+        # text_any does NOT expand $trusted_requesters.
+        text_rule = {"id": "t", "when": {"text_any": ["$trusted_requesters"]}}
+        self.assertFalse(intake_mod.rule_matches(
+            text_rule, {"title": "bob reported", "summary": ""}, "alice", ["bob"]))
+
+        # apply_rules with in-memory rules dict (without load_rules): non-bug accepted, bug gets rule_match, other untouched.
+        rules_mem = {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "trusted_requesters": ["$owner", "bob", "bob"],
+            "rules": [
+                {"id": "trusted-bug", "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
+                 "then": {"priority": "P1", "auto_start": True}},
+                {"id": "trusted-any", "when": {"requester": ["$trusted_requesters"]},
+                 "then": {"auto_start": True}},
+            ],
+        }
+        feat = {"status": "new", "kind": "feature", "requester": "bob", "history": []}
+        self.assertEqual(intake_mod.apply_rules(feat, rules_mem, at="2026-12-23T00:00:00Z"), "trusted-any")
+        self.assertEqual((feat["status"], feat["priority"], feat["auto_start"]), ("accepted", "P2", True))
+
+        bug = {"status": "new", "kind": "bug", "requester": "alice", "history": []}
+        self.assertIsNone(intake_mod.apply_rules(bug, rules_mem, at="2026-12-23T00:00:00Z"))
+        self.assertEqual(bug["status"], "new")
+        self.assertEqual(bug["rule_match"], {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
+
+        stranger = {"status": "new", "kind": "feature", "requester": "eve", "history": []}
+        self.assertIsNone(intake_mod.apply_rules(stranger, rules_mem, at="2026-12-23T00:00:00Z"))
+        self.assertEqual(stranger["status"], "new")
+        self.assertNotIn("rule_match", stranger)
+
+        empty_rules = {**rules_mem, "trusted_requesters": []}
+        nobody = {"status": "new", "kind": "feature", "requester": "bob", "history": []}
+        self.assertIsNone(intake_mod.apply_rules(nobody, empty_rules, at="2026-12-23T00:00:00Z"))
+        self.assertEqual(nobody["status"], "new")
+
+    def test_apply_rules_cli_persists_bug_rule_match_and_accepts_across_sources(self):
+        # Start without bob/carol in whitelist: items stay new without rule_match.
+        base_rules = {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "trusted_requesters": ["$owner"],
+            "rules": [
+                {"id": "trusted-bug", "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
+                 "then": {"priority": "P1", "auto_start": True}},
+                {"id": "trusted-any", "when": {"requester": ["$trusted_requesters"]},
+                 "then": {"auto_start": True}},
+            ],
+        }
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", base_rules)
+
+        b_bug = self.add("w1", "bot bug", "bot", "--requester", "bob", "--kind", "bug")
+        g_feat = self.add("w2", "gitlab feat", "gitlab", "--requester", "bob", "--kind", "feature")
+        c_imp = self.add("w3", "chat imp", "chat", "--requester", "carol", "--kind", "improvement")
+        t_chore = self.add("w4", "tapd chore", "tapd", "--requester", "carol", "--kind", "chore")
+        other = self.add("w5", "stranger feat", "chat", "--requester", "mallory", "--kind", "feature")
+        for x in (b_bug, g_feat, c_imp, t_chore, other):
+            self.assertEqual(x["status"], "new")
+            self.assertNotIn("rule_match", x)
+
+        # Update whitelist via external file + inline and run `intake apply-rules`.
+        wl_path = self.repo / "project" / "delivery" / "trusted-requesters.json"
+        write_json(wl_path, {"schema_version": 1, "requesters": ["carol"]})
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", {
+            **base_rules,
+            "trusted_requesters": ["$owner", "bob"],
+            "trusted_requesters_file": "trusted-requesters.json",
+        })
+
+        changed = self.ok("intake", "apply-rules")
+        by_id = {c["id"]: c for c in changed}
+        self.assertEqual(set(by_id), {b_bug["id"], g_feat["id"], c_imp["id"], t_chore["id"]})
+        self.assertEqual(by_id[b_bug["id"]]["status"], "new")
+        self.assertIsNone(by_id[b_bug["id"]]["rule"])
+        self.assertEqual(by_id[b_bug["id"]]["rule_match"],
+                         {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
+        for fid in (g_feat["id"], c_imp["id"], t_chore["id"]):
+            self.assertEqual((by_id[fid]["status"], by_id[fid]["rule"]), ("accepted", "trusted-any"))
+            self.assertTrue(self.ok("intake", "show", fid)["auto_start"])
+
+        # Verify rule_match was actually persisted on the new bug and second apply-rules is a no-op.
+        persisted_bug = self.ok("intake", "show", b_bug["alias"])
+        self.assertEqual(persisted_bug["status"], "new")
+        self.assertEqual(persisted_bug["rule_match"],
+                         {"rule": "trusted-bug", "priority": "P1", "auto_start": True})
+        self.assertEqual(self.ok("intake", "show", other["alias"])["status"], "new")
+        self.assertEqual(self.ok("intake", "apply-rules"), [])
+
+        # Repro later auto-accepts the bug using the persisted match.
+        reproed = self.ok("intake", "repro", b_bug["alias"], "--evidence", "repro.sh", "--by", "agent")
+        self.assertEqual(reproed["status"], "accepted")
+        self.assertEqual(reproed["rule"], "trusted-bug")
+
+
 if __name__ == "__main__":
     unittest.main()

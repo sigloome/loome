@@ -239,17 +239,63 @@ def _iso_epoch(value: str | None, default: float) -> float:
 
 # -- rules -------------------------------------------------------------------
 
+def _validate_str_list(value, desc: str) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+        raise IntakeError(f"{desc} must be a list of non-empty strings")
+    return list(value)
+
+
+def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise IntakeError(f"trusted_requesters_file in {rules_path} must be a non-empty string")
+    p = Path(raw_path.strip()).expanduser()
+    wl_path = p if p.is_absolute() else (rules_path.parent / p)
+    if wl_path.is_symlink():
+        raise IntakeError(f"trusted_requesters_file {wl_path} must not be a symlink")
+    try:
+        wl_data = json.loads(wl_path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise IntakeError(f"cannot read trusted_requesters_file {wl_path}: {exc}")
+    except ValueError as exc:
+        raise IntakeError(f"trusted_requesters_file {wl_path} is not valid JSON: {exc}")
+    if not isinstance(wl_data, dict):
+        raise IntakeError(f"trusted_requesters_file {wl_path} must be a JSON object")
+    sv = wl_data.get("schema_version")
+    if isinstance(sv, bool) or sv != 1:
+        raise IntakeError(f"unsupported trusted_requesters_file schema_version in {wl_path}")
+    return _validate_str_list(
+        wl_data.get("requesters"),
+        f"trusted_requesters_file {wl_path} 'requesters'",
+    )
+
+
 def load_rules(path: Path | None) -> dict | None:
     if not path:
         return None
+    rules_path = Path(path)
     try:
-        rules = json.loads(Path(path).read_text(encoding="utf-8"))
+        rules = json.loads(rules_path.read_text(encoding="utf-8"))
     except OSError as exc:
         raise IntakeError(f"cannot read rules {path}: {exc}")
     except ValueError as exc:
         raise IntakeError(f"rules {path} is not valid JSON: {exc}")
-    if rules.get("schema_version") != 1:
+    if not isinstance(rules, dict):
+        raise IntakeError(f"rules {path} must be a JSON object")
+    sv = rules.get("schema_version")
+    if isinstance(sv, bool) or sv != 1:
         raise IntakeError(f"unsupported rules schema_version in {path}")
+    has_trusted = "trusted_requesters" in rules
+    has_trusted_file = "trusted_requesters_file" in rules
+    inline_trusted = (
+        _validate_str_list(rules["trusted_requesters"], f"trusted_requesters in {path}")
+        if has_trusted else []
+    )
+    file_trusted = (
+        _load_trusted_requesters_file(rules["trusted_requesters_file"], rules_path)
+        if has_trusted_file else []
+    )
+    if has_trusted or has_trusted_file:
+        rules["trusted_requesters"] = list(dict.fromkeys([*inline_trusted, *file_trusted]))
     for r in rules.get("rules", []):
         when = r.get("when")
         if "id" not in r or not isinstance(when, dict) or not when:
@@ -267,18 +313,40 @@ def load_rules(path: Path | None) -> dict | None:
     return rules
 
 
-def rule_matches(rule: dict, item: dict, owner: str | None) -> bool:
+def _expand_wanted(wanted: list[str], owner: str | None,
+                   trusted_requesters: list[str] | tuple[str, ...] | None) -> list[str]:
+    expanded: list[str] = []
+    for w in wanted:
+        if w == "$owner":
+            if owner:
+                expanded.append(owner)
+        elif w == "$trusted_requesters":
+            for entry in trusted_requesters or ():
+                if entry == "$owner":
+                    if owner:
+                        expanded.append(owner)
+                elif isinstance(entry, str) and entry:
+                    expanded.append(entry)
+        elif w:
+            expanded.append(w)
+    return expanded
+
+
+def rule_matches(rule: dict, item: dict, owner: str | None,
+                 trusted_requesters: list[str] | tuple[str, ...] | None = None) -> bool:
     for key, wanted in rule["when"].items():
         if key == "text_any":
             text = f"{item.get('title', '')}\n{item.get('summary', '')}".lower()
             if not any(w.lower() in text for w in wanted):
                 return False
             continue
-        wanted = [owner if w == "$owner" else w for w in wanted]
+        expanded = _expand_wanted(wanted, owner, trusted_requesters)
+        if not expanded:
+            return False
         # `project` in a rule matches the item's repos (kept for rule-file compatibility).
         value = item.get("repos") if key == "project" else item.get(key)
         values = value if isinstance(value, list) else [value]
-        if not any(v in wanted for v in values if v):
+        if not any(v in expanded for v in values if v):
             return False
     return True
 
@@ -294,8 +362,10 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
         return None
     owner = rules.get("owner")
+    raw_trusted = rules.get("trusted_requesters")
+    trusted = list(dict.fromkeys(raw_trusted)) if isinstance(raw_trusted, (list, tuple)) else None
     for rule in rules.get("rules", []):
-        if rule_matches(rule, item, owner):
+        if rule_matches(rule, item, owner, trusted_requesters=trusted):
             then = rule.get("then", {})
             priority = then.get("priority") or item.get("priority") or rules.get("default_priority", "P2")
             auto = bool(then.get("auto_start", False))
@@ -2934,10 +3004,13 @@ class Intake:
                 rid = apply_rules(cur, self.rules)
                 if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
                     return {"_unchanged": True}
-                return {**ident(cur), "rule": rid, "priority": cur.get("priority"),
-                        "status": cur["status"]}
+                res = {**ident(cur), "rule": rid, "priority": cur.get("priority"),
+                       "status": cur["status"]}
+                if cur.get("rule_match"):
+                    res["rule_match"] = dict(cur["rule_match"])
+                return res
             out = self.mutate(item["_id"], fn)
-            if out and out.get("rule"):
+            if out and (out.get("rule") or out.get("rule_match")):
                 changed.append(out)
         return changed
 

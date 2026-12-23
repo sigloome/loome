@@ -107,14 +107,17 @@ The project gives a JSON rules file (config `paths.intake_rules`). Rules are tri
   "schema_version": 1,
   "owner": "<username>",
   "default_priority": "P2",
+  "trusted_requesters": ["$owner", "<trusted username>"],
+  "trusted_requesters_file": "<optional path to trusted requesters JSON>",
   "rules": [
-    {"id": "owner-bug", "when": {"requester": ["$owner"], "kind": ["bug"]},
+    {"id": "owner-bug", "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
      "then": {"priority": "P1", "auto_start": true}}
   ]
 }
 ```
 
-- `when` keys: `source`, `requester`, `assignee`, `kind`, `project` (matches the item's `repos`; the name is kept so workspace rule files work unchanged), and `text_any` (title or summary contains any keyword, case-insensitive). Each value is a non-empty list of strings; one match in a list is enough; `$owner` means `owner`. `when` can't be empty; unknown keys are errors. All keys must match.
+- Optional whitelist fields: `trusted_requesters` (list of non-empty strings, may include `$owner`; `[]` allowed) and `trusted_requesters_file` (non-empty path, relative to the rules file's directory or `~`-expanded, pointing to a regular non-symlink JSON file `{"schema_version": 1, "requesters": ["..."]}`). Both are merged in order without duplicates.
+- `when` keys: `source`, `requester`, `assignee`, `kind`, `project` (matches the item's `repos`; the name is kept so workspace rule files work unchanged), and `text_any` (title or summary contains any keyword, case-insensitive). Each value is a non-empty list of strings; one match in a list is enough; outside `text_any`, `$owner` means `owner` and `$trusted_requesters` expands to the merged trusted requester list (also expanding `$owner` inside it, matching nothing when empty). `when` can't be empty; unknown keys are errors. All keys must match.
 - `then`: `priority` (if omitted, keep the item's suggested value, else `default_priority`) and `auto_start` (start or run automatically once accepted and ready). A match accepts the item, with `rule:<id>` as the decider.
 - Rules cover only what fields can decide. Anything that needs the content understood goes to a person.
 

@@ -2,15 +2,17 @@
   "schema_version": 1,
   "owner": "<username>",
   "default_priority": "P2",
+  "trusted_requesters": ["$owner", "<trusted username>"],
+  "trusted_requesters_file": "<optional path to trusted requesters JSON>",
   "rules": [
     {
       "id": "owner-bug",
-      "when": {"requester": ["$owner"], "kind": ["bug"]},
+      "when": {"requester": ["$trusted_requesters"], "kind": ["bug"]},
       "then": {"priority": "P1", "auto_start": true}
     },
     {
       "id": "owner-any",
-      "when": {"requester": ["$owner"]},
+      "when": {"requester": ["$trusted_requesters"]},
       "then": {"auto_start": true}
     },
     {

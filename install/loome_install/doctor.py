@@ -453,6 +453,57 @@ def _validate_intake_rule(rule: object, label: str) -> list[str]:
     return errors
 
 
+def _validate_trusted_requesters(ir_data: dict, ir_path: Path) -> list[str]:
+    """Validate optional inline and file-backed trusted requester whitelists in intake-rules.json."""
+    errors: list[str] = []
+    if "trusted_requesters" in ir_data:
+        raw_tr = ir_data["trusted_requesters"]
+        if not isinstance(raw_tr, list) or not all(isinstance(r, str) and r.strip() for r in raw_tr):
+            errors.append(f"workflow ({ir_path}): 'trusted_requesters' must be a list of non-empty strings")
+    if "trusted_requesters_file" in ir_data:
+        raw_trf = ir_data["trusted_requesters_file"]
+        if not isinstance(raw_trf, str) or not raw_trf.strip():
+            errors.append(f"workflow ({ir_path}): 'trusted_requesters_file' must be a non-empty string")
+        else:
+            p_trf = Path(raw_trf.strip()).expanduser()
+            trf_path = p_trf if p_trf.is_absolute() else (ir_path.parent / p_trf)
+            if trf_path.is_symlink():
+                errors.append(
+                    f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must not be a symlink"
+                )
+            elif not trf_path.is_file():
+                errors.append(
+                    f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) does not exist"
+                )
+            else:
+                try:
+                    loaded_trf = json.loads(trf_path.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    errors.append(
+                        f"workflow ({ir_path}): invalid trusted_requesters_file {trf_path} ({exc})"
+                    )
+                else:
+                    if not isinstance(loaded_trf, dict):
+                        errors.append(
+                            f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) must be a JSON object"
+                        )
+                    else:
+                        trf_sv = loaded_trf.get("schema_version")
+                        if isinstance(trf_sv, bool) or trf_sv != 1:
+                            errors.append(
+                                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
+                                f"unsupported schema_version {trf_sv!r} (expected 1)"
+                            )
+                        trf_reqs = loaded_trf.get("requesters")
+                        if (not isinstance(trf_reqs, list)
+                                or not all(isinstance(r, str) and r.strip() for r in trf_reqs)):
+                            errors.append(
+                                f"workflow ({ir_path}): trusted_requesters_file ({trf_path}) "
+                                "'requesters' must be a list of non-empty strings"
+                            )
+    return errors
+
+
 def _validate_callback_spec(spec: object, label: str, code_root: Path) -> list[str]:
     if not isinstance(spec, dict):
         return [f"{label}: callback entry must be an object"]
@@ -698,6 +749,7 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                     dp = ir_data.get("default_priority")
                     if dp is not None and (not isinstance(dp, str) or dp not in _INTAKE_PRIORITIES):
                         problems.append(f"workflow ({ir_path}): invalid default_priority {dp!r}")
+                    problems.extend(_validate_trusted_requesters(ir_data, ir_path))
                     if "rules" not in ir_data:
                         warnings.append(
                             f"workflow ({ir_path}): missing 'rules' list; add default rules "
