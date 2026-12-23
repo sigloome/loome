@@ -144,11 +144,6 @@ def _extract_receipt_mode(result: dict[str, Any], *, default: str = "") -> str:
     mode_val = result.get("mode")
     if isinstance(mode_val, str) and mode_val.strip():
         return mode_val.strip()
-    msg = result.get("message")
-    if isinstance(msg, dict):
-        dc = msg.get("delivery_contract")
-        if isinstance(dc, str) and dc.strip():
-            return dc.strip()
     if result.get("followUp") is True or result.get("follow_up") is True:
         return "follow_up"
     if result.get("reopened") is True:
@@ -371,14 +366,16 @@ class OrcaOrchestrationExecutor:
             err = parsed.get("error") if isinstance(parsed.get("error"), dict) else {}
             res = parsed.get("result") if isinstance(parsed.get("result"), dict) else {}
             err_data = err.get("data") if isinstance(err.get("data"), dict) else {}
+            state = _as_str(res.get("state")) or _as_str(err_data.get("state")) or _as_str(parsed.get("state"))
 
+            res_dispatch = res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}
             dispatch_id = (
                 _as_str(res.get("dispatchId"))
-                or _as_str((res.get("dispatch") if isinstance(res.get("dispatch"), dict) else {}).get("id"))
-                or _as_str(err_data.get("dispatchId"))
+                or _as_str(res_dispatch.get("id"))
                 or _as_str(parsed.get("dispatchId"))
                 or None
-            )
+            ) if state == "failed" else None
+
             raw_residual = (
                 res.get("residualResources")
                 if isinstance(res.get("residualResources"), list)
@@ -391,7 +388,7 @@ class OrcaOrchestrationExecutor:
                         else []
                     )
                 )
-            )
+            ) if state == "failed" else []
             residual_resources = [dict(item) for item in raw_residual if isinstance(item, dict)]
 
             last_err = res.get("lastError") if isinstance(res.get("lastError"), dict) else {}
@@ -400,8 +397,7 @@ class OrcaOrchestrationExecutor:
                 or _as_str(last_err.get("code"))
                 or _as_str(res.get("failedStage"))
                 or _as_str(res.get("stage"))
-                or _as_str(res.get("state"))
-                or _as_str(parsed.get("state"))
+                or state
                 or f"exit_{proc.returncode}"
             )
             msg = (
@@ -413,8 +409,10 @@ class OrcaOrchestrationExecutor:
                 or code
             )
             detail_payload = {**res, **err_data}
-            if not detail_payload and parsed.get("state") == "failed":
+            if not detail_payload and state:
                 detail_payload = dict(parsed)
+            if state:
+                detail_payload["state"] = state
             if dispatch_id:
                 detail_payload.setdefault("dispatchId", dispatch_id)
             if residual_resources:
@@ -644,7 +642,18 @@ class OrcaOrchestrationExecutor:
             action = _as_str(res.get("action"))
             res_id = _as_str(res.get("id"))
             if kind == "worktree" and action in ("created_top_level", "created_child", "created") and res_id:
-                selector = res_id if res_id.startswith(SELECTOR_PREFIXES) else f"id:{res_id}"
+                if dispatch_id and not summary["stopped"]:
+                    summary["errors"].append(
+                        f"skipped worktree-rm({res_id}): worker-stop failed for {dispatch_id}"
+                    )
+                    continue
+                if res_id.startswith(("id:", "identity:")):
+                    selector = res_id
+                elif "::" in res_id and not res_id.startswith(SELECTOR_PREFIXES) and res_id not in ("current", "active"):
+                    selector = f"id:{res_id}"
+                else:
+                    summary["errors"].append(f"refused worktree-rm: unsafe selector {res_id!r}")
+                    continue
                 try:
                     self._run_json(
                         ["worktree", "rm", "--worktree", selector, "--force", "--delete-branch"],
@@ -655,6 +664,16 @@ class OrcaOrchestrationExecutor:
                 except OrchestrationError as exc:
                     summary["errors"].append(f"worktree-rm({selector}): {exc}")
             elif kind == "terminal" and res_id.startswith("term_") and not dispatch_id:
+                if action != "created":
+                    summary["errors"].append(
+                        f"refused terminal-close({res_id}): action must be 'created', got {action!r}"
+                    )
+                    continue
+                if res.get("keepOpen") or res.get("keptOpen"):
+                    summary["errors"].append(
+                        f"refused terminal-close({res_id}): terminal is marked keepOpen/keptOpen"
+                    )
+                    continue
                 try:
                     self._run_json(
                         ["terminal", "close", "--terminal", res_id],

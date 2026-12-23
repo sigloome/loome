@@ -259,6 +259,8 @@ def dispatch_item(
     except OrchestrationError as exc:
         if (
             cleanup_on_start_failure
+            and on_server is None
+            and exc.detail.get("state") == "failed"
             and (exc.dispatch_id or exc.residual_resources)
             and hasattr(executor, "cleanup_residual_resources")
         ):

@@ -103,7 +103,8 @@ elif sub == "task-create":
     title = args[args.index("--task-title") + 1] if "--task-title" in args else ""
     emit_ok({{"task": {{"id": "task_stub_001", "run_id": run_id, "task_title": title, "status": "ready"}}}})
 elif sub == "worker-start":
-    if os.environ.get("STUB_ORCA_START_RESIDUAL_FAIL"):
+    fail_mode = os.environ.get("STUB_ORCA_START_RESIDUAL_FAIL", "")
+    if fail_mode == "1":
         print(json.dumps({{
             "id": "req-1",
             "ok": False,
@@ -120,6 +121,26 @@ elif sub == "worker-start":
             }},
         }}))
         sys.exit(1)
+    elif fail_mode == "outcome_unknown":
+        print(json.dumps({{
+            "id": "req-1",
+            "ok": False,
+            "result": {{
+                "state": "outcome_unknown",
+                "stage": "dispatch_input",
+                "dispatchId": "ctx_unknown_1",
+                "residualResources": [
+                    {{"kind": "worktree", "action": "created_top_level", "id": "repo-1::/tmp/unk-wt"}},
+                ],
+            }},
+        }}))
+        sys.exit(1)
+    elif fail_mode == "conflict_error_data":
+        emit_err(
+            "worker_busy",
+            "unrelated active dispatch",
+            data={{"dispatchId": "ctx_other_worker", "residualResources": [{{"kind": "worktree", "action": "created_top_level", "id": "repo-1::/tmp/other-wt"}}]}},
+        )
     wt_val = args[args.index("--worktree") + 1] if "--worktree" in args else "new-top-level"
     wt_out = os.environ.get("STUB_ORCA_WORKTREE_OUT") or (
         wt_val.split(":", 1)[1] if wt_val.startswith("path:") else f"/tmp/orca-wt/{{wt_val}}"
@@ -228,8 +249,7 @@ elif sub == "worker-list":
 elif sub == "send":
     mode = os.environ.get("STUB_ORCA_SEND_MODE", "follow_up")
     key = os.environ.get("STUB_ORCA_SEND_KEY", "receiptMode")
-    emit_ok({{
-        key: mode,
+    payload = {{
         "message": {{
             "id": "msg_stub_1",
             "run_id": "run_stub_001",
@@ -238,7 +258,12 @@ elif sub == "send":
             "body": args[args.index("--body") + 1],
         }},
         "next": "Delivered to worker.",
-    }})
+    }}
+    if key == "delivery_dict":
+        payload["delivery"] = {{"mode": mode}}
+    elif key != "none":
+        payload[key] = mode
+    emit_ok(payload)
 elif sub == "check":
     if "--wait" in args:
         print(json.dumps({{"_keepalive": True}}))
@@ -745,6 +770,146 @@ class OrcaThinSeamTests(unittest.TestCase):
                 ["orchestration", "worker-start"],
             ):
                 self.assertEqual(sub_args[sub_args.index("--from") + 1], "term_coord_1")
+
+    def test_cleanup_residual_resources_enforces_terminal_and_worktree_safety(self):
+        # 1. Terminals: reused, missing action, and keepOpen/keptOpen are NOT closed; created term_ IS closed.
+        summary = self.exec.cleanup_residual_resources(
+            None,
+            [
+                {"kind": "terminal", "action": "reused", "id": "term_reused_1"},
+                {"kind": "terminal", "id": "term_no_action_1"},
+                {"kind": "terminal", "action": "created", "id": "term_keep_1", "keepOpen": True},
+                {"kind": "terminal", "action": "created", "id": "term_kept_2", "keptOpen": True},
+                {"kind": "terminal", "action": "created", "id": "term_created_ok"},
+            ],
+        )
+        self.assertEqual(summary["closed_terminals"], ["term_created_ok"])
+        self.assertEqual(len(summary["errors"]), 4)
+        closed_cmds = [c["args"] for c in self._calls() if c["args"][:2] == ["terminal", "close"]]
+        self.assertEqual(len(closed_cmds), 1)
+        self.assertIn("term_created_ok", closed_cmds[0])
+
+        # 2. Worktrees: reused and loose selectors (branch:, name:, path:, folder:, issue:, current, active) are refused.
+        self.log.unlink()
+        wt_summary = self.exec.cleanup_residual_resources(
+            None,
+            [
+                {"kind": "worktree", "action": "reused", "id": "repo-1::/tmp/reused"},
+                {"kind": "worktree", "action": "created_top_level", "id": "branch:main"},
+                {"kind": "worktree", "action": "created_top_level", "id": "name:loome"},
+                {"kind": "worktree", "action": "created_top_level", "id": "path:/tmp/x"},
+                {"kind": "worktree", "action": "created_top_level", "id": "folder:f1"},
+                {"kind": "worktree", "action": "created_top_level", "id": "issue:42"},
+                {"kind": "worktree", "action": "created_top_level", "id": "current"},
+                {"kind": "worktree", "action": "created_top_level", "id": "active"},
+                {"kind": "worktree", "action": "created_child", "id": "identity:wt2:local:abc"},
+                {"kind": "worktree", "action": "created_top_level", "id": "repo-1::/tmp/strict-ok"},
+            ],
+        )
+        self.assertEqual(
+            wt_summary["removed_worktrees"],
+            ["identity:wt2:local:abc", "id:repo-1::/tmp/strict-ok"],
+        )
+        self.assertEqual(len(wt_summary["errors"]), 7)
+        rm_cmds = [c["args"] for c in self._calls() if c["args"][:2] == ["worktree", "rm"]]
+        self.assertEqual(len(rm_cmds), 2)
+
+        # 3. When worker-stop fails (stop_unknown), worktree rm --force is skipped.
+        self.log.unlink()
+        os.environ["STUB_ORCA_FAIL_CMD"] = "worker-stop"
+        try:
+            stop_fail_summary = self.exec.cleanup_residual_resources(
+                "ctx_stop_fail",
+                [{"kind": "worktree", "action": "created_top_level", "id": "repo-1::/tmp/still-busy"}],
+            )
+        finally:
+            os.environ.pop("STUB_ORCA_FAIL_CMD", None)
+        self.assertFalse(stop_fail_summary["stopped"])
+        self.assertEqual(stop_fail_summary["removed_worktrees"], [])
+        self.assertTrue(any("skipped worktree-rm" in e for e in stop_fail_summary["errors"]))
+        self.assertEqual([c["args"] for c in self._calls() if c["args"][:2] == ["worktree", "rm"]], [])
+
+    def test_auto_cleanup_skips_outcome_unknown_conflict_data_and_remote_on_server(self):
+        # 1. state == "outcome_unknown" never triggers automatic cleanup.
+        os.environ["STUB_ORCA_START_RESIDUAL_FAIL"] = "outcome_unknown"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx_unk:
+                dispatch_item(
+                    self.exec,
+                    item_ref="IN-UNK",
+                    objective="Unknown outcome",
+                    repo="name:loome",
+                    agent="codex",
+                    spec_dir=self.tmp / "specs-unk",
+                )
+        finally:
+            os.environ.pop("STUB_ORCA_START_RESIDUAL_FAIL", None)
+        self.assertEqual(ctx_unk.exception.detail.get("state"), "outcome_unknown")
+        self.assertIsNone(ctx_unk.exception.dispatch_id)
+        self.assertEqual(ctx_unk.exception.residual_resources, [])
+        self.assertNotIn("cleanup", ctx_unk.exception.detail)
+        self.assertNotIn(["orchestration", "worker-stop"], [c["args"][:2] for c in self._calls()])
+
+        # 2. error.data.dispatchId-only conflict error does NOT populate cleanable dispatch_id or run cleanup.
+        self.log.unlink()
+        os.environ["STUB_ORCA_START_RESIDUAL_FAIL"] = "conflict_error_data"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx_busy:
+                dispatch_item(
+                    self.exec,
+                    item_ref="IN-BUSY",
+                    objective="Busy error",
+                    repo="name:loome",
+                    agent="codex",
+                    spec_dir=self.tmp / "specs-busy",
+                )
+        finally:
+            os.environ.pop("STUB_ORCA_START_RESIDUAL_FAIL", None)
+        self.assertEqual(ctx_busy.exception.code, "worker_busy")
+        self.assertIsNone(ctx_busy.exception.dispatch_id)
+        self.assertEqual(ctx_busy.exception.residual_resources, [])
+        self.assertNotIn("cleanup", ctx_busy.exception.detail)
+        self.assertNotIn(["orchestration", "worker-stop"], [c["args"][:2] for c in self._calls()])
+
+        # 3. Remote on_server start skips local destructive cleanup even when state == "failed".
+        self.log.unlink()
+        os.environ["STUB_ORCA_START_RESIDUAL_FAIL"] = "1"
+        try:
+            with self.assertRaises(OrchestrationError) as ctx_remote:
+                dispatch_item(
+                    self.exec,
+                    item_ref="IN-REM",
+                    objective="Remote start fail",
+                    repo="name:loome",
+                    agent="codex",
+                    on_server="macmini",
+                    spec_dir=self.tmp / "specs-rem",
+                )
+        finally:
+            os.environ.pop("STUB_ORCA_START_RESIDUAL_FAIL", None)
+        self.assertEqual(ctx_remote.exception.dispatch_id, "ctx_fail_99")
+        self.assertEqual(len(ctx_remote.exception.residual_resources), 2)
+        self.assertNotIn("cleanup", ctx_remote.exception.detail)
+        self.assertNotIn(["orchestration", "worker-stop"], [c["args"][:2] for c in self._calls()])
+
+    def test_extract_receipt_mode_ignores_delivery_contract_and_handles_delivery_dict(self):
+        os.environ["STUB_ORCA_SEND_KEY"] = "none"
+        try:
+            q = self.exec.send_message("ctx_stub_001", "subj", "body", interrupt=False)
+            it = self.exec.send_message("ctx_stub_001", "subj", "body", interrupt=True)
+        finally:
+            os.environ.pop("STUB_ORCA_SEND_KEY", None)
+        self.assertEqual(q["receipt_mode"], "queued")
+        self.assertEqual(it["receipt_mode"], "interrupted")
+
+        os.environ["STUB_ORCA_SEND_KEY"] = "delivery_dict"
+        os.environ["STUB_ORCA_SEND_MODE"] = "follow_up"
+        try:
+            dd = request_rework(self.exec, "ctx_stub_001", feedback="fix")
+        finally:
+            os.environ.pop("STUB_ORCA_SEND_KEY", None)
+            os.environ.pop("STUB_ORCA_SEND_MODE", None)
+        self.assertEqual(dd["receipt_mode"], "follow_up")
 
 
 if __name__ == "__main__":

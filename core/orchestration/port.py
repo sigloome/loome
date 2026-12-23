@@ -154,7 +154,13 @@ class OrchestrationExecutor(Protocol):
 
     def preflight(self, agent: str | None = None, environment: str = "local") -> ExecutorPreflight: ...
 
-    def create_run(self, objective: str, environment: str = "local") -> dict[str, Any]: ...
+    def create_run(
+        self,
+        objective: str,
+        environment: str = "local",
+        *,
+        from_handle: str | None = None,
+    ) -> dict[str, Any]: ...
 
     def create_task(
         self,
@@ -162,6 +168,8 @@ class OrchestrationExecutor(Protocol):
         spec: str,
         deps: Sequence[str] = (),
         title: str | None = None,
+        *,
+        from_handle: str | None = None,
     ) -> dict[str, Any]: ...
 
     def start_worker(self, spec: WorkerSpec) -> WorkerHandle: ...
