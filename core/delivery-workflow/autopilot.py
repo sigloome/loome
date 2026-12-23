@@ -2224,8 +2224,11 @@ def ensure_worktrees_dir(sr: Path) -> Path:
     return wt_root
 
 
-def _read_projected_mcp(work_dir: Path, projected_names: Iterable[str]) -> dict[str, Any] | None:
+def _read_projected_mcp(work_dir: Path, projected_names: Iterable[str],
+                        skipped_tracked: Iterable[str] = ()) -> dict[str, Any] | None:
     """Read ONLY loome-projected `.mcp.json` entries for `projected_names` in `work_dir`."""
+    if ".mcp.json" in set(skipped_tracked):
+        return None
     names = set(projected_names)
     if not names:
         return None
@@ -2318,31 +2321,53 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
             return any(pol[s][d] for s in permissions.SECTIONS for d in permissions.DECISIONS)
 
         def _project_one(target_dir: Path, servers: dict[str, Any], policy: dict[str, Any] | None,
-                         *, exclude_git: bool) -> list[str]:
-            conflicts, names, _rules = restore.project_clone(source, user, target_dir, servers, policy)
+                         *, exclude_git: bool) -> tuple[list[str], list[str]]:
+            skipped_tracked: list[str] = []
+            conflicts, names, rules = restore.project_clone(
+                source, user, target_dir, servers, policy,
+                skip_tracked=True, skipped_out=skipped_tracked,
+            )
             if conflicts:
                 for msg in conflicts:
                     c.out["warnings"].append(f"connector projection skipped: {msg}")
-                return []
-            if exclude_git:
-                host_files = restore.clone_host_files(source, user, target_dir)
+                return [], skipped_tracked
+            if skipped_tracked:
+                c.out["warnings"].append(
+                    f"connector projection skipped file(s) tracked by git in {target_dir}: "
+                    f"{', '.join(skipped_tracked)}"
+                )
+            if exclude_git and (names or rules):
+                skipped_set = set(skipped_tracked)
+                tracked_proc = subprocess.run(
+                    ["git", "-C", str(target_dir), "ls-files", "-z"],
+                    capture_output=True, text=True, check=False,
+                )
+                if tracked_proc.returncode == 0:
+                    skipped_set.update(p for p in tracked_proc.stdout.split("\0") if p)
+                host_files = [
+                    f for f in restore.clone_host_files(source, user, target_dir)
+                    if f not in skipped_set
+                ]
                 _exclude_git_paths(target_dir, host_files)
-            return names
+            return names, skipped_tracked
 
         entries = prep.get("entries") or []
         projected_names: list[str] = []
+        cwd_skipped_tracked: list[str] = []
         if prep.get("plain"):
             proj_root = c.get_project_root()
             if proj_root is not None:
                 servers, _pol, _borrowed = _load_repo_connectors(proj_root)
                 if servers:
-                    projected_names = _project_one(prep["cwd"], servers, None, exclude_git=False)
+                    projected_names, cwd_skipped_tracked = _project_one(
+                        prep["cwd"], servers, None, exclude_git=False)
         elif len(entries) == 1:
             entry = entries[0]
             servers, policy, borrowed = _load_repo_connectors(Path(entry["repo"]))
             effective_policy = None if borrowed else policy
             if servers or (effective_policy is not None and _has_policy_rules(effective_policy)):
-                projected_names = _project_one(Path(entry["clone"]), servers, effective_policy, exclude_git=True)
+                projected_names, cwd_skipped_tracked = _project_one(
+                    Path(entry["clone"]), servers, effective_policy, exclude_git=True)
         else:
             merged_servers: dict[str, Any] = {}
             for entry in entries:
@@ -2356,10 +2381,11 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                 if proj_root is not None:
                     merged_servers, _pol, _borrowed = _load_repo_connectors(proj_root)
             if merged_servers:
-                projected_names = _project_one(prep["cwd"], merged_servers, None, exclude_git=False)
+                projected_names, cwd_skipped_tracked = _project_one(
+                    prep["cwd"], merged_servers, None, exclude_git=False)
 
-        if projected_names:
-            mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names)
+        if projected_names and ".mcp.json" not in cwd_skipped_tracked:
+            mcp_cfg = _read_projected_mcp(prep["cwd"], projected_names, cwd_skipped_tracked)
             if mcp_cfg:
                 prep["mcp_config"] = mcp_cfg
     except Exception as exc:  # noqa: BLE001 - connector projection never breaks a run

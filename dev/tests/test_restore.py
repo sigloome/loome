@@ -393,6 +393,84 @@ class ReviewRegressionTests(RestoreTestCase):
         self.write_json(self.home / ".claude.json", state)
         self.assertNotEqual(first, fp("--repo", str(a), "--repo", str(b)))
 
+    def test_project_clone_skip_tracked_false_rejects_and_true_projects_remaining_hosts(self):
+        install_dir = str(self.source / "install")
+        sys.path.insert(0, install_dir)
+        try:
+            from loome_install import common, restore as restore_mod
+        finally:
+            if install_dir in sys.path:
+                sys.path.remove(install_dir)
+
+        clone = self.make_clone(self.tmp / "clone-tracked-codex")
+        codex_path = clone / ".codex/config.toml"
+        codex_path.parent.mkdir(parents=True, exist_ok=True)
+        original_codex = b'# teammate config\n[mcp_servers.teammate]\ncommand = "echo"\n'
+        codex_path.write_bytes(original_codex)
+        sh(clone, "git", "add", ".codex/config.toml", env=self.env)
+        sh(clone, "git", "commit", "-qm", "track codex", env=self.env)
+
+        user = common.Scope("user", self.home, self.home / ".loome")
+        servers = {"gitlab": GITLAB}
+
+        # Default skip_tracked=False keeps backwards-compatible conflict rejection.
+        conflicts, names, rules = restore_mod.project_clone(self.source, user, clone, servers)
+        self.assertTrue(any(".codex/config.toml is tracked by git" in c for c in conflicts), conflicts)
+        self.assertEqual(names, [])
+        self.assertEqual(rules, 0)
+        self.assertFalse((clone / ".mcp.json").exists())
+        self.assertFalse((clone / ".agents/mcp_config.json").exists())
+        self.assertEqual(codex_path.read_bytes(), original_codex)
+
+        # Opt-in skip_tracked=True skips tracked .codex/config.toml and projects remaining hosts.
+        skipped: list[str] = []
+        conflicts, names, rules = restore_mod.project_clone(
+            self.source, user, clone, servers, skip_tracked=True, skipped_out=skipped,
+        )
+        self.assertEqual(conflicts, [])
+        self.assertEqual(names, ["gitlab"])
+        self.assertEqual(rules, 0)
+        self.assertEqual(skipped, [".codex/config.toml"])
+        self.assertEqual(codex_path.read_bytes(), original_codex)
+        self.assertEqual(sh(clone, "git", "diff", "--", ".codex/config.toml", env=self.env).stdout, "")
+        self.assertIn("gitlab", json.loads((clone / ".mcp.json").read_text())["mcpServers"])
+        self.assertIn("gitlab", json.loads((clone / ".agents/mcp_config.json").read_text())["mcpServers"])
+
+        # Non-tracked conflicts still fail even when skip_tracked=True.
+        self.write_json(clone / ".mcp.json", {"mcpServers": {"gitlab": {"command": "foreign"}}})
+        skipped_err: list[str] = []
+        conflicts, names, _rules = restore_mod.project_clone(
+            self.source, user, clone, servers, skip_tracked=True, skipped_out=skipped_err,
+        )
+        self.assertTrue(any("already exists" in c for c in conflicts), conflicts)
+        self.assertEqual(names, [])
+        self.assertEqual(json.loads((clone / ".mcp.json").read_text())["mcpServers"]["gitlab"],
+                         {"command": "foreign"})
+
+    def test_restore_skip_conflicts_skips_tracked_codex_and_projects_remaining_hosts(self):
+        clone = self.make_clone(self.tmp / "clone-cli-skip")
+        codex_path = clone / ".codex/config.toml"
+        codex_path.parent.mkdir(parents=True, exist_ok=True)
+        original_codex = b'# shared codex config\nmodel = "gpt-5"\n'
+        codex_path.write_bytes(original_codex)
+        sh(clone, "git", "add", ".codex/config.toml", env=self.env)
+        sh(clone, "git", "commit", "-qm", "track codex", env=self.env)
+        self.secrets_file()
+        person = self.make_person()
+
+        blocked = self.restore("--env", "local", "--person", str(person), "--repo", str(clone))
+        self.assertEqual(blocked.returncode, 1, blocked.stdout + blocked.stderr)
+        self.assertIn("tracked by git", blocked.stdout)
+        self.assertFalse((clone / ".mcp.json").exists())
+
+        ok = self.restore("--env", "local", "--person", str(person), "--repo", str(clone),
+                          "--skip-conflicts")
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertIn("skipped tracked file .codex/config.toml; projected remaining hosts", ok.stdout)
+        self.assertEqual(codex_path.read_bytes(), original_codex)
+        self.assertIn("gitlab", json.loads((clone / ".mcp.json").read_text())["mcpServers"])
+        self.assertIn("gitlab", json.loads((clone / ".agents/mcp_config.json").read_text())["mcpServers"])
+
 
 class StubTests(RestoreTestCase):
     FIXTURE = {"tools": [{"name": "create_issue", "write": True,

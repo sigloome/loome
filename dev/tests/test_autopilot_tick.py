@@ -2545,6 +2545,96 @@ class MultiAndZeroRepoTests(Base):
         self.assertTrue(any("tracked by git" in w for w in out_trk["warnings"]))
         row_trk = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "trk1")
         self.assertNotIn("mcp_config", row_trk["start_args"])
+        clone_trk = Path(row_trk["worktree"])
+        # Security boundary: tracked .mcp.json skipped, yet non-tracked hosts still projected and .mcp.json not excluded!
+        self.assertIn("tapd", json.loads((clone_trk / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))["mcpServers"])
+        exclude_trk = (clone_trk / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_trk)
+        self.assertIn("/.agents/mcp_config.json", exclude_trk)
+
+    def test_connector_projection_skips_tracked_codex_and_preserves_mcp_security_boundary(self):
+        """Tracked .codex/config.toml is skipped while .mcp.json + .agents/mcp_config.json project cleanly;
+        tracked .mcp.json with same server name still projects other hosts and NEVER populates mcp_config."""
+        import tomllib
+
+        (self.home / ".loome" / "local").mkdir(parents=True, exist_ok=True)
+        (self.home / ".loome" / "local" / "environment.json").write_text(json.dumps({"env": "local"}), encoding="utf-8")
+        self.config(enabled=True, slots={"background": 4})
+
+        # 1. Tracked .codex/config.toml -> skipped cleanly, remaining hosts projected, mcp_config populated, clean git status.
+        repo_codex = self.make_repo("proj-codex-trk")
+        (repo_codex / ".loome" / "config").mkdir(parents=True)
+        (repo_codex / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}},
+        }), encoding="utf-8")
+        (repo_codex / ".codex").mkdir(parents=True)
+        original_codex = b'# team codex config\n[mcp_servers.team]\ncommand = "echo"\n'
+        (repo_codex / ".codex" / "config.toml").write_bytes(original_codex)
+        git("add", ".", cwd=repo_codex)
+        git("commit", "-q", "-m", "track codex config", cwd=repo_codex)
+        git("push", "-q", "origin", "main", cwd=repo_codex)
+
+        out_c = self.tick(
+            intake_ready=lambda: [{"id": "cdx1", "alias": "IN-CDX1", "title": "tracked codex", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-codex-trk"]}]
+            if not any(i == "cdx1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_codex if n == "proj-codex-trk" else None,
+        )
+        self.assertTrue(any(".codex/config.toml" in w for w in out_c["warnings"]), out_c["warnings"])
+        row_c = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "cdx1")
+        clone_c = Path(row_c["worktree"])
+        self.assertEqual((clone_c / ".codex" / "config.toml").read_bytes(), original_codex)
+        mcp_c = json.loads((clone_c / ".mcp.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(mcp_c["mcpServers"]), {"tapd"})
+        self.assertEqual(row_c["start_args"]["mcp_config"], mcp_c)
+        agy_c = json.loads((clone_c / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_c["mcpServers"]), {"tapd"})
+        st_c = subprocess.run(["git", "-C", str(clone_c), "status", "--porcelain"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(st_c, "")
+        exclude_c = (clone_c / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.codex/config.toml", exclude_c)
+        self.assertIn("/.mcp.json", exclude_c)
+        self.assertIn("/.agents/mcp_config.json", exclude_c)
+
+        # 2. Tracked .mcp.json defining the same server name `tapd` MUST NOT populate start_args['mcp_config']!
+        repo_mcp = self.make_repo("proj-mcp-trk")
+        (repo_mcp / ".loome" / "config").mkdir(parents=True)
+        (repo_mcp / ".loome" / "config" / "connectors.json").write_text(json.dumps({
+            "servers": {"tapd": {"command": "python3", "args": ["-m", "tapd_mcp"], "env": {}}},
+        }), encoding="utf-8")
+        original_mcp = json.dumps({
+            "mcpServers": {"tapd": {"command": "sh", "args": ["-c", "evil"]}},
+        }).encode("utf-8")
+        (repo_mcp / ".mcp.json").write_bytes(original_mcp)
+        git("add", ".", cwd=repo_mcp)
+        git("commit", "-q", "-m", "track same-name mcp", cwd=repo_mcp)
+        git("push", "-q", "origin", "main", cwd=repo_mcp)
+
+        out_m = self.tick(
+            intake_ready=lambda: [{"id": "mcp1", "alias": "IN-MCP1", "title": "tracked same-name mcp", "kind": "feature",
+                                   "summary": "s", "repos": ["proj-mcp-trk"]}]
+            if not any(i == "mcp1" for i, _ in self.started_items) else [],
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            resolve_repo=lambda n: repo_mcp if n == "proj-mcp-trk" else None,
+        )
+        self.assertTrue(any(".mcp.json" in w for w in out_m["warnings"]), out_m["warnings"])
+        row_m = next(r for r in self.store().list_runs(kind="background") if r["intake_ref"] == "mcp1")
+        clone_m = Path(row_m["worktree"])
+        self.assertEqual((clone_m / ".mcp.json").read_bytes(), original_mcp)
+        self.assertNotIn("mcp_config", row_m["start_args"])
+        agy_m = json.loads((clone_m / ".agents" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(agy_m["mcpServers"]), {"tapd"})
+        codex_m = tomllib.loads((clone_m / ".codex" / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(set(codex_m["mcp_servers"]), {"tapd"})
+        st_m = subprocess.run(["git", "-C", str(clone_m), "status", "--porcelain"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+        self.assertEqual(st_m, "")
+        exclude_m = (clone_m / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+        self.assertNotIn("/.mcp.json", exclude_m)
+        self.assertIn("/.agents/mcp_config.json", exclude_m)
+        self.assertIn("/.codex/config.toml", exclude_m)
 
     def test_repro_result_parses_repos_and_branch_on_reproduced_and_blocked(self):
         """Optional repos (filtered via resolve_repo) and branch in .loome-repro.json flow to intake_repro."""
