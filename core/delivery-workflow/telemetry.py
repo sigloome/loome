@@ -108,7 +108,10 @@ def _sync_lock(target_db: Path, *, chmod_parent: bool = False):
     if lock_file.is_symlink():
         raise TelemetryError(f"telemetry lock path must not be a symlink: {lock_file}", "invalid")
     flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(lock_file), flags, 0o600)
+    try:
+        fd = os.open(str(lock_file), flags, 0o600)
+    except OSError as exc:
+        raise TelemetryError(f"cannot open telemetry lock file: {exc}", "invalid") from exc
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -343,6 +346,8 @@ def sync(
         else None
     )
     target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
+    if target_db.is_symlink():
+        raise TelemetryError(f"telemetry database path must not be a symlink: {target_db}", "invalid")
     is_default_db = db_path is None or target_db == default_db_path(state_root)
     mods, errors = discover_adapters(adapters_root)
     files_scanned = 0
@@ -368,69 +373,85 @@ def sync(
                     path = Path(fpath)
                     files_scanned += 1
                     try:
-                        st = path.stat()
+                        pre_st = path.lstat()
                     except OSError:
                         continue
                     path_key = str(path)
                     row = bookmarks.get(path_key)
-                    if st.st_size == 0:
-                        if row is not None and (int(row["file_size"]) != 0 or int(row["inode"]) != st.st_ino):
-                            with conn:
-                                conn.execute(
-                                    "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
-                                    (host, session_id, path_key),
-                                )
-                                conn.execute(
-                                    """
-                                    UPDATE bookmarks SET
-                                        inode = ?, byte_offset = 0, file_size = 0,
-                                        mtime_ns = ?, state_json = '{}', updated_at = ?
-                                    WHERE path = ?
-                                    """,
-                                    (int(st.st_ino), int(st.st_mtime_ns), now_val, path_key),
-                                )
-                            files_updated += 1
-                        continue
-                    if row is None and since_mtime is not None and st.st_mtime < since_mtime:
-                        # Do not bookmark skipped ancient files so a wider future window can still scan them.
-                        continue
+                    # Fast pre-open skip for unchanged or out-of-horizon files; all mutations decide from fstat(fd).
                     if (
                         row is not None
-                        and int(row["inode"]) == st.st_ino
-                        and int(row["file_size"]) == st.st_size
-                        and int(row["mtime_ns"]) == st.st_mtime_ns
+                        and int(row["inode"]) == pre_st.st_ino
+                        and int(row["file_size"]) == pre_st.st_size
+                        and int(row["mtime_ns"]) == pre_st.st_mtime_ns
                     ):
                         continue
-                    if row is not None and int(row["inode"]) == st.st_ino and st.st_size >= int(row["byte_offset"]):
-                        offset = int(row["byte_offset"])
-                        try:
-                            state = json.loads(row["state_json"])
-                            if not isinstance(state, dict):
-                                state = {}
-                        except ValueError:
-                            state = {}
-                        reset_events = False
-                    else:
-                        offset = 0
-                        state = {}
-                        reset_events = row is not None
-
-                    # For brand-new very large historical files, read only the tail starting at a newline boundary.
-                    if offset == 0 and st.st_size > MAX_FILE_READ_BYTES:
-                        offset = st.st_size - MAX_FILE_READ_BYTES
-                        seek_to_newline = True
-                        state["tail_seeked"] = True
-                    else:
-                        seek_to_newline = False
+                    if row is None and since_mtime is not None and pre_st.st_mtime < since_mtime:
+                        continue
 
                     try:
-                        with open(path, "rb") as fh:
+                        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+                    except OSError as exc:
+                        errors.append(f"{adapter_name}: read {path.name}: {exc}")
+                        continue
+                    try:
+                        with os.fdopen(fd, "rb") as fh:
+                            fd_st = os.fstat(fh.fileno())
+                            if fd_st.st_size == 0:
+                                if row is not None and (int(row["file_size"]) != 0 or int(row["inode"]) != fd_st.st_ino):
+                                    with conn:
+                                        conn.execute(
+                                            "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
+                                            (host, session_id, path_key),
+                                        )
+                                        conn.execute(
+                                            """
+                                            UPDATE bookmarks SET
+                                                inode = ?, byte_offset = 0, file_size = 0,
+                                                mtime_ns = ?, state_json = '{}', updated_at = ?
+                                            WHERE path = ?
+                                            """,
+                                            (int(fd_st.st_ino), int(fd_st.st_mtime_ns), now_val, path_key),
+                                        )
+                                    files_updated += 1
+                                continue
+                            if row is None and since_mtime is not None and fd_st.st_mtime < since_mtime:
+                                # Do not bookmark skipped ancient files so a wider future window can still scan them.
+                                continue
+                            if (
+                                row is not None
+                                and int(row["inode"]) == fd_st.st_ino
+                                and int(row["file_size"]) == fd_st.st_size
+                                and int(row["mtime_ns"]) == fd_st.st_mtime_ns
+                            ):
+                                continue
+                            if row is not None and int(row["inode"]) == fd_st.st_ino and fd_st.st_size >= int(row["byte_offset"]):
+                                offset = int(row["byte_offset"])
+                                try:
+                                    state = json.loads(row["state_json"])
+                                    if not isinstance(state, dict):
+                                        state = {}
+                                except ValueError:
+                                    state = {}
+                                reset_events = False
+                            else:
+                                offset = 0
+                                state = {}
+                                reset_events = row is not None
+
+                            # For brand-new very large historical files, read only the tail starting at a newline boundary.
+                            if offset == 0 and fd_st.st_size > MAX_FILE_READ_BYTES:
+                                offset = fd_st.st_size - MAX_FILE_READ_BYTES
+                                seek_to_newline = True
+                                state["tail_seeked"] = True
+                            else:
+                                seek_to_newline = False
+
                             fh.seek(offset)
                             if seek_to_newline:
                                 fh.readline()
                                 offset = fh.tell()
                             raw = fh.read()
-                            st = os.fstat(fh.fileno())
                     except OSError as exc:
                         errors.append(f"{adapter_name}: read {path.name}: {exc}")
                         continue
@@ -443,6 +464,8 @@ def sync(
                         continue
                     chunk = raw[: last_nl + 1]
                     new_offset = offset + len(chunk)
+                    # Record exact bytes read (not post-read fstat) so concurrent appends mismatch on next poll.
+                    read_end = offset + len(raw)
                     file_events: list[dict[str, Any]] = []
                     line_offset = offset
                     for bline in chunk.splitlines(keepends=True):
@@ -496,10 +519,10 @@ def sync(
                                 path_key,
                                 host,
                                 session_id,
-                                int(st.st_ino),
+                                int(fd_st.st_ino),
                                 int(new_offset),
-                                int(st.st_size),
-                                int(st.st_mtime_ns),
+                                int(read_end),
+                                int(fd_st.st_mtime_ns),
                                 json.dumps(state, ensure_ascii=False),
                                 now_val,
                             ),
@@ -675,9 +698,12 @@ def snapshot(
                 """,
                 params,
             ).fetchall()
-        except sqlite3.OperationalError:
-            # Handle initializing or concurrently created database cleanly.
-            rows = []
+        except sqlite3.DatabaseError as exc:
+            # Handle initializing database where events table is not yet committed.
+            if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
+                rows = []
+            else:
+                raise TelemetryError(f"failed to read telemetry db: {exc}", code="invalid") from exc
         finally:
             if conn is not None:
                 conn.close()

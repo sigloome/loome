@@ -1157,6 +1157,156 @@ class TelemetryTests(WorkbenchCase):
         self.assertEqual(len(agy_evs), 1)
         self.assertIsNone(agy_evs[0]["dedup_key"])
 
+    def test_sync_read_end_bookmark_and_operational_error_and_lock_order(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+
+        # 1) Symlinked target_db must fail BEFORE _sync_lock creates a .lock file
+        real_db = self.tmp / "real-target.db"
+        real_db.write_bytes(b"")
+        sym_db = self.tmp / "sym-target.db"
+        sym_db.symlink_to(real_db)
+        with self.assertRaises(telemetry.TelemetryError):
+            telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", db_path=sym_db, now_ms=self.base_ms)
+        self.assertFalse(sym_db.with_name(f"{sym_db.name}.lock").exists())
+
+        # 2) Appending during/right after read() must NOT lose bytes because file_size == offset + len(raw)
+        p = self.home / ".claude" / "projects" / "demo" / "cc-append-race.jsonl"
+        r1 = {
+            "type": "assistant",
+            "sessionId": "cc-append-race",
+            "timestamp": _iso(self.base_ms - 10_000),
+            "message": {"id": "race-1", "model": "claude-race", "usage": {"input_tokens": 100, "output_tokens": 10}},
+        }
+        r2 = {
+            "type": "assistant",
+            "sessionId": "cc-append-race",
+            "timestamp": _iso(self.base_ms - 5_000),
+            "message": {"id": "race-2", "model": "claude-race", "usage": {"input_tokens": 100, "output_tokens": 25}},
+        }
+        _write_jsonl(p, [r1])
+        first_len = p.stat().st_size
+
+        real_fdopen = os.fdopen
+
+        class _AppendingReader:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def fileno(self):
+                return self._inner.fileno()
+
+            def seek(self, off):
+                return self._inner.seek(off)
+
+            def readline(self):
+                return self._inner.readline()
+
+            def read(self):
+                data = self._inner.read()
+                # Simulate writer appending r2 immediately after read() returns, before bookmark commit
+                with open(p, "a", encoding="utf-8") as afh:
+                    afh.write(json.dumps(r2) + "\n")
+                return data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return self._inner.__exit__(*args)
+
+        def _fake_fdopen(fd, mode="r", *args, **kwargs):
+            fh = real_fdopen(fd, mode, *args, **kwargs)
+            return _AppendingReader(fh)
+
+        with mock.patch("telemetry.os.fdopen", side_effect=_fake_fdopen):
+            s1 = telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(s1["events_ingested"], 1)
+
+        conn = sqlite3.connect(str(telemetry.default_db_path(self.sr)))
+        bsize = conn.execute("SELECT file_size FROM bookmarks WHERE path = ?", (str(p),)).fetchone()[0]
+        conn.close()
+        self.assertEqual(bsize, first_len)
+
+        # Next sync must detect st_size > read_end and ingest r2
+        s2 = telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(s2["events_ingested"], 1)
+        snap = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(snap["tokens"]["output"], 35)
+
+        # 3) Non-"no such table" OperationalError must raise TelemetryError (code='invalid') -> HTTP 500
+        corrupt_db = self.tmp / "corrupt.db"
+        corrupt_db.write_bytes(b"not a sqlite database")
+        with self.assertRaises(telemetry.TelemetryError) as ctx:
+            telemetry.snapshot(
+                self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", db_path=corrupt_db, now_ms=self.base_ms
+            )
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        with mock.patch("telemetry._open_db_readonly", side_effect=sqlite3.OperationalError("database is locked")):
+            with self.assertRaises(telemetry.TelemetryError) as ctx2:
+                telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+            self.assertEqual(ctx2.exception.code, "invalid")
+
+        # HTTP /api/metrics maps code='invalid' -> 500 (while usage errors stay 400)
+        srv = workbench_server.create_server(
+            state_root=self.sr,
+            host="127.0.0.1",
+            port=0,
+            adapters_root=REPO / "adapters",
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            with mock.patch.object(srv, "build_metrics", side_effect=telemetry.TelemetryError("db locked", "invalid")):
+                with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                    urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics", timeout=5)
+                self.assertEqual(http_ctx.exception.code, 500)
+        finally:
+            srv.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+
+        # 4) SSE backs off for METRICS_POLL_SEC when build_metrics() fails instead of retrying every 1s
+        calls = {"n": 0}
+        stop_ev = threading.Event()
+
+        class _BackoffWFile:
+            def write(self, _data: bytes):
+                return None
+
+            def flush(self):
+                return None
+
+        class _BackoffServer:
+            stop_event = stop_ev
+
+            def build_dashboard(self):
+                return {"generated_at": "t", "needs_me": []}
+
+            def build_metrics(self):
+                calls["n"] += 1
+                raise RuntimeError("boom")
+
+        handler = object.__new__(workbench_server.WorkbenchHandler)
+        handler.wfile = _BackoffWFile()
+        handler.send_response = lambda _s: None
+        handler.send_header = lambda _k, _v: None
+        handler.end_headers = lambda: None
+        handler.server = _BackoffServer()
+        ticks = iter([10.0, 11.0, 12.0, 16.0])
+
+        def _fake_wait(_timeout):
+            if calls["n"] >= 2:
+                stop_ev.set()
+
+        stop_ev.wait = _fake_wait
+        with mock.patch("workbench_server.time.monotonic", side_effect=lambda: next(ticks)):
+            handler._serve_sse()
+        self.assertEqual(calls["n"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

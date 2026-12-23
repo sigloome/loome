@@ -850,7 +850,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             try:
                 payload = self.server.build_metrics(window_min=win_min, active_min=act_min, host=host_filter)
             except telemetry.TelemetryError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                status = HTTPStatus.BAD_REQUEST if exc.code == "usage" else HTTPStatus.INTERNAL_SERVER_ERROR
+                self._send_json(status, {"error": str(exc)})
                 return
             self._send_json(HTTPStatus.OK, payload)
             return
@@ -906,7 +907,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         self.end_headers()
         last_payload = None
         last_metrics = None
-        last_metrics_check = 0.0
+        last_metrics_check = float("-inf")
         last_sent = 0.0
         try:
             while not self.server.stop_event.is_set():
@@ -923,7 +924,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                     last_payload = key
                     last_sent = now
                     sent_any = True
-                if last_metrics is None or now - last_metrics_check >= METRICS_POLL_SEC:
+                if now - last_metrics_check >= METRICS_POLL_SEC:
                     last_metrics_check = now
                     metrics_blob = None
                     mkey = None
