@@ -41,6 +41,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -1447,8 +1448,53 @@ def _clone_checked(c: "_Ctx", repo: Path, path: Path, branch: str, *,
     return base
 
 
+def _rmtree_force(path: Path) -> None:
+    """Remove `path` recursively, adding owner permissions on unwritable dirs/files before retrying."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or not path.is_dir():
+        path.unlink()
+        return
+
+    def _on_error(func: Any, target: str, _exc: Any) -> None:
+        try:
+            parent = os.path.dirname(target)
+            if parent and os.path.exists(parent) and not os.path.islink(parent):
+                pst = os.lstat(parent)
+                if (pst.st_mode & stat.S_IRWXU) != stat.S_IRWXU:
+                    os.chmod(parent, stat.S_IMODE(pst.st_mode) | stat.S_IRWXU)
+            if not os.path.islink(target):
+                st = os.lstat(target)
+                add = stat.S_IRWXU if stat.S_ISDIR(st.st_mode) else (stat.S_IWUSR | stat.S_IRUSR)
+                os.chmod(target, stat.S_IMODE(st.st_mode) | add)
+        except OSError:
+            pass
+        if func in (os.unlink, os.remove, os.rmdir):
+            func(target)
+
+    kw = {"onexc": _on_error} if sys.version_info >= (3, 12) else {"onerror": _on_error}
+    for attempt in range(4):
+        try:
+            shutil.rmtree(path, **kw)
+        except OSError:
+            if attempt == 3 or (not path.exists() and not path.is_symlink()):
+                raise
+        if not path.exists() and not path.is_symlink():
+            return
+
+
+def _raise_walk_error(exc: OSError) -> None:
+    raise exc
+
+
 def _cow_clone_dir(repo: Path, path: Path) -> bool:
-    """Clone `repo` via `--local` hardlinks and break `.git/objects` hardlinks with APFS CoW (`cp -c`)."""
+    """Clone `repo` via `--local` hardlinks and CoW-copy `.git/objects` in one `/bin/cp -c -R -p` pass."""
+    def _cleanup() -> None:
+        try:
+            _rmtree_force(path)
+        except OSError:
+            pass
+
     try:
         proc = subprocess.run(
             ["git", "clone", "-q", "--local", "--no-checkout", str(repo), str(path)],
@@ -1457,42 +1503,46 @@ def _cow_clone_dir(repo: Path, path: Path) -> bool:
     except (OSError, subprocess.SubprocessError):
         proc = None
     if proc is None or proc.returncode != 0:
-        shutil.rmtree(path, ignore_errors=True)
+        _cleanup()
         return False
     objects_dir = path / ".git" / "objects"
     if objects_dir.is_symlink() or not objects_dir.is_dir():
-        shutil.rmtree(path, ignore_errors=True)
+        _cleanup()
         return False
     pid = os.getpid()
+    tmp_objects = objects_dir.with_name(f"objects.cow.{pid}.tmp")
+    old_objects = objects_dir.with_name(f"objects.old.{pid}.tmp")
     try:
-        for root, _dirs, files in os.walk(objects_dir, followlinks=False):
+        _rmtree_force(tmp_objects)
+        _rmtree_force(old_objects)
+        cp = subprocess.run(
+            ["/bin/cp", "-c", "-R", "-p", "--", str(objects_dir), str(tmp_objects)],
+            capture_output=True, text=True, timeout=600,
+        )
+        if cp.returncode != 0:
+            _cleanup()
+            return False
+        for root, _dirs, files in os.walk(tmp_objects, onerror=_raise_walk_error, followlinks=False):
             root_path = Path(root)
             for name in files:
                 fpath = root_path / name
                 st = os.lstat(fpath)
-                if not stat.S_ISREG(st.st_mode) or st.st_nlink <= 1:
-                    continue
-                tmp = fpath.with_name(f".{fpath.name}.cow.{pid}.tmp")
-                try:
-                    cp = subprocess.run(
-                        ["cp", "-c", "-p", str(fpath), str(tmp)],
-                        capture_output=True, text=True, timeout=120,
-                    )
-                    if cp.returncode != 0:
-                        shutil.rmtree(path, ignore_errors=True)
-                        return False
-                    os.replace(tmp, fpath)
-                finally:
-                    if tmp.exists() or tmp.is_symlink():
-                        try:
-                            tmp.unlink()
-                        except OSError:
-                            pass
-                if os.lstat(fpath).st_nlink != 1:
-                    shutil.rmtree(path, ignore_errors=True)
+                if stat.S_ISREG(st.st_mode) and st.st_nlink != 1:
+                    _cleanup()
                     return False
+        os.replace(objects_dir, old_objects)
+        os.replace(tmp_objects, objects_dir)
+        _rmtree_force(old_objects)
     except (OSError, subprocess.SubprocessError):
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            _rmtree_force(tmp_objects)
+        except OSError:
+            pass
+        try:
+            _rmtree_force(old_objects)
+        except OSError:
+            pass
+        _cleanup()
         return False
     return True
 
@@ -1502,13 +1552,23 @@ def _clone_local_no_hardlinks(repo: Path, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "darwin" and _cow_clone_dir(repo, path):
         return
+    if path.exists() or path.is_symlink():
+        try:
+            _rmtree_force(path)
+        except OSError as exc:
+            raise AutopilotError("git clone failed", "clone_failed") from exc
+    if path.exists() or path.is_symlink():
+        raise AutopilotError("git clone failed", "clone_failed")
     try:
         proc = subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", "--no-checkout", str(repo), str(path)],
                               capture_output=True, text=True, timeout=600)
     except (OSError, subprocess.SubprocessError):
         proc = None
     if proc is None or proc.returncode != 0:
-        shutil.rmtree(path, ignore_errors=True)
+        try:
+            _rmtree_force(path)
+        except OSError:
+            pass
         raise AutopilotError("git clone failed", "clone_failed")
 
 
@@ -2623,18 +2683,21 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
 
 def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
     """Check quota pool eligibility before cloning a new workspace when balancing is enabled."""
-    if not c.sched_cfg or sa.get("cwd"):
+    if not c.sched_cfg or sa.get("cwd") or (sa.get("pinned_pool") and sa.get("pool")):
         return True
-    if "item" in ap:
-        meta = ap["item"]
+    item_meta = ap.get("item")
+    repro_meta = ap.get("repro")
+    prep_meta = ap.get("prep")
+    if isinstance(item_meta, dict):
+        meta = item_meta
         kind = meta.get("kind")
         ktt = (c.sched_cfg.get("kind_task_type") or {})
         task_type = sa.get("task_type") or (ktt[kind] if kind in ktt else "implement")
-    elif "repro" in ap:
-        meta = ap["repro"]
+    elif isinstance(repro_meta, dict):
+        meta = repro_meta
         task_type = sa.get("task_type") or "repro"
-    elif "prep" in ap:
-        meta = ap["prep"]
+    elif isinstance(prep_meta, dict):
+        meta = prep_meta
         task_type = sa.get("task_type") or "research"
     else:
         return True
@@ -2642,7 +2705,10 @@ def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
     try:
         if not quota_runs._balancing_on(c.sched_cfg):
             return True
-        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, now=c.now)
+        kwargs: dict[str, Any] = {"now": c.now}
+        if "impl_host" in inspect.signature(quota_runs.quota_pick).parameters:
+            kwargs["impl_host"] = sa.get("impl_host")
+        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, **kwargs)
     except Exception:  # noqa: BLE001 - unexpected quota probe/config error fails open
         return True
     if pick.get("pool") is None:
@@ -3004,9 +3070,14 @@ def _new_background(c: _Ctx) -> None:
                                                           "branch", "requirement_branches", "answers")
                                if picked.get(k) is not None}}})
         result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "no_quota"):  # nothing happened yet: the row is not worth keeping
+        if result == "no_slot":  # nothing happened yet: the row is not worth keeping
             c.store.delete_run(run_id)
             return
+        if result == "no_quota":
+            c.store.delete_run(run_id)
+            if c.intake_only:
+                return
+            continue
         if c.intake_only:  # one explicitly named item: exactly one attempt
             return
 
