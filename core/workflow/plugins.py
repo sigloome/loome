@@ -526,12 +526,8 @@ def load(roots: list[tuple[str, Path]], layers: list[Layer]) -> Resolution:
         if want is not None:
             res.providers[port] = [(p, o) for p, o in found if p == want]
             if not res.providers[port]:
-                if port == "orchestration" and want == "local":
-                    from core.orchestration.local import LocalOrchestrationExecutor
-                    res.providers[port] = [("local", LocalOrchestrationExecutor)]
-                else:
-                    res.problems.append(f"providers.{port}: {want!r} is selected but no loaded plugin "
-                                        "of that id provides it")
+                res.problems.append(f"providers.{port}: {want!r} is selected but no loaded plugin "
+                                    "of that id provides it")
         elif len(found) == 1:
             res.providers[port] = found
         elif found:

@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 
 from core.runner.registry import discover_runners
 from core.workflow import liveness, wake, worktree_state
-from core.workflow.run_store import RunStore, default_db_path
+from core.workflow.run_store import RunStore
 
 from .port import (
     ExecutorPreflight,
@@ -33,6 +33,11 @@ from .port import (
 
 _CUSTODY_TERMINAL = frozenset({"stopped", "abandoned", "releasing", "released"})
 _REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def orchestration_db_path(state_root: Path | str) -> Path:
+    """Isolated orchestration SQLite path: `<state-root>/orchestration/runs.db`."""
+    return Path(state_root) / "orchestration" / "runs.db"
 
 
 def _now_iso() -> str:
@@ -83,6 +88,30 @@ def _write_json_atomic(path: Path, payload: dict[str, Any], *, root: Path | None
         raise
 
 
+def _write_text_atomic(path: Path, text: str, *, root: Path | None = None) -> None:
+    if root is not None:
+        _check_symlinks(root, path)
+    elif path.is_symlink():
+        raise OrchestrationError(f"refusing symlinked orchestration file: {path}", code="security")
+    _safe_mkdir(path.parent, root=root)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    fd = os.open(
+        str(tmp),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 class LocalOrchestrationExecutor:
     """Local `OrchestrationExecutor` backed by `RunStore`, `liveness`, `wake`, and custody fencing."""
 
@@ -98,6 +127,7 @@ class LocalOrchestrationExecutor:
         launcher: Callable[[WorkerSpec, str], int | dict[str, Any] | None] | None = None,
         supports_read_only: bool = False,
         stop_grace: float = 2.0,
+        db_path: Path | str | None = None,
     ) -> None:
         raw_sr = state_root if state_root is not None else os.environ.get("LOOME_STATE_ROOT")
         if raw_sr is None or not str(raw_sr).strip():
@@ -112,6 +142,7 @@ class LocalOrchestrationExecutor:
         self.launcher = launcher
         self.supports_read_only = bool(supports_read_only)
         self.stop_grace = max(0.0, float(stop_grace))
+        self.db_path = Path(db_path) if db_path is not None else None
 
     def _orch_dir(self) -> Path:
         return self.state_root / "orchestration"
@@ -134,11 +165,22 @@ class LocalOrchestrationExecutor:
             return Path(env)
         return _REPO_ROOT / "adapters"
 
+    def _db_path(self) -> Path:
+        path = self.db_path if self.db_path is not None else orchestration_db_path(self.state_root)
+        if path == orchestration_db_path(self.state_root):
+            _check_symlinks(self.state_root, path)
+        elif path.is_symlink():
+            raise OrchestrationError(f"refusing symlinked orchestration database: {path}", code="security")
+        return path
+
     def _store(self, *, read_only: bool = False) -> RunStore:
-        return RunStore(default_db_path(self.state_root), read_only=read_only)
+        path = self._db_path()
+        if not read_only and path == orchestration_db_path(self.state_root):
+            _safe_mkdir(path.parent, root=self.state_root)
+        return RunStore(path, read_only=read_only)
 
     def _require_worker(self, dispatch_id: str, *, read_only: bool = False) -> tuple[RunStore, dict[str, Any]]:
-        db = default_db_path(self.state_root)
+        db = self._db_path()
         if read_only and not db.is_file():
             raise OrchestrationError(
                 f"unknown worker dispatch {dispatch_id!r}",
@@ -171,33 +213,18 @@ class LocalOrchestrationExecutor:
     def _row_liveness(self, row: dict[str, Any]) -> str:
         sa = row.get("start_args") if isinstance(row.get("start_args"), dict) else {}
         ap = sa.get("autopilot") if isinstance(sa.get("autopilot"), dict) else {}
-        custody = str(ap.get("custody") or "")
-        if custody in ("abandoned", "stop_unknown"):
+        if ap.get("custody") == "abandoned":
             return "unverifiable"
-        recorded_boot = row.get("boot_time")
+        state = liveness.row_liveness(row, reader=self.reader, check_boot=True)
         launcher = ap.get("launcher") if isinstance(ap.get("launcher"), dict) else {}
-        has_pid = bool(row.get("pid") or launcher.get("pid"))
-        if has_pid:
-            current_boot = liveness.boot_time(self.reader)
-            states: list[str] = []
-            if row.get("pid"):
-                states.append(liveness.check_process(
-                    int(row["pid"]), row.get("pid_started_at"),
-                    recorded_boot=recorded_boot, current_boot=current_boot,
-                ))
-            if launcher.get("pid"):
-                states.append(liveness.check_process(
-                    int(launcher["pid"]), launcher.get("started_at"),
-                    recorded_boot=recorded_boot, current_boot=current_boot,
-                ))
-            if "live" in states:
-                return "live"
-            if "unverifiable" in states:
-                return "unverifiable"
-            return "exited"
-        if row.get("status") == "running":
+        if (
+            state == "exited"
+            and not row.get("pid")
+            and not launcher.get("pid")
+            and row.get("status") == "running"
+        ):
             return "unverifiable"
-        return "exited"
+        return state
 
     def _row_to_status(self, row: dict[str, Any], *, override_liveness: str | None = None) -> WorkerStatus:
         sa = row.get("start_args") if isinstance(row.get("start_args"), dict) else {}
@@ -582,12 +609,6 @@ class LocalOrchestrationExecutor:
         if extra_fields:
             store.set_guarded(dispatch_id, nonce, **extra_fields)
 
-        wake.drop_run(
-            self.state_root,
-            dispatch_id,
-            source="orchestration_start",
-            wake_name=f"start-{dispatch_id}",
-        )
         final_row = store.get_run(dispatch_id) or {}
         return WorkerHandle(
             dispatch_id=dispatch_id,
@@ -660,7 +681,7 @@ class LocalOrchestrationExecutor:
         }
 
     def list_workers(self, run_id: str | None = None) -> list[WorkerStatus]:
-        db = default_db_path(self.state_root)
+        db = self._db_path()
         if not db.is_file():
             return []
         store = self._store(read_only=True)
@@ -749,12 +770,20 @@ class LocalOrchestrationExecutor:
 
         receipt_mode = "queued"
         if status_now == "done":
+            msgs = wake.queued_inbox_messages(self.state_root, dispatch_id)
+            prompt_file = self._orch_dir() / "prompts" / f"{dispatch_id}-followup-{ts_ns}.md"
+            _write_text_atomic(prompt_file, "\n\n".join(t for _p, t in msgs), root=self.state_root)
             ap["follow_up"] = True
             ap["follow_up_count"] = int(ap.get("follow_up_count") or 0) + 1
             ap.pop("processed", None)
             ap.pop("hold_messages", None)
             ap.pop("save", None)
             ap.pop("cleaned", None)
+            ap["resume"] = {
+                "prompt_file": str(prompt_file),
+                "reason": "follow_up",
+                "messages": [str(p) for p, _t in msgs],
+            }
             sa["autopilot"] = ap
             if not store.transition(
                 dispatch_id,
@@ -769,6 +798,10 @@ class LocalOrchestrationExecutor:
                 exclude_custody=("abandoned", "releasing", "released"),
             ):
                 _rollback_msg()
+                try:
+                    prompt_file.unlink()
+                except OSError:
+                    pass
                 raise OrchestrationError(
                     f"{dispatch_id} changed state while queuing follow-up",
                     code="invalid_state",
@@ -785,14 +818,6 @@ class LocalOrchestrationExecutor:
                 )
             receipt_mode = "follow_up"
 
-        wake.drop(self.state_root, f"send-{dispatch_id}")
-        wake.drop_run(
-            self.state_root,
-            dispatch_id,
-            token=key,
-            source="orchestration_send",
-            wake_name=f"send-{dispatch_id}",
-        )
         row_run_id = sa.get("parent_run_id") or (sa.get("orchestration") or {}).get("run_id")
         return {
             "message_id": f"msg-{key}-{ts_ns}",

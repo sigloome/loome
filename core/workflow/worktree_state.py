@@ -293,6 +293,31 @@ def repo_entries(row: dict[str, Any], ap: dict[str, Any] | None = None) -> list[
     return []
 
 
+def _is_entry_saved(ap: dict[str, Any], path: str | Path, repo: str | None = None) -> bool:
+    bb = ap.get("brought_back")
+    if bb is True:
+        return True
+    if isinstance(bb, (list, tuple, set)) and str(path) in {str(x) for x in bb}:
+        return True
+    save = ap.get("save")
+    if not isinstance(save, dict) or save.get("state") != "saved":
+        return False
+    save_repos = save.get("repos")
+    if isinstance(save_repos, dict):
+        for key in (repo, path):
+            if key and isinstance(save_repos.get(str(key)), dict):
+                return save_repos[str(key)].get("state") == "saved"
+        return False
+    if isinstance(save_repos, list):
+        for rec in save_repos:
+            if not isinstance(rec, dict):
+                continue
+            if (repo and rec.get("repo") == repo) or rec.get("clone") == str(path):
+                return rec.get("state") == "saved"
+        return False
+    return True
+
+
 def verify_worktrees_clean(row: dict[str, Any], ap: dict[str, Any] | None = None) -> str | None:
     """Verify single-repo or multi-repo worktree(s) have no unsaved dirty files or unpushed commits.
 
@@ -302,25 +327,24 @@ def verify_worktrees_clean(row: dict[str, Any], ap: dict[str, Any] | None = None
         sa = row.get("start_args") if isinstance(row.get("start_args"), dict) else {}
         ap = sa.get("autopilot") if isinstance(sa.get("autopilot"), dict) else {}
     entries = repo_entries(row, ap)
-    targets: list[tuple[str | Path, str | None]] = []
+    targets: list[tuple[str | Path, str | None, str | None]] = []
     if entries:
         for entry in entries:
             clone = entry.get("clone")
             if clone and Path(clone).exists() and os.path.lexists(Path(clone) / ".git"):
-                targets.append((clone, entry.get("base")))
+                targets.append((clone, entry.get("base"), entry.get("repo")))
     else:
         wt = row.get("worktree")
         if wt and Path(wt).exists() and os.path.lexists(Path(wt) / ".git"):
-            targets.append((wt, ap.get("base")))
+            targets.append((wt, ap.get("base"), ap.get("repo")))
 
-    already_saved = bool(ap.get("brought_back") or ap.get("save"))
-    for path, base_sha in targets:
+    for path, base_sha, repo in targets:
         obs = verify_observed_handoff(path, base_sha)
         err = obs.get("error")
         if err and not (err == "no_base_sha" and base_sha in (None, "")):
             return str(err)
         if obs.get("dirty_files"):
             return "unsaved_work"
-        if obs.get("commits_ahead", 0) > 0 and not already_saved:
+        if obs.get("commits_ahead", 0) > 0 and not _is_entry_saved(ap, path, repo):
             return "unsaved_work"
     return None

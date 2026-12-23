@@ -16,10 +16,6 @@ worktree via read-only `git -C` commands (`autopilot._result_file` reads the res
 
 from __future__ import annotations
 
-import os
-import re
-import stat
-import subprocess
 import sys
 from pathlib import Path
 from typing import Any

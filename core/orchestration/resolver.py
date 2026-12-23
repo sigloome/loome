@@ -2,8 +2,8 @@
 
 Follows `docs/design/plugin-contract.md` §3-§4: selects the active `"orchestration"`
 exclusive port provider via `plugins.providers.orchestration` (from `core/workflow/plugins.py`),
-falling back to `LocalOrchestrationExecutor` when no external provider is configured.
-Contains no hardcoded host or tool names.
+falling back to `LocalOrchestrationExecutor` when no external provider is configured or when
+`"local"` is selected. Contains no hardcoded host or tool names.
 """
 
 from __future__ import annotations
@@ -31,7 +31,14 @@ def _selected_from_layers(plugin_layers: Sequence[plugins.Layer] | None) -> str 
         providers = layer.plugins.get("providers")
         if isinstance(providers, dict) and "orchestration" in providers:
             val = providers["orchestration"]
-            selected = val if isinstance(val, str) else None
+            if not isinstance(val, str) or not val.strip():
+                raise OrchestrationError(
+                    f"{layer.label}: invalid plugins.providers.orchestration {val!r}; "
+                    "must be a non-empty string",
+                    code="invalid_orchestration_config",
+                    detail={"orchestration": val, "layer": layer.label},
+                )
+            selected = val.strip()
     return selected
 
 
@@ -49,6 +56,14 @@ def _enabled_orchestration_plugins(res: Any) -> list[str]:
     return out
 
 
+def _extract_selected_from_problems(problems: Sequence[str]) -> str | None:
+    for prob in problems:
+        if prob.startswith("providers.orchestration: '"):
+            rest = prob[len("providers.orchestration: '"):]
+            return rest.split("'", 1)[0]
+    return None
+
+
 def resolve_backend_id(
     plugins_resolution: Any | None = None,
     *,
@@ -56,19 +71,35 @@ def resolve_backend_id(
     plugin_layers: Sequence[plugins.Layer] | None = None,
 ) -> str:
     """Return the active orchestration backend id from plugin config (defaults to `'local'`)."""
+    explicit = _selected_from_layers(plugin_layers)
     res = plugins_resolution
     if res is None and (plugin_roots is not None or plugin_layers is not None):
         res = plugins.resolve(list(plugin_roots or ()), list(plugin_layers or ()))
     if res is None:
-        return "local"
+        return explicit or "local"
+
+    problems = list(getattr(res, "problems", ()) or ())
+    for prob in problems:
+        if ": plugins.providers.orchestration:" in prob:
+            raise OrchestrationError(
+                prob,
+                code="invalid_orchestration_config",
+                detail={"problems": problems},
+            )
 
     providers = (getattr(res, "providers", {}) or {}).get("orchestration") or []
     if providers:
-        return str(providers[0][0])
+        pid = providers[0][0]
+        if not isinstance(pid, str) or not pid.strip():
+            raise OrchestrationError(
+                f"invalid orchestration provider id {pid!r}",
+                code="invalid_orchestration_config",
+                detail={"orchestration": pid},
+            )
+        return pid.strip()
 
-    explicit = _selected_from_layers(plugin_layers)
     if explicit is not None:
-        return explicit.strip() or "local"
+        return explicit
 
     candidates = _enabled_orchestration_plugins(res)
     if len(candidates) == 1:
@@ -128,6 +159,22 @@ def _raise_provider_problem(
                 code="orchestration_plugin_load_failed",
                 detail={"backend": selected_id, "reasons": reasons, "problems": problems},
             )
+    elif selected_id == "local" and "local" in plugin_map:
+        plugin = plugin_map["local"]
+        if not getattr(plugin, "enabled", False):
+            raise OrchestrationError(
+                "orchestration backend plugin 'local' is disabled",
+                code="orchestration_plugin_disabled",
+                detail={"backend": "local", "reasons": list(getattr(plugin, "reasons", ()))},
+            )
+        reasons = list(getattr(plugin, "reasons", ()))
+        if reasons or not getattr(plugin, "loaded", False):
+            why = "; ".join(reasons) if reasons else "failed to load"
+            raise OrchestrationError(
+                f"orchestration backend plugin 'local' failed to load: {why}",
+                code="orchestration_plugin_load_failed",
+                detail={"backend": "local", "reasons": reasons, "problems": problems},
+            )
     if orch_problems:
         raise OrchestrationError(
             orch_problems[0],
@@ -152,18 +199,10 @@ def resolve_executor(
     - When `plugins.providers.orchestration` selects `"local"` or no external orchestration plugin
       is enabled/selected, returns `LocalOrchestrationExecutor(state_root=state_root, ...)`.
     - Raises `OrchestrationError` with clear code/message when a selected or ambiguous plugin
-      provider is missing, disabled, failed to load, unselected, or fails initialization.
+      provider is invalid, missing, disabled, failed to load, unselected, or fails initialization.
     """
     extra = dict(executor_kwargs) if executor_kwargs else {}
     selected_id = _selected_from_layers(plugin_layers)
-    if selected_id is not None and not selected_id.strip():
-        raise OrchestrationError(
-            f"invalid orchestration provider {selected_id!r}: must be a non-empty string",
-            code="invalid_orchestration_config",
-            detail={"orchestration": selected_id},
-        )
-    if selected_id is not None:
-        selected_id = selected_id.strip()
 
     res = plugins_resolution
     if res is None:
@@ -178,25 +217,26 @@ def resolve_executor(
         res = plugins.load(list(plugin_roots or ()), list(plugin_layers or ()))
 
     problems = list(getattr(res, "problems", ()) or ())
-    providers = (getattr(res, "providers", {}) or {}).get("orchestration") or []
+    for prob in problems:
+        if ": plugins.providers.orchestration:" in prob:
+            raise OrchestrationError(
+                prob,
+                code="invalid_orchestration_config",
+                detail={"problems": problems},
+            )
 
-    # Check explicit `providers.orchestration` problems or broken selected plugin.
-    if any(p.startswith("providers.orchestration:") for p in problems) or (
-        selected_id not in (None, "local") and not providers
-    ):
-        # Extract selected id from problem string when `plugin_layers` wasn't passed directly.
-        if selected_id is None:
-            for prob in problems:
-                if prob.startswith("providers.orchestration: '"):
-                    rest = prob[len("providers.orchestration: '"):]
-                    selected_id = rest.split("'", 1)[0]
-                    break
-        _raise_provider_problem(res, problems, selected_id)
+    providers = (getattr(res, "providers", {}) or {}).get("orchestration") or []
+    plugin_map = getattr(res, "plugins", {}) or {}
 
     if not providers:
-        # If an enabled plugin declaring the orchestration port failed to load (single plugin case),
-        # surface its load error instead of silently falling back to local.
-        plugin_map = getattr(res, "plugins", {}) or {}
+        prob_id = _extract_selected_from_problems(problems)
+        effective_selected = selected_id if selected_id is not None else prob_id
+        if effective_selected == "local" and "local" not in plugin_map:
+            return _instantiate_local(state_root, local_kwargs, extra)
+        if effective_selected not in (None, "local") or any(
+            p.startswith("providers.orchestration:") for p in problems
+        ):
+            _raise_provider_problem(res, problems, effective_selected)
         for pid, plugin in plugin_map.items():
             provides = getattr(plugin, "provides", ()) or ()
             if (
@@ -208,6 +248,13 @@ def resolve_executor(
         return _instantiate_local(state_root, local_kwargs, extra)
 
     pid, provider = providers[0]
+    if not isinstance(pid, str) or not pid.strip():
+        raise OrchestrationError(
+            f"invalid orchestration provider id {pid!r}",
+            code="invalid_orchestration_config",
+            detail={"orchestration": pid},
+        )
+    pid = pid.strip()
     if pid == "local" and provider is LocalOrchestrationExecutor:
         return _instantiate_local(state_root, local_kwargs, extra)
 

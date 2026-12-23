@@ -41,7 +41,8 @@ from core.orchestration import (  # noqa: E402
     resolve_backend_id,
     resolve_executor,
 )
-from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, wake  # noqa: E402
+from core.orchestration.local import LocalOrchestrationExecutor, orchestration_db_path  # noqa: E402
+from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, wake, worktree_state  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 
@@ -111,10 +112,12 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         with self.assertRaises(OrchestrationError) as no_l_err:
             no_launcher.start_worker(WorkerSpec(prompt="do work"))
         self.assertEqual(no_l_err.exception.code, "no_launcher")
+        self.assertFalse(orchestration_db_path(self.sr).exists())
         self.assertFalse(default_db_path(self.sr).exists())
 
         with self.assertRaises(UnsupportedRequest):
             self.exec.start_worker(WorkerSpec(prompt="review only", write_access=False))
+        self.assertFalse(orchestration_db_path(self.sr).exists())
         self.assertFalse(default_db_path(self.sr).exists())
 
         ro_exec = LocalOrchestrationExecutor(
@@ -148,7 +151,7 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertIsInstance(h1, WorkerHandle)
         self.assertEqual((h1.dispatch_id, h1.run_id, h1.task_id, h1.state), (t1_id, run_id, t1_id, "running"))
 
-        store = RunStore(default_db_path(self.sr))
+        store = RunStore(orchestration_db_path(self.sr))
         self.assertTrue(store.transition(t1_id, ["running"], "done"))
 
         h2 = self.exec.start_worker(WorkerSpec(task_id=t2_id, run_id=run_id))
@@ -201,7 +204,7 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         l_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         self.addCleanup(lambda: (l_proc.kill(), l_proc.wait()) if l_proc.poll() is None else None)
         l_started = liveness.process_started_at(l_proc.pid)
-        store = RunStore(default_db_path(self.sr))
+        store = RunStore(orchestration_db_path(self.sr))
         store.create_run(
             "disp-launcher-only",
             kind="background",
@@ -234,7 +237,12 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         )
         fu = exec_live.send_message("disp-done-resumable", "Follow", "polish tests")
         self.assertEqual(fu["receipt_mode"], "follow_up")
-        self.assertEqual(store.get_run("disp-done-resumable")["status"], "queued")
+        resumed_row = store.get_run("disp-done-resumable")
+        self.assertEqual(resumed_row["status"], "queued")
+        resume_info = resumed_row["start_args"]["autopilot"]["resume"]
+        self.assertEqual(resume_info["reason"], "follow_up")
+        self.assertTrue(Path(resume_info["prompt_file"]).is_file())
+        self.assertFalse((self.sr / "autopilot" / "wake").exists())
 
         # ready follow-up calls mark_ready_follow_up.
         store.create_run("disp-ready", kind="background", status="ready", session_id="sess-2", worktree=str(wt))
@@ -288,7 +296,7 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertEqual(sym_err.exception.code, "security")
         (self.sr / "orchestration").unlink()
 
-        store = RunStore(default_db_path(self.sr))
+        store = RunStore(orchestration_db_path(self.sr))
         store.create_run("disp-sym", kind="background", status="running")
         (self.sr / "autopilot").mkdir()
         (self.sr / "autopilot" / "inbox").symlink_to(evil_target)
@@ -367,6 +375,110 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         store.set_fields("disp-multi", start_args=sa_multi)
         self.assertEqual(exec_live.release_worker("disp-multi").state, "released")
 
+    def test_orchestration_store_isolation_and_autopilot_tick_coexistence(self):
+        # LocalOrchestrationExecutor isolates runs in orchestration/runs.db, never drops autopilot wake,
+        # and autopilot.tick() leaves both executor runs and orchestration-tagged rows untouched.
+        run = self.exec.create_run("Isolated run")
+        t1 = self.exec.create_task(run["run_id"], "do task")
+        self.exec.start_worker(WorkerSpec(task_id=t1["task_id"], run_id=run["run_id"]))
+        orch_store = RunStore(orchestration_db_path(self.sr))
+        orch_store.set_fields(t1["task_id"], status="done", session_id="s-iso", worktree=str(self.tmp))
+        self.exec.send_message(t1["task_id"], "Follow", "next step")
+        self.assertEqual(orch_store.get_run(t1["task_id"])["status"], "queued")
+        self.assertFalse(default_db_path(self.sr).exists())
+        self.assertFalse((self.sr / "autopilot" / "wake").exists())
+
+        # Also verify autopilot.tick() safely skips an orchestration-managed queued row in workflow/runs.db.
+        cfg_path = autopilot_config.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"enabled": True, "admission": {"enabled": False}}), encoding="utf-8")
+        ap_store = RunStore(default_db_path(self.sr))
+        ap_store.create_run(
+            "orch-shared-row", kind="background", status="queued",
+            start_args={"orchestration": {"run_id": run["run_id"]}},
+        )
+        launched = []
+        out = autopilot.tick(
+            self.sr,
+            launcher=lambda args, name: launched.append(name) or os.getpid(),
+            sched_cfg={"kind_task_type": {"feature": "implement"}},
+        )
+        self.assertEqual(launched, [])
+        self.assertTrue(any(s.get("reason") == "orchestration_managed" for s in out.get("skipped", [])))
+        self.assertEqual(ap_store.get_run("orch-shared-row")["status"], "queued")
+
+    def test_worktree_state_save_kept_or_nothing_does_not_bypass_unsaved_work(self):
+        wt = self.tmp / "wt-kept"
+        base = _init_git_repo(wt)
+        (wt / "c.txt").write_text("unpushed\n", encoding="utf-8")
+        _git(wt, "add", "c.txt")
+        _git(wt, "commit", "-q", "-m", "ahead")
+
+        store = RunStore(orchestration_db_path(self.sr))
+        for idx, save_val in enumerate(({"state": "kept", "reason": "dirty"}, {"state": "nothing"})):
+            did = f"disp-kept-{idx}"
+            store.create_run(
+                did, kind="background", status="done", worktree=str(wt),
+                start_args={"autopilot": {"base": base, "save": save_val}},
+            )
+            err = worktree_state.verify_worktrees_clean(store.get_run(did))
+            self.assertEqual(err, "unsaved_work")
+            with self.assertRaises(OrchestrationError) as rel_err:
+                self.exec.release_worker(did)
+            self.assertEqual(rel_err.exception.code, "unsaved_work")
+
+        store.create_run(
+            "disp-saved-ok", kind="background", status="done", worktree=str(wt),
+            start_args={"autopilot": {"base": base, "save": {"state": "saved"}}},
+        )
+        self.assertIsNone(worktree_state.verify_worktrees_clean(store.get_run("disp-saved-ok")))
+        self.assertEqual(self.exec.release_worker("disp-saved-ok").state, "released")
+
+    def test_liveness_row_liveness_stop_unknown_and_stop_verified_unknown_pid(self):
+        # stop_unknown with confirmed exited PID reports "exited", not "unverifiable".
+        exited_proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        started_at = liveness.process_started_at(exited_proc.pid)
+        exited_proc.wait(timeout=5)
+        row_exited = {
+            "pid": exited_proc.pid,
+            "started_at": started_at,
+            "start_args": {"autopilot": {"custody": "stop_unknown"}},
+        }
+        self.assertEqual(liveness.row_liveness(row_exited, check_boot=True), "exited")
+
+        # stop_unknown with no PIDs recorded stays "unverifiable".
+        self.assertEqual(
+            liveness.row_liveness({"start_args": {"autopilot": {"custody": "stop_unknown"}}}, check_boot=True),
+            "unverifiable",
+        )
+
+        # stop_verified_processes: "unknown" identity forces all_exited=False; dead direct child reaps cleanly.
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (child.kill(), child.wait()) if child.poll() is None else None)
+        c_started = liveness.process_started_at(child.pid)
+        stop_store = RunStore(orchestration_db_path(self.sr))
+        stop_store.create_run("disp-stop-unk", kind="background", status="running", pid=child.pid, pid_started_at=c_started)
+        _sig, _kill, _unk, _gone, all_exited_unk = liveness.stop_verified_processes(
+            stop_store, "disp-stop-unk", {(child.pid, c_started): "ours"}, 0.01,
+            identity_fn=lambda pid, ts: "unknown",
+            signal_fn=lambda pid, sig: True,
+        )
+        self.assertFalse(all_exited_unk)
+
+        stop_store.create_run("disp-stop-reap", kind="background", status="running", pid=child.pid, pid_started_at=c_started)
+        reap_calls: list[int] = []
+        with mock.patch.object(
+            liveness, "try_reap_child",
+            side_effect=lambda pid: reap_calls.append(pid) or (child.wait() if child.poll() is None else None),
+        ):
+            _sig2, _kill2, _unk2, _gone2, all_exited_reap = liveness.stop_verified_processes(
+                stop_store, "disp-stop-reap", {(child.pid, c_started): "ours"}, 0.01,
+                identity_fn=lambda pid, ts: "gone" if child.poll() is not None else "ours",
+                signal_fn=lambda pid, sig: (child.kill() is None),
+            )
+        self.assertTrue(all_exited_reap)
+        self.assertTrue(reap_calls)
+
 
 class PluginProviderResolverTests(unittest.TestCase):
     def setUp(self):
@@ -439,7 +551,6 @@ class PluginProviderResolverTests(unittest.TestCase):
             "providers": {"orchestration": "local"},
         })]
         res_local = plugins.load([("test", plugin_root)], layers_local)
-        self.assertEqual(res_local.problems, [])
         self.assertEqual(resolve_backend_id(res_local), "local")
         exec_local = resolve_executor(res_local, state_root=self.sr)
         self.assertIsInstance(exec_local, LocalOrchestrationExecutor)
@@ -504,6 +615,59 @@ class PluginProviderResolverTests(unittest.TestCase):
                 })],
             )
         self.assertEqual(load_err.exception.code, "orchestration_plugin_load_failed")
+
+    def test_resolver_rejects_invalid_or_blank_provider_and_supports_multilayer_override(self):
+        plugin_root = self.tmp / "plugins"
+        fake_impl = (
+            "class FakeExecutor:\n"
+            "    def __init__(self, host='fake-orch'): self.host = host\n"
+            "    def preflight(self, agent=None, environment=None): return None\n"
+            "    def create_run(self, objective, environment=None, *, from_handle=None): return {}\n"
+            "    def create_task(self, run_id, spec, deps=(), title=None, *, from_handle=None): return {}\n"
+            "    def start_worker(self, spec): return None\n"
+            "    def show_worker(self, dispatch_id): return None\n"
+            "    def read_worker(self, dispatch_id, limit=None): return {}\n"
+            "    def list_workers(self, run_id=None): return []\n"
+            "    def send_message(self, dispatch_id, subject, body, interrupt=False): return {}\n"
+            "    def check_mailbox(self, run_id=None, wait=False, peek=False): return []\n"
+            "    def stop_worker(self, dispatch_id): return None\n"
+            "    def abandon_worker(self, dispatch_id): return None\n"
+            "    def release_worker(self, dispatch_id): return None\n"
+        )
+        self._write_orch_plugin(plugin_root, "fake-a", impl_code=fake_impl.replace("fake-orch", "fake-a"))
+        self._write_orch_plugin(plugin_root, "fake-b", impl_code=fake_impl.replace("fake-orch", "fake-b"))
+
+        # Non-string or blank plugins.providers.orchestration must raise invalid_orchestration_config (never default to local).
+        for bad_val in (123, ["fake-a"], "   ", ""):
+            bad_layers = [plugins.Layer(plugins.PROJECT, "p.json", {"providers": {"orchestration": bad_val}})]
+            with self.subTest(bad_val=bad_val):
+                with self.assertRaises(OrchestrationError) as err1:
+                    resolve_backend_id(plugin_layers=bad_layers)
+                self.assertEqual(err1.exception.code, "invalid_orchestration_config")
+                with self.assertRaises(OrchestrationError) as err2:
+                    resolve_executor(plugin_roots=[("test", plugin_root)], plugin_layers=bad_layers)
+                self.assertEqual(err2.exception.code, "invalid_orchestration_config")
+
+        # Resolution with `: plugins.providers.orchestration:` problem string also raises invalid_orchestration_config.
+        bad_res = plugins.resolve(
+            [("test", plugin_root)],
+            [plugins.Layer(plugins.PROJECT, "p.json", {"providers": {"orchestration": 123}})],
+        )
+        self.assertTrue(any(": plugins.providers.orchestration:" in p for p in bad_res.problems))
+        with self.assertRaises(OrchestrationError) as res_err:
+            resolve_executor(bad_res)
+        self.assertEqual(res_err.exception.code, "invalid_orchestration_config")
+
+        # Multi-layer override: PROJECT -> fake-a, PERSON -> fake-b, MACHINE -> local.
+        layers_ab = [
+            plugins.Layer(plugins.PROJECT, "project.json", {"enabled": ["fake-a", "fake-b"], "providers": {"orchestration": "fake-a"}}),
+            plugins.Layer(plugins.PERSON, "person.json", {"providers": {"orchestration": "fake-b"}}),
+        ]
+        ex_b = resolve_executor(plugin_roots=[("test", plugin_root)], plugin_layers=layers_ab)
+        self.assertEqual(ex_b.host, "fake-b")
+        layers_local = layers_ab + [plugins.Layer(plugins.MACHINE, "machine.json", {"providers": {"orchestration": "local"}})]
+        ex_loc = resolve_executor(plugin_roots=[("test", plugin_root)], plugin_layers=layers_local, state_root=self.sr)
+        self.assertIsInstance(ex_loc, LocalOrchestrationExecutor)
 
     def test_resolve_real_orca_plugin_via_plugin_loader(self):
         res = plugins.load(
@@ -641,6 +805,53 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["data"]["orchestration"], {"backend": "orca"})
         self.assertTrue(any("orca" in w for w in payload["data"]["warnings"]))
+
+    def test_autopilot_plugin_layers_precedence_path_traversal_project_and_disabled_warning(self):
+        # 1. Custom state_root environment.json takes precedence over ~/.loome/local/environment.json.
+        home_env = self.home / ".loome" / "local" / "environment.json"
+        home_env.parent.mkdir(parents=True, exist_ok=True)
+        home_env.write_text(
+            json.dumps({"plugins": {"enabled": ["home-orch"], "providers": {"orchestration": "home-orch"}}}),
+            encoding="utf-8",
+        )
+        (self.sr / "environment.json").write_text(json.dumps({"env": "custom-env"}), encoding="utf-8")
+        custom_env_dir = self.home / ".loome" / "user" / "environments"
+        custom_env_dir.mkdir(parents=True, exist_ok=True)
+        (custom_env_dir / "custom-env.json").write_text(
+            json.dumps({"plugins": {"enabled": ["env-orch"], "providers": {"orchestration": "env-orch"}}}),
+            encoding="utf-8",
+        )
+        st_env = autopilot.status(self.sr)
+        self.assertEqual(st_env["orchestration"], {"backend": "env-orch"})
+
+        # Explicit providers.orchestration = "local" emits no spurious missing-plugin warning.
+        (self.sr / "environment.json").write_text(
+            json.dumps({"plugins": {"providers": {"orchestration": "local"}}}),
+            encoding="utf-8",
+        )
+        st_explicit_local = autopilot.status(self.sr)
+        self.assertEqual(st_explicit_local["orchestration"], {"backend": "local"})
+        self.assertEqual(st_explicit_local["warnings"], [])
+
+        # 2. Unsafe `env` names (path traversal / non-string) are ignored with a warning.
+        for bad_env in ("../escape", "a/b", 123):
+            (self.sr / "environment.json").write_text(json.dumps({"env": bad_env}), encoding="utf-8")
+            st_bad = autopilot.status(self.sr)
+            self.assertEqual(st_bad["orchestration"], {"backend": "local"})
+            self.assertTrue(any("env name" in w for w in st_bad["warnings"]))
+
+        # 3. PROJECT layer via LOOME_PROJECT_CONFIG resolves orchestration provider, and disabled provider warns.
+        (self.sr / "environment.json").unlink()
+        home_env.unlink()
+        proj_cfg = self.tmp / "project.json"
+        proj_cfg.write_text(
+            json.dumps({"plugins": {"providers": {"orchestration": "orca"}}}),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, {"LOOME_PROJECT_CONFIG": str(proj_cfg)}):
+            st_proj = autopilot.status(self.sr)
+        self.assertEqual(st_proj["orchestration"], {"backend": "orca"})
+        self.assertTrue(any("disabled" in w or "not enabled" in w for w in st_proj["warnings"]))
 
 
 if __name__ == "__main__":

@@ -67,7 +67,7 @@ import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
 import worktree_bind  # noqa: E402
 from core.handoff import hitl  # noqa: E402
-from core.orchestration import resolve_backend_id  # noqa: E402
+from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
 from core.workflow import admission, autopilot_config, liveness, plugins, slot_sizing, slots, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
@@ -2809,6 +2809,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             sa["prompt_file"] = resume["prompt_file"]
             ap["restart_messages"] = resume.get("messages", [])
             ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
+    elif isinstance(sa.get("orchestration"), dict):
+        c.out["skipped"].append({"run_id": row["run_id"], "reason": "orchestration_managed"})
+        return "skipped"
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
@@ -5288,35 +5291,82 @@ def check_answerable(state_root: Path | str, item: dict) -> None:
         raise AutopilotError(f"{run_id} cannot be continued with an answer ({code})", "invalid")
 
 
-def _read_plugin_layers(sr: Path) -> list[plugins.Layer]:
+def _safe_env_name(raw: Any) -> tuple[str, str | None]:
+    """Validate `env` from environment.json as a single safe filename stem."""
+    if raw is None:
+        return "local", None
+    if not isinstance(raw, str):
+        return "", f"ignoring non-string env name {raw!r} in environment.json"
+    name = raw.strip()
+    if not name or name in (".", "..") or "/" in name or "\\" in name or "\x00" in name or ".." in name:
+        return "", f"ignoring unsafe env name {raw!r} in environment.json"
+    return name, None
+
+
+def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     layers: list[plugins.Layer] = []
-    seen_files: set[Path] = set()
+    warnings: list[str] = []
     env_name = "local"
-    for candidate in (sr / "environment.json", Path.home() / ".loome" / "local" / "environment.json"):
-        if candidate.is_symlink() or not candidate.is_file():
-            continue
-        res_p = candidate.resolve()
-        if res_p in seen_files:
-            continue
-        seen_files.add(res_p)
+
+    # Project layer (read-only) when resolvable from cwd / LOOME_PROJECT_CONFIG.
+    try:
+        import config as delivery_config
+        proj_cfg = delivery_config.load()
+        if proj_cfg.path is not None and not proj_cfg.path.is_symlink() and proj_cfg.path.is_file():
+            pdata = json.loads(proj_cfg.path.read_text(encoding="utf-8"))
+            if isinstance(pdata, dict) and "plugins" in pdata:
+                layers.append(plugins.Layer(plugins.PROJECT, str(proj_cfg.path), pdata.get("plugins")))
+    except Exception:  # noqa: BLE001 - missing or unreadable project config must not block status
+        pass
+
+    # Machine layer: prefer sr / environment.json; fall back to ~/.loome/local/environment.json only if absent.
+    sr_env = sr / "environment.json"
+    machine_file: Path | None = None
+    if os.path.lexists(sr_env):
+        if sr_env.is_symlink():
+            warnings.append(f"refusing symlinked environment config {sr_env}")
+        elif sr_env.is_file():
+            machine_file = sr_env
+    else:
+        home_env = Path.home() / ".loome" / "local" / "environment.json"
+        if not home_env.is_symlink() and home_env.is_file():
+            machine_file = home_env
+
+    if machine_file is not None:
         try:
-            data = json.loads(candidate.read_text(encoding="utf-8"))
+            data = json.loads(machine_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
+            data = None
         if isinstance(data, dict):
-            if isinstance(data.get("env"), str) and data["env"].strip():
-                env_name = data["env"].strip()
+            if "env" in data:
+                env_name, env_warn = _safe_env_name(data.get("env"))
+                if env_warn:
+                    warnings.append(env_warn)
             if "plugins" in data:
-                layers.append(plugins.Layer(plugins.MACHINE, str(candidate), data.get("plugins")))
-    person_file = Path.home() / ".loome" / "user" / "environments" / f"{env_name}.json"
-    if not person_file.is_symlink() and person_file.is_file():
+                layers.append(plugins.Layer(plugins.MACHINE, str(machine_file), data.get("plugins")))
+
+    # Person layer: only if env_name is valid and stays inside ~/.loome/user/environments/.
+    if env_name:
+        envs_dir = Path.home() / ".loome" / "user" / "environments"
+        person_file = envs_dir / f"{env_name}.json"
         try:
-            pdata = json.loads(person_file.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pdata = None
-        if isinstance(pdata, dict) and "plugins" in pdata:
-            layers.append(plugins.Layer(plugins.PERSON, str(person_file), pdata.get("plugins")))
-    return layers
+            inside = (
+                not envs_dir.is_symlink()
+                and not person_file.is_symlink()
+                and person_file.is_file()
+                and person_file.resolve().is_relative_to(envs_dir.resolve())
+            )
+        except OSError:
+            inside = False
+        if inside:
+            try:
+                pdata = json.loads(person_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pdata = None
+            if isinstance(pdata, dict) and "plugins" in pdata:
+                layers.append(plugins.Layer(plugins.PERSON, str(person_file), pdata.get("plugins")))
+
+    return layers, warnings
 
 
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
@@ -5354,15 +5404,32 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
                                      quota_cap=quota_cap) for k in used}
     open_items = hitl.list_items(sr, status="open")
     adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
-    orch_backend = resolve_backend_id(
-        plugin_roots=[("adapters", adapters_dir)],
-        plugin_layers=_read_plugin_layers(sr),
-    )
-    warnings = ["`models` is set but background runs do not apply it yet"] if cfg.get("models") else []
+    plugin_layers, warnings = _read_plugin_layers(sr)
+    if cfg.get("models"):
+        warnings.append("`models` is set but background runs do not apply it yet")
+    plugin_res = plugins.resolve([("adapters", adapters_dir)], plugin_layers)
+    try:
+        orch_backend = resolve_backend_id(plugin_res, plugin_layers=plugin_layers)
+    except OrchestrationError as exc:
+        orch_backend = "local"
+        warnings.append(str(exc))
     if orch_backend != "local":
+        plug = plugin_res.plugins.get(orch_backend)
+        if plug is None:
+            warnings.append(f"orchestration provider {orch_backend!r} is configured in plugins.providers, but no plugin with that id was found")
+        elif not plug.enabled:
+            warnings.append(f"orchestration provider {orch_backend!r} is configured in plugins.providers, but plugin {orch_backend!r} is disabled")
+        elif plug.reasons:
+            warnings.append(f"orchestration provider {orch_backend!r} has plugin errors: {'; '.join(plug.reasons)}")
         warnings.append(
             f"`plugins.providers.orchestration` is set to {orch_backend!r} but autopilot.tick() does not apply it yet"
         )
+    for prob in plugin_res.problems:
+        if "orchestration" not in prob or prob in warnings:
+            continue
+        if orch_backend == "local" and prob.startswith("providers.orchestration: 'local' ") and "local" not in plugin_res.plugins:
+            continue
+        warnings.append(prob)
     out = {
         "enabled": bool(cfg.get("enabled")),
         "orchestration": {"backend": orch_backend},

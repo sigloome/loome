@@ -86,21 +86,47 @@ def same_process(pid: int | None, started_at: str | None) -> bool:
     return check_process(pid, started_at) != "exited"
 
 
-def row_liveness(row: dict[str, Any]) -> str:
+def row_liveness(
+    row: dict[str, Any],
+    *,
+    reader: Any = None,
+    current_boot: str | None = None,
+    check_boot: bool = False,
+) -> str:
     """Tri-state liveness ('live' | 'exited' | 'unverifiable') across agent and launcher processes."""
     sa = row.get("start_args") if isinstance(row.get("start_args"), dict) else {}
     ap = sa.get("autopilot") if isinstance(sa.get("autopilot"), dict) else {}
-    if ap.get("custody") == "stop_unknown":
-        return "unverifiable"
+    custody = str(ap.get("custody") or "")
+    recorded_boot = row.get("boot_time") if check_boot else None
+    boot_now = (current_boot if current_boot is not None else boot_time(reader)) if check_boot else None
+
     states: list[str] = []
     if row.get("pid"):
-        states.append(check_process(row["pid"], row.get("pid_started_at")))
+        states.append(check_process(
+            row["pid"],
+            row.get("pid_started_at"),
+            recorded_boot=recorded_boot,
+            current_boot=boot_now,
+        ))
     launcher = ap.get("launcher") or {}
     if isinstance(launcher, dict) and launcher.get("pid"):
-        states.append(check_process(launcher["pid"], launcher.get("started_at")))
-    if "live" in states:
-        return "live"
-    if "unverifiable" in states:
+        states.append(check_process(
+            launcher["pid"],
+            launcher.get("started_at"),
+            recorded_boot=recorded_boot,
+            current_boot=boot_now,
+        ))
+
+    if states:
+        if all(st == "exited" for st in states):
+            return "exited"
+        if custody == "stop_unknown":
+            return "unverifiable"
+        if "live" in states:
+            return "live"
+        return "unverifiable"
+
+    if custody == "stop_unknown":
         return "unverifiable"
     return "exited"
 
@@ -207,6 +233,19 @@ def wait_and_cleanup_launcher(
     return signalled, killed
 
 
+def _reap_ours(
+    ours_set: set[tuple[int, Any]],
+    identity_fn: Callable[[Any, Any], str],
+) -> None:
+    reap_deadline = time.monotonic() + 0.5
+    while time.monotonic() < reap_deadline:
+        for p, _t in ours_set:
+            try_reap_child(p)
+        if not any(identity_fn(p, t) == "ours" for p, t in ours_set):
+            break
+        time.sleep(0.02)
+
+
 def stop_verified_processes(
     store: Any,
     run_id: str,
@@ -217,6 +256,7 @@ def stop_verified_processes(
     signal_fn: Callable[[int, int], bool] = signal_process,
 ) -> tuple[list[int], list[int], list[int], list[int], bool]:
     """Terminate verified agent and launcher processes for `run_id`, re-reading concurrent pids."""
+    tracked_set: set[tuple[int, Any]] = set(initial_states.keys())
     ours_set = {pair for pair, st in initial_states.items() if st == "ours"}
     signalled: list[int] = []
     for p, _t in sorted(ours_set):
@@ -226,6 +266,7 @@ def stop_verified_processes(
     while True:
         fresh = store.get_run(run_id) or {}
         for p, t in recorded_agent_pids(fresh):
+            tracked_set.add((p, t))
             if (p, t) not in ours_set and identity_fn(p, t) == "ours":
                 ours_set.add((p, t))
                 if signal_fn(p, signal.SIGTERM):
@@ -239,24 +280,28 @@ def stop_verified_processes(
     for p, t in sorted(ours_set):
         if identity_fn(p, t) == "ours" and signal_fn(p, signal.SIGKILL):
             killed.append(p)
-            try_reap_child(p)
+    if killed:
+        _reap_ours(ours_set, identity_fn)
     launcher_signalled, launcher_killed = wait_and_cleanup_launcher(
         store, run_id, grace, identity_fn=identity_fn, signal_fn=signal_fn
     )
     fresh = store.get_run(run_id) or {}
+    late_killed = False
     for p, t in recorded_agent_pids(fresh):
+        tracked_set.add((p, t))
         if (p, t) not in ours_set and identity_fn(p, t) == "ours":
             ours_set.add((p, t))
             if signal_fn(p, signal.SIGKILL):
                 killed.append(p)
-                try_reap_child(p)
-    for p, _t in ours_set:
+                late_killed = True
+    if late_killed:
+        _reap_ours(ours_set, identity_fn)
+    for p, _t in tracked_set:
         try_reap_child(p)
-    all_exited = not any(identity_fn(p, t) == "ours" for p, t in ours_set)
-    if all_exited:
-        sa = fresh.get("start_args") if isinstance(fresh.get("start_args"), dict) else {}
-        launcher = (sa.get("autopilot") or {}).get("launcher") or {}
-        l_pid = launcher.get("pid")
-        if l_pid and int(l_pid) != os.getpid() and identity_fn(int(l_pid), launcher.get("started_at")) == "ours":
-            all_exited = False
+    sa = fresh.get("start_args") if isinstance(fresh.get("start_args"), dict) else {}
+    launcher = (sa.get("autopilot") or {}).get("launcher") or {}
+    l_pid = launcher.get("pid")
+    if l_pid and int(l_pid) != os.getpid():
+        tracked_set.add((int(l_pid), launcher.get("started_at")))
+    all_exited = all(identity_fn(p, t) == "gone" for p, t in tracked_set)
     return signalled, killed, launcher_signalled, launcher_killed, all_exited
