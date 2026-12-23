@@ -106,7 +106,8 @@ Rules for this run:
   path outside this directory, credentials, irreversible deletion, a permission change or any other
   gated effect, never look for another way to the same effect: stop that step, carry on with independent
   work and say so in your final report.
-- Finish with a short report: what changed, which tests ran, what is left.
+- Lateral sibling survey (mandatory): before finishing, check the same module, other clients/ends, related interfaces, and (when read-only access is available in this session) the configured external task platform for sibling or duplicate issues. Inspect and fix clearly confirmed same-cause siblings together when they are in scope (and note deduplicated/related refs in the report without creating duplicate items); leave unrelated changes untouched. If you discover uncertain or ambiguous candidate sibling issues or duplicates, do not silently ignore them or open new tickets: set `outcome` to `needs_decision` and add each as a clear question in `needs` of the result file so it reaches the owner via HITL.
+- Finish with a short report: what changed, which tests ran, what is left (including sibling survey findings).
 """ + run_outcome.RULES.replace("{", "{{").replace("}", "}}")
 
 REPRO_RESULT = ".loome-repro.json"  # a repro run's result, in its clone's root; the tick reads it
@@ -195,10 +196,15 @@ Rules for this run:
     "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
     "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
 - Only reference work_item IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- Lateral sibling survey (mandatory): proactively inspect the same module, other clients/ends, and related interfaces in this workspace (plus `Open and active work items` in Context) for sibling or duplicate issues. Because this read-only run has no shell or external tools, note external task platform verification as unchecked in `detail_markdown` when it cannot be inspected here.
 - Check `Open and active work items` for duplicates: if this item reports the same bug/request
   or references the same external issue URL/ref as an existing open or active `in_progress`/`verifying` item, set
   `digest.decision` to `"duplicate"`, `digest.duplicate_of` (or `digest.attach_to`) to that item's ref,
   and `confidence` to `"high"` when clear.
+- For confirmed same-cause siblings that are not duplicates, link them in `digest.relates` (only refs listed
+  in Context) and list sibling code locations in `detail_markdown` so they are checked/fixed together.
+- For newly discovered uncertain or ambiguous candidate sibling or duplicate issues, do not silently drop
+  them: add concise owner decision questions in `questions` (max 5) so they surface on the HITL card.
 - If the item status is already `ready`, leave `digest.decision`, `digest.priority`,
   `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
   genuine blocking ambiguity prevents implementation.

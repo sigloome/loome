@@ -1841,6 +1841,29 @@ class RunnerPortTests(unittest.TestCase):
                            "push, the network", "credentials", "never look for another way"):
                 self.assertIn(needle, prompt)
 
+    def test_wi_1480744a_sibling_survey_and_hitl_prompts(self):
+        """[WI-1480744a] prep and background prompts + triaging-intake require lateral sibling survey and HITL routing."""
+        bg = autopilot.BACKGROUND_PROMPT.format(ref="WI-1480744a", type="improvement", title="t", summary="")
+        for needle in ("same module", "other clients/ends", "related interfaces",
+                       "external task platform", "needs_decision", "HITL"):
+            self.assertIn(needle, bg)
+        prep = autopilot.PREP_PROMPT.format(
+            ref="WI-1480744a", type="improvement", status="intake", prep_kind="feature",
+            title="t", summary="", context="", basis="b", repos_json='["loome"]',
+        )
+        for needle in ("same module", "other clients/ends", "related interfaces",
+                       "external task platform", "digest.relates", "HITL"):
+            self.assertIn(needle, prep)
+        root = Path(__file__).resolve().parents[2]
+        skill = (root / "core/skills/triaging-intake/SKILL.md").read_text(encoding="utf-8")
+        proc = (root / "core/skills/triaging-intake/processing.md").read_text(encoding="utf-8")
+        self.assertIn("| IN-19 |", skill)
+        self.assertIn("| PR-14 |", proc)
+        self.assertIn("external task platform", skill)
+        self.assertIn("external task platform", proc)
+        self.assertIn("HITL", skill)
+        self.assertIn("HITL", proc)
+
     def test_ap_tick_denial_kind_shapes(self):
         """Shape-only commands get a shape kind; the command text is never stored."""
         heredoc = "cat > notes/a.py <<'EOF'\nprint('x/y')\nEOF"
