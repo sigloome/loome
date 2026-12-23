@@ -370,16 +370,6 @@ def _collect_active_state(sr: Path) -> dict[str, set[str]]:
     }
 
 
-def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
-    """Return `(active_paths, active_branches, active_issue_refs)` fail-closed on unreadable stores."""
-    st = _collect_active_state(sr)
-    return (
-        st["run_paths"] | st["tracked_stops_paths"] | st["draft_stops_paths"],
-        st["run_branches"] | st["tracked_stops_branches"] | st["draft_stops_branches"],
-        st["tracked_stops_refs"] | st["draft_stops_refs"],
-    )
-
-
 def _is_active(
     path: Path,
     branch: str | None,
@@ -933,29 +923,23 @@ def _reclaim_worktree(
         }
 
     saved_ref: str | None = None
-    if is_clean_merged and is_linked:
-        if repo_path is not None:
-            rm = _git(repo_path, "worktree", "remove", str(wt_path), timeout=60)
-            if rm is None or rm.returncode != 0:
-                return "skipped", {
-                    **base_entry,
-                    "skip_reason": "worktree_remove_failed",
-                    "error": (rm.stderr if rm else "git error").strip()[:200],
-                }
-        else:
-            ok_tr, tr_err = _trash_path(wt_path, trasher=trasher)
-            if not ok_tr:
-                return "skipped", {**base_entry, "skip_reason": tr_err or "trash_failed"}
+    if is_clean_merged and is_linked and repo_path is not None:
+        rm = _git(repo_path, "worktree", "remove", str(wt_path), timeout=60)
+        if rm is None or rm.returncode != 0:
+            return "skipped", {
+                **base_entry,
+                "skip_reason": "worktree_remove_failed",
+                "error": (rm.stderr if rm else "git error").strip()[:200],
+            }
         branch_deleted = False
-        if repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
+        if branch and branch.lower() not in PROTECTED_BRANCHES:
             checked_out = _checked_out_branches(repo_path)
             if checked_out is not None and branch not in checked_out:
                 branch_deleted = ready_reconcile._delete_branch_safely(
                     repo_path, branch, ancestor_ref=merged_into, force=False
                 )
         unbound = worktree_bind.unbind_worktree(sr, wt_path)["unbound"]
-        if repo_path is not None:
-            affected_repos.add(repo_path)
+        affected_repos.add(repo_path)
         return "reclaimed", {
             **base_entry,
             "action": "remove",
@@ -1355,6 +1339,7 @@ def gc(
             branch,
             active_paths,
             active_branches,
+            extra_branches=(bound_rec.get("branch"),),
             issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
             active_issue_refs=active_issue_refs,
         ):
@@ -1410,6 +1395,7 @@ def gc(
             branch,
             active_paths,
             active_branches,
+            extra_branches=(bound_rec.get("branch"),),
             issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
             active_issue_refs=active_issue_refs,
         ):

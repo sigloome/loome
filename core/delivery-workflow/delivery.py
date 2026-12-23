@@ -1069,7 +1069,7 @@ def build_parser() -> argparse.ArgumentParser:
     gcmode = s.add_mutually_exclusive_group()
     gcmode.add_argument("--apply", action="store_true", help="apply reclamation and trash stale items")
     gcmode.add_argument("--dry-run", action="store_true", help="preview actions without mutating (default)")
-    s.add_argument("--root", action="append", help="worktree root directory to scan (repeatable)")
+    s.add_argument("--root", action="append", help="additional worktree root directory to scan (repeatable)")
     s.add_argument("--stale-days", type=float, help="idle days before reclaiming stale worktrees (default: 21)")
     s.add_argument("--artifact-days", type=float, help="idle days before stripping node_modules/dist (default: 7)")
 
