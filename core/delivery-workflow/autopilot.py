@@ -193,6 +193,10 @@ Rules for this run:
     "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
     "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
 - Only reference intake/iteration IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- Check `Open and active linked intake items` for duplicates: if this item reports the same bug/request
+  or references the same external issue URL/ref as an existing open or active `linked` item, set
+  `digest.decision` to `"duplicate"`, `digest.duplicate_of` (or `digest.attach_to`) to that item's ref,
+  and `confidence` to `"high"` when clear.
 - If the item status is already `accepted`, leave `digest.decision`, `digest.priority`,
   `suggested_decision`, and `suggested_priority` as null, and leave `questions` as `[]` unless a
   genuine blocking ambiguity prevents implementation.
@@ -2481,22 +2485,26 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     """
     ap = _ap(sa)
     item = ap["item"]
-    if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
-        raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
+    already_linked = bool(ap.get("already_linked"))
+    if not already_linked:
+        if c.intake_ready is None or item["id"] not in {i["id"] for i in c.intake_ready()}:
+            raise AutopilotError("the item is no longer accepted, auto-start and ready", "item_not_ready")
     key = _slug(str(item.get("alias") or item["id"]))
     prep = _prepare_workspace(c, row, sa, item.get("repos") or [], key, repro=False, item=item)
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
-    if c.intake_start is None:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError("no intake start hook", "intake_start_failed")
-    _log(c.sr, "t2_exception", what="intake start", item=item["id"], run_id=row["run_id"],
-         note="creates and pushes the shared iteration record")
-    try:
-        c.intake_start(item["id"], key)
-    except Exception as exc:
-        shutil.rmtree(path, ignore_errors=True)
-        raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
-    c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
+    if not already_linked:
+        if c.intake_start is None:
+            shutil.rmtree(path, ignore_errors=True)
+            raise AutopilotError("no intake start hook", "intake_start_failed")
+        _log(c.sr, "t2_exception", what="intake start", item=item["id"], run_id=row["run_id"],
+             note="creates and pushes the shared iteration record")
+        try:
+            c.intake_start(item["id"], key)
+        except Exception as exc:
+            shutil.rmtree(path, ignore_errors=True)
+            raise AutopilotError(f"intake start failed: {type(exc).__name__}", "intake_start_failed") from exc
+        c.out["t2_exceptions"].append({"what": "intake start", "item": item["id"]})
+    ap.pop("reprepare", None)
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     if not prep["plain"]:
         for entry in entries:
@@ -2627,10 +2635,12 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
         open_in = ctx_data.get("open_intake") or []
         iters = ctx_data.get("recent_iterations") or []
         if open_in:
-            ctx_lines.append("Open intake items (for duplicate/attach/link checks):")
-            for r in open_in[:30]:
+            ctx_lines.append("Open and active linked intake items (for duplicate/attach/link checks):")
+            for r in open_in[:50]:
                 ref = r.get("number") or r.get("alias") or r.get("id")
-                ctx_lines.append(f"- {ref} [{r.get('status')}/{r.get('kind') or '?'}]: {r.get('title')}")
+                links = r.get("links") or []
+                links_desc = f" links={', '.join(links[:3])}" if links else ""
+                ctx_lines.append(f"- {ref} [{r.get('status')}/{r.get('kind') or '?'}]: {r.get('title')}{links_desc}")
         if iters:
             ctx_lines.append("Active/recent iterations:")
             for it in iters[:20]:
@@ -3465,9 +3475,69 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
     return f"research/intake/{safe_ref}/prep.md"
 
 
+def _dedup_notice(items: _Items, deduped: list[dict]) -> dict | None:
+    """Open one concise non-blocking notice summarizing auto-deduped intake items."""
+    if not deduped:
+        return None
+    if len(deduped) == 1:
+        r = deduped[0]
+        title = f"Auto-deduped {r.get('ref') or r.get('id')} -> {r.get('target_ref') or r.get('target')}"
+    else:
+        title = f"Auto-deduped {len(deduped)} duplicate intake item(s)"
+    lines = [
+        f"- {r.get('ref') or r.get('id')} -> {r.get('target_ref') or r.get('target')} "
+        f"({r.get('match_type') or 'dedup'}): {r.get('reason') or 'duplicate'}"
+        for r in deduped
+    ]
+    return items.open(
+        hitl_type="triage_decision",
+        title=title,
+        body="\n".join(lines),
+        origin={"kind": "notice", "source": "autopilot:dedup"},
+    )
+
+
+def _auto_dedup(sr: Path, items: _Items, out: dict,
+                intake_auto_dedup: Callable[..., Any] | None) -> None:
+    """Run structural cross-ref duplicate detection before starting repro/prep/work runs."""
+    if intake_auto_dedup is None:
+        return
+    try:
+        deduped = intake_auto_dedup() or []
+    except Exception as exc:  # noqa: BLE001 - auto-dedup failure never blocks the tick
+        out["warnings"].append(f"intake auto-dedup failed: {type(exc).__name__}: {exc}")
+        _log(sr, "auto_dedup_failed", error=f"{type(exc).__name__}: {exc}")
+        return
+    if deduped:
+        out["auto_deduped"].extend(deduped)
+        _dedup_notice(items, deduped)
+
+
+def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict) -> dict:
+    """Open a concise non-blocking notice when a clean `nothing_to_do` run is auto-cleaned."""
+    ref = items.ref(row)
+    parts = []
+    if outcome.get("summary"):
+        parts.append(str(outcome["summary"]).strip())
+    if outcome.get("evidence"):
+        parts.append(f"Evidence: {str(outcome['evidence']).strip()}")
+    parts.append(
+        f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); "
+        "clean worktree was removed automatically."
+    )
+    return items.open(
+        hitl_type="triage_decision",
+        title=f"Run {ref} finished: nothing to do (cleaned)",
+        body="\n\n".join(parts),
+        origin={"kind": "notice", "source": "autopilot:nothing_to_do", "run_id": row["run_id"]},
+    )
+
+
 def _prep_finished(sr: Path, row: dict, status: str,
                    intake_prep_record: Callable[[str, dict], Any] | None, out: dict,
-                   resolve_repo: Callable[[str], Path | None] | None = None) -> None:
+                   resolve_repo: Callable[[str], Path | None] | None = None,
+                   items: _Items | None = None,
+                   intake_auto_dedup: Callable[..., Any] | None = None) -> None:
     """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`."""
     sa = _sa(row)
     ap = _ap(sa)
@@ -3497,6 +3567,30 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     _write_prep_detail(sr, safe_ref, raw, item, prep_data)
                     intake_prep_record(item["id"], prep_data)
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
+                    if intake_auto_dedup is not None:
+                        try:
+                            digest = prep_data.get("digest") or {}
+                            target_ref = digest.get("duplicate_of") or digest.get("attach_to")
+                            if (prep_data.get("confidence") == "high"
+                                    and digest.get("decision") == "duplicate"
+                                    and target_ref):
+                                deduped = intake_auto_dedup(
+                                    item_id=item["id"],
+                                    target=target_ref,
+                                    attach_to=digest.get("attach_to"),
+                                    reason=digest.get("reason") or "High-confidence duplicate detected during prep",
+                                    mode="prep",
+                                ) or []
+                            else:
+                                deduped = intake_auto_dedup(item_id=item["id"], mode="structural") or []
+                            if deduped:
+                                out["auto_deduped"].extend(deduped)
+                                if items is not None:
+                                    _dedup_notice(items, deduped)
+                        except Exception as exc:  # noqa: BLE001 - auto-dedup failure never fails prep recording
+                            out["warnings"].append(
+                                f"{row['run_id']}: auto-dedup for {ref} failed: {type(exc).__name__}: {exc}"
+                            )
                 except Exception as exc:  # noqa: BLE001
                     out["warnings"].append(f"{row['run_id']}: recording prep for {ref} failed: "
                                            f"{type(exc).__name__}: {exc}")
@@ -3793,7 +3887,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               sched_cfg: dict | None = None, now: dt.datetime | None = None,
               on_completed: Callable[[str, str, dict], Any] | None = None,
               intake_prep_record: Callable[[str, dict], Any] | None = None,
-              resolve_repo: Callable[[str], Path | None] | None = None) -> None:
+              resolve_repo: Callable[[str], Path | None] | None = None,
+              intake_auto_dedup: Callable[..., Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -3823,7 +3918,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("prep_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo)
+                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo,
+                               items=items, intake_auto_dedup=intake_auto_dedup)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
                 if not store.transition(row["run_id"], [status], "done", start_args=sa,
@@ -3889,6 +3985,21 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     changed = _changed_entries(row, ap) if not code else None
                     if not code and not changed:
                         code = "head_unreadable"
+                    if code == "nothing_to_do" and ap.get("custody") not in ("releasing", "released"):
+                        report = _work_report(row, ap)
+                        if report is not None and report["commits"] == 0 and report["files"] == 0:
+                            removed = True
+                            if _inside(sr, row.get("worktree")):
+                                removed = _remove_clone(sr, row, ap, out, lambda: None)
+                            if removed:
+                                if store.transition(row["run_id"], ["ready"], "done",
+                                                    error_code="nothing_to_do", error_detail="nothing_to_do",
+                                                    exclude_custody=("releasing", "released")):
+                                    ap["cleaned"] = True
+                                    out["cleaned"].append(row["run_id"])
+                                    final = "done"
+                                    opened.append(_nothing_to_do_notice(items, row, ap["outcome"])["id"])
+                                    code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
                                                 exclude_custody=("releasing", "released")):
@@ -3896,7 +4007,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         opened.append(items.h6(row, code)["id"])
-                    else:  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
+                    elif final != "done":  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
                         ap["phase"] = "review"
                         if len(changed) == 1:
                             target = changed[0]
@@ -4194,7 +4305,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          project_root: Path | str | Callable[[], Path | str | None] | None = None,
          intake_prep_pending: Callable[[], list[dict]] | None = None,
          intake_prep_record: Callable[[str, dict], Any] | None = None,
-         repo_branches: Callable[[str, dict | None], list[str]] | None = None) -> dict:
+         repo_branches: Callable[[str, dict | None], list[str]] | None = None,
+         intake_auto_dedup: Callable[..., Any] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -4210,7 +4322,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
         return _tick(sr, now or _utcnow(), reader, hitl_ctx or {}, launcher, intake_ready, intake_start,
                      resolve_repo, sched_cfg, intake_repro_pending, intake_repro, intake_only, intake_label,
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
-                     intake_prep_pending, intake_prep_record, repo_branches)
+                     intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -4423,11 +4535,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
           intake_collect=None, project_root=None,
-          intake_prep_pending=None, intake_prep_record=None, repo_branches=None) -> dict:
+          intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
+          intake_auto_dedup=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "applied": [], "accepted": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -4477,6 +4590,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         if not intake_only:
             _phase(out, sr, "intake_collect", _intake_collect, sr, cfg, now, out, intake_collect)
+            _phase(out, sr, "auto_dedup", _auto_dedup, sr, items, out, intake_auto_dedup)
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
@@ -4508,7 +4622,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
@@ -4664,13 +4778,29 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
             "note": note}
 
 
-def retry(state_root: Path | str, run_id: str) -> dict:
+def _worktree_is_gone_or_clean(row: dict, ap: dict) -> bool:
+    """True when the run's old worktree directory is missing or holds zero unsaved commits/files."""
+    wt = row.get("worktree")
+    if not wt or not Path(wt).exists():
+        return True
+    if _is_plain_workspace(row, ap):
+        try:
+            entries = [p.name for p in Path(wt).iterdir() if p.name != run_outcome.RESULT_FILE]
+        except OSError:
+            return False
+        return not entries
+    report = _work_report(row, ap)
+    return bool(report is not None and report["commits"] == 0 and report["files"] == 0)
+
+
+def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = None) -> dict:
     """Re-queue a failed, manual or interrupted run; the tick resumes it (admission and slots apply).
 
     A run that never started its session is started again. Quota `attempts` are untouched; a run the
     crash-resume cap sent to manual (`resume_attempts`) gets that crash budget back, since a person
     asked for another go. Queued messages go along in the resume prompt. A run whose process is
-    live or unverifiable is refused (one writer per session).
+    live or unverifiable is refused (one writer per session). If `intake_item` updated `repos` or `branch` and
+    the old worktree is gone or clean, the run refreshes from the intake item and prepares a new workspace.
     """
     sr = Path(state_root)
     store, row = _control_row(sr, run_id)
@@ -4690,9 +4820,45 @@ def retry(state_root: Path | str, run_id: str) -> dict:
         ref = ap["repro"].get("alias") or ap["repro"]["id"]
         raise AutopilotError(f"{run_id} was the repro attempt of {ref}, whose result is already recorded; allow "
                              f"another with `intake edit {ref} --review --note … --by <who>`", "invalid")
+    refreshed = False
+    extra_fields: dict[str, Any] = {}
+    if isinstance(ap.get("item"), dict) and isinstance(intake_item, dict):
+        old_item = ap["item"]
+        old_repos = list(old_item.get("repos") or [])
+        new_repos = list(intake_item.get("repos") or [])
+        old_branch = old_item.get("branch")
+        new_branch = intake_item.get("branch")
+        if new_repos != old_repos or new_branch != old_branch:
+            if not _worktree_is_gone_or_clean(row, ap):
+                raise AutopilotError(
+                    f"{run_id} has unsaved work or an unreadable directory at {row.get('worktree')}; "
+                    "save and remove it before retrying with updated repos/branch",
+                    "invalid",
+                )
+            if _inside(sr, row.get("worktree")) and Path(row["worktree"]).exists():
+                shutil.rmtree(row["worktree"], ignore_errors=True)
+                if Path(row["worktree"]).exists():
+                    raise AutopilotError(f"{run_id} could not remove clean worktree {row['worktree']}", "invalid")
+            old_item["repos"] = new_repos
+            if new_branch:
+                old_item["branch"] = new_branch
+            else:
+                old_item.pop("branch", None)
+            if intake_item.get("requirement_branches") is not None:
+                old_item["requirement_branches"] = list(intake_item["requirement_branches"])
+            if intake_item.get("answers") is not None:
+                old_item["answers"] = intake_item["answers"]
+            for key in ("cwd", "plain_directory", "directory_id", "session_id"):
+                sa.pop(key, None)
+            for key in ("resume", "repo", "repos", "clone", "base", "cleaned"):
+                ap.pop(key, None)
+            ap["reprepare"] = True
+            ap["already_linked"] = intake_item.get("status") == "linked"
+            extra_fields = {"worktree": None, "branch": None, "session_id": None}
+            refreshed = True
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
-    if row.get("session_id") or sa.get("session_id"):
+    if not refreshed and (row.get("session_id") or sa.get("session_id")):
         answered = _take_answer(sr, row)  # an answer no tick has picked up yet goes along
         msgs = _queued_messages(sr, run_id)
         if answered:
@@ -4707,10 +4873,11 @@ def retry(state_root: Path | str, run_id: str) -> dict:
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa,
-                            exclude_custody=("abandoned", "releasing", "released")):
+                            exclude_custody=("abandoned", "releasing", "released"), **extra_fields):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
     wake.drop(sr, f"retry-{run_id}")
-    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap}
+    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap,
+            **({"refreshed": True} if refreshed else {})}
 
 
 def _identity(pid: Any, started_at: Any) -> str:

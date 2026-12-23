@@ -175,12 +175,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with accept on an un-reproduced bug: confirm and queue for automatic reproduction before auto-accept")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
 
-    s = _intake_sub("edit", help="change title, kind, repos, due, assignee, trigger or add a note; --review reopens")
+    s = _intake_sub("edit", help="change title, kind, repos, branch, due, assignee, trigger or add a note; --review reopens")
     s.add_argument("id")
     s.add_argument("--by", required=True)
     s.add_argument("--title")
     s.add_argument("--kind", choices=intake.KINDS)
     s.add_argument("--repo", action="append", help="given at least once: replaces the repo list")
+    s.add_argument("--branch", help="target git branch name")
     s.add_argument("--due", help="ISO date/time")
     s.add_argument("--assignee", help="username of who should handle it")
     s.add_argument("--trigger", help="set or replace the non-date trigger condition")
@@ -2702,12 +2703,14 @@ def autopilot_hooks(a) -> dict:
         pending = q.prep_pending()
         if not pending:
             return []
-        open_intake = [
-            {k: r[k] for k in ("number", "alias", "id", "status", "kind", "title", "requester") if r.get(k)}
-            for r in q.list(None, None)[:30]
-        ]
+        open_rows = q.list(None, None)
+        all_iters = q.data.q(kind="iteration", text=None)
+        closed_iter_ids = {
+            rec["id"] for rec in all_iters
+            if (rec.get("data") or {}).get("status") in ("done", "cancelled", "released")
+        }
         recent_iterations = []
-        for rec in q.data.q(kind="iteration", text=None):
+        for rec in all_iters:
             td = rec.get("data") or {}
             if td.get("status") in ("done", "cancelled", "released"):
                 continue
@@ -2721,6 +2724,22 @@ def autopilot_hooks(a) -> dict:
             })
             if len(recent_iterations) >= 20:
                 break
+        linked_rows = [
+            r for r in q.list(["linked"], None)
+            if not r.get("work_items") or any(wi not in closed_iter_ids for wi in r["work_items"])
+        ]
+        linked_rows.sort(key=lambda r: r.get("received_at") or "", reverse=True)
+        links_by_id = {i["_id"]: list(i.get("links") or []) for i in q.all() if i.get("links")}
+        open_intake = []
+        seen_ids: set[str] = set()
+        for r in (*open_rows[:30], *linked_rows[:20]):
+            if r["id"] in seen_ids:
+                continue
+            seen_ids.add(r["id"])
+            entry = {k: r[k] for k in ("number", "alias", "id", "status", "kind", "title", "requester") if r.get(k)}
+            if links_by_id.get(r["id"]):
+                entry["links"] = links_by_id[r["id"]]
+            open_intake.append(entry)
         intake_records = {
             r["id"]: r for r in q.data.get_many([row["id"] for row in pending])
             if isinstance(r, dict) and r.get("id") and "error" not in r
@@ -2735,6 +2754,31 @@ def autopilot_hooks(a) -> dict:
             row["context"] = ctx_summary
             out.append(row)
         return out
+
+    def auto_dedup(item_id: str | None = None, *, target: str | None = None,
+                   attach_to: str | None = None, reason: str | None = None,
+                   mode: str = "structural") -> list[dict]:
+        """Auto-close clear duplicate intake items via structural cross-ref or high-confidence prep."""
+        p = project()
+        try:
+            with _deadline(60, "intake sync"):
+                intake_sync.pull_if_stale(a.db)
+        except Exception:  # noqa: BLE001 - a stale local queue is still a queue
+            pass
+        q = p["q"]
+        with _deadline(60, "intake auto-dedup"):
+            if item_id is not None:
+                rec = q.auto_dedup_item(item_id, target=target, attach_to=attach_to, reason=reason)
+                res = [rec] if rec is not None else []
+            else:
+                res = q.auto_dedup_structural()
+        if res:
+            try:
+                with _deadline(60, "intake sync"):
+                    intake_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001 - a sync problem never undoes the dedup decision
+                pass
+        return res
 
     def record_prep(item_id: str, data: dict) -> dict:
         """Store an automatic prep result without notifying reporters."""
@@ -2825,9 +2869,36 @@ def autopilot_hooks(a) -> dict:
             "project_root": project_root, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
-            "intake_label": label,
+            "intake_auto_dedup": auto_dedup, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake}
+
+
+def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
+    """Best-effort lookup of the latest intake item when retrying an item background run."""
+    try:
+        db_path = autopilot_mod.default_db_path(sr)
+        if not db_path.is_file():
+            return None
+        row = autopilot_mod.RunStore(db_path, read_only=True).get_run(run_id)
+        if not row or row.get("kind") != "background" or not row.get("intake_ref"):
+            return None
+        ap = ((row.get("start_args") or {}).get("autopilot") or {})
+        if not isinstance(ap, dict) or not ap.get("item"):
+            return None
+        conf = cfg.load(a.config)
+        rules = intake.load_rules(conf.rules_path) if conf.rules_path else None
+        q = intake.Intake(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery)
+        item, _rev = q.load(row["intake_ref"])
+        return {
+            **intake.ident(item),
+            "status": item["status"],
+            "repos": list(item.get("repos") or []),
+            **({"branch": item["branch"]} if item.get("branch") else {}),
+            "answers": intake.owner_answers(item),
+        }
+    except Exception:  # noqa: BLE001 - retry still works without intake refresh when config/db is absent
+        return None
 
 
 def run_control(a):
@@ -2838,7 +2909,7 @@ def run_control(a):
     if a.rcmd == "send":
         out = autopilot_mod.send(sr, a.run_id, a.text)
     elif a.rcmd == "retry":
-        out = autopilot_mod.retry(sr, a.run_id)
+        out = autopilot_mod.retry(sr, a.run_id, intake_item=_retry_intake_item(a, sr, a.run_id))
     elif a.rcmd == "abandon":
         out = autopilot_mod.abandon(sr, a.run_id, reason=a.reason)
     elif a.rcmd == "release":

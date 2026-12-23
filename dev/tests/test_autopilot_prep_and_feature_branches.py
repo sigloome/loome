@@ -831,5 +831,247 @@ class FeatureBranchPreservationTests(PrepAndBranchBase):
         self.assertEqual(hooks["intake_prep_pending"](), [])
 
 
+class AutoDedupAndLinkedContextTests(PrepAndBranchBase):
+    def test_prep_pending_context_includes_active_linked_items_and_links(self):
+        linked = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "gl-235",
+            "--title", "Mall export bug", "--requester", "bob", "--kind", "bug",
+            "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/235",
+        )
+        self.ok("intake", "decide", linked["alias"], "--decision", "accept", "--priority", "P1",
+                "--repro", "repro-1", "--by", "alice")
+        self.ok("intake", "start", linked["alias"], "--key", "iter-235", "--by", "alice")
+
+        # Completed linked item (iteration status=done) should NOT crowd active linked context.
+        done_linked = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "gl-old",
+            "--title", "Old shipped item", "--requester", "bob", "--kind", "feature",
+            "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/100",
+        )
+        self.ok("intake", "decide", done_linked["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        started_done = self.ok("intake", "start", done_linked["alias"], "--key", "iter-old", "--by", "alice")
+        it_rec = data_mod.Data(self.env["LOOME_DATA_DB"]).get(started_done["iteration"]["id"])
+        data_mod.Data(self.env["LOOME_DATA_DB"]).update(
+            it_rec["id"], {**it_rec["data"], "status": "done"}, expect_rev=it_rec["rev"],
+        )
+
+        incoming = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "msg-new",
+            "--title", "Another issue", "--requester", "carol", "--kind", "feature",
+        )
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        pending = {r["id"]: r for r in hooks["intake_prep_pending"]()}
+        self.assertIn(incoming["id"], pending)
+        open_ctx = {r["id"]: r for r in pending[incoming["id"]]["context"]["open_intake"]}
+        self.assertIn(linked["id"], open_ctx)
+        self.assertEqual(open_ctx[linked["id"]]["status"], "linked")
+        self.assertEqual(
+            open_ctx[linked["id"]]["links"],
+            ["https://gitlab.example.com/demo-org/prd-docs/-/issues/235"],
+        )
+        self.assertNotIn(done_linked["id"], open_ctx)
+
+    def test_structural_cross_ref_auto_dedup_url_and_alias_and_precedence(self):
+        self.set_ap_config(enabled=True, slots={"background": 2})
+        # 1. Closed/declined items must NEVER be canonical targets.
+        declined = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "dec-1",
+            "--title", "Declined", "--requester", "bob",
+            "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/999",
+        )
+        self.ok("intake", "decide", declined["alias"], "--decision", "decline", "--reason", "wontfix", "--by", "alice")
+
+        # 2. Active linked item IN-b9ce9837 with external issue URL and explicit alias citation.
+        canon_linked = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "gl-235",
+            "--title", "PRD issue 235", "--requester", "bob", "--kind", "feature",
+            "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/235",
+        )
+        self.ok("intake", "decide", canon_linked["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", canon_linked["alias"], "--key", "iter-235-a", "--by", "alice")
+
+        # Incoming new item whose summary cites the normalized URL (trailing slash + punctuation).
+        dup_url = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot-url-dup",
+            "--title", "Bot duplicate via summary URL", "--requester", "carol", "--kind", "bug",
+            "--summary", "See https://gitlab.example.com/demo-org/prd-docs/-/issues/235/.",
+        )
+        # Incoming new item whose alias is cited by canon_linked's summary.
+        dup_alias = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "bot-alias-dup",
+            "--title", "Original bot report", "--requester", "dave", "--kind", "feature",
+        )
+        db = data_mod.Data(self.env["LOOME_DATA_DB"])
+        rec_linked = db.get(canon_linked["id"])
+        db.update(
+            rec_linked["id"],
+            {**rec_linked["data"], "summary": f"Tracks {dup_alias['alias']} in GitLab"},
+            expect_rev=rec_linked["rev"],
+        )
+
+        # Two new items sharing a link: earlier received_at stays, later becomes duplicate.
+        url_shared = "https://gitlab.example.com/demo-org/prd-docs/-/issues/500"
+        early_new = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "early-500",
+            "--title", "Early 500", "--requester", "bob", "--received-at", "2026-12-01T10:00:00Z",
+            "--link", url_shared,
+        )
+        late_new = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "late-500",
+            "--title", "Late 500", "--requester", "carol", "--received-at", "2026-12-01T11:00:00Z",
+            "--link", url_shared,
+        )
+        # New item matching ONLY declined item stays new.
+        not_dup = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "fresh-999",
+            "--title", "Reopened 999", "--requester", "bob",
+            "--link", "https://gitlab.example.com/demo-org/prd-docs/-/issues/999",
+        )
+
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_auto_dedup=hooks["intake_auto_dedup"],
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+        )
+
+        self.assertEqual(self.ok("intake", "show", dup_url["alias"])["status"], "duplicate")
+        self.assertEqual(self.ok("intake", "show", dup_url["alias"])["duplicate_of"], canon_linked["id"])
+        self.assertEqual(self.ok("intake", "show", dup_alias["alias"])["status"], "duplicate")
+        self.assertEqual(self.ok("intake", "show", dup_alias["alias"])["duplicate_of"], canon_linked["id"])
+        self.assertEqual(self.ok("intake", "show", early_new["alias"])["status"], "new")
+        self.assertEqual(self.ok("intake", "show", late_new["alias"])["status"], "duplicate")
+        self.assertEqual(self.ok("intake", "show", late_new["alias"])["duplicate_of"], early_new["id"])
+        self.assertEqual(self.ok("intake", "show", not_dup["alias"])["status"], "new")
+
+        # Linked item merged reports from duplicates and early dedup prevented prep runs on dup_*!
+        canon_shown = self.ok("intake", "show", canon_linked["alias"])
+        merged_ids = {m["intake"] for m in canon_shown["merged"]}
+        self.assertEqual(merged_ids, {dup_url["id"], dup_alias["id"]})
+        self.assertEqual({d["id"] for d in out["auto_deduped"]}, {dup_url["id"], dup_alias["id"], late_new["id"]})
+        launched_refs = {r["intake_ref"] for r in self.store().list_runs(kind="background")}
+        self.assertFalse(launched_refs & {dup_url["id"], dup_alias["id"], late_new["id"]})
+
+        # Non-blocking notice only (no blocking HITL questions).
+        self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(dup_url["alias"], notices[0]["body"])
+        self.assertIn(dup_alias["alias"], notices[0]["body"])
+
+    def test_prep_finished_auto_dedups_high_confidence_only_and_leaves_medium_for_triage(self):
+        self.set_ap_config(enabled=True, slots={"background": 4}, prep_max_concurrent=4)
+        canon = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "canon-1",
+            "--title", "Canonical issue", "--requester", "alice", "--kind", "feature",
+        )
+        self.ok("intake", "decide", canon["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", canon["alias"], "--key", "iter-canon-1", "--by", "alice")
+
+        hi_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "hi-dup-1",
+            "--title", "Same issue worded differently", "--requester", "bob", "--kind", "feature",
+        )
+        med_item = self.ok(
+            "intake", "add", "--source", "bot", "--ref", "med-dup-1",
+            "--title", "Maybe duplicate", "--requester", "carol", "--kind", "feature",
+        )
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        # Record prep on canon? canon is linked, not in prep_pending. Start prep runs on hi_item and med_item.
+        autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_auto_dedup=hooks["intake_auto_dedup"],
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+        )
+        rows = {r["intake_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows), {hi_item["id"], med_item["id"]})
+
+        hi_payload = {
+            "type": "feature",
+            "summary": "Matches canonical issue.",
+            "confidence": "high",
+            "digest": {
+                "decision": "duplicate",
+                "attach_to": canon["alias"],
+                "reason": "Identical feature already tracked in canonical issue.",
+            },
+        }
+        med_payload = {
+            "type": "feature",
+            "summary": "Possibly related to canonical issue.",
+            "confidence": "medium",
+            "digest": {
+                "decision": "duplicate",
+                "duplicate_of": canon["alias"],
+                "reason": "Uncertain overlap.",
+            },
+        }
+        for iid, payload in ((hi_item["id"], hi_payload), (med_item["id"], med_payload)):
+            r = rows[iid]
+            sa = dict(r["start_args"])
+            sa["last_result"] = {"text": f"```json\n{json.dumps(payload)}\n```"}
+            self.store().set_fields(r["run_id"], start_args=sa)
+            self.store().transition(r["run_id"], ["running"], "ready")
+
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_auto_dedup=hooks["intake_auto_dedup"],
+            intake_prep_pending=hooks["intake_prep_pending"],
+            intake_prep_record=hooks["intake_prep_record"],
+            resolve_repo=hooks["resolve_repo"],
+        )
+        self.assertEqual([d["id"] for d in out["auto_deduped"]], [hi_item["id"]])
+        hi_shown = self.ok("intake", "show", hi_item["alias"])
+        self.assertEqual(hi_shown["status"], "duplicate")
+        self.assertEqual(hi_shown["duplicate_of"], canon["id"])
+        # Medium confidence stays `new` for human triage.
+        med_shown = self.ok("intake", "show", med_item["alias"])
+        self.assertEqual(med_shown["status"], "new")
+        canon_shown = self.ok("intake", "show", canon["alias"])
+        self.assertTrue(any(rep.get("ref") == "hi-dup-1" for rep in canon_shown["reports"]))
+        self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn(hi_item["alias"], notices[0]["title"])
+
+    def test_linked_intake_edit_and_cli_run_retry_refreshes_repos_and_branch(self):
+        repo, _origin, _m, _f = self.make_repo_with_feature_branch("DemoWebApp", "feature/demo-shop")
+        item = self.ok("intake", "add", "--source", "bot", "--ref", "retry-1", "--title", "Fix mall", "--requester", "alice")
+        self.ok("intake", "decide", item["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", item["alias"], "--key", "iter-retry-1", "--by", "alice")
+
+        # Simulate a failed/manual run whose worktree was already cleaned/gone (had 0 repos initially).
+        self.store().create_run(
+            "run-retry-cli", kind="background", status="manual", intake_ref=item["id"],
+            error_code="no_commits", worktree=str(self.sr / "autopilot" / "worktrees" / "missing-ws"),
+            start_args={"cwd": str(self.sr / "autopilot" / "worktrees" / "missing-ws"),
+                        "autopilot": {"item": {"id": item["id"], "alias": item["alias"], "title": "Fix mall", "repos": []}}},
+        )
+        # Update linked intake item with actual repo + branch via CLI.
+        self.ok("intake", "edit", item["alias"], "--repo", "DemoWebApp", "--branch", "feature/demo-shop", "--by", "alice")
+        retry_res = self.ok("run", "retry", "run-retry-cli")
+        self.assertTrue(retry_res["refreshed"])
+        self.assertFalse(retry_res["resume"])
+        refreshed = self.store().get_run("run-retry-cli")
+        self.assertEqual(refreshed["status"], "queued")
+        self.assertEqual(refreshed["start_args"]["autopilot"]["item"]["repos"], ["DemoWebApp"])
+        self.assertEqual(refreshed["start_args"]["autopilot"]["item"]["branch"], "feature/demo-shop")
+        self.assertTrue(refreshed["start_args"]["autopilot"]["already_linked"])
+
+
 if __name__ == "__main__":
     unittest.main()

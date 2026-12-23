@@ -212,11 +212,32 @@ class ShowTests(OutcomeBase):
         self.assertEqual(item["outcome"]["done"], ["CSV writer"])
 
     def test_ro_ac5_nothing_to_do_carries_its_evidence(self):
-        """[RO.AC6] a run that found the work already done says where."""
-        self.stopped({"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"})
-        self.tick()
+        """[RO.AC6] a clean run with nothing_to_do auto-cleans and emits a non-blocking notice; dirty stays manual."""
+        clean_wt = self.stopped(
+            {"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"},
+            run_id="r1", item="i1",
+        )
+        res = self.tick()
+        self.assertEqual(self.row("r1")["status"], "done")
         self.assertEqual(self.row("r1")["error_code"], "nothing_to_do")
-        self.assertIn("commit abc on main", self.h6()["body"])
+        self.assertFalse(clean_wt.exists())
+        self.assertIn("r1", res["cleaned"])
+        self.assertEqual(self.open_items("H6"), [])
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("commit abc on main", notices[0]["body"])
+
+        # When dirty uncommitted work exists, keep manual + blocking H6 prompt.
+        dirty_wt = self.stopped(
+            {"outcome": "nothing_to_do", "summary": "Already shipped.", "evidence": "commit abc on main"},
+            run_id="r2", item="i2",
+        )
+        (dirty_wt / "notes.txt").write_text("keep me", encoding="utf-8")
+        self.tick()
+        self.assertEqual(self.row("r2")["status"], "manual")
+        self.assertEqual(self.row("r2")["error_code"], "nothing_to_do")
+        self.assertTrue(dirty_wt.exists())
+        self.assertIn("commit abc on main", self.h6("r2")["body"])
 
 
 class AnswerTests(OutcomeBase):

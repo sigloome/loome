@@ -479,6 +479,36 @@ class IntakeTests(DeliveryTestCase):
         self.ok("intake", "decide", a["alias"], "--decision", "decline", "--reason", "no", "--by", "alice")
         self.fails("intake", "edit", a["alias"], "--by", "bot", "--title", "x", error="state")
 
+    def test_edit_branch_and_linked_metadata_only(self):
+        a = self.add("el1", "linked item", "chat", "--repo", "app")
+        # Unsafe branch names are rejected.
+        for bad in ("", "bad branch", "../escape", "a..b", "refs//bad"):
+            self.fails("intake", "edit", a["alias"], "--by", "alice", "--branch", bad, error="usage")
+        self.ok("intake", "decide", a["alias"], "--decision", "accept", "--priority", "P1", "--by", "alice")
+        self.ok("intake", "start", a["alias"], "--key", "iter-el1", "--by", "alice")
+
+        # On linked items, metadata-only corrections (--repo, --branch, --note, --fixed-in) succeed.
+        out = self.ok("intake", "edit", a["alias"], "--by", "alice",
+                      "--repo", "DemoWebApp", "--branch", "feature/demo-shop",
+                      "--note", "point to actual repo and branch")
+        self.assertEqual(out["status"], "linked")
+        self.assertEqual(sorted(out["edited"]), ["branch", "repos", "summary"])
+        shown = self.ok("intake", "show", a["alias"])
+        self.assertEqual(shown["repos"], ["DemoWebApp"])
+        self.assertEqual(shown["branch"], "feature/demo-shop")
+
+        # State-mutating / non-metadata flags are rejected on linked items.
+        for bad_flags in (
+            ("--review", "--note", "reopen"),
+            ("--trigger", "after release"),
+            ("--clear-trigger",),
+            ("--due", "2026-12-31"),
+            ("--title", "new title"),
+            ("--kind", "bug"),
+            ("--assignee", "bob"),
+        ):
+            self.fails("intake", "edit", a["alias"], "--by", "alice", *bad_flags, error="state")
+
     def test_apply_rules_after_rule_change(self):
         a = self.add("r1", "export to excel", "chat", "--requester", "carol")
         self.assertEqual(a["status"], "new")

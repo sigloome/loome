@@ -7,6 +7,7 @@ verified; every other path keeps it.
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import subprocess
@@ -789,6 +790,53 @@ class MultiRepoSaveTests(SaveBase):
         self.assertTrue(cwd.exists())
         self.assertEqual(self.save_of("rm2")["state"], "kept")
         self.assertEqual(self.save_of("rm2")["reason"], "secret_path")
+
+
+class NothingToDoAutoCleanTests(SaveBase):
+    """Safe `nothing_to_do` runs auto-clean without blocking HITL; dirty runs keep H6."""
+
+    def test_clean_nothing_to_do_auto_cleans_and_closes_earlier_h6(self):
+        import run_outcome
+        path = self.item_row("r-clean", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already fixed", "evidence": "PR #12"}),
+            encoding="utf-8",
+        )
+        # Simulate an earlier open H6 question on the same run before it resumed and finished.
+        old_h6 = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="earlier", choices=[SAVE, KEEP],
+            origin=autopilot._item_origin("r-clean"), gate="H6",
+        )
+        out = self.tick()
+        self.assertFalse(path.exists())
+        self.assertIn("r-clean", out["cleaned"])
+        self.assertEqual(self.row("r-clean")["status"], "done")
+        self.assertEqual(self.row("r-clean")["error_code"], "nothing_to_do")
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual(hitl.get(self.sr, old_h6["id"])["status"], "closed")
+        self.assertEqual(hitl.get(self.sr, old_h6["id"])["close_reason"], "run_done")
+        notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("PR #12", notices[0]["body"])
+        self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+
+    def test_dirty_nothing_to_do_keeps_manual_and_h6_prompt(self):
+        import run_outcome
+        path = self.item_row("r-dirty", "ready", commits=0)
+        autopilot._ignore_result(path)
+        (path / run_outcome.RESULT_FILE).write_text(
+            json.dumps({"outcome": "nothing_to_do", "summary": "Already fixed", "evidence": "PR #12"}),
+            encoding="utf-8",
+        )
+        (path / "untracked.txt").write_text("unsaved work", encoding="utf-8")
+        out = self.tick()
+        self.assertTrue(path.exists())
+        self.assertNotIn("r-dirty", out["cleaned"])
+        self.assertEqual(self.row("r-dirty")["status"], "manual")
+        h6, = self.open_items("H6")
+        self.assertEqual(h6["choices"], [SAVE, KEEP])
+        self.assertIn("1 uncommitted or untracked file(s)", h6["body"])
 
 
 if __name__ == "__main__":

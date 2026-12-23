@@ -358,6 +358,63 @@ class RetryTests(Cli):
             with self.assertRaises(autopilot.AutopilotError):
                 autopilot.retry(self.sr, f"x-{status}")
 
+    def test_runctl_ac3_retry_refreshes_updated_repos_and_branch_when_clean_or_gone(self):
+        """[RUNCTL.AC3] when intake repos/branch changed and old worktree is clean or gone, retry re-prepares."""
+        old_repo = self.make_repo("old-repo", remote=True)
+        new_repo = self.make_repo("new-repo", remote=True)
+        subprocess.run(["git", "-C", str(new_repo), "checkout", "-q", "-b", "feature/fix"], check=True)
+        (new_repo / "feat.txt").write_text("hi\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(new_repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(new_repo), "commit", "-q", "-m", "feat"], check=True)
+        subprocess.run(["git", "-C", str(new_repo), "push", "-q", "origin", "feature/fix"], check=True)
+        subprocess.run(["git", "-C", str(new_repo), "checkout", "-q", "main"], check=True)
+
+        wt = self.sr / "autopilot" / "worktrees" / "clean-wt"
+        wt.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "clone", "-q", "--local", "--no-hardlinks", str(old_repo), str(wt)], check=True)
+        subprocess.run(["git", "-C", str(wt), "checkout", "-q", "-b", "autopilot/in-1"], check=True)
+        base = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+        self.mk(
+            "r-refresh", "manual", intake_ref="in-1", session_id="old-sess",
+            worktree=str(wt), branch="autopilot/in-1", error_code="no_commits",
+            start_args={
+                "cwd": str(wt),
+                "autopilot": {
+                    "item": {"id": "in-1", "alias": "IN-1", "title": "Fix", "kind": "bug", "repos": ["old-repo"]},
+                    "repo": str(old_repo), "clone": str(wt), "base": base,
+                },
+            },
+        )
+        # Dirty worktree refuses refresh so unsaved work is never lost.
+        (wt / "dirty.txt").write_text("unsaved", encoding="utf-8")
+        updated_item = {"id": "in-1", "alias": "IN-1", "status": "linked", "repos": ["new-repo"], "branch": "feature/fix"}
+        with self.assertRaisesRegex(autopilot.AutopilotError, "unsaved work"):
+            autopilot.retry(self.sr, "r-refresh", intake_item=updated_item)
+        (wt / "dirty.txt").unlink()
+
+        # Clean worktree refreshes repos/branch, removes clean clone, clears stale session, and prepares fresh workspace.
+        res = autopilot.retry(self.sr, "r-refresh", intake_item=updated_item)
+        self.assertTrue(res["refreshed"])
+        self.assertFalse(res["resume"])
+        self.assertFalse(wt.exists())
+        row = self.row("r-refresh")
+        self.assertEqual((row["status"], row["worktree"], row["session_id"]), ("queued", None, None))
+        self.assertEqual(row["start_args"]["autopilot"]["item"]["repos"], ["new-repo"])
+        self.assertEqual(row["start_args"]["autopilot"]["item"]["branch"], "feature/fix")
+
+        started_calls = []
+        repos = {"old-repo": old_repo, "new-repo": new_repo}
+        self.tick(
+            intake_ready=lambda: [],
+            intake_start=lambda iid, key: started_calls.append((iid, key)),
+            resolve_repo=lambda name: repos.get(name),
+        )
+        self.assertEqual(started_calls, [])  # already linked: does NOT call intake_start again
+        self.assertEqual(self.launched[-1][0][:2], ["run", "start"])
+        new_row = self.row("r-refresh")
+        self.assertEqual(new_row["start_args"]["autopilot"]["repo"], str(new_repo))
+        self.assertTrue((Path(new_row["worktree"]) / "feat.txt").is_file())
+
 
 class StopTests(Cli):
     """Start times are stubbed, so these checks do not depend on reading other processes."""
