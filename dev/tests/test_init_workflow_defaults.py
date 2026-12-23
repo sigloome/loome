@@ -81,7 +81,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         tapd_added = self.delivery(
             self.proj, "work-item", "add",
             "--source", "tapd", "--ref", "story:11001", "--title", "PM assigned TAPD story",
-            "--requester", "pm_user", "--assignee", "alice", "--kind", "feature",
+            "--requester", "pm_user", "--assignee", "alice", "--type", "feature",
             "--priority", "P1", "--by", "collector",
         )["data"]
         tapd_item = self.delivery(self.proj, "work-item", "show", tapd_added["id"])["data"]
@@ -94,7 +94,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         owner_added = self.delivery(
             self.proj, "work-item", "add",
             "--source", "manual", "--ref", "2026-12-22-owner-task", "--title", "Owner feature",
-            "--requester", "alice", "--kind", "feature", "--by", "alice",
+            "--requester", "alice", "--type", "feature", "--by", "alice",
         )["data"]
         owner_item = self.delivery(self.proj, "work-item", "show", owner_added["id"])["data"]
         self.assertEqual(owner_item["status"], "ready")
@@ -104,7 +104,7 @@ class InitWorkflowDefaultsTests(LoomeTestCase):
         gl_added = self.delivery(
             self.proj, "work-item", "add",
             "--source", "gitlab", "--ref", "team/app#42", "--title", "GitLab issue",
-            "--requester", "colleague", "--assignee", "alice", "--kind", "feature",
+            "--requester", "colleague", "--assignee", "alice", "--type", "feature",
             "--by", "collector",
         )["data"]
         gl_item = self.delivery(self.proj, "work-item", "show", gl_added["id"])["data"]

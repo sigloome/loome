@@ -1109,7 +1109,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
             "--title", "Direct no conv_id guard", "--requester", "bob", "--type", "chore",
         )
         work_items_mod.update_feedback(
-            db, d_item["id"], d_item["title"],
+            db, d_item["id"], "Direct no conv_id guard",
             {"channel_origin": {"adapter": "dingtalk", "conversation_type": "direct", "actor_id": "u-stored"}},
         )
         import delivery as delivery_mod  # noqa: PLC0415
@@ -1143,7 +1143,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
         )
         self.ok("work-item", "decide", bf_local["id"], "--decision", "accept", "--by", "alice", "--priority", "P1")
         self.ok("work-item", "complete", bf_local["id"], "--by", "alice", "--result", "Done")
-        work_items_mod.update_feedback(db, bf_local["id"], bf_local["title"], {"callbacks": [{
+        work_items_mod.update_feedback(db, bf_local["id"], "Backfill delivery local", {"callbacks": [{
             "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
             "target_kind": "issue", "target": "group/proj#94", "on": ["work_item.done"],
             "mode": "auto", "delivery": "local",
@@ -1157,7 +1157,7 @@ class TestAC4CliAndWorkbenchArchive(CallbacksArchiveRelayTestBase):
         self.assertEqual([d for d in res_bf_loc["delivered"] if d["id"] == bf_local["id"]], [])
         self.assertEqual(callback_relay.list_relay(sr_bf, status="all", work_item_id=bf_local["id"]), [])
         # Switch callback `delivery` to `"relay"` -> backfill_completed flushes deferred draft to relay!
-        work_items_mod.update_feedback(db, bf_local["id"], bf_local["title"], {"callbacks": [{
+        work_items_mod.update_feedback(db, bf_local["id"], "Backfill delivery local", {"callbacks": [{
             "id": "cb-gitlab-completion", "kind": "notify", "adapter": "gitlab",
             "target_kind": "issue", "target": "group/proj#94", "on": ["work_item.done"],
             "mode": "auto", "delivery": "relay",

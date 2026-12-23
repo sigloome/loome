@@ -31,7 +31,7 @@ for _p in (str(REPO), str(WORKFLOW_DIR)):
 import autopilot  # noqa: E402
 import callbacks as callbacks_mod  # noqa: E402
 import data as data_mod  # noqa: E402
-import intake as intake_mod  # noqa: E402
+import work_items as work_items_mod  # noqa: E402
 from core.workflow import autopilot_config  # noqa: E402
 
 
@@ -166,20 +166,20 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
 
     def test_intake_add_gitlab_stays_new_and_dedups(self) -> None:
         first = self.run_delivery(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "group/proj#209",
             "--title", "Fix login redirect",
             "--requester", "bob",
             "--assignee", "alice",
-            "--kind", "bug",
+            "--type", "bug",
             "--priority", "P1",
             "--received-at", "2026-12-20T09:00:00Z",
         )["data"]
-        self.assertEqual(first["status"], "new")
+        self.assertEqual(first["status"], "intake")
 
         repeat = self.run_delivery(
-            "intake", "add",
+            "work-item", "add",
             "--source", "gitlab",
             "--ref", "group/proj#209",
             "--title", "Fix login redirect",
@@ -188,7 +188,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         self.assertEqual(repeat["id"], first["id"])
         self.assertTrue(repeat["duplicate_ref"])
 
-        items = self.run_delivery("intake", "list", "--source", "gitlab")["data"]
+        items = self.run_delivery("work-item", "list", "--source", "gitlab")["data"]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["ref"], "group/proj#209")
 
@@ -227,7 +227,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         """[IT-743523ec] AC1: core/ files name zero specific issue tracker or CLI tools."""
         strict_core_files = [
             REPO / "core" / "delivery-workflow" / "callbacks.py",
-            REPO / "core" / "delivery-workflow" / "intake.py",
+            REPO / "core" / "delivery-workflow" / "work_items.py",
             REPO / "core" / "delivery-workflow" / "autopilot.py",
             REPO / "core" / "workflow" / "autopilot_config.py",
         ]
@@ -449,7 +449,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         )
         write_json(good_intake / "channel.json", {"source": "good", "collector": "sub/pull.py"})
 
-        collectors, warnings = intake_mod.discover_collectors(loome_root=fake_root)
+        collectors, warnings = work_items_mod.discover_collectors(loome_root=fake_root)
         self.assertEqual(list(collectors), ["good"])
         self.assertEqual(len(warnings), 3)
         self.assertFalse(marker.exists())
@@ -482,43 +482,43 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         env_with_glab = {"PATH": f"{bin_dir}:{self.env.get('PATH', os.environ.get('PATH', ''))}"}
 
         dry = self.run_delivery(
-            "intake", "collect", "--source", "gitlab", "--dry-run", "--no-sync",
+            "work-item", "collect", "--source", "gitlab", "--dry-run", "--no-sync",
             env_override=env_with_glab,
         )["data"]
         self.assertTrue(dry["dry_run"])
         self.assertEqual((dry["collected"], dry["added"], dry["deduped"]), (1, 1, 0))
         self.assertEqual(dry["items"][0]["action"], "add")
-        self.assertEqual(self.run_delivery("intake", "list", "--source", "gitlab")["data"], [])
+        self.assertEqual(self.run_delivery("work-item", "list", "--source", "gitlab")["data"], [])
 
         real = self.run_delivery(
-            "intake", "collect", "--source", "gitlab", "--no-sync",
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
             env_override=env_with_glab,
         )["data"]
         self.assertFalse(real["dry_run"])
         self.assertEqual((real["collected"], real["added"], real["deduped"]), (1, 1, 0))
-        self.assertEqual(real["items"][0]["status"], "new")
+        self.assertEqual(real["items"][0]["status"], "intake")
         self.assertEqual(self.run_delivery("handoff", "list")["data"], [])
 
-        shown = self.run_delivery("intake", "show", real["items"][0]["id"])["data"]
+        shown = self.run_delivery("work-item", "show", real["items"][0]["id"])["data"]
         self.assertEqual(shown["source"], "gitlab")
         self.assertEqual(shown["ref"], "group/proj#77")
-        self.assertEqual(shown["kind"], "bug")
+        self.assertEqual(shown["type"], "bug")
         self.assertEqual(shown["priority"], "P1")
         self.assertTrue(shown["due"].startswith("2026-12-28T23:59:59"), shown["due"])
         self.assertEqual([cb["id"] for cb in shown["callbacks"]], ["cb-gitlab-completion"])
 
         # Repeated collection deduplicates without creating a second item.
         repeat = self.run_delivery(
-            "intake", "collect", "--source", "gitlab", "--no-sync",
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
             env_override=env_with_glab,
         )["data"]
         self.assertEqual((repeat["collected"], repeat["added"], repeat["deduped"]), (1, 0, 1))
         self.assertTrue(repeat["items"][0]["duplicate_ref"])
-        self.assertEqual(len(self.run_delivery("intake", "list", "--source", "gitlab")["data"]), 1)
+        self.assertEqual(len(self.run_delivery("work-item", "list", "--source", "gitlab")["data"]), 1)
 
         # Unknown --source fails cleanly with usage error.
         bad = subprocess.run(
-            [sys.executable, "-B", str(DELIVERY), "intake", "collect", "--source", "nonexistent", "--no-sync"],
+            [sys.executable, "-B", str(DELIVERY), "work-item", "collect", "--source", "nonexistent", "--no-sync"],
             cwd=self.repo,
             env=self.env,
             capture_output=True,
@@ -562,10 +562,10 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             )
         self.assertEqual(out["errors"], [])
         self.assertEqual(out["intake_collect"]["added"], 1)
-        items = self.run_delivery("intake", "list", "--source", "gitlab")["data"]
+        items = self.run_delivery("work-item", "list", "--source", "gitlab")["data"]
         self.assertEqual(len(items), 1)
         self.assertEqual(items[0]["ref"], "group/proj#88")
-        self.assertEqual(items[0]["kind"], "improvement")
+        self.assertEqual(items[0]["type"], "improvement")
         self.assertEqual(items[0]["priority"], "P3")
 
     def test_delivery_intake_collect_skips_cleanly_without_owner(self) -> None:
@@ -574,7 +574,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             self.repo / "project" / "delivery" / "intake-rules.json",
             {"schema_version": 1, "default_priority": "P2", "rules": []},
         )
-        env = self.run_delivery("intake", "collect", "--no-sync")
+        env = self.run_delivery("work-item", "collect", "--no-sync")
         self.assertEqual(env["data"]["skipped"], "no_owner")
         self.assertEqual(env["data"]["collected"], 0)
         self.assertTrue(any("owner" in w for w in env["warnings"]))
@@ -691,7 +691,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
     def test_repeated_collect_is_no_op_preserving_rev_seen_prep_and_skipping_sync(self) -> None:
         """[IT-743523ec] MF-1: repeated collect() does not mutate rev/seen/prep and skips intake_sync.after_write."""
         import delivery as delivery_mod
-        import intake_sync
+        import work_item_sync
 
         issue = {
             "title": "Idempotent issue",
@@ -708,7 +708,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
 
         # 1. First collect adds the item.
         first = self.run_delivery(
-            "intake", "collect", "--source", "gitlab", "--no-sync",
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
             env_override=env_with_glab,
         )["data"]
         self.assertEqual((first["added"], first["deduped"]), (1, 0))
@@ -721,8 +721,8 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             "summary": "Repro notes",
             "digest": {"decision": "accept", "priority": "P1", "reason": "Confirmed"},
         }), encoding="utf-8")
-        self.run_delivery("intake", "prep-record", item_id, "--data", f"@{prep_file}", "--by", "agent")
-        before = self.run_delivery("intake", "show", item_id)["data"]
+        self.run_delivery("work-item", "prep-record", item_id, "--data", f"@{prep_file}", "--by", "agent")
+        before = self.run_delivery("work-item", "show", item_id)["data"]
         self.assertEqual(before["prep_state"], "fresh")
         before_rev = before["rev"]
         self.assertEqual(before.get("seen", []), [])
@@ -731,12 +731,12 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         with mock.patch.dict(os.environ, {
             **self.env,
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-        }, clear=True), mock.patch.object(intake_sync, "pull_if_stale", return_value=(False, [])), \
-                mock.patch.object(intake_sync, "after_write") as after_write_mock:
+        }, clear=True), mock.patch.object(work_item_sync, "pull_if_stale", return_value=(False, [])), \
+                mock.patch.object(work_item_sync, "after_write") as after_write_mock:
             args = delivery_mod.build_parser().parse_args([
                 "--config", str(self.repo / ".loome" / "config" / "project.json"),
                 "--db", str(self.tmp / "data.db"),
-                "intake", "collect", "--source", "gitlab",
+                "work-item", "collect", "--source", "gitlab",
             ])
             repeat_res, _warn = delivery_mod.run(args)
         self.assertEqual((repeat_res["added"], repeat_res["deduped"]), (0, 1))
@@ -751,13 +751,13 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         with mock.patch.dict(os.environ, {
             **self.env,
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-        }, clear=True), mock.patch.object(intake_sync, "pull_if_stale", return_value=(False, [])), \
-                mock.patch.object(intake_sync, "after_write") as hook_after_write_mock:
+        }, clear=True), mock.patch.object(work_item_sync, "pull_if_stale", return_value=(False, [])), \
+                mock.patch.object(work_item_sync, "after_write") as hook_after_write_mock:
             hook_res = hooks["intake_collect"]()
         self.assertEqual((hook_res["added"], hook_res["deduped"]), (0, 1))
         self.assertEqual(hook_after_write_mock.call_count, 0)
 
-        after = self.run_delivery("intake", "show", item_id)["data"]
+        after = self.run_delivery("work-item", "show", item_id)["data"]
         self.assertEqual(after["rev"], before_rev)
         self.assertEqual(after.get("seen", []), [])
         self.assertEqual(after["prep_state"], "fresh")
@@ -769,18 +769,18 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
 
         with mock.patch.dict(os.environ, self.env, clear=True):
             db = data_mod.Data(str(self.tmp / "data.db"))
-            rules = intake_mod.load_rules(self.repo / "project" / "delivery" / "intake-rules.json")
-            q = intake_mod.Intake(db, "demo", rules)
+            rules = work_items_mod.load_rules(self.repo / "project" / "delivery" / "intake-rules.json")
+            q = work_items_mod.WorkItems(db, "demo", rules)
             a1 = q.add(SimpleNamespace(
                 source="gitlab", ref="group/proj#401", title="First", summary="",
-                requester="pm", assignee="alice", kind="feature", repo=[], priority="P2",
+                requester="pm", assignee="alice", type="feature", kind=None, repo=[], priority="P2",
                 link=[], received_at=None, due=None, trigger=None, derived_from=[],
                 depends_on=[], subject_version=None, bucket=None, channel_origin=None,
                 callback=[], input_id=None, by="collector:gitlab",
             ))
             a2 = q.add(SimpleNamespace(
                 source="gitlab", ref="group/proj#402", title="Second", summary="",
-                requester="pm", assignee="alice", kind="feature", repo=[], priority="P2",
+                requester="pm", assignee="alice", type="feature", kind=None, repo=[], priority="P2",
                 link=[], received_at=None, due=None, trigger=None, derived_from=[],
                 depends_on=[], subject_version=None, bucket=None, channel_origin=None,
                 callback=[], input_id=None, by="collector:gitlab",
@@ -788,7 +788,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             calls: list[str] = []
 
             def flaky_emit(conf, db_arg, sr, ev_name, **kw):
-                iid = kw["intake_item"]["_id"]
+                iid = kw["work_item"]["_id"]
                 calls.append(iid)
                 if iid == a1["id"]:
                     raise RuntimeError("cb boom")

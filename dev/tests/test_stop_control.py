@@ -277,7 +277,7 @@ class SessionFlowTests(Case):
         self.assertEqual((row["parent"], row["stage"], row["pending"]), ("1.1.2", "failed", {"default": "fix"}))
         self.assertEqual(self.delivery("data", "get", child)["data"]["session_progress"]["needs_fix"], 1)
         path = Path(self.delivery("workbench", "render")["path"])
-        table = path.read_text().split("## Session issues")[1].split("## ")[0]
+        table = path.read_text().split("## Session work items")[1].split("## ")[0]
         for token in (child, "1.1.2", "Tablet", "failed", "default", "fix", "AC1"):
             self.assertIn(token, table)
         self.step(child, "fixed")
@@ -287,7 +287,7 @@ class SessionFlowTests(Case):
         self.step(child, "done")
         self.step(child, "done")
         self.delivery("workbench", "render")
-        self.assertNotIn(child, path.read_text())
+        self.assertNotIn("## Session work items", path.read_text())
         self.assertEqual(self.delivery("data", "get", "1.1.2")["data"], parent["data"])
 
     def test_reuse_local_checks_and_protect_active_owner(self):
@@ -686,7 +686,7 @@ class SessionFlowTests(Case):
         self.assertFalse(stops.work_rows(self.sr, project="two"))
         self.step(ref, "failed", "--case", "panel")
         page = Path(self.delivery("workbench", "render")["path"]).read_text()
-        section = page.split("## Session issues")[1].split("## ")[0]
+        section = page.split("## Session work items")[1].split("## ")[0]
         for token in (ref, "Existing panel", "panel", "fix", "AC1"):
             self.assertIn(token, section)
 

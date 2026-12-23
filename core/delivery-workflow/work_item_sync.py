@@ -250,10 +250,6 @@ def claim_start(q: work_items_mod.WorkItems, a, workdir_root: Path | None, root:
 
     # 3. Live synchronous push to win the claim on the shared remote.
     push_res = sync.records_sync(user, pull_only=False, no_push=False)
-    if push_res["pushed"]:
-        out["claim"] = {"pushed": True}
-        return out, warnings
-
     if push_res["race_conflict"] or push_res["conflicts"] > 0:
         wi_id = out["id"]
         claimed_theirs = _find_claimed_conflict(q.data.conflicts(), wi_id)
@@ -288,6 +284,10 @@ def claim_start(q: work_items_mod.WorkItems, a, workdir_root: Path | None, root:
                 code="claimed",
                 extra=extra,
             )
+
+    if push_res["pushed"] and not push_res["problems"]:
+        out["claim"] = {"pushed": True}
+        return out, warnings
 
     warnings.extend(push_res["problems"])
     warnings.extend(push_res["needs"])

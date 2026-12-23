@@ -351,7 +351,11 @@ def _merge_feedback_view(db, item: dict[str, Any] | None) -> dict[str, Any] | No
             fb = None
         if isinstance(fb, dict):
             fb_data = fb.get("data") if isinstance(fb.get("data"), dict) else fb
-            return work_items_mod.merge_sidecar(base, fb_data)
+            merged = work_items_mod.merge_sidecar(base, fb_data)
+            for k in work_items_mod.PRIVATE_ONLY_FIELDS:
+                if base.get(k) not in (None, [], ""):
+                    merged[k] = base[k]
+            return merged
     return base
 
 

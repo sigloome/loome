@@ -208,14 +208,14 @@ class StatusTests(WorkbenchCase):
 def snapshot_fixture() -> dict:
     nasty = '#tag "hi" | <script>x</script> `code` [x] (y) {z} @w: ; a,b\nsecond line'
     runs = {
-        "running": [{"run_id": "run-1-aaaaaa", "kind": "background", "status": "running", "intake_ref": "in-1",
-                     "host": "claude-code", "branch": "autopilot/IN-1", "created_at": "2026-12-08T06:00:00Z",
+        "running": [{"run_id": "run-1-aaaaaa", "kind": "background", "status": "running", "work_item_ref": "wi-1",
+                     "host": "claude-code", "branch": "autopilot/WI-1", "created_at": "2026-12-08T06:00:00Z",
                      "updated_at": "2026-12-08T06:30:00Z", "open": [], "session_id": "s", "worktree": "/w"}],
-        "manual": [{"run_id": "run-2-bbbbbb", "kind": "background", "status": "manual", "intake_ref": "in-1",
+        "manual": [{"run_id": "run-2-bbbbbb", "kind": "background", "status": "manual", "work_item_ref": "wi-1",
                     "host": "claude-code", "branch": nasty, "error_code": "runner",
                     "created_at": "2026-12-08T05:00:00Z", "updated_at": "2026-12-08T05:10:00Z",
                     "open": [{"label": "resume", "command": "cd /w && claude --resume s"}]}],
-        "ready": [{"run_id": f"run-3-{n:06d}", "kind": "background", "status": "ready", "intake_ref": None,
+        "ready": [{"run_id": f"run-3-{n:06d}", "kind": "background", "status": "ready", "work_item_ref": None,
                    "host": "codex", "branch": f"b{n}", "created_at": "2026-12-08T04:00:00Z",
                    "updated_at": "2026-12-08T04:30:00Z", "open": []} for n in range(15)],
         "done": [{"run_id": f"run-4-{n:06d}", "kind": "chat", "status": "done", "created_at": "2026-12-01T00:00:00Z",
@@ -231,24 +231,24 @@ def snapshot_fixture() -> dict:
                   "created_at": "2026-12-08T01:00:00Z", "origin": {"kind": "run", "run_id": "run-1-aaaaaa"}},
                  {"id": "H-aaaa0002", "hitl_type": "triage_decision", "title": "triage", "urgency": "normal",
                   "created_at": "2026-12-08T02:00:00Z",
-                  "origin": {"kind": "record", "record_kind": "intake", "ref": "in-2"}}]
+                  "origin": {"kind": "record", "record_kind": "work_item", "ref": "wi-2"}}]
         + [{"id": f"H-bbbb{n:04d}", "hitl_type": "triage_decision", "title": f"t{n}", "urgency": "normal",
             "created_at": "2026-12-08T03:00:00Z", "origin": {}} for n in range(20)],
-        "intake": {"counts": {"new": 30, "accepted": 1, "linked": 1, "done": 40},
-                   "open": [{"id": "in-1", "alias": "IN-1", "title": nasty, "status": "linked", "priority": "P1",
-                             "work_items": ["it-1"]},
-                            {"id": "in-2", "alias": "IN-2", "title": "second", "status": "new"}]
-                   + [{"id": f"in-x{n}", "alias": f"IN-x{n}", "title": f"item {n}", "status": "new"}
-                      for n in range(20)]},
-        "iterations": [{"id": "it-1", "alias": "IT-1", "number": "one", "title": nasty, "status": "ready",
-                        "phase": "selected"}],
+        "work_items": {"counts": {"intake": 30, "ready": 2, "done": 40},
+                       "open": [{"id": "it-1", "alias": "WI-t1", "number": "one", "title": nasty,
+                                 "type": "epic", "status": "ready", "phase": "selected"},
+                                {"id": "wi-1", "alias": "WI-1", "title": nasty, "status": "in_progress",
+                                 "priority": "P1", "parent": "it-1"},
+                                {"id": "wi-2", "alias": "WI-2", "title": "second", "status": "intake"}]
+                       + [{"id": f"wi-x{n}", "alias": f"WI-x{n}", "title": f"item {n}", "status": "intake"}
+                          for n in range(20)]},
         "leases": [{"resource": "port-web", "holder": "someone", "expired": True, "task": "t",
                     "acquired_at": "2026-12-07T08:00:00Z", "expires_at": "2026-12-07T08:30:00Z", "queue": 0},
                    {"resource": "slot-0", "holder": None, "queue": 0}],
         "quota": {"snapshot_at": "2026-12-08T07:00:00Z", "stale": True, "errors": {}, "pools": {
             "claude": {"host": "claude-code", "enabled": True, "stale": True,
                        "buckets": [{"window": "weekly", "remaining_fraction": 0.5, "stale": True}]}}},
-        "warnings": ["intake: boom | <b>"],
+        "warnings": ["work_items: boom | <b>"],
     }
 
 
@@ -256,15 +256,15 @@ class RendererTests(unittest.TestCase):
     def test_session_issues_are_visible_and_escaped(self):
         """[IT-5088f73b.AC2] Each tracked regression and its next step appear on the read-only page."""
         snap = snapshot_fixture()
-        snap["session_issues"] = [{"ref": "T-f00dbabe", "parent": "1.2.3", "title": "Panel | <bad>",
-                                   "stage": "failed", "pending": {"tablet": "fix"}, "remaining": ["AC2"]}]
+        snap["session_work_items"] = [{"ref": "T-f00dbabe", "parent": "1.2.3", "title": "Panel | <bad>",
+                                       "stage": "failed", "pending": {"tablet": "fix"}, "remaining": ["AC2"]}]
         page = load(RENDERER).render(snap)
         self.assertIn("T-f00dbabe", page)
         self.assertIn("tablet", page)
         self.assertIn("fix", page)
         self.assertNotIn("Panel | <bad>", page)
-        snap["session_issues"] *= self.mod.TABLE_CAP + 1
-        more = next(line for line in self.mod.render(snap).splitlines() if "more session issues" in line)
+        snap["session_work_items"] *= self.mod.TABLE_CAP + 1
+        more = next(line for line in self.mod.render(snap).splitlines() if "more session work items" in line)
         self.assertEqual(more.count("|"), 7)
 
     def test_session_gate_appears_once_even_beyond_the_first_page(self):
@@ -272,18 +272,18 @@ class RendererTests(unittest.TestCase):
         row = {"ref": "IT-f00dbabe", "parent": None, "title": "Panel", "stage": "working",
                "pending": {"t" * 96: "retest"}, "remaining": ["AC1"]}
         gate = {**row, "ref": "2.4/T-01", "gate": "permission", "stage": "blocked"}
-        snap = {"session_issues": [row] * self.mod.TABLE_CAP + [gate]}
+        snap = {"session_work_items": [row] * self.mod.TABLE_CAP + [gate]}
         page = self.mod.render(snap)
-        waiting, active = page.split("## Session issues")
+        waiting, active = page.split("## Session work items")
         self.assertIn("permission", waiting)
         self.assertNotIn("Nothing is waiting", waiting)
-        self.assertIn("stops report --issue 2.4/T-01", waiting)
-        for token in ("AC1", "retest", "stops report --issue IT-f00dbabe"):
+        self.assertIn("stops report --work-item 2.4/T-01", waiting)
+        for token in ("AC1", "retest", "stops report --work-item IT-f00dbabe"):
             self.assertIn(token, active)
         for extra in ({"paused": True}, {"gate": "user_pause"}):
-            self.assertIn("Nothing is waiting", self.mod.render({"session_issues": [{**gate, **extra}]}))
+            self.assertIn("Nothing is waiting", self.mod.render({"session_work_items": [{**gate, **extra}]}))
         snap["hitl"] = [{"id": "question", "origin": {"ref": gate["ref"]}, "title": "Allow?"}]
-        waiting = self.mod.render(snap).split("## Session issues")[0]
+        waiting = self.mod.render(snap).split("## Session work items")[0]
         self.assertIn("hitl show question", waiting)
         self.assertNotIn("stops report", waiting)
 
@@ -392,11 +392,11 @@ class RendererTests(unittest.TestCase):
         flow = next(b for b in self.blocks if b.startswith("flowchart"))
         self.assertRegex(flow, r't1\[".*"\]:::iter\n    t1 --> i1')
         self.assertRegex(flow, r'i1 --> r\d+\["run aaaaaa · claude-code · running"\]')
-        self.assertRegex(flow, r'r\d+ --> b\d+\(\["autopilot/IN-1"\]\)')
+        self.assertRegex(flow, r'r\d+ --> b\d+\(\["autopilot/WI-1"\]\)')
         self.assertRegex(flow, r'h\d+\{\{"H-aaaa0001 acceptance_release"\}\}:::hitl -\.- r1')
         self.assertRegex(flow, r'h\d+\{\{"H-aaaa0002 triage_decision"\}\}:::hitl -\.- i\d+')
         self.assertNotIn("run-4", flow)
-        self.assertNotIn("in-x0", flow)  # items with no run, decision or iteration are not drawn
+        self.assertNotIn("wi-x0", flow)  # items with no run, decision or parent are not drawn
 
     def test_wb_ac9_the_boards_count_what_they_collapse(self):
         """[WB.AC9] kanban per state with a card cap; done and closed items are only counted."""
@@ -405,7 +405,7 @@ class RendererTests(unittest.TestCase):
         self.assertIn("+7 more", runs)  # 15 ready, 8 shown
         self.assertIn("c_done[done 5]", runs)
         self.assertNotIn("run-4", runs)
-        self.assertIn("c_new[new 30]", intake)
+        self.assertIn("c_intake[intake 30]", intake)
         self.assertIn("c_closed[closed 40]", intake)
 
     def test_wb_ac10_the_timeline_has_runs_per_host_and_the_leases(self):
