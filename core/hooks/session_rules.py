@@ -258,8 +258,35 @@ def host_parallelism_hint(value: str, host: str | None, core: Path = CORE) -> st
 
 
 def host_model_tiers_hint(host: str | None, core: Path = CORE) -> str | None:
-    """One-line host-specific model-tier mapping from adapters/<host>/model-tiers.json, if present."""
-    return _adapter_hint("model-tiers.json", "hint", host, core)
+    """One-line host-specific model-tier mapping from adapters/<host>/model-tiers.json + layers, if present."""
+    if not host or not _HOST_RE.match(host):
+        return None
+    path = core.parent / "adapters" / host / "model-tiers.json"
+    try:
+        if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
+            return None
+        with path.open("rb") as fh:
+            raw = fh.read(CONFIG_LIMIT + 1)
+        if len(raw) > CONFIG_LIMIT:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if isinstance(data.get("tiers"), dict):
+        try:
+            root = str(core.parent)
+            if root not in sys.path:
+                sys.path.insert(0, root)
+            from core.runner import model_tiers as _mt
+            hint = _mt.format_hint(host, adapters_root=core.parent / "adapters")
+            if hint:
+                return hint
+        except Exception:  # noqa: BLE001 - fall back to static hint line in JSON
+            pass
+    hint = data.get("hint")
+    return hint.strip() if isinstance(hint, str) and hint.strip() else None
 
 
 def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE) -> str:

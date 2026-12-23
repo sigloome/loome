@@ -1,3 +1,49 @@
 {
-  "hint": "Under Antigravity (agy), default to Gemini models only (never third-party Claude unless asked): opus -> gemini-4-neon (pro), sonnet -> gemini-helium (flash), haiku -> gemini-helium low (flash_lite); match effort/thought_level (CLI suffix -low/-medium/-high)."
+  "schema": 1,
+  "host": "antigravity",
+  "vendor_policy": "Under Antigravity (agy), default to Gemini models only (never third-party Claude unless asked)",
+  "default_tier": "m:medium",
+  "tiers": {
+    "s": {
+      "model": "gemini-4-hydrogen",
+      "default_effort": "low",
+      "role_alias": "flash_lite",
+      "efforts": {
+        "low": "gemini-4-hydrogen-low",
+        "medium": "gemini-4-hydrogen-medium",
+        "high": "gemini-4-hydrogen-high",
+        "xhigh": "gemini-4-hydrogen-high"
+      }
+    },
+    "m": {
+      "model": "gemini-4-hydrogen",
+      "default_effort": "medium",
+      "role_alias": "flash",
+      "efforts": {
+        "low": "gemini-4-hydrogen-low",
+        "medium": "gemini-4-hydrogen-medium",
+        "high": "gemini-4-hydrogen-high",
+        "xhigh": "gemini-4-hydrogen-high"
+      }
+    },
+    "l": {
+      "model": "gemini-4-neon",
+      "default_effort": "high",
+      "role_alias": "pro",
+      "efforts": {
+        "low": "gemini-4-neon-low",
+        "medium": "gemini-4-neon-medium",
+        "high": "gemini-4-neon-high",
+        "xhigh": "gemini-4-neon-high"
+      }
+    }
+  },
+  "task_tiers": {
+    "research": "s:low",
+    "chore": "m:medium",
+    "implement": "m:medium",
+    "repro": "m:medium",
+    "review": "l:high"
+  },
+  "hint": "Under Antigravity (agy), default to Gemini models only (never third-party Claude unless asked): s->gemini-4-hydrogen (flash_lite), m->gemini-4-hydrogen (flash), l->gemini-4-neon (pro); syntax <tier>:<effort> (low/medium/high/xhigh)."
 }

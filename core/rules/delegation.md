@@ -82,7 +82,7 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 - State the merge authority the rules give for this repo ([asking-the-user.md](asking-the-user.md)): a verified branch into `main` only in repos the user controls, loome's own through `self-apply`, safety paths included, elsewhere only `personal-main sync`. Withhold it only when the user did. A brief that says "no merge" on the sender's own caution leaves finished work parked. Before dispatching, collect the approvals the whole task will need and ask the user once (`HITL-10`); the brief quotes the answer verbatim, says where it was given, and names what it covers.
 - State the goal, scope, decisions already made, directions already ruled out and what to return, so the subagent does not re-derive them. Prepare the context for an independent review as the project's review process says (the `reviewing-changes` skill).
-- Coding delegations (implementation, bug fixes, adding tests) specify the `sonnet` model by default, both for subagents and for sessions; when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
+- Coding delegations (implementation, bug fixes, adding tests) specify the `m:medium` tier by default, both for subagents and for sessions (resolved per host via `model-tiers.json`); when the user specifies otherwise, follow the user. Other kinds of delegation are not bound by this.
 - Return only conclusions, key locations (`file:line`) and evidence paths, not raw output; aim for 1,000–2,000 tokens. When there is more, write it to a file and return the path and a summary.
 - Run read-only tasks in parallel as the parallelism setting above allows. When several agents write, file ownership follows the project's coordination convention; without one, only one agent writes a given file at a time. When requirement development needs parallel writes, split by worktree and writable-file list, as in the parallel-development reference of the `following-development-process` skill.
 - The main agent does not repeat reading a subagent has already done; it reads only the key evidence that affects the conclusion. A subagent's report is not verification.
@@ -90,18 +90,18 @@ Whenever several tasks or sessions write to the same repository at the same time
 
 ## Model tiers
 
-Review and verification Agents keep the tiers of the review process (the `reviewing-changes` skill). For every other delegate, subagent or session, the dispatcher sets the model, and also sets the effort wherever the host's tool accepts it: this is an explicit instruction to do so. A user-level rule (`~/.loome/user/rules/`) or the user's explicit instruction overrides any row or check here. Names are Claude tiers; other hosts use the matching tier.
+Review and verification Agents keep the tiers of the review process (the `reviewing-changes` skill). For every other delegate, subagent or session, the dispatcher sets the vendor-neutral capability tier and effort (`<tier>:<effort>`, where tiers are `s` / `m` / `l`, with `xl` reserved, and efforts are `low` / `medium` / `high` / `xhigh`), resolved to the active host's concrete model via `adapters/<host>/model-tiers.json` + auto-refresh layer + user-pinned overrides (`~/.loome/user/model-tiers.json`). A user-level rule (`~/.loome/user/rules/`) or the user's explicit instruction overrides any row or check here.
 
-| Task | Model, effort |
+| Task | Tier, effort |
 |---|---|
-| Finding files, reading code, extracting from logs | `haiku`, or `sonnet` low |
-| Implementing from a clear list, running tests, manual or browser testing, syncing branches | `sonnet` medium |
-| Other implementation, bug fixes, adding tests, and any task no other row lists | `sonnet` medium |
-| Debugging with unknown root cause; solution design | `opus` high |
+| Finding files, reading code, extracting from logs | `s:low` (or `m:low`) |
+| Implementing from a clear list, running tests, manual or browser testing, syncing branches | `m:medium` |
+| Other implementation, bug fixes, adding tests, and any task no other row lists | `m:medium` |
+| Debugging with unknown root cause; solution design | `l:high` |
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
-| MT-1 | A problem `sonnet` failed twice, or says it is unsure about, goes to `opus` with what has been ruled out. | Delegate fails or is unsure | Must-fix |
+| MT-1 | A problem `m` failed twice, or says it is unsure about, escalates to `l:high` with what has been ruled out. | Delegate fails or is unsure | Must-fix |
 
 ## Several unrelated questions at once
 

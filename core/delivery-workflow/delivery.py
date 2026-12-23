@@ -66,6 +66,7 @@ from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import relay as callback_relay  # noqa: E402
 from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
+from core.runner import model_tiers as model_tiers_mod  # noqa: E402
 from core.workflow import autopilot_config, scheduling_history, slot_sizing, wake as wake_files  # noqa: E402
 from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 
@@ -1189,6 +1190,35 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--push", action="store_true", help="push revert commit if main was already pushed")
     evsub.add_parser("status", help="compact self-upgrade status summary")
 
+    mt = sub.add_parser("model-tiers", help="vendor-neutral model tier registry (s/m/l/xl + effort)")
+    mtsub = mt.add_subparsers(dest="mtcmd", required=True)
+    s = mtsub.add_parser("show", help="show effective model-tier mappings (default < auto < pinned)")
+    s.add_argument("--host", help="host adapter name (default: all discovered hosts)")
+    s = mtsub.add_parser("resolve", help="resolve <tier>[:<effort>] for a host")
+    s.add_argument("--host", required=True, help="host adapter name")
+    s.add_argument("--spec", required=True, help="abstract tier spec, e.g. s:low, m:medium, l:high")
+    s = mtsub.add_parser("pin", help="pin a host tier in the user layer (skipped by auto-refresh)")
+    s.add_argument("--host", required=True, help="host adapter name")
+    s.add_argument("--tier", required=True, help="tier name: s, m, l, or xl")
+    s.add_argument("--model", required=True, help="concrete model ID to pin")
+    s.add_argument("--effort", choices=model_tiers_mod.EFFORTS, help="default effort for this pinned tier")
+    s.add_argument("--reason", default="", help="why this tier is pinned")
+    s = mtsub.add_parser("unpin", help="remove a user pin for a host tier")
+    s.add_argument("--host", required=True, help="host adapter name")
+    s.add_argument("--tier", required=True, help="tier name: s, m, l, or xl")
+    s = mtsub.add_parser("refresh", help="apply a verified auto-refresh update (skips user-pinned tiers)")
+    s.add_argument("--host", required=True, help="host adapter name")
+    s.add_argument("--payload", required=True, help="JSON object of tier updates, '-' for stdin, or @file")
+    s.add_argument("--available", action="append", default=None, help="available model ID from local CLI probe (repeatable)")
+    s.add_argument("--source", action="append", default=[], help="evidence source (repeatable)")
+    s.add_argument("--reason", default="", help="summary of why this refresh ran")
+    s = mtsub.add_parser("rollback", help="roll back the auto-refresh layer for a host")
+    s.add_argument("--host", required=True, help="host adapter name")
+    s.add_argument("--id", help="history entry ID to roll back to before it (default: latest)")
+    s = mtsub.add_parser("history", help="list auto-refresh and rollback history")
+    s.add_argument("--host", help="filter by host adapter name")
+    s.add_argument("--limit", type=int, default=20, help="maximum entries to return")
+
     for name in pure.COMMANDS:
         s = sub.add_parser(name, help="pure helper; JSON payload on stdin or --payload")
         s.add_argument("--payload", help="JSON, '-' for stdin (default), or @file")
@@ -1935,6 +1965,8 @@ def run(a):
         return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch, **kw), warnings
     if a.cmd == "evolve":
         return run_evolve(a), warnings
+    if a.cmd == "model-tiers":
+        return run_model_tiers(a), warnings
     if a.cmd == "autopilot":
         return run_autopilot(a)
     if a.cmd == "run" and a.rcmd in ("send", "stop", "retry", "abandon", "release"):
@@ -3713,6 +3745,43 @@ def run_evolve(a):
     return evolve_mod.status(sr)
 
 
+def run_model_tiers(a):
+    sr = cfg.state_root()
+    if a.mtcmd == "show":
+        if a.host:
+            reg = model_tiers_mod.get_effective_registry(a.host, state_root=sr)
+            if reg is None:
+                raise model_tiers_mod.ModelTierError(f"unknown host {a.host!r}", "not_found")
+            return reg
+        hosts = model_tiers_mod.discover_hosts()
+        return {
+            "tiers": list(model_tiers_mod.TIERS),
+            "efforts": list(model_tiers_mod.EFFORTS),
+            "hosts": {h: model_tiers_mod.get_effective_registry(h, state_root=sr) for h in hosts},
+        }
+    if a.mtcmd == "resolve":
+        return model_tiers_mod.resolve(a.host, a.spec, state_root=sr)
+    if a.mtcmd == "pin":
+        return model_tiers_mod.pin_tier(
+            a.host, a.tier, a.model, default_effort=a.effort, reason=a.reason,
+        )
+    if a.mtcmd == "unpin":
+        return model_tiers_mod.unpin_tier(a.host, a.tier)
+    if sr is None:
+        raise model_tiers_mod.ModelTierError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if a.mtcmd == "refresh":
+        updates = read_payload(a.payload)
+        return model_tiers_mod.apply_refresh(
+            sr, a.host, updates,
+            available_models=a.available,
+            sources=a.source,
+            reason=a.reason,
+        )
+    if a.mtcmd == "rollback":
+        return model_tiers_mod.rollback(sr, a.host, entry_id=a.id)
+    return {"entries": model_tiers_mod.list_history(sr, host=a.host, limit=a.limit)}
+
+
 def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
@@ -3752,7 +3821,8 @@ def main(argv=None) -> int:
     except branches_mod.BranchesError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return {"usage": EXIT_USAGE, "partial": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
-    except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError, evolve_mod.EvolveError) as exc:
+    except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError, evolve_mod.EvolveError,
+            model_tiers_mod.ModelTierError) as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except leases.LeaseError as exc:

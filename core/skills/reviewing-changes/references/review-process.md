@@ -102,7 +102,7 @@ Dimension-by-dimension review proceeds in batches; before pushing or opening an 
 | [ui.md](ui.md) UI | Pages, components and styles; the places a field is displayed repo-wide, interfaces and test data; new UI copy | UI display | Mid tier |
 | [design-comparison.md](design-comparison.md) Pixel comparison against designs | Figma node exports, page screenshots under the same conditions, diff images | Enabled automatically when the change contains frontend page files (pages, routes, page-level components and styles): pages with a design are compared page by page and conflicts with functionality are raised; C-end pages without a design are written into the requirement record; an incomplete comparison does not pass | Mid tier (needs Figma and browser or simulator tools) |
 
-Model tiers: strongest means the highest-tier model currently available; mid tier means the cost-effective tier (e.g. Sonnet). Verification Agents default to the mid tier; when verifying "must-fix" items or when reviews disagree, they may be raised to the strongest.
+Model tiers: strongest means abstract tier `l` (default `l:high`, resolved per host via `adapters/<host>/model-tiers.json` and overrides); mid tier means abstract tier `m` (default `m:high` for reviews or `m:medium` for routine checks). Verification Agents default to the mid tier (`m`); when verifying "must-fix" items or when reviews disagree, they may be raised to the strongest (`l`).
 
 When adding or adjusting review documents, obey the [Organization and clause-count limit](dimensions/index.md#organization-and-clause-count-limit).
 

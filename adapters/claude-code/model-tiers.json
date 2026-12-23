@@ -1,0 +1,46 @@
+{
+  "schema": 1,
+  "host": "claude-code",
+  "vendor_policy": "Under Claude Code, map abstract tiers to Claude aliases (refresh/pin overrides concrete version)",
+  "default_tier": "m:medium",
+  "tiers": {
+    "s": {
+      "model": "haiku",
+      "default_effort": "low",
+      "efforts": {
+        "low": "haiku",
+        "medium": "sonnet",
+        "high": "sonnet",
+        "xhigh": "sonnet"
+      }
+    },
+    "m": {
+      "model": "sonnet",
+      "default_effort": "medium",
+      "efforts": {
+        "low": "sonnet",
+        "medium": "sonnet",
+        "high": "sonnet",
+        "xhigh": "sonnet"
+      }
+    },
+    "l": {
+      "model": "opus",
+      "default_effort": "high",
+      "efforts": {
+        "low": "opus",
+        "medium": "opus",
+        "high": "opus",
+        "xhigh": "opus"
+      }
+    }
+  },
+  "task_tiers": {
+    "research": "s:low",
+    "chore": "m:medium",
+    "implement": "m:medium",
+    "repro": "m:medium",
+    "review": "l:high"
+  },
+  "hint": "Under Claude Code: s->haiku, m->sonnet, l->opus; syntax <tier>:<effort> (low/medium/high/xhigh)."
+}

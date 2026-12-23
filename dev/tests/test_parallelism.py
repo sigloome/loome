@@ -243,7 +243,10 @@ class HostParallelismMatrixTests(ParallelismTestCase):
         self.assertIsNone(session_rules.host_model_tiers_hint("../etc", core))
         self.assertIsNone(session_rules.host_model_tiers_hint("unknown-host", core))
         self.assertIsNone(session_rules.host_model_tiers_hint(None, core))
-        self.assertIsNone(session_rules.host_model_tiers_hint("claude-code", core))
+        self.assertIsNone(session_rules.host_model_tiers_hint("nonexistent-host", core))
+        cc_mt = session_rules.host_model_tiers_hint("claude-code", core)
+        self.assertIsNotNone(cc_mt)
+        self.assertIn("sonnet", cc_mt)
         agy_mt = session_rules.host_model_tiers_hint("antigravity", core)
         self.assertIsNotNone(agy_mt)
         self.assertIn("gemini-4-neon", agy_mt)
@@ -368,12 +371,14 @@ class HostParallelismMatrixTests(ParallelismTestCase):
                             else data["hookSpecificOutput"]["additionalContext"])
                     self.assertIn(f"Parallelism setting: `{tier}`", text)
                     self.assertIn("Host parallelism:", text)
+                    self.assertIn("Host model tiers:", text)
                     if is_agy:
-                        self.assertIn("Host model tiers:", text)
                         self.assertIn("gemini-4-neon", text)
-                        self.assertIn("gemini-helium", text)
-                    else:
-                        self.assertNotIn("Host model tiers:", text)
+                        self.assertIn("gemini-4-hydrogen", text)
+                    elif host == "claude-code":
+                        self.assertIn("sonnet", text)
+                    elif host == "codex":
+                        self.assertIn("gpt-6.1-sol", text)
                     for needle in expected_snippets[(host, tier)]:
                         self.assertIn(needle, text)
                     # Budget check: project rules stay inlined, never degraded to pointer.

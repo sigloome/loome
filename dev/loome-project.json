@@ -350,6 +350,8 @@
           {"from": "dev/bench/hitl_no_piggyback/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/gate_bench\\.py", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/model_tiers/.*", "to": "dev/tests/test_skills.py"},
+          {"from": "core/runner/model_tiers\\.py", "to": "dev/tests/test_model_tiers.py"},
+          {"from": "dev/tests/test_model_tiers\\.py", "to": "dev/tests/test_model_tiers.py"},
           {"from": "dev/bench/.*", "to": "dev/tests/test_bench.py"},
           {"from": "dev/research/config_layers/.*", "to": "dev/tests/test_config_layers.py"},
           {"from": "dev/tests/fixtures/.*", "to": "dev/tests/test_permissions.py"},

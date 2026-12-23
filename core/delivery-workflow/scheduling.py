@@ -17,12 +17,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from core.runner.quota import discover_default_pools_with_errors  # noqa: E402
+from core.runner import model_tiers as _model_tiers  # noqa: E402
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_PATH = Path(__file__).resolve().parent / "config" / "scheduling.default.json"
 KNOWN_KEYS = {"balancing", "pools", "task_types", "kind_task_type", "cross_host_review",
               "auto_continue", "stale_after_min", "preflight"}
-POOL_KEYS = {"host", "primary", "reserve_weekly", "group", "enabled", "model", "task_models", "probe", "probe_model"}
+POOL_KEYS = {"host", "primary", "reserve_weekly", "group", "enabled", "model", "task_models", "task_tiers", "probe", "probe_model"}
 BALANCING_KEYS = {"enabled"}
 AUTO_CONTINUE_KEYS = {"enabled", "jitter_min", "max_attempts"}
 PREFLIGHT_KEYS = {"enabled", "backoff_min", "owner_after_min"}
@@ -148,6 +149,24 @@ def validate_config(cfg: dict) -> list[str]:
                         errors.append(f"pool {name!r}: task_models.{tk} references unknown task type {tk!r}")
                     if not isinstance(mv, str):
                         errors.append(f"pool {name!r}: task_models.{tk} must be a string")
+        ttm = p.get("task_tiers")
+        if ttm is not None:
+            if not isinstance(ttm, dict):
+                errors.append(f"pool {name!r}: task_tiers must be an object")
+            else:
+                tts_raw = cfg.get("task_types")
+                for tk, spec in ttm.items():
+                    if not isinstance(tk, str) or not tk:
+                        errors.append(f"pool {name!r}: task_tiers keys must be non-empty strings")
+                    elif isinstance(tts_raw, dict) and tts_raw and tk not in tts_raw:
+                        errors.append(f"pool {name!r}: task_tiers.{tk} references unknown task type {tk!r}")
+                    if not isinstance(spec, str):
+                        errors.append(f"pool {name!r}: task_tiers.{tk} must be a string")
+                    elif spec.strip():
+                        try:
+                            _model_tiers.parse_tier_spec(spec)
+                        except _model_tiers.ModelTierError as exc:
+                            errors.append(f"pool {name!r}: task_tiers.{tk} invalid ({exc})")
         if not isinstance(p.get("probe", True), bool):
             errors.append(f"pool {name!r}: probe must be true or false")
         if not isinstance(p.get("probe_model", ""), str):
@@ -227,8 +246,13 @@ def task_type_for(kind: str | None = None, explicit: str | None = None,
     return None
 
 
-def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None) -> str:
-    """Configured model for `pool` and `task_type`: `task_models[task_type]` if set, else `model`."""
+def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None,
+                   *, state_root: Path | None = None, user_root: Path | None = None,
+                   adapters: Path | None = None) -> str:
+    """Configured model for `pool` and `task_type`.
+
+    Precedence: explicit `task_models[task_type]` > resolved `task_tiers[task_type]` > `model`.
+    """
     if not pool:
         return ""
     pcfg = (cfg.get("pools") or {}).get(pool)
@@ -239,6 +263,20 @@ def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None) ->
         picked = tm.get(task_type)
         if isinstance(picked, str) and picked:
             return picked
+    ttm = pcfg.get("task_tiers")
+    host = pcfg.get("host")
+    if task_type and isinstance(ttm, dict) and isinstance(host, str) and host:
+        spec = ttm.get(task_type)
+        if isinstance(spec, str) and spec.strip():
+            try:
+                return _model_tiers.resolve(
+                    host, spec,
+                    state_root=state_root,
+                    user_root=user_root,
+                    adapters_root=adapters,
+                )["model"]
+            except _model_tiers.ModelTierError:
+                pass
     model = pcfg.get("model")
     return model if isinstance(model, str) else ""
 

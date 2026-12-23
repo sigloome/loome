@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "host": "codex",
+  "vendor_policy": "Under Codex, keep account-configured model by default; use refresh/pin to bind tiers to verified Codex models",
+  "default_tier": "m:medium",
+  "tiers": {
+    "s": {
+      "model": "gpt-6.1-sol",
+      "default_effort": "low"
+    },
+    "m": {
+      "model": "gpt-6.1-sol",
+      "default_effort": "medium"
+    },
+    "l": {
+      "model": "gpt-6.1-sol",
+      "default_effort": "high"
+    }
+  },
+  "task_tiers": {
+    "research": "s:low",
+    "chore": "m:medium",
+    "implement": "m:medium",
+    "repro": "m:medium",
+    "review": "l:high"
+  },
+  "hint": "Under Codex: s/m/l default to gpt-6.1-sol (set effort via host config; override via model-tiers refresh/pin)."
+}
