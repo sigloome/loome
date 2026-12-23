@@ -1,9 +1,10 @@
-"""Tests for PR 2: persistent goal-style stop control, checkpoints, dirty-git/unbound checks,
+"""Tests for persistent goal-style stop control, checkpoints, dirty-git/unbound checks,
 LOOME_HOST, SessionStart/UserPromptSubmit recovery, and Antigravity hook_bridge multi-continue.
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -179,6 +180,20 @@ class WorktreeInspectTests(PersistentStopsCase):
         sym_state = worktree_state.inspect_worktree_state(sym_wt)
         self.assertEqual(sym_state["error"], "git_symlink")
 
+    def test_inspect_worktree_state_propagates_hash_object_failure(self):
+        (self.work / "app.py").write_text("dirty = 1\n", encoding="utf-8")
+        real_run = worktree_state._run_git_bytes
+
+        def fake_run(wt, neutral, git_env, *args, **kw):
+            if args and args[0] == "hash-object":
+                return subprocess.CompletedProcess(args=["git"], returncode=128, stdout=b"", stderr=b"boom")
+            return real_run(wt, neutral, git_env, *args, **kw)
+
+        with mock.patch.object(worktree_state, "_run_git_bytes", side_effect=fake_run):
+            res = worktree_state.inspect_worktree_state(self.work)
+        self.assertEqual(res["error"], "status_failed")
+        self.assertIsNone(res["diff_stat_sha"])
+
 
 class CheckpointStoreAndCLITests(PersistentStopsCase):
     def test_checkpoint_cli_perms_g1_redaction_and_freshness(self):
@@ -277,6 +292,48 @@ class CheckpointStoreAndCLITests(PersistentStopsCase):
         self.assertEqual(cp["handles"][0]["handle"], "run-abc123")
         self.assertEqual(cp["handles"][1]["retry_condition"], "after review")
 
+        # Reject handoff flags on non-handoff stages (usage error).
+        err = self.cli("progress", ref, "--session", "owner", "--stage", "working",
+                       "--evidence", "bad", "--handle", "run-xyz", ok=False)
+        self.assertEqual(err["code"], "usage")
+
+        # Completing via --stage done auto-resolves open checkpoint.
+        self.cli("progress", ref, "--session", "owner", "--stage", "working", "--evidence", "resumed")
+        self.cli("progress", ref, "--session", "owner", "--stage", "passed", "--evidence", "green", "--met", "AC1")
+        self.cli("progress", ref, "--session", "owner", "--stage", "done", "--evidence", "done", "--met", "AC1")
+        self.assertEqual(stops.read_checkpoint(self.sr, ref)["state"], "resolved")
+
+    def test_checkpoint_handles_redaction_clear_empty_and_symlinked_sr_parent(self):
+        # Unresolved symlinked state-root parent succeeds (boundary stops at sr, not /tmp or parent).
+        real_parent = self.tmp / "real-sr-parent"
+        real_parent.mkdir()
+        sym_parent = self.tmp / "sym-sr-parent"
+        os.symlink(real_parent, sym_parent)
+        sr_under_sym = sym_parent / "state"
+        cp_sym = stops.write_checkpoint(sr_under_sym, "IT-SYM-OK", summary="ok")
+        self.assertEqual(cp_sym["ref"], "IT-SYM-OK")
+        self.assertEqual(stops.read_checkpoint(sr_under_sym, "IT-SYM-OK")["ref"], "IT-SYM-OK")
+
+        # G1 redaction applies inside handles; remaining=[] clears while remaining=None preserves.
+        tok = "ghp_" + "B" * 36
+        stops.write_checkpoint(
+            self.sr, "IT-G1H",
+            summary="handoff",
+            remaining=["step 1", "step 2"],
+            handles=[{"stage": "delegated", "handle": f"tok={tok}", "retry_condition": f"see {self.home}/f",
+                      "at": "2026-12-23T00:00:00Z"}],
+        )
+        cp1 = stops.read_checkpoint(self.sr, "IT-G1H")
+        raw = json.dumps(cp1["handles"])
+        self.assertNotIn(tok, raw)
+        self.assertNotIn(str(self.home), raw)
+        self.assertEqual(len(cp1["remaining"]), 2)
+
+        stops.write_checkpoint(self.sr, "IT-G1H", summary="keep rem")
+        self.assertEqual(len(stops.read_checkpoint(self.sr, "IT-G1H")["remaining"]), 2)
+        stops.write_checkpoint(self.sr, "IT-G1H", summary="clear rem", remaining=[])
+        self.assertEqual(stops.read_checkpoint(self.sr, "IT-G1H")["remaining"], [])
+
 
 class PersistentLoopAndGatesTests(PersistentStopsCase):
     def test_progressing_turn_continues_to_max_reminders_then_stalls(self):
@@ -371,12 +428,16 @@ class PersistentLoopAndGatesTests(PersistentStopsCase):
         self.assertIsNone(self.judge("stop", self.stop_payload("s1")))
 
     def test_done_with_dirty_git_blocked_unless_checkpointed(self):
-        # Even with persistent.enabled=False (default), DONE dirty-git check and CHECKPOINTED work out of the box.
+        # Default (persistent.enabled=False): DONE passes even with dirty files (backwards-compatible).
         stops.set_mode(self.sr, "idle", "enforce")
         ref = self.bind_ready("IT-DIRTY", "s1")
         stops.mark_criteria(self.sr, ref, met=["AC1", "AC2"])
-
         (self.work / "app.py").write_text("x = 42\n", encoding="utf-8")
+        self.assertIsNone(self.judge("stop", self.stop_payload("s1")))
+        self.assertEqual(stops.read_records(self.sr)[-1]["class"], "done")
+
+        # With persistent.enabled=True: DONE with dirty git is downgraded to dirty_worktree.
+        self.enable_persistent()
         out = self.judge("stop", self.stop_payload("s1"))
         self.assertEqual(out["decision"], "block")
         self.assertIn("dirty_worktree", out["reason"])
@@ -401,6 +462,27 @@ class PersistentLoopAndGatesTests(PersistentStopsCase):
         self.assertEqual(out2["decision"], "block")
         self.assertIn("dirty_worktree", out2["reason"])
 
+        # Cross-turn guard: Turn 1's checkpoint must NOT authorize Turn 2 to stop early!
+        stops.mark_criteria(self.sr, ref, unmet=["AC2"])
+        stops.end_turn(self.sr, "s1")
+        self.judge("prompt", {"session_id": "s1", "cwd": str(self.work), "hook_event_name": "UserPromptSubmit",
+                              "prompt": "Turn 1", "turn_id": "turn-1"})
+        turns = stops._turns(self.sr)
+        turns["s1"].pop("awaiting_work", None)
+        stops._write_private(stops._work_dir(self.sr) / stops.TURNS_FILE, json.dumps(turns), stop_at=self.sr)
+        self.cli("checkpoint", "--work-item", ref, "--session", "s1", "--summary", "Turn 1 cp", "--cwd", str(self.work))
+        self.assertIsNone(self.judge("stop", self.stop_payload("s1", turn_id="turn-1")))
+        self.assertEqual(stops.read_records(self.sr)[-1]["class"], "checkpointed")
+
+        # Turn 2 begins with unchanged git state -> Turn 1 checkpoint is NOT fresh for Turn 2.
+        self.judge("prompt", {"session_id": "s1", "cwd": str(self.work), "hook_event_name": "UserPromptSubmit",
+                              "prompt": "Turn 2", "turn_id": "turn-2"})
+        turns = stops._turns(self.sr)
+        turns["s1"].pop("awaiting_work", None)
+        stops._write_private(stops._work_dir(self.sr) / stops.TURNS_FILE, json.dumps(turns), stop_at=self.sr)
+        out3 = self.judge("stop", self.stop_payload("s1", turn_id="turn-2"))
+        self.assertEqual(out3["decision"], "block")
+
     def test_unbound_edits_blocked_while_readonly_qa_passes(self):
         self.enable_persistent()
 
@@ -417,17 +499,78 @@ class PersistentLoopAndGatesTests(PersistentStopsCase):
         self.assertIsNone(self.judge("stop", self.stop_payload("s-wt-qa", cwd=wt, turn_id="t-qa")))
         self.assertEqual(stops.read_records(self.sr)[-1]["class"], "uncertain:unbound")
 
-        # Unbound turn with PostToolUse edit hook is blocked until bound or checkpointed.
-        self.judge("edit", {"session_id": "s-edit", "cwd": str(self.work),
+        # End-to-end prompt -> edit -> stop MUST block (not suppressed by awaiting_work).
+        self.judge("prompt", {"session_id": "s-p-edit", "cwd": str(self.work), "hook_event_name": "UserPromptSubmit",
+                              "prompt": "Fix app.py", "turn_id": "t-p-edit"})
+        self.judge("edit", {"session_id": "s-p-edit", "cwd": str(self.work),
                             "tool_input": {"file_path": str(self.work / "app.py")}})
-        out = self.judge("stop", self.stop_payload("s-edit"))
-        self.assertEqual(out["decision"], "block")
-        self.assertIn("unbound_edits", out["reason"])
+        out_pe = self.judge("stop", self.stop_payload("s-p-edit", turn_id="t-p-edit"))
+        self.assertEqual(out_pe["decision"], "block")
+        self.assertIn("unbound_edits", out_pe["reason"])
+
+        # End-to-end linked-worktree prompt -> git edit -> stop MUST also block.
+        wt2 = self.tmp / "wt-unbound-git"
+        _git(self.work, "worktree", "add", "-q", "-b", "feat/unbound-git", str(wt2))
+        self.judge("prompt", {"session_id": "s-wt-edit", "cwd": str(wt2), "hook_event_name": "UserPromptSubmit",
+                              "prompt": "Edit via shell", "turn_id": "t-wt-edit"})
+        (wt2 / "app.py").write_text("edited_in_shell = 1\n", encoding="utf-8")
+        out_we = self.judge("stop", self.stop_payload("s-wt-edit", cwd=wt2, turn_id="t-wt-edit"))
+        self.assertEqual(out_we["decision"], "block")
+        self.assertIn("unbound_edits", out_we["reason"])
 
         # Saving a session-<id> checkpoint authorizes stopping.
-        self.cli("checkpoint", "--session", "s-edit", "--summary", "Saved unbound edits", "--cwd", str(self.work))
-        self.assertIsNone(self.judge("stop", self.stop_payload("s-edit")))
+        self.cli("checkpoint", "--session", "s-p-edit", "--summary", "Saved unbound edits", "--cwd", str(self.work))
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-p-edit", turn_id="t-p-edit")))
         self.assertEqual(stops.read_records(self.sr)[-1]["class"], "checkpointed")
+
+    def test_stall_escalation_observe_replay_stale_turn_and_concurrency(self):
+        # 1. observe mode: even with persistent.enabled=True and host_limit_hit, NEVER writes stall or wake.
+        self.enable_persistent(max_reminders=2)
+        stops.set_mode(self.sr, "idle", "observe")
+        ref_obs = self.bind_ready("IT-OBS", "s-obs")
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-obs", host_limit_hit=True)))
+        self.assertIsNone(stops.read_checkpoint(self.sr, ref_obs))
+        self.assertFalse(stops.stall_path(self.sr, ref_obs).exists())
+        self.assertEqual(wake.pending_wake_names(self.sr), [])
+
+        # 2. Stale turn_id or terminal_gate never triggers stall escalation.
+        self.enable_persistent(max_reminders=2)
+        ref_stale = self.bind_ready("IT-STALE", "s-stale")
+        self.judge("prompt", {"session_id": "s-stale", "cwd": str(self.work), "hook_event_name": "UserPromptSubmit",
+                              "prompt": "t2", "turn_id": "t2"})
+        turns = stops._turns(self.sr)
+        turns["s-stale"].pop("awaiting_work", None)
+        stops._write_private(stops._work_dir(self.sr) / stops.TURNS_FILE, json.dumps(turns), stop_at=self.sr)
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-stale", turn_id="t1-old", host_limit_hit=True)))
+        self.assertIsNone(stops.read_checkpoint(self.sr, ref_stale))
+
+        # 3. Exhaustion + replayed Stop is 100% idempotent (single stall, single wake, single escalated record).
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-stale", turn_id="t2", host_limit_hit=True)))
+        cp1 = stops.read_checkpoint(self.sr, ref_stale)
+        recs_before = len(stops.read_records(self.sr))
+        self.assertIsNone(self.judge("stop", self.stop_payload("s-stale", turn_id="t2", host_limit_hit=True)))
+        cp2 = stops.read_checkpoint(self.sr, ref_stale)
+        self.assertEqual(cp1["failure_trace"], cp2["failure_trace"])
+        self.assertEqual(len(stops.read_records(self.sr)), recs_before)
+
+        # 4. Concurrent Stop hooks at reminder_count == max_reminders - 1: one bounces, one escalates, never > max.
+        self.enable_persistent(max_reminders=2, no_progress_limit=2)
+        ref_conc = self.bind_ready("IT-CONC", "s-conc")
+        (self.work / "app.py").write_text("conc = 0\n", encoding="utf-8")
+        self.assertEqual(self.judge("stop", self.stop_payload("s-conc"))["decision"], "block")
+        (self.work / "app.py").write_text("conc = 1\n", encoding="utf-8")
+
+        def hit_stop(_):
+            return self.judge("stop", self.stop_payload("s-conc"))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(hit_stop, [0, 1]))
+        blocks = [r for r in results if r is not None]
+        passes = [r for r in results if r is None]
+        self.assertEqual(len(blocks), 1, results)
+        self.assertEqual(len(passes), 1, results)
+        self.assertEqual(stops.load_issues(self.sr)[ref_conc]["total_reminders"], 2)
+        self.assertEqual(stops.read_checkpoint(self.sr, ref_conc)["stall_reason"], "reminder_cap")
 
 
 class RecoveryBannerAndBridgeTests(PersistentStopsCase):
@@ -462,6 +605,40 @@ class RecoveryBannerAndBridgeTests(PersistentStopsCase):
                                    "hook_event_name": "UserPromptSubmit", "prompt": "next", "turn_id": "t2"})
         first_line = p2["hookSpecificOutput"]["additionalContext"].splitlines()[0]
         self.assertIn("loome checkpoint (replanning)", first_line)
+
+    def test_cwd_only_recovery_with_home_redaction_subdir_and_sibling_isolation(self):
+        # Repo inside self.home -> write_checkpoint stores redacted ~/... in git.worktree.
+        home_repo = _init_repo(self.home / "proj-repo")
+        wt_a = _init_repo(self.home / "wt-a")
+        # Create real linked worktrees from home_repo so repo == home_repo for both wt_1 and wt_2.
+        wt_1 = self.home / "wt-1"
+        wt_2 = self.home / "wt-2"
+        _git(home_repo, "worktree", "add", "-q", "-b", "feat/a", str(wt_1))
+        _git(home_repo, "worktree", "add", "-q", "-b", "feat/b", str(wt_2))
+        sub_1 = wt_1 / "nested" / "pkg"
+        sub_1.mkdir(parents=True)
+        shutil.rmtree(wt_a)
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(Path, "home", return_value=self.home):
+            cp = stops.write_checkpoint(
+                self.sr, "IT-HOME-WT1", session="s-old-wt1", state="stalled", incomplete=True,
+                summary="Stalled in wt-1", cwd=wt_1,
+            )
+            self.assertTrue(cp["git"]["worktree"].startswith("~/"))
+
+            # Fresh session in wt_1's subdirectory recovers IT-HOME-WT1 by cwd.
+            res_sub = self.judge("bind", {"session_id": "s-fresh-1", "cwd": str(sub_1),
+                                          "hook_event_name": "SessionStart", "source": "startup"})
+            self.assertIn("IT-HOME-WT1", res_sub["hookSpecificOutput"]["additionalContext"])
+
+            # Fresh session in sibling worktree wt_2 (or main home_repo) must NOT hijack IT-HOME-WT1.
+            res_sib = self.judge("bind", {"session_id": "s-fresh-2", "cwd": str(wt_2),
+                                          "hook_event_name": "SessionStart", "source": "startup"})
+            self.assertNotIn("IT-HOME-WT1", res_sib["hookSpecificOutput"]["additionalContext"])
+            res_main = self.judge("bind", {"session_id": "s-fresh-3", "cwd": str(home_repo),
+                                           "hook_event_name": "SessionStart", "source": "startup"})
+            self.assertNotIn("IT-HOME-WT1", res_main["hookSpecificOutput"]["additionalContext"])
 
     def test_antigravity_hook_bridge_multi_continue_and_host_limit_hit(self):
         bridge = _load_bridge()

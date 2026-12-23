@@ -297,7 +297,7 @@ def _edited_path(payload: dict) -> str:
     ti = payload.get("tool_input")
     if not isinstance(ti, dict):
         return ""
-    for key in ("file_path", "notebook_path", "path", "TargetFile", "AbsolutePath", "Path"):
+    for key in ("file_path", "notebook_path", "path"):
         val = ti.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
@@ -327,10 +327,12 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
                 return None
         stops = _stops()
         sr = Path(state_root) if state_root is not None else _state_root()
+        if not stops.load_persistent_config(sr).get("enabled"):
+            return None
         session = _str(payload, "session_id", "sessionId") or "unknown"
         path = _edited_path(payload)
         if path and stops.safe_session(session):
-            stops.record_turn_edit(sr, session, path, cwd=cwd)
+            stops.record_turn_edit(sr, session, path)
         return None
     if mode in ("bind", "prompt"):  # session start or a prompt: bind the session to its issue, judge nothing
         if state_root is None:
@@ -417,6 +419,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         verdict["rule"] = "handed_off"
 
     pcfg = stops.load_persistent_config(sr)
+    cur_turn = stops.turn_state(sr, session) if (is_stop and stops.safe_session(session)) else None
     git_state = None
     git_inspected = False
 
@@ -428,24 +431,25 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         return git_state
 
     if is_stop:
-        if cls == "done" and issue is not None:
+        if cls == "done" and issue is not None and pcfg.get("enabled"):
             gs = get_git(cwd)
             if gs and gs.get("dirty_files"):
                 cp = stops.lookup_checkpoint_for_issue(sr, issue)
-                if not stops.checkpoint_is_fresh(cp, gs):
+                if not stops.checkpoint_is_fresh(cp, gs, turn=cur_turn):
                     cls = "avoidable:idle"
                     verdict["rule"] = "dirty_worktree"
         elif cls == "avoidable:idle" and issue is not None:
             cp = stops.lookup_checkpoint_for_issue(sr, issue)
             if cp and cp.get("state") == "active" and cp.get("incomplete") is False:
                 gs = get_git(cwd)
-                if stops.checkpoint_is_fresh(cp, gs):
+                if stops.checkpoint_is_fresh(cp, gs, turn=cur_turn):
                     cls = "checkpointed"
                     verdict["rule"] = "checkpoint_fresh"
         elif cls == "uncertain:unbound" and verdict["rule"] == "no_binding" and pcfg.get("enabled"):
             if stops.safe_session(session) and stops.turn_has_edits(sr, session, cwd, git_state_fn=get_git):
                 cp = stops.read_checkpoint(sr, f"session-{session}", fail_open=True)
-                if cp and cp.get("state") == "active" and cp.get("incomplete") is False and stops.checkpoint_is_fresh(cp, get_git(cwd)):
+                if (cp and cp.get("state") == "active" and cp.get("incomplete") is False
+                        and stops.checkpoint_is_fresh(cp, get_git(cwd), turn=cur_turn)):
                     cls = "checkpointed"
                     verdict["rule"] = "checkpoint_fresh"
                 else:
@@ -479,7 +483,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         _turn_id(stops, payload), persistent_cfg=pcfg, decision_detail=d,
         issue_ref=issue["ref"] if issue else None)
 
-    if d.get("exhausted"):
+    if d.get("escalate_now"):
         stall_ref = issue["ref"] if issue is not None else f"session-{session}"
         stops.write_stall_escalation(
             sr,

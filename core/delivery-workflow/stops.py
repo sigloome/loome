@@ -596,7 +596,9 @@ def session_work(sr, db, project, args):
             if item["data"].get("parent"):
                 _work_item(db, item["data"]["parent"], project, parent=True)
             result = store.progress(issues, label(item), item["id"], session, args)
-            if (not args.dry_run and args.stage in store.HANDOFF_STAGES
+            if not args.dry_run and args.stage == "done":
+                store.resolve_checkpoint(sr, result["ref"], note="completed via stops progress --stage done", _locked=True)
+            elif (not args.dry_run and args.stage in store.HANDOFF_STAGES
                     and any(getattr(args, k, None) for k in ("handle", "retry_condition", "queued_ref"))):
                 existing_cp = store.read_checkpoint(sr, result["ref"], fail_open=True) or {}
                 handles = list(existing_cp.get("handles") or [])

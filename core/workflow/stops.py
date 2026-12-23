@@ -25,6 +25,7 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
@@ -153,33 +154,33 @@ def config_path(sr: Path | str) -> Path:
 
 
 def _reject_symlink_chain(path: Path, stop_at: Path | None = None) -> None:
-    """Refuse symlinks on `path` and every directory component below `stop_at` (or up to root)."""
-    cur = path
-    stop = stop_at.resolve() if stop_at is not None else None
-    while True:
+    """Refuse symlinks on `path` and every loome-owned component strictly under `stop_at`."""
+    if stop_at is None:
+        if path.is_symlink():
+            raise StopsError(f"unexpected link in stop state {path}; check the file before writing")
+        return
+    if stop_at.is_symlink():
+        raise StopsError(f"unexpected link in stop state {stop_at}; check the file before writing")
+    try:
+        rel = path.relative_to(stop_at)
+    except ValueError:
+        if path.is_symlink():
+            raise StopsError(f"unexpected link in stop state {path}; check the file before writing")
+        return
+    cur = stop_at
+    for part in rel.parts:
+        cur = cur / part
         if cur.is_symlink():
             raise StopsError(f"unexpected link in stop state {cur}; check the file before writing")
-        if stop is not None and cur == stop_at:
-            break
-        if stop is not None:
-            try:
-                if cur.resolve() == stop:
-                    break
-            except OSError:
-                pass
-        parent = cur.parent
-        if parent == cur:
-            break
-        cur = parent
 
 
 def _ensure_safe_dir(path: Path, stop_at: Path | None = None) -> Path:
-    """Create `path` with mode 0700 while refusing symlinks along its components."""
+    """Create `path` with mode 0700 while refusing symlinks within `stop_at`."""
     _reject_symlink_chain(path, stop_at=stop_at)
-    base = stop_at if stop_at is not None else path.anchor and Path(path.anchor)
     if stop_at is not None:
         try:
             rel = path.relative_to(stop_at)
+            stop_at.mkdir(parents=True, exist_ok=True)
             cur = stop_at
             for part in rel.parts:
                 cur = cur / part
@@ -201,13 +202,12 @@ def _ensure_safe_dir(path: Path, stop_at: Path | None = None) -> Path:
     return path
 
 
-def _private_dir(path: Path) -> Path:
-    return _ensure_safe_dir(path)
+def _private_dir(path: Path, stop_at: Path | None = None) -> Path:
+    return _ensure_safe_dir(path, stop_at=stop_at)
 
 
 def _write_private(path: Path, text: str, private_parent: bool = True, stop_at: Path | None = None) -> None:
-    if path.is_symlink():
-        raise StopsError(f"unexpected link in stop state {path}; check the file before writing")
+    _reject_symlink_chain(path, stop_at=stop_at)
     if private_parent:
         _ensure_safe_dir(path.parent, stop_at=stop_at)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
@@ -257,7 +257,7 @@ def _read_json(path: Path, default: Any) -> Any:
 
 class _Lock:
     def __init__(self, sr: Path | str):
-        self.path = _private_dir(_work_dir(sr)) / ".lock"
+        self.path = _private_dir(_work_dir(sr), stop_at=Path(sr)) / ".lock"
 
     def __enter__(self):
         self.fd = os.open(str(self.path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -514,6 +514,11 @@ def progress(issues, ref, record_id, session, args):
         raise StopsError("provide a short proof (1-500 characters) and a case ID (1-96 letters, digits, _ . -)", "usage")
     if (stage == "blocked") != bool(args.gate):
         raise StopsError("use --gate exactly when --stage blocked", "usage")
+    handle = getattr(args, "handle", None)
+    retry_condition = getattr(args, "retry_condition", None)
+    queued_ref = getattr(args, "queued_ref", None)
+    if stage not in HANDOFF_STAGES and any(v is not None for v in (handle, retry_condition, queued_ref)):
+        raise StopsError("--handle, --retry-condition, and --queued-ref require --stage delegated or pending_dispatch", "usage")
     issue = _issue(issues, ref)
     work = issue.get("work")
     if not work or work["id"] != record_id or issue["paused"]:
@@ -1380,14 +1385,15 @@ def stall_path(sr: Path | str, ref: str) -> Path:
 
 def _rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> None:
     """Rename checkpoint and stall files cleanly when an issue ref is renumbered via `move_work`."""
+    sr_path = Path(sr)
     old_cp = checkpoint_path(sr, previous)
     new_cp = checkpoint_path(sr, ref)
     if old_cp != new_cp and old_cp.exists() and not old_cp.is_symlink():
-        cp = _read_private_json(old_cp, {}, stop_at=_work_dir(sr), fail_open=True)
+        cp = _read_private_json(old_cp, {}, stop_at=sr_path, fail_open=True)
         if isinstance(cp, dict) and cp:
             cp["ref"] = ref
             cp["updated_at"] = now_iso()
-            _write_private(new_cp, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=_work_dir(sr))
+            _write_private(new_cp, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=sr_path)
             try:
                 old_cp.unlink()
             except OSError:
@@ -1395,11 +1401,11 @@ def _rename_checkpoint_and_stall(sr: Path | str, previous: str, ref: str) -> Non
     old_st = stall_path(sr, previous)
     new_st = stall_path(sr, ref)
     if old_st != new_st and old_st.exists() and not old_st.is_symlink():
-        st = _read_private_json(old_st, {}, stop_at=_work_dir(sr), fail_open=True)
+        st = _read_private_json(old_st, {}, stop_at=sr_path, fail_open=True)
         if isinstance(st, dict) and st:
             st["ref"] = ref
             st["updated_at"] = now_iso()
-            _write_private(new_st, json.dumps(st, ensure_ascii=False, indent=2) + "\n", stop_at=_work_dir(sr))
+            _write_private(new_st, json.dumps(st, ensure_ascii=False, indent=2) + "\n", stop_at=sr_path)
             try:
                 old_st.unlink()
             except OSError:
@@ -1491,11 +1497,26 @@ def _sanitize_git_snapshot(git_state: dict | None) -> dict | None:
     return out
 
 
+def _redact_handles(handles: Any) -> list[dict]:
+    out = []
+    for h in handles or ():
+        if not isinstance(h, dict):
+            continue
+        item = {}
+        for k, v in h.items():
+            if isinstance(v, str) and k not in ("stage", "at"):
+                item[k] = _redact_text(v, limit=400)
+            else:
+                item[k] = v
+        out.append(item)
+    return out
+
+
 def read_checkpoint(sr: Path | str, ref: str, *, fail_open: bool = False) -> dict | None:
     if not isinstance(ref, str) or not ref.strip():
         return None
     path = checkpoint_path(sr, ref.strip())
-    data = _read_private_json(path, {}, stop_at=_work_dir(sr), fail_open=fail_open)
+    data = _read_private_json(path, {}, stop_at=Path(sr), fail_open=fail_open)
     if not isinstance(data, dict) or not data:
         return None
     return data
@@ -1506,13 +1527,13 @@ def list_checkpoints(sr: Path | str, *, states: tuple[str, ...] | set[str] | Non
     cdir = checkpoints_dir(sr)
     if not cdir.exists():
         return []
-    _reject_symlink_chain(cdir, stop_at=_work_dir(sr))
+    _reject_symlink_chain(cdir, stop_at=Path(sr))
     allowed = set(states) if states is not None else (set(CHECKPOINT_STATES) if include_resolved else set(OPEN_CHECKPOINT_STATES))
     rows: list[dict] = []
     for p in sorted(cdir.iterdir()):
         if p.name.startswith(".") or p.suffix != ".json" or p.is_symlink() or not p.is_file():
             continue
-        cp = _read_private_json(p, {}, stop_at=_work_dir(sr), fail_open=True)
+        cp = _read_private_json(p, {}, stop_at=Path(sr), fail_open=True)
         if not isinstance(cp, dict) or not cp:
             continue
         if cp.get("state") in allowed or (not include_resolved and cp.get("incomplete") is True and cp.get("state") != "resolved"):
@@ -1530,9 +1551,9 @@ def write_checkpoint(
     incomplete: bool = False,
     needs_replan: bool = False,
     summary: str = "",
-    done_so_far: Any = (),
-    remaining: Any = (),
-    follow_ups: Any = (),
+    done_so_far: Any = None,
+    remaining: Any = None,
+    follow_ups: Any = None,
     git: dict | None = None,
     handles: list[dict] | None = None,
     failure_trace: list[str] | None = None,
@@ -1544,6 +1565,7 @@ def write_checkpoint(
     replan_count: int | None = None,
     max_replans: int | None = None,
     progress_fingerprint: str | None = None,
+    turn_id: str | None = None,
     cwd: str | Path | None = None,
     _locked: bool = False,
 ) -> dict:
@@ -1553,10 +1575,11 @@ def write_checkpoint(
     if state not in CHECKPOINT_STATES:
         raise StopsError(f"invalid checkpoint state {state!r}", "usage")
     ref = ref.strip()
+    sr_path = Path(sr)
 
     def _do() -> dict:
         path = checkpoint_path(sr, ref)
-        existing = _read_private_json(path, {}, stop_at=_work_dir(sr), fail_open=False)
+        existing = _read_private_json(path, {}, stop_at=sr_path, fail_open=False)
         existing = existing if isinstance(existing, dict) else {}
         git_snap = git
         if git_snap is None and cwd is not None:
@@ -1567,6 +1590,11 @@ def write_checkpoint(
         else:
             sanitized_git = _sanitize_git_snapshot(git_snap)
         now = now_iso()
+        now_ns = time.time_ns()
+        eff_session = session if session is not None else existing.get("session")
+        eff_turn_id = turn_id
+        if eff_turn_id is None and eff_session:
+            eff_turn_id = (_turns(sr).get(eff_session) or {}).get("turn_id")
         pcfg = load_persistent_config(sr)
         eff_max_replans = max_replans if max_replans is not None else existing.get("max_replans", pcfg["max_replans"])
         eff_replan_count = replan_count if replan_count is not None else int(existing.get("replan_count") or 0)
@@ -1574,10 +1602,22 @@ def write_checkpoint(
         eff_streak = no_progress_streak if no_progress_streak is not None else int(existing.get("no_progress_streak") or 0)
         eff_trace = failure_trace if failure_trace is not None else existing.get("failure_trace") or []
         eff_handles = handles if handles is not None else existing.get("handles") or []
+        eff_done = (
+            [_redact_text(x, limit=400) for x in done_so_far if str(x).strip()]
+            if done_so_far is not None else existing.get("done_so_far") or []
+        )
+        eff_remaining = (
+            _normalize_remaining(remaining)
+            if remaining is not None else existing.get("remaining") or []
+        )
+        eff_follow_ups = (
+            _normalize_follow_ups(follow_ups)
+            if follow_ups is not None else existing.get("follow_ups") or []
+        )
         cp = {
             "schema": 1,
             "ref": ref,
-            "session": session if session is not None else existing.get("session"),
+            "session": eff_session,
             "state": state,
             "incomplete": bool(incomplete),
             "needs_replan": bool(needs_replan),
@@ -1590,11 +1630,11 @@ def write_checkpoint(
                 progress_fingerprint if progress_fingerprint is not None else existing.get("progress_fingerprint")
             ),
             "summary": _redact_text(summary or existing.get("summary") or "", limit=1000),
-            "done_so_far": [_redact_text(x, limit=400) for x in (done_so_far or existing.get("done_so_far") or []) if str(x).strip()],
-            "remaining": _normalize_remaining(remaining) if remaining else existing.get("remaining") or [],
-            "follow_ups": _normalize_follow_ups(follow_ups) if follow_ups else existing.get("follow_ups") or [],
+            "done_so_far": eff_done,
+            "remaining": eff_remaining,
+            "follow_ups": eff_follow_ups,
             "git": sanitized_git,
-            "handles": [dict(h) for h in eff_handles if isinstance(h, dict)],
+            "handles": _redact_handles(eff_handles),
             "failure_trace": [_redact_text(t, limit=300) for t in eff_trace[-20:] if str(t).strip()],
             "next_command_or_prompt": _redact_text(
                 next_command_or_prompt or existing.get("next_command_or_prompt") or "", limit=500
@@ -1602,9 +1642,12 @@ def write_checkpoint(
             "diagnosis": _redact_diagnosis(diagnosis) if diagnosis is not None else existing.get("diagnosis"),
             "created_at": existing.get("created_at") or now,
             "updated_at": now,
+            "updated_at_ns": now_ns,
         }
-        _ensure_safe_dir(checkpoints_dir(sr), stop_at=_work_dir(sr))
-        _write_private(path, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=_work_dir(sr))
+        if eff_turn_id:
+            cp["turn_id"] = eff_turn_id
+        _ensure_safe_dir(checkpoints_dir(sr), stop_at=sr_path)
+        _write_private(path, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=sr_path)
         return cp
 
     if _locked:
@@ -1613,14 +1656,16 @@ def write_checkpoint(
         return _do()
 
 
-def resolve_checkpoint(sr: Path | str, ref: str, *, note: str | None = None) -> dict | None:
+def resolve_checkpoint(sr: Path | str, ref: str, *, note: str | None = None, _locked: bool = False) -> dict | None:
     """Mark a checkpoint as `resolved` and remove any matching stall queue marker."""
     if not isinstance(ref, str) or not ref.strip():
         raise StopsError("a checkpoint ref is required", "usage")
     ref = ref.strip()
-    with _Lock(sr):
+    sr_path = Path(sr)
+
+    def _do() -> dict | None:
         path = checkpoint_path(sr, ref)
-        cp = _read_private_json(path, {}, stop_at=_work_dir(sr), fail_open=False)
+        cp = _read_private_json(path, {}, stop_at=sr_path, fail_open=False)
         if not isinstance(cp, dict) or not cp:
             return None
         cp["state"] = "resolved"
@@ -1629,7 +1674,8 @@ def resolve_checkpoint(sr: Path | str, ref: str, *, note: str | None = None) -> 
         if note:
             cp["resolution_note"] = _redact_text(note, limit=300)
         cp["updated_at"] = now_iso()
-        _write_private(path, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=_work_dir(sr))
+        cp["updated_at_ns"] = time.time_ns()
+        _write_private(path, json.dumps(cp, ensure_ascii=False, indent=2) + "\n", stop_at=sr_path)
         st = stall_path(sr, ref)
         if st.is_symlink():
             raise StopsError(f"unexpected link in stop state {st}; check the file before writing")
@@ -1639,13 +1685,27 @@ def resolve_checkpoint(sr: Path | str, ref: str, *, note: str | None = None) -> 
             pass
         return cp
 
+    if _locked:
+        return _do()
+    with _Lock(sr):
+        return _do()
 
-def checkpoint_is_fresh(cp: dict | None, git_state: dict | None) -> bool:
-    """True only when an active, complete checkpoint matches current git HEAD & dirty files."""
+
+def checkpoint_is_fresh(cp: dict | None, git_state: dict | None, *, turn: dict | None = None) -> bool:
+    """True only when an active, complete checkpoint matches current git HEAD, dirty files, and turn."""
     if not isinstance(cp, dict) or not cp:
         return False
     if cp.get("state") != "active" or cp.get("incomplete") is not False:
         return False
+    if isinstance(turn, dict):
+        if turn.get("turn_id") and cp.get("turn_id") and cp["turn_id"] != turn["turn_id"]:
+            return False
+        if turn.get("turn_started_ns"):
+            if int(cp.get("updated_at_ns") or 0) < int(turn["turn_started_ns"]):
+                return False
+        elif turn.get("turn_started_at"):
+            if str(cp.get("updated_at") or "") < str(turn["turn_started_at"]):
+                return False
     cp_git = cp.get("git")
     if git_state is None:
         return not (isinstance(cp_git, dict) and cp_git.get("head_sha"))
@@ -1675,6 +1735,15 @@ def lookup_checkpoint_for_issue(sr: Path | str, issue: dict | None) -> dict | No
     return None
 
 
+def _resolve_norm_path(value: Any) -> Path | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return Path(value).expanduser().resolve()
+    except OSError:
+        return None
+
+
 def find_open_checkpoint(sr: Path | str, *, ref: str | None = None, session: str | None = None,
                          cwd: str | None = None) -> dict | None:
     """Find an open checkpoint (`active`, `stalled`, `replanning`, `escalated_hitl`, or `incomplete`)."""
@@ -1687,17 +1756,20 @@ def find_open_checkpoint(sr: Path | str, *, ref: str | None = None, session: str
         cp = read_checkpoint(sr, cand, fail_open=True)
         if cp and (cp.get("state") in OPEN_CHECKPOINT_STATES or (cp.get("incomplete") is True and cp.get("state") != "resolved")):
             return cp
-    norm_cwd = None
-    if cwd:
-        try:
-            norm_cwd = str(Path(cwd).expanduser().resolve())
-        except OSError:
-            norm_cwd = str(cwd)
+    cwd_path = _resolve_norm_path(cwd)
+    cwd_place_root = _resolve_norm_path(git_place(cwd).get("root")) if cwd else None
     for cp in list_checkpoints(sr, states=OPEN_CHECKPOINT_STATES):
         if session and cp.get("session") == session:
             return cp
         g = cp.get("git") if isinstance(cp.get("git"), dict) else {}
-        if norm_cwd and any(g.get(k) == norm_cwd for k in ("worktree", "repo")):
+        wt_raw = g.get("worktree") or g.get("repo")
+        wt_path = _resolve_norm_path(wt_raw)
+        if wt_path is None:
+            continue
+        if cwd_place_root is not None:
+            if cwd_place_root == wt_path:
+                return cp
+        elif cwd_path is not None and (cwd_path == wt_path or cwd_path.is_relative_to(wt_path)):
             return cp
     return None
 
@@ -1768,6 +1840,7 @@ def write_stall_escalation(
 ) -> dict:
     """Persist emergency stall checkpoint, stall queue item, wake marker, and `escalated:stalled` record."""
     safe_ref = safe_checkpoint_ref(ref)
+    sr_path = Path(sr)
     with _Lock(sr):
         existing = read_checkpoint(sr, ref, fail_open=True) or {}
         trace = list(existing.get("failure_trace") or [])
@@ -1791,7 +1864,7 @@ def write_stall_escalation(
             progress_fingerprint=fingerprint,
             _locked=True,
         )
-        _ensure_safe_dir(stalls_dir(sr), stop_at=_work_dir(sr))
+        _ensure_safe_dir(stalls_dir(sr), stop_at=sr_path)
         stall_item = {
             "schema": 1,
             "ref": ref,
@@ -1805,7 +1878,7 @@ def write_stall_escalation(
             "updated_at": cp["updated_at"],
         }
         _write_private(stall_path(sr, ref), json.dumps(stall_item, ensure_ascii=False, indent=2) + "\n",
-                       stop_at=_work_dir(sr))
+                       stop_at=sr_path)
     try:
         from core.workflow import wake  # noqa: PLC0415
         wake.drop(sr, f"stall-{safe_ref}")
@@ -1845,6 +1918,11 @@ def _turns(sr: Path | str, now: dt.datetime | None = None) -> dict[str, dict]:
     return out
 
 
+def turn_state(sr: Path | str, session: str, now: dt.datetime | None = None) -> dict:
+    """Read-only copy of the current turn state for `session`."""
+    return dict(_turns(sr, now).get(session, {}))
+
+
 def bounced_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None) -> bool:
     return bool(_turns(sr, now).get(session, {}).get("bounce"))
 
@@ -1857,8 +1935,11 @@ def begin_prompt(sr, session, turn_id, *, start_git_state: dict | None = None):
         seen = prior.get("recent", [])
         if turn_id and turn_id in seen:
             return False
+        now = now_iso()
         entry: dict[str, Any] = {
-            "at": now_iso(),
+            "at": now,
+            "turn_started_at": now,
+            "turn_started_ns": time.time_ns(),
             "awaiting_work": True,
             "turn_id": turn_id,
             "recent": (seen + [turn_id])[-8:] if turn_id else [],
@@ -1880,7 +1961,7 @@ def begin_prompt(sr, session, turn_id, *, start_git_state: dict | None = None):
         inherited = {value for value in host_values("session_id_env") if safe_session(value) and value != session}
         if inherited:
             turns[session]["inherited"] = sorted(inherited)
-        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns), stop_at=Path(sr))
         return True
 
 
@@ -1897,10 +1978,10 @@ def mark_checkpoint_banner_shown(sr: Path | str, session: str) -> None:
         turn["checkpoint_banner_shown"] = True
         turn.setdefault("at", now_iso())
         turns[session] = turn
-        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns), stop_at=Path(sr))
 
 
-def record_turn_edit(sr: Path | str, session: str, path: str, *, cwd: str | None = None) -> None:
+def record_turn_edit(sr: Path | str, session: str, path: str) -> None:
     """Record a file edit path against `session` for the current turn (bounded to MAX_EDITED_FILES)."""
     if not safe_session(session) or not isinstance(path, str) or not path.strip():
         return
@@ -1914,7 +1995,7 @@ def record_turn_edit(sr: Path | str, session: str, path: str, *, cwd: str | None
         turn["edited_files"] = edited
         turn["at"] = now_iso()
         turns[session] = turn
-        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns))
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(turns), stop_at=Path(sr))
 
 
 def turn_has_edits(sr: Path | str, session: str, cwd: str | None = None, *,
@@ -1970,6 +2051,58 @@ def asked_this_turn(sr: Path | str, session: str, now: dt.datetime | None = None
     return _turns(sr, now).get(session, {}).get("asked")
 
 
+def _eval_persistent_turn(
+    turn: dict,
+    issue: dict | None,
+    *,
+    fingerprint: str | None,
+    host_limit_hit: bool,
+    pcfg: dict[str, Any],
+) -> dict[str, Any]:
+    """Pure evaluation of persistent turn counters and caps against current `turn` & `issue`."""
+    reminder_count = int(turn.get("reminder_count") or 0)
+    prev_streak = int(turn.get("no_progress_streak") or 0)
+    last_fp = turn.get("last_fingerprint")
+    checkpoint_requested = bool(turn.get("checkpoint_requested"))
+    if reminder_count == 0:
+        new_streak = 0
+    elif fingerprint is not None and last_fp is not None and fingerprint == last_fp:
+        new_streak = prev_streak + 1
+    else:
+        new_streak = 0
+    max_rem = int(pcfg["max_reminders"])
+    no_prog_lim = int(pcfg["no_progress_limit"])
+    issue_cap = int(pcfg["max_total_reminders_per_issue"])
+    issue_total = int((issue or {}).get("total_reminders") or 0)
+    if new_streak == 0 and reminder_count < max_rem - 1:
+        checkpoint_requested = False
+
+    stall_reason = None
+    if host_limit_hit:
+        stall_reason = "host_limit_hit"
+    elif reminder_count >= max_rem:
+        stall_reason = "reminder_cap"
+    elif issue is not None and issue_total >= issue_cap:
+        stall_reason = "issue_reminder_cap"
+    elif checkpoint_requested and new_streak >= no_prog_lim:
+        stall_reason = "no_progress_cap"
+
+    if stall_reason is not None:
+        return {
+            "exhausted": True,
+            "stall_reason": stall_reason,
+            "reminder_count": reminder_count,
+            "no_progress_streak": new_streak,
+        }
+    return {
+        "exhausted": False,
+        "reminder_num": reminder_count + 1,
+        "max_reminders": max_rem,
+        "no_progress_streak": new_streak,
+        "checkpoint_only": (new_streak >= no_prog_lim) or (reminder_count == max_rem - 1),
+    }
+
+
 def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
                      persistent_cfg: dict | None = None, decision_detail: dict | None = None,
                      issue_ref: str | None = None) -> bool:
@@ -1980,37 +2113,87 @@ def record_judgement(sr: Path | str, record: dict, turn_id: str | None, *,
     with _Lock(sr):
         data = _turns(sr)
         turn = data.get(session, {})
-        if turn.get("terminal_gate") or (turn_id and turn.get("turn_id") and turn["turn_id"] != turn_id):
+        if (turn.get("terminal_gate") or turn.get("stalled_escalated")
+                or (turn_id and turn.get("turn_id") and turn["turn_id"] != turn_id)):
+            if isinstance(decision_detail, dict):
+                decision_detail["exhausted"] = False
+                decision_detail["escalate_now"] = False
+                decision_detail["suppressed"] = True
             return False
-        if record["decision"] == "bounce":
-            if is_persistent_stop:
-                if turn.get("awaiting_work"):
-                    record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
-            elif turn.get("bounce") or turn.get("awaiting_work"):
+
+        detail = decision_detail if isinstance(decision_detail, dict) else {}
+        escalated_now = False
+        if is_persistent_stop:
+            enforced = detail.get("mode") == "enforce"
+            bound_eval = (
+                enforced
+                and detail.get("guard") not in ("unbound", "asked_this_turn")
+                and (record["class"].startswith("avoidable:")
+                     or (detail.get("host_limit_hit") and record["class"] == "uncertain:no_text" and detail.get("bound")))
+            )
+            if bound_eval and turn.get("awaiting_work") and record.get("rule") != "unbound_edits":
                 record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
+                detail.update(exhausted=False, escalate_now=False)
+            elif bound_eval:
+                issues = load_issues(sr) if issue_ref else {}
+                cur_issue = issues.get(issue_ref) if issue_ref else None
+                ev = _eval_persistent_turn(
+                    turn, cur_issue,
+                    fingerprint=detail.get("fingerprint"),
+                    host_limit_hit=bool(detail.get("host_limit_hit")),
+                    pcfg=pcfg,
+                )
+                if ev["exhausted"]:
+                    record.update(decision="pass", would="pass", guard=ev["stall_reason"])
+                    detail.update(
+                        exhausted=True,
+                        escalate_now=True,
+                        stall_reason=ev["stall_reason"],
+                        reminder_count=ev["reminder_count"],
+                        no_progress_streak=ev["no_progress_streak"],
+                    )
+                    escalated_now = True
+                elif record["class"].startswith("avoidable:"):
+                    record.update(decision="bounce", would="bounce", guard=None)
+                    detail.update(
+                        exhausted=False,
+                        escalate_now=False,
+                        reminder_num=ev["reminder_num"],
+                        max_reminders=ev["max_reminders"],
+                        no_progress_streak=ev["no_progress_streak"],
+                        checkpoint_only=ev["checkpoint_only"],
+                    )
+                    if issue_ref and issue_ref in issues:
+                        issues[issue_ref]["total_reminders"] = int(issues[issue_ref].get("total_reminders") or 0) + 1
+                        _save_issues(sr, issues)
+        elif record["decision"] == "bounce" and (turn.get("bounce") or turn.get("awaiting_work")):
+            record.update(decision="pass", would="pass", guard="one_bounce_per_turn")
+
         bounce = record["decision"] == "bounce"
         # Relayed questions and next-step boxes wait for a later turn. In-turn tools return an answer.
         terminal = record["channel"] == "stop" and record["class"].startswith("hitl:")
-        if terminal or bounce or record["channel"] not in ("stop", "ask"):
+        if terminal or escalated_now or bounce or record["channel"] not in ("stop", "ask"):
             now = now_iso()
-            key = "terminal_gate" if terminal else "asked"
-            if bounce:
-                fields: dict[str, Any] = {"bounce": now}
+            if escalated_now:
+                fields: dict[str, Any] = {
+                    "stalled_escalated": True,
+                    "terminal_gate": "escalated:stalled",
+                }
+            elif bounce:
+                fields = {"bounce": now}
                 if is_persistent_stop and isinstance(decision_detail, dict):
-                    fields["reminder_count"] = int(decision_detail.get("reminder_num") or (int(turn.get("reminder_count") or 0) + 1))
-                    fields["no_progress_streak"] = int(decision_detail.get("no_progress_streak") or 0)
-                    if decision_detail.get("fingerprint") is not None:
-                        fields["last_fingerprint"] = decision_detail["fingerprint"]
-                    fields["checkpoint_requested"] = bool(decision_detail.get("checkpoint_only"))
-                    if issue_ref:
-                        issues = load_issues(sr)
-                        if issue_ref in issues:
-                            issues[issue_ref]["total_reminders"] = int(issues[issue_ref].get("total_reminders") or 0) + 1
-                            _save_issues(sr, issues)
+                    fields["reminder_count"] = int(
+                        detail.get("reminder_num") or (int(turn.get("reminder_count") or 0) + 1)
+                    )
+                    fields["no_progress_streak"] = int(detail.get("no_progress_streak") or 0)
+                    if detail.get("fingerprint") is not None:
+                        fields["last_fingerprint"] = detail["fingerprint"]
+                    fields["checkpoint_requested"] = bool(detail.get("checkpoint_only"))
             else:
+                key = "terminal_gate" if terminal else "asked"
                 fields = {key: record["class"]}
             data[session] = {**turn, **fields, "at": now}
-            _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data))
+            _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data), stop_at=Path(sr))
         append_record(sr, record)
         return bounce
 
@@ -2022,7 +2205,7 @@ def end_turn(sr: Path | str, session: str) -> None:
     with _Lock(sr):
         data = _turns(sr)
         data.pop(session, None)
-        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data))
+        _write_private(_work_dir(sr) / TURNS_FILE, json.dumps(data), stop_at=Path(sr))
 
 
 def decide(sr: Path | str, cls: str, *, session: str, bound: bool, stop_hook_active: bool = False,
@@ -2035,24 +2218,36 @@ def decide(sr: Path | str, cls: str, *, session: str, bound: bool, stop_hook_act
     When `persistent.enabled` is False (default), enforces at most one bounce per turn.
     When `persistent.enabled` is True, allows multi-reminder continuations up to `max_reminders`
     (fast-forwarding at `no_progress_limit` to `checkpoint_only`) and signals exhaustion on cap
-    or `host_limit_hit`.
+    or `host_limit_hit` (only in `enforce` mode).
     """
     pcfg = persistent_cfg if persistent_cfg is not None else load_persistent_config(sr)
-    out: dict[str, Any] = {"would": "pass", "decision": "pass", "mode": None, "guard": None}
+    resolved_modes = modes or load_modes(sr)
+    out: dict[str, Any] = {
+        "would": "pass",
+        "decision": "pass",
+        "mode": None,
+        "guard": None,
+        "bound": bound,
+        "host_limit_hit": host_limit_hit,
+        "fingerprint": fingerprint,
+        "stop_attempt": stop_attempt,
+    }
     if not cls.startswith("avoidable:"):
         if host_limit_hit and pcfg.get("enabled") and channel == "stop" and bound and cls == "uncertain:no_text":
-            turn = _turns(sr, now).get(session, {})
-            out.update(
-                exhausted=True,
-                stall_reason="host_limit_hit",
-                guard="host_limit_hit",
-                reminder_count=int(turn.get("reminder_count") or 0),
-                no_progress_streak=int(turn.get("no_progress_streak") or 0),
-                fingerprint=fingerprint,
-            )
+            idle_mode = resolved_modes.get("idle", "observe")
+            out["mode"] = idle_mode
+            out["guard"] = "host_limit_hit"
+            if idle_mode == "enforce":
+                turn = _turns(sr, now).get(session, {})
+                out.update(
+                    exhausted=True,
+                    stall_reason="host_limit_hit",
+                    reminder_count=int(turn.get("reminder_count") or 0),
+                    no_progress_streak=int(turn.get("no_progress_streak") or 0),
+                )
         return out
     cause = cls.split(":", 1)[1]
-    out["mode"] = (modes or load_modes(sr)).get(cause, "observe")
+    out["mode"] = resolved_modes.get(cause, "observe")
 
     if not pcfg.get("enabled") or channel != "stop":
         if host_limit_hit:
@@ -2077,55 +2272,23 @@ def decide(sr: Path | str, cls: str, *, session: str, bound: bool, stop_hook_act
         return out
 
     turn = _turns(sr, now).get(session, {})
-    reminder_count = int(turn.get("reminder_count") or 0)
-    prev_streak = int(turn.get("no_progress_streak") or 0)
-    last_fp = turn.get("last_fingerprint")
-    checkpoint_requested = bool(turn.get("checkpoint_requested"))
-    if reminder_count == 0:
-        new_streak = 0
-    elif fingerprint is not None and last_fp is not None and fingerprint == last_fp:
-        new_streak = prev_streak + 1
-    else:
-        new_streak = 0
-    if new_streak == 0 and reminder_count < pcfg["max_reminders"] - 1:
-        checkpoint_requested = False
-
-    max_rem = int(pcfg["max_reminders"])
-    no_prog_lim = int(pcfg["no_progress_limit"])
-    issue_cap = int(pcfg["max_total_reminders_per_issue"])
-    issue_total = int((issue or {}).get("total_reminders") or 0)
-
-    stall_reason = None
-    if host_limit_hit:
-        stall_reason = "host_limit_hit"
-    elif reminder_count >= max_rem:
-        stall_reason = "reminder_cap"
-    elif issue is not None and issue_total >= issue_cap:
-        stall_reason = "issue_reminder_cap"
-    elif checkpoint_requested and new_streak >= no_prog_lim:
-        stall_reason = "no_progress_cap"
-
-    if stall_reason is not None:
-        out.update(
-            guard=stall_reason,
-            exhausted=True,
-            stall_reason=stall_reason,
-            reminder_count=reminder_count,
-            no_progress_streak=new_streak,
-            fingerprint=fingerprint,
-            stop_attempt=stop_attempt,
-        )
+    ev = _eval_persistent_turn(turn, issue, fingerprint=fingerprint, host_limit_hit=host_limit_hit, pcfg=pcfg)
+    if ev["exhausted"]:
+        out["guard"] = ev["stall_reason"]
+        out["stall_reason"] = ev["stall_reason"]
+        out["reminder_count"] = ev["reminder_count"]
+        out["no_progress_streak"] = ev["no_progress_streak"]
+        out["would"] = "escalate"
+        if out["mode"] == "enforce":
+            out["exhausted"] = True
         return out
 
-    checkpoint_only = (new_streak >= no_prog_lim) or (reminder_count == max_rem - 1)
     out.update(
         would="bounce",
-        reminder_num=reminder_count + 1,
-        max_reminders=max_rem,
-        no_progress_streak=new_streak,
-        checkpoint_only=checkpoint_only,
-        fingerprint=fingerprint,
-        stop_attempt=stop_attempt,
+        reminder_num=ev["reminder_num"],
+        max_reminders=ev["max_reminders"],
+        no_progress_streak=ev["no_progress_streak"],
+        checkpoint_only=ev["checkpoint_only"],
     )
     if out["mode"] == "enforce":
         out["decision"] = "bounce"
@@ -2153,6 +2316,7 @@ def reason_for(
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,191}", ref):
         ref = "this issue"
     rem_prefix = f"(reminder {reminder_num} of {max_reminders}) " if reminder_num and max_reminders else ""
+    cli_cp = "python3 -B ~/.loome/core/delivery-workflow/delivery.py stops checkpoint"
 
     if checkpoint_only:
         target_flag = (
@@ -2162,7 +2326,7 @@ def reason_for(
         )
         return (
             f"loome stop control ({rule_code}) {rem_prefix}checkpoint_only: no further work retries remain before "
-            f"escalation. Either complete the final check cleanly now, run `delivery.py stops checkpoint {target_flag} "
+            f"escalation. Either complete the final check cleanly now, run `{cli_cp} {target_flag} "
             "--summary ... --remaining ...` to save exact progress and remaining work, or ask with `[hitl:<gate>]` "
             "if a hard gate blocks progress. " + gate_hint
         )
@@ -2173,7 +2337,7 @@ def reason_for(
         return (
             f"loome stop control ({rule_code}) {rem_prefix}dirty_worktree: {ref} cannot finish as done while "
             f"uncommitted changes remain ({listed}{extra}). Commit or clean the changes, or record them explicitly "
-            f"with `delivery.py stops checkpoint --work-item {ref} --summary ...`. " + gate_hint
+            f"with `{cli_cp} --work-item {ref} --summary ...`. " + gate_hint
         )
 
     if rule == "unbound_edits":
@@ -2181,7 +2345,7 @@ def reason_for(
         return (
             f"loome stop control ({rule_code}) {rem_prefix}unbound_edits: this unbound turn modified files. "
             f"Continue if unfinished, bind/track the task (`stops track {sess_flag} ...` or `stops bind <issue>`), "
-            f"or save a checkpoint (`delivery.py stops checkpoint {sess_flag} --summary ...`) before stopping. "
+            f"or save a checkpoint (`{cli_cp} {sess_flag} --summary ...`) before stopping. "
             + gate_hint
         )
 
@@ -2203,7 +2367,7 @@ def reason_for(
 
 def append_record(sr: Path | str, record: dict) -> None:
     """One JSON line; never holds message text."""
-    path = _private_dir(stops_dir(sr)) / RECORDS_FILE
+    path = _private_dir(stops_dir(sr), stop_at=Path(sr)) / RECORDS_FILE
     try:
         if path.stat().st_size > MAX_RECORDS_BYTES:
             os.replace(path, path.with_suffix(".jsonl.1"))

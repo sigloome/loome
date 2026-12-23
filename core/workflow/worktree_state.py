@@ -258,12 +258,92 @@ def _repo_root_for_worktree(wt: Path) -> str:
     return str(wt)
 
 
+def _validate_worktree_git_shallow(wt: Path) -> str | None:
+    """Fast symlink check on `.git` / resolved gitdir / commondir without walking `.git/objects`."""
+    dot_git = wt / ".git"
+    if dot_git.is_symlink():
+        return "git_symlink"
+    if dot_git.is_dir():
+        for name in ("HEAD", "index", "config", "objects", "refs", "commondir"):
+            if (dot_git / name).is_symlink():
+                return "git_symlink"
+        return None
+    if not dot_git.is_file():
+        return "not_a_git_repo"
+    try:
+        raw = dot_git.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return "head_unreadable"
+    if not raw.startswith("gitdir:"):
+        return "not_a_git_repo"
+    raw_gd = raw[len("gitdir:"):].strip()
+    if not raw_gd:
+        return "head_unreadable"
+    gd = (wt / raw_gd) if not Path(raw_gd).is_absolute() else Path(raw_gd)
+    if gd.is_symlink():
+        return "git_symlink"
+    if not gd.is_dir():
+        return "head_unreadable"
+    for name in ("HEAD", "index", "commondir"):
+        if (gd / name).is_symlink():
+            return "git_symlink"
+    cm_file = gd / "commondir"
+    if cm_file.is_file():
+        try:
+            raw_cd = cm_file.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return "head_unreadable"
+        if not raw_cd:
+            return "head_unreadable"
+        cd = (gd / raw_cd) if not Path(raw_cd).is_absolute() else Path(raw_cd)
+        if cd.is_symlink():
+            return "git_symlink"
+        if not cd.is_dir():
+            return "head_unreadable"
+        for name in ("config", "objects", "refs"):
+            if (cd / name).is_symlink():
+                return "git_symlink"
+    return None
+
+
+def _dirty_files_from_status(
+    wt: Path, neutral: list[str], git_env: dict[str, str], *, timeout: float = 5,
+) -> tuple[list[str], str | None]:
+    """Compute dirty paths via neutralized `git status --porcelain=v1 -z -uall`."""
+    proc = _run_git_bytes(
+        wt, [*neutral, "-c", "status.renames=false"], git_env,
+        "status", "--porcelain=v1", "-z", "-uall", timeout=timeout,
+    )
+    if proc is None or proc.returncode != 0:
+        return [], "status_failed"
+    dirty: set[str] = set()
+    tokens = proc.stdout.split(b"\0")
+    i = 0
+    while i < len(tokens):
+        rec = tokens[i]
+        i += 1
+        if not rec:
+            continue
+        if len(rec) < 4:
+            continue
+        xy = rec[:2].decode("utf-8", "replace")
+        rel = rec[3:].decode("utf-8", "surrogateescape").rstrip("/")
+        if xy[0] in ("R", "C") and i < len(tokens):
+            i += 1
+        if not rel:
+            continue
+        if xy == "??" and rel in _TRANSIENT_RESULT_FILES:
+            continue
+        dirty.add(rel)
+    return sorted(dirty), None
+
+
 def _dirty_digest(
     wt: Path, dirty_files: list[str], neutral: list[str], git_env: dict[str, str], *, timeout: float = 5,
-) -> str:
+) -> tuple[str | None, str | None]:
     """Hash current working-tree state for `dirty_files` using neutralized `--no-filters` plumbing."""
     entries: list[list[str]] = []
-    regular: list[str] = []
+    regular: list[tuple[str, str]] = []
     for rel in dirty_files[:200]:
         st = _lstat_rel(wt, rel)
         if st is None:
@@ -272,33 +352,42 @@ def _dirty_digest(
             try:
                 entries.append([rel, "symlink", os.readlink(wt / rel)])
             except OSError:
-                entries.append([rel, "symlink", ""])
+                return None, "status_failed"
         elif stat.S_ISREG(st.st_mode):
             mode = "100755" if st.st_mode & 0o111 else "100644"
             if rel.startswith('"') or any(c in rel for c in "\n\r"):
                 try:
                     data = (wt / rel).read_bytes()
-                    h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
-                                       input_bytes=data, timeout=timeout)
-                    sha = h.stdout.decode().strip() if h and h.returncode == 0 else ""
                 except OSError:
-                    sha = ""
+                    return None, "status_failed"
+                h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
+                                   input_bytes=data, timeout=timeout)
+                if h is None or h.returncode != 0:
+                    return None, "status_failed"
+                sha = h.stdout.decode().strip()
+                if not sha:
+                    return None, "status_failed"
                 entries.append([rel, mode, sha])
             else:
-                regular.append(rel)
+                regular.append((rel, mode))
         else:
             entries.append([rel, "other", str(st.st_mode)])
     if regular:
-        stdin_b = "".join(f"{rel}\n" for rel in regular).encode("utf-8", "surrogateescape")
+        stdin_b = "".join(f"{rel}\n" for rel, _ in regular).encode("utf-8", "surrogateescape")
         batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths",
                                input_bytes=stdin_b, timeout=timeout)
-        got = batch.stdout.decode().split() if batch and batch.returncode == 0 else []
-        for idx, rel in enumerate(regular):
-            sha = got[idx] if idx < len(got) else ""
-            entries.append([rel, "reg", sha])
+        if batch is None or batch.returncode != 0:
+            return None, "status_failed"
+        got = batch.stdout.decode().split()
+        if len(got) != len(regular):
+            return None, "status_failed"
+        for (rel, mode), cur_sha in zip(regular, got):
+            if not cur_sha:
+                return None, "status_failed"
+            entries.append([rel, mode, cur_sha])
     entries.sort()
     raw = "\n".join("\t".join(item) for item in entries).encode("utf-8", "surrogateescape")
-    return "sha256:" + hashlib.sha256(raw).hexdigest()
+    return "sha256:" + hashlib.sha256(raw).hexdigest(), None
 
 
 def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
@@ -313,7 +402,7 @@ def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
     if wt.is_symlink() or not wt.is_dir():
         return {"repo": str(wt), "worktree": str(wt), "branch": None, "head_sha": None,
                 "dirty_files": [], "diff_stat_sha": None, "error": "git_symlink"}
-    git_err = validate_worktree_git(wt)
+    git_err = _validate_worktree_git_shallow(wt)
     if git_err == "not_a_git_repo":
         return None
     repo_path = _repo_root_for_worktree(wt)
@@ -330,11 +419,16 @@ def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
     br = _run_git_bytes(wt, neutral, git_env, "symbolic-ref", "--short", "-q", "HEAD", timeout=5)
     branch = br.stdout.decode("utf-8", "replace").strip() if br and br.returncode == 0 else None
     branch = branch or None
-    dirty_files, dirty_err = _inspect_dirty_files(wt, head_sha, neutral, git_env, timeout=5)
+    dirty_files, dirty_err = _dirty_files_from_status(wt, neutral, git_env, timeout=5)
     if dirty_err is not None:
         return {"repo": repo_path, "worktree": str(wt), "branch": branch, "head_sha": head_sha,
                 "dirty_files": [], "diff_stat_sha": None, "error": dirty_err}
-    diff_stat_sha = _dirty_digest(wt, dirty_files, neutral, git_env, timeout=5) if dirty_files else None
+    diff_stat_sha: str | None = None
+    if dirty_files:
+        diff_stat_sha, digest_err = _dirty_digest(wt, dirty_files, neutral, git_env, timeout=5)
+        if digest_err is not None:
+            return {"repo": repo_path, "worktree": str(wt), "branch": branch, "head_sha": head_sha,
+                    "dirty_files": [], "diff_stat_sha": None, "error": digest_err}
     return {
         "repo": repo_path,
         "worktree": str(wt),
