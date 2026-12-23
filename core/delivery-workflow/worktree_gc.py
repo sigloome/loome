@@ -1,10 +1,10 @@
-"""Issue-lifecycle worktree reclamation and periodic worktree garbage collection (D-4ce2ebca).
+"""Worktree lifecycle reclamation and periodic worktree garbage collection (D-4ce2ebca).
 
 Standard library only; zero hardcoded tool names.
 - Dynamically discovers adapter worktree roots at `adapters/*/worktree/roots.py`.
-- Pass 1: Reclaims bound worktrees (`worktree_bindings.json`) whose issue/iteration/intake is
+- Pass 1: Reclaims bound worktrees (`worktree_bindings.json`) whose work item is
   settled or whose branch is merged into trunk (unforced remove when clean & merged; verified
-  private-ref backup before trashing when dirty or unmerged on a settled issue).
+  private-ref backup before trashing when dirty or unmerged on a settled work item).
 - Pass 2: Across discovered/configured roots, trashes broken `.git` pointers, empty directories,
   and top-level build artifacts (`node_modules`, `dist`) in worktrees idle > `artifact_strip_days`.
 - Pass 3: Across discovered/configured roots, reclaims worktrees idle > `stale_days` (clean &
@@ -668,13 +668,31 @@ def _resolve_repo_for_entry(
     return None, False, branch
 
 
+def _binding_refs(binding: dict[str, Any]) -> tuple[str | None, ...]:
+    """Return canonical `work_item_ref` plus any legacy binding ref keys."""
+    return (
+        binding.get("work_item_ref"),
+        binding.get("issue_ref"),
+        binding.get("iteration_ref"),
+        binding.get("intake_ref"),
+    )
+
+
+def _binding_primary_ref(binding: dict[str, Any]) -> str | None:
+    return (
+        binding.get("work_item_ref")
+        or binding.get("issue_ref")
+        or binding.get("iteration_ref")
+        or binding.get("intake_ref")
+    )
+
+
 def _is_settled_in_db(binding: dict[str, Any], work_index: ready_reconcile._WorkIndex, db: Any) -> tuple[bool, str | None]:
-    refs = [binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref")]
-    for ref in refs:
+    for ref in _binding_refs(binding):
         if not ref:
             continue
         info = work_index.lookup(str(ref))
-        for st in (info.get("intake_status"), info.get("iteration_status")):
+        for st in (info.get("work_item_status"), info.get("intake_status"), info.get("iteration_status")):
             if st in SETTLED_WORK_STATUSES:
                 return True, str(st)
         if db is not None and not callable(db):
@@ -875,7 +893,7 @@ def _reclaim_worktree(
     reason: str,
     pass_name: str,
     affected_repos: set[Path],
-    issue_ref: str | None = None,
+    work_item_ref: str | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Reclaim one non-active, non-main worktree safely. Returns `(bucket, entry)`."""
     base_entry: dict[str, Any] = {
@@ -885,8 +903,8 @@ def _reclaim_worktree(
         "reason": reason,
         "pass": pass_name,
     }
-    if issue_ref:
-        base_entry["issue_ref"] = issue_ref
+    if work_item_ref:
+        base_entry["work_item_ref"] = work_item_ref
 
     is_dirty, dirty_files = ready_reconcile._worktree_dirty(wt_path)
     if _has_in_progress_or_unreadable(dirty_files):
@@ -1160,7 +1178,7 @@ def gc(
                 worktree_bind.unbind_worktree(sr, wt_path)
             unbound_stale.append({
                 "path": str(wt_path),
-                "issue_ref": binding.get("issue_ref"),
+                "work_item_ref": _binding_primary_ref(binding),
                 "reason": "missing_path",
                 "applied": bool(apply),
             })
@@ -1183,7 +1201,8 @@ def gc(
 
         repo_path, is_linked, live_branch = _resolve_repo_for_entry(wt_path, bindings, registered_repos)
         bound_branch = binding.get("branch")
-        issue_refs = (binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref"))
+        work_item_refs = _binding_refs(binding)
+        primary_ref = _binding_primary_ref(binding)
 
         if _is_active(
             wt_path,
@@ -1191,7 +1210,7 @@ def gc(
             strict_active_paths,
             strict_active_branches,
             extra_branches=(bound_branch,),
-            issue_refs=issue_refs,
+            issue_refs=work_item_refs,
             active_issue_refs=strict_active_refs,
         ):
             handled_paths.add(wt_res)
@@ -1206,7 +1225,7 @@ def gc(
             draft_stops_paths,
             draft_stops_branches,
             extra_branches=(bound_branch,),
-            issue_refs=issue_refs,
+            issue_refs=work_item_refs,
             active_issue_refs=draft_stops_refs,
         ):
             handled_paths.add(wt_res)
@@ -1224,7 +1243,7 @@ def gc(
 
         handled_paths.add(wt_res)
         reason = f"settled:{settled_status}" if is_settled else "merged"
-        slug = _slug(str(binding.get("issue_ref") or wt_path.name))
+        slug = _slug(str(primary_ref or wt_path.name))
         bucket, entry = _reclaim_worktree(
             sr,
             wt_path,
@@ -1238,7 +1257,7 @@ def gc(
             reason=reason,
             pass_name="bound",
             affected_repos=affected_repos,
-            issue_ref=binding.get("issue_ref"),
+            work_item_ref=primary_ref,
         )
         if bucket == "reclaimed":
             reclaimed.append(entry)
@@ -1296,7 +1315,7 @@ def gc(
             None,
             active_paths,
             active_branches,
-            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            issue_refs=_binding_refs(bound_rec),
             active_issue_refs=active_issue_refs,
         ):
             handled_paths.add(entry_res)
@@ -1340,7 +1359,7 @@ def gc(
             active_paths,
             active_branches,
             extra_branches=(bound_rec.get("branch"),),
-            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            issue_refs=_binding_refs(bound_rec),
             active_issue_refs=active_issue_refs,
         ):
             handled_paths.add(entry_res)
@@ -1396,7 +1415,7 @@ def gc(
             active_paths,
             active_branches,
             extra_branches=(bound_rec.get("branch"),),
-            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            issue_refs=_binding_refs(bound_rec),
             active_issue_refs=active_issue_refs,
         ):
             handled_paths.add(entry_res)
@@ -1410,7 +1429,8 @@ def gc(
             continue
 
         handled_paths.add(entry_res)
-        slug = _slug(str(bound_rec.get("issue_ref") or entry_path.name))
+        primary_ref = _binding_primary_ref(bound_rec)
+        slug = _slug(str(primary_ref or entry_path.name))
         bucket, entry_out = _reclaim_worktree(
             sr,
             entry_path,
@@ -1424,7 +1444,7 @@ def gc(
             reason=f"stale:{round(age_s / 86400.0, 1)}d",
             pass_name="stale",
             affected_repos=affected_repos,
-            issue_ref=bound_rec.get("issue_ref"),
+            work_item_ref=primary_ref,
         )
         if bucket == "reclaimed":
             reclaimed.append(entry_out)

@@ -1052,12 +1052,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--root", action="append", help="repository or folder of repositories (repeatable)")
     s.add_argument("--include-main", action="store_true", help="also include main checkouts")
     wtsub.add_parser("list", help="list all bound worktrees")
-    s = wtsub.add_parser("ensure", help="create or reuse a single issue-bound worktree")
-    s.add_argument("--issue", required=True, help="issue ref")
+    s = wtsub.add_parser("ensure", help="create or reuse a single work_item-bound worktree")
+    s.add_argument("--work-item", required=True, help="work_item ref")
     s.add_argument("--repo", required=True, help="target git repository path")
-    s.add_argument("--intake", help="optional intake ref")
-    s.add_argument("--iteration", help="optional iteration ref")
-    s.add_argument("--branch", help="branch name (default: feat/<slug(issue)>)")
+    s.add_argument("--branch", help="branch name (default: feat/<slug(work_item)>)")
     s.add_argument("--base", help="base ref/commit (default: origin/HEAD, main, master, or HEAD)")
     s.add_argument("--root", help="worktrees root directory (default: <repo.parent>/<repo.name>-worktrees)")
     s.add_argument("--session", help="session id")
@@ -3101,9 +3099,7 @@ def run_worktree(a):
         return worktree_bind_mod.ensure_worktree(
             sr,
             a.repo,
-            issue_ref=a.issue,
-            intake_ref=a.intake,
-            iteration_ref=a.iteration,
+            work_item_ref=a.work_item,
             branch=a.branch,
             base=a.base,
             worktrees_root=a.root,

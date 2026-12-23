@@ -176,7 +176,7 @@ class WorktreeGcTests(unittest.TestCase):
         res1 = worktree_bind.ensure_worktree(
             self.sr,
             self.repo,
-            issue_ref="IT-101",
+            work_item_ref="IT-101",
             title="Ensure test",
             session_id="sess-101",
             adapters_root=self.adapters,
@@ -191,11 +191,11 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertTrue(res1["stops_bound"])
         self.assertIn(str(wt_path), worktree_bind.load_bindings(self.sr))
 
-        # Re-running ensure_worktree for same (issue_ref, repo) reuses existing worktree without duplicate.
+        # Re-running ensure_worktree for same (work_item_ref, repo) reuses existing worktree without duplicate.
         res2 = worktree_bind.ensure_worktree(
             self.sr,
             self.repo,
-            issue_ref="IT-101",
+            work_item_ref="IT-101",
             adapters_root=self.adapters,
         )
         self.assertTrue(res2["reused"])
@@ -210,7 +210,7 @@ class WorktreeGcTests(unittest.TestCase):
 
         # Protected branch rejected
         with self.assertRaises(worktree_bind.WorktreeBindError):
-            worktree_bind.ensure_worktree(self.sr, self.repo, issue_ref="IT-102", branch="main")
+            worktree_bind.ensure_worktree(self.sr, self.repo, work_item_ref="IT-102", branch="main")
 
     def test_adapter_root_discovery_and_symlink_guard(self):
         """[IT-582ef677] [D-4ce2ebca] discovers real adapter worktree roots and blocks escaping symlinks."""
@@ -258,39 +258,39 @@ class WorktreeGcTests(unittest.TestCase):
         """[IT-582ef677] [D-4ce2ebca] Pass 1 reclaims settled/merged bound worktrees and protects active/secrets."""
         # 1) Clean & merged bound worktree -> unforced remove + branch -d + unbind
         r_merged = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-MERGED", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-MERGED", adapters_root=self.adapters,
         )
         wt_merged = Path(r_merged["path"])
         self._finish_stops("IT-MERGED")
 
-        # 2) Settled intake with dirty + unmerged commit -> saved to private ref, then trashed & unbound
-        created_done = self.cli("intake", "add", "--title", "Settled dirty", "--source", "manual", "--ref", "ref-done-1")["data"]
-        self.cli("intake", "decide", created_done["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        # 2) Settled work_item with dirty + unmerged commit -> saved to private ref, then trashed & unbound
+        created_done = self.cli("work-item", "add", "--title", "Settled dirty", "--source", "manual", "--ref", "ref-done-1")["data"]
+        self.cli("work-item", "decide", created_done["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         r_dirty = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-SETTLED-DIRTY",
-            intake_ref=created_done["id"], adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created_done["id"],
+            branch="feat/IT-SETTLED-DIRTY", adapters_root=self.adapters,
         )
         wt_dirty = Path(r_dirty["path"])
-        self._finish_stops("IT-SETTLED-DIRTY")
+        self._finish_stops(created_done["id"])
         (wt_dirty / "work.txt").write_text("uncommitted work\n", encoding="utf-8")
         (wt_dirty / "committed.txt").write_text("committed work\n", encoding="utf-8")
         self.git(wt_dirty, "add", "committed.txt")
         self.git(wt_dirty, "commit", "-q", "-m", "unmerged commit")
 
-        # 3) Settled intake with secret `.env` -> fail-closed (NOT saved, NOT trashed)
-        created_sec = self.cli("intake", "add", "--title", "Settled secret", "--source", "manual", "--ref", "ref-sec-1")["data"]
-        self.cli("intake", "decide", created_sec["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        # 3) Settled work_item with secret `.env` -> fail-closed (NOT saved, NOT trashed)
+        created_sec = self.cli("work-item", "add", "--title", "Settled secret", "--source", "manual", "--ref", "ref-sec-1")["data"]
+        self.cli("work-item", "decide", created_sec["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         r_sec = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-SETTLED-SECRET",
-            intake_ref=created_sec["id"], adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created_sec["id"],
+            branch="feat/IT-SETTLED-SECRET", adapters_root=self.adapters,
         )
         wt_sec = Path(r_sec["path"])
-        self._finish_stops("IT-SETTLED-SECRET")
+        self._finish_stops(created_sec["id"])
         (wt_sec / ".env").write_text("API_KEY=secret\n", encoding="utf-8")
 
         # 4) Active run in runs.db -> protected even if branch is merged
         r_active_run = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-ACTIVE-RUN", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-ACTIVE-RUN", adapters_root=self.adapters,
         )
         wt_active_run = Path(r_active_run["path"])
         self._finish_stops("IT-ACTIVE-RUN")
@@ -301,14 +301,14 @@ class WorktreeGcTests(unittest.TestCase):
 
         # 5) Active non-done stops issue -> protected even if branch is merged
         r_active_stops = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-ACTIVE-STOPS", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-ACTIVE-STOPS", adapters_root=self.adapters,
         )
         wt_active_stops = Path(r_active_stops["path"])
 
         # 6) Missing path on disk -> unbound
         wt_missing = self.repo.parent / "app-worktrees" / "IT-MISSING"
         self.git(self.repo, "worktree", "add", "-q", "-b", "feat/IT-MISSING", str(wt_missing), "main")
-        worktree_bind.bind_worktree(self.sr, wt_missing, issue_ref="IT-MISSING", bind_stops=False, adapters_root=self.adapters)
+        worktree_bind.bind_worktree(self.sr, wt_missing, work_item_ref="IT-MISSING", bind_stops=False, adapters_root=self.adapters)
         shutil.rmtree(wt_missing)
         self.git(self.repo, "worktree", "prune")
 
@@ -353,11 +353,11 @@ class WorktreeGcTests(unittest.TestCase):
         # Verify fail-closed when `trash` binary is unavailable
         self._finish_stops("IT-ACTIVE-STOPS")
         (wt_active_stops / "dirty.txt").write_text("dirty\n", encoding="utf-8")
-        created_s2 = self.cli("intake", "add", "--title", "No trash", "--source", "manual", "--ref", "ref-notrash-1")["data"]
-        self.cli("intake", "decide", created_s2["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        created_s2 = self.cli("work-item", "add", "--title", "No trash", "--source", "manual", "--ref", "ref-notrash-1")["data"]
+        self.cli("work-item", "decide", created_s2["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         worktree_bind.bind_worktree(
-            self.sr, wt_active_stops, issue_ref="IT-ACTIVE-STOPS",
-            intake_ref=created_s2["id"], bind_stops=False, adapters_root=self.adapters,
+            self.sr, wt_active_stops, work_item_ref=created_s2["id"],
+            bind_stops=False, adapters_root=self.adapters,
         )
         with mock.patch("shutil.which", return_value=None):
             res_notrash = worktree_gc.gc(
@@ -543,12 +543,12 @@ class WorktreeGcTests(unittest.TestCase):
 
     def test_cli_worktree_ensure_unbind_and_gc_smoke(self):
         """[IT-582ef677] [D-4ce2ebca] CLI `worktree ensure`, `unbind`, `gc --dry-run`, `gc --apply`."""
-        ens = self.cli("worktree", "ensure", "--issue", "IT-CLI-1", "--repo", str(self.repo))["data"]
+        ens = self.cli("worktree", "ensure", "--work-item", "IT-CLI-1", "--repo", str(self.repo))["data"]
         self.assertFalse(ens["reused"])
         wt = Path(ens["path"])
         self.assertTrue(wt.is_dir())
 
-        ens2 = self.cli("worktree", "ensure", "--issue", "IT-CLI-1", "--repo", str(self.repo))["data"]
+        ens2 = self.cli("worktree", "ensure", "--work-item", "IT-CLI-1", "--repo", str(self.repo))["data"]
         self.assertTrue(ens2["reused"])
         self.assertEqual(ens2["path"], str(wt))
 
@@ -584,7 +584,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.git(self.repo, "commit", "-q", "-m", "repo branch commit")
         self.git(self.repo, "checkout", "-q", "main")
 
-        # Create a standalone clone bound to a settled intake
+        # Create a standalone clone bound to a settled work_item
         clone_root = self.tmp / "clone-root"
         clone_root.mkdir()
         clone_wt = clone_root / "clone-task"
@@ -592,10 +592,10 @@ class WorktreeGcTests(unittest.TestCase):
         self.git(clone_wt, "checkout", "-q", "-b", "feat/shared-name")
         (clone_wt / "clone_only.txt").write_text("clone draft\n", encoding="utf-8")
 
-        created = self.cli("intake", "add", "--title", "Standalone clone", "--source", "manual", "--ref", "ref-clone-1")["data"]
-        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        created = self.cli("work-item", "add", "--title", "Standalone clone", "--source", "manual", "--ref", "ref-clone-1")["data"]
+        self.cli("work-item", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         worktree_bind.bind_worktree(
-            self.sr, clone_wt, issue_ref="IT-CLONE-1", intake_ref=created["id"],
+            self.sr, clone_wt, work_item_ref=created["id"],
             bind_stops=False, adapters_root=self.adapters,
         )
         # Update binding repo to point to self.repo (since clone_wt's --git-common-dir is itself)
@@ -639,12 +639,12 @@ class WorktreeGcTests(unittest.TestCase):
         # Reject worktrees_root == repo_root or inside repo_root before creating anything
         with self.assertRaises(worktree_bind.WorktreeBindError):
             worktree_bind.ensure_worktree(
-                self.sr, self.repo, issue_ref="IT-BADROOT", worktrees_root=self.repo, adapters_root=self.adapters,
+                self.sr, self.repo, work_item_ref="IT-BADROOT", worktrees_root=self.repo, adapters_root=self.adapters,
             )
         inside_root = self.repo / "sub-wt"
         with self.assertRaises(worktree_bind.WorktreeBindError):
             worktree_bind.ensure_worktree(
-                self.sr, self.repo, issue_ref="IT-BADROOT2", worktrees_root=inside_root, adapters_root=self.adapters,
+                self.sr, self.repo, work_item_ref="IT-BADROOT2", worktrees_root=inside_root, adapters_root=self.adapters,
             )
         self.assertFalse(inside_root.exists())
 
@@ -652,21 +652,21 @@ class WorktreeGcTests(unittest.TestCase):
         custom_wt_root = self.tmp / "should-not-exist-root"
         with self.assertRaises(worktree_bind.WorktreeBindError):
             worktree_bind.ensure_worktree(
-                self.sr, self.repo, issue_ref="IT-BADBR", branch="Main",
+                self.sr, self.repo, work_item_ref="IT-BADBR", branch="Main",
                 worktrees_root=custom_wt_root, adapters_root=self.adapters,
             )
         self.assertFalse(custom_wt_root.exists())
 
         # Create worktree, delete directory manually, then ensure_worktree prunes and recreates cleanly
         ens1 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-RECOVER", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-RECOVER", adapters_root=self.adapters,
         )
         wt1 = Path(ens1["path"])
         shutil.rmtree(wt1)
         self.assertFalse(wt1.exists())
 
         ens2 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-RECOVER", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-RECOVER", adapters_root=self.adapters,
         )
         self.assertFalse(ens2["reused"])
         self.assertEqual(ens2["path"], str(wt1))
@@ -782,7 +782,7 @@ class WorktreeGcTests(unittest.TestCase):
         """[IT-582ef677] [D-4ce2ebca] detached HEAD bound worktree never treats binding['branch'] as merged or deletes diverging branch."""
         # 1) Detached HEAD at trunk while binding['branch'] has unmerged commits -> NOT merged, NOT reclaimed
         ens1 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-DET-UNMERGED", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-DET-UNMERGED", adapters_root=self.adapters,
         )
         wt1 = Path(ens1["path"])
         (wt1 / "unmerged.txt").write_text("keep me\n", encoding="utf-8")
@@ -802,11 +802,11 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "rev-parse", "refs/heads/feat/IT-DET-UNMERGED"), unmerged_sha)
 
         # 2) Settled detached HEAD at C1 (separate detached commit) does NOT delete binding['branch'] pointing at C2
-        created = self.cli("intake", "add", "--title", "Settled detached", "--source", "manual", "--ref", "ref-det-1")["data"]
-        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        created = self.cli("work-item", "add", "--title", "Settled detached", "--source", "manual", "--ref", "ref-det-1")["data"]
+        self.cli("work-item", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         ens2 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-DET-C1C2",
-            intake_ref=created["id"], adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created["id"],
+            branch="feat/IT-DET-C1C2", adapters_root=self.adapters,
         )
         wt2 = Path(ens2["path"])
         (wt2 / "c2.txt").write_text("c2\n", encoding="utf-8")
@@ -818,7 +818,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.git(wt2, "add", "c1.txt")
         self.git(wt2, "commit", "-q", "-m", "detached commit C1")
         c1_sha = self.git(wt2, "rev-parse", "HEAD")
-        self._finish_stops("IT-DET-C1C2")
+        self._finish_stops(created["id"])
 
         res2 = worktree_gc.gc(
             self.sr, db=self.db, apply=True, adapters_root=self.adapters,
@@ -989,7 +989,7 @@ class WorktreeGcTests(unittest.TestCase):
         for bad_root in ("", "   "):
             with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_r:
                 worktree_bind.ensure_worktree(
-                    self.sr, self.repo, issue_ref="IT-EMPTY-ROOT",
+                    self.sr, self.repo, work_item_ref="IT-EMPTY-ROOT",
                     worktrees_root=bad_root, adapters_root=self.adapters,
                 )
             self.assertEqual(ctx_r.exception.code, "usage")
@@ -997,7 +997,7 @@ class WorktreeGcTests(unittest.TestCase):
         # Creating worktree from an existing local branch returns base=None
         self.git(self.repo, "branch", "feat/preexisting-local", "main")
         ens_existing = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-EXISTING-BR",
+            self.sr, self.repo, work_item_ref="IT-EXISTING-BR",
             branch="feat/preexisting-local", adapters_root=self.adapters,
         )
         self.assertFalse(ens_existing["reused"])
@@ -1007,21 +1007,20 @@ class WorktreeGcTests(unittest.TestCase):
         # Reusing existing worktree with a different explicit --branch raises conflict
         with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_c:
             worktree_bind.ensure_worktree(
-                self.sr, self.repo, issue_ref="IT-EXISTING-BR",
+                self.sr, self.repo, work_item_ref="IT-EXISTING-BR",
                 branch="feat/different-branch", adapters_root=self.adapters,
             )
         self.assertEqual(ctx_c.exception.code, "conflict")
 
         # Locked linked worktree on save_and_trash path skips with skip_reason="worktree_locked"
-        created = self.cli("intake", "add", "--title", "Locked wt", "--source", "manual", "--ref", "ref-locked-1")["data"]
-        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        created = self.cli("work-item", "add", "--title", "Locked wt", "--source", "manual", "--ref", "ref-locked-1")["data"]
+        self.cli("work-item", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         ens_locked = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-LOCKED",
-            intake_ref=created["id"], adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created["id"], adapters_root=self.adapters,
         )
         wt_locked = Path(ens_locked["path"])
         (wt_locked / "dirty.txt").write_text("do not lose\n", encoding="utf-8")
-        self._finish_stops("IT-LOCKED")
+        self._finish_stops(created["id"])
         self.git(self.repo, "worktree", "lock", str(wt_locked))
 
         res = worktree_gc.gc(
@@ -1035,7 +1034,7 @@ class WorktreeGcTests(unittest.TestCase):
     def test_locked_clean_merged_linked_worktree_dry_run_and_apply_consistent(self):
         """[IT-582ef677] [D-4ce2ebca] locked clean-merged linked worktree skips in both dry-run and apply."""
         ens = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-LOCKED-CLEAN", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-LOCKED-CLEAN", adapters_root=self.adapters,
         )
         wt = Path(ens["path"])
         self._finish_stops("IT-LOCKED-CLEAN")
@@ -1064,11 +1063,11 @@ class WorktreeGcTests(unittest.TestCase):
                 worktree_bind.unbind_worktree(self.sr, bad_path)
             self.assertEqual(ctx_u.exception.code, "usage")
 
-        # 1) ensure_worktree (without --session) -> issue settles in loome.db (NO _finish_stops!) -> GC reclaims & clears stops cwd
-        created = self.cli("intake", "add", "--title", "Settled no stops finish", "--source", "manual", "--ref", "ref-mf1-1")["data"]
-        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        # 1) ensure_worktree (without --session) -> work_item settles in loome.db (NO _finish_stops!) -> GC reclaims & clears stops cwd
+        created = self.cli("work-item", "add", "--title", "Settled no stops finish", "--source", "manual", "--ref", "ref-mf1-1")["data"]
+        self.cli("work-item", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         ens1 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-MF1-SETTLED", intake_ref=created["id"], adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created["id"], adapters_root=self.adapters,
         )
         wt1 = Path(ens1["path"])
         self.assertIsNotNone(stops.lookup(self.sr, None, str(wt1), learn=False))
@@ -1082,15 +1081,15 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertFalse(wt1.exists())
         self.assertNotIn(str(wt1), worktree_bind.load_bindings(self.sr))
         self.assertIsNone(stops.lookup(self.sr, None, str(wt1), learn=False))
-        self.assertEqual(stops.load_issues(self.sr)["IT-MF1-SETTLED"]["sessions"], [])
+        self.assertEqual(stops.load_issues(self.sr)[created["id"]]["sessions"], [])
         self.assertIsNotNone(stops.lookup(self.sr, "sess-keep", learn=False))
 
-        # 2) Settled issue WITH a bound session id in stops STILL protects the worktree in Pass 1
-        created_sess = self.cli("intake", "add", "--title", "Settled with session", "--source", "manual", "--ref", "ref-mf1-sess")["data"]
-        self.cli("intake", "decide", created_sess["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        # 2) Settled work_item WITH a bound session id in stops STILL protects the worktree in Pass 1
+        created_sess = self.cli("work-item", "add", "--title", "Settled with session", "--source", "manual", "--ref", "ref-mf1-sess")["data"]
+        self.cli("work-item", "decide", created_sess["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         ens_sess = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-MF1-SESS",
-            intake_ref=created_sess["id"], session_id="sess-active-mf1", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref=created_sess["id"],
+            session_id="sess-active-mf1", adapters_root=self.adapters,
         )
         wt_sess = Path(ens_sess["path"])
         res_sess = worktree_gc.gc(
@@ -1115,7 +1114,7 @@ class WorktreeGcTests(unittest.TestCase):
 
         # 3) ensure_worktree -> delivery.py stops unbind -> worktree gc --apply reclaims cleanly
         ens2 = worktree_bind.ensure_worktree(
-            self.sr, self.repo, issue_ref="IT-MF1-UNBIND", adapters_root=self.adapters,
+            self.sr, self.repo, work_item_ref="IT-MF1-UNBIND", adapters_root=self.adapters,
         )
         wt2 = Path(ens2["path"])
         self.cli("stops", "unbind", "IT-MF1-UNBIND")
@@ -1210,10 +1209,10 @@ class WorktreeGcTests(unittest.TestCase):
         stash_sha = self.git(clone1, "rev-parse", "refs/stash")
         self.assertEqual(self.git(clone1, "status", "--porcelain"), "")
 
-        created = self.cli("intake", "add", "--title", "MF3 clone", "--source", "manual", "--ref", "ref-mf3-1")["data"]
-        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        created = self.cli("work-item", "add", "--title", "MF3 clone", "--source", "manual", "--ref", "ref-mf3-1")["data"]
+        self.cli("work-item", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
         worktree_bind.bind_worktree(
-            self.sr, clone1, issue_ref="IT-MF3-CLONE", intake_ref=created["id"],
+            self.sr, clone1, work_item_ref=created["id"],
             bind_stops=False, adapters_root=self.adapters,
         )
         with worktree_bind._lock(self.sr):
