@@ -1835,5 +1835,41 @@ class SandboxExcludedCommandsTests(SyncTestCase):
         self.assertEqual(self.captured(), ["mine *"])
 
 
+class GitPathTests(unittest.TestCase):
+    def test_git_prepends_python_dir_to_minimal_path(self):
+        fake_py = "/opt/test-py/bin/python3"
+        py_dir = str(Path(fake_py).parent)
+        defpath_parts = [p for p in os.defpath.split(os.pathsep) if p and p != py_dir]
+        expected_defpath = os.pathsep.join([py_dir, *defpath_parts])
+        minimal = os.pathsep.join(["/usr/bin", "/bin"])
+        with mock.patch.object(sync.sys, "executable", fake_py), mock.patch.object(sync.subprocess, "run") as run:
+            with mock.patch.dict(os.environ, {"PATH": minimal}, clear=True):
+                sync.git(Path("/tmp"), "status")
+                self.assertEqual(run.call_args.kwargs["env"]["PATH"], os.pathsep.join([py_dir, "/usr/bin", "/bin"]))
+            already = os.pathsep.join([py_dir, "/usr/bin", "/bin"])
+            with mock.patch.dict(os.environ, {"PATH": already}, clear=True):
+                sync.git(Path("/tmp"), "status")
+                self.assertEqual(run.call_args.kwargs["env"]["PATH"], already)
+            # Missing, empty, or separator-only PATH falls back to os.defpath after py_dir.
+            for env_in in ({}, {"PATH": ""}, {"PATH": os.pathsep}):
+                with mock.patch.dict(os.environ, env_in, clear=True):
+                    sync.git(Path("/tmp"), "status")
+                    self.assertEqual(run.call_args.kwargs["env"]["PATH"], expected_defpath)
+            # py_dir at a non-zero index is promoted to index 0 without duplication.
+            with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(["/usr/bin", py_dir, "/bin"])}, clear=True):
+                sync.git(Path("/tmp"), "status")
+                self.assertEqual(run.call_args.kwargs["env"]["PATH"], os.pathsep.join([py_dir, "/usr/bin", "/bin"]))
+
+        # Even when sys.executable is in os.defpath[0], missing/empty PATH must still set env["PATH"].
+        defpath_first = next(p for p in os.defpath.split(os.pathsep) if p)
+        norm_defpath = os.pathsep.join(p for p in os.defpath.split(os.pathsep) if p)
+        with mock.patch.object(sync.sys, "executable", str(Path(defpath_first) / "python3")), \
+             mock.patch.object(sync.subprocess, "run") as run:
+            for env_in in ({}, {"PATH": ""}):
+                with mock.patch.dict(os.environ, env_in, clear=True):
+                    sync.git(Path("/tmp"), "status")
+                    self.assertEqual(run.call_args.kwargs["env"]["PATH"], norm_defpath)
+
+
 if __name__ == "__main__":
     unittest.main()

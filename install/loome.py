@@ -30,6 +30,46 @@ from pathlib import Path  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+SOURCE_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _launch_helper(argv: list[str]) -> int | None:
+    """secret-exec / secret-headers: parsed by hand so the wrapped command passes through."""
+    if not argv or argv[0] not in ("secret-exec", "secret-headers"):
+        return None
+    from loome_install import secrets  # noqa: PLC0415
+    name, rest = argv[0], argv[1:]
+    names, envs, bearer, headers, command, cwd = [], [], [], [], [], []
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        if name == "secret-exec" and arg == "--":
+            command = rest[i + 1:]
+            break
+        flags = {"secret-exec": {"--env": envs, "--cwd": cwd},
+                 "secret-headers": {"--bearer": bearer, "--header": headers}}[name]
+        if arg in flags and i + 1 < len(rest):
+            flags[arg].append(rest[i + 1])
+            i += 2
+        elif name == "secret-exec" and not arg.startswith("-"):
+            names.append(arg)
+            i += 1
+        else:
+            usage = ("secret-exec [NAME ...] [--env VAR=NAME ...] [--cwd DIR] -- COMMAND [ARGS...]"
+                     if name == "secret-exec" else
+                     "secret-headers [--bearer NAME] [--header Header=NAME ...]")
+            print(f"usage: loome {usage}", file=sys.stderr)
+            return 2
+    if name == "secret-exec":
+        return secrets.secret_exec(SOURCE_ROOT, names, envs, command, cwd[-1] if cwd else None)
+    return secrets.secret_headers(SOURCE_ROOT, bearer, headers)
+
+
+if __name__ == "__main__" and sys.argv[1:2] in (["secret-exec"], ["secret-headers"]):
+    # Exit before importing the rest of loome_install (which pulls in tomllib via pointers),
+    # so secret-exec / secret-headers work even under macOS /usr/bin/python3 (3.9).
+    sys.exit(_launch_helper(sys.argv[1:]))
+
 from loome_install import (  # noqa: E402
     status,
     config_commit,
@@ -56,8 +96,6 @@ from loome_install.common import (  # noqa: E402
     resolve_state_root,
     user_scope,
 )
-
-SOURCE_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _scope_args(p) -> None:
@@ -94,37 +132,6 @@ def _pick_scope(args, default_active: bool):
     if scope is None:
         raise LoomeError("no loome install in use here (no repo or user install ledger)")
     return scope
-
-
-def _launch_helper(argv: list[str]) -> int | None:
-    """secret-exec / secret-headers: parsed by hand so the wrapped command passes through."""
-    if not argv or argv[0] not in ("secret-exec", "secret-headers"):
-        return None
-    name, rest = argv[0], argv[1:]
-    names, envs, bearer, headers, command, cwd = [], [], [], [], [], []
-    i = 0
-    while i < len(rest):
-        arg = rest[i]
-        if name == "secret-exec" and arg == "--":
-            command = rest[i + 1:]
-            break
-        flags = {"secret-exec": {"--env": envs, "--cwd": cwd},
-                 "secret-headers": {"--bearer": bearer, "--header": headers}}[name]
-        if arg in flags and i + 1 < len(rest):
-            flags[arg].append(rest[i + 1])
-            i += 2
-        elif name == "secret-exec" and not arg.startswith("-"):
-            names.append(arg)
-            i += 1
-        else:
-            usage = ("secret-exec [NAME ...] [--env VAR=NAME ...] [--cwd DIR] -- COMMAND [ARGS...]"
-                     if name == "secret-exec" else
-                     "secret-headers [--bearer NAME] [--header Header=NAME ...]")
-            print(f"usage: loome {usage}", file=sys.stderr)
-            return 2
-    if name == "secret-exec":
-        return secrets.secret_exec(SOURCE_ROOT, names, envs, command, cwd[-1] if cwd else None)
-    return secrets.secret_headers(SOURCE_ROOT, bearer, headers)
 
 
 # Without --all, doctor lists a long result as at most this many problems of each kind (for

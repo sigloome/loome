@@ -232,6 +232,16 @@ def _clean_env() -> dict:
 def git(repo: Path, *args: str, own: bool = False,
         extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
     env = {**(os.environ if own else _clean_env()), ACTIVE: "1", **(extra_env or {})}
+    if sys.executable:
+        py_dir = str(Path(sys.executable).parent)
+        # Prepend the active Python dir so git credential helpers, hooks, clean filters, and
+        # merge drivers resolve python3 to this interpreter rather than macOS /usr/bin/python3 (3.9).
+        parts = [p for p in (env.get("PATH") or "").split(os.pathsep) if p]
+        if not parts:
+            parts = [p for p in os.defpath.split(os.pathsep) if p]
+        new_path = os.pathsep.join(parts if parts[0] == py_dir else [py_dir, *(p for p in parts if p != py_dir)])
+        if env.get("PATH") != new_path:
+            env["PATH"] = new_path
     # quotePath off: a non-ASCII path (a project slug) must come back as itself, not octal-quoted.
     return subprocess.run(["git", "-C", str(repo), "-c", "core.quotePath=false", *args],
                           capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)

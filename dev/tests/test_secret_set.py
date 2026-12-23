@@ -100,6 +100,51 @@ class SecretSetTests(LoomeTestCase):
         self.assertEqual(st.returncode, 0, st.stdout + st.stderr)
         self.assertIn("health: ok", st.stdout)
 
+    def test_secret_exec_and_headers_skip_tomllib_and_pointers(self):
+        self.dotenv.write_text(f"GITLAB_TOKEN={VALUE}\n")
+        os.chmod(self.dotenv, 0o600)
+        shadow = self.tmp / "no_tomllib"
+        shadow.mkdir()
+        (shadow / "tomllib.py").write_text("raise ModuleNotFoundError(\"No module named 'tomllib'\")\n")
+        env = dict(self.env, PYTHONPATH=str(shadow))
+
+        # Running secret-exec as __main__ must not import tomllib or loome_install.pointers.
+        p = subprocess.run(
+            [sys.executable, str(self.source / "install/loome.py"),
+             "secret-exec", "GITLAB_TOKEN", "--",
+             sys.executable, "-c", "import os; print(os.environ['GITLAB_TOKEN'])"],
+            cwd=self.outside, env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(p.stdout.strip(), VALUE)
+
+        h = subprocess.run(
+            [sys.executable, str(self.source / "install/loome.py"),
+             "secret-headers", "--bearer", "GITLAB_TOKEN"],
+            cwd=self.outside, env=env, text=True, capture_output=True,
+        )
+        self.assertEqual(h.returncode, 0, h.stderr)
+        self.assertEqual(json.loads(h.stdout), {"Authorization": f"Bearer {VALUE}"})
+
+        if Path("/usr/bin/python3").exists() and \
+                subprocess.run(["/usr/bin/python3", "-c", "pass"], capture_output=True).returncode == 0:
+            p39 = subprocess.run(
+                ["/usr/bin/python3", str(self.source / "install/loome.py"),
+                 "secret-exec", "GITLAB_TOKEN", "--",
+                 sys.executable, "-c", "import os; print(os.environ['GITLAB_TOKEN'])"],
+                cwd=self.outside, env=self.env, text=True, capture_output=True,
+            )
+            self.assertEqual(p39.returncode, 0, p39.stderr)
+            self.assertEqual(p39.stdout.strip(), VALUE)
+
+            h39 = subprocess.run(
+                ["/usr/bin/python3", str(self.source / "install/loome.py"),
+                 "secret-headers", "--bearer", "GITLAB_TOKEN"],
+                cwd=self.outside, env=self.env, text=True, capture_output=True,
+            )
+            self.assertEqual(h39.returncode, 0, h39.stderr)
+            self.assertEqual(json.loads(h39.stdout), {"Authorization": f"Bearer {VALUE}"})
+
 
 if __name__ == "__main__":
     unittest.main()
