@@ -44,6 +44,11 @@ def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _safe_file_stem(name: str) -> str:
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in str(name))
+    return safe.lstrip(".") or "_"
+
+
 def _check_symlinks(base: Path, target: Path) -> None:
     try:
         wake.check_no_symlinks_under(base, target)
@@ -134,8 +139,7 @@ class LocalOrchestrationExecutor:
         return self._orch_dir() / "mailbox"
 
     def _run_path(self, run_id: str) -> Path:
-        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in run_id)
-        return self._runs_dir() / f"{safe}.json"
+        return self._runs_dir() / f"{_safe_file_stem(run_id)}.json"
 
     def _resolved_adapters_root(self) -> Path:
         if self.adapters_root is not None:
@@ -492,6 +496,9 @@ class LocalOrchestrationExecutor:
             })
             sa["orchestration"] = orch
             ap = dict(sa.get("autopilot") or {})
+            ap.pop("launcher", None)
+            ap.pop("resume", None)
+            ap.pop("processed", None)
             ap["nonce"] = nonce
             ap["custody"] = "active"
             sa["autopilot"] = ap
@@ -591,13 +598,21 @@ class LocalOrchestrationExecutor:
                 launcher_pid = raw_lpid
             if isinstance(launched.get("session_id"), str) and launched["session_id"]:
                 extra_fields["session_id"] = launched["session_id"]
+        boot_now = liveness.boot_time(self.reader) if (pid is not None or launcher_pid is not None) else None
         if pid is not None:
             extra_fields["pid"] = pid
             extra_fields["pid_started_at"] = liveness.process_started_at(pid)
-            extra_fields["boot_time"] = liveness.boot_time(self.reader)
+            extra_fields["boot_time"] = boot_now
+        l_started = liveness.process_started_at(launcher_pid) if launcher_pid is not None else None
+        if launcher_pid is not None and pid is None:
+            extra_fields["boot_time"] = boot_now
         wrote = True
         if extra_fields:
             wrote = store.set_guarded(dispatch_id, nonce, **extra_fields)
+        if wrote and launcher_pid is not None:
+            wrote = store.merge_autopilot(
+                dispatch_id, nonce, launcher={"pid": launcher_pid, "started_at": l_started}
+            )
 
         final_row = store.get_run(dispatch_id) or {}
         final_ap = ((final_row.get("start_args") or {}).get("autopilot") or {})
@@ -608,7 +623,6 @@ class LocalOrchestrationExecutor:
                     pid, extra_fields.get("pid_started_at")
                 )
             if launcher_pid is not None and launcher_pid != os.getpid():
-                l_started = liveness.process_started_at(launcher_pid)
                 spawned_states[(launcher_pid, l_started)] = liveness.process_identity(launcher_pid, l_started)
             all_exited = True
             if spawned_states:
@@ -621,12 +635,16 @@ class LocalOrchestrationExecutor:
                 cur_ap = dict(cur_sa.get("autopilot") or {})
                 if cur.get("status") == "manual" and cur_ap.get("custody") not in ("abandoned", "releasing", "released"):
                     cur_ap["custody"] = "stop_unknown"
+                    if launcher_pid is not None:
+                        cur_ap["launcher"] = {"pid": launcher_pid, "started_at": l_started}
                     cur_sa["autopilot"] = cur_ap
                     live_fields: dict[str, Any] = {}
                     if pid is not None and not cur.get("pid"):
                         live_fields["pid"] = pid
                         live_fields["pid_started_at"] = extra_fields.get("pid_started_at")
-                        live_fields["boot_time"] = extra_fields.get("boot_time")
+                        live_fields["boot_time"] = boot_now
+                    elif launcher_pid is not None and not cur.get("boot_time"):
+                        live_fields["boot_time"] = boot_now
                     store.set_fields_if_custody_not(
                         dispatch_id,
                         "manual",
@@ -801,7 +819,7 @@ class LocalOrchestrationExecutor:
 
         receipt_mode = "queued"
         if status_now == "done":
-            prompt_file = self._orch_dir() / "prompts" / f"{dispatch_id}-followup-{ts_ns}.md"
+            prompt_file = self._orch_dir() / "prompts" / f"{_safe_file_stem(dispatch_id)}-followup-{ts_ns}.md"
             try:
                 msgs = wake.queued_inbox_messages(self.state_root, dispatch_id)
                 _write_text_atomic(prompt_file, "\n\n".join(t for _p, t in msgs), root=self.state_root)

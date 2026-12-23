@@ -467,6 +467,44 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertIsNotNone(spawned_ab[0].poll())
         self.assertEqual(store.get_run(captured_ab_id[0])["start_args"]["autopilot"]["custody"], "abandoned")
 
+        # 3h. Dict launcher return with launcher_pid persists launcher/boot_time normally and on stop_unknown race.
+        l_only_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (l_only_proc.kill(), l_only_proc.wait()) if l_only_proc.poll() is None else None)
+        exec_l_dict = LocalOrchestrationExecutor(
+            state_root=self.sr,
+            adapters_root=self.empty_adapters,
+            launcher=lambda spec, did: {"launcher_pid": l_only_proc.pid},
+        )
+        h_ldict = exec_l_dict.start_worker(WorkerSpec(prompt="launcher dict"))
+        ldict_row = store.get_run(h_ldict.dispatch_id)
+        self.assertEqual(ldict_row["start_args"]["autopilot"]["launcher"]["pid"], l_only_proc.pid)
+        self.assertIsNotNone(ldict_row["boot_time"])
+        self.assertEqual(exec_l_dict.show_worker(h_ldict.dispatch_id).liveness, "live")
+        l_only_proc.kill()
+        l_only_proc.wait(timeout=5)
+        self.assertEqual(exec_l_dict.show_worker(h_ldict.dispatch_id).liveness, "exited")
+
+        l_race_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+        self.addCleanup(lambda: (l_race_proc.kill(), l_race_proc.wait()) if l_race_proc.poll() is None else None)
+        race_l_ids: list[str] = []
+
+        def _launch_dict_then_stop(spec: WorkerSpec, did: str) -> dict[str, int]:
+            race_l_ids.append(did)
+            exec_l_race.stop_worker(did)
+            return {"launcher_pid": l_race_proc.pid}
+
+        exec_l_race = LocalOrchestrationExecutor(
+            state_root=self.sr, adapters_root=self.empty_adapters, launcher=_launch_dict_then_stop,
+        )
+        with mock.patch.object(liveness, "process_identity", return_value="unknown"):
+            with self.assertRaises(OrchestrationError) as l_race_err:
+                exec_l_race.start_worker(WorkerSpec(prompt="launcher dict race"))
+        self.assertEqual(l_race_err.exception.code, "invalid_state")
+        l_race_row = store.get_run(race_l_ids[0])
+        self.assertEqual(l_race_row["start_args"]["autopilot"]["custody"], "stop_unknown")
+        self.assertEqual(l_race_row["start_args"]["autopilot"]["launcher"]["pid"], l_race_proc.pid)
+        self.assertIsNotNone(l_race_row["boot_time"])
+
         # 4. release_worker fences before git checks and refuses multi-repo dirty worktrees / unpushed commits.
         wt1 = self.tmp / "multi-r1"
         wt2 = self.tmp / "multi-r2"
@@ -521,16 +559,25 @@ class LocalOrchestrationExecutorTests(unittest.TestCase):
         self.assertFalse(default_db_path(self.sr).exists())
         self.assertFalse((self.sr / "autopilot" / "wake").exists())
 
-        # Re-starting the queued follow-up clears stale PID/boot/error fields from prior attempt.
+        # Re-starting the queued follow-up clears stale PID/boot/error and stale autopilot launcher/resume/processed.
         orch_store.set_fields(
             t1["task_id"], pid=999999, pid_started_at="old-ts", boot_time="old-boot",
             error_code="old_err", error_detail="old detail",
         )
+        sa_stale = dict(orch_store.get_run(t1["task_id"])["start_args"])
+        ap_stale = dict(sa_stale.get("autopilot") or {})
+        ap_stale["launcher"] = {"pid": 888888, "started_at": "old"}
+        ap_stale["processed"] = "manual"
+        sa_stale["autopilot"] = ap_stale
+        orch_store.set_fields(t1["task_id"], start_args=sa_stale)
         self.exec.start_worker(WorkerSpec(task_id=t1["task_id"], run_id=run["run_id"]))
         restarted_row = orch_store.get_run(t1["task_id"])
         self.assertEqual(restarted_row["status"], "running")
         for cleared in ("pid", "pid_started_at", "boot_time", "error_code", "error_detail"):
             self.assertIsNone(restarted_row[cleared])
+        restarted_ap = restarted_row["start_args"]["autopilot"]
+        for stale_key in ("launcher", "resume", "processed"):
+            self.assertNotIn(stale_key, restarted_ap)
 
         # Also verify autopilot.tick() safely skips orchestration-managed queued rows in workflow/runs.db,
         # even when they carry `deps` or `start_args.autopilot.resume`.
@@ -891,23 +938,33 @@ class PluginProviderResolverTests(unittest.TestCase):
         self.assertEqual(non_orch_err2.exception.code, "orchestration_invalid_provider")
 
         # When both plugins_resolution (with fake-a provider) and plugin_layers are passed, explicit
-        # selection in plugin_layers overrides plugins_resolution.providers["orchestration"].
+        # selection in plugin_layers overrides plugins_resolution.providers["orchestration"] for both
+        # resolve_backend_id and resolve_executor.
         loaded_a = plugins.load([("test", plugin_root)], [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["fake-a"], "providers": {"orchestration": "fake-a"}})])
+        override_local_layers = [plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "local"}})]
+        self.assertEqual(resolve_backend_id(loaded_a, plugin_layers=override_local_layers), "local")
         self.assertIsInstance(
-            resolve_executor(
-                loaded_a,
-                plugin_layers=[plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "local"}})],
-                state_root=self.sr,
-            ),
+            resolve_executor(loaded_a, plugin_layers=override_local_layers, state_root=self.sr),
             LocalOrchestrationExecutor,
         )
+        override_c_layers = [plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "fake-c"}})]
+        self.assertEqual(resolve_backend_id(loaded_a, plugin_layers=override_c_layers), "fake-c")
         with self.assertRaises(OrchestrationError) as override_err:
-            resolve_executor(
-                loaded_a,
-                plugin_layers=[plugins.Layer(plugins.MACHINE, "m.json", {"providers": {"orchestration": "fake-c"}})],
-                state_root=self.sr,
-            )
+            resolve_executor(loaded_a, plugin_layers=override_c_layers, state_root=self.sr)
         self.assertEqual(override_err.exception.code, "orchestration_plugin_not_found")
+
+        # Unloaded plugins.resolve() Resolution objects with provider=None fail closed cleanly.
+        unloaded_a = plugins.resolve([("test", plugin_root)], [plugins.Layer(plugins.PROJECT, "p.json", {"enabled": ["fake-a"], "providers": {"orchestration": "fake-a"}})])
+        unloaded_a.providers["orchestration"] = [("fake-a", None)]
+        with self.assertRaises(OrchestrationError) as unloaded_err:
+            resolve_executor(unloaded_a, state_root=self.sr)
+        self.assertEqual(unloaded_err.exception.code, "orchestration_plugin_load_failed")
+
+        self._write_orch_plugin(plugin_root, "local", impl_code=fake_impl.replace("fake-orch", "local"))
+        disabled_local_res = plugins.load([("test", plugin_root)], [plugins.Layer(plugins.PROJECT, "p.json", {"providers": {"orchestration": "local"}})])
+        with self.assertRaises(OrchestrationError) as dis_local_err:
+            resolve_executor(disabled_local_res, state_root=self.sr)
+        self.assertEqual(dis_local_err.exception.code, "orchestration_plugin_disabled")
 
     def test_resolve_real_orca_plugin_via_plugin_loader(self):
         res = plugins.load(
@@ -1132,6 +1189,18 @@ class AdmissionOptOutAndAutoSlotTickTests(unittest.TestCase):
             st_mismatch = autopilot.status(self.sr)
         self.assertEqual(st_mismatch["orchestration"], {"backend": "non-orch-plug"})
         self.assertTrue(any("does not declare an 'orchestration' provider" in w for w in st_mismatch["warnings"]))
+
+        # 6. Missing or corrupt LOOME_PROJECT_CONFIG emits a clear project-config warning without failing.
+        with mock.patch.dict(os.environ, {"LOOME_PROJECT_CONFIG": str(self.tmp / "missing-project.json")}):
+            st_miss_proj = autopilot.status(self.sr)
+        self.assertEqual(st_miss_proj["orchestration"], {"backend": "local"})
+        self.assertTrue(any("unreadable project config" in w for w in st_miss_proj["warnings"]))
+
+        proj_cfg.write_text("{corrupt", encoding="utf-8")
+        with mock.patch.dict(os.environ, {"LOOME_PROJECT_CONFIG": str(proj_cfg)}):
+            st_bad_proj = autopilot.status(self.sr)
+        self.assertEqual(st_bad_proj["orchestration"], {"backend": "local"})
+        self.assertTrue(any("unreadable project config" in w for w in st_bad_proj["warnings"]))
 
 
 if __name__ == "__main__":

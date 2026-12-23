@@ -5309,15 +5309,19 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     env_name = "local"
 
     # Project layer (read-only) when resolvable from cwd / LOOME_PROJECT_CONFIG.
-    try:
+    raw_proj_env = os.environ.get("LOOME_PROJECT_CONFIG", "").strip()
+    if raw_proj_env and os.path.islink(raw_proj_env):
+        warnings.append(f"refusing symlinked project config {raw_proj_env}")
+    else:
         import config as delivery_config
-        proj_cfg = delivery_config.load()
-        if proj_cfg.path is not None and not proj_cfg.path.is_symlink() and proj_cfg.path.is_file():
-            pdata = json.loads(proj_cfg.path.read_text(encoding="utf-8"))
-            if isinstance(pdata, dict) and "plugins" in pdata:
-                layers.append(plugins.Layer(plugins.PROJECT, str(proj_cfg.path), pdata.get("plugins")))
-    except Exception:  # noqa: BLE001 - missing or unreadable project config must not block status
-        pass
+        try:
+            proj_cfg = delivery_config.load()
+            if proj_cfg.path is not None and not proj_cfg.path.is_symlink() and proj_cfg.path.is_file():
+                pdata = json.loads(proj_cfg.path.read_text(encoding="utf-8"))
+                if isinstance(pdata, dict) and "plugins" in pdata:
+                    layers.append(plugins.Layer(plugins.PROJECT, str(proj_cfg.path), pdata.get("plugins")))
+        except (delivery_config.ConfigError, OSError, ValueError) as exc:
+            warnings.append(f"ignoring unreadable project config: {exc}")
 
     # Machine layer: prefer sr / environment.json; fall back to ~/.loome/local/environment.json only if absent.
     sr_env = sr / "environment.json"

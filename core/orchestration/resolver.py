@@ -87,6 +87,9 @@ def resolve_backend_id(
                 detail={"problems": problems},
             )
 
+    if explicit is not None:
+        return explicit
+
     providers = (getattr(res, "providers", {}) or {}).get("orchestration") or []
     if providers:
         pid = providers[0][0]
@@ -107,9 +110,6 @@ def resolve_backend_id(
                 detail={"orchestration": prob_id, "problems": problems},
             )
         return prob_id.strip()
-
-    if explicit is not None:
-        return explicit
 
     candidates = _enabled_orchestration_plugins(res)
     if len(candidates) == 1:
@@ -307,7 +307,11 @@ def resolve_executor(
             detail={"orchestration": pid},
         )
     pid = pid.strip()
-    if pid == "local" and provider in (None, LocalOrchestrationExecutor):
+    if provider is None:
+        if pid == "local" and "local" not in plugin_map:
+            return _instantiate_local(state_root, local_kwargs, extra)
+        _raise_provider_problem(res, problems, pid)
+    if pid == "local" and provider is LocalOrchestrationExecutor:
         return _instantiate_local(state_root, local_kwargs, extra)
 
     if isinstance(provider, OrchestrationExecutor) and not isinstance(provider, type):
