@@ -193,9 +193,15 @@ def _open_db(path: Path, *, chmod_parent: bool = False) -> sqlite3.Connection:
 def _open_db_readonly(path: Path) -> sqlite3.Connection:
     if path.is_symlink():
         raise TelemetryError(f"telemetry database path must not be a symlink: {path}", "invalid")
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=5000")
+    conn = None
+    try:
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+    except sqlite3.Error as exc:
+        if conn is not None:
+            conn.close()
+        raise TelemetryError(f"failed to open telemetry db: {exc}", code="invalid") from exc
     return conn
 
 
@@ -382,6 +388,8 @@ def sync(
                     try:
                         pre_st = path.lstat()
                     except OSError:
+                        continue
+                    if not stat.S_ISREG(pre_st.st_mode):
                         continue
                     path_key = str(path)
                     row = bookmarks.get(path_key)
@@ -716,7 +724,7 @@ def snapshot(
                 """,
                 params,
             ).fetchall()
-        except sqlite3.DatabaseError as exc:
+        except sqlite3.Error as exc:
             # Handle initializing database where events table is not yet committed.
             if isinstance(exc, sqlite3.OperationalError) and "no such table" in str(exc).lower():
                 rows = []

@@ -604,9 +604,21 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         self._metrics_snap_gen = -1
         self._metrics_gen = 0
         self._metrics_error: telemetry.TelemetryError | None = None
+        self._metrics_last_allowed: bool | None = None
         self._metrics_synced_window = 0
         self._metrics_thread: threading.Thread | None = None
         super().__init__(server_address, WorkbenchHandler)
+
+    def _clear_metrics_for_disabled(self) -> None:
+        with self._metrics_sync_lock:
+            with self._metrics_lock:
+                self._metrics_snap = None
+                self._metrics_snap_gen = 0
+                self._metrics_error = None
+                self._metrics_cache.clear()
+                self._metrics_synced_window = 0
+                self._metrics_gen += 1
+                self._metrics_last_allowed = False
 
     def _store_metrics_cache(
         self,
@@ -648,6 +660,10 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             t.start()
 
     def _refresh_default_metrics(self) -> None:
+        allowed, _reason = telemetry.consent_status()
+        if not allowed:
+            self._clear_metrics_for_disabled()
+            return
         with self._metrics_sync_lock:
             target_win = max(60, self._metrics_synced_window)
             try:
@@ -656,8 +672,16 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
                     adapters_root=self.adapters_root,
                     window_min=target_win,
                 )
-                if not sync_res.get("consent_disabled"):
-                    self._metrics_synced_window = max(self._metrics_synced_window, target_win)
+                if sync_res.get("consent_disabled"):
+                    with self._metrics_lock:
+                        self._metrics_snap = None
+                        self._metrics_snap_gen = 0
+                        self._metrics_error = None
+                        self._metrics_cache.clear()
+                        self._metrics_synced_window = 0
+                        self._metrics_gen += 1
+                        self._metrics_last_allowed = False
+                    return
                 default_snap = telemetry.snapshot(
                     self.state_root,
                     window_min=60,
@@ -666,6 +690,16 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
                     refresh=False,
                     adapters_root=self.adapters_root,
                 )
+                if default_snap.get("consent_disabled"):
+                    with self._metrics_lock:
+                        self._metrics_snap = None
+                        self._metrics_snap_gen = 0
+                        self._metrics_error = None
+                        self._metrics_cache.clear()
+                        self._metrics_synced_window = 0
+                        self._metrics_gen += 1
+                        self._metrics_last_allowed = False
+                    return
             except Exception as exc:  # noqa: BLE001 - surface error on /api/metrics instead of freezing stale snapshot
                 err = exc if isinstance(exc, telemetry.TelemetryError) else telemetry.TelemetryError(str(exc), code="invalid")
                 with self._metrics_lock:
@@ -674,8 +708,12 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
                     self._metrics_snap_gen = -1
                     self._metrics_cache.pop((60, 15, None), None)
                     self._metrics_error = err
+                    self._metrics_last_allowed = True
                 return
             with self._metrics_lock:
+                self._metrics_synced_window = max(self._metrics_synced_window, target_win)
+                self._metrics_error = None
+                self._metrics_last_allowed = True
                 self._metrics_gen += 1
                 gen = self._metrics_gen
         self._store_metrics_cache((60, 15, None), default_snap, gen=gen, authoritative_default=True)
@@ -705,35 +743,93 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
     def build_metrics(self, window_min: int = 60, active_min: int = 15, host: str | None = None) -> dict:
         telemetry.validate_windows(window_min, active_min)
         self._ensure_metrics_thread()
-        needed = max(window_min, active_min)
+        key = (window_min, active_min, host)
         allowed, _reason = telemetry.consent_status()
+        if not allowed:
+            self._clear_metrics_for_disabled()
+            return telemetry.snapshot(
+                self.state_root,
+                window_min=window_min,
+                active_min=active_min,
+                host=host,
+                refresh=False,
+                adapters_root=self.adapters_root,
+            )
+        needed = max(window_min, active_min)
         with self._metrics_lock:
-            prev_snap = self._metrics_snap
-            consent_enabled_now = allowed and prev_snap is not None and bool(prev_snap.get("consent_disabled"))
-            consent_revoked_now = (not allowed) and prev_snap is not None and not bool(prev_snap.get("consent_disabled"))
-            if consent_revoked_now:
-                self._metrics_gen += 1
-                self._metrics_snap = None
-                self._metrics_snap_gen = -1
-                self._metrics_error = None
-                self._metrics_cache.clear()
-        if allowed and (consent_enabled_now or needed > self._metrics_synced_window):
+            needs_sync = (self._metrics_last_allowed is False) or (needed > self._metrics_synced_window)
+        if needs_sync:
             with self._metrics_sync_lock:
-                sync_win = max(60, needed, self._metrics_synced_window)
                 with self._metrics_lock:
-                    still_consent_flip = self._metrics_snap is not None and bool(self._metrics_snap.get("consent_disabled"))
-                if still_consent_flip or needed > self._metrics_synced_window:
+                    consent_enabled_now = (
+                        self._metrics_last_allowed is False
+                        or (self._metrics_snap is not None and bool(self._metrics_snap.get("consent_disabled")))
+                    )
+                    sync_needed = consent_enabled_now or (needed > self._metrics_synced_window)
+                    sync_win = max(60, needed, self._metrics_synced_window)
+                if sync_needed:
                     sync_res = telemetry.sync(
                         self.state_root,
                         adapters_root=self.adapters_root,
                         window_min=sync_win,
                     )
-                    if not sync_res.get("consent_disabled"):
-                        self._metrics_synced_window = max(self._metrics_synced_window, sync_win)
+                    if sync_res.get("consent_disabled"):
                         with self._metrics_lock:
-                            self._metrics_gen += 1
+                            self._metrics_snap = None
+                            self._metrics_snap_gen = 0
                             self._metrics_error = None
-        key = (window_min, active_min, host)
+                            self._metrics_cache.clear()
+                            self._metrics_synced_window = 0
+                            self._metrics_gen += 1
+                            self._metrics_last_allowed = False
+                        return telemetry.snapshot(
+                            self.state_root,
+                            window_min=window_min,
+                            active_min=active_min,
+                            host=host,
+                            refresh=False,
+                            adapters_root=self.adapters_root,
+                        )
+                    default_snap = (
+                        telemetry.snapshot(
+                            self.state_root,
+                            window_min=60,
+                            active_min=15,
+                            host=None,
+                            refresh=False,
+                            adapters_root=self.adapters_root,
+                        )
+                        if key == (60, 15, None)
+                        else None
+                    )
+                    if default_snap is not None and default_snap.get("consent_disabled"):
+                        with self._metrics_lock:
+                            self._metrics_snap = None
+                            self._metrics_snap_gen = 0
+                            self._metrics_error = None
+                            self._metrics_cache.clear()
+                            self._metrics_synced_window = 0
+                            self._metrics_gen += 1
+                            self._metrics_last_allowed = False
+                        return default_snap
+                    with self._metrics_lock:
+                        if consent_enabled_now:
+                            self._metrics_cache.clear()
+                        if consent_enabled_now or (self._metrics_snap is not None and bool(self._metrics_snap.get("consent_disabled"))):
+                            self._metrics_snap = None
+                            self._metrics_snap_gen = 0
+                        self._metrics_last_allowed = True
+                        self._metrics_error = None
+                        self._metrics_synced_window = max(self._metrics_synced_window, sync_win)
+                        self._metrics_gen += 1
+                        gen = self._metrics_gen
+                    if default_snap is not None:
+                        self._store_metrics_cache((60, 15, None), default_snap, gen=gen, authoritative_default=True)
+                        return default_snap
+        else:
+            with self._metrics_lock:
+                if self._metrics_last_allowed is None:
+                    self._metrics_last_allowed = True
         now = time.monotonic()
         with self._metrics_lock:
             cur_gen = self._metrics_gen
@@ -754,6 +850,9 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             refresh=False,
             adapters_root=self.adapters_root,
         )
+        if snap.get("consent_disabled"):
+            self._clear_metrics_for_disabled()
+            return snap
         self._store_metrics_cache(key, snap, gen=cur_gen, authoritative_default=False)
         return snap
 
