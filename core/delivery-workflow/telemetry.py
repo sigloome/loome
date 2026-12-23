@@ -15,18 +15,26 @@ import json
 import math
 import os
 import sqlite3
+import threading
 import time
 from collections import defaultdict
 from pathlib import Path
 from typing import Any, Mapping
 
 import quota_runs
+import signals
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 CTX_ALERT_THRESHOLD = 200_000
 API_SLOW_ALERT_MS = 60_000
 SERIAL_SINGLE_TOOL_STREAK = 5
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
+
+_ADAPTER_CACHE_LOCK = threading.Lock()
+_ADAPTER_CACHE: dict[
+    str,
+    tuple[tuple[tuple[str, int, int], ...], list[tuple[str, Any]], list[str]],
+] = {}
 
 
 class TelemetryError(ValueError):
@@ -61,8 +69,34 @@ def _cache_hit_rate(input_uncached: int, cache_read: int, cache_write: int) -> f
     return round(cache_read / denom, 4)
 
 
+def consent_status(
+    *,
+    env: Mapping[str, str] | None = None,
+    install_root: Path | None = None,
+    user_root: Path | None = None,
+) -> tuple[bool, str | None]:
+    """Enforce PV-1 (`sessions: true`) and PV-6 (refuse `bot`/`cloud` environments)."""
+    eff_env = os.environ if env is None else env
+    if user_root is None:
+        home_val = eff_env.get("HOME")
+        uroot = (Path(home_val).expanduser() / ".loome") if home_val else (Path.home() / ".loome")
+    else:
+        uroot = Path(user_root)
+    iroot = Path(install_root) if install_root is not None else LOOME_ROOT
+    person_pipe, env_name = signals.person_pipeline_state(install_root=iroot, user_root=uroot)
+    if env_name in signals.NO_SESSION_ENVS:
+        return False, f"telemetry disabled in {env_name} environment (PV-6)"
+    if person_pipe.get("sessions") is not True:
+        return False, "transcript consent disabled (set delivery.pipeline.sessions=true to enable, PV-1)"
+    return True, None
+
+
 def _open_db(path: Path) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
     conn = sqlite3.connect(str(path), timeout=15)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL")
@@ -84,6 +118,7 @@ def _open_db(path: Path) -> sqlite3.Connection:
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             host TEXT NOT NULL,
             session_id TEXT NOT NULL,
+            source_path TEXT,
             ts_ms INTEGER NOT NULL,
             kind TEXT NOT NULL,
             model TEXT,
@@ -102,37 +137,77 @@ def _open_db(path: Path) -> sqlite3.Connection:
         CREATE INDEX IF NOT EXISTS idx_events_session ON events(host, session_id, ts_ms);
         """
     )
+    cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(events)").fetchall()}
+    if "source_path" not in cols:
+        conn.execute("ALTER TABLE events ADD COLUMN source_path TEXT")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source_path ON events(host, session_id, source_path)")
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return conn
+
+
+def _open_db_readonly(path: Path) -> sqlite3.Connection:
+    wal = path.with_name(path.name + "-wal")
+    mode = "mode=ro" if wal.exists() else "immutable=1"
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?{mode}", uri=True, timeout=15)
+    conn.row_factory = sqlite3.Row
     return conn
 
 
 def discover_adapters(adapters_root: Path | None = None) -> tuple[list[tuple[str, Any]], list[str]]:
-    """Load `adapters/*/transcripts/transcripts.py` modules exposing telemetry hooks."""
+    """Load and cache `adapters/*/transcripts/transcripts.py` modules exposing telemetry hooks."""
     root = Path(adapters_root) if adapters_root is not None else (LOOME_ROOT / "adapters")
-    mods: list[tuple[str, Any]] = []
-    errors: list[str] = []
     if not root.is_dir():
-        return mods, errors
+        return [], []
+    cache_key = str(root.resolve())
+    candidates: list[tuple[Path, str, int, int]] = []
+    sig_items: list[tuple[str, int, int]] = []
     for mod_path in sorted(root.glob("*/transcripts/transcripts.py")):
-        adapter = mod_path.parents[1].name
-        mod_name = f"_loome_telemetry_{adapter.replace('-', '_')}"
-        spec = importlib.util.spec_from_file_location(mod_name, mod_path)
-        if spec is None or spec.loader is None:
-            errors.append(f"{adapter}: cannot load transcripts module")
-            continue
-        mod = importlib.util.module_from_spec(spec)
         try:
-            spec.loader.exec_module(mod)
-        except Exception as exc:  # noqa: BLE001 - isolate broken adapter
-            errors.append(f"{adapter}: {type(exc).__name__}: {exc}")
+            st = mod_path.stat()
+        except OSError:
             continue
-        if callable(getattr(mod, "discover_telemetry_files", None)) and callable(
-            getattr(mod, "parse_telemetry_line", None)
-        ):
-            mods.append((adapter, mod))
-    return mods, errors
+        pstr = str(mod_path)
+        candidates.append((mod_path, pstr, st.st_mtime_ns, st.st_size))
+        sig_items.append((pstr, st.st_mtime_ns, st.st_size))
+    sig = tuple(sig_items)
+    with _ADAPTER_CACHE_LOCK:
+        cached = _ADAPTER_CACHE.get(cache_key)
+        if cached is not None and cached[0] == sig:
+            return cached[1], list(cached[2])
+        mods: list[tuple[str, Any]] = []
+        errors: list[str] = []
+        for mod_path, _pstr, _mtime_ns, _size in candidates:
+            adapter = mod_path.parents[1].name
+            mod_name = f"_loome_telemetry_{adapter.replace('-', '_')}"
+            spec = importlib.util.spec_from_file_location(mod_name, mod_path)
+            if spec is None or spec.loader is None:
+                errors.append(f"{adapter}: cannot load transcripts module")
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            try:
+                spec.loader.exec_module(mod)
+            except Exception as exc:  # noqa: BLE001 - isolate broken adapter
+                errors.append(f"{adapter}: {type(exc).__name__}: {exc}")
+                continue
+            if callable(getattr(mod, "discover_telemetry_files", None)) and callable(
+                getattr(mod, "parse_telemetry_line", None)
+            ):
+                mods.append((adapter, mod))
+        _ADAPTER_CACHE[cache_key] = (sig, mods, errors)
+        return mods, list(errors)
 
 
-def _upsert_event(conn: sqlite3.Connection, host: str, session_id: str, ev: dict[str, Any]) -> None:
+def _upsert_event(
+    conn: sqlite3.Connection,
+    host: str,
+    session_id: str,
+    ev: dict[str, Any],
+    *,
+    source_path: str | None = None,
+) -> None:
     ts_ms = ev.get("ts_ms")
     kind = ev.get("kind")
     if not isinstance(ts_ms, int) or kind not in ("api", "tool", "hook", "human"):
@@ -143,6 +218,7 @@ def _upsert_event(conn: sqlite3.Connection, host: str, session_id: str, ev: dict
     vals = (
         host,
         session_id,
+        source_path,
         ts_ms,
         kind,
         str(ev.get("model")) if ev.get("model") else None,
@@ -160,11 +236,12 @@ def _upsert_event(conn: sqlite3.Connection, host: str, session_id: str, ev: dict
         conn.execute(
             """
             INSERT INTO events (
-                host, session_id, ts_ms, kind, model, dedup_key,
+                host, session_id, source_path, ts_ms, kind, model, dedup_key,
                 duration_ms, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, context_tokens, tool_calls, tool_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(host, session_id, dedup_key) DO UPDATE SET
+                source_path = COALESCE(excluded.source_path, events.source_path),
                 ts_ms = excluded.ts_ms,
                 kind = excluded.kind,
                 model = COALESCE(excluded.model, events.model),
@@ -183,10 +260,10 @@ def _upsert_event(conn: sqlite3.Connection, host: str, session_id: str, ev: dict
         conn.execute(
             """
             INSERT INTO events (
-                host, session_id, ts_ms, kind, model, dedup_key,
+                host, session_id, source_path, ts_ms, kind, model, dedup_key,
                 duration_ms, input_tokens, output_tokens, cache_read_tokens,
                 cache_write_tokens, context_tokens, tool_calls, tool_name
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             vals,
         )
@@ -199,10 +276,28 @@ def sync(
     adapters_root: Path | None = None,
     db_path: Path | None = None,
     now_ms: int | None = None,
+    window_min: int | None = None,
+    install_root: Path | None = None,
+    user_root: Path | None = None,
 ) -> dict[str, Any]:
     """Incrementally ingest new JSONL lines from all discovered transcript adapters."""
     eff_env = os.environ if env is None else env
+    allowed, reason = consent_status(env=eff_env, install_root=install_root, user_root=user_root)
+    if not allowed:
+        return {
+            "files_scanned": 0,
+            "files_updated": 0,
+            "events_ingested": 0,
+            "errors": [],
+            "consent_disabled": True,
+            "disabled_reason": reason,
+        }
     now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    since_mtime = (
+        (now_val / 1000.0) - max(int(window_min), 60) * 60 - 3600
+        if window_min is not None
+        else None
+    )
     target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
     mods, errors = discover_adapters(adapters_root)
     files_scanned = 0
@@ -211,6 +306,12 @@ def sync(
 
     conn = _open_db(target_db)
     try:
+        bookmarks = {
+            str(r["path"]): r
+            for r in conn.execute(
+                "SELECT path, inode, byte_offset, file_size, mtime_ns, state_json FROM bookmarks"
+            ).fetchall()
+        }
         for adapter_name, mod in mods:
             try:
                 discovered = list(mod.discover_telemetry_files(eff_env))
@@ -227,10 +328,10 @@ def sync(
                 if st.st_size == 0:
                     continue
                 path_key = str(path)
-                row = conn.execute(
-                    "SELECT inode, byte_offset, file_size, mtime_ns, state_json FROM bookmarks WHERE path = ?",
-                    (path_key,),
-                ).fetchone()
+                row = bookmarks.get(path_key)
+                if row is None and since_mtime is not None and st.st_mtime < since_mtime:
+                    # Do not bookmark skipped ancient files so a wider future window can still scan them.
+                    continue
                 if (
                     row is not None
                     and int(row["inode"]) == st.st_ino
@@ -256,6 +357,7 @@ def sync(
                 if offset == 0 and st.st_size > MAX_FILE_READ_BYTES:
                     offset = st.st_size - MAX_FILE_READ_BYTES
                     seek_to_newline = True
+                    state["tail_seeked"] = True
                 else:
                     seek_to_newline = False
 
@@ -298,11 +400,11 @@ def sync(
                 with conn:
                     if reset_events:
                         conn.execute(
-                            "DELETE FROM events WHERE host = ? AND session_id = ?",
-                            (host, session_id),
+                            "DELETE FROM events WHERE host = ? AND session_id = ? AND source_path = ?",
+                            (host, session_id, path_key),
                         )
                     for ev in file_events:
-                        _upsert_event(conn, host, session_id, ev)
+                        _upsert_event(conn, host, session_id, ev, source_path=path_key)
                     conn.execute(
                         """
                         INSERT INTO bookmarks (
@@ -341,6 +443,8 @@ def sync(
         "files_updated": files_updated,
         "events_ingested": events_ingested,
         "errors": errors,
+        "consent_disabled": False,
+        "disabled_reason": None,
     }
 
 
@@ -391,18 +495,82 @@ def snapshot(
     env: Mapping[str, str] | None = None,
     adapters_root: Path | None = None,
     db_path: Path | None = None,
+    install_root: Path | None = None,
+    user_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build the telemetry snapshot with duration breakdown, TPM, model latency, quota, and anomalies."""
     if window_min <= 0:
         raise TelemetryError("window_min must be > 0", "usage")
     if active_min <= 0:
         raise TelemetryError("active_min must be > 0", "usage")
+    eff_env = os.environ if env is None else env
     now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    allowed, reason = consent_status(env=eff_env, install_root=install_root, user_root=user_root)
+    if not allowed:
+        return {
+            "generated_at": _utc_iso(now_val),
+            "window_minutes": int(window_min),
+            "active_minutes": int(active_min),
+            "consent_disabled": True,
+            "disabled_reason": reason,
+            "sync": {
+                "files_scanned": 0,
+                "files_updated": 0,
+                "events_ingested": 0,
+                "errors": [],
+                "consent_disabled": True,
+                "disabled_reason": reason,
+            },
+            "durations_ms": {
+                "api_ms": 0,
+                "tool_ms": 0,
+                "hook_ms": 0,
+                "human_wait_ms": 0,
+                "total_ms": 0,
+                "shares": {"api": 0.0, "tool": 0.0, "hook": 0.0, "human_wait": 0.0},
+            },
+            "tokens": {
+                "input": 0,
+                "output": 0,
+                "cache_read": 0,
+                "cache_write": 0,
+                "total": 0,
+                "cache_hit_rate": 0.0,
+            },
+            "tpm": {
+                "window_1m": 0,
+                "window_5m": 0.0,
+                "tokens_5m_total": 0,
+                "by_host_1m": {},
+                "by_host_5m": {},
+            },
+            "models": [],
+            "quota": _quota_summary(state_root, now_val),
+            "active_sessions": [],
+            "anomalies": [],
+        }
+
     target_db = Path(db_path) if db_path is not None else default_db_path(state_root)
     sync_info = (
-        sync(state_root, env=env, adapters_root=adapters_root, db_path=target_db, now_ms=now_val)
+        sync(
+            state_root,
+            env=eff_env,
+            adapters_root=adapters_root,
+            db_path=target_db,
+            now_ms=now_val,
+            window_min=window_min,
+            install_root=install_root,
+            user_root=user_root,
+        )
         if refresh
-        else {"files_scanned": 0, "files_updated": 0, "events_ingested": 0, "errors": []}
+        else {
+            "files_scanned": 0,
+            "files_updated": 0,
+            "events_ingested": 0,
+            "errors": [],
+            "consent_disabled": False,
+            "disabled_reason": None,
+        }
     )
 
     win_cutoff = now_val - int(window_min * 60 * 1000)
@@ -419,7 +587,7 @@ def snapshot(
     session_rows: dict[tuple[str, str], list[sqlite3.Row]] = defaultdict(list)
 
     if target_db.is_file():
-        conn = _open_db(target_db)
+        conn = _open_db_readonly(target_db)
         try:
             params: list[Any] = [min(win_cutoff, active_cutoff, tpm_5m_cutoff)]
             where = "ts_ms >= ? AND ts_ms <= ?"
@@ -592,6 +760,8 @@ def snapshot(
         "generated_at": _utc_iso(now_val),
         "window_minutes": int(window_min),
         "active_minutes": int(active_min),
+        "consent_disabled": False,
+        "disabled_reason": None,
         "sync": sync_info,
         "durations_ms": {
             "api_ms": api_ms,

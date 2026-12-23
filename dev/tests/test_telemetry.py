@@ -6,8 +6,11 @@ Uses fake HOME, isolated state root, and synthetic JSONL fixtures for Antigravit
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
+import sqlite3
+import stat
 import sys
 import threading
 import unittest
@@ -35,12 +38,34 @@ def _write_jsonl(path: Path, records: list[dict], trailing_partial: str = "") ->
 
 
 class TelemetryTests(WorkbenchCase):
+    _OVERRIDE_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
+
     def setUp(self):
         super().setUp()
         self.home = self.tmp / "home"
         self.home.mkdir(parents=True, exist_ok=True)
         self.env["HOME"] = str(self.home)
+        for var in self._OVERRIDE_ENV_VARS:
+            self.env.pop(var, None)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for var in self._OVERRIDE_ENV_VARS:
+            if var in os.environ:
+                old = os.environ.pop(var)
+                self.addCleanup(os.environ.__setitem__, var, old)
         self.base_ms = int(dt.datetime(2026, 12, 23, 8, 0, 0, tzinfo=dt.timezone.utc).timestamp() * 1000)
+
+    def _enable_consent(self, *, env_name: str = "local", sessions: bool = True) -> None:
+        cfg_dir = self.home / ".loome" / "local"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "environment.json").write_text(
+            json.dumps({
+                "env": env_name,
+                "delivery": {"pipeline": {"sessions": sessions}},
+            }),
+            encoding="utf-8",
+        )
 
     def _seed_antigravity(self) -> Path:
         t = self.base_ms
@@ -215,6 +240,7 @@ class TelemetryTests(WorkbenchCase):
         )
 
     def test_unified_parsing_metrics_anomalies_and_quota(self):
+        self._enable_consent()
         self._seed_antigravity()
         self._seed_claude()
         self._seed_codex()
@@ -228,6 +254,11 @@ class TelemetryTests(WorkbenchCase):
             env={"HOME": str(self.home)},
             adapters_root=REPO / "adapters",
         )
+
+        # DB directory and file permissions are owner-only (0o700 / 0o600)
+        db_file = telemetry.default_db_path(self.sr)
+        self.assertEqual(stat.S_IMODE(db_file.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(db_file.stat().st_mode), 0o600)
 
         # All 3 hosts discovered and ingested
         hosts = {m["host"] for m in snap["models"]}
@@ -278,6 +309,7 @@ class TelemetryTests(WorkbenchCase):
         self.assertEqual(sync2["events_ingested"], 0)
 
     def test_incremental_partial_line_and_truncation_reset(self):
+        self._enable_consent()
         p = self.home / ".claude" / "projects" / "demo" / "inc-1.jsonl"
         r1 = {
             "type": "assistant",
@@ -323,6 +355,7 @@ class TelemetryTests(WorkbenchCase):
         self.assertEqual(snap2["tokens"]["output"], 75)
 
     def test_cli_metrics_and_workbench_api_sse(self):
+        self._enable_consent()
         self._seed_claude()
         out = self.ok("metrics", "--window-min", "60", "--host", "claude-code")
         self.assertIn("durations_ms", out)
@@ -330,41 +363,292 @@ class TelemetryTests(WorkbenchCase):
         self.assertIn("models", out)
         self.assertIn("anomalies", out)
 
-        with mock.patch.dict(os.environ, {"HOME": str(self.home)}):
-            srv = workbench_server.create_server(
-                state_root=self.sr,
-                host="127.0.0.1",
-                port=0,
-                adapters_root=REPO / "adapters",
-            )
-            port = srv.server_address[1]
-            t = threading.Thread(target=srv.serve_forever, daemon=True)
-            t.start()
-            try:
-                html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
-                self.assertIn('data-tab="telemetry"', html)
-                self.assertIn("view-telemetry", html)
+        srv = workbench_server.create_server(
+            state_root=self.sr,
+            host="127.0.0.1",
+            port=0,
+            adapters_root=REPO / "adapters",
+        )
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            html = urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5).read().decode("utf-8")
+            self.assertIn('data-tab="telemetry"', html)
+            self.assertIn("view-telemetry", html)
+            self.assertIn("remaining_fraction != null", html)
 
-                raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics?window_min=60", timeout=5).read().decode("utf-8")
-                data = json.loads(raw)
-                self.assertIn("durations_ms", data)
-                self.assertIn("tpm", data)
+            raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics?window_min=60", timeout=5).read().decode("utf-8")
+            data = json.loads(raw)
+            self.assertIn("durations_ms", data)
+            self.assertIn("tpm", data)
+            self.assertFalse(data["consent_disabled"])
 
-                # Read SSE stream until `event: metrics` is received
-                req = urllib.request.Request(f"http://127.0.0.1:{port}/api/events")
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    seen_metrics = False
-                    for _ in range(20):
-                        line = resp.readline().decode("utf-8")
-                        if line.startswith("event: metrics"):
-                            seen_metrics = True
-                            break
-                    self.assertTrue(seen_metrics, "expected SSE event: metrics")
-            finally:
-                srv.stop_event.set()
-                srv.shutdown()
-                srv.server_close()
-                t.join(timeout=3)
+            # Read SSE stream until `event: metrics` is received
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/api/events")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                seen_metrics = False
+                for _ in range(20):
+                    line = resp.readline().decode("utf-8")
+                    if line.startswith("event: metrics"):
+                        seen_metrics = True
+                        break
+                self.assertTrue(seen_metrics, "expected SSE event: metrics")
+        finally:
+            srv.stop_event.set()
+            srv.shutdown()
+            srv.server_close()
+            t.join(timeout=3)
+
+    def test_privacy_consent_and_no_session_envs(self):
+        self._seed_claude()
+        env = {"HOME": str(self.home)}
+        db_file = telemetry.default_db_path(self.sr)
+
+        # Default (no consent): disabled, no DB created, zero events
+        snap_off = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertTrue(snap_off["consent_disabled"])
+        self.assertTrue(snap_off["disabled_reason"])
+        self.assertEqual(snap_off["models"], [])
+        self.assertFalse(db_file.exists())
+
+        # bot and cloud environments refused even with sessions=true (PV-6)
+        for env_name in ("bot", "cloud"):
+            self._enable_consent(env_name=env_name, sessions=True)
+            s = telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+            self.assertTrue(s["consent_disabled"])
+            self.assertIn(env_name, s["disabled_reason"])
+            self.assertFalse(db_file.exists())
+
+        # local with sessions=true allowed
+        self._enable_consent(env_name="local", sessions=True)
+        snap_on = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertFalse(snap_on["consent_disabled"])
+        self.assertIsNone(snap_on["disabled_reason"])
+        self.assertEqual(len(snap_on["models"]), 1)
+        self.assertTrue(db_file.exists())
+
+        # Switching consent back off must also suppress cached read-only snapshot
+        self._enable_consent(env_name="local", sessions=False)
+        snap_revoked = telemetry.snapshot(
+            self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms
+        )
+        self.assertTrue(snap_revoked["consent_disabled"])
+        self.assertEqual(snap_revoked["models"], [])
+
+    def test_cold_scan_mtime_window_skips_old_files_without_bookmarking(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        old_p = self.home / ".claude" / "projects" / "demo" / "old-sess.jsonl"
+        _write_jsonl(old_p, [{
+            "type": "assistant",
+            "sessionId": "old-sess",
+            "timestamp": _iso(self.base_ms - 5 * 3600_000),
+            "message": {
+                "id": "m-old",
+                "model": "claude-old",
+                "usage": {"input_tokens": 100, "output_tokens": 50},
+            },
+        }])
+        old_ts = (self.base_ms / 1000.0) - 5 * 3600
+        os.utime(old_p, (old_ts, old_ts))
+
+        # 60m window (+1h grace = 2h cutoff) skips 5h-old file and does NOT bookmark it
+        s1 = telemetry.sync(
+            self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms, window_min=60
+        )
+        self.assertEqual(s1["files_updated"], 0)
+        self.assertEqual(s1["events_ingested"], 0)
+
+        # Wider window (600m = 10h) picks it up because it was not bookmarked
+        s2 = telemetry.sync(
+            self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms, window_min=600
+        )
+        self.assertEqual(s2["files_updated"], 1)
+        self.assertEqual(s2["events_ingested"], 1)
+
+    def test_readonly_snapshot_and_scoped_reset_events(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p_a = self.home / ".claude" / "projects" / "proj-a" / "shared-sid.jsonl"
+        p_b = self.home / ".claude" / "projects" / "proj-b" / "shared-sid.jsonl"
+        rec_a = {
+            "type": "assistant",
+            "sessionId": "shared-sid",
+            "timestamp": _iso(self.base_ms - 10_000),
+            "message": {"id": "ma-1", "model": "claude-a", "usage": {"input_tokens": 10, "output_tokens": 100}},
+        }
+        rec_b = {
+            "type": "assistant",
+            "sessionId": "shared-sid",
+            "timestamp": _iso(self.base_ms - 8_000),
+            "message": {"id": "mb-1", "model": "claude-b", "usage": {"input_tokens": 10, "output_tokens": 200}},
+        }
+        _write_jsonl(p_a, [rec_a])
+        _write_jsonl(p_b, [rec_b])
+        telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+
+        # Truncate file A to an empty valid line; file B events for same session_id must survive
+        _write_jsonl(p_a, [{"type": "user", "sessionId": "shared-sid", "timestamp": _iso(self.base_ms - 5_000), "message": {"role": "user", "content": ""}}])
+        telemetry.sync(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+
+        # Checkpoint & remove WAL/SHM to verify refresh=False creates no side files
+        db_file = telemetry.default_db_path(self.sr)
+        conn = sqlite3.connect(str(db_file))
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.close()
+        wal = db_file.with_name(db_file.name + "-wal")
+        shm = db_file.with_name(db_file.name + "-shm")
+        if wal.exists():
+            wal.unlink()
+        if shm.exists():
+            shm.unlink()
+
+        snap = telemetry.snapshot(self.sr, refresh=False, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(snap["tokens"]["output"], 200)
+        self.assertFalse(wal.exists())
+        self.assertFalse(shm.exists())
+
+    def test_claude_split_chunk_parallel_tools_hook_and_synthetic(self):
+        self._enable_consent()
+        env = {"HOME": str(self.home)}
+        p = self.home / ".claude" / "projects" / "demo" / "cc-parallel.jsonl"
+        recs = []
+        cur = self.base_ms - 120_000
+        # 5 consecutive turns each issuing 3 parallel tool_use blocks across 3 split streaming lines
+        for turn in range(5):
+            recs.append({
+                "type": "user",
+                "sessionId": "cc-parallel",
+                "timestamp": _iso(cur),
+                "origin": {"kind": "human"},
+                "message": {"role": "user", "content": f"step {turn}"},
+            })
+            cur += 1_000
+            mid = f"msg-par-{turn}"
+            for idx in range(3):
+                recs.append({
+                    "type": "assistant",
+                    "sessionId": "cc-parallel",
+                    "timestamp": _iso(cur + idx * 100),
+                    "message": {
+                        "id": mid,
+                        "model": "claude-par",
+                        "content": [{"type": "tool_use", "id": f"tu-{turn}-{idx}", "name": "Read", "input": {}}],
+                        "usage": {"input_tokens": 500, "output_tokens": 100 * (idx + 1), "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                    },
+                })
+            # hook_additional_context without durationMs must NOT corrupt hook_ms or drop tool_ms
+            recs.append({
+                "type": "attachment",
+                "sessionId": "cc-parallel",
+                "timestamp": _iso(cur + 800),
+                "attachment": {"type": "hook_additional_context", "hookName": "PostToolUse"},
+            })
+            # <synthetic> zero-usage record must be skipped
+            recs.append({
+                "type": "assistant",
+                "sessionId": "cc-parallel",
+                "timestamp": _iso(cur + 900),
+                "message": {
+                    "id": f"syn-{turn}",
+                    "model": "<synthetic>",
+                    "content": [],
+                    "usage": {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0},
+                },
+            })
+            cur += 3_000
+            recs.append({
+                "type": "user",
+                "sessionId": "cc-parallel",
+                "timestamp": _iso(cur),
+                "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"tu-{turn}-0", "content": "ok"}]},
+            })
+            cur += 1_000
+        _write_jsonl(p, recs)
+
+        snap = telemetry.snapshot(self.sr, env=env, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertEqual(snap["durations_ms"]["hook_ms"], 0)
+        self.assertGreater(snap["durations_ms"]["tool_ms"], 0)
+        by_model = {m["model"]: m for m in snap["models"]}
+        self.assertIn("claude-par", by_model)
+        self.assertEqual(by_model["claude-par"]["calls"], 5)
+        self.assertNotIn("<synthetic>", by_model)
+        sessions = {s["session_id"]: s for s in snap["active_sessions"]}
+        self.assertNotIn("serial_single_tool", sessions["cc-parallel"]["flags"])
+        self.assertEqual(sessions["cc-parallel"]["serial_single_tool_streak"], 0)
+
+        # Verify DB recorded tool_calls == 3 for each parallel message
+        conn = sqlite3.connect(str(telemetry.default_db_path(self.sr)))
+        tcs = [r[0] for r in conn.execute("SELECT tool_calls FROM events WHERE session_id='cc-parallel' AND kind='api'").fetchall()]
+        conn.close()
+        self.assertEqual(tcs, [3, 3, 3, 3, 3])
+
+    def test_codex_tail_seek_seeds_without_fake_delta(self):
+        spec = importlib.util.spec_from_file_location("cx_tel", REPO / "adapters" / "codex" / "transcripts" / "transcripts.py")
+        cx = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cx)
+
+        state = {"tail_seeked": True}
+        ev1 = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 100,
+            "timestamp": _iso(self.base_ms - 20_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 5_000_000,
+                        "cached_input_tokens": 4_000_000,
+                        "output_tokens": 200_000,
+                        "cache_write_input_tokens": 0,
+                    }
+                },
+            },
+        }, state)
+        self.assertEqual(ev1, [])
+        self.assertFalse(state["tail_seeked"])
+
+        ev2 = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 101,
+            "timestamp": _iso(self.base_ms - 10_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {
+                        "input_tokens": 5_001_500,
+                        "cached_input_tokens": 4_001_000,
+                        "output_tokens": 200_300,
+                        "cache_write_input_tokens": 0,
+                    }
+                },
+            },
+        }, state)
+        self.assertEqual(len(ev2), 1)
+        self.assertEqual(ev2[0]["input_tokens"], 500)
+        self.assertEqual(ev2[0]["cache_read_tokens"], 1000)
+        self.assertEqual(ev2[0]["output_tokens"], 300)
+
+    def test_null_quota_remaining_fraction_renders_em_dash(self):
+        self._enable_consent()
+        qdir = self.sr / "scheduling"
+        qdir.mkdir(parents=True, exist_ok=True)
+        (qdir / "quota.json").write_text(
+            json.dumps({
+                "refreshed_at": _iso(self.base_ms - 60_000),
+                "buckets": [
+                    {"pool": "primary", "window": "5h", "remaining_fraction": None, "reset_at": None, "source": "cli"}
+                ],
+                "errors": {},
+            }),
+            encoding="utf-8",
+        )
+        snap = telemetry.snapshot(self.sr, env={"HOME": str(self.home)}, adapters_root=REPO / "adapters", now_ms=self.base_ms)
+        self.assertIsNone(snap["quota"]["pools"]["primary"]["5h"]["remaining_fraction"])
+        # Frontend template displays em-dash when remaining_fraction is null/undefined
+        self.assertIn("remaining_fraction != null", workbench_server.INDEX_HTML)
+        self.assertIn(": '—'", workbench_server.INDEX_HTML)
 
 
 if __name__ == "__main__":

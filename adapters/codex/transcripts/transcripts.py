@@ -638,7 +638,18 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
                 out_tok = _tel_int(last_usage.get("output_tokens"))
                 cache_read = _tel_int(last_usage.get("cached_input_tokens"))
                 cache_write = _tel_int(last_usage.get("cache_write_input_tokens"))
+                if state.get("tail_seeked"):
+                    state["tail_seeked"] = False
             elif total_usage:
+                if not prev_total and state.get("tail_seeked"):
+                    state["codex_prev_total"] = {
+                        "input_tokens": _tel_int(total_usage.get("input_tokens")),
+                        "output_tokens": _tel_int(total_usage.get("output_tokens")),
+                        "cached_input_tokens": _tel_int(total_usage.get("cached_input_tokens")),
+                        "cache_write_input_tokens": _tel_int(total_usage.get("cache_write_input_tokens")),
+                    }
+                    state["tail_seeked"] = False
+                    return events
                 raw_in = max(0, _tel_int(total_usage.get("input_tokens")) - _tel_int(prev_total.get("input_tokens")))
                 out_tok = max(0, _tel_int(total_usage.get("output_tokens")) - _tel_int(prev_total.get("output_tokens")))
                 cache_read = max(0, _tel_int(total_usage.get("cached_input_tokens")) - _tel_int(prev_total.get("cached_input_tokens")))

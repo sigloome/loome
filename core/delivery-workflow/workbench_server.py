@@ -270,14 +270,15 @@ async function postAction(payload) {
   toast('Action succeeded');
   await refresh();
 }
-async function refresh() {
+function refresh() {
   const headers = tokenParam ? { 'Authorization': 'Bearer ' + tokenParam } : {};
-  const [res, mres] = await Promise.all([
-    fetch('/api/dashboard', { headers }),
-    fetch('/api/metrics', { headers }),
-  ]);
-  if (res.ok) { state.data = await res.json(); render(); }
-  if (mres.ok) { state.metrics = await mres.json(); renderTelemetry(state.metrics); }
+  const dPromise = fetch('/api/dashboard', { headers })
+    .then(async res => { if (res.ok) { state.data = await res.json(); render(); } })
+    .catch(() => {});
+  fetch('/api/metrics', { headers })
+    .then(async res => { if (res.ok) { state.metrics = await res.json(); renderTelemetry(state.metrics); } })
+    .catch(() => {});
+  return dPromise;
 }
 function renderFleet(d) {
   const f = d.fleet || {}, adm = f.admission || {}, c = f.counts || {};
@@ -431,6 +432,11 @@ function renderTelemetry(m) {
   const alerts = (m && m.anomalies) || [];
   document.getElementById('cnt-alerts').textContent = alerts.length;
   if (!m) { el.innerHTML = '<div class="card muted">Telemetry loading…</div>'; return; }
+  if (m.consent_disabled) {
+    const reason = m.disabled_reason || 'Transcript telemetry is disabled by privacy settings.';
+    el.innerHTML = `<div class="card"><div class="card-title">Telemetry Disabled</div><div class="muted">${esc(reason)}</div></div>`;
+    return;
+  }
   const dur = m.durations_ms || {}, sh = dur.shares || {};
   const tok = m.tokens || {}, tpm = m.tpm || {};
   const quotaPools = ((m.quota || {}).pools) || {};
@@ -451,7 +457,7 @@ function renderTelemetry(m) {
     (Object.keys(quotaPools).length
       ? `<div class="muted" style="margin-top:6px">Quota: ` + Object.entries(quotaPools).map(([pid, wins]) =>
           `${esc(pid)} [` + Object.entries(wins).map(([w, info]) =>
-            `${esc(w)} ${Math.round(((info && info.remaining_fraction) || 0) * 100)}%`
+            `${esc(w)} ${(info && info.remaining_fraction != null) ? Math.round(info.remaining_fraction * 100) + '%' : '—'}`
           ).join(', ') + `]`).join(' · ') + `</div>`
       : '') +
     `</div>`;
@@ -574,7 +580,49 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         self.db_path = db_path
         self.token = token
         self.stop_event = threading.Event()
+        self._metrics_lock = threading.Lock()
+        self._metrics_sync_lock = threading.Lock()
+        self._metrics_cache: dict[tuple[int, int, str | None], tuple[float, dict[str, Any]]] = {}
+        self._metrics_snap: dict[str, Any] | None = None
+        self._metrics_thread: threading.Thread | None = None
         super().__init__(server_address, WorkbenchHandler)
+
+    def _ensure_metrics_thread(self) -> None:
+        with self._metrics_lock:
+            if self._metrics_thread is not None or self.stop_event.is_set():
+                return
+            t = threading.Thread(target=self._metrics_loop, name="loome-metrics-refresh", daemon=True)
+            self._metrics_thread = t
+            t.start()
+
+    def _refresh_default_metrics(self) -> None:
+        with self._metrics_sync_lock:
+            try:
+                snap = telemetry.snapshot(
+                    self.state_root,
+                    window_min=60,
+                    active_min=15,
+                    host=None,
+                    refresh=True,
+                    adapters_root=self.adapters_root,
+                )
+            except Exception:  # noqa: BLE001 - keep background refresher alive
+                return
+        with self._metrics_lock:
+            self._metrics_snap = snap
+            self._metrics_cache[(60, 15, None)] = (time.monotonic(), snap)
+
+    def _metrics_loop(self) -> None:
+        while not self.stop_event.is_set():
+            self._refresh_default_metrics()
+            self.stop_event.wait(METRICS_POLL_SEC)
+
+    def server_close(self) -> None:
+        self.stop_event.set()
+        thread = self._metrics_thread
+        if thread is not None and threading.current_thread() is not thread:
+            thread.join(timeout=1.0)
+        super().server_close()
 
     def build_dashboard(self) -> dict:
         return dashboard.build(
@@ -587,13 +635,31 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         )
 
     def build_metrics(self, window_min: int = 60, active_min: int = 15, host: str | None = None) -> dict:
-        return telemetry.snapshot(
+        if window_min <= 0:
+            raise telemetry.TelemetryError("window_min must be > 0", "usage")
+        if active_min <= 0:
+            raise telemetry.TelemetryError("active_min must be > 0", "usage")
+        self._ensure_metrics_thread()
+        key = (window_min, active_min, host)
+        now = time.monotonic()
+        with self._metrics_lock:
+            cached = self._metrics_cache.get(key)
+            if cached is not None and (now - cached[0] < METRICS_POLL_SEC or key == (60, 15, None)):
+                return cached[1]
+            if key == (60, 15, None) and self._metrics_snap is not None:
+                return self._metrics_snap
+        # Serve cached SQLite read-only without blocking HTTP/SSE handlers on JSONL scans.
+        snap = telemetry.snapshot(
             self.state_root,
             window_min=window_min,
             active_min=active_min,
             host=host,
+            refresh=False,
             adapters_root=self.adapters_root,
         )
+        with self._metrics_lock:
+            self._metrics_cache[key] = (time.monotonic(), snap)
+        return snap
 
     def run_delivery_action(self, body: dict[str, Any]) -> dict:
         args = build_action_command(body)

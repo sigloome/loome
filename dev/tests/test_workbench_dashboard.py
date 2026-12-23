@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
@@ -240,6 +242,23 @@ class DashboardProjectionTests(WorkbenchCase):
 
 
 class WorkbenchServerTests(WorkbenchCase):
+    _OVERRIDE_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "home"
+        self.home.mkdir(parents=True, exist_ok=True)
+        self.env["HOME"] = str(self.home)
+        for var in self._OVERRIDE_ENV_VARS:
+            self.env.pop(var, None)
+        patcher = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for var in self._OVERRIDE_ENV_VARS:
+            if var in os.environ:
+                old = os.environ.pop(var)
+                self.addCleanup(os.environ.__setitem__, var, old)
+
     def _start_server(self, *, token: str | None = None):
         srv = workbench_server.create_server(
             state_root=self.sr,

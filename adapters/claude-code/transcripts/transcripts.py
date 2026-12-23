@@ -572,28 +572,50 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
         usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
         content = msg.get("content")
         tool_map = state.setdefault("tool_names", {})
-        tool_calls = 0
+        msg_id = msg.get("id") or rec.get("uuid")
+        dedup_key = f"msg:{msg_id}" if isinstance(msg_id, str) and msg_id else None
+        turn_tool_ids = state.setdefault("turn_tool_ids", {})
+        seen_ids = list(turn_tool_ids.get(dedup_key) or []) if dedup_key else []
+        anon_tools = 0
         if isinstance(content, list):
             for b in content:
                 if isinstance(b, dict) and b.get("type") == "tool_use":
-                    tool_calls += 1
                     tid = b.get("id")
                     if tid:
-                        tool_map[str(tid)] = str(b.get("name") or "")
+                        tid_s = str(tid)
+                        tool_map[tid_s] = str(b.get("name") or "")
+                        if dedup_key:
+                            if tid_s not in seen_ids:
+                                seen_ids.append(tid_s)
+                        else:
+                            anon_tools += 1
+                    else:
+                        anon_tools += 1
         if len(tool_map) > 256:
             keys = list(tool_map.keys())[-128:]
             state["tool_names"] = {k: tool_map[k] for k in keys}
+        tool_calls = len(seen_ids) + anon_tools
+        if dedup_key and seen_ids:
+            turn_tool_ids[dedup_key] = seen_ids
+        if len(turn_tool_ids) > 128:
+            keys = list(turn_tool_ids.keys())[-64:]
+            state["turn_tool_ids"] = {k: turn_tool_ids[k] for k in keys}
         raw_model = msg.get("model")
-        model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() and not raw_model.startswith("<") else state.get("last_model")
-        if model:
-            state["last_model"] = model
         in_tok = _tel_int(usage.get("input_tokens"))
         out_tok = _tel_int(usage.get("output_tokens"))
         cache_read = _tel_int(usage.get("cache_read_input_tokens"))
         cache_write = _tel_int(usage.get("cache_creation_input_tokens"))
+        if (
+            isinstance(raw_model, str)
+            and raw_model.strip() == "<synthetic>"
+            and (in_tok + out_tok + cache_read + cache_write) == 0
+            and tool_calls == 0
+        ):
+            return []
+        model = str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() and not raw_model.startswith("<") else state.get("last_model")
+        if model:
+            state["last_model"] = model
         ctx_tok = in_tok + cache_read + cache_write
-        msg_id = msg.get("id") or rec.get("uuid")
-        dedup_key = f"msg:{msg_id}" if isinstance(msg_id, str) and msg_id else None
         # Keep API turn start timestamp consistent across streaming chunks of the same message.id
         turn_start_map = state.setdefault("turn_starts", {})
         if dedup_key and dedup_key in turn_start_map:
@@ -631,7 +653,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
         if results:
             tool_map = state.get("tool_names") or {}
             duration_ms = 0
-            if isinstance(last_ts, int) and last_kind in ("api", "tool"):
+            if isinstance(last_ts, int) and last_kind in ("api", "tool", "hook"):
                 delta = ts_ms - last_ts
                 if 0 < delta <= _TEL_MAX_TOOL_MS:
                     duration_ms = delta
@@ -661,17 +683,17 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
     elif t == "attachment" and ts_ms is not None:
         att = rec.get("attachment")
         if isinstance(att, dict) and str(att.get("type") or "").startswith("hook"):
-            duration_ms = _tel_int(att.get("durationMs") or att.get("duration_ms"))
-            if duration_ms == 0 and isinstance(last_ts, int):
-                delta = ts_ms - last_ts
-                if 0 < delta <= 120_000:
-                    duration_ms = delta
-            events.append({
-                "ts_ms": ts_ms,
-                "kind": "hook",
-                "tool_name": str(att.get("hookName") or att.get("type") or "") or None,
-                "duration_ms": duration_ms,
-            })
-            state["last_kind"] = "hook"
-            state["last_ts_ms"] = ts_ms
+            raw_dur = att.get("durationMs")
+            if raw_dur is None:
+                raw_dur = att.get("duration_ms")
+            duration_ms = _tel_int(raw_dur) if raw_dur is not None else 0
+            if duration_ms > 0:
+                events.append({
+                    "ts_ms": ts_ms,
+                    "kind": "hook",
+                    "tool_name": str(att.get("hookName") or att.get("type") or "") or None,
+                    "duration_ms": duration_ms,
+                })
+                state["last_kind"] = "hook"
+                state["last_ts_ms"] = ts_ms
     return events
