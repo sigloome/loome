@@ -193,8 +193,9 @@ def render_comment(
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
         f"- **Summary**: {payload.get('summary') or 'Completed.'}",
     ]
-    if ctx.get("evidence"):
-        lines.append(f"- **Evidence**: {ctx['evidence']}")
+    evidence = str(ctx.get("evidence") or "").strip()
+    if evidence and not any(evidence in str(v) for v in verification):
+        lines.append(f"- **Evidence**: {evidence}")
     if it_info:
         lines.append(f"- **Iteration**: {it_info.get('label') or it_info.get('id')} (phase: {it_info.get('phase') or '-'})")
 

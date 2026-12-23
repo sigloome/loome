@@ -4063,7 +4063,6 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                         items, row, ap["outcome"], removed_worktree=had_dir,
                                     )["id"])
                                     if on_completed is not None:
-                                        entries = _repo_entries(row, ap)
                                         cb_repo = (
                                             entries[0].get("name") or entries[0].get("repo")
                                             if len(entries) == 1
@@ -4075,7 +4074,6 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                             on_completed(ap["item"]["id"], "iteration.accepted", {
                                                 "run_id": row["run_id"],
                                                 "repo": cb_repo,
-                                                "branch": row.get("branch"),
                                                 "base": cb_base,
                                                 "summary": (ap.get("outcome") or {}).get("summary"),
                                                 "evidence": (ap.get("outcome") or {}).get("evidence"),
@@ -4084,7 +4082,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                             })
                                         except Exception as exc:  # noqa: BLE001 - a callback issue never blocks completion
                                             _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                                 event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
+                                                 callback_event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
                                     code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
@@ -4153,7 +4151,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
+                                         callback_event="iteration.merged", error=f"{type(exc).__name__}: {exc}")
                         elif accepted is not None and accepted.get("ok"):
                             ap["accepted"] = "agent"
                             out["accepted"].append({
@@ -4181,7 +4179,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     })
                                 except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                                     _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
+                                         callback_event="iteration.accepted", error=f"{type(exc).__name__}: {exc}")
                         else:
                             opened.append(items.h4(
                                 row, target["repo"], target["base"], applied, folder, accepted,

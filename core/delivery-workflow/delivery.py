@@ -2844,7 +2844,7 @@ def autopilot_hooks(a) -> dict:
             it_data = (it_rec.get("data") or {}) if isinstance(it_rec, dict) else {}
             it_phase = it_data.get("phase")
             it_status = it_data.get("status")
-            if it_phase in ("released", "completed") or it_status == "released" or eff_ctx.get("released") is True:
+            if it_phase in ("released", "completed") or it_status in ("released", "done") or eff_ctx.get("released") is True:
                 eff_event = "iteration.released"
                 eff_ctx["test_deployed"] = True
                 eff_ctx["released"] = True

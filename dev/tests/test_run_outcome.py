@@ -253,6 +253,23 @@ class ShowTests(OutcomeBase):
         self.assertEqual(calls[0][1], "iteration.accepted")
         self.assertTrue(calls[0][2]["nothing_to_do"])
         self.assertEqual(calls[0][2]["evidence"], "commit abc on dev")
+        self.assertNotIn("branch", calls[0][2])
+
+    def test_ro_ac6_nothing_to_do_callback_exception_still_completes_and_logs(self):
+        """[IN-dcc29917] a failing on_completed callback still transitions nothing_to_do run to done and logs callback_failed."""
+        path = self.stopped({"outcome": "nothing_to_do", "summary": "Already fixed on dev.", "evidence": "commit abc on dev"})
+
+        def boom(item_id, ev, ctx):
+            raise RuntimeError("callback exploded")
+
+        out = self.tick(on_completed=boom)
+        self.assertFalse(path.exists())
+        self.assertEqual(out["cleaned"], ["r1"])
+        row = self.row("r1")
+        self.assertEqual((row["status"], row["error_code"]), ("done", "nothing_to_do"))
+        log_text = (autopilot._private_dir(autopilot.ap_dir(self.sr)) / "tick.log").read_text(encoding="utf-8")
+        self.assertIn("callback_failed", log_text)
+        self.assertIn("RuntimeError: callback exploded", log_text)
 
 
 class AnswerTests(OutcomeBase):
