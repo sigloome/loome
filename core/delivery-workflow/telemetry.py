@@ -31,6 +31,8 @@ CTX_ALERT_THRESHOLD = 200_000
 API_SLOW_ALERT_MS = 60_000
 SERIAL_SINGLE_TOOL_STREAK = 5
 MAX_FILE_READ_BYTES = 16 * 1024 * 1024
+MAX_WINDOW_MIN = 365 * 24 * 60
+MAX_ACTIVE_MIN = 30 * 24 * 60
 
 _ADAPTER_CACHE_LOCK = threading.Lock()
 _ADAPTER_CACHE: dict[
@@ -296,6 +298,16 @@ def _upsert_event(
         )
 
 
+def validate_windows(window_min: int | None = None, active_min: int | None = None) -> None:
+    """Validate bounded aggregation and active-session window lengths."""
+    if window_min is not None:
+        if isinstance(window_min, bool) or not isinstance(window_min, int) or window_min <= 0 or window_min > MAX_WINDOW_MIN:
+            raise TelemetryError(f"window_min must be between 1 and {MAX_WINDOW_MIN}", "usage")
+    if active_min is not None:
+        if isinstance(active_min, bool) or not isinstance(active_min, int) or active_min <= 0 or active_min > MAX_ACTIVE_MIN:
+            raise TelemetryError(f"active_min must be between 1 and {MAX_ACTIVE_MIN}", "usage")
+
+
 def sync(
     state_root: Path,
     *,
@@ -308,6 +320,7 @@ def sync(
     user_root: Path | None = None,
 ) -> dict[str, Any]:
     """Incrementally ingest new JSONL lines from all discovered transcript adapters."""
+    validate_windows(window_min=window_min)
     eff_env = os.environ if env is None else env
     allowed, reason = consent_status(env=eff_env, install_root=install_root, user_root=user_root)
     if not allowed:
@@ -552,10 +565,7 @@ def snapshot(
     user_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build the telemetry snapshot with duration breakdown, TPM, model latency, quota, and anomalies."""
-    if window_min <= 0:
-        raise TelemetryError("window_min must be > 0", "usage")
-    if active_min <= 0:
-        raise TelemetryError("active_min must be > 0", "usage")
+    validate_windows(window_min=window_min, active_min=active_min)
     eff_env = os.environ if env is None else env
     now_val = int(time.time() * 1000) if now_ms is None else int(now_ms)
     allowed, reason = consent_status(env=eff_env, install_root=install_root, user_root=user_root)
@@ -626,10 +636,10 @@ def snapshot(
         }
     )
 
-    win_cutoff = now_val - int(window_min * 60 * 1000)
-    active_cutoff = now_val - int(active_min * 60 * 1000)
-    tpm_1m_cutoff = now_val - 60_000
-    tpm_5m_cutoff = now_val - 300_000
+    win_cutoff = max(0, now_val - int(window_min * 60 * 1000))
+    active_cutoff = max(0, now_val - int(active_min * 60 * 1000))
+    tpm_1m_cutoff = max(0, now_val - 60_000)
+    tpm_5m_cutoff = max(0, now_val - 300_000)
 
     api_ms = tool_ms = hook_ms = human_wait_ms = 0
     total_in = total_out = total_cr = total_cw = 0

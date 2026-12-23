@@ -711,7 +711,7 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             if 0 < delta <= _TEL_MAX_API_MS:
                 duration_ms = delta
         step_idx = rec.get("step_index")
-        dedup_key = f"step:{step_idx}" if isinstance(step_idx, int) else None
+        dedup_key = f"step:{step_idx}" if isinstance(step_idx, int) and not isinstance(step_idx, bool) else None
         events.append({
             "ts_ms": ts_ms,
             "kind": "api",

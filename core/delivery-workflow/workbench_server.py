@@ -274,8 +274,7 @@ async function postAction(payload) {
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(body.error || 'action failed');
   toast('Action succeeded');
-  await renderTelemetry(state.metrics);
-refresh();
+  await refresh();
 }
 function renderTelemetryError(msg) {
   if (state.metrics) return;
@@ -650,27 +649,21 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         with self._metrics_sync_lock:
             target_win = max(60, self._metrics_synced_window)
             try:
-                snap = telemetry.snapshot(
+                sync_res = telemetry.sync(
                     self.state_root,
+                    adapters_root=self.adapters_root,
                     window_min=target_win,
+                )
+                if not sync_res.get("consent_disabled"):
+                    self._metrics_synced_window = max(self._metrics_synced_window, target_win)
+                default_snap = telemetry.snapshot(
+                    self.state_root,
+                    window_min=60,
                     active_min=15,
                     host=None,
-                    refresh=True,
+                    refresh=False,
                     adapters_root=self.adapters_root,
                 )
-                if not snap.get("consent_disabled"):
-                    self._metrics_synced_window = max(self._metrics_synced_window, target_win)
-                if target_win == 60:
-                    default_snap = snap
-                else:
-                    default_snap = telemetry.snapshot(
-                        self.state_root,
-                        window_min=60,
-                        active_min=15,
-                        host=None,
-                        refresh=False,
-                        adapters_root=self.adapters_root,
-                    )
             except Exception:  # noqa: BLE001 - keep background refresher alive
                 return
             self._metrics_gen += 1
@@ -700,23 +693,22 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         )
 
     def build_metrics(self, window_min: int = 60, active_min: int = 15, host: str | None = None) -> dict:
-        if window_min <= 0:
-            raise telemetry.TelemetryError("window_min must be > 0", "usage")
-        if active_min <= 0:
-            raise telemetry.TelemetryError("active_min must be > 0", "usage")
+        telemetry.validate_windows(window_min, active_min)
         self._ensure_metrics_thread()
         needed = max(window_min, active_min)
         if needed > self._metrics_synced_window:
-            with self._metrics_sync_lock:
-                if needed > self._metrics_synced_window:
-                    sync_res = telemetry.sync(
-                        self.state_root,
-                        adapters_root=self.adapters_root,
-                        window_min=needed,
-                    )
-                    if not sync_res.get("consent_disabled"):
-                        self._metrics_synced_window = max(self._metrics_synced_window, needed)
-                        self._metrics_gen += 1
+            allowed, _reason = telemetry.consent_status()
+            if allowed:
+                with self._metrics_sync_lock:
+                    if needed > self._metrics_synced_window:
+                        sync_res = telemetry.sync(
+                            self.state_root,
+                            adapters_root=self.adapters_root,
+                            window_min=needed,
+                        )
+                        if not sync_res.get("consent_disabled"):
+                            self._metrics_synced_window = max(self._metrics_synced_window, needed)
+                            self._metrics_gen += 1
         key = (window_min, active_min, host)
         now = time.monotonic()
         with self._metrics_lock:
@@ -726,7 +718,7 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
             cached = self._metrics_cache.get(key)
             if cached is not None and now - cached[0] < METRICS_POLL_SEC and cached[1] >= cur_gen:
                 return cached[2]
-        # Serve cached SQLite read-only without blocking HTTP/SSE handlers on JSONL scans.
+        # Serve cached SQLite read-only; horizon expansion above runs once per wider window.
         snap = telemetry.snapshot(
             self.state_root,
             window_min=window_min,

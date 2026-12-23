@@ -543,7 +543,10 @@ def _tel_int(val) -> int:
 
 def discover_telemetry_files(env) -> list[tuple[str, str, Path]]:
     """Return `(host, session_id, path)` for Claude Code session transcripts."""
-    root = config_dir(env) / "projects"
+    cdir = config_dir(env)
+    if cdir.is_symlink():
+        return []
+    root = cdir / "projects"
     if root.is_symlink() or not root.is_dir():
         return []
     out: list[tuple[str, str, Path]] = []
@@ -651,7 +654,10 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
         state["last_kind"] = "api"
         state["last_ts_ms"] = ts_ms
     elif t == "user" and ts_ms is not None:
-        content = (rec.get("message") or {}).get("content")
+        msg = rec.get("message")
+        if not isinstance(msg, dict):
+            return []
+        content = msg.get("content")
         results = _tool_results(content)
         if results:
             tool_map = state.get("tool_names") or {}

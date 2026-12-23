@@ -358,12 +358,21 @@ class TelemetryTests(WorkbenchCase):
 
     def test_cli_metrics_and_workbench_api_sse(self):
         self._enable_consent()
-        self._seed_claude()
+        # Seed relative to current wall clock so live CLI/HTTP 60m window returns populated data.
+        orig_base = self.base_ms
+        self.base_ms = int(time.time() * 1000)
+        try:
+            self._seed_claude()
+        finally:
+            self.base_ms = orig_base
         out = self.ok("metrics", "--window-min", "60", "--host", "claude-code")
         self.assertIn("durations_ms", out)
         self.assertIn("tpm", out)
         self.assertIn("models", out)
         self.assertIn("anomalies", out)
+        self.assertEqual(len(out["models"]), 1)
+        self.assertEqual(out["models"][0]["output_tokens"], 500)
+        self.assertGreater(out["durations_ms"]["api_ms"], 0)
 
         srv = workbench_server.create_server(
             state_root=self.sr,
@@ -379,12 +388,16 @@ class TelemetryTests(WorkbenchCase):
             self.assertIn('data-tab="telemetry"', html)
             self.assertIn("view-telemetry", html)
             self.assertIn("remaining_fraction != null", html)
+            self.assertIn("toast('Action succeeded');\n  await refresh();", html)
+            self.assertNotIn("await renderTelemetry", html)
 
             raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/api/metrics?window_min=60", timeout=5).read().decode("utf-8")
             data = json.loads(raw)
             self.assertIn("durations_ms", data)
             self.assertIn("tpm", data)
             self.assertFalse(data["consent_disabled"])
+            self.assertEqual(len(data["models"]), 1)
+            self.assertEqual(data["models"][0]["output_tokens"], 500)
 
             # Read SSE stream until `event: metrics` is received
             req = urllib.request.Request(f"http://127.0.0.1:{port}/api/events")
@@ -803,11 +816,23 @@ class TelemetryTests(WorkbenchCase):
         try:
             port = srv.server_address[1]
             base = f"http://127.0.0.1:{port}"
-            # Invalid query parameters return HTTP 400
-            for qs in ("window_min=0", "window_min=-5", "active_min=0", "window_min=abc"):
+            # Invalid query parameters (including overflowing bounds) return HTTP 400
+            for qs in (
+                "window_min=0",
+                "window_min=-5",
+                "active_min=0",
+                "window_min=abc",
+                "window_min=1000000000000000",
+                "active_min=1000000000000000",
+            ):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(f"{base}/api/metrics?{qs}", timeout=5)
                 self.assertEqual(ctx.exception.code, 400)
+            with self.assertRaises(telemetry.TelemetryError):
+                telemetry.sync(self.sr, adapters_root=REPO / "adapters", window_min=1000000000000000)
+            # Subsequent valid refresh must remain healthy
+            srv._refresh_default_metrics()
+            self.assertLessEqual(srv._metrics_synced_window, telemetry.MAX_WINDOW_MIN)
 
             # Default 60m window skips the 5h-old file
             d60 = json.loads(urllib.request.urlopen(f"{base}/api/metrics?window_min=60", timeout=5).read().decode("utf-8"))
@@ -931,6 +956,36 @@ class TelemetryTests(WorkbenchCase):
         self.assertEqual(len(out_evs), 1)
         self.assertGreater(out_evs[0]["duration_ms"], 0)
 
+        # Mid-turn duplicate unchanged token_count must NOT drop api_turn_start_ms for the next real call
+        cx.parse_telemetry_line({"type": "response_item", "timestamp": _iso(t + 12_000), "payload": {"type": "message", "role": "user", "content": "again"}}, state)
+        mid_dup = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 3,
+            "timestamp": _iso(t + 13_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                    "total_token_usage": {"input_tokens": 1000, "cached_input_tokens": 400, "output_tokens": 120},
+                },
+            },
+        }, state)
+        self.assertEqual(mid_dup, [])
+        real_next = cx.parse_telemetry_line({
+            "type": "event_msg",
+            "ordinal": 4,
+            "timestamp": _iso(t + 17_000),
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 1200, "cached_input_tokens": 500, "output_tokens": 200},
+                    "total_token_usage": {"input_tokens": 2200, "cached_input_tokens": 900, "output_tokens": 320},
+                },
+            },
+        }, state)
+        self.assertEqual(len(real_next), 1)
+        self.assertEqual(real_next[0]["duration_ms"], 5_000)
+
     def test_symlink_boundaries_all_three_adapters(self):
         outside = self.tmp / "outside"
         outside.mkdir(parents=True, exist_ok=True)
@@ -979,6 +1034,25 @@ class TelemetryTests(WorkbenchCase):
         sym_cx_home = self.tmp / "sym-codex-home"
         sym_cx_home.symlink_to(self.home / ".codex")
         self.assertEqual(by_name["codex"].discover_telemetry_files({"HOME": str(self.home), "CODEX_HOME": str(sym_cx_home)}), [])
+
+        sym_cc_home = self.tmp / "sym-claude-dir"
+        sym_cc_home.symlink_to(self.home / ".claude")
+        self.assertEqual(by_name["claude-code"].discover_telemetry_files({"HOME": str(self.home), "CLAUDE_CONFIG_DIR": str(sym_cc_home)}), [])
+
+        # Non-dict message on Claude user record must be ignored safely
+        self.assertEqual(by_name["claude-code"].parse_telemetry_line({"type": "user", "timestamp": _iso(self.base_ms), "message": "raw"}, {}), [])
+
+        # Boolean step_index on Antigravity must not become dedup_key "step:True"
+        agy_evs = by_name["antigravity"].parse_telemetry_line({
+            "step_index": True,
+            "type": "PLANNER_RESPONSE",
+            "source": "MODEL",
+            "created_at": _iso(self.base_ms),
+            "input_tokens": 10,
+            "output_tokens": 5,
+        }, {})
+        self.assertEqual(len(agy_evs), 1)
+        self.assertIsNone(agy_evs[0]["dedup_key"])
 
 
 if __name__ == "__main__":

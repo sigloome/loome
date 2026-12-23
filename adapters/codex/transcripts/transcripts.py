@@ -653,7 +653,6 @@ def parse_telemetry_line(rec: dict, state: dict) -> list[dict]:
             )
             if new_total is not None and prev_total and new_total == prev_total:
                 state["tail_seeked"] = False
-                state.pop("api_turn_start_ms", None)
                 return events
             raw_in = out_tok = cache_read = cache_write = 0
             if last_usage:
