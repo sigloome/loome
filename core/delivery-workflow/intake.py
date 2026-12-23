@@ -1183,12 +1183,12 @@ def is_ready(item: dict, blockers: list[dict]) -> bool:
 
 _URL_RE = re.compile(r"https?://[^\s<>()\[\]\"'，。；：！？）】》」』、]+")
 _CANONICAL_RANK = {"linked": 0, "accepted": 1, "needs_info": 2, "deferred": 2, "new": 3}
-_GITLAB_ENTITY_RE = re.compile(r"^/.+/-/((?:issues|work_items|merge_requests)/\d+)$")
-_GITHUB_ENTITY_RE = re.compile(r"^/([^/]+)/([^/]+)/(issues|pull)/(\d+)$")
-_TAPD_VIEW_RE = re.compile(r"^/(\d+)/(?:prong/(?:stories|tasks)|bugtrace/bugs)/view/(\d+)$")
-_TAPD_BUG_QS_RE = re.compile(r"^/(\d+)/bugtrace/bugs/view$")
-_SENTRY_ORG_ISSUE_RE = re.compile(r"^/organizations/[^/]+/issues/(\d+)$")
-_SENTRY_HOST_ISSUE_RE = re.compile(r"^(?:/[^/]+/[^/]+)?/issues/(\d+)$")
+_DASH_ENTITY_RE = re.compile(r"^/.+/-/((?:issues|work_items|merge_requests)/\d+)$")
+_REPO_ENTITY_RE = re.compile(r"^/([^/]+)/([^/]+)/(issues|pull)/(\d+)$")
+_WORKSPACE_VIEW_RE = re.compile(r"^/(\d+)/(?:prong/(?:stories|tasks)|bugtrace/bugs)/view/(\d+)$")
+_WORKSPACE_BUG_QS_RE = re.compile(r"^/(\d+)/bugtrace/bugs/view$")
+_ORG_ISSUE_RE = re.compile(r"^/organizations/[^/]+/issues/(\d+)$")
+_ROOT_ISSUE_RE = re.compile(r"^/issues/(\d+)$")
 
 
 def canonical_tracker_url(url: str) -> str | None:
@@ -1207,27 +1207,26 @@ def canonical_tracker_url(url: str) -> str | None:
     if scheme not in ("http", "https") or not netloc:
         return None
     path = parts.path.rstrip("/")
-    if _GITLAB_ENTITY_RE.fullmatch(path):
+    if _DASH_ENTITY_RE.fullmatch(path):
         return urlunsplit((scheme, netloc, path, "", ""))
-    gh = _GITHUB_ENTITY_RE.fullmatch(path)
-    if gh and gh.group(2) != "-":
+    repo_entity = _REPO_ENTITY_RE.fullmatch(path)
+    if repo_entity and repo_entity.group(2) != "-":
         return urlunsplit((scheme, netloc, path, "", ""))
-    host = netloc.split(":", 1)[0]
-    if host == "tapd.cn" or host.endswith(".tapd.cn"):
-        if _TAPD_VIEW_RE.fullmatch(path):
-            return urlunsplit((scheme, netloc, path, "", ""))
-        m_bug = _TAPD_BUG_QS_RE.fullmatch(path)
+    if _WORKSPACE_VIEW_RE.fullmatch(path):
+        return urlunsplit((scheme, netloc, path, "", ""))
+    m_bug = _WORKSPACE_BUG_QS_RE.fullmatch(path)
+    if m_bug or path.endswith("/bug_detail") or "/bug_detail/" in path:
         qs = parse_qs(parts.query)
         if m_bug:
             bug_id = (qs.get("bug_id") or [None])[0]
             if isinstance(bug_id, str) and bug_id.isdigit():
                 return urlunsplit((scheme, netloc, f"/{m_bug.group(1)}/bugtrace/bugs/view/{bug_id}", "", ""))
-        if path.endswith("/bug_detail") or "/bug_detail/" in path:
+        else:
             for key in ("bug_id", "id"):
                 val = (qs.get(key) or [None])[0]
                 if isinstance(val, str) and val.isdigit():
                     return urlunsplit((scheme, netloc, path, f"{key}={val}", ""))
-    if _SENTRY_ORG_ISSUE_RE.fullmatch(path) or ("sentry" in host and _SENTRY_HOST_ISSUE_RE.fullmatch(path)):
+    if _ORG_ISSUE_RE.fullmatch(path) or _ROOT_ISSUE_RE.fullmatch(path):
         return urlunsplit((scheme, netloc, path, "", ""))
     return None
 
@@ -1260,8 +1259,8 @@ def find_structural_duplicate(
 ) -> dict | None:
     """Find a deterministic cross-ref duplicate target for a `new` work item.
 
-    Matches ONLY exact canonical single-entity tracker URLs (GitLab issues/work_items/MRs,
-    GitHub issues/PRs, TAPD bugs/stories/tasks, Sentry issues) in `links`, `ref`, or `summary`
+    Matches ONLY exact canonical single-entity tracker URLs (issues, work items,
+    pull/merge requests, stories, tasks, or bugs) in `links`, `ref`, or `summary`
     against another open/active-linked work item's `links` or `ref`.
     Always keeps the more-progressed canonical item (`linked` > `accepted` > earlier `received_at`).
     """
