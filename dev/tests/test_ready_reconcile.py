@@ -610,6 +610,151 @@ class ReadyReconcileTests(unittest.TestCase):
                                          "undecided": 0, "archived": 0, "skipped": 0})
         self.assertTrue(marker.is_file())
 
+    def test_zero_commit_branch_is_not_classified_as_merged(self):
+        base_sha = self.git(self.repo, "rev-parse", "HEAD")
+        wt_same = self._add_worktree("autopilot/zero-sha")
+        self._store().create_run(
+            run_id="run-zero-sha",
+            kind="background",
+            status="ready",
+            branch="autopilot/zero-sha",
+            worktree=str(wt_same),
+            start_args={"autopilot": {"repo": str(self.repo), "base": base_sha}},
+        )
+        wt_obs = self._add_worktree("autopilot/zero-obs")
+        self._commit(wt_obs, "obs.txt", "x\n", "commit masked by obs")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/zero-obs")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self._store().create_run(
+            run_id="run-zero-obs",
+            kind="background",
+            status="ready",
+            branch="autopilot/zero-obs",
+            worktree=str(wt_obs),
+            start_args={"autopilot": {
+                "repo": str(self.repo),
+                "base": "origin/main",
+                "observed_git": {"commits_ahead": 0},
+            }},
+        )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["merged"], 0)
+        self.assertEqual(res["counts"]["archived"], 0)
+        self.assertEqual(res["counts"]["undecided"], 2)
+        self.assertEqual(self._store().get_run("run-zero-sha")["status"], "ready")
+        self.assertEqual(self._store().get_run("run-zero-obs")["status"], "ready")
+
+    def test_merged_branch_auto_syncs_linked_iteration_and_intake_to_done(self):
+        base_sha = self.git(self.repo, "rev-parse", "HEAD")
+        it = self.db.add("iteration", {"title": "Deliver feature", "status": "in_progress", "project": "demo"}, key="IT-sync")["record"]
+        inc = self.db.add("intake", {"title": "Sync intake", "status": "linked", "work_items": [it["id"]], "history": []}, key="IN-sync")["record"]
+        wt = self._add_worktree("autopilot/sync-merged")
+        self._commit(wt, "sync.txt", "done\n", "ship feature")
+        self.git(self.repo, "merge", "--ff-only", "autopilot/sync-merged")
+        self.git(self.repo, "push", "-q", "origin", "main")
+        self._store().create_run(
+            run_id="run-sync-merged",
+            kind="background",
+            status="ready",
+            intake_ref=inc["id"],
+            branch="autopilot/sync-merged",
+            worktree=str(wt),
+            start_args={"autopilot": {"repo": str(self.repo), "base": base_sha}},
+        )
+        h4 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Ready branch",
+            choices=["accept", "rework"],
+            gate="H4",
+            origin={"kind": "run", "mode": "question", "run_id": "run-sync-merged"},
+        )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(self._store().get_run("run-sync-merged")["status"], "done")
+        self.assertEqual(hitl.get(self.sr, h4["id"])["status"], "closed")
+        self.assertEqual(res["synced_done"]["iterations"], [it["alias"]])
+        self.assertEqual(res["synced_done"]["intakes"], [inc["alias"]])
+        it_after = self.db.get(it["id"])
+        inc_after = self.db.get(inc["id"])
+        self.assertEqual(it_after["data"]["status"], "done")
+        self.assertEqual(inc_after["data"]["status"], "done")
+        self.assertEqual(inc_after["data"]["history"][-1]["by"], "autopilot:sync")
+        self.assertEqual(inc_after["data"]["history"][-1]["state"], "done")
+
+    def test_sync_completed_work_guards_multi_run_shared_iter_open_task_unmerged_and_cancelled(self):
+        # 1. Unmerged ready run keeps iteration/intake open
+        it_unm = self.db.add("iteration", {"title": "Unmerged", "status": "in_progress", "project": "demo"}, key="IT-unm")["record"]
+        inc_unm = self.db.add("intake", {"title": "Unmerged intake", "status": "linked", "work_items": [it_unm["id"]]}, key="IN-unm")["record"]
+        wt_unm = self._add_worktree("autopilot/unmerged")
+        self._commit(wt_unm, "unm.txt", "wip\n", "not merged")
+        self._add_ready_run("run-unm", branch="autopilot/unmerged", worktree=str(wt_unm), intake_ref=inc_unm["id"])
+
+        # 2. Multi-run on same intake: one done, one still running
+        it_multi = self.db.add("iteration", {"title": "Multi", "status": "in_progress", "project": "demo"}, key="IT-multi")["record"]
+        inc_multi = self.db.add("intake", {"title": "Multi intake", "status": "linked", "work_items": [it_multi["id"]]}, key="IN-multi")["record"]
+        self._store().create_run(run_id="r-multi-done", kind="background", status="done", intake_ref=inc_multi["id"], start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-multi-open", kind="background", status="running", intake_ref=inc_multi["id"], start_args={"autopilot": {}})
+
+        # 3. Shared iteration across two intakes: IN-a done, IN-b running
+        it_shared = self.db.add("iteration", {"title": "Shared", "status": "ready", "project": "demo"}, key="IT-shared")["record"]
+        inc_a = self.db.add("intake", {"title": "Shared A", "status": "linked", "work_items": [it_shared["id"]]}, key="IN-sh-a")["record"]
+        inc_b = self.db.add("intake", {"title": "Shared B", "status": "linked", "work_items": [it_shared["id"]]}, key="IN-sh-b")["record"]
+        self._store().create_run(run_id="r-sh-a", kind="background", status="done", intake_ref=inc_a["id"], start_args={"autopilot": {"archive_reason": "merged"}})
+        self._store().create_run(run_id="r-sh-b", kind="background", status="manual", intake_ref=inc_b["id"], start_args={"autopilot": {}})
+
+        # 4. Open task blocks iteration completion until closed
+        it_task = self.db.add("iteration", {"title": "Tasked", "status": "verifying", "project": "demo"}, key="IT-task")["record"]
+        inc_task = self.db.add("intake", {"title": "Tasked intake", "status": "linked", "work_items": [it_task["id"]]}, key="IN-task")["record"]
+        tk = self.db.add("task", {"title": "Verify", "status": "in_progress", "parent": it_task["id"]}, key="TK-1")["record"]
+        self._store().create_run(run_id="r-task-done", kind="background", status="done", intake_ref=inc_task["id"], start_args={"autopilot": {"archive_reason": "merged"}})
+        # Leftover legacy repro row should NOT block completion
+        self._store().create_run(run_id="r-task-repro", kind="background", status="ready", intake_ref=inc_task["id"], start_args={"autopilot": {"repro": {"id": inc_task["id"]}, "repro_done": True}})
+
+        # 5. Cancelled and nothing_to_do done runs do NOT close iteration/intake
+        it_canc = self.db.add("iteration", {"title": "Canc", "status": "in_progress", "project": "demo"}, key="IT-canc")["record"]
+        inc_canc = self.db.add("intake", {"title": "Canc intake", "status": "linked", "work_items": [it_canc["id"]]}, key="IN-canc")["record"]
+        self._store().create_run(run_id="r-canc", kind="background", status="done", intake_ref=inc_canc["id"], start_args={"autopilot": {"archive_reason": "cancelled"}})
+        self._store().create_run(run_id="r-noop", kind="background", status="done", intake_ref=inc_canc["id"], error_code="nothing_to_do", start_args={"autopilot": {}})
+
+        synced = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced["iterations"], [])
+        self.assertEqual(synced["intakes"], [])
+
+        # Once the open task is done, IT-task and IN-task close cleanly (even with legacy repro row in ready)
+        self.db.update(tk["id"], {"status": "done"}, expect_rev=tk["rev"])
+        synced2 = ready_reconcile.sync_completed_work(self.sr, store=self._store(), db=self.db)
+        self.assertEqual(synced2["iterations"], [it_task["alias"]])
+        self.assertEqual(synced2["intakes"], [inc_task["alias"]])
+        self.assertEqual(self.db.get(it_unm["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(it_multi["id"])["data"]["status"], "in_progress")
+        self.assertEqual(self.db.get(it_shared["id"])["data"]["status"], "ready")
+        self.assertEqual(self.db.get(it_canc["id"])["data"]["status"], "in_progress")
+
+    def test_autopilot_tick_syncs_already_done_run_without_waiting_for_periodic_reconcile(self):
+        (self.sr / "config").mkdir(exist_ok=True)
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "ready_reconcile": {"enabled": True, "interval_s": 3600}}),
+            encoding="utf-8",
+        )
+        t0 = dt.datetime(2026, 12, 22, 10, 0, 0, tzinfo=dt.timezone.utc)
+        autopilot.tick(self.sr, now=t0, reader=_StubReader(), sched_cfg={"pools": {}, "task_types": {}},
+                       ready_reconcile_db=self.db)
+
+        it = self.db.add("iteration", {"title": "Fast sync", "status": "in_progress", "project": "demo"}, key="IT-fast")["record"]
+        inc = self.db.add("intake", {"title": "Fast sync intake", "status": "linked", "work_items": [it["id"]]}, key="IN-fast")["record"]
+        self._store().create_run(run_id="r-fast-done", kind="background", status="done", intake_ref=inc["id"],
+                                 start_args={"autopilot": {"archive_reason": "merged"}})
+
+        out2 = autopilot.tick(self.sr, now=t0 + dt.timedelta(seconds=60), reader=_StubReader(),
+                              sched_cfg={"pools": {}, "task_types": {}}, ready_reconcile_db=self.db)
+        self.assertIsNone(out2["ready_reconcile"])
+        self.assertEqual(out2["synced_done"]["iterations"], [it["alias"]])
+        self.assertEqual(out2["synced_done"]["intakes"], [inc["alias"]])
+        self.assertEqual(self.db.get(it["id"])["data"]["status"], "done")
+        self.assertEqual(self.db.get(inc["id"])["data"]["status"], "done")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3974,7 +3974,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 opened += _repro_finished(sr, store, items, row, status, intake_repro, out, resolve_repo)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["repro_done"] = status, True, True
-                store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
+                if not store.transition(row["run_id"], [status], "done", start_args=sa,
+                                        exclude_custody=("releasing", "released")):
+                    store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
                 continue
             if ap.get("prep") and status in ("ready", "manual"):
                 if ap.get("prep_done"):
@@ -4354,8 +4356,23 @@ def _ready_reconcile_phase(
         return
     res = ready_reconcile.reconcile(sr, db=ready_reconcile_db, apply=True, now=now, resolve_repo=resolve_repo)
     summary = {"counts": res["counts"], "archived": [a["run_id"] for a in res["archived"]]}
+    if res.get("synced_done"):
+        summary["synced_done"] = res["synced_done"]
     _record_periodic(sr, "ready_reconcile", now, summary)
     out["ready_reconcile"] = summary
+
+
+def _sync_completed_phase(
+    sr: Path, store: RunStore, now: dt.datetime, out: dict,
+    ready_reconcile_db: Any = None,
+) -> None:
+    if ready_reconcile_db is None:
+        return
+    synced = ready_reconcile.sync_completed_work(sr, store=store, db=ready_reconcile_db, now=now)
+    if synced["iterations"] or synced["intakes"]:
+        out["synced_done"] = synced
+    for warn in synced.get("warnings") or []:
+        out["warnings"].append(warn)
 
 
 def _branch_sync_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None:
@@ -4713,6 +4730,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
+        _phase(out, sr, "sync_completed", _sync_completed_phase, sr, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened

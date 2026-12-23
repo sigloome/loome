@@ -284,9 +284,43 @@
   }
 
   /* Interactive Funnel */
+  .label-bar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-bottom: 9px;
+  }
+  .label-bar-lbl {
+    font-size: 11px;
+    color: var(--lin-ink3);
+    margin-right: 2px;
+    flex: none;
+  }
+  .label-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--lin-line);
+    background: var(--lin-panel);
+    color: var(--lin-ink2);
+    cursor: pointer;
+    font-size: 11px;
+    font-weight: 550;
+    white-space: nowrap;
+    transition: border-color .12s, color .12s, background .12s;
+  }
+  .label-chip:hover { border-color: var(--lin-line-strong); color: var(--lin-ink); }
+  .label-chip.on {
+    border-color: var(--lin-accent);
+    color: var(--lin-accent);
+    background: var(--lin-accent-soft);
+  }
   .funnel-track {
     display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 8px;
   }
   .funnel-stage {
@@ -553,6 +587,7 @@
 
   @media (max-width: 960px) {
     .s1-kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .funnel-track { grid-template-columns: repeat(3, minmax(0, 1fr)); }
     .s1-mid { grid-template-columns: minmax(0, 1fr); }
   }
 
@@ -608,10 +643,17 @@
   const STAGE_TITLES = {
     triage: '待分拣',
     accepted: '已接受/待开工',
+    executing: 'AI 执行中',
+    review: '待验收/待收尾',
     doing: '进行中',
     done: '已完成',
-    future: '未来要做',
+    future: '未来/挂起',
     excluded: '已关闭/取消',
+  };
+  const REVIEW_SUB_TAGS = {
+    pending_h4: { text: '待首次验收', cls: 'warn' },
+    accepted_unmerged: { text: '已接受待合码', cls: 'info' },
+    stalled: { text: '已卡住', cls: 'bad' },
   };
 
   const qs = location.search;
@@ -628,10 +670,95 @@
   const state = {
     win: '7d',
     includeTel: false,
-    funnelStage: 'doing',
+    funnelStage: 'executing',
+    label: '',
     chartHoverIdx: -1,
     snapshot: null,
   };
+
+  function itemLabels(item) {
+    const out = [];
+    if (Array.isArray(item && item.labels)) {
+      for (const raw of item.labels) {
+        const s = typeof raw === 'string' ? raw.trim() : '';
+        if (s && !out.includes(s)) out.push(s);
+      }
+    }
+    if (item && typeof item.repo === 'string' && item.repo.trim() && !out.includes(item.repo.trim())) {
+      out.push(item.repo.trim());
+    }
+    return out;
+  }
+
+  function itemSubStatus(item) {
+    const raw = item && (item.sub_status || item.review_sub || item.stage_sub);
+    return typeof raw === 'string' ? raw : '';
+  }
+
+  function normStage(item, hasSplitStages) {
+    const st = item && typeof item.stage === 'string' ? item.stage : '';
+    if (st === 'doing') {
+      const sub = itemSubStatus(item);
+      if (sub === 'pending_h4' || sub === 'accepted_unmerged' || sub === 'stalled') return 'review';
+      if (sub === 'running' || sub === 'waiting') return 'executing';
+      return hasSplitStages ? 'review' : 'executing';
+    }
+    return st;
+  }
+
+  function normalizeLabels(ovLabels, items) {
+    const out = [];
+    const seen = new Set();
+    const push = (name, count) => {
+      const clean = typeof name === 'string' ? name.trim() : '';
+      if (!clean || seen.has(clean)) return;
+      seen.add(clean);
+      out.push({ name: clean, count: Math.max(0, Number(count) || 0) });
+    };
+    if (Array.isArray(ovLabels)) {
+      for (const entry of ovLabels) {
+        if (typeof entry === 'string') {
+          const cnt = items.filter(x => x && itemLabels(x).includes(entry)).length;
+          push(entry, cnt);
+        } else if (entry && typeof entry === 'object') {
+          push(entry.name || entry.label || entry.id, entry.count);
+        }
+      }
+    } else if (ovLabels && typeof ovLabels === 'object') {
+      for (const [k, v] of Object.entries(ovLabels)) push(k, v);
+    }
+    if (!out.length) {
+      const counts = new Map();
+      for (const item of items) {
+        if (!item) continue;
+        for (const lbl of itemLabels(item)) {
+          counts.set(lbl, (counts.get(lbl) || 0) + 1);
+        }
+      }
+      for (const [k, v] of counts.entries()) push(k, v);
+      out.sort((a, b) => (b.count - a.count) || a.name.localeCompare(b.name));
+    }
+    return out;
+  }
+
+  function computeSplitsFromItems(list, hasSplitStages) {
+    const counts = { triage: 0, accepted: 0, executing: 0, review: 0, done: 0, future: 0, excluded: 0 };
+    const accSplit = { queued: 0, manual: 0 };
+    const revSplit = { pending_h4: 0, accepted_unmerged: 0, stalled: 0 };
+    for (const item of list) {
+      if (!item) continue;
+      const st = normStage(item, hasSplitStages);
+      if (st in counts) counts[st] += 1;
+      if (st === 'accepted') {
+        if (item.auto) accSplit.queued += 1;
+        else accSplit.manual += 1;
+      } else if (st === 'review') {
+        const sub = itemSubStatus(item);
+        if (sub in revSplit) revSplit[sub] += 1;
+      }
+    }
+    return { counts, accSplit, revSplit };
+  }
 
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -898,18 +1025,59 @@
     const telArch = Number(bucketsRaw.telemetry_archived) || 0;
     const workTotal = Number(bucketsRaw.work_total) || 0;
     const allTotal = Number(bucketsRaw.all_total) || workTotal;
-    const triageCnt = (Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0);
-    const acceptedCnt = Number(funnel.accepted) || 0;
-    const doingCnt = Number(funnel.doing) || 0;
-    const doneCnt = Number(funnel.done) || 0;
-    const futureCnt = Number(funnel.future) || 0;
-    const excludedCnt = (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0);
+    const hasSplitStages = funnel.executing != null || funnel.review != null || bucketsRaw.executing != null || bucketsRaw.review != null;
+    const availLabels = normalizeLabels(ov.labels, items);
+    const activeLabel = state.label && availLabels.some(l => l.name === state.label) ? state.label : '';
+    if (state.label && !activeLabel) state.label = '';
+    const scopedItems = activeLabel
+      ? items.filter(x => x && itemLabels(x).includes(activeLabel))
+      : items;
+    const scoped = computeSplitsFromItems(scopedItems, hasSplitStages);
+
+    const srvAccSplit = ov.accepted_split && typeof ov.accepted_split === 'object' ? ov.accepted_split : null;
+    const srvRevSplit = ov.review_split && typeof ov.review_split === 'object' ? ov.review_split : null;
+    const accSplit = activeLabel
+      ? scoped.accSplit
+      : {
+          queued: srvAccSplit ? (Number(srvAccSplit.queued ?? srvAccSplit.auto) || 0) : scoped.accSplit.queued,
+          manual: srvAccSplit ? (Number(srvAccSplit.manual) || 0) : scoped.accSplit.manual,
+        };
+    const revSplit = activeLabel
+      ? scoped.revSplit
+      : {
+          pending_h4: srvRevSplit ? (Number(srvRevSplit.pending_h4) || 0) : scoped.revSplit.pending_h4,
+          accepted_unmerged: srvRevSplit ? (Number(srvRevSplit.accepted_unmerged) || 0) : scoped.revSplit.accepted_unmerged,
+          stalled: srvRevSplit ? (Number(srvRevSplit.stalled) || 0) : scoped.revSplit.stalled,
+        };
+
+    const legacyDoingCnt = Number(funnel.doing) || 0;
+    const useLegacyDoing = !hasSplitStages && legacyDoingCnt > 0 && (scoped.counts.executing + scoped.counts.review) === 0;
+    const triageCnt = activeLabel
+      ? scoped.counts.triage
+      : ((Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0));
+    const acceptedCnt = activeLabel ? scoped.counts.accepted : (Number(funnel.accepted) || 0);
+    const executingCnt = activeLabel
+      ? scoped.counts.executing
+      : (hasSplitStages ? (Number(funnel.executing) || 0) : (useLegacyDoing ? legacyDoingCnt : scoped.counts.executing));
+    const reviewCnt = activeLabel
+      ? scoped.counts.review
+      : (hasSplitStages ? (Number(funnel.review) || 0) : (useLegacyDoing ? 0 : scoped.counts.review));
+    const doneCnt = activeLabel ? scoped.counts.done : (Number(funnel.done) || 0);
+    const futureCnt = activeLabel ? scoped.counts.future : (Number(funnel.future) || 0);
+    const excludedCnt = activeLabel
+      ? scoped.counts.excluded
+      : ((Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0));
+    const activeStage = state.funnelStage === 'doing'
+      ? (executingCnt === 0 && reviewCnt > 0 ? 'review' : 'executing')
+      : state.funnelStage;
     const bk = {
       todo: state.includeTel ? ((Number(bucketsRaw.todo) || 0) + telNew) : (Number(bucketsRaw.todo) || 0),
-      doing: Number(bucketsRaw.doing) || 0,
+      executing: hasSplitStages ? (Number(bucketsRaw.executing ?? funnel.executing) || 0) : executingCnt,
+      review: hasSplitStages ? (Number(bucketsRaw.review ?? funnel.review) || 0) : reviewCnt,
+      doing: Number(bucketsRaw.doing) || (executingCnt + reviewCnt),
       done: Number(bucketsRaw.done) || 0,
       future: Number(bucketsRaw.future) || 0,
-      excluded: excludedCnt,
+      excluded: (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0),
     };
     const wData = (ov.done_by_win && ov.done_by_win[state.win]) || { done_intakes: 0, done_iters: 0, done_runs: 0, commits: 0, sync_commits: 0 };
     const isAll = state.win === 'all';
@@ -961,10 +1129,10 @@
         dot: 'todo', stage: 'triage',
       },
       {
-        key: 'doing', label: '正在做', val: bk.doing,
-        delta: (iters.in_progress || 0) + ' 活跃迭代',
-        foot: (runs.ready || 0) + ' ready 分支 · ' + (runs.waiting || 0) + ' waiting',
-        dot: 'doing', stage: 'doing',
+        key: 'doing', label: 'AI 执行中', val: executingCnt,
+        delta: '待验收/待收尾 ' + reviewCnt + ' · ready 分支 ' + (runs.ready || 0),
+        foot: (iters.in_progress || 0) + ' 活跃迭代 · ' + (runs.waiting || 0) + ' waiting',
+        dot: 'doing', stage: (executingCnt === 0 && reviewCnt > 0) ? 'review' : 'executing',
       },
       {
         key: 'done', label: '已做（' + WIN_LABELS[state.win] + '）', val: isAll ? bk.done : (wData.done_intakes || 0),
@@ -990,7 +1158,7 @@
       },
     ];
     for (const k of kpiDefs) {
-      const card = el(k.stage ? 'button' : 'div', 'kpi-card' + (k.stage ? ' clickable' : '') + (k.stage && state.funnelStage === k.stage ? ' active' : ''));
+      const card = el(k.stage ? 'button' : 'div', 'kpi-card' + (k.stage ? ' clickable' : '') + (k.stage && activeStage === k.stage ? ' active' : ''));
       if (k.stage) card.type = 'button';
       card.dataset.kpi = k.key;
       const top = el('div', 'kpi-top');
@@ -1008,26 +1176,57 @@
     }
     mount.append(kpis);
 
-    // 3. Interactive Horizontal Intake Lifecycle Funnel (synchronized with includeTel)
+    // 3. Interactive Horizontal Intake Lifecycle Funnel (synchronized with includeTel + label filter)
     const funnelCard = el('div', 'lin-card');
     const fhd = el('div', 'lin-card-hd');
-    const mainFlowSum = triageCnt + acceptedCnt + doingCnt + doneCnt;
-    const scopeLabel = state.includeTel ? ('全部 ' + allTotal) : ('工作项 ' + workTotal);
+    const mainFlowSum = triageCnt + acceptedCnt + executingCnt + reviewCnt + doneCnt;
+    const scopeLabel = activeLabel
+      ? ('标签 ' + activeLabel + ' ' + scopedItems.length)
+      : (state.includeTel ? ('全部 ' + allTotal) : ('工作项 ' + workTotal));
     const fhdSub = el('div', 'lin-card-sub mono', '主流程 ' + mainFlowSum + ' / ' + scopeLabel);
     fhdSub.dataset.testid = 'funnel-summary';
     fhd.append(el('div', 'lin-card-title', 'Intake 生命周期漏斗'), fhdSub);
     const fbd = el('div', 'lin-card-bd');
+
+    if (availLabels.length) {
+      const lbar = el('div', 'label-bar');
+      lbar.dataset.testid = 'label-filter-bar';
+      lbar.append(el('span', 'label-bar-lbl', '标签筛选：'));
+      const allBtn = el('button', 'label-chip' + (!activeLabel ? ' on' : ''), '全部 · ' + items.length);
+      allBtn.type = 'button';
+      allBtn.dataset.label = '';
+      allBtn.onclick = () => { state.label = ''; render(); };
+      lbar.append(allBtn);
+      for (const lbl of availLabels) {
+        const b = el('button', 'label-chip' + (activeLabel === lbl.name ? ' on' : ''), lbl.name + ' · ' + lbl.count);
+        b.type = 'button';
+        b.dataset.label = lbl.name;
+        b.onclick = () => { state.label = (activeLabel === lbl.name) ? '' : lbl.name; render(); };
+        lbar.append(b);
+      }
+      fbd.append(lbar);
+    }
+
     const mainDenom = Math.max(1, mainFlowSum);
+    const hasAccSplit = srvAccSplit != null || activeLabel || (accSplit.queued + accSplit.manual) > 0;
+    const accDesc = hasAccSplit
+      ? ('AI 排队 ' + accSplit.queued + ' · 手动 ' + accSplit.manual)
+      : 'accepted / draft';
+    const hasRevSplit = srvRevSplit != null || activeLabel || (revSplit.pending_h4 + revSplit.accepted_unmerged + revSplit.stalled) > 0;
+    const revDesc = hasRevSplit
+      ? ('待验收 ' + revSplit.pending_h4 + ' · 待合码 ' + revSplit.accepted_unmerged + ' · 卡住 ' + revSplit.stalled)
+      : '待验收 / 待合码';
     const stages = [
-      { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: state.includeTel ? '含遥测 new' : 'new 待确认' },
-      { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: 'accepted / draft' },
-      { id: 'doing', label: '3. 进行中', count: doingCnt, color: 'var(--lin-accent)', desc: '活跃迭代 / ready' },
-      { id: 'done', label: '4. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: '已交付闭环' },
+      { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: (!activeLabel && state.includeTel) ? '含遥测 new' : '需人工决策 · 与待决策同口径' },
+      { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: accDesc },
+      { id: 'executing', label: '3. AI 执行中', count: executingCnt, color: 'var(--lin-accent)', desc: '真正在跑 / 等额度' },
+      { id: 'review', label: '4. 待验收/待收尾', count: reviewCnt, color: 'var(--lin-violet, var(--lin-warn))', desc: revDesc },
+      { id: 'done', label: '5. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: '已交付闭环' },
     ];
     const track = el('div', 'funnel-track');
     for (const st of stages) {
       const pct = Math.round(st.count * 100 / mainDenom);
-      const box = el('button', 'funnel-stage' + (state.funnelStage === st.id ? ' on' : ''));
+      const box = el('button', 'funnel-stage' + (activeStage === st.id ? ' on' : ''));
       box.type = 'button';
       box.dataset.stage = st.id;
       const sh = el('div', 'funnel-head');
@@ -1048,10 +1247,10 @@
     const ffoot = el('div', 'funnel-foot');
     ffoot.append(el('span', null, '侧支与口径对账：'));
     for (const sc of [
-      { id: 'future', label: '未来要做 · ' + futureCnt },
+      { id: 'future', label: '未来/挂起 · ' + futureCnt },
       { id: 'excluded', label: '已关闭/取消 · ' + excludedCnt },
     ]) {
-      const c = el('button', 'funnel-chip' + (state.funnelStage === sc.id ? ' on' : ''), sc.label);
+      const c = el('button', 'funnel-chip' + (activeStage === sc.id ? ' on' : ''), sc.label);
       c.type = 'button';
       c.dataset.stage = sc.id;
       c.onclick = () => { state.funnelStage = sc.id; render(); };
@@ -1063,17 +1262,20 @@
     fbd.append(ffoot);
 
     // Filtered items preview
-    const matched = items.filter(x => x && x.stage === state.funnelStage);
+    const matched = scopedItems.filter(x => x && normStage(x, hasSplitStages) === activeStage);
     const prev = el('div', 'preview-list');
     prev.dataset.testid = 'funnel-preview';
     const phd = el('div', 'preview-hd');
     const goInbox = el('a', 'ov-go', '去收件箱查看全部 →');
     goInbox.href = 'inbox.html' + qs;
-    const telNote = state.includeTel && (state.funnelStage === 'triage' || state.funnelStage === 'excluded')
-      ? ' · 明细仅列工作项'
-      : '';
+    const notes = [];
+    if (activeLabel) notes.push('标签：' + activeLabel);
+    if (state.includeTel && (activeLabel || activeStage === 'triage' || activeStage === 'excluded')) {
+      notes.push('明细仅列工作项');
+    }
+    const extraNote = notes.length ? ' · ' + notes.join(' · ') : '';
     phd.append(
-      el('span', null, '当前筛选：' + (STAGE_TITLES[state.funnelStage] || state.funnelStage) + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + telNote + '）'),
+      el('span', null, '当前筛选：' + (STAGE_TITLES[activeStage] || activeStage) + '（展示前 ' + Math.min(8, matched.length) + ' / ' + matched.length + ' 条' + extraNote + '）'),
       goInbox
     );
     prev.append(phd);
@@ -1085,7 +1287,20 @@
         row.append(
           el('span', 'item-ref', item.ref || '-'),
           el('span', 'item-pri ' + (item.pri || 'P?'), item.pri || 'P?'),
-          el('span', 'item-title', item.title || ''),
+          el('span', 'item-title', item.title || '')
+        );
+        const itemSt = normStage(item, hasSplitStages);
+        if (itemSt === 'review') {
+          const sub = itemSubStatus(item);
+          const meta = REVIEW_SUB_TAGS[sub];
+          if (meta) row.append(el('span', 'tag ' + meta.cls, meta.text));
+        } else if (itemSt === 'accepted') {
+          row.append(item.auto ? el('span', 'tag accent', 'AI 排队') : el('span', 'tag', '手动开工'));
+        }
+        for (const lbl of itemLabels(item).slice(0, 2)) {
+          row.append(el('span', 'tag', lbl));
+        }
+        row.append(
           el('span', 'tag', item.kind || 'feature'),
           el('span', 'item-day', item.upd_day || '')
         );

@@ -37,10 +37,17 @@ from core.workflow.run_store import RunStore, default_db_path
 
 SAVED_READY_PREFIX = "refs/loome/saved/ready/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
+ACTIVE_ITER_STATUSES = frozenset({"ready", "in_progress", "verifying"})
+CLOSED_ITER_STATUSES = frozenset({"done", "released", "cancelled"})
+COMPLETED_ITER_STATUSES = frozenset({"done", "released"})
+CLOSED_TASK_STATUSES = frozenset({"done", "released", "cancelled", "completed", "closed"})
+OPEN_RUN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual", "ready")
+SKIP_SYNC_ARCHIVE_REASONS = frozenset({"cancelled", "ghost"})
 PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
 DEFAULT_INTERVAL_S = 3600
 MAX_RUNS = 100000
 MAX_SUBJECTS = 20
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 class ReconcileError(Exception):
@@ -217,6 +224,24 @@ def _worktree_dirty(wt: Path) -> tuple[bool, list[str]]:
         if (own / marker).exists():
             files.append(f"<in_progress:{marker}>")
     return bool(files), files
+
+
+def _is_zero_commit_branch(
+    branch_sha: str | None,
+    recorded_base: Any,
+    observed_git: dict | None = None,
+) -> bool:
+    """True when a branch has zero commits past its immutable recorded base commit SHA."""
+    if isinstance(observed_git, dict) and observed_git.get("commits_ahead") == 0:
+        return True
+    if branch_sha and isinstance(recorded_base, str):
+        base_str = recorded_base.strip()
+        if _COMMIT_SHA_RE.fullmatch(base_str):
+            tip_low = branch_sha.strip().lower()
+            base_low = base_str.lower()
+            if tip_low == base_low or tip_low.startswith(base_low) or base_low.startswith(tip_low):
+                return True
+    return False
 
 
 def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[bool, str | None, str | None]:
@@ -526,6 +551,7 @@ def _inspect_repo_entry(
     entry: dict,
     row_branch: str | None,
     resolve_repo: Callable[[str], Path | None] | None,
+    observed_entry: dict | None = None,
 ) -> dict[str, Any]:
     name = entry.get("name")
     clone_str = entry.get("clone")
@@ -582,7 +608,8 @@ def _inspect_repo_entry(
     merge_reason: str | None = None
     merged_into: str | None = None
     if repo is not None and branch_exists and branch_sha and target_refs:
-        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+        if not _is_zero_commit_branch(branch_sha, entry.get("base"), observed_entry):
+            is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     clone_unmerged = False
     if clone_exists and clone_path is not None and branch_absent and repo is not None:
@@ -646,10 +673,17 @@ def _inspect_run(
     open_non_h4 = [i for i in open_hitl if i.get("gate") != "H4"]
 
     raw_repos = ap.get("repos")
+    obs_git = ap.get("observed_git") if isinstance(ap.get("observed_git"), dict) else None
+    obs_repos = obs_git.get("repos") if obs_git and isinstance(obs_git.get("repos"), list) else []
     if isinstance(raw_repos, list) and any(isinstance(e, dict) for e in raw_repos):
         repo_infos = [
-            _inspect_repo_entry(e, branch, resolve_repo)
-            for e in raw_repos if isinstance(e, dict)
+            _inspect_repo_entry(
+                e,
+                branch,
+                resolve_repo,
+                obs_repos[i] if i < len(obs_repos) and isinstance(obs_repos[i], dict) else None,
+            )
+            for i, e in enumerate(raw_repos) if isinstance(e, dict)
         ]
         all_repos_resolved = bool(repo_infos) and all(ri["repo"] is not None for ri in repo_infos)
         all_branches_absent = all_repos_resolved and all(ri["branch_absent"] for ri in repo_infos)
@@ -781,7 +815,8 @@ def _inspect_run(
     merge_reason = None
     merged_into = None
     if repo is not None and branch_exists and branch_sha and target_refs:
-        is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
+        if not _is_zero_commit_branch(branch_sha, ap.get("base"), obs_git):
+            is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     if pending_msgs is None or pending_msgs > 0:
         classification = "undecided"
@@ -1123,6 +1158,211 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
     }
 
 
+def _record_keys(rec: dict) -> list[str]:
+    return [str(rec[k]) for k in ("id", "alias", "number", "full_number") if rec.get(k)]
+
+
+def _linked_iter_ids(intake_rec: dict, iter_by_key: dict[str, dict]) -> list[str]:
+    """Resolve linked iteration record IDs from `work_items` and outgoing `led_to` links."""
+    data = intake_rec.get("data") or {}
+    raw_refs: list[str] = []
+    for wi in data.get("work_items") or []:
+        key = wi.get("id") or wi.get("ref") if isinstance(wi, dict) else wi
+        if key:
+            raw_refs.append(str(key))
+    links_out = (intake_rec.get("links") or {}).get("out") or []
+    for edge in links_out:
+        if isinstance(edge, dict) and edge.get("rel") == "led_to" and edge.get("dst"):
+            raw_refs.append(str(edge["dst"]))
+    resolved: list[str] = []
+    for ref in raw_refs:
+        it = iter_by_key.get(ref)
+        if it is not None and it["id"] not in resolved:
+            resolved.append(it["id"])
+    return resolved
+
+
+def sync_completed_work(
+    state_root: Path | str,
+    *,
+    store: RunStore | None = None,
+    db: Any = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Auto-sync linked iterations and intakes to `done` when all implement work is settled.
+
+    Only considers background implement runs (never `repro` or `prep`). Skips any iteration
+    or intake that still has open/unmerged runs, open non-notice HITL items, or open tasks.
+    """
+    out: dict[str, Any] = {"iterations": [], "intakes": [], "warnings": []}
+    if db is None or callable(db) or not hasattr(db, "q") or not hasattr(db, "update"):
+        return out
+    sr = Path(state_root)
+    if store is None:
+        db_path = default_db_path(sr)
+        if not db_path.is_file():
+            return out
+        store = RunStore(db_path, read_only=True)
+    ts_iso = _iso(_utcnow(now))
+
+    try:
+        hitl_map = _hitl_by_run(sr)
+    except ReconcileError as exc:
+        out["warnings"].append(str(exc))
+        return out
+
+    try:
+        intake_recs = [r for r in (db.q(kind="intake", limit=2000) or []) if isinstance(r, dict)]
+        iter_recs = [r for r in (db.q(kind="iteration", limit=2000) or []) if isinstance(r, dict)]
+        task_recs = [r for r in (db.q(kind="task", limit=2000) or []) if isinstance(r, dict)]
+    except Exception as exc:  # noqa: BLE001
+        out["warnings"].append(f"sync_completed_work query failed: {type(exc).__name__}: {exc}")
+        return out
+
+    intake_by_key: dict[str, dict] = {}
+    intake_by_id: dict[str, dict] = {}
+    for rec in intake_recs:
+        if rec.get("id"):
+            intake_by_id[rec["id"]] = rec
+        for k in _record_keys(rec):
+            intake_by_key[k] = rec
+
+    iter_by_key: dict[str, dict] = {}
+    iter_by_id: dict[str, dict] = {}
+    for rec in iter_recs:
+        if rec.get("id"):
+            iter_by_id[rec["id"]] = rec
+        for k in _record_keys(rec):
+            iter_by_key[k] = rec
+
+    iter_with_open_tasks: set[str] = set()
+    for trec in task_recs:
+        tdata = trec.get("data") or {}
+        tst = str(tdata.get("status") or "draft").lower()
+        if tst in CLOSED_TASK_STATUSES:
+            continue
+        parent = tdata.get("parent")
+        if parent:
+            it_rec = iter_by_key.get(str(parent))
+            if it_rec is not None:
+                iter_with_open_tasks.add(it_rec["id"])
+
+    open_intake_ids: set[str] = set()
+    for st in OPEN_RUN_STATUSES:
+        for row in store.list_runs(status=st, kind="background", limit=MAX_RUNS):
+            ap = _ap(_sa(row))
+            if ap.get("repro") or ap.get("prep"):
+                continue
+            iref = row.get("intake_ref")
+            if not iref:
+                continue
+            rec = intake_by_key.get(str(iref))
+            if rec is not None:
+                open_intake_ids.add(rec["id"])
+
+    eligible_intake_ids: set[str] = set()
+    for row in store.list_runs(status="done", kind="background", limit=MAX_RUNS):
+        ap = _ap(_sa(row))
+        if ap.get("repro") or ap.get("prep"):
+            continue
+        if ap.get("archive_reason") in SKIP_SYNC_ARCHIVE_REASONS:
+            continue
+        if row.get("error_code") == "nothing_to_do":
+            continue
+        iref = row.get("intake_ref")
+        if not iref:
+            continue
+        rec = intake_by_key.get(str(iref))
+        if rec is None:
+            continue
+        if any(item.get("status") == "open" for item in hitl_map.get(row["run_id"], [])):
+            open_intake_ids.add(rec["id"])
+            continue
+        eligible_intake_ids.add(rec["id"])
+
+    if not eligible_intake_ids:
+        return out
+
+    intake_iters_map: dict[str, list[str]] = {}
+    iter_intakes_map: dict[str, set[str]] = {}
+    for rec in intake_recs:
+        iid = rec.get("id")
+        if not iid:
+            continue
+        it_ids = _linked_iter_ids(rec, iter_by_key)
+        intake_iters_map[iid] = it_ids
+        for it_id in it_ids:
+            iter_intakes_map.setdefault(it_id, set()).add(iid)
+
+    candidate_iter_ids: set[str] = set()
+    for iid in eligible_intake_ids:
+        candidate_iter_ids.update(intake_iters_map.get(iid, ()))
+
+    for it_id in sorted(candidate_iter_ids):
+        it_rec = iter_by_id.get(it_id)
+        if it_rec is None:
+            continue
+        idata = it_rec.get("data") or {}
+        ist = str(idata.get("status") or "").lower()
+        if ist not in ACTIVE_ITER_STATUSES:
+            continue
+        if it_id in iter_with_open_tasks:
+            continue
+        linked_intakes = iter_intakes_map.get(it_id, set())
+        if any(iid in open_intake_ids for iid in linked_intakes):
+            continue
+        try:
+            db.update(it_rec["id"], {"status": "done", "done_at": ts_iso}, expect_rev=it_rec.get("rev"))
+        except Exception as exc:  # noqa: BLE001
+            out["warnings"].append(f"sync iteration {it_rec.get('alias') or it_id} failed: {type(exc).__name__}: {exc}")
+            continue
+        idata["status"] = "done"
+        idata["done_at"] = ts_iso
+        out["iterations"].append(it_rec.get("alias") or it_id)
+
+    for iid in sorted(eligible_intake_ids):
+        if iid in open_intake_ids:
+            continue
+        rec = intake_by_id.get(iid)
+        if rec is None:
+            continue
+        data = rec.get("data") or {}
+        st = str(data.get("status") or data.get("state") or "").lower()
+        if st != "linked":
+            continue
+        it_ids = intake_iters_map.get(iid) or []
+        if not it_ids:
+            continue
+        it_statuses = [str((iter_by_id[it_id].get("data") or {}).get("status") or "").lower() for it_id in it_ids if it_id in iter_by_id]
+        if not it_statuses:
+            continue
+        if not all(s in CLOSED_ITER_STATUSES for s in it_statuses):
+            continue
+        if not any(s in COMPLETED_ITER_STATUSES for s in it_statuses):
+            continue
+        history = list(data.get("history") or data.get("intake_history") or [])
+        history.append({
+            "at": ts_iso,
+            "by": "autopilot:sync",
+            "state": "done",
+            "reason": "linked_work_done",
+        })
+        patch = {
+            "status": "done",
+            "updated_at": ts_iso,
+            "done_at": ts_iso,
+            "history": history,
+        }
+        try:
+            db.update(rec["id"], patch, expect_rev=rec.get("rev"))
+        except Exception as exc:  # noqa: BLE001
+            out["warnings"].append(f"sync intake {rec.get('alias') or iid} failed: {type(exc).__name__}: {exc}")
+            continue
+        out["intakes"].append(rec.get("alias") or iid)
+
+    return out
+
+
 def reconcile(
     state_root: Path | str,
     *,
@@ -1241,7 +1481,7 @@ def reconcile(
             skipped.append(result)
             counts["skipped"] += 1
 
-    return {
+    res = {
         "applied": bool(apply),
         "at": _iso(ts),
         "counts": counts,
@@ -1250,3 +1490,6 @@ def reconcile(
         "undecided": undecided,
         "skipped": skipped,
     }
+    if apply:
+        res["synced_done"] = sync_completed_work(sr, store=store, db=db, now=ts)
+    return res

@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -146,6 +147,155 @@ class OrcaWorkbenchPluginTests(unittest.TestCase):
         self.assertIn("node_modules", install_common.EXCLUDED_NAMES)
         self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/.orca/types/tsconfig.json")))
         self.assertTrue(install_common.is_excluded(Path("adapters/orca/workbench-plugin/node_modules/pkg/index.js")))
+
+    def test_overview_html_five_stage_funnel_label_filter_and_legacy_fallback(self):
+        html = (WORKBENCH_PLUGIN_DIR / "src" / "wb" / "overview.html").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", html)
+        for token in (
+            "repeat(5, minmax(0, 1fr))",
+            "1. 待分拣",
+            "2. 已接受/待开工",
+            "3. AI 执行中",
+            "4. 待验收/待收尾",
+            "5. 已完成",
+            "label-filter-bar",
+            "待首次验收",
+            "已接受待合码",
+            "已卡住",
+            "AI 排队",
+            "手动开工",
+        ):
+            self.assertIn(token, html, f"missing {token} in overview.html")
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # Extract inline script and exercise rendering in a minimal DOM harness.
+        script = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+class FakeEl {
+  constructor(tag, ns) {
+    this.tagName = tag;
+    this.ns = ns || null;
+    this.className = '';
+    this.textContent = '';
+    this.children = [];
+    this.dataset = {};
+    this.style = {};
+    this.attrs = {};
+    this.href = '';
+    this.type = '';
+    this.title = '';
+    this.onclick = null;
+  }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = [...nodes]; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  addEventListener() {}
+  get all() {
+    const out = [this];
+    for (const c of this.children) if (c && c.all) out.push(...c.all);
+    return out;
+  }
+  get text() {
+    let s = this.textContent || '';
+    for (const c of this.children) if (c && typeof c === 'object') s += c.text;
+    return s;
+  }
+  byTestId(id) { return this.all.find(e => e.dataset && e.dataset.testid === id); }
+  byAttr(k, v) { return this.all.filter(e => e.attrs && e.attrs[k] === v); }
+}
+const root = new FakeEl('main');
+const nav = new FakeEl('nav');
+let watcher = null;
+const ctx = {
+  location: { search: '?p=1' },
+  document: {
+    title: '',
+    getElementById(id) { return id === 'ov-root' ? root : (id === 'nav' ? nav : null); },
+    createElement(tag) { return new FakeEl(tag); },
+    createElementNS(ns, tag) { return new FakeEl(tag, ns); },
+  },
+  WBData: { watch(fn) { watcher = fn; } },
+  Math, Number, Array, Object, Set, Map, String, JSON,
+};
+vm.runInNewContext(process.env.OV_SCRIPT, ctx);
+assert.equal(typeof watcher, 'function');
+
+// 1. Unified 5-stage payload
+watcher({ overview: {
+  captured_at: '2026-12-23 17:00',
+  buckets: { todo: 3, executing: 0, review: 3, done: 1, future: 1, excluded: 0, work_total: 8, all_total: 10, telemetry_total: 2, telemetry_new: 1, telemetry_archived: 1 },
+  funnel: { triage: 1, accepted: 2, executing: 0, review: 3, done: 1, future: 1, excluded: 0 },
+  accepted_split: { queued: 1, manual: 1 },
+  review_split: { pending_h4: 1, accepted_unmerged: 1, stalled: 1 },
+  labels: [{ name: 'loome', count: 3 }, { name: 'app', count: 2 }],
+  runs: { ready: 2, waiting: 1 },
+  iterations: { total: 4, in_progress: 2, done: 1 },
+  repos: [],
+  items: [
+    { ref: 'IN-1', pri: 'P1', title: 'Triage <b>xss</b>', stage: 'triage', labels: ['loome'], kind: 'bug' },
+    { ref: 'IN-2', pri: 'P2', title: 'Auto queued', stage: 'accepted', auto: true, labels: ['loome', 'ui', 'extra'] },
+    { ref: 'IN-3', pri: 'P2', title: 'Manual item', stage: 'accepted', auto: false, repo: 'app' },
+    { ref: 'IN-4', pri: 'P1', title: 'Pending H4', stage: 'review', sub_status: 'pending_h4', labels: ['loome'] },
+    { ref: 'IN-5', pri: 'P2', title: 'Accepted unmerged', stage: 'review', sub_status: 'accepted_unmerged', labels: ['app'] },
+    { ref: 'IN-6', pri: 'P3', title: 'Stalled item', stage: 'review', sub_status: 'stalled', repo: 'loome' },
+    { ref: 'IN-7', pri: 'P2', title: 'Done item', stage: 'done', labels: ['app'] },
+  ],
+  series_14d: { days: ['2026-12-23'], commits: [5], deliveries: [1], done_in: [1], done_it: [0], done_run: [0] },
+}});
+const stages = root.all.filter(e => e.className && e.className.includes('funnel-stage'));
+assert.equal(stages.length, 5);
+const kpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(kpiDoing.text.includes('AI 执行中0'));
+assert.ok(kpiDoing.text.includes('待验收/待收尾 3 · ready 分支 2'));
+// Clicking KPI doing when executing === 0 && review > 0 selects review!
+kpiDoing.onclick();
+let preview = root.byTestId('funnel-preview');
+assert.ok(preview.text.includes('待首次验收'));
+assert.ok(preview.text.includes('已接受待合码'));
+assert.ok(preview.text.includes('已卡住'));
+
+// Clicking accepted stage shows AI 排队 vs 手动开工 and caps labels at 2 per row
+root.all.find(e => e.dataset && e.dataset.stage === 'accepted').onclick();
+preview = root.byTestId('funnel-preview');
+assert.ok(preview.text.includes('AI 排队'));
+assert.ok(preview.text.includes('手动开工'));
+assert.ok(!preview.text.includes('extra'));
+
+// Label filter dynamically recomputes counts & preview
+const appChip = root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app');
+appChip.onclick();
+assert.ok(root.byTestId('funnel-summary').text.includes('标签 app 3'));
+const revStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(revStage.text.includes('待验收 0 · 待合码 1 · 卡住 0'));
+const accStage = root.all.find(e => e.dataset && e.dataset.stage === 'accepted');
+assert.ok(accStage.text.includes('AI 排队 0 · 手动 1'));
+
+// 2. Legacy snapshot fallback (only `doing`, no `executing`/`review`/`labels`)
+watcher({ overview: {
+  captured_at: '2026-12-20 12:00',
+  buckets: { todo: 1, doing: 2, done: 1, future: 0, excluded: 0, work_total: 4, all_total: 4 },
+  funnel: { triage: 1, accepted: 0, doing: 2, done: 1, future: 0, excluded: 0 },
+  repos: [],
+  items: [
+    { ref: 'IN-L1', pri: 'P2', title: 'Legacy doing', stage: 'doing', repo: 'legacy-repo' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+assert.equal(root.all.filter(e => e.className && e.className.includes('funnel-stage')).length, 5);
+console.log('OK');
+"""
+        proc = subprocess.run(
+            [node, "-e", driver],
+            env={**os.environ, "OV_SCRIPT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        self.assertIn("OK", proc.stdout)
 
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):
