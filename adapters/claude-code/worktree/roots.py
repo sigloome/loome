@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 
 def roots(home: Path | None = None) -> list[Path]:
     """Return candidate worktree root directories managed by Claude Code."""
-    base = Path(home).expanduser() if home is not None else Path.home()
-    return [base / ".claude" / "worktrees"]
+    if home is not None:
+        return [Path(home).expanduser() / ".claude" / "worktrees"]
+    cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    base = Path(cfg_dir).expanduser() if cfg_dir else (Path.home() / ".claude")
+    return [base / "worktrees"]

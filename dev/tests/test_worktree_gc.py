@@ -153,6 +153,21 @@ class WorktreeGcTests(unittest.TestCase):
                 if not p.is_symlink():
                     os.utime(p, (ts, ts))
         os.utime(wt, (ts, ts))
+        git_marker = wt / ".git"
+        if git_marker.is_file() and not git_marker.is_symlink():
+            raw = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("gitdir:"):
+                gd = Path(raw[len("gitdir:"):].strip())
+                if gd.is_dir() and not gd.is_symlink():
+                    for meta_name in ("index", "HEAD"):
+                        mp = gd / meta_name
+                        if os.path.lexists(mp) and not mp.is_symlink():
+                            os.utime(mp, (ts, ts))
+        elif git_marker.is_dir() and not git_marker.is_symlink():
+            for meta_name in ("index", "HEAD"):
+                mp = git_marker / meta_name
+                if os.path.lexists(mp) and not mp.is_symlink():
+                    os.utime(mp, (ts, ts))
 
     def test_ensure_and_unbind_worktree_lifecycle(self):
         """[IT-582ef677] [D-4ce2ebca] ensure_worktree creates, binds, writes .metadata_never_index, and reuses."""
@@ -557,6 +572,209 @@ class WorktreeGcTests(unittest.TestCase):
         # Unbind on already-unbound path returns unbound=False cleanly
         unb = self.cli("worktree", "unbind", "--path", str(wt))["data"]
         self.assertFalse(unb["unbound"])
+
+    def test_standalone_clone_save_trash_preserves_same_named_branch_in_repo(self):
+        """[IT-582ef677] [D-4ce2ebca] standalone clone reclamation saves work and never deletes same-named branch in parent repo."""
+        # Create a branch in parent repo with the same name as the standalone clone's branch
+        self.git(self.repo, "checkout", "-q", "-b", "feat/shared-name")
+        (self.repo / "repo_file.txt").write_text("keep repo branch\n", encoding="utf-8")
+        self.git(self.repo, "add", "repo_file.txt")
+        self.git(self.repo, "commit", "-q", "-m", "repo branch commit")
+        self.git(self.repo, "checkout", "-q", "main")
+
+        # Create a standalone clone bound to a settled intake
+        clone_root = self.tmp / "clone-root"
+        clone_root.mkdir()
+        clone_wt = clone_root / "clone-task"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_wt)], check=True, env=self.env)
+        self.git(clone_wt, "checkout", "-q", "-b", "feat/shared-name")
+        (clone_wt / "clone_only.txt").write_text("clone draft\n", encoding="utf-8")
+
+        created = self.cli("intake", "add", "--title", "Standalone clone", "--source", "manual", "--ref", "ref-clone-1")["data"]
+        self.cli("intake", "decide", created["alias"], "--decision", "decline", "--reason", "not_needed", "--by", "owner")
+        worktree_bind.bind_worktree(
+            self.sr, clone_wt, issue_ref="IT-CLONE-1", intake_ref=created["id"],
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        # Update binding repo to point to self.repo (since clone_wt's --git-common-dir is itself)
+        with worktree_bind._lock(self.sr):
+            b = worktree_bind.load_bindings(self.sr)
+            b[str(clone_wt.resolve())]["repo"] = str(self.repo)
+            worktree_bind._write_private(worktree_bind._bindings_path(self.sr), {"schema": 1, "bindings": b})
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[clone_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res["counts"]["reclaimed"], 1)
+        self.assertFalse(clone_wt.exists())
+        rec = res["reclaimed"][0]
+        self.assertFalse(rec["branch_deleted"])
+        self.assertIn("saved_ref", rec)
+        self.assertEqual(self.git(self.repo, "show", f"{rec['saved_ref']}:clone_only.txt"), "clone draft")
+        # Same-named branch in parent repo MUST still exist
+        self.assertEqual(self.git(self.repo, "rev-parse", "--verify", "refs/heads/feat/shared-name") != "", True)
+
+    def test_fail_closed_on_corrupt_runs_db_or_stops(self):
+        """[IT-582ef677] [D-4ce2ebca] corrupt runs.db or stops store raises WorktreeGcError rather than risking active work."""
+        db_path = default_db_path(self.sr)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        db_path.write_text("not a sqlite database\n", encoding="utf-8")
+        with self.assertRaises(worktree_gc.WorktreeGcError) as ctx:
+            worktree_gc.gc(self.sr, db=self.db, apply=False, adapters_root=self.adapters, home=self.home)
+        self.assertEqual(ctx.exception.code, "state")
+
+        db_path.unlink()
+        stops_path = stops._work_dir(self.sr) / stops.ISSUES_FILE
+        stops_path.parent.mkdir(parents=True, exist_ok=True)
+        stops_path.write_text("{corrupt json\n", encoding="utf-8")
+        with self.assertRaises(worktree_gc.WorktreeGcError) as ctx2:
+            worktree_gc.gc(self.sr, db=self.db, apply=False, adapters_root=self.adapters, home=self.home)
+        self.assertEqual(ctx2.exception.code, "state")
+
+    def test_ensure_recovery_and_validation_guards(self):
+        """[IT-582ef677] [D-4ce2ebca] ensure_worktree recovers after manual dir deletion and validates root/branch."""
+        # Reject worktrees_root == repo_root or inside repo_root before creating anything
+        with self.assertRaises(worktree_bind.WorktreeBindError):
+            worktree_bind.ensure_worktree(
+                self.sr, self.repo, issue_ref="IT-BADROOT", worktrees_root=self.repo, adapters_root=self.adapters,
+            )
+        inside_root = self.repo / "sub-wt"
+        with self.assertRaises(worktree_bind.WorktreeBindError):
+            worktree_bind.ensure_worktree(
+                self.sr, self.repo, issue_ref="IT-BADROOT2", worktrees_root=inside_root, adapters_root=self.adapters,
+            )
+        self.assertFalse(inside_root.exists())
+
+        # Case-insensitive protected branch rejected before creating worktrees_root
+        custom_wt_root = self.tmp / "should-not-exist-root"
+        with self.assertRaises(worktree_bind.WorktreeBindError):
+            worktree_bind.ensure_worktree(
+                self.sr, self.repo, issue_ref="IT-BADBR", branch="Main",
+                worktrees_root=custom_wt_root, adapters_root=self.adapters,
+            )
+        self.assertFalse(custom_wt_root.exists())
+
+        # Create worktree, delete directory manually, then ensure_worktree prunes and recreates cleanly
+        ens1 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-RECOVER", adapters_root=self.adapters,
+        )
+        wt1 = Path(ens1["path"])
+        shutil.rmtree(wt1)
+        self.assertFalse(wt1.exists())
+
+        ens2 = worktree_bind.ensure_worktree(
+            self.sr, self.repo, issue_ref="IT-RECOVER", adapters_root=self.adapters,
+        )
+        self.assertFalse(ens2["reused"])
+        self.assertEqual(ens2["path"], str(wt1))
+        self.assertTrue(wt1.is_dir())
+
+    def test_symlinks_and_in_progress_rebase_fail_closed(self):
+        """[IT-582ef677] [D-4ce2ebca] symlinked worktrees/artifacts never touch external targets; in-progress rebase skips."""
+        ext_root = self.tmp / "symlink-root"
+        ext_root.mkdir()
+        outside = self.tmp / "outside-target"
+        outside.mkdir()
+        (outside / "important.txt").write_text("do not delete\n", encoding="utf-8")
+
+        # Symlinked worktree dir inside root
+        (ext_root / "sym-wt").symlink_to(outside)
+
+        # Real aged worktree with symlinked node_modules & dist pointing outside
+        wt_sym_art = ext_root / "wt-sym-art"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/sym-art", str(wt_sym_art), "main")
+        self._age_worktree(wt_sym_art, 10)
+        (wt_sym_art / "node_modules").symlink_to(outside)
+        (wt_sym_art / "dist").symlink_to(outside)
+
+        # Aged worktree with in-progress rebase-merge marker -> must skip (never reclaim)
+        wt_rebase = ext_root / "wt-rebase"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/rebase-wip", str(wt_rebase), "main")
+        self._age_worktree(wt_rebase, 25)
+        gitdir_raw = (wt_rebase / ".git").read_text(encoding="utf-8").strip()[len("gitdir:"):].strip()
+        (Path(gitdir_raw) / "rebase-merge").mkdir()
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[ext_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue((outside / "important.txt").is_file())
+        self.assertTrue((wt_sym_art / "node_modules").is_symlink())
+        self.assertTrue((wt_sym_art / "dist").is_symlink())
+        self.assertEqual(res["counts"]["artifacts_stripped"], 0)
+        self.assertTrue(wt_rebase.exists())
+        self.assertTrue(any(s.get("skip_reason") == "in_progress_or_unreadable" for s in res["skipped"]))
+
+    def test_depth2_nested_worktree_discovery_and_adapter_env_vars(self):
+        """[IT-582ef677] [D-4ce2ebca] depth-2 nested worktrees strip >7d artifacts, reclaim >21d stale, clean empty parent, and honor adapter env vars."""
+        # Adapter env var overrides
+        custom_codex = self.tmp / "custom-codex-home"
+        custom_claude = self.tmp / "custom-claude-home"
+        (custom_codex / "worktrees").mkdir(parents=True)
+        (custom_claude / "worktrees").mkdir(parents=True)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(custom_codex), "CLAUDE_CONFIG_DIR": str(custom_claude)}):
+            env_roots = worktree_gc.discover_adapter_roots(adapters_root=REPO / "adapters", home=None)
+        env_strs = {str(r.resolve()) for r in env_roots}
+        self.assertIn(str((custom_codex / "worktrees").resolve()), env_strs)
+        self.assertIn(str((custom_claude / "worktrees").resolve()), env_strs)
+
+        # Depth-2 nested worktree `<root>/<group>/<wt>`
+        nested_root = self.tmp / "nested-root"
+        group_dir = nested_root / "team-a"
+        group_dir.mkdir(parents=True)
+
+        wt_art = group_dir / "nested-10d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/nested-10d", str(wt_art), "main")
+        self._age_worktree(wt_art, 10)
+        (wt_art / "node_modules").mkdir()
+        (wt_art / "node_modules" / "x.js").write_text("1", encoding="utf-8")
+
+        wt_stale = group_dir / "nested-25d"
+        self.git(self.repo, "worktree", "add", "-q", "-b", "feat/nested-25d", str(wt_stale), "main")
+        self._age_worktree(wt_stale, 25)
+
+        res1 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res1["counts"]["artifacts_stripped"], 1)
+        self.assertFalse((wt_art / "node_modules").exists())
+        self.assertEqual(res1["counts"]["reclaimed"], 1)
+        self.assertFalse(wt_stale.exists())
+        self.assertTrue(group_dir.exists(), "group dir still holds nested-10d")
+
+        # Now age nested-10d past 21d and run again -> dry-run previews empty group cleanup, apply removes both
+        self._age_worktree(wt_art, 25)
+        dry2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry2["counts"]["reclaimed"], 1)
+        self.assertEqual(dry2["counts"]["empty_removed"], 1)
+        self.assertEqual(dry2["empty_removed"][0]["path"], str(group_dir.resolve()))
+
+        res2 = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[nested_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res2["counts"]["reclaimed"], 1)
+        self.assertEqual(res2["counts"]["empty_removed"], 1)
+        self.assertFalse(group_dir.exists())
+
+    def test_invalid_stale_and_artifact_days_rejected(self):
+        """[IT-582ef677] [D-4ce2ebca] invalid --stale-days / --artifact-days rejected with usage error."""
+        for bad in (0, -1, float("nan"), float("inf"), True):
+            with self.assertRaises(worktree_gc.WorktreeGcError) as ctx:
+                worktree_gc.gc(self.sr, db=self.db, stale_days=bad, adapters_root=self.adapters, home=self.home)
+            self.assertEqual(ctx.exception.code, "usage")
+            with self.assertRaises(worktree_gc.WorktreeGcError) as ctx2:
+                worktree_gc.gc(self.sr, db=self.db, artifact_strip_days=bad, adapters_root=self.adapters, home=self.home)
+            self.assertEqual(ctx2.exception.code, "usage")
+
+        err = self.cli("worktree", "gc", "--stale-days", "0", rc=2)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "usage")
 
 
 if __name__ == "__main__":

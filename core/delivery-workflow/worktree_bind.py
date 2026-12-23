@@ -31,7 +31,7 @@ LOOME_ROOT = Path(__file__).resolve().parents[2]
 ADAPTERS_ENV = "LOOME_ADAPTERS_ROOT"
 BINDINGS_FILE = "worktree_bindings.json"
 CLOSED_RUN_STATUSES = frozenset({"done", "cancelled"})
-PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
+PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "head"})
 
 
 class WorktreeBindError(Exception):
@@ -207,6 +207,65 @@ def sync_worktree_metadata(binding: dict[str, Any], *, adapters_root: Path | Non
     return results
 
 
+def _build_binding(
+    path: Path | str,
+    *,
+    work_item_ref: str | None = None,
+    run_id: str | None = None,
+    session_id: str | None = None,
+    host: str | None = None,
+    title: str | None = None,
+    source: str = "loome",
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    primary_ref = work_item_ref
+    if not primary_ref:
+        raise WorktreeBindError("work_item_ref is required", "usage")
+    info = inspect_worktree(path)
+    return {
+        "path": info["path"],
+        "repo": info["repo"],
+        "repo_name": info["repo_name"],
+        "branch": info["branch"],
+        "head": info["head"],
+        "work_item_ref": primary_ref,
+        "run_id": run_id,
+        "session_id": session_id,
+        "host": host,
+        "title": title or primary_ref,
+        "source": source,
+        "bound_at": _now_iso(now),
+    }
+
+
+def _finalize_binding(
+    sr: Path,
+    binding: dict[str, Any],
+    *,
+    bind_stops: bool = True,
+    adapters_root: Path | None = None,
+) -> dict[str, Any]:
+    stops_bound = False
+    if bind_stops:
+        primary_ref = binding["work_item_ref"]
+        resolved = binding["path"]
+        session_id = binding.get("session_id")
+        branch = binding.get("branch")
+        try:
+            stops_store.bind(sr, primary_ref, session=session_id, cwd=resolved, branch=branch)
+            stops_bound = True
+        except stops_store.StopsError:
+            # If the session is already tracking an active task, still keep cwd binding when possible.
+            if session_id:
+                try:
+                    stops_store.bind(sr, primary_ref, cwd=resolved, branch=branch)
+                    stops_bound = True
+                except stops_store.StopsError:
+                    pass
+    sync_results = sync_worktree_metadata(binding, adapters_root=adapters_root)
+    return {"binding": binding, "stops_bound": stops_bound, "sync": sync_results}
+
+
 def bind_worktree(
     state_root: Path | str,
     path: Path | str,
@@ -223,48 +282,21 @@ def bind_worktree(
 ) -> dict[str, Any]:
     """Persist a worktree <-> work_item binding and run optional adapter sync."""
     sr = Path(state_root)
-    primary_ref = work_item_ref
-    if not primary_ref:
-        raise WorktreeBindError("work_item_ref is required", "usage")
-
-    info = inspect_worktree(path)
-    resolved = info["path"]
-    binding: dict[str, Any] = {
-        "path": resolved,
-        "repo": info["repo"],
-        "repo_name": info["repo_name"],
-        "branch": info["branch"],
-        "head": info["head"],
-        "work_item_ref": primary_ref,
-        "run_id": run_id,
-        "session_id": session_id,
-        "host": host,
-        "title": title or primary_ref,
-        "source": source,
-        "bound_at": _now_iso(now),
-    }
-
+    binding = _build_binding(
+        path,
+        work_item_ref=work_item_ref,
+        run_id=run_id,
+        session_id=session_id,
+        host=host,
+        title=title,
+        source=source,
+        now=now,
+    )
     with _lock(sr):
         bindings = load_bindings(sr)
-        bindings[resolved] = binding
+        bindings[binding["path"]] = binding
         _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
-
-    stops_bound = False
-    if bind_stops:
-        try:
-            stops_store.bind(sr, primary_ref, session=session_id, cwd=resolved, branch=info["branch"])
-            stops_bound = True
-        except stops_store.StopsError:
-            # If the session is already tracking an active task, still keep cwd binding when possible.
-            if session_id:
-                try:
-                    stops_store.bind(sr, primary_ref, cwd=resolved, branch=info["branch"])
-                    stops_bound = True
-                except stops_store.StopsError:
-                    pass
-
-    sync_results = sync_worktree_metadata(binding, adapters_root=adapters_root)
-    return {"binding": binding, "stops_bound": stops_bound, "sync": sync_results}
+    return _finalize_binding(sr, binding, bind_stops=bind_stops, adapters_root=adapters_root)
 
 
 def _slug(text: str) -> str:
@@ -324,12 +356,31 @@ def _resolve_base_ref(repo_root: Path, explicit_base: str | None) -> str:
 
 def _validate_branch_name(repo_root: Path, branch: str) -> str:
     b = branch.strip()
-    if not b or b.startswith("-") or b in PROTECTED_BRANCHES:
+    if not b or b.startswith("-") or b.lower() in PROTECTED_BRANCHES:
         raise WorktreeBindError(f"invalid or protected branch name: {branch!r}", "usage")
     chk = _git(repo_root, "check-ref-format", f"refs/heads/{b}")
     if chk is None or chk.returncode != 0:
         raise WorktreeBindError(f"invalid branch name: {branch!r}", "usage")
     return b
+
+
+def _validate_worktrees_root(worktrees_root: Path | str | None, repo_root: Path) -> Path:
+    wt_root_raw = (
+        Path(worktrees_root).expanduser()
+        if worktrees_root is not None
+        else (repo_root.parent / f"{repo_root.name}-worktrees")
+    )
+    if wt_root_raw.is_symlink():
+        raise WorktreeBindError(f"refusing symlinked worktrees root: {wt_root_raw}", "security")
+    if os.path.lexists(wt_root_raw) and not wt_root_raw.is_dir():
+        raise WorktreeBindError(f"worktrees root is not a directory: {wt_root_raw}", "usage")
+    wt_root = wt_root_raw.resolve()
+    repo_res = repo_root.resolve()
+    if wt_root == repo_res or wt_root.is_relative_to(repo_res):
+        raise WorktreeBindError(f"worktrees root cannot be inside repository: {wt_root}", "usage")
+    if os.path.lexists(wt_root / ".git"):
+        raise WorktreeBindError(f"worktrees root cannot be a git repository: {wt_root}", "usage")
+    return wt_root
 
 
 def unbind_worktree(state_root: Path | str, path: Path | str) -> dict[str, Any]:
@@ -355,9 +406,7 @@ def ensure_worktree(
     state_root: Path | str,
     repo: Path | str,
     *,
-    issue_ref: str,
-    intake_ref: str | None = None,
-    iteration_ref: str | None = None,
+    work_item_ref: str,
     branch: str | None = None,
     base: str | None = None,
     worktrees_root: Path | str | None = None,
@@ -367,121 +416,126 @@ def ensure_worktree(
     adapters_root: Path | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Ensure a single worktree exists and is bound for `(issue_ref, repo)`, reusing if valid."""
+    """Ensure a single worktree exists and is bound for `(work_item_ref, repo)`, reusing if valid."""
     sr = Path(state_root)
-    if not isinstance(issue_ref, str) or not issue_ref.strip():
-        raise WorktreeBindError("issue_ref must be a non-empty string", "usage")
-    clean_issue = issue_ref.strip()
+    if not isinstance(work_item_ref, str) or not work_item_ref.strip():
+        raise WorktreeBindError("work_item_ref must be a non-empty string", "usage")
+    clean_ref = work_item_ref.strip()
     repo_root = _resolve_repo_root(repo)
     repo_root_str = str(repo_root)
 
-    bindings = load_bindings(sr)
-    for key, b in sorted(bindings.items(), key=lambda kv: kv[1].get("bound_at") or "", reverse=True):
-        if b.get("issue_ref") != clean_issue:
-            continue
-        b_repo = b.get("repo")
-        if b_repo:
-            try:
-                if str(Path(b_repo).expanduser().resolve()) != repo_root_str:
-                    continue
-            except OSError:
-                continue
-        cand = Path(b.get("path") or key)
-        info = _is_valid_worktree_dir(cand, repo_root)
-        if info is None:
-            continue
-        res = bind_worktree(
-            sr,
-            info["path"],
-            issue_ref=clean_issue,
-            intake_ref=intake_ref or b.get("intake_ref"),
-            iteration_ref=iteration_ref or b.get("iteration_ref"),
-            run_id=b.get("run_id"),
-            session_id=session_id or b.get("session_id"),
-            host=host or b.get("host"),
-            title=title or b.get("title") or clean_issue,
-            source=b.get("source") or "ensure",
-            bind_stops=True,
-            adapters_root=adapters_root,
-            now=now,
-        )
-        return {
-            "reused": True,
-            "path": res["binding"]["path"],
-            "branch": res["binding"]["branch"],
-            "binding": res["binding"],
-            "stops_bound": res["stops_bound"],
-            "sync": res["sync"],
-        }
-
-    slug = _slug(clean_issue)
-    wt_root_raw = (
-        Path(worktrees_root).expanduser()
-        if worktrees_root is not None
-        else (repo_root.parent / f"{repo_root.name}-worktrees")
-    )
-    if wt_root_raw.is_symlink():
-        raise WorktreeBindError(f"refusing symlinked worktrees root: {wt_root_raw}", "security")
-    wt_root = wt_root_raw.resolve()
-    wt_root.mkdir(parents=True, exist_ok=True)
-    mni = wt_root / ".metadata_never_index"
-    if not os.path.lexists(mni):
-        mni.write_text("", encoding="utf-8")
-
+    # Validate worktrees_root, branch, and base BEFORE creating any directories or files.
+    slug = _slug(clean_ref)
+    wt_root = _validate_worktrees_root(worktrees_root, repo_root)
     target_branch = _validate_branch_name(repo_root, branch if branch is not None else f"feat/{slug}")
     resolved_base = _resolve_base_ref(repo_root, base)
 
-    for wt_info in _repo_worktrees(repo_root):
-        if wt_info.get("branch") == target_branch:
-            raise WorktreeBindError(
-                f"branch {target_branch!r} is already checked out at {wt_info['path']}",
-                "conflict",
+    reused = False
+    binding: dict[str, Any] | None = None
+
+    with _lock(sr):
+        bindings = load_bindings(sr)
+        dead_keys: list[str] = []
+        matched_valid: tuple[dict[str, Any], dict[str, Any]] | None = None
+
+        for key, b in sorted(bindings.items(), key=lambda kv: kv[1].get("bound_at") or "", reverse=True):
+            if (b.get("work_item_ref") or b.get("issue_ref")) != clean_ref:
+                continue
+            b_repo = b.get("repo")
+            if b_repo:
+                try:
+                    if str(Path(b_repo).expanduser().resolve()) != repo_root_str:
+                        continue
+                except OSError:
+                    dead_keys.append(key)
+                    continue
+            cand = Path(b.get("path") or key)
+            info = _is_valid_worktree_dir(cand, repo_root)
+            if info is None:
+                dead_keys.append(key)
+                continue
+            if matched_valid is None:
+                matched_valid = (b, info)
+
+        if matched_valid is not None:
+            b, info = matched_valid
+            for dk in dead_keys:
+                bindings.pop(dk, None)
+            binding = _build_binding(
+                info["path"],
+                work_item_ref=clean_ref,
+                run_id=b.get("run_id"),
+                session_id=session_id or b.get("session_id"),
+                host=host or b.get("host"),
+                title=title or b.get("title") or clean_ref,
+                source=b.get("source") or "ensure",
+                now=now,
             )
+            bindings[binding["path"]] = binding
+            _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
+            reused = True
+        else:
+            # Prune stale git worktree records (e.g. manually deleted directory) before checking/adding.
+            _git(repo_root, "worktree", "prune", timeout=20)
+            for wt_info in _repo_worktrees(repo_root):
+                if wt_info.get("branch") == target_branch and Path(wt_info["path"]).is_dir():
+                    raise WorktreeBindError(
+                        f"branch {target_branch!r} is already checked out at {wt_info['path']}",
+                        "conflict",
+                    )
 
-    wt_dir: Path | None = None
-    for n in range(1, 21):
-        cand_name = slug if n == 1 else f"{slug}-{n}"
-        cand_dir = wt_root / cand_name
-        if cand_dir.is_symlink():
-            raise WorktreeBindError(f"refusing symlinked worktree target: {cand_dir}", "security")
-        if not os.path.lexists(cand_dir):
-            wt_dir = cand_dir
-            break
-    if wt_dir is None:
-        raise WorktreeBindError(f"cannot find unused worktree path under {wt_root} for {slug}", "conflict")
+            wt_root.mkdir(parents=True, exist_ok=True)
+            mni = wt_root / ".metadata_never_index"
+            if not os.path.lexists(mni):
+                mni.write_text("", encoding="utf-8")
 
-    existing_br = _git(repo_root, "rev-parse", "--verify", "-q", f"refs/heads/{target_branch}^{{commit}}")
-    if existing_br is not None and existing_br.returncode == 0:
-        add = _git(repo_root, "worktree", "add", str(wt_dir), target_branch, timeout=60)
-    else:
-        add = _git(repo_root, "worktree", "add", "-b", target_branch, str(wt_dir), resolved_base, timeout=60)
-    if add is None or add.returncode != 0:
-        err = (add.stderr if add else "git worktree add failed").strip()[:300]
-        raise WorktreeBindError(f"git worktree add failed: {err}", "git")
+            wt_dir: Path | None = None
+            for n in range(1, 21):
+                cand_name = slug if n == 1 else f"{slug}-{n}"
+                cand_dir = wt_root / cand_name
+                if cand_dir.is_symlink():
+                    raise WorktreeBindError(f"refusing symlinked worktree target: {cand_dir}", "security")
+                if not os.path.lexists(cand_dir):
+                    wt_dir = cand_dir
+                    break
+            if wt_dir is None:
+                raise WorktreeBindError(f"cannot find unused worktree path under {wt_root} for {slug}", "conflict")
 
-    res = bind_worktree(
-        sr,
-        wt_dir,
-        issue_ref=clean_issue,
-        intake_ref=intake_ref,
-        iteration_ref=iteration_ref,
-        session_id=session_id,
-        host=host,
-        title=title or clean_issue,
-        source="ensure",
-        bind_stops=True,
-        adapters_root=adapters_root,
-        now=now,
-    )
-    return {
-        "reused": False,
-        "path": res["binding"]["path"],
-        "branch": res["binding"]["branch"],
-        "base": resolved_base,
-        "binding": res["binding"],
-        "stops_bound": res["stops_bound"],
-        "sync": res["sync"],
+            existing_br = _git(repo_root, "rev-parse", "--verify", "-q", f"refs/heads/{target_branch}^{{commit}}")
+            if existing_br is not None and existing_br.returncode == 0:
+                add = _git(repo_root, "worktree", "add", str(wt_dir), target_branch, timeout=60)
+            else:
+                add = _git(repo_root, "worktree", "add", "-b", target_branch, str(wt_dir), resolved_base, timeout=60)
+            if add is None or add.returncode != 0:
+                err = (add.stderr if add else "git worktree add failed").strip()[:300]
+                raise WorktreeBindError(f"git worktree add failed: {err}", "git")
+
+            for dk in dead_keys:
+                bindings.pop(dk, None)
+            binding = _build_binding(
+                wt_dir,
+                work_item_ref=clean_ref,
+                session_id=session_id,
+                host=host,
+                title=title or clean_ref,
+                source="ensure",
+                now=now,
+            )
+            bindings[binding["path"]] = binding
+            _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
+
+    final = _finalize_binding(sr, binding, bind_stops=True, adapters_root=adapters_root)
+    out: dict[str, Any] = {
+        "reused": reused,
+        "path": final["binding"]["path"],
+        "branch": final["binding"]["branch"],
+        "binding": final["binding"],
+        "stops_bound": final["stops_bound"],
+        "sync": final["sync"],
     }
+    if not reused:
+        out["base"] = resolved_base
+    return out
 
 
 def _lookup_record(db: Any, ref: str) -> dict[str, Any] | None:

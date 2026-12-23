@@ -73,7 +73,7 @@
           {"from": "core/delivery-workflow/(worktree_bind|quota_runs|branches|dashboard|landscape|delivery)\\.py", "to": "dev/tests/test_worktree_bind.py"},
           {"from": "core/delivery-workflow/(worktree_gc|worktree_bind|autopilot|delivery)\\.py", "to": "dev/tests/test_worktree_gc.py"},
           {"from": "core/workflow/autopilot_config\\.py", "to": "dev/tests/test_worktree_gc.py"},
-          {"from": "adapters/(claude-code|codex)/worktree/.*", "to": "dev/tests/test_worktree_gc.py"},
+          {"from": "adapters/[^/]+/worktree/.*", "to": "dev/tests/test_worktree_gc.py"},
           {"from": "dev/tests/test_worktree_gc\\.py", "to": "dev/tests/test_worktree_gc.py"},
           {"from": "core/delivery-workflow/(branch_sync|autopilot|branches|landscape|delivery)\\.py", "to": "dev/tests/test_branch_sync.py"},
           {"from": "adapters/mermaid/.*", "to": "dev/tests/test_branches.py"},

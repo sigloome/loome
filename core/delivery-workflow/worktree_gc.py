@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib.util
+import math
 import os
 import re
 import shutil
@@ -40,7 +41,7 @@ DEFAULT_STALE_DAYS = 21
 ARTIFACT_DIR_NAMES = frozenset({"node_modules", "dist"})
 SAVED_WORKTREE_PREFIX = "refs/loome/saved/worktree/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
-PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
+PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "head"})
 CLOSED_RUN_STATUSES = frozenset({"done", "cancelled", "failed"})
 
 MAX_WALK_ENTRIES = 2000
@@ -247,55 +248,72 @@ def discover_roots(
     return deduped, main_repo_roots, registered_repos
 
 
-def _active_state(sr: Path) -> tuple[set[str], set[str]]:
-    """Return `(active_paths, active_branches)` from non-closed `runs.db` rows and non-done `stops` issues."""
+def _active_state(sr: Path) -> tuple[set[str], set[str], set[str]]:
+    """Return `(active_paths, active_branches, active_issue_refs)` fail-closed on unreadable stores."""
     active_paths: set[str] = set()
     active_branches: set[str] = set()
+    active_issue_refs: set[str] = set()
     db_path = default_db_path(sr)
-    if db_path.is_file():
+    if db_path.is_symlink():
+        raise WorktreeGcError(f"runs db is a symlink: {db_path}", "state")
+    if os.path.lexists(db_path):
         try:
-            for row in RunStore(db_path, read_only=True).list_runs(limit=100000):
-                if row.get("status") in CLOSED_RUN_STATUSES:
-                    continue
-                if row.get("worktree"):
-                    try:
-                        active_paths.add(str(Path(row["worktree"]).expanduser().resolve()))
-                    except OSError:
-                        pass
-                if row.get("branch"):
-                    active_branches.add(str(row["branch"]))
-                ap_repos = ((row.get("start_args") or {}).get("autopilot") or {}).get("repos")
-                if isinstance(ap_repos, list):
-                    for entry in ap_repos:
-                        if not isinstance(entry, dict):
-                            continue
-                        if entry.get("clone"):
-                            try:
-                                active_paths.add(str(Path(entry["clone"]).expanduser().resolve()))
-                            except OSError:
-                                pass
-                        if entry.get("branch"):
-                            active_branches.add(str(entry["branch"]))
-        except Exception:  # noqa: BLE001
-            pass
-    try:
-        for issue in stops_store.load_issues(sr).values():
-            if stops_store.is_done(issue) or (issue.get("work") or {}).get("closed"):
+            rows = RunStore(db_path, read_only=True).list_runs(limit=100000)
+        except Exception as exc:  # noqa: BLE001
+            raise WorktreeGcError(f"cannot read runs db {db_path}: {type(exc).__name__}: {exc}", "state") from exc
+        for row in rows:
+            if row.get("status") in CLOSED_RUN_STATUSES:
                 continue
-            for sess in issue.get("sessions") or []:
-                if sess.get("cwd"):
-                    try:
-                        active_paths.add(str(Path(sess["cwd"]).expanduser().resolve()))
-                    except OSError:
-                        pass
-                if sess.get("branch"):
-                    active_branches.add(str(sess["branch"]))
-    except Exception:  # noqa: BLE001
-        pass
-    return active_paths, active_branches
+            if row.get("worktree"):
+                try:
+                    active_paths.add(str(Path(row["worktree"]).expanduser().resolve()))
+                except OSError:
+                    pass
+            if row.get("branch"):
+                active_branches.add(str(row["branch"]))
+            ap_repos = ((row.get("start_args") or {}).get("autopilot") or {}).get("repos")
+            if isinstance(ap_repos, list):
+                for entry in ap_repos:
+                    if not isinstance(entry, dict):
+                        continue
+                    if entry.get("clone"):
+                        try:
+                            active_paths.add(str(Path(entry["clone"]).expanduser().resolve()))
+                        except OSError:
+                            pass
+                    if entry.get("branch"):
+                        active_branches.add(str(entry["branch"]))
+    try:
+        issues = stops_store.load_issues(sr)
+    except Exception as exc:  # noqa: BLE001
+        raise WorktreeGcError(f"cannot load stops issues: {type(exc).__name__}: {exc}", "state") from exc
+    for ref_key, issue in issues.items():
+        if stops_store.is_done(issue) or (issue.get("work") or {}).get("closed"):
+            continue
+        if ref_key:
+            active_issue_refs.add(str(ref_key))
+        if issue.get("ref"):
+            active_issue_refs.add(str(issue["ref"]))
+        for sess in issue.get("sessions") or []:
+            if sess.get("cwd"):
+                try:
+                    active_paths.add(str(Path(sess["cwd"]).expanduser().resolve()))
+                except OSError:
+                    pass
+            if sess.get("branch"):
+                active_branches.add(str(sess["branch"]))
+    return active_paths, active_branches, active_issue_refs
 
 
-def _is_active(path: Path, branch: str | None, active_paths: set[str], active_branches: set[str]) -> bool:
+def _is_active(
+    path: Path,
+    branch: str | None,
+    active_paths: set[str],
+    active_branches: set[str],
+    *,
+    issue_refs: tuple[str | None, ...] = (),
+    active_issue_refs: set[str] | None = None,
+) -> bool:
     try:
         res = str(path.resolve())
     except OSError:
@@ -304,11 +322,16 @@ def _is_active(path: Path, branch: str | None, active_paths: set[str], active_br
         return True
     if branch and branch in active_branches:
         return True
+    if active_issue_refs and any(r and str(r) in active_issue_refs for r in issue_refs):
+        return True
     return False
 
 
 def _is_broken_gitfile(wt_path: Path) -> tuple[bool, str | None]:
-    """Return `(is_broken, reason)` when `wt_path / '.git'` is a broken gitdir pointer file."""
+    """Return `(is_broken, reason)` when `wt_path / '.git'` is a broken gitdir pointer file.
+
+    Fails closed `(False, None)` on unreadable files or symlinked gitdir/commondir targets.
+    """
     git_marker = wt_path / ".git"
     if git_marker.is_symlink():
         return False, None
@@ -317,29 +340,33 @@ def _is_broken_gitfile(wt_path: Path) -> tuple[bool, str | None]:
     try:
         raw = git_marker.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return True, "gitfile_unreadable"
+        return False, None
     if not raw.startswith("gitdir:"):
         return True, "missing_gitdir_prefix"
     target_raw = raw[len("gitdir:"):].strip()
     if not target_raw:
         return True, "empty_gitdir"
     wt_gd = Path(target_raw) if os.path.isabs(target_raw) else (wt_path / target_raw)
-    if wt_gd.is_symlink() or not wt_gd.is_dir():
+    if wt_gd.is_symlink():
+        return False, None
+    if not wt_gd.is_dir():
         return True, "missing_gitdir_target"
     if not (wt_gd / "HEAD").is_file():
         return True, "missing_gitdir_head"
     commondir = wt_gd / "commondir"
     if os.path.lexists(commondir):
         if commondir.is_symlink() or not commondir.is_file():
-            return True, "invalid_commondir"
+            return False, None
         try:
             cd_raw = commondir.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
-            return True, "commondir_unreadable"
+            return False, None
         if not cd_raw:
             return True, "empty_commondir"
         cd = Path(cd_raw) if os.path.isabs(cd_raw) else (wt_gd / cd_raw)
-        if cd.is_symlink() or not cd.is_dir():
+        if cd.is_symlink():
+            return False, None
+        if not cd.is_dir():
             return True, "missing_commondir_target"
     return False, None
 
@@ -362,13 +389,67 @@ def _is_empty_worktree_dir(path: Path) -> bool:
 
 
 def _worktree_newest_mtime(wt_path: Path) -> float:
-    """Newest timestamp across HEAD commit and bounded non-artifact file walk (never follows symlinks)."""
+    """Newest timestamp across HEAD commit, gitdir index/HEAD, dirty paths, and bounded walk."""
     newest = 0.0
     log_p = _git(wt_path, "log", "-1", "--format=%ct", "HEAD", timeout=10)
     if log_p is not None and log_p.returncode == 0:
         val = log_p.stdout.strip()
         if val.isdigit():
             newest = max(newest, float(val))
+
+    # Check own gitdir index and HEAD mtimes (reflects staging/checkout/reset activity).
+    git_marker = wt_path / ".git"
+    own_gd: Path | None = None
+    if git_marker.is_dir() and not git_marker.is_symlink():
+        own_gd = git_marker
+    elif git_marker.is_file() and not git_marker.is_symlink():
+        try:
+            raw = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+            if raw.startswith("gitdir:"):
+                target_raw = raw[len("gitdir:"):].strip()
+                cand_gd = Path(target_raw) if os.path.isabs(target_raw) else (wt_path / target_raw)
+                if cand_gd.is_dir() and not cand_gd.is_symlink():
+                    own_gd = cand_gd
+        except OSError:
+            pass
+    if own_gd is not None:
+        for meta_name in ("index", "HEAD"):
+            mp = own_gd / meta_name
+            try:
+                if os.path.lexists(mp) and not mp.is_symlink():
+                    st = mp.lstat()
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+            except OSError:
+                pass
+
+    # Check dirty/untracked file mtimes reported by git status so deep edits are never missed.
+    st_p = _git(wt_path, "status", "--porcelain", "-z", "--untracked-files=normal", timeout=10)
+    if st_p is not None and st_p.returncode == 0 and st_p.stdout:
+        parts = st_p.stdout.split("\0")
+        i = 0
+        while i < len(parts):
+            rec = parts[i]
+            i += 1
+            if len(rec) < 4:
+                continue
+            status_code = rec[:2]
+            rel_path = rec[3:]
+            if status_code[0] in ("R", "C") and i < len(parts):
+                i += 1
+            if not rel_path:
+                continue
+            rel_parts = Path(rel_path).parts
+            if rel_parts and (rel_parts[0] in ARTIFACT_DIR_NAMES or rel_parts[0] == ".git"):
+                continue
+            fp = wt_path / rel_path
+            try:
+                if os.path.lexists(fp) and not fp.is_symlink():
+                    st = fp.lstat()
+                    if st.st_mtime > newest:
+                        newest = st.st_mtime
+            except OSError:
+                pass
 
     seen = 0
     stack: list[tuple[Path, int]] = [(wt_path, 0)]
@@ -412,7 +493,24 @@ def _idle_age_s(wt_path: Path, now: dt.datetime) -> float:
     return max(0.0, now.timestamp() - newest)
 
 
-def _is_main_checkout(path: Path, main_repo_roots: set[str]) -> bool:
+def _is_autopilot_clone_dir(sr: Path | None, path: Path) -> bool:
+    if sr is None:
+        return False
+    try:
+        ap_root = (Path(sr) / "autopilot" / "worktrees").resolve()
+        p_res = path.resolve()
+    except OSError:
+        return False
+    return p_res != ap_root and ap_root in p_res.parents
+
+
+def _is_main_checkout(
+    path: Path,
+    main_repo_roots: set[str],
+    *,
+    sr: Path | None = None,
+    bindings: dict[str, dict[str, Any]] | None = None,
+) -> bool:
     try:
         res = str(path.resolve())
     except OSError:
@@ -421,9 +519,14 @@ def _is_main_checkout(path: Path, main_repo_roots: set[str]) -> bool:
         return True
     git_marker = path / ".git"
     if git_marker.is_dir() and not git_marker.is_symlink():
-        # If other linked worktrees depend on this `.git`, treat it as a main checkout.
-        wts = worktree_bind._repo_worktrees(path)
-        if len(wts) > 1:
+        proc = _git(path, "worktree", "list", "--porcelain", "-z", timeout=10)
+        if proc is None or proc.returncode != 0:
+            return True  # fail closed on git error
+        wt_count = sum(1 for blk in proc.stdout.split("\0\0") if any(ln.startswith("worktree ") for ln in blk.split("\0")))
+        if wt_count > 1:
+            return True
+        is_bound = bindings is not None and res in bindings
+        if not is_bound and not _is_autopilot_clone_dir(sr, path):
             return True
     return False
 
@@ -567,6 +670,19 @@ def _save_linked_head_ref(repo_path: Path, slug: str, head_sha: str) -> str | No
     return None
 
 
+def _checked_out_branches(repo_path: Path) -> set[str] | None:
+    """Return checked-out branch names across `repo_path`'s worktrees, or None on git error."""
+    proc = _git(repo_path, "worktree", "list", "--porcelain", "-z", timeout=10)
+    if proc is None or proc.returncode != 0:
+        return None
+    branches: set[str] = set()
+    for block in proc.stdout.split("\0\0"):
+        for line in block.split("\0"):
+            if line.startswith("branch refs/heads/"):
+                branches.add(line[len("branch refs/heads/"):])
+    return branches
+
+
 def _save_worktree_to_ref(
     wt_path: Path,
     repo_path: Path | None,
@@ -574,6 +690,7 @@ def _save_worktree_to_ref(
     *,
     branch: str | None = None,
     is_linked: bool = False,
+    is_dirty: bool = False,
 ) -> dict[str, Any]:
     """Save uncommitted/unmerged work into a verified private ref in `repo_path` before trashing."""
     if repo_path is None or not repo_path.is_dir():
@@ -609,18 +726,29 @@ def _save_worktree_to_ref(
     # private ref if it is not yet reachable from trunk or another surviving ref.
     if is_linked:
         hd_p = _git(wt_path, "rev-parse", "--verify", "-q", "HEAD^{commit}", timeout=10)
-        if hd_p is not None and hd_p.returncode == 0 and hd_p.stdout.strip():
-            head_sha = hd_p.stdout.strip()
-            merged, _ = _is_branch_merged(wt_path, repo_path, branch, True)
-            if not merged and not ready_reconcile._commit_reachable_in_repo(
-                repo_path, head_sha, exclude_branch=branch
-            ):
-                ref = _save_linked_head_ref(repo_path, slug, head_sha)
-                if not ref:
-                    return {"ok": False, "reason": "save_ref_failed"}
-                return {"ok": True, "state": "saved", "ref": ref, "commit": head_sha, "files": 0}
+        if hd_p is None or hd_p.returncode != 0 or not hd_p.stdout.strip():
+            sym_p = _git(wt_path, "symbolic-ref", "-q", "HEAD", timeout=10)
+            if sym_p is not None and sym_p.returncode == 0 and not is_dirty:
+                return {"ok": True, "state": "nothing"}
+            return {"ok": False, "reason": "head_unreadable"}
+        head_sha = hd_p.stdout.strip()
+        merged, _ = _is_branch_merged(wt_path, repo_path, branch, True)
+        if not merged and not ready_reconcile._commit_reachable_in_repo(
+            repo_path, head_sha, exclude_branch=branch
+        ):
+            ref = _save_linked_head_ref(repo_path, slug, head_sha)
+            if not ref:
+                return {"ok": False, "reason": "save_ref_failed"}
+            return {"ok": True, "state": "saved", "ref": ref, "commit": head_sha, "files": 0}
 
     return {"ok": True, "state": "nothing"}
+
+
+def _has_in_progress_or_unreadable(dirty_files: list[str]) -> bool:
+    return any(
+        f in ("<unreadable>", "<gitdir_unreadable>") or f.startswith("<in_progress:")
+        for f in dirty_files
+    )
 
 
 def _reclaim_worktree(
@@ -651,6 +779,13 @@ def _reclaim_worktree(
         base_entry["issue_ref"] = issue_ref
 
     is_dirty, dirty_files = ready_reconcile._worktree_dirty(wt_path)
+    if _has_in_progress_or_unreadable(dirty_files):
+        return "skipped", {
+            **base_entry,
+            "skip_reason": "in_progress_or_unreadable",
+            "dirty_files": dirty_files,
+        }
+
     is_merged, merged_into = _is_branch_merged(wt_path, repo_path, branch, is_linked)
     is_clean_merged = (not is_dirty) and is_merged
 
@@ -683,14 +818,14 @@ def _reclaim_worktree(
             if not ok_tr:
                 return "skipped", {**base_entry, "skip_reason": tr_err or "trash_failed"}
         branch_deleted = False
-        if repo_path is not None and branch and branch not in PROTECTED_BRANCHES:
-            still_out = any(w["branch"] == branch for w in worktree_bind._repo_worktrees(repo_path))
-            if not still_out:
+        if is_linked and repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
+            checked_out = _checked_out_branches(repo_path)
+            if checked_out is not None and branch not in checked_out:
                 branch_deleted = ready_reconcile._delete_branch_safely(
                     repo_path, branch, ancestor_ref=merged_into, force=False
                 )
         unbound = worktree_bind.unbind_worktree(sr, wt_path)["unbound"]
-        if repo_path is not None:
+        if repo_path is not None and is_linked:
             affected_repos.add(repo_path)
         return "reclaimed", {
             **base_entry,
@@ -701,12 +836,20 @@ def _reclaim_worktree(
         }
 
     # Dirty or unmerged commits: save to private ref in parent repo first, verify, then trash.
-    save_res = _save_worktree_to_ref(wt_path, repo_path, slug, branch=branch, is_linked=is_linked)
+    save_res = _save_worktree_to_ref(
+        wt_path, repo_path, slug, branch=branch, is_linked=is_linked, is_dirty=is_dirty
+    )
     if not save_res.get("ok"):
         return "skipped", {
             **base_entry,
             "skip_reason": save_res.get("reason") or "save_failed",
             **({"error": save_res["error"]} if save_res.get("error") else {}),
+        }
+    if is_dirty and save_res.get("state") != "saved":
+        return "skipped", {
+            **base_entry,
+            "skip_reason": "dirty_not_saved",
+            "dirty_files": dirty_files,
         }
     if save_res.get("state") == "saved":
         saved_ref = save_res.get("ref")
@@ -719,14 +862,14 @@ def _reclaim_worktree(
             **({"saved_ref": saved_ref} if saved_ref else {}),
         }
 
-    if repo_path is not None:
+    if repo_path is not None and is_linked:
         _git(repo_path, "worktree", "prune", timeout=30)
         affected_repos.add(repo_path)
 
     branch_deleted = False
-    if repo_path is not None and branch and branch not in PROTECTED_BRANCHES:
-        still_out = any(w["branch"] == branch for w in worktree_bind._repo_worktrees(repo_path))
-        if not still_out:
+    if is_linked and repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
+        checked_out = _checked_out_branches(repo_path)
+        if checked_out is not None and branch not in checked_out:
             if is_merged:
                 branch_deleted = ready_reconcile._delete_branch_safely(
                     repo_path, branch, ancestor_ref=merged_into, force=False
@@ -743,6 +886,72 @@ def _reclaim_worktree(
         "unbound": unbound,
         **({"saved_ref": saved_ref} if saved_ref else {}),
     }
+
+
+def _validate_positive_days(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise WorktreeGcError(f"{name} must be a positive finite number", "usage")
+    f = float(val)
+    if not math.isfinite(f) or f <= 0:
+        raise WorktreeGcError(f"{name} must be a positive finite number", "usage")
+    return f
+
+
+def _discover_root_candidates(root: Path) -> tuple[list[Path], list[Path]]:
+    """Collect depth-1 and depth-2 worktree candidates under `root`, plus depth-1 group containers.
+
+    Stops descending as soon as `.git` is seen; never follows symlinks.
+    """
+    candidates: list[Path] = []
+    group_dirs: list[Path] = []
+    try:
+        children = sorted(os.scandir(root), key=lambda e: e.name)
+    except OSError:
+        return candidates, group_dirs
+    for entry in children:
+        if entry.name.startswith("."):
+            continue
+        entry_path = Path(entry.path)
+        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            continue
+        if os.path.lexists(entry_path / ".git") or _is_empty_worktree_dir(entry_path):
+            candidates.append(entry_path)
+            continue
+        # Non-git container dir (e.g. `<root>/<group>/<wt>`): scan depth-2 immediate subdirs.
+        group_dirs.append(entry_path)
+        try:
+            sub_children = sorted(os.scandir(entry_path), key=lambda e: e.name)
+        except OSError:
+            continue
+        for sub in sub_children:
+            if sub.name.startswith("."):
+                continue
+            sub_path = Path(sub.path)
+            if sub.is_symlink() or not sub.is_dir(follow_symlinks=False):
+                continue
+            candidates.append(sub_path)
+    return candidates, group_dirs
+
+
+def _group_dir_becomes_empty(group_dir: Path, planned_removed: set[str]) -> bool:
+    if group_dir.is_symlink() or not group_dir.is_dir():
+        return False
+    try:
+        with os.scandir(group_dir) as it:
+            for entry in it:
+                if entry.is_symlink():
+                    return False
+                if entry.name == ".DS_Store" and entry.is_file(follow_symlinks=False):
+                    continue
+                try:
+                    res = str(Path(entry.path).resolve())
+                except OSError:
+                    return False
+                if res not in planned_removed:
+                    return False
+        return True
+    except OSError:
+        return False
 
 
 def gc(
@@ -765,13 +974,15 @@ def gc(
     cfg = _load_cfg(sr, config)
     wgc_cfg = cfg.get("worktree_gc") if isinstance(cfg.get("worktree_gc"), dict) else {}
 
-    eff_stale_days = float(
-        stale_days if stale_days is not None else wgc_cfg.get("stale_days", DEFAULT_STALE_DAYS)
+    eff_stale_days = _validate_positive_days(
+        stale_days if stale_days is not None else wgc_cfg.get("stale_days", DEFAULT_STALE_DAYS),
+        "stale_days",
     )
-    eff_artifact_days = float(
+    eff_artifact_days = _validate_positive_days(
         artifact_strip_days
         if artifact_strip_days is not None
-        else wgc_cfg.get("artifact_strip_days", DEFAULT_ARTIFACT_STRIP_DAYS)
+        else wgc_cfg.get("artifact_strip_days", DEFAULT_ARTIFACT_STRIP_DAYS),
+        "artifact_strip_days",
     )
 
     bindings = worktree_bind.load_bindings(sr)
@@ -783,7 +994,7 @@ def gc(
         home=home,
         bindings=bindings,
     )
-    active_paths, active_branches = _active_state(sr)
+    active_paths, active_branches, active_issue_refs = _active_state(sr)
     work_index = ready_reconcile._WorkIndex(db)
 
     reclaimed: list[dict[str, Any]] = []
@@ -795,6 +1006,7 @@ def gc(
 
     handled_paths: set[str] = set()
     affected_repos: set[Path] = set()
+    planned_removed: set[str] = set()
 
     # Pass 1: Settled / merged bound worktrees (`worktree_bindings.json`)
     for bound_key, binding in sorted(bindings.items()):
@@ -819,7 +1031,7 @@ def gc(
             continue
 
         wt_res = str(wt_path.resolve())
-        if _is_main_checkout(wt_path, main_repo_roots):
+        if _is_main_checkout(wt_path, main_repo_roots, sr=sr, bindings=bindings):
             handled_paths.add(wt_res)
             skipped.append({"path": wt_res, "skip_reason": "main_checkout", "pass": "bound"})
             continue
@@ -832,7 +1044,14 @@ def gc(
         repo_path, is_linked, live_branch = _resolve_repo_for_entry(wt_path, bindings, registered_repos)
         branch = live_branch or binding.get("branch")
 
-        if _is_active(wt_path, branch, active_paths, active_branches):
+        if _is_active(
+            wt_path,
+            branch,
+            active_paths,
+            active_branches,
+            issue_refs=(binding.get("issue_ref"), binding.get("iteration_ref"), binding.get("intake_ref")),
+            active_issue_refs=active_issue_refs,
+        ):
             handled_paths.add(wt_res)
             skipped.append({"path": wt_res, "skip_reason": "active", "pass": "bound"})
             continue
@@ -840,7 +1059,7 @@ def gc(
         is_settled, settled_status = _is_settled_in_db(binding, work_index, db)
         is_merged, _merged_into = (
             _is_branch_merged(wt_path, repo_path, branch, is_linked)
-            if (branch and branch not in PROTECTED_BRANCHES)
+            if (branch and branch.lower() not in PROTECTED_BRANCHES)
             else (False, None)
         )
 
@@ -867,153 +1086,181 @@ def gc(
         )
         if bucket == "reclaimed":
             reclaimed.append(entry)
+            planned_removed.add(wt_res)
         else:
             skipped.append(entry)
 
-    # Pre-compute idle ages before Pass 2 mutations so trashing artifacts does not alter parent mtime.
+    # Pre-compute root candidates and idle ages before Pass 2 mutations.
     precomputed_ages: dict[str, float] = {}
+    root_scans: list[tuple[list[Path], list[Path]]] = [
+        _discover_root_candidates(root) for root in discovered_roots
+    ]
+    all_candidates = [c for cands, _groups in root_scans for c in cands]
+    all_group_dirs = [g for _cands, groups in root_scans for g in groups]
 
     # Pass 2: Broken `.git` pointers, empty dirs, and >7d build-artifact stripping across discovered roots
-    for root in discovered_roots:
+    for entry_path in all_candidates:
         try:
-            children = sorted(os.scandir(root), key=lambda e: e.name)
+            entry_res = str(entry_path.resolve())
         except OSError:
             continue
-        for entry in children:
-            if entry.name.startswith("."):
-                continue
-            entry_path = Path(entry.path)
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                continue
-            try:
-                entry_res = str(entry_path.resolve())
-            except OSError:
-                continue
-            if entry_res in handled_paths:
-                continue
-            if _is_main_checkout(entry_path, main_repo_roots):
-                handled_paths.add(entry_res)
-                continue
-            if entry_res in active_paths:
-                handled_paths.add(entry_res)
-                skipped.append({"path": entry_res, "skip_reason": "active", "pass": "root_scan"})
-                continue
+        if entry_res in handled_paths:
+            continue
+        if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
+            handled_paths.add(entry_res)
+            continue
+        bound_rec = bindings.get(entry_res) or {}
+        if _is_active(
+            entry_path,
+            None,
+            active_paths,
+            active_branches,
+            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            active_issue_refs=active_issue_refs,
+        ):
+            handled_paths.add(entry_res)
+            skipped.append({"path": entry_res, "skip_reason": "active", "pass": "root_scan"})
+            continue
 
-            if _is_empty_worktree_dir(entry_path):
-                handled_paths.add(entry_res)
+        if _is_empty_worktree_dir(entry_path):
+            handled_paths.add(entry_res)
+            if apply:
+                ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
+                if not ok_tr:
+                    skipped.append({"path": entry_res, "skip_reason": tr_err or "trash_failed", "pass": "empty"})
+                    continue
+                if entry_res in bindings:
+                    worktree_bind.unbind_worktree(sr, entry_path)
+            empty_removed.append({"path": entry_res, "applied": bool(apply)})
+            planned_removed.add(entry_res)
+            continue
+
+        broken, broken_reason = _is_broken_gitfile(entry_path)
+        if broken:
+            handled_paths.add(entry_res)
+            if apply:
+                ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
+                if not ok_tr:
+                    skipped.append({"path": entry_res, "skip_reason": tr_err or "trash_failed", "pass": "broken"})
+                    continue
+                if entry_res in bindings:
+                    worktree_bind.unbind_worktree(sr, entry_path)
+            broken_removed.append({"path": entry_res, "reason": broken_reason, "applied": bool(apply)})
+            planned_removed.add(entry_res)
+            continue
+
+        if not os.path.lexists(entry_path / ".git"):
+            continue
+
+        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
+        if _is_active(
+            entry_path,
+            branch,
+            active_paths,
+            active_branches,
+            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            active_issue_refs=active_issue_refs,
+        ):
+            handled_paths.add(entry_res)
+            skipped.append({"path": entry_res, "skip_reason": "active", "pass": "root_scan"})
+            continue
+
+        age_s = _idle_age_s(entry_path, ts)
+        precomputed_ages[entry_res] = age_s
+        if age_s > eff_artifact_days * 86400.0:
+            for art_name in sorted(ARTIFACT_DIR_NAMES):
+                art_path = entry_path / art_name
+                if art_path.is_symlink() or not art_path.is_dir():
+                    continue
                 if apply:
-                    ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
+                    ok_tr, tr_err = _trash_path(art_path, trasher=trasher)
                     if not ok_tr:
-                        skipped.append({"path": entry_res, "skip_reason": tr_err or "trash_failed", "pass": "empty"})
+                        skipped.append({
+                            "path": str(art_path),
+                            "worktree": entry_res,
+                            "skip_reason": tr_err or "trash_failed",
+                            "pass": "artifacts",
+                        })
                         continue
-                    if entry_res in bindings:
-                        worktree_bind.unbind_worktree(sr, entry_path)
-                empty_removed.append({"path": entry_res, "applied": bool(apply)})
-                continue
-
-            broken, broken_reason = _is_broken_gitfile(entry_path)
-            if broken:
-                handled_paths.add(entry_res)
-                if apply:
-                    ok_tr, tr_err = _trash_path(entry_path, trasher=trasher)
-                    if not ok_tr:
-                        skipped.append({"path": entry_res, "skip_reason": tr_err or "trash_failed", "pass": "broken"})
-                        continue
-                    if entry_res in bindings:
-                        worktree_bind.unbind_worktree(sr, entry_path)
-                broken_removed.append({"path": entry_res, "reason": broken_reason, "applied": bool(apply)})
-                continue
-
-            if not os.path.lexists(entry_path / ".git"):
-                continue
-
-            repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
-            if _is_active(entry_path, branch, active_paths, active_branches):
-                handled_paths.add(entry_res)
-                skipped.append({"path": entry_res, "skip_reason": "active", "pass": "root_scan"})
-                continue
-
-            age_s = _idle_age_s(entry_path, ts)
-            precomputed_ages[entry_res] = age_s
-            if age_s > eff_artifact_days * 86400.0:
-                for art_name in sorted(ARTIFACT_DIR_NAMES):
-                    art_path = entry_path / art_name
-                    if art_path.is_symlink() or not art_path.is_dir():
-                        continue
-                    if apply:
-                        ok_tr, tr_err = _trash_path(art_path, trasher=trasher)
-                        if not ok_tr:
-                            skipped.append({
-                                "path": str(art_path),
-                                "worktree": entry_res,
-                                "skip_reason": tr_err or "trash_failed",
-                                "pass": "artifacts",
-                            })
-                            continue
-                    artifacts_stripped.append({
-                        "path": str(art_path),
-                        "worktree": entry_res,
-                        "artifact": art_name,
-                        "idle_days": round(age_s / 86400.0, 2),
-                        "applied": bool(apply),
-                    })
+                artifacts_stripped.append({
+                    "path": str(art_path),
+                    "worktree": entry_res,
+                    "artifact": art_name,
+                    "idle_days": round(age_s / 86400.0, 2),
+                    "applied": bool(apply),
+                })
 
     # Pass 3: Stale worktrees (>21d idle) across discovered roots
-    for root in discovered_roots:
+    for entry_path in all_candidates:
         try:
-            children = sorted(os.scandir(root), key=lambda e: e.name)
+            entry_res = str(entry_path.resolve())
         except OSError:
             continue
-        for entry in children:
-            if entry.name.startswith("."):
-                continue
-            entry_path = Path(entry.path)
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                continue
-            try:
-                entry_res = str(entry_path.resolve())
-            except OSError:
-                continue
-            if entry_res in handled_paths or not os.path.lexists(entry_path):
-                continue
-            if _is_main_checkout(entry_path, main_repo_roots):
-                continue
-            git_marker = entry_path / ".git"
-            if git_marker.is_symlink() or not git_marker.exists():
-                continue
+        if entry_res in handled_paths or not os.path.lexists(entry_path):
+            continue
+        if _is_main_checkout(entry_path, main_repo_roots, sr=sr, bindings=bindings):
+            continue
+        git_marker = entry_path / ".git"
+        if git_marker.is_symlink() or not git_marker.exists():
+            continue
 
-            repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
-            if _is_active(entry_path, branch, active_paths, active_branches):
-                skipped.append({"path": entry_res, "skip_reason": "active", "pass": "stale"})
-                continue
+        bound_rec = bindings.get(entry_res) or {}
+        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
+        if _is_active(
+            entry_path,
+            branch,
+            active_paths,
+            active_branches,
+            issue_refs=(bound_rec.get("issue_ref"), bound_rec.get("iteration_ref"), bound_rec.get("intake_ref")),
+            active_issue_refs=active_issue_refs,
+        ):
+            skipped.append({"path": entry_res, "skip_reason": "active", "pass": "stale"})
+            continue
 
-            age_s = precomputed_ages.get(entry_res)
-            if age_s is None:
-                age_s = _idle_age_s(entry_path, ts)
-            if age_s <= eff_stale_days * 86400.0:
-                continue
+        age_s = precomputed_ages.get(entry_res)
+        if age_s is None:
+            age_s = _idle_age_s(entry_path, ts)
+        if age_s <= eff_stale_days * 86400.0:
+            continue
 
-            bound_rec = bindings.get(entry_res) or {}
-            slug = _slug(str(bound_rec.get("issue_ref") or entry_path.name))
-            bucket, entry_out = _reclaim_worktree(
-                sr,
-                entry_path,
-                repo_path,
-                branch,
-                is_linked,
-                slug=slug,
-                allow_dirty_save=True,
-                apply=apply,
-                trasher=trasher,
-                reason=f"stale:{round(age_s / 86400.0, 1)}d",
-                pass_name="stale",
-                affected_repos=affected_repos,
-                issue_ref=bound_rec.get("issue_ref"),
-            )
-            if bucket == "reclaimed":
-                reclaimed.append(entry_out)
-            else:
-                skipped.append(entry_out)
+        slug = _slug(str(bound_rec.get("issue_ref") or entry_path.name))
+        bucket, entry_out = _reclaim_worktree(
+            sr,
+            entry_path,
+            repo_path,
+            branch,
+            is_linked,
+            slug=slug,
+            allow_dirty_save=True,
+            apply=apply,
+            trasher=trasher,
+            reason=f"stale:{round(age_s / 86400.0, 1)}d",
+            pass_name="stale",
+            affected_repos=affected_repos,
+            issue_ref=bound_rec.get("issue_ref"),
+        )
+        if bucket == "reclaimed":
+            reclaimed.append(entry_out)
+            planned_removed.add(entry_res)
+        else:
+            skipped.append(entry_out)
+
+    # Clean now-empty depth-1 group directories after depth-2 reclamation.
+    for group_dir in all_group_dirs:
+        try:
+            group_res = str(group_dir.resolve())
+        except OSError:
+            continue
+        if apply:
+            if _is_empty_worktree_dir(group_dir):
+                ok_tr, tr_err = _trash_path(group_dir, trasher=trasher)
+                if ok_tr:
+                    empty_removed.append({"path": group_res, "applied": True})
+                else:
+                    skipped.append({"path": group_res, "skip_reason": tr_err or "trash_failed", "pass": "empty"})
+        else:
+            if _group_dir_becomes_empty(group_dir, planned_removed):
+                empty_removed.append({"path": group_res, "applied": False})
 
     if apply and affected_repos:
         for repo in sorted(affected_repos):
