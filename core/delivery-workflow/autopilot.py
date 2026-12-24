@@ -4914,7 +4914,7 @@ def _run_fair_pass(
                 res = _launch_implement_candidate(c, item)
                 if res == "no_slot":
                     return
-                if res == "no_quota":
+                if res != "started":
                     continue
                 progressed = True
                 break
@@ -4925,7 +4925,7 @@ def _run_fair_pass(
                 if res == "no_quota":
                     skip_repro_quota[0] = True
                     continue
-                if res == "fetch_failed":
+                if res != "started":
                     continue
                 progressed = True
                 break

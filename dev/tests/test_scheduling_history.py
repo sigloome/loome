@@ -372,7 +372,7 @@ class SchedulingHistoryTickAndCliTests(unittest.TestCase):
             calls.append(1)
             return ready
 
-        with mock.patch.object(autopilot, "_pick", return_value=None):
+        with mock.patch.object(autopilot, "_launch_implement_candidate", return_value="no_slot"):
             out = autopilot.tick(
                 self.sr, now=now, reader=_StubReader(),
                 hitl_ctx={"outlets": []}, intake_ready=intake_ready,
