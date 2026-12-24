@@ -876,7 +876,15 @@ def _run_self_apply_exec(spec_path: str) -> int:
             except OSError:
                 pass
         try:
-            out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
+            policy = self_apply_mod.auto_accept_policy(spec["repo"])
+            if not policy.get("enabled"):
+                out = {
+                    "ok": False,
+                    "code": "auto_accept_disabled",
+                    "detail": f"auto_accept is disabled for {spec['repo']}",
+                }
+            else:
+                out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
         except Exception as exc:  # noqa: BLE001
             out = _attach_post_merge_sha(
                 {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"},
@@ -1177,7 +1185,8 @@ class _Items:
     def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
            *, changed: list[dict] | None = None, plain_workspace: bool = False,
-           auto_continue_stopped: str | None = None, auto_continue_attempts: int = 0) -> dict:
+           auto_continue_stopped: str | None = None, auto_continue_attempts: int = 0,
+           auto_accept: dict | None = None) -> dict:
         """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
         branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
         either is said in the body.
@@ -1207,6 +1216,15 @@ class _Items:
             state += f" Auto-continue stopped after {attempts} attempt(s)."
         elif stopped == "loop_detected":
             state += " Auto-continue stopped because the same state repeated with no new progress."
+        aa_ap = auto_accept if isinstance(auto_accept, dict) else (_ap(_sa(row)).get("auto_accept") or {})
+        aa_reason = aa_ap.get("escalated_reason") if isinstance(aa_ap, dict) else None
+        if aa_reason:
+            aa_counts = (
+                f"continue={int(aa_ap.get('continue_attempts') or 0)}, "
+                f"rebase={int(aa_ap.get('rebase_attempts') or 0)}, "
+                f"fetch={int(aa_ap.get('fetch_attempts') or 0)}"
+            )
+            state += f" Auto-accept escalated ({aa_reason}; {aa_counts})."
         if plain_workspace:
             details = f"Run {row['run_id']} finished in plain workspace {row.get('worktree') or '-'} (no git repository). "
         elif changed and len(changed) > 1:
@@ -5849,7 +5867,8 @@ def _record_brought_back_shas(ap: dict, brought_entries: list[dict] | None) -> N
 
 
 def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome: dict,
-                          detail: str = "", findings: str = "") -> str:
+                          detail: str = "", findings: str = "",
+                          review_path: str | None = None) -> str:
     """Build the continuation prompt injected into the next turn of an unfinished `ready` run."""
     header = (
         f"Automatic continuation ({attempt}/{max_attempts}): this run is not being sent for H4 "
@@ -5878,7 +5897,7 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
             "Diagnose and fix the failing check(s)/test(s), verify them locally, commit your changes, "
             "and report `left: []` when done."
         )
-    else:
+    elif reason in ("review_must_fix", "accept_review_must_fix"):
         source = "acceptance review" if reason == "accept_review_must_fix" else "self-apply independent review"
         shown = findings or hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no details captured)"
         body = (
@@ -5887,6 +5906,16 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
             "Fix every must-fix finding above (including requested tests if any), verify locally, "
             "commit your changes, and report `left: []` when done."
         )
+    else:
+        shown = findings or hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no details captured)"
+        body = (
+            f"Automatic verification returned `{reason}`:\n"
+            f"{shown}\n\n"
+            "Fix every reported issue above, verify locally, commit your changes, "
+            "and report `left: []` when done."
+        )
+    if review_path:
+        body = f"{body}\n\nReview record: {review_path}"
     return "\n\n".join([header, body, rules])
 
 
@@ -5894,7 +5923,11 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
                          cfg: dict | None, out: dict, now: dt.datetime | None, *,
                          reason: str, detail: str = "", findings: str = "",
                          brought_entries: list[dict] | None = None,
-                         gate_raised: bool = False) -> str:
+                         gate_raised: bool = False,
+                         max_attempts_override: int | None = None,
+                         allow_restart: bool = False,
+                         review_path: str | None = None,
+                         ap_updates: dict | None = None) -> str:
     """Re-queue a `ready` item run to keep working when `left` is non-empty or check/review failed.
 
     Returns `"continued"` when the run was re-queued (caller must skip `_remove_clone` and H4),
@@ -5902,19 +5935,55 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     without touching the clone or opening H4), or `"not_continued"` so the caller falls back to
     the normal H4/H6 path. Never bypasses hard gates, `asks`, `nothing_to_do`, `applied.sha`,
     max_attempts or loop detection."""
-    enabled, max_attempts = _auto_continue_settings(cfg)
-    if not enabled or max_attempts <= 0:
+    enabled, default_max = _auto_continue_settings(cfg)
+    max_attempts = max_attempts_override if max_attempts_override is not None else default_max
+    if not enabled:
+        ap["auto_continue_blocked_reason"] = "auto_continue_disabled"
+        return "not_continued"
+    if max_attempts <= 0:
+        ap["auto_continue_blocked_reason"] = "max_retries_exhausted"
         return "not_continued"
     outcome = ap.get("outcome") or {}
-    if gate_raised or run_outcome.asks(outcome) or outcome.get("outcome") == "nothing_to_do":
+    if gate_raised:
+        ap["auto_continue_blocked_reason"] = "gate_raised"
         return "not_continued"
-    if ap.get("custody") in ("releasing", "released"):
+    asks = run_outcome.asks(outcome)
+    if asks:
+        ap["auto_continue_blocked_reason"] = f"outcome_asks:{asks}"
         return "not_continued"
-    if not _session(row) or _head_code(row) is not None or _effective_liveness(row) != "exited":
+    if outcome.get("outcome") == "nothing_to_do":
+        ap["auto_continue_blocked_reason"] = "nothing_to_do"
         return "not_continued"
+    custody = ap.get("custody")
+    if custody in ("abandoned", "releasing", "released", "stopped"):
+        ap["auto_continue_blocked_reason"] = f"custody:{custody}"
+        return "not_continued"
+    head_code = _head_code(row)
+    if head_code is not None:
+        ap["auto_continue_blocked_reason"] = f"head_code:{head_code}"
+        return "not_continued"
+    if _effective_liveness(row) != "exited":
+        ap["auto_continue_blocked_reason"] = "process_not_exited"
+        return "not_continued"
+    use_resume = bool(_session(row))
+    orig_task = ""
+    if not use_resume:
+        if not allow_restart:
+            ap["auto_continue_blocked_reason"] = "missing_session"
+            return "not_continued"
+        try:
+            pfile = Path(sa["prompt_file"])
+            orig_task = (pfile.read_text(encoding="utf-8")
+                         if pfile.is_file() and not pfile.is_symlink() else "")
+        except (KeyError, TypeError, OSError, ValueError):
+            orig_task = ""
+        if not orig_task.strip():
+            ap["auto_continue_blocked_reason"] = "missing_prompt_file"
+            return "not_continued"
     n = int(ap.get("auto_continue_attempts") or 0)
     if n >= max_attempts:
         ap["auto_continue_stopped"] = "max_attempts"
+        ap["auto_continue_blocked_reason"] = "max_retries_exhausted"
         _log(sr, "auto_continue_exhausted", run_id=row["run_id"], reason=reason, attempts=n, max_attempts=max_attempts)
         return "not_continued"
     entries = brought_entries if brought_entries is not None else _repo_entries(row, ap)
@@ -5925,34 +5994,49 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     history = list(ap.get("auto_continue_history") or [])
     if history and isinstance(history[-1], dict) and history[-1].get("fingerprint") == fp:
         ap["auto_continue_stopped"] = "loop_detected"
+        ap["auto_continue_blocked_reason"] = "loop_detected"
         _log(sr, "auto_continue_loop_detected", run_id=row["run_id"], reason=reason, head=head_sha, fingerprint=fp)
         return "not_continued"
     next_attempt = n + 1
     next_sa = copy.deepcopy(sa)
     next_ap = _ap(next_sa)
-    prompt_body = _auto_continue_prompt(reason, next_attempt, max_attempts, outcome, detail, findings)
-    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", _resume_text(next_ap, prompt_body))
+    if ap_updates:
+        next_ap.update(ap_updates)
+    prompt_body = _auto_continue_prompt(
+        reason, next_attempt, max_attempts, outcome, detail, findings, review_path=review_path,
+    )
+    full_prompt = (
+        _resume_text(next_ap, prompt_body)
+        if use_resume
+        else _resume_text(next_ap, RESUME_PREAMBLE, orig_task, prompt_body)
+    )
+    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", full_prompt)
     next_ap["auto_continue_attempts"] = next_attempt
     next_ap["auto_continue_history"] = [
         *history[-19:],
         {"attempt": next_attempt, "reason": reason, "fingerprint": fp, "head": head_sha,
          "at": _iso(now or _utcnow())},
     ]
-    next_ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue"}
+    next_ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue" if use_resume else "restart"}
     next_ap.pop("processed", None)
     next_ap.pop("denials_gate_raised", None)
     next_ap.pop("accepted", None)
     next_ap.pop("safety_paths", None)
+    next_ap.pop("hold_messages", None)
     next_ap.pop("auto_continue_stopped", None)
+    next_ap.pop("auto_continue_blocked_reason", None)
     if not store.transition(row["run_id"], ["ready"], "queued", error_code=None, error_detail=None,
                             wait_reason=None, resume_after=None, start_args=next_sa,
-                            exclude_custody=("releasing", "released")):
+                            exclude_custody=("abandoned", "releasing", "released", "stopped")):
         return "transition_failed"
     wake.drop(sr, f"auto-continue-{row['run_id']}")
     _log(sr, "auto_continue", run_id=row["run_id"], reason=reason, attempt=next_attempt,
          max_attempts=max_attempts, head=head_sha)
     out.setdefault("auto_continued", []).append({
-        "run_id": row["run_id"], "reason": reason, "attempt": next_attempt, "max_attempts": max_attempts,
+        "run_id": row["run_id"],
+        "reason": reason,
+        "attempt": next_attempt,
+        "max_attempts": max_attempts,
     })
     return "continued"
 
@@ -5962,8 +6046,8 @@ def _auto_accept_policy(target: dict) -> dict:
     import config as delivery_config
     try:
         return delivery_config.resolve_repo_auto_accept(target["repo"], name=target.get("name"))
-    except Exception:  # noqa: BLE001 - malformed config falls back to disabled (human H4)
-        return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
+    except (delivery_config.ConfigError, OSError):  # malformed config falls back to disabled (human H4)
+        return copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
 
 
 _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
@@ -6042,25 +6126,6 @@ def _auto_accept_recovery(
     return "hitl", {"reason": f"non_recoverable:{code}"}
 
 
-def _auto_accept_continue_prompt(failure: dict, attempt: int, limit: int, *, findings: str = "") -> str:
-    """Build the continuation prompt injected when auto-accept resumes a run after check/review failure."""
-    code = str(failure.get("code") or "failed")
-    detail = hitl.redact(str(failure.get("detail") or "").strip(), AUTO_CONTINUE_MAX_DETAIL)
-    lines = [
-        f"Auto-accept verification stopped with `{code}` (attempt {attempt}/{limit}).",
-        "Fix every reported issue on this branch, re-run the relevant tests, commit locally "
-        "(do NOT amend or rebase earlier commits), and finish cleanly.",
-    ]
-    if findings:
-        lines.extend(["", "Review findings:", findings])
-    elif detail:
-        lines.extend(["", "Failure detail:", detail])
-    review_path = failure.get("review")
-    if review_path:
-        lines.extend(["", f"Review record: {review_path}"])
-    return "\n".join(lines)
-
-
 def _settle_self_apply_result(
     sr: Path,
     store: RunStore,
@@ -6104,12 +6169,15 @@ def _settle_self_apply_result(
         else (accepted if (accepted is not None and not accepted.get("ok")) else None)
     )
     if not ac_stopped_now and aa_enabled and failure_res is not None:
+        aa_candidate = dict(aa_state)
         action, aa_info = _auto_accept_recovery(
-            aa_policy, aa_state, failure_res, ap.get("outcome"), cur_now,
+            aa_policy, aa_candidate, failure_res, ap.get("outcome"), cur_now,
         )
-        ap["auto_accept"] = aa_state
         if action in ("retry_backoff", "retry_rebase"):
+            ap["auto_accept"] = aa_candidate
             ap.pop("processed", None)
+            ap["items"] = [*ap.get("items", []), *opened]
+            ap["denials_gate_raised"] = gate_raised
             out.setdefault("auto_accept_retries", []).append({
                 "run_id": row["run_id"],
                 "action": action,
@@ -6120,66 +6188,42 @@ def _settle_self_apply_result(
                 row["run_id"], "ready", ("releasing", "released"), start_args=sa,
             )
             return True
-        if action == "continue_run" and not gate_raised:
-            custody = ap.get("custody")
-            if (_head_code(row) is None
-                    and custody not in ("abandoned", "releasing", "released", "stopped")):
-                use_resume = bool(_session(row))
-                aa_findings = (
-                    _read_review_must_fix(sr, failure_res.get("review"))
-                    if failure_res.get("code") == "review_must_fix" else ""
-                )
-                guidance = _auto_accept_continue_prompt(
-                    failure_res, aa_info["attempt"], aa_info["limit"],
-                    findings=aa_findings,
-                )
-                if use_resume:
-                    prompt_text = _resume_text(ap, guidance)
-                    ok_prompt = True
-                else:
-                    try:
-                        pfile = Path(sa["prompt_file"])
-                        orig_task = (pfile.read_text(encoding="utf-8")
-                                     if pfile.is_file() and not pfile.is_symlink() else "")
-                    except (KeyError, TypeError, OSError, ValueError):
-                        orig_task = ""
-                    ok_prompt = bool(orig_task.strip())
-                    prompt_text = (_resume_text(ap, RESUME_PREAMBLE, orig_task, guidance)
-                                   if ok_prompt else "")
-                if ok_prompt:
-                    _record_brought_back_shas(ap, changed)
-                    ap["resume"] = {
-                        "prompt_file": _prompt_file(
-                            sr, f"{row['run_id']}-aa{aa_info['attempt']}", prompt_text,
-                        ),
-                        "reason": "auto_accept_continue" if use_resume else "restart",
-                    }
-                    ap.pop("processed", None)
-                    ap.pop("accepted", None)
-                    ap.pop("safety_paths", None)
-                    ap.pop("hold_messages", None)
-                    if not store.transition(
-                        row["run_id"],
-                        ["ready"],
-                        "queued",
-                        error_code=None,
-                        error_detail=None,
-                        wait_reason=None,
-                        resume_after=None,
-                        start_args=sa,
-                        exclude_custody=("abandoned", "releasing", "released", "stopped"),
-                    ):
-                        return True
-                    out.setdefault("auto_accept_retries", []).append({
-                        "run_id": row["run_id"],
-                        "action": action,
-                        "code": failure_res.get("code"),
-                        **aa_info,
-                    })
-                    return True
-        # Non-recoverable, hard gate, retries exhausted, or not resumable -> fall through to H4
-        aa_state["escalated_reason"] = aa_info.get("reason")
-        ap["auto_accept"] = aa_state
+        if action == "continue_run":
+            aa_code = str(failure_res.get("code") or "failed")
+            aa_findings = (
+                _read_review_must_fix(sr, failure_res.get("review"))
+                if aa_code == "review_must_fix" else ""
+            )
+            cont_res = _maybe_auto_continue(
+                sr, store, row, sa, ap, cfg, out, now,
+                reason=aa_code,
+                detail=failure_res.get("detail") or "",
+                findings=aa_findings,
+                brought_entries=changed,
+                gate_raised=gate_raised,
+                max_attempts_override=int(aa_policy.get("max_retries") or 0),
+                allow_restart=True,
+                review_path=failure_res.get("review"),
+                ap_updates={"auto_accept": aa_candidate},
+            )
+            if cont_res == "continued":
+                out.setdefault("auto_accept_retries", []).append({
+                    "run_id": row["run_id"],
+                    "action": action,
+                    "code": aa_code,
+                    **aa_info,
+                })
+                return True
+            if cont_res == "transition_failed":
+                return True
+            blocked_reason = ap.pop("auto_continue_blocked_reason", None) or "auto_continue_blocked"
+            aa_state["last_code"] = aa_code
+            aa_state["escalated_reason"] = blocked_reason
+            ap["auto_accept"] = aa_state
+        else:
+            # Non-recoverable, hard gate, or retries exhausted -> fall through to H4
+            aa_candidate["escalated_reason"] = aa_info.get("reason") or "auto_accept_escalated"
+            ap["auto_accept"] = aa_candidate
     elif (not ac_stopped_now and applied is not None and not applied.get("ok") and not applied.get("sha")
           and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
         ac_reason = applied["code"]
@@ -6275,6 +6319,7 @@ def _settle_self_apply_result(
             ap["outcome"], changed=changed if len(changed) > 1 else None,
             auto_continue_stopped=ap.get("auto_continue_stopped"),
             auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
+            auto_accept=ap.get("auto_accept"),
         )
         opened.append(h4_item["id"])
         if applied is not None and applied.get("sha"):
@@ -6519,9 +6564,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     "next_retry_at": aa_state["next_retry_at"],
                                 })
                                 ap["auto_accept"] = aa_state
+                                ap["items"] = [*ap.get("items", []), *opened]
+                                ap["denials_gate_raised"] = gate_raised
                                 store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
                                 continue
                             aa_state.pop("next_retry_at", None)
+                            ap["auto_accept"] = aa_state
                         if ac_stopped_now:
                             target = changed[0]
                             applied = None
@@ -6529,7 +6577,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             accepted = None
                         elif len(changed) == 1:
                             target = changed[0]
-                            if _should_run_self_apply_async(self_apply, target["repo"]):
+                            if aa_enabled and _should_run_self_apply_async(self_apply, target["repo"]):
                                 if active_maint is not None:
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_gate_raised"] = gate_raised

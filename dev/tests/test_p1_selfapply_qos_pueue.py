@@ -567,6 +567,13 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
             (repo / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
             (repo / "core").mkdir()
             (repo / "core" / "router.md").write_text("# router\n", encoding="utf-8")
+            (repo / "dev").mkdir()
+            (repo / "dev" / "loome-project.json").write_text(json.dumps({
+                "delivery": {
+                    "project": "loome_repo",
+                    "repositories": {"loome_repo": {"auto_accept": True}},
+                },
+            }), encoding="utf-8")
             _git("init", "-q", "-b", "main", cwd=repo)
             _git("add", ".", cwd=repo)
             _git("commit", "-q", "-m", "init", cwd=repo)

@@ -357,8 +357,280 @@ class FinishedLoopTests(unittest.TestCase):
         out = self._run_finished(lambda _r, _b: {
             "ok": False, "code": "safety_path_requires_human", "detail": "touches hook",
         })
-        self.assertEqual(len(self._open_h4()), 1)
+        h4 = self._open_h4()
+        self.assertEqual(len(h4), 1)
         self.assertNotIn("auto_accept_retries", out)
+        self.assertIn("hard_gate:safety_path_requires_human", h4[0]["body"])
+
+    def test_wi_d69febf5_continue_run_blocked_by_gate_raised_preserves_attempt_and_reason(self):
+        self._make_row("r1")
+        sa = dict(self.store.get_run("r1")["start_args"])
+        sa["denials"] = [{"tool": "Bash", "class": "GATE", "kind": "network", "source": "hook"}]
+        self.store.set_fields("r1", start_args=sa)
+        out = self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "test failed",
+        })
+        self.assertEqual(self.store.get_run("r1")["status"], "ready")
+        h4 = self._open_h4()
+        self.assertEqual(len(h4), 1)
+        self.assertNotIn("auto_accept_retries", out)
+        aa = self.store.get_run("r1")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa["escalated_reason"], "gate_raised")
+        self.assertEqual(int(aa.get("continue_attempts") or 0), 0)
+        self.assertIn("gate_raised", h4[0]["body"])
+
+    def test_wi_d69febf5_non_session_restart_valid_and_missing_prompt_file(self):
+        self._make_row("r_valid")
+        self.store.set_fields("r_valid", session_id=None)
+        out1 = self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "AssertionError in test_x",
+        })
+        row1 = self.store.get_run("r_valid")
+        self.assertEqual(row1["status"], "queued")
+        self.assertEqual(row1["start_args"]["autopilot"]["resume"]["reason"], "restart")
+        self.assertEqual(out1["auto_accept_retries"][0]["action"], "continue_run")
+        prompt_text = Path(row1["start_args"]["autopilot"]["resume"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Implement WI-d69febf5", prompt_text)
+        self.assertIn("AssertionError in test_x", prompt_text)
+        self.assertIn("do not push, merge, deploy, or send anything outside this worktree", prompt_text)
+
+        # Missing prompt_file escalates to H4 with concrete escalated_reason
+        self._make_row("r_missing")
+        sa = dict(self.store.get_run("r_missing")["start_args"])
+        sa["prompt_file"] = str(self.tmp / "does-not-exist.txt")
+        self.store.set_fields("r_missing", session_id=None, start_args=sa)
+        out2 = self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "AssertionError",
+        })
+        h4 = self._open_h4()
+        self.assertEqual(len(h4), 1)
+        self.assertNotIn("auto_accept_retries", out2)
+        aa = self.store.get_run("r_missing")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa["escalated_reason"], "missing_prompt_file")
+        self.assertIn("missing_prompt_file", h4[0]["body"])
+
+    def test_wi_d69febf5_disallowed_custody_blocks_continue_run(self):
+        self._make_row("r_custody")
+        sa = dict(self.store.get_run("r_custody")["start_args"])
+        sa["autopilot"] = {**sa["autopilot"], "custody": "stopped"}
+        self.store.set_fields("r_custody", start_args=sa)
+        self._run_finished(lambda _r, _b: {"ok": False, "code": "check_failed", "detail": "fail"})
+        h4 = self._open_h4()
+        self.assertEqual(len(h4), 1)
+        aa = self.store.get_run("r_custody")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa["escalated_reason"], "custody:stopped")
+        self.assertIn("custody:stopped", h4[0]["body"])
+
+    def test_wi_d69febf5_head_code_blocks_continue_run(self):
+        self._make_row("r_head")
+        with mock.patch.object(autopilot, "_head_code", side_effect=[None, "dirty_worktree"]):
+            self._run_finished(lambda _r, _b: {"ok": False, "code": "check_failed", "detail": "fail"})
+        h4_all = self._open_h4()
+        self.assertEqual(len(h4_all), 1)
+        aa_head = self.store.get_run("r_head")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa_head["escalated_reason"], "head_code:dirty_worktree")
+        self.assertIn("head_code:dirty_worktree", h4_all[0]["body"])
+
+    def test_wi_d69febf5_retry_rebase_preserves_gate_denials_across_ticks(self):
+        self._make_row("r_rebase")
+        sa_r = dict(self.store.get_run("r_rebase")["start_args"])
+        sa_r["denials"] = [{"tool": "Bash", "class": "GATE", "kind": "push", "source": "hook"}]
+        self.store.set_fields("r_rebase", start_args=sa_r)
+        out1 = self._run_finished(lambda _r, _b: {"ok": False, "code": "main_moved", "detail": "moved"})
+        self.assertEqual(out1["auto_accept_retries"][0]["action"], "retry_rebase")
+        row1 = self.store.get_run("r_rebase")
+        ap1 = row1["start_args"]["autopilot"]
+        self.assertTrue(ap1["denials_gate_raised"])
+        self.assertEqual(len([i for i in ap1["items"] if i]), 1)
+
+        # Next tick hits check_failed: preserved denials_gate_raised must still block continue_run!
+        out2 = self._run_finished(lambda _r, _b: {"ok": False, "code": "check_failed", "detail": "fail"})
+        self.assertNotIn("auto_accept_retries", out2)
+        self.assertEqual(self.store.get_run("r_rebase")["start_args"]["autopilot"]["auto_accept"]["escalated_reason"], "gate_raised")
+        self.assertEqual(len(self._open_h4()), 1)
+
+    def test_wi_d69febf5_retry_backoff_and_waiting_preserve_gate_denials_across_ticks(self):
+        self._make_row("r_backoff")
+        sa_b = dict(self.store.get_run("r_backoff")["start_args"])
+        sa_b["denials"] = [{"tool": "Bash", "class": "GATE", "kind": "network", "source": "hook"}]
+        self.store.set_fields("r_backoff", start_args=sa_b)
+        out_b1 = self._run_finished(lambda _r, _b: {"ok": False, "code": "fetch_failed", "detail": "timeout"})
+        self.assertEqual(out_b1["auto_accept_retries"][0]["action"], "retry_backoff")
+        ap_b1 = self.store.get_run("r_backoff")["start_args"]["autopilot"]
+        self.assertTrue(ap_b1["denials_gate_raised"])
+        self.assertEqual(len(ap_b1["items"]), 1)
+
+        # Subsequent tick in backoff window preserves denials_gate_raised and items
+        self._run_finished(
+            lambda _r, _b: {"ok": False, "code": "fetch_failed", "detail": "timeout"},
+            now=self.now + dt.timedelta(seconds=30),
+        )
+        ap_b2 = self.store.get_run("r_backoff")["start_args"]["autopilot"]
+        self.assertTrue(ap_b2["denials_gate_raised"])
+        self.assertEqual(len(ap_b2["items"]), 1)
+
+
+class SociableChainTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.sr = self.tmp / "state"
+        self.sr.mkdir()
+        env = mock.patch.dict(os.environ, {
+            "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
+            "LOOME_STATE_ROOT": str(self.sr),
+            **GIT_ENV,
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        self.store = RunStore(autopilot.default_db_path(self.sr))
+        self.now = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
+
+    def _make_loome_checkout(self, *, project_json: str | None = None, dev_json: str | None = None) -> tuple[Path, Path, str]:
+        repo = self.tmp / "loome-checkout"
+        (repo / "install").mkdir(parents=True)
+        (repo / "core").mkdir(parents=True)
+        (repo / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
+        (repo / "core" / "router.md").write_text("# router\n", encoding="utf-8")
+        if project_json is not None:
+            p = repo / ".loome" / "config" / "project.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(project_json, encoding="utf-8")
+        if dev_json is not None:
+            p = repo / "dev" / "loome-project.json"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(dev_json, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "init")
+        base = _git(repo, "rev-parse", "main")
+        wt_root = autopilot.ap_dir(self.sr) / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        clone = wt_root / "r1"
+        subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-q", "-b", "autopilot/x")
+        (clone / "feature.py").write_text("x = 1\n", encoding="utf-8")
+        _git(clone, "add", ".")
+        _git(clone, "commit", "-q", "-m", "feat")
+        return repo, clone, base
+
+    def _create_ready_run(self, repo: Path, clone: Path, base: str, run_id: str = "r1") -> None:
+        sa = {
+            "autopilot": {
+                "item": {"id": "wi-1"},
+                "repo": str(repo),
+                "branch": "autopilot/x",
+                "base": base,
+            },
+        }
+        self.store.create_run(
+            run_id=run_id,
+            kind="background",
+            status="ready",
+            worktree=str(clone),
+            branch="autopilot/x",
+            session_id="sess-1",
+            work_item_ref="WI-d69febf5",
+            start_args=sa,
+        )
+
+    def test_wi_d69febf5_malformed_project_json_fails_closed_even_with_dev_loome_project_json(self):
+        repo, _clone, _base = self._make_loome_checkout(
+            project_json="{not valid json",
+            dev_json=json.dumps({
+                "delivery": {
+                    "project": "loome-checkout",
+                    "repositories": {"loome-checkout": {"auto_accept": True}},
+                },
+            }),
+        )
+        policy = cfg_mod.resolve_repo_auto_accept(repo)
+        self.assertFalse(policy["enabled"])
+        self.assertFalse(autopilot._auto_accept_policy({"repo": str(repo)})["enabled"])
+
+    def test_wi_d69febf5_real_finished_chain_skips_async_when_auto_accept_false(self):
+        repo, clone, base = self._make_loome_checkout(
+            project_json=json.dumps({
+                "delivery": {
+                    "project": "loome-checkout",
+                    "repositories": {"loome-checkout": {"auto_accept": False}},
+                },
+            }),
+        )
+        self._create_ready_run(repo, clone, base)
+        out = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        with mock.patch.dict(os.environ, {"LOOME_SYNC_SELF_APPLY": ""}), \
+                mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=AssertionError("must not launch async")), \
+                mock.patch.object(self_apply, "apply", side_effect=AssertionError("must not call apply")):
+            autopilot._finished(
+                self.sr, self.store, items, out,
+                self_apply=self_apply.for_tick, now=self.now,
+            )
+        self.assertEqual(out["applied"], [])
+        self.assertNotIn("active_maintenance", out)
+        h4 = [i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"]
+        self.assertEqual(len(h4), 1)
+
+    def test_wi_d69febf5_run_self_apply_exec_refuses_when_auto_accept_false(self):
+        repo, _clone, base = self._make_loome_checkout(
+            project_json=json.dumps({
+                "delivery": {
+                    "project": "loome-checkout",
+                    "repositories": {"loome-checkout": {"auto_accept": False}},
+                },
+            }),
+        )
+        spec_path = self.tmp / "spec.json"
+        out_path = self.tmp / "staging.json"
+        spec_path.write_text(json.dumps({
+            "state_root": str(self.sr),
+            "repo": str(repo),
+            "branch": "autopilot/x",
+            "base_head": base,
+            "staging_path": str(out_path),
+            "result_path": str(self.tmp / "result.json"),
+        }), encoding="utf-8")
+        with mock.patch.object(self_apply, "apply", side_effect=AssertionError("must not call apply")):
+            rc = autopilot._run_self_apply_exec(str(spec_path))
+        self.assertEqual(rc, 1)
+        res = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["code"], "auto_accept_disabled")
+
+    def test_wi_d69febf5_real_finished_chain_runs_self_apply_and_recovers_when_enabled(self):
+        repo, clone, base = self._make_loome_checkout(
+            dev_json=json.dumps({
+                "delivery": {
+                    "project": "loome-checkout",
+                    "repositories": {"loome-checkout": {"auto_accept": True}},
+                },
+            }),
+        )
+        self._create_ready_run(repo, clone, base)
+        out = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        with mock.patch.dict(os.environ, {"LOOME_SYNC_SELF_APPLY": "1"}), \
+                mock.patch.object(self_apply, "apply", return_value={"ok": False, "code": "check_failed", "detail": "unit fail"}):
+            autopilot._finished(
+                self.sr, self.store, items, out,
+                self_apply=self_apply.for_tick, now=self.now,
+            )
+        self.assertEqual(self.store.get_run("r1")["status"], "queued")
+        self.assertEqual(out["auto_accept_retries"][0]["action"], "continue_run")
+        self.assertEqual(out["auto_accept_retries"][0]["code"], "check_failed")
+        self.assertEqual([i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"], [])
 
 
 if __name__ == "__main__":

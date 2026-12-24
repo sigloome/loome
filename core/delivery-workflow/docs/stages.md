@@ -75,9 +75,10 @@ AI auto-accept is configured per repository under `delivery.repositories.<repo>.
 }
 ```
 
-- When disabled (default), `self_apply.for_tick` returns `None` and finished branches open H4 for human acceptance.
-- When enabled (for example, `loome` in `dev/loome-project.json`), recoverable failures are handled automatically before opening H4:
-  - `continue_on` (`check_failed`, `review_must_fix`): resumes the run with failure details and review record path, up to `max_retries`.
+- `auto_accept` controls `self_apply` and its automatic recovery loop on `loome` checkouts (non-loome repositories continue to follow `delivery.policies.review_gate` via `acceptance.for_tick`).
+- When disabled (default) on a `loome` checkout, `self_apply.for_tick` returns `None`, detached async `self_apply` is skipped, and finished branches open H4 for human acceptance (unless `acceptance.for_tick` accepts under `review_gate: auto`).
+- When enabled (for example, `loome` in `dev/loome-project.json`), `self_apply` runs automatically and recoverable failures are handled before opening H4:
+  - `continue_on` (`check_failed`, `review_must_fix`): resumes the run with failure details and review record path, up to `max_retries` (subject to `_maybe_auto_continue` liveness, loop detection, and `auto_continue.enabled`).
   - `rebase_on` (`main_moved`): retries rebase, check and review on the next tick, up to `rebase_retries`.
   - `backoff_on` (`fetch_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
 - Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, `rebase_conflict`, dirty/unsynced `main`) and exhausted retry budgets escalate immediately to H4.

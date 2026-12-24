@@ -294,19 +294,17 @@ def resolve_repo_auto_accept(
         try:
             loaded = load(cwd=repo_path)
         except ConfigError:
-            loaded = None
-        if loaded is not None:
-            found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
-            if found:
-                return policy
+            return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+        found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
+        if found:
+            return policy
         dev_cfg = repo_path / "dev" / "loome-project.json"
         if dev_cfg.is_file() and not dev_cfg.is_symlink():
             try:
                 loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path)
             except ConfigError:
-                loaded_dev = None
-            if loaded_dev is not None:
-                found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
-                if found:
-                    return policy
+                return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+            found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
+            if found:
+                return policy
     return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
