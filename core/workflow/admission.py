@@ -494,7 +494,13 @@ def _evaluate(
 
         if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
             max_background_slots = 1
-    elif cpu_pause is not None and has_cpu_keys and signal_pct is None and not warming_up_ticks and "load_1m" not in readings:
+    elif (
+        cpu_pause is not None
+        and has_cpu_keys
+        and signal_pct is None
+        and not warming_up_ticks
+        and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
+    ):
         reasons.append("CPU utilization unreadable")
 
     if record and has_cpu_keys and state_dirty and not state_symlinked:

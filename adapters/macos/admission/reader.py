@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import re
 import shutil
@@ -52,6 +53,7 @@ def _load_libc() -> Any:
         return None
     try:
         lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        lib.mach_host_self.argtypes = []
         lib.mach_host_self.restype = ctypes.c_uint32
         lib.host_processor_info.argtypes = [
             ctypes.c_uint32,
@@ -79,6 +81,8 @@ def read_mach_cpu_ticks() -> tuple[int, int, int, int] | None:
     try:
         task_self = ctypes.c_uint32.in_dll(lib, "mach_task_self_").value
         host = lib.mach_host_self()
+        if not host:
+            return None
         ncpu = ctypes.c_uint32(0)
         info = ctypes.POINTER(ctypes.c_int32)()
         count = ctypes.c_uint32(0)
@@ -90,12 +94,12 @@ def read_mach_cpu_ticks() -> tuple[int, int, int, int] | None:
                 ctypes.byref(info),
                 ctypes.byref(count),
             )
-            if kr != 0 or not info or ncpu.value == 0:
+            if kr != 0 or not info:
                 return None
             try:
                 stride = _CPU_STATE_MAX
                 needed = ncpu.value * stride
-                if count.value < needed:
+                if ncpu.value == 0 or count.value < needed:
                     return None
                 user = sys_t = idle = nice = 0
                 for idx in range(ncpu.value):
@@ -112,8 +116,7 @@ def read_mach_cpu_ticks() -> tuple[int, int, int, int] | None:
                     count.value * ctypes.sizeof(ctypes.c_int32),
                 )
         finally:
-            if host:
-                lib.mach_port_deallocate(task_self, host)
+            lib.mach_port_deallocate(task_self, host)
     except Exception:
         return None
 
@@ -143,7 +146,7 @@ def _ratio_to_pct(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     num = float(value)
-    if num < 0:
+    if not math.isfinite(num) or num < 0:
         return None
     if num <= 1.0:
         num *= 100.0
@@ -154,7 +157,7 @@ def _finite_float(value: Any) -> float | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     num = float(value)
-    if num != num or num in (float("inf"), float("-inf")):
+    if not math.isfinite(num):
         return None
     return round(num, 2)
 

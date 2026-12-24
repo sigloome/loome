@@ -90,6 +90,17 @@ def reset(state_root: Path | str) -> None:
         pass
 
 
+def _optional_minutes(value: Any, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a number or None, got {value!r}")
+    out = float(value)
+    if not math.isfinite(out):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    return out
+
+
 def check(
     state_root: Path | str,
     *,
@@ -105,7 +116,9 @@ def check(
     record: bool = True,
 ) -> dict[str, Any] | None:
     """Evaluate queue starvation and return a diagnostic event when sustained."""
-    if threshold_min is None or threshold_min <= 0:
+    threshold = _optional_minutes(threshold_min, "threshold_min")
+    cooldown = _optional_minutes(cooldown_min, "cooldown_min")
+    if threshold is None or threshold <= 0:
         return None
     path = state_path(state_root)
     if _is_symlinked(path):
@@ -139,9 +152,9 @@ def check(
 
     duration_min = (t_now - since_t) / 60.0
     event: dict[str, Any] | None = None
-    if duration_min >= float(threshold_min):
+    if duration_min >= threshold:
         last_emitted = state["last_emitted_t"]
-        cooldown_s = float(cooldown_min) * 60.0 if (cooldown_min is not None and cooldown_min > 0) else 0.0
+        cooldown_s = cooldown * 60.0 if (cooldown is not None and cooldown > 0) else 0.0
         in_cooldown = (
             cooldown_s > 0
             and last_emitted is not None
@@ -153,7 +166,7 @@ def check(
                 "event": "queue_starvation",
                 "at": t_now,
                 "duration_min": round(duration_min, 2),
-                "threshold_min": float(threshold_min),
+                "threshold_min": threshold,
                 "ready_count": int(ready_auto_start),
                 "blocked_by_manual": int(blocked_by_manual),
                 "skipped_reasons": skipped_reasons if skipped_reasons is not None else {},
