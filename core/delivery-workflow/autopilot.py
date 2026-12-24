@@ -2409,6 +2409,14 @@ def _inside_diagnose_dir(sr: Path, path: str | None) -> bool:
     return p != root and root in p.parents
 
 
+def _record_brought_back(ap: dict, repo: str | Path, head_sha: str) -> None:
+    """Record the exact branch SHA this run brought back into `repo`."""
+    brought = ap.get("brought_back_shas")
+    brought_map = dict(brought) if isinstance(brought, dict) else {}
+    brought_map[str(repo)] = head_sha
+    ap["brought_back_shas"] = brought_map
+
+
 def _bring_back(row: dict, ap: dict) -> str | None:
     """Fetch finished branches (with commits ahead of base) into their real repositories as local refs (no push).
     None on success; else a code. An existing ref with other commits is never overwritten."""
@@ -2429,15 +2437,18 @@ def _bring_back(row: dict, ap: dict) -> str | None:
         have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
         if head is None or head.returncode != 0 or have is None:
             return "fetch_back_failed"
+        head_sha = head.stdout.strip()
         if have.returncode == 0:
-            have_sha, head_sha = have.stdout.strip(), head.stdout.strip()
+            have_sha = have.stdout.strip()
             if have_sha == head_sha:
+                _record_brought_back(ap, repo, head_sha)
                 continue
             if not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap):
                 return "branch_exists"
         got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
         if got is None or got.returncode != 0:
             return "fetch_back_failed"
+        _record_brought_back(ap, repo, head_sha)
     return None
 
 
@@ -5904,16 +5915,6 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     next_attempt = n + 1
     next_sa = copy.deepcopy(sa)
     next_ap = _ap(next_sa)
-    if brought_entries:
-        brought_map = dict(next_ap.get("brought_back_shas") or {})
-        for entry in brought_entries:
-            repo_path, clone_path = entry.get("repo"), entry.get("clone")
-            if not (repo_path and clone_path):
-                continue
-            head_proc = _git(clone_path, "rev-parse", "HEAD", timeout=15)
-            if head_proc is not None and head_proc.returncode == 0 and head_proc.stdout.strip():
-                brought_map[str(repo_path)] = head_proc.stdout.strip()
-        next_ap["brought_back_shas"] = brought_map
     prompt_body = _auto_continue_prompt(reason, next_attempt, max_attempts, outcome, detail, findings)
     prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", _resume_text(next_ap, prompt_body))
     next_ap["auto_continue_attempts"] = next_attempt
@@ -6199,6 +6200,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         ac_stopped_now = bool(ap.get("auto_continue_stopped"))
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
+                                                start_args=sa,
                                                 exclude_custody=("releasing", "released")):
                             continue
                         final = "manual"
@@ -6289,6 +6291,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
+                                                start_args=sa,
                                                 exclude_custody=("releasing", "released")):
                             continue
                         final = "manual"

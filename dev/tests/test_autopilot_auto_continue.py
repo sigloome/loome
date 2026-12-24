@@ -430,6 +430,159 @@ class AutopilotAutoContinueTests(unittest.TestCase):
         )
         self.assertIn("do NOT amend or rebase earlier commits", prompt)
 
+    def _add_clone_commit(self, clone: Path, filename: str, content: str, msg: str) -> str:
+        (clone / filename).write_text(content, encoding="utf-8")
+        git("add", ".", cwd=clone)
+        git("commit", "-q", "-m", msg, cwd=clone)
+        return git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+
+    def _bring_back_once_no_autocont(self, run_id: str = "r1", branch: str = "autopilot/WI-9a1627ab"):
+        repo, clone, base = self.make_item_run(run_id=run_id, branch=branch)
+        head1 = git("rev-parse", "HEAD", cwd=clone).stdout.strip()
+        row = self.row(run_id)
+        sa = row["start_args"]
+        ap = sa["autopilot"]
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], head1)
+        self.store.set_fields(run_id, start_args=sa)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo).stdout.strip(), head1)
+        return repo, clone, base, head1
+
+    def _clear_inbox(self, run_id: str) -> None:
+        inbox = autopilot._inbox(self.sr, run_id)
+        if inbox.is_dir():
+            for p in inbox.iterdir():
+                if p.is_file():
+                    p.unlink()
+
+    def test_wi_9a1627ab_ready_run_send_follow_up_fast_forwards_brought_branch(self) -> None:
+        branch = "autopilot/WI-9a1627ab"
+        repo, clone, _base, head1 = self._bring_back_once_no_autocont(branch=branch)
+        # Simulate a settled ready run whose clone is still present (e.g. kept after review/H4).
+        sa = self.row()["start_args"]
+        sa["autopilot"]["processed"] = "ready"
+        self.store.set_fields("r1", start_args=sa)
+        res = autopilot.send(self.sr, "r1", "please add regression test")
+        self.assertEqual((res["status"], res["mode"]), ("ready", "follow_up"))
+        # Next tick delivers follow-up message and launches it (running); brought_back_shas is preserved.
+        self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": "unused"})
+        self.assertIn(self.row()["status"], ("queued", "running"))
+        self.assertEqual(self.row()["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head1)
+        # Simulate the resumed agent consuming the message, committing head2, and finishing ready.
+        self._clear_inbox("r1")
+        head2 = self._add_clone_commit(clone, "f2.txt", "change 2\n", "c2")
+        self.store.transition("r1", ["queued", "running"], "ready")
+        out = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": head2})
+        self.assertEqual(out["applied"], [{"run_id": "r1", "sha": head2}])
+        self.assertEqual(self.row()["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head2)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo).stdout.strip(), head2)
+
+    def test_wi_9a1627ab_done_run_send_follow_up_fast_forwards_brought_branch(self) -> None:
+        branch = "autopilot/WI-9a1627ab"
+        repo, clone, _base, head1 = self._bring_back_once_no_autocont(branch=branch)
+        self.store.transition("r1", ["ready"], "done")
+        res = autopilot.send(self.sr, "r1", "follow up after done")
+        self.assertEqual((res["status"], res["from"], res["mode"]), ("queued", "done", "follow_up"))
+        self.assertEqual(self.row()["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head1)
+        self._clear_inbox("r1")
+        head2 = self._add_clone_commit(clone, "f2.txt", "done follow-up\n", "c2")
+        self.store.transition("r1", ["queued"], "ready")
+        out = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": head2})
+        self.assertEqual(out["applied"], [{"run_id": "r1", "sha": head2}])
+        self.assertEqual(self.row()["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head2)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo).stdout.strip(), head2)
+
+    def test_wi_9a1627ab_manual_retry_and_answer_and_continue_fast_forward(self) -> None:
+        # Case 1: manual -> retry
+        branch = "autopilot/WI-9a1627ab"
+        repo, clone, _base, head1 = self._bring_back_once_no_autocont(run_id="r_retry", branch=branch)
+        self.store.transition("r_retry", ["ready"], "manual", error_code="runner", error_detail="stopped")
+        res = autopilot.retry(self.sr, "r_retry")
+        self.assertEqual(res["status"], "queued")
+        self.assertEqual(self.row("r_retry")["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head1)
+        head2 = self._add_clone_commit(clone, "f2.txt", "retry fix\n", "c2")
+        self.store.transition("r_retry", ["queued"], "ready")
+        out = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": head2})
+        self.assertEqual(out["applied"], [{"run_id": "r_retry", "sha": head2}])
+        self.assertEqual(self.row("r_retry")["start_args"]["autopilot"]["brought_back_shas"][str(repo)], head2)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo).stdout.strip(), head2)
+
+        # Case 2: manual -> answer and continue
+        repo2, clone2, _base2, head2a = self._bring_back_once_no_autocont(run_id="r_ans", branch=branch)
+        item = hitl.open_item(
+            self.sr,
+            gate="H6",
+            hitl_type="permission_admin",
+            title="manual question",
+            body="body",
+            choices=[run_outcome.ANSWER_AND_CONTINUE, "keep folder"],
+            origin=autopilot._item_origin("r_ans"),
+        )
+        sa = self.row("r_ans")["start_args"]
+        sa["autopilot"]["items"] = [item["id"]]
+        self.store.transition("r_ans", ["ready"], "manual", error_code="needs_decision", start_args=sa)
+        hitl.answer(self.sr, item["id"], run_outcome.ANSWER_AND_CONTINUE, by="owner", text="continue")
+        self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": "unused"})
+        self.assertIn(self.row("r_ans")["status"], ("queued", "running"))
+        self.assertEqual(self.row("r_ans")["start_args"]["autopilot"]["brought_back_shas"][str(repo2)], head2a)
+        self._clear_inbox("r_ans")
+        head2b = self._add_clone_commit(clone2, "f2.txt", "answered fix\n", "c2")
+        self.store.transition("r_ans", ["queued", "running"], "ready")
+        out2 = self.tick(self_apply=lambda _r, _b: {"ok": True, "sha": head2b})
+        self.assertEqual(out2["applied"], [{"run_id": "r_ans", "sha": head2b}])
+        self.assertEqual(self.row("r_ans")["start_args"]["autopilot"]["brought_back_shas"][str(repo2)], head2b)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo2).stdout.strip(), head2b)
+
+    def test_wi_9a1627ab_diverged_clone_and_partial_multi_repo_bring_back(self) -> None:
+        branch = "autopilot/WI-9a1627ab"
+        # Diverged clone (amended/rebased) must still fail with branch_exists.
+        repo, clone, base, head1 = self._bring_back_once_no_autocont(run_id="r_div", branch=branch)
+        git("reset", "--hard", base, cwd=clone)
+        self._add_clone_commit(clone, "alt.txt", "diverged\n", "diverged")
+        row = self.row("r_div")
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+        self.assertEqual(ap["brought_back_shas"][str(repo)], head1)
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=repo).stdout.strip(), head1)
+
+        # Multi-repo partial bring-back: repo1 succeeds and is recorded even when repo2 returns branch_exists.
+        r1 = self.make_repo("mr-a")
+        r2 = self.make_repo("mr-b")
+        c1 = self.sr / "autopilot" / "worktrees" / "mr-c1"
+        c2 = self.sr / "autopilot" / "worktrees" / "mr-c2"
+        for r, c in ((r1, c1), (r2, c2)):
+            git("clone", "-q", "--local", "--no-hardlinks", str(r), str(c))
+            git("checkout", "-q", "-b", branch, cwd=c)
+            git("remote", "remove", "origin", cwd=c)
+        b1 = git("rev-parse", "HEAD", cwd=c1).stdout.strip()
+        b2 = git("rev-parse", "HEAD", cwd=c2).stdout.strip()
+        h1 = self._add_clone_commit(c1, "m1.txt", "one\n", "m1")
+        self._add_clone_commit(c2, "m2.txt", "two\n", "m2")
+        # Create conflicting branch in r2.
+        git("checkout", "-q", "-b", branch, cwd=r2)
+        self._add_clone_commit(r2, "conflict.txt", "other\n", "other")
+        git("checkout", "-q", "main", cwd=r2)
+        sa = {"autopilot": {
+            "item": {"id": "wi-mr", "alias": "WI-MR"},
+            "repo": str(r1),
+            "base": b1,
+            "repos": [
+                {"name": "mr-a", "repo": str(r1), "clone": str(c1), "base": b1, "branch": branch},
+                {"name": "mr-b", "repo": str(r2), "clone": str(c2), "base": b2, "branch": branch},
+            ],
+        }}
+        self.store.create_run(
+            "r_mr", kind="background", status="ready", work_item_ref="wi-mr",
+            worktree=str(c1), branch=branch, session_id="s-mr", start_args=sa,
+        )
+        ap_mr = self.row("r_mr")["start_args"]["autopilot"]
+        self.assertEqual(autopilot._branch_ready(self.row("r_mr"), ap_mr), "branch_exists")
+        self.assertEqual(autopilot._bring_back(self.row("r_mr"), ap_mr), "branch_exists")
+        self.assertEqual(ap_mr["brought_back_shas"], {str(r1): h1})
+        self.assertEqual(git("rev-parse", f"refs/heads/{branch}", cwd=r1).stdout.strip(), h1)
+
 
 if __name__ == "__main__":
     unittest.main()
