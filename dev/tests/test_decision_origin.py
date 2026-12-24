@@ -234,6 +234,13 @@ class DecisionOriginCLITests(unittest.TestCase):
         self.assertTrue(any("folded 1 ai_recommended decision(s)" in w for w in env["warnings"]))
         self.assertNotIn(r_ai["alias"], [r["alias"] for r in kept])
 
+        # Paging --limit 2 followed by --offset 2 (without --limit) must use the exact same order.
+        full_aliases = [r["alias"] for r in self.data("q", "--kind", "decision", "--brief")["data"]]
+        page2_aliases = [r["alias"] for r in self.data("q", "--kind", "decision", "--offset", "2", "--brief")["data"]]
+        self.assertEqual([r["alias"] for r in kept] + page2_aliases, full_aliases)
+        self.assertEqual(len(set(full_aliases)), 4)
+        self.assertEqual(page2_aliases[-1], r_ai["alias"])
+
     def test_decisions_record_cli_origin_flag_and_backwards_compatibility(self):
         """[WI-e48ed3e6] Record decisions with --origin and isolate default decided_by."""
         self._write_ledger("cap-1", "No, use SQLite directly instead of Postgres.")
@@ -405,18 +412,121 @@ class DecisionOriginWorkflowTests(unittest.TestCase):
         self.assertTrue(without_checks[2]["foldable"])
         self.assertFalse(without_checks[0]["foldable"])
 
-    def test_review_desk_sibling_accepts_origin_flag(self):
-        """[WI-e48ed3e6] review-desk sibling record_decision.py exposes --origin."""
+    def test_feedback_reconcile_orders_decisions_without_scopes_by_origin(self):
+        """[WI-e48ed3e6] feedback.reconcile sorts decisions_without_scopes by origin weight and foldable flag."""
+        from types import SimpleNamespace  # noqa: PLC0415
+
+        records = [
+            {
+                "id": "dec-ai",
+                "alias": "D-1",
+                "data": {
+                    "title": "AI default",
+                    "status": "decided",
+                    "scope": "project",
+                    "decision_origin": "ai_recommended",
+                },
+            },
+            {
+                "id": "dec-override",
+                "alias": "D-9",
+                "data": {
+                    "title": "User override",
+                    "status": "decided",
+                    "scope": "project",
+                    "decision_origin": "user_override",
+                },
+            },
+            {
+                "id": "dec-authored",
+                "alias": "D-5",
+                "data": {
+                    "title": "User authored",
+                    "status": "decided",
+                    "scope": "project",
+                    "decision_origin": "user_authored",
+                },
+            },
+        ]
+
+        class FakeReconcileDB:
+            def q(self, kind=None, **_kwargs):
+                if kind == "decision":
+                    return records
+                return []
+
+            def get_many(self, ids):
+                return []
+
+        stages = {
+            name: {"mode": "off", "provider": "loome"}
+            for name in feedback_mod.pipeline_mod.STAGES
+        }
+        stages["decisions"] = {"mode": "suggest", "provider": "loome"}
+        pipe = {
+            "preset": {"id": "minimal@1"},
+            "stages": stages,
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+            "sessions": {"effective": False},
+            "warnings": [],
+        }
         with tempfile.TemporaryDirectory() as tmp:
-            proc = subprocess.run(
-                [sys.executable, "-B", str(REVIEW_DESK_RECORD), "--help"],
-                capture_output=True, text=True, env=_isolated_env(Path(tmp)),
+            state = Path(tmp) / "state"
+            state.mkdir()
+            conf = SimpleNamespace(root=Path(tmp), state_root=state, project="demo", delivery={})
+            with mock.patch.object(feedback_mod.pipeline_mod, "status", return_value=pipe):
+                res = feedback_mod.reconcile(conf, FakeReconcileDB(), state)
+        actions = {a["action"]: a for a in res["next_actions"]}
+        self.assertIn("add_decision_scopes", actions)
+        items = actions["add_decision_scopes"]["items"]
+        self.assertEqual([d["alias"] for d in items], ["D-9", "D-5", "D-1"])
+        self.assertEqual([d["origin_weight"] for d in items], [3, 2, 0])
+        self.assertEqual([d["foldable"] for d in items], [False, False, True])
+
+    def test_review_desk_sibling_accepts_origin_flag(self):
+        """[WI-e48ed3e6] review-desk sibling record_decision.py persists --origin and rejects invalid values."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db_path = root / "store.db"
+            env = _isolated_env(root)
+            env["LOOME_DATA_PY"] = str(DATA_CLI)
+            env["LOOME_DATA_DB"] = str(db_path)
+
+            init_proc = subprocess.run(
+                [sys.executable, "-B", str(DATA_CLI), "--db", str(db_path), "init"],
+                capture_output=True, text=True, env=env,
             )
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        self.assertIn("--origin", proc.stdout)
-        self.assertIn("user_override", proc.stdout)
-        self.assertIn("user_authored", proc.stdout)
-        self.assertIn("ai_recommended", proc.stdout)
+            self.assertEqual(init_proc.returncode, 0, init_proc.stderr)
+
+            ok_proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(REVIEW_DESK_RECORD),
+                    "--spec", "KC-01", "--title", "Use local cache",
+                    "--status", "decided", "--decided-by", "human:test-user",
+                    "--project", "demo", "--origin", "user_override",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(ok_proc.returncode, 0, f"{ok_proc.stdout}\n{ok_proc.stderr}")
+            rec_id = json.loads(ok_proc.stdout)["data"]["record"]["id"]
+
+            get_proc = subprocess.run(
+                [sys.executable, "-B", str(DATA_CLI), "--db", str(db_path), "get", rec_id],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(get_proc.returncode, 0, get_proc.stderr)
+            persisted = json.loads(get_proc.stdout)["data"]["data"]
+            self.assertEqual(persisted["decision_origin"], "user_override")
+
+            bad_proc = subprocess.run(
+                [
+                    sys.executable, "-B", str(REVIEW_DESK_RECORD),
+                    "--spec", "KC-01", "--title", "Bad origin",
+                    "--project", "demo", "--origin", "invalid_origin",
+                ],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertNotEqual(bad_proc.returncode, 0)
 
 
 if __name__ == "__main__":

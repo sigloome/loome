@@ -194,11 +194,14 @@ def query_records(db, args, warnings: list[str]):
                     branch=args.branch, visibility=args.visibility, parent=args.parent)
     total = len(out)
     folded_ai: list[dict] = []
-    if args.kind == "decision" and args.limit:
-        ranked = ops.rank_decisions_by_origin(out)
-        selected = ops.select_decisions_for_context(ranked[args.offset:], limit=args.limit)
-        out = selected["kept"]
-        folded_ai = selected["folded"]
+    if args.kind == "decision":
+        out = ops.rank_decisions_by_origin(out)
+        if args.limit:
+            selected = ops.select_decisions_for_context(out[args.offset:], limit=args.limit)
+            out = selected["kept"]
+            folded_ai = selected["folded"]
+        else:
+            out = out[args.offset:]
     else:
         out = out[args.offset:]
         if args.limit:
