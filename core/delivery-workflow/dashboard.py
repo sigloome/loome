@@ -524,6 +524,30 @@ def from_snapshot(
     ]
     upgrades = _read_evolve(sr, warn_list)
     archive = list(linked.get("archive") or [])
+    external_waits_all = [w for w in (linked.get("external_waits") or []) if isinstance(w, dict)]
+    waiting_external = [
+        {
+            "wait_id": w.get("wait_id"),
+            "owner_kind": w.get("owner_kind"),
+            "owner_id": w.get("owner_id"),
+            "run_id": w.get("run_id"),
+            "work_item_ref": w.get("work_item_ref"),
+            "group_id": w.get("group_id"),
+            "fan_in_mode": w.get("fan_in_mode"),
+            "status": w.get("status"),
+            "channel": w.get("channel"),
+            "target_ref": w.get("target_ref"),
+            "correlation_token": w.get("correlation_token"),
+            "nudge_at": w.get("nudge_at"),
+            "nudge_sent_at": w.get("nudge_sent_at"),
+            "deadline_at": w.get("deadline_at"),
+            "deadline_action": w.get("deadline_action"),
+            "created_at": w.get("created_at"),
+            "updated_at": w.get("updated_at"),
+        }
+        for w in external_waits_all
+        if w.get("status") == "pending"
+    ]
     callbacks_pending = linked.get("callbacks_pending") or {"drafts": [], "relay": []}
     if not isinstance(callbacks_pending, dict):
         callbacks_pending = {"drafts": [], "relay": []}
@@ -591,6 +615,7 @@ def from_snapshot(
                 "pending_upgrades": pending_upgrades,
                 "archive": len(archive),
                 "pending_callbacks": len(cb_drafts) + len(cb_relay),
+                "waiting_external": len(waiting_external),
             },
         },
         "needs_me": needs_me,
@@ -599,6 +624,7 @@ def from_snapshot(
         "ops_recovery": ops_recovery,
         "issues": issues,
         "ready_branches": ready_branches,
+        "waiting_external": waiting_external,
         "worktrees": list(worktrees),
         "branch_sync": linked.get("branch_sync"),
         "upgrades": upgrades,

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # v2 (autopilot design, section 5): chat columns nullable for scheduled runs; kind, work item
 # link, worktree, process identity, wait and resume fields, plus host, pool and task type.
@@ -77,10 +77,74 @@ CREATE TABLE IF NOT EXISTS mutation_requests (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS external_waits (
+    wait_id TEXT PRIMARY KEY,
+    owner_kind TEXT NOT NULL CHECK(owner_kind IN ('run', 'work_item', 'session')),
+    owner_id TEXT NOT NULL,
+    run_id TEXT,
+    work_item_ref TEXT,
+    group_id TEXT,
+    fan_in_mode TEXT NOT NULL DEFAULT 'all' CHECK(fan_in_mode IN ('any', 'all')),
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'resolved', 'expired', 'cancelled', 'escalated')),
+    channel TEXT NOT NULL,
+    target_ref TEXT NOT NULL DEFAULT '',
+    correlation_token TEXT,
+    match_spec_json TEXT NOT NULL DEFAULT '{{}}',
+    trust_zone TEXT NOT NULL DEFAULT 'internal',
+    cursor TEXT,
+    nudge_at TEXT,
+    nudge_sent_at TEXT,
+    deadline_at TEXT,
+    deadline_action TEXT NOT NULL DEFAULT 'hitl' CHECK(deadline_action IN ('hitl', 'cancel', 'expire')),
+    escalated_hitl_id TEXT,
+    resolved_event_id TEXT,
+    resolved_summary TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    metadata_json TEXT NOT NULL DEFAULT '{{}}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS external_events (
+    event_id TEXT PRIMARY KEY,
+    idempotency_key TEXT UNIQUE,
+    channel TEXT NOT NULL,
+    source_ref TEXT NOT NULL DEFAULT '',
+    actor TEXT,
+    trust TEXT NOT NULL DEFAULT 'external',
+    event_type TEXT NOT NULL DEFAULT 'message',
+    correlation_token TEXT,
+    payload_sanitized TEXT NOT NULL DEFAULT '',
+    payload_sha256 TEXT NOT NULL DEFAULT '',
+    match_stage TEXT,
+    match_verdict TEXT,
+    match_reason TEXT,
+    matched_wait_id TEXT,
+    received_at TEXT NOT NULL,
+    processed_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_external_waits_status_channel ON external_waits(status, channel);
+CREATE INDEX IF NOT EXISTS idx_external_waits_owner ON external_waits(owner_kind, owner_id, status);
+CREATE INDEX IF NOT EXISTS idx_external_waits_group ON external_waits(group_id, status);
+CREATE INDEX IF NOT EXISTS idx_external_waits_token ON external_waits(correlation_token);
+CREATE INDEX IF NOT EXISTS idx_external_events_matched_wait ON external_events(matched_wait_id);
+CREATE INDEX IF NOT EXISTS idx_external_events_channel_received ON external_events(channel, received_at);
 """
 
 # Waits that end by the clock: only `claim_resume` takes them (a person's answer ends the other kind).
 TIMED_WAITS = ("quota", "environment")
+EXTERNAL_WAIT_REASON = "external"
+EXTERNAL_WAIT_STATUSES = ("pending", "resolved", "expired", "cancelled", "escalated")
+EXTERNAL_WAIT_OWNER_KINDS = ("run", "work_item", "session")
+EXTERNAL_WAIT_FAN_IN_MODES = ("any", "all")
+EXTERNAL_WAIT_DEADLINE_ACTIONS = ("hitl", "cancel", "expire")
+_EXTERNAL_WAIT_MUTABLE = frozenset({
+    "cursor", "nudge_at", "nudge_sent_at", "deadline_at", "deadline_action",
+    "escalated_hitl_id", "resolved_event_id", "resolved_summary", "metadata_json", "resolved_at",
+})
 _TIMED_SQL = "(" + ", ".join(f"'{w}'" for w in TIMED_WAITS) + ")"
 SETTLED_CLEAN_STATUSES = frozenset({"ready", "done"})
 BLOCKED_DEP_STATUSES = frozenset({"failed", "manual"})
@@ -97,7 +161,7 @@ _NONCE_SQL = "json_extract(start_args, '$.autopilot.nonce')"
 
 
 def migrate(conn: sqlite3.Connection) -> None:
-    """Bring the database to SCHEMA_VERSION (v1 -> v2 rebuilds `runs`, keeping every row).
+    """Bring the database to SCHEMA_VERSION (v1 -> v2 rebuilds `runs`, v2 -> v3 adds external wait tables).
 
     Runs in one immediate transaction, so concurrent openers serialize and the second one
     finds the version already current (idempotent). Foreign keys stay off during the rebuild.
@@ -106,7 +170,7 @@ def migrate(conn: sqlite3.Connection) -> None:
     conn.execute("BEGIN IMMEDIATE")
     try:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
-        if version < SCHEMA_VERSION:
+        if version < 2:
             old = [r[1] for r in conn.execute("PRAGMA table_info(runs)")]
             if old:
                 conn.execute(f"CREATE TABLE runs_v2 ({RUNS_COLUMNS})")
@@ -115,10 +179,11 @@ def migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(f"INSERT INTO runs_v2 ({keep}) SELECT {keep} FROM runs")
                 conn.execute("DROP TABLE runs")
                 conn.execute("ALTER TABLE runs_v2 RENAME TO runs")
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         for statement in SCHEMA.split(";"):
             if statement.strip():
                 conn.execute(statement)
+        if version < SCHEMA_VERSION:
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("COMMIT")
     except Exception:
         conn.execute("ROLLBACK")
@@ -1021,3 +1086,356 @@ class RunStore:
                 return None
             raise
         return _decode_request(row) if row is not None else None
+
+    # -- external waits and inbound events (v3 schema, atomic CAS) ----------------------
+
+    @staticmethod
+    def _decode_external_wait(row: sqlite3.Row) -> dict[str, Any]:
+        data = dict(row)
+        for key, target in (("match_spec_json", "match_spec"), ("metadata_json", "metadata")):
+            raw = data.pop(key, None)
+            if isinstance(raw, str) and raw.strip():
+                try:
+                    parsed = json.loads(raw)
+                    data[target] = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    data[target] = {}
+            else:
+                data[target] = {}
+        return data
+
+    def create_external_wait(
+        self,
+        wait_id: str,
+        *,
+        owner_kind: str,
+        owner_id: str,
+        channel: str,
+        target_ref: str = "",
+        run_id: str | None = None,
+        work_item_ref: str | None = None,
+        group_id: str | None = None,
+        fan_in_mode: str = "all",
+        correlation_token: str | None = None,
+        match_spec: dict[str, Any] | None = None,
+        trust_zone: str = "internal",
+        cursor: str | None = None,
+        nudge_at: str | None = None,
+        deadline_at: str | None = None,
+        deadline_action: str = "hitl",
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert a new pending external wait row."""
+        if owner_kind not in EXTERNAL_WAIT_OWNER_KINDS:
+            raise ValueError(f"owner_kind must be one of {EXTERNAL_WAIT_OWNER_KINDS}, got {owner_kind!r}")
+        if fan_in_mode not in EXTERNAL_WAIT_FAN_IN_MODES:
+            raise ValueError(f"fan_in_mode must be one of {EXTERNAL_WAIT_FAN_IN_MODES}, got {fan_in_mode!r}")
+        if deadline_action not in EXTERNAL_WAIT_DEADLINE_ACTIONS:
+            raise ValueError(f"deadline_action must be one of {EXTERNAL_WAIT_DEADLINE_ACTIONS}, got {deadline_action!r}")
+        if not owner_id or not str(owner_id).strip():
+            raise ValueError("owner_id must be a non-empty string")
+        if not channel or not str(channel).strip():
+            raise ValueError("channel must be a non-empty string")
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO external_waits (
+                    wait_id, owner_kind, owner_id, run_id, work_item_ref, group_id, fan_in_mode,
+                    status, channel, target_ref, correlation_token, match_spec_json, trust_zone,
+                    cursor, nudge_at, deadline_at, deadline_action, metadata_json,
+                    version, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                """,
+                (
+                    wait_id,
+                    owner_kind,
+                    str(owner_id).strip(),
+                    run_id,
+                    work_item_ref,
+                    group_id,
+                    fan_in_mode,
+                    str(channel).strip().lower(),
+                    str(target_ref or "").strip(),
+                    correlation_token,
+                    json.dumps(match_spec or {}, ensure_ascii=False),
+                    str(trust_zone or "internal").strip(),
+                    cursor,
+                    nudge_at,
+                    deadline_at,
+                    deadline_action,
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute("SELECT * FROM external_waits WHERE wait_id = ?", (wait_id,)).fetchone()
+        return self._decode_external_wait(row)
+
+    def get_external_wait(self, wait_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            try:
+                row = conn.execute("SELECT * FROM external_waits WHERE wait_id = ?", (wait_id,)).fetchone()
+            except sqlite3.OperationalError:
+                if self.read_only:
+                    return None
+                raise
+        return self._decode_external_wait(row) if row is not None else None
+
+    def list_external_waits(
+        self,
+        *,
+        status: str | None = None,
+        channel: str | None = None,
+        owner_kind: str | None = None,
+        owner_id: str | None = None,
+        run_id: str | None = None,
+        group_id: str | None = None,
+        correlation_token: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM external_waits"
+        where: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            where.append("status = ?")
+            params.append(status)
+        if channel is not None:
+            where.append("channel = ?")
+            params.append(str(channel).strip().lower())
+        if owner_kind is not None:
+            where.append("owner_kind = ?")
+            params.append(owner_kind)
+        if owner_id is not None:
+            where.append("owner_id = ?")
+            params.append(owner_id)
+        if run_id is not None:
+            where.append("run_id = ?")
+            params.append(run_id)
+        if group_id is not None:
+            where.append("group_id = ?")
+            params.append(group_id)
+        if correlation_token is not None:
+            where.append("correlation_token = ?")
+            params.append(correlation_token)
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        query += " ORDER BY created_at ASC, wait_id ASC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            try:
+                rows = conn.execute(query, params).fetchall()
+            except sqlite3.OperationalError:
+                if self.read_only:
+                    return []
+                raise
+        return [self._decode_external_wait(r) for r in rows]
+
+    def transition_external_wait(
+        self,
+        wait_id: str,
+        expected_statuses: list[str] | tuple[str, ...] | str,
+        to_status: str,
+        *,
+        expected_version: int | None = None,
+        **fields: Any,
+    ) -> bool:
+        """Atomic CAS transition on `external_waits`, bumping `version` and `updated_at`."""
+        if to_status not in EXTERNAL_WAIT_STATUSES:
+            raise ValueError(f"invalid external wait status: {to_status!r}")
+        if isinstance(expected_statuses, str):
+            expected_statuses = [expected_statuses]
+        if not expected_statuses:
+            return False
+        if "metadata" in fields:
+            fields["metadata_json"] = json.dumps(fields.pop("metadata") or {}, ensure_ascii=False)
+        unknown = set(fields) - _EXTERNAL_WAIT_MUTABLE
+        if unknown:
+            raise ValueError(f"cannot set external wait fields: {sorted(unknown)}")
+        now = _now()
+        if to_status in ("resolved", "expired", "cancelled", "escalated") and "resolved_at" not in fields:
+            fields["resolved_at"] = now
+        cols = list(fields)
+        vals = [fields[c] for c in cols]
+        sets = ["status = ?", "version = version + 1", "updated_at = ?", *(f"{c} = ?" for c in cols)]
+        marks = ", ".join("?" for _ in expected_statuses)
+        where = f"wait_id = ? AND status IN ({marks})"
+        params: list[Any] = [to_status, now, *vals, wait_id, *expected_statuses]
+        if expected_version is not None:
+            where += " AND version = ?"
+            params.append(int(expected_version))
+        with self._connect() as conn:
+            cur = conn.execute(f"UPDATE external_waits SET {', '.join(sets)} WHERE {where}", params)
+            return cur.rowcount == 1
+
+    def update_external_wait_cursor(self, wait_id: str, cursor: str | None) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE external_waits SET cursor = ?, updated_at = ? WHERE wait_id = ?",
+                (cursor, _now(), wait_id),
+            )
+            return cur.rowcount == 1
+
+    def mark_external_wait_nudged(self, wait_id: str, nudge_sent_at: str | None = None) -> bool:
+        """Atomically mark `nudge_sent_at` once while still `pending`."""
+        ts = nudge_sent_at or _now()
+        with self._connect() as conn:
+            cur = conn.execute(
+                "UPDATE external_waits SET nudge_sent_at = ?, updated_at = ? "
+                "WHERE wait_id = ? AND status = 'pending' AND nudge_sent_at IS NULL",
+                (ts, ts, wait_id),
+            )
+            return cur.rowcount == 1
+
+    def count_external_waits(self, status: str | None = "pending") -> int:
+        with self._connect() as conn:
+            try:
+                if status is None:
+                    row = conn.execute("SELECT COUNT(*) FROM external_waits").fetchone()
+                else:
+                    row = conn.execute("SELECT COUNT(*) FROM external_waits WHERE status = ?", (status,)).fetchone()
+            except sqlite3.OperationalError:
+                if self.read_only:
+                    return 0
+                raise
+        return int(row[0])
+
+    def group_fan_in_state(self, group_id: str) -> dict[str, Any]:
+        """Evaluate fan-in completion state for a `group_id`."""
+        waits = self.list_external_waits(group_id=group_id, limit=500)
+        if not waits:
+            return {
+                "group_id": group_id,
+                "mode": "all",
+                "total": 0,
+                "pending": 0,
+                "resolved": 0,
+                "expired": 0,
+                "cancelled": 0,
+                "escalated": 0,
+                "satisfied": False,
+                "waits": [],
+            }
+        mode = "any" if any(w.get("fan_in_mode") == "any" for w in waits) else "all"
+        counts = {st: 0 for st in EXTERNAL_WAIT_STATUSES}
+        for w in waits:
+            st = w.get("status")
+            if st in counts:
+                counts[st] += 1
+        satisfied = (counts["resolved"] >= 1) if mode == "any" else (counts["resolved"] == len(waits))
+        return {
+            "group_id": group_id,
+            "mode": mode,
+            "total": len(waits),
+            **counts,
+            "satisfied": satisfied,
+            "waits": waits,
+        }
+
+    def record_external_event(
+        self,
+        event_id: str,
+        *,
+        channel: str,
+        source_ref: str = "",
+        actor: str | None = None,
+        event_type: str = "message",
+        correlation_token: str | None = None,
+        payload_sanitized: str = "",
+        payload_sha256: str = "",
+        idempotency_key: str | None = None,
+        match_stage: str | None = None,
+        match_verdict: str | None = None,
+        match_reason: str | None = None,
+        matched_wait_id: str | None = None,
+        received_at: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Insert an inbound external event idempotently. Always enforces `trust='external'`."""
+        ts = received_at or _now()
+        with self._connect() as conn:
+            if idempotency_key:
+                existing = conn.execute(
+                    "SELECT * FROM external_events WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing is not None:
+                    return dict(existing), False
+            conn.execute(
+                """
+                INSERT INTO external_events (
+                    event_id, idempotency_key, channel, source_ref, actor, trust, event_type,
+                    correlation_token, payload_sanitized, payload_sha256,
+                    match_stage, match_verdict, match_reason, matched_wait_id,
+                    received_at, processed_at
+                ) VALUES (?, ?, ?, ?, ?, 'external', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    idempotency_key,
+                    str(channel).strip().lower(),
+                    str(source_ref or "").strip(),
+                    actor,
+                    str(event_type or "message").strip().lower(),
+                    correlation_token,
+                    payload_sanitized,
+                    payload_sha256,
+                    match_stage,
+                    match_verdict,
+                    match_reason,
+                    matched_wait_id,
+                    ts,
+                    ts if match_verdict is not None else None,
+                ),
+            )
+            row = conn.execute("SELECT * FROM external_events WHERE event_id = ?", (event_id,)).fetchone()
+        return dict(row), True
+
+    def update_external_event_match(
+        self,
+        event_id: str,
+        *,
+        match_stage: str | None,
+        match_verdict: str | None,
+        match_reason: str | None = None,
+        matched_wait_id: str | None = None,
+    ) -> bool:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                UPDATE external_events
+                   SET match_stage = ?, match_verdict = ?, match_reason = ?,
+                       matched_wait_id = ?, processed_at = ?
+                 WHERE event_id = ?
+                """,
+                (match_stage, match_verdict, match_reason, matched_wait_id, _now(), event_id),
+            )
+            return cur.rowcount == 1
+
+    def list_external_events(
+        self,
+        *,
+        matched_wait_id: str | None = None,
+        channel: str | None = None,
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM external_events"
+        where: list[str] = []
+        params: list[Any] = []
+        if matched_wait_id is not None:
+            where.append("matched_wait_id = ?")
+            params.append(matched_wait_id)
+        if channel is not None:
+            where.append("channel = ?")
+            params.append(str(channel).strip().lower())
+        if where:
+            query += " WHERE " + " AND ".join(where)
+        query += " ORDER BY received_at DESC, event_id DESC LIMIT ?"
+        params.append(int(limit))
+        with self._connect() as conn:
+            try:
+                rows = conn.execute(query, params).fetchall()
+            except sqlite3.OperationalError:
+                if self.read_only:
+                    return []
+                raise
+        return [dict(r) for r in rows]

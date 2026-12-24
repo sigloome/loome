@@ -124,8 +124,17 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "quota": section("quota", lambda: _quota(sr, now), None),
         "archive": section("archive", lambda: callbacks_mod.list_archive(sr, limit=50), []),
         "callbacks_pending": section("callbacks_pending", lambda: _callbacks_pending(sr), {"drafts": [], "relay": []}),
+        "external_waits": section("external_waits", lambda: _external_waits(sr), []),
         "warnings": warnings,
     }
+
+
+def _external_waits(sr: Path) -> list[dict]:
+    path = default_db_path(sr)
+    if not path.is_file():
+        return []
+    store = RunStore(path, read_only=True)
+    return store.list_external_waits(limit=200)
 
 
 def _callbacks_pending(sr: Path) -> dict[str, list[dict]]:

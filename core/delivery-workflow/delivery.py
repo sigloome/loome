@@ -68,6 +68,8 @@ import stops as stops_mod  # noqa: E402
 import telemetry as telemetry_mod  # noqa: E402
 import telemetry_triage as telemetry_triage_mod  # noqa: E402
 import testing  # noqa: E402
+from core.workflow import external_wait as external_wait_mod  # noqa: E402
+from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 import workbench_server  # noqa: E402
 import worktree_bind as worktree_bind_mod  # noqa: E402
 import worktree_gc as worktree_gc_mod  # noqa: E402
@@ -599,6 +601,53 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--source", help="filter by source")
     s.add_argument("--work-item-id", help="filter by work_item id")
+
+    wp = sub.add_parser("wait", help="external wait nodes (register, list, show, ingest, resolve, cancel, timers, poll)")
+    wsub = wp.add_subparsers(dest="wcmd", required=True)
+    s = wsub.add_parser("register", help="register an ExternalWait and optionally suspend owning run")
+    s.add_argument("--owner-kind", required=True, choices=("run", "work_item", "session"))
+    s.add_argument("--owner-id", required=True)
+    s.add_argument("--channel", required=True)
+    s.add_argument("--target", default="")
+    s.add_argument("--run-id")
+    s.add_argument("--work-item")
+    s.add_argument("--group-id")
+    s.add_argument("--fan-in", dest="fan_in", choices=("any", "all"), default="all")
+    s.add_argument("--token")
+    s.add_argument("--match-spec", help="JSON object for structural matching and optional Stage B rubric")
+    s.add_argument("--trust-zone", default="internal")
+    s.add_argument("--nudge-after", type=int, help="seconds until owner-only reminder notice")
+    s.add_argument("--deadline-after", type=int, help="seconds until deadline action (default: hitl)")
+    s.add_argument("--deadline-action", choices=("hitl", "cancel", "expire"), default="hitl")
+    s.add_argument("--no-suspend", action="store_true", help="do not suspend owning run row")
+    s = wsub.add_parser("list", help="list external waits")
+    s.add_argument("--status", choices=("pending", "resolved", "expired", "cancelled", "escalated"))
+    s.add_argument("--channel")
+    s.add_argument("--owner-kind", choices=("run", "work_item", "session"))
+    s.add_argument("--owner-id")
+    s.add_argument("--group-id")
+    s.add_argument("--limit", type=int, default=100)
+    s = wsub.add_parser("show", help="show one external wait and its matched events")
+    s.add_argument("wait_id")
+    s = wsub.add_parser("cancel", help="cancel a pending external wait")
+    s.add_argument("wait_id")
+    s.add_argument("--reason", default="cancelled")
+    s = wsub.add_parser("resolve", help="manually resolve a pending external wait")
+    s.add_argument("wait_id")
+    s.add_argument("--summary", default="")
+    s.add_argument("--actor", default="owner")
+    s = wsub.add_parser("ingest", help="ingest an external inbound event (always trust=external, G1 redacted)")
+    s.add_argument("--channel", required=True)
+    s.add_argument("--source-ref", default="")
+    s.add_argument("--actor")
+    s.add_argument("--event-type", default="message")
+    s.add_argument("--payload", default="")
+    s.add_argument("--token")
+    s.add_argument("--wait-id")
+    s.add_argument("--idempotency-key")
+    s = wsub.add_parser("poll", help="poll discovered adapters/<ch>/wait/poller.py plugins")
+    s.add_argument("--channel")
+    wsub.add_parser("timers", help="check nudge_at and deadline_at timers on pending external waits")
 
     gp = sub.add_parser("gate", help="stage gates (docs/stages.md)")
     gsub = gp.add_subparsers(dest="gcmd", required=True)
@@ -2420,6 +2469,8 @@ def run(a):
         return leases.run(lease_dir(a), a.lcmd, a), warnings
     if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer", "sweep", "batch-recommend"):
         return run_hitl(a, warnings=warnings), warnings
+    if a.cmd == "wait":
+        return run_wait(a), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
         if sr is None:
@@ -4128,6 +4179,80 @@ def _run_hitl_batch_recommend(a, sr: Path, ctx: dict, *, warnings: list[str] | N
             extra=result,
         )
     return result
+
+
+def run_wait(a):
+    """`wait register|list|show|cancel|resolve|ingest|poll|timers`: ExternalWait management CLI."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise ValueError("no state root found (set LOOME_STATE_ROOT or install loome)")
+    store = RunStore(default_db_path(sr))
+    if a.wcmd == "register":
+        match_spec = None
+        if a.match_spec:
+            match_spec = json.loads(a.match_spec)
+            if not isinstance(match_spec, dict):
+                raise ValueError("--match-spec must be a JSON object")
+        return external_wait_mod.register_wait(
+            store,
+            owner_kind=a.owner_kind,
+            owner_id=a.owner_id,
+            channel=a.channel,
+            target_ref=a.target,
+            run_id=a.run_id,
+            work_item_ref=a.work_item,
+            group_id=a.group_id,
+            fan_in_mode=a.fan_in,
+            correlation_token=a.token,
+            match_spec=match_spec,
+            trust_zone=a.trust_zone,
+            nudge_after_sec=a.nudge_after,
+            deadline_after_sec=a.deadline_after,
+            deadline_action=a.deadline_action,
+            suspend_run=not a.no_suspend,
+            state_root=sr,
+        )
+    if a.wcmd == "list":
+        waits = store.list_external_waits(
+            status=a.status,
+            channel=a.channel,
+            owner_kind=a.owner_kind,
+            owner_id=a.owner_id,
+            group_id=a.group_id,
+            limit=a.limit,
+        )
+        return {"waits": waits, "count": len(waits)}
+    if a.wcmd == "show":
+        w = store.get_external_wait(a.wait_id)
+        if w is None:
+            raise ValueError(f"unknown external wait: {a.wait_id}")
+        events = store.list_external_events(matched_wait_id=a.wait_id, limit=50)
+        return {"wait": w, "events": events}
+    if a.wcmd == "cancel":
+        ok = external_wait_mod.cancel_wait(store, a.wait_id, reason=a.reason, state_root=sr)
+        return {"ok": ok, "wait_id": a.wait_id}
+    if a.wcmd == "resolve":
+        return external_wait_mod.resolve_wait_manual(
+            store, a.wait_id, summary=a.summary, actor=a.actor, state_root=sr
+        )
+    if a.wcmd == "ingest":
+        return external_wait_mod.ingest_event(
+            store,
+            channel=a.channel,
+            source_ref=a.source_ref,
+            actor=a.actor,
+            event_type=a.event_type,
+            payload=a.payload,
+            correlation_token=a.token,
+            idempotency_key=a.idempotency_key,
+            wait_id=a.wait_id,
+            state_root=sr,
+        )
+    if a.wcmd == "poll":
+        return external_wait_mod.poll_adapters(store, channel=a.channel, state_root=sr)
+    if a.wcmd == "timers":
+        return external_wait_mod.check_timers(store, state_root=sr)
+    raise ValueError(f"unknown wait subcommand: {a.wcmd!r}")
 
 
 def run_hitl(a, *, warnings: list[str] | None = None):

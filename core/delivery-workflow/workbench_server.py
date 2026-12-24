@@ -272,12 +272,14 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <button class="tab active" data-tab="needs">Needs Me (<span id="cnt-needs">0</span>)</button>
     <button class="tab" data-tab="issues">Work Items &amp; Agents (<span id="cnt-issues">0</span>)</button>
     <button class="tab" data-tab="ready">Ready &amp; Upgrades (<span id="cnt-ready">0</span>)</button>
+    <button class="tab" data-tab="external">等待外部 (<span id="cnt-external">0</span>)</button>
     <button class="tab" data-tab="archive">交付归档 (<span id="cnt-archive">0</span>)</button>
     <button class="tab" data-tab="telemetry">Telemetry (<span id="cnt-alerts">0</span>)</button>
   </div>
   <section id="view-needs"></section>
   <section id="view-issues" hidden></section>
   <section id="view-ready" hidden></section>
+  <section id="view-external" hidden></section>
   <section id="view-archive" hidden></section>
   <section id="view-telemetry" hidden></section>
   <details class="notices">
@@ -406,6 +408,7 @@ function renderFleet(d) {
   document.getElementById('cnt-needs').textContent = h4Groups.length + ungroupedItems.length;
   document.getElementById('cnt-issues').textContent = (d.issues || []).length;
   document.getElementById('cnt-ready').textContent = (d.ready_branches || []).length + (d.upgrades || []).length;
+  document.getElementById('cnt-external').textContent = (d.waiting_external || []).length;
   const pendingArch = ((d.callbacks_pending || {}).drafts || []).length + ((d.callbacks_pending || {}).relay || []).length;
   document.getElementById('cnt-archive').textContent = (d.archive || []).length + pendingArch;
   document.getElementById('cnt-notices').textContent = (d.notices || []).length;
@@ -725,6 +728,21 @@ function renderReady(d) {
   }).join('');
   el.innerHTML = (ready || '') + (ups || '') || '<div class="card muted">No ready branches or upgrades.</div>';
 }
+function renderExternal(d) {
+  const el = document.getElementById('view-external');
+  if (!el) return;
+  const items = d.waiting_external || [];
+  if (!items.length) { el.innerHTML = '<div class="card muted">No items waiting on external replies.</div>'; return; }
+  el.innerHTML = items.map(w => {
+    const owner = `${w.owner_kind || '-'}:${w.owner_id || '-'}`;
+    const group = w.group_id ? ` · group ${esc(w.group_id)} (${esc(w.fan_in_mode || 'all')})` : '';
+    const deadline = w.deadline_at ? ` · deadline: ${esc(w.deadline_at)} (${esc(w.deadline_action || 'hitl')})` : '';
+    const nudge = w.nudge_at ? ` · nudge: ${esc(w.nudge_at)}${w.nudge_sent_at ? ' (sent)' : ''}` : '';
+    return `<div class="card"><div class="row between"><div class="card-title">${esc(w.wait_id)} · ${esc(w.channel)}:${esc(w.target_ref || '-')}</div>` +
+      `<span class="badge warn">${esc(w.status || 'pending')}</span></div>` +
+      `<div class="muted">Owner: ${esc(owner)}${group} · token: <code>${esc(w.correlation_token || '-')}</code>${nudge}${deadline}</div></div>`;
+  }).join('');
+}
 function renderArchive(d) {
   const el = document.getElementById('view-archive');
   const pending = d.callbacks_pending || {};
@@ -909,7 +927,7 @@ function renderTelemetry(m) {
 function render() {
   if (!state.data) return;
   renderFleet(state.data); renderNeeds(state.data); renderIssues(state.data);
-  renderReady(state.data); renderArchive(state.data); renderNotices(state.data);
+  renderReady(state.data); renderExternal(state.data); renderArchive(state.data); renderNotices(state.data);
 }
 document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', () => {
   state.tab = btn.dataset.tab;
@@ -1426,6 +1444,22 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
         if parsed.path == "/api/dashboard":
             self._send_json(HTTPStatus.OK, self.server.build_dashboard())
             return
+        if parsed.path == "/api/external-waits":
+            try:
+                from core.workflow.run_store import RunStore, default_db_path
+                db_path = default_db_path(self.server.state_root)
+                if not db_path.is_file():
+                    self._send_json(HTTPStatus.OK, {"waits": [], "count": 0})
+                    return
+                qs = parse_qs(parsed.query)
+                status = (qs.get("status") or [None])[0]
+                channel = (qs.get("channel") or [None])[0]
+                store = RunStore(db_path, read_only=True)
+                waits = store.list_external_waits(status=status, channel=channel, limit=200)
+                self._send_json(HTTPStatus.OK, {"waits": waits, "count": len(waits)})
+            except Exception as exc:  # noqa: BLE001
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            return
         if parsed.path == "/api/metrics":
             qs = parse_qs(parsed.query)
             try:
@@ -1451,6 +1485,9 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler convention
         parsed = urlparse(self.path)
         if not self._check_auth(parsed):
+            return
+        if parsed.path == "/api/callbacks/external":
+            self._handle_external_callback()
             return
         if parsed.path != "/api/actions":
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -1486,6 +1523,54 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
             return
         self._send_json(HTTPStatus.OK, {"ok": True, "result": result})
+
+    def _handle_external_callback(self) -> None:
+        """Loopback/authenticated Push endpoint for ExternalWait inbound events (`trust=external`)."""
+        client_ip = (self.client_address[0] if self.client_address else "")
+        if not self.server.token and client_ip not in LOOPBACK_HOSTS:
+            self._send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "loopback only without bearer token"})
+            return
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"ok": False, "error": "Content-Type must be application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid Content-Length"})
+            return
+        if length <= 0 or length > MAX_BODY_BYTES:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "invalid request body size"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"invalid JSON: {exc}"})
+            return
+        if not isinstance(body, dict) or not str(body.get("channel") or "").strip():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "missing required field: channel"})
+            return
+        try:
+            from core.workflow import external_wait as external_wait_mod
+            from core.workflow.run_store import RunStore, default_db_path
+            store = RunStore(default_db_path(self.server.state_root))
+            res = external_wait_mod.ingest_event(
+                store,
+                channel=str(body["channel"]),
+                source_ref=str(body.get("source_ref") or ""),
+                actor=str(body["actor"]) if body.get("actor") is not None else None,
+                event_type=str(body.get("event_type") or "webhook"),
+                payload=body.get("payload") if "payload" in body else "",
+                correlation_token=str(body["correlation_token"]) if body.get("correlation_token") else None,
+                idempotency_key=str(body["idempotency_key"]) if body.get("idempotency_key") else None,
+                wait_id=str(body["wait_id"]) if body.get("wait_id") else None,
+                received_at=str(body["received_at"]) if body.get("received_at") else None,
+                state_root=self.server.state_root,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, **res})
 
     def _serve_sse(self) -> None:
         self.send_response(HTTPStatus.OK)

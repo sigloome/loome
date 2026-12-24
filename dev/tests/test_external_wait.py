@@ -1,0 +1,425 @@
+"""Tests for ExternalWait (WI-91d0a7c1): runs.db v3, CAS, two-stage matching, timers,
+autopilot resume/drift, CLI, loopback callback endpoint, dashboard view, and adapters."""
+
+from __future__ import annotations
+
+import datetime as dt
+import http.client
+import importlib.util
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+LOOME_ROOT = Path(__file__).resolve().parents[2]
+WF_DIR = LOOME_ROOT / "core" / "delivery-workflow"
+for p in (str(LOOME_ROOT), str(WF_DIR)):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import autopilot  # noqa: E402
+import dashboard  # noqa: E402
+import landscape  # noqa: E402
+import workbench_server  # noqa: E402
+from core.handoff import hitl  # noqa: E402
+from core.workflow import external_wait, run_store  # noqa: E402
+from core.workflow.run_store import EXTERNAL_WAIT_REASON, SCHEMA_VERSION, RunStore, default_db_path  # noqa: E402
+
+
+def _load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestRunStoreV3AndCAS(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sr = Path(self.tmp.name)
+        self.db_path = default_db_path(self.sr)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_v2_to_v3_migration_preserves_runs_and_is_idempotent(self):
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        conn.execute(f"CREATE TABLE runs ({run_store.RUNS_COLUMNS})")
+        conn.execute(
+            "INSERT INTO runs (run_id, status, created_at, updated_at, kind) "
+            "VALUES ('r-old', 'queued', '2026-12-01T00:00:00+00:00', '2026-12-01T00:00:00+00:00', 'background')"
+        )
+        conn.execute("PRAGMA user_version = 2")
+        conn.close()
+
+        store = RunStore(self.db_path)
+        self.assertEqual(store.get_run("r-old")["status"], "queued")
+        self.assertEqual(store.count_external_waits(), 0)
+
+        conn2 = sqlite3.connect(str(self.db_path))
+        self.assertEqual(conn2.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+        tables = {r[0] for r in conn2.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        conn2.close()
+        self.assertIn("external_waits", tables)
+        self.assertIn("external_events", tables)
+
+        # Re-open is idempotent.
+        store2 = RunStore(self.db_path)
+        self.assertEqual(store2.get_run("r-old")["run_id"], "r-old")
+
+    def test_owner_kinds_and_cas_double_resolve(self):
+        store = RunStore(self.db_path)
+        for kind, oid in (("run", "r-1"), ("work_item", "WI-123"), ("session", "sess-1")):
+            w = external_wait.register_wait(
+                store, owner_kind=kind, owner_id=oid, channel="gitlab", target_ref="org/repo#1", suspend_run=False
+            )
+            self.assertEqual(w["owner_kind"], kind)
+            self.assertEqual(w["status"], "pending")
+
+        w = store.list_external_waits(owner_kind="work_item", owner_id="WI-123")[0]
+        self.assertTrue(store.transition_external_wait(w["wait_id"], ["pending"], "resolved", expected_version=w["version"]))
+        # Stale version or already resolved must fail.
+        self.assertFalse(store.transition_external_wait(w["wait_id"], ["pending"], "resolved", expected_version=w["version"]))
+        self.assertFalse(store.transition_external_wait(w["wait_id"], ["pending"], "cancelled"))
+
+    def test_fan_in_any_and_all(self):
+        store = RunStore(self.db_path)
+        w1 = external_wait.register_wait(
+            store, owner_kind="work_item", owner_id="WI-any", channel="dingtalk",
+            group_id="grp-any", fan_in_mode="any", suspend_run=False,
+        )
+        external_wait.register_wait(
+            store, owner_kind="work_item", owner_id="WI-any", channel="gitlab",
+            group_id="grp-any", fan_in_mode="any", suspend_run=False,
+        )
+        self.assertFalse(store.group_fan_in_state("grp-any")["satisfied"])
+        store.transition_external_wait(w1["wait_id"], ["pending"], "resolved")
+        self.assertTrue(store.group_fan_in_state("grp-any")["satisfied"])
+
+        a1 = external_wait.register_wait(
+            store, owner_kind="work_item", owner_id="WI-all", channel="dingtalk",
+            group_id="grp-all", fan_in_mode="all", suspend_run=False,
+        )
+        a2 = external_wait.register_wait(
+            store, owner_kind="work_item", owner_id="WI-all", channel="tapd",
+            group_id="grp-all", fan_in_mode="all", suspend_run=False,
+        )
+        store.transition_external_wait(a1["wait_id"], ["pending"], "resolved")
+        self.assertFalse(store.group_fan_in_state("grp-all")["satisfied"])
+        store.transition_external_wait(a2["wait_id"], ["pending"], "resolved")
+        self.assertTrue(store.group_fan_in_state("grp-all")["satisfied"])
+
+
+class TestMatchingSecurityTimersAndLateReplies(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sr = Path(self.tmp.name)
+        self.store = RunStore(default_db_path(self.sr))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_stage_a_token_and_json_structural_match(self):
+        w = external_wait.register_wait(
+            self.store, owner_kind="work_item", owner_id="WI-1", channel="dingtalk",
+            target_ref="cid-1", correlation_token="EW-ABCD1234", suspend_run=False,
+        )
+        res = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-1", actor="alice",
+            payload="done EW-ABCD1234 sk-1234567890abcdefghijklmnop",
+            idempotency_key="k1", state_root=self.sr,
+        )
+        self.assertFalse(res["duplicate"])
+        self.assertEqual(res["resolved_waits"], [w["wait_id"]])
+        self.assertEqual(res["event"]["trust"], "external")
+        # G1 redaction must strip secret tokens from stored payload.
+        self.assertNotIn("sk-1234567890abcdefghijklmnop", res["event"]["payload_sanitized"])
+
+        # Duplicate idempotency_key is ignored.
+        dup = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-1", actor="alice",
+            payload="done EW-ABCD1234", idempotency_key="k1", state_root=self.sr,
+        )
+        self.assertTrue(dup["duplicate"])
+
+        # Structural json_equals match.
+        wj = external_wait.register_wait(
+            self.store, owner_kind="work_item", owner_id="WI-2", channel="webhook",
+            target_ref="ci/build", match_spec={"json_equals": {"status": "passed"}}, suspend_run=False,
+        )
+        res_bad = external_wait.ingest_event(
+            self.store, channel="webhook", source_ref="ci/build", payload={"status": "failed"},
+            idempotency_key="k-fail", state_root=self.sr,
+        )
+        self.assertEqual(res_bad["resolved_waits"], [])
+        res_ok = external_wait.ingest_event(
+            self.store, channel="webhook", source_ref="ci/build", payload={"status": "passed"},
+            idempotency_key="k-pass", state_root=self.sr,
+        )
+        self.assertEqual(res_ok["resolved_waits"], [wj["wait_id"]])
+
+    def test_stage_b_q_llm_verdicts_and_fail_safe(self):
+        w = external_wait.register_wait(
+            self.store, owner_kind="work_item", owner_id="WI-q", channel="dingtalk",
+            target_ref="cid-noisy", correlation_token="EW-NOISY123",
+            match_spec={"expected_summary": "tester confirms fix verified"}, suspend_run=False,
+        )
+        # ack_defer does not resolve.
+        r1 = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-noisy", actor="bob",
+            payload="I will look later", idempotency_key="q1", state_root=self.sr,
+            llm_judge=lambda prompt, ctx: {"verdict": "ack_defer", "reason": "deferred", "confidence": "high"},
+        )
+        self.assertEqual(r1["resolved_waits"], [])
+        self.assertEqual(r1["event"]["match_verdict"], "ack_defer")
+
+        # Malformed Q-LLM output fails safe to ambiguous.
+        r2 = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-noisy", actor="bob",
+            payload="unclear text", idempotency_key="q2", state_root=self.sr,
+            llm_judge=lambda prompt, ctx: "not valid json at all",
+        )
+        self.assertEqual(r2["resolved_waits"], [])
+        self.assertEqual(r2["event"]["match_verdict"], "ambiguous")
+
+        # resolved verdict transitions wait to resolved.
+        def judge_ok(prompt, ctx):
+            self.assertFalse(ctx["tools_allowed"])
+            self.assertEqual(ctx["trust"], "external")
+            self.assertIn("EXTERNAL_DATA", prompt)
+            return json.dumps({"verdict": "resolved", "reason": "confirmed", "confidence": "high"})
+
+        r3 = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-noisy", actor="bob",
+            payload="checked on dev, works fine", idempotency_key="q3", state_root=self.sr,
+            llm_judge=judge_ok,
+        )
+        self.assertEqual(r3["resolved_waits"], [w["wait_id"]])
+
+    def test_dual_timers_and_late_reply_notice(self):
+        t0 = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
+        w = external_wait.register_wait(
+            self.store, owner_kind="work_item", owner_id="WI-t", channel="dingtalk",
+            target_ref="cid-t", correlation_token="EW-TIME1234",
+            nudge_after_sec=60, deadline_after_sec=120, state_root=self.sr, now=t0,
+        )
+        # Before nudge_at: nothing fires.
+        r0 = external_wait.check_timers(self.store, state_root=self.sr, now=t0 + dt.timedelta(seconds=30))
+        self.assertEqual(r0["nudged"], [])
+        self.assertEqual(r0["escalated"], [])
+
+        # At nudge_at: owner notice emitted once.
+        r1 = external_wait.check_timers(self.store, state_root=self.sr, now=t0 + dt.timedelta(seconds=65))
+        self.assertEqual(len(r1["nudged"]), 1)
+        r1b = external_wait.check_timers(self.store, state_root=self.sr, now=t0 + dt.timedelta(seconds=70))
+        self.assertEqual(r1b["nudged"], [])
+
+        # At deadline_at: escalates to Owner HITL.
+        r2 = external_wait.check_timers(self.store, state_root=self.sr, now=t0 + dt.timedelta(seconds=130))
+        self.assertEqual(len(r2["escalated"]), 1)
+        self.assertEqual(self.store.get_external_wait(w["wait_id"])["status"], "escalated")
+        hitl_items = hitl.list_items(self.sr, status=None)
+        self.assertTrue(any((i.get("origin") or {}).get("purpose") == "external_wait_deadline" for i in hitl_items))
+
+        # Late reply emits owner notice without resurrecting wait.
+        late = external_wait.ingest_event(
+            self.store, channel="dingtalk", source_ref="cid-t", actor="carol",
+            payload="late reply EW-TIME1234", idempotency_key="late-1", state_root=self.sr, now=t0 + dt.timedelta(seconds=200),
+        )
+        self.assertEqual(len(late["late_waits"]), 1)
+        self.assertEqual(self.store.get_external_wait(w["wait_id"])["status"], "escalated")
+        hitl_items2 = hitl.list_items(self.sr, status=None)
+        self.assertTrue(any((i.get("origin") or {}).get("purpose") == "external_wait_late" for i in hitl_items2))
+
+
+class TestAutopilotResumeAndDrift(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sr = Path(self.tmp.name)
+        self.store = RunStore(default_db_path(self.sr))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_suspend_and_resume_with_external_data_and_drift_check(self):
+        self.store.create_run("r-ew", kind="background", status="running", branch="feat/ew")
+        w = external_wait.register_wait(
+            self.store, owner_kind="run", owner_id="r-ew", channel="gitlab",
+            target_ref="org/repo#9", correlation_token="EW-RUN99999",
+            suspend_run=True, state_root=self.sr,
+        )
+        self.assertTrue(w["run_suspended"])
+        row = self.store.get_run("r-ew")
+        self.assertEqual(row["status"], "waiting")
+        self.assertEqual(row["wait_reason"], EXTERNAL_WAIT_REASON)
+
+        # Resolve the external wait.
+        external_wait.ingest_event(
+            self.store, channel="gitlab", source_ref="org/repo#9", actor="reviewer",
+            payload="approved EW-RUN99999", idempotency_key="g-1", state_root=self.sr,
+        )
+
+        # Drift check holds resume when _head_code returns an error.
+        out_drift = {"answered": [], "held_messages": []}
+        with mock.patch.object(autopilot, "_head_code", return_value="head_drift"):
+            autopilot._answered_external_waits(self.sr, self.store, out_drift)
+        self.assertEqual(out_drift["answered"], [])
+        self.assertEqual(len(out_drift["held_messages"]), 1)
+        self.assertEqual(self.store.get_run("r-ew")["status"], "waiting")
+
+        # Clean HEAD resumes run to queued with trust=external framing.
+        out_ok = {"answered": [], "held_messages": []}
+        with mock.patch.object(autopilot, "_head_code", return_value=None):
+            autopilot._answered_external_waits(self.sr, self.store, out_ok)
+        self.assertEqual(len(out_ok["answered"]), 1)
+        resumed = self.store.get_run("r-ew")
+        self.assertEqual(resumed["status"], "queued")
+        self.assertIsNone(resumed["wait_reason"])
+        ap = (resumed.get("start_args") or {}).get("autopilot") or {}
+        self.assertIn(w["wait_id"], ap.get("answered_external_waits") or [])
+        prompt = Path(ap["resume"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("trust=external", prompt)
+        self.assertIn("untrusted external data", prompt)
+
+
+class TestCLIWorkbenchAndDashboard(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.sr = Path(self.tmp.name)
+        self.env = {**os.environ, "LOOME_STATE_ROOT": str(self.sr)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def _run_cli(self, *args: str) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(WF_DIR / "delivery.py"), *args],
+            capture_output=True, text=True, env=self.env, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr} stdout={proc.stdout}")
+        parsed = json.loads(proc.stdout)
+        return parsed["data"] if isinstance(parsed, dict) and "data" in parsed and "ok" in parsed else parsed
+
+    def test_cli_wait_lifecycle_and_dashboard_view(self):
+        reg = self._run_cli(
+            "wait", "register", "--owner-kind", "work_item", "--owner-id", "WI-cli",
+            "--channel", "local", "--target", "ci-job-1", "--token", "EW-CLI12345",
+        )
+        wid = reg["wait_id"]
+        listed = self._run_cli("wait", "list", "--status", "pending")
+        self.assertEqual(listed["count"], 1)
+
+        snap = landscape.snapshot(self.sr)
+        dash = dashboard.from_snapshot(snap, self.sr)
+        self.assertEqual(dash["fleet"]["counts"]["waiting_external"], 1)
+        self.assertEqual(dash["waiting_external"][0]["wait_id"], wid)
+
+        shown = self._run_cli("wait", "show", wid)
+        self.assertEqual(shown["wait"]["status"], "pending")
+
+        ing = self._run_cli(
+            "wait", "ingest", "--channel", "local", "--source-ref", "ci-job-1",
+            "--payload", "ok EW-CLI12345", "--idempotency-key", "cli-ev-1",
+        )
+        self.assertEqual(ing["resolved_waits"], [wid])
+
+    def test_workbench_loopback_callback_endpoint(self):
+        store = RunStore(default_db_path(self.sr))
+        w = external_wait.register_wait(
+            store, owner_kind="work_item", owner_id="WI-http", channel="webhook",
+            target_ref="build/1", correlation_token="EW-HTTP1234", suspend_run=False,
+        )
+        srv = workbench_server.create_server(state_root=self.sr, host="127.0.0.1", port=0)
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", "/api/external-waits?status=pending")
+            r_list = json.loads(conn.getresponse().read().decode("utf-8"))
+            self.assertEqual(r_list["count"], 1)
+
+            body = json.dumps({
+                "channel": "webhook",
+                "source_ref": "build/1",
+                "actor": "ci",
+                "payload": "done EW-HTTP1234",
+                "idempotency_key": "http-1",
+            })
+            conn.request("POST", "/api/callbacks/external", body=body, headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data["resolved_waits"], [w["wait_id"]])
+            conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class TestWaitAdapters(unittest.TestCase):
+    def test_discover_wait_adapters(self):
+        found = external_wait.discover_wait_adapters(LOOME_ROOT / "adapters")
+        self.assertIn("gitlab", found)
+        self.assertIn("dingtalk", found)
+        self.assertIn("tapd", found)
+
+    def test_gitlab_poller_incremental_and_approvals(self):
+        mod = _load_module("gl_wait", LOOME_ROOT / "adapters" / "gitlab" / "wait" / "poller.py")
+
+        def fake_api(ep):
+            if "notes" in ep:
+                return [
+                    {"id": 10, "system": False, "body": "old", "author": {"username": "a"}, "created_at": "2026-12-24T01:00:00Z"},
+                    {"id": 11, "system": True, "body": "system note"},
+                    {"id": 12, "system": False, "body": "LGTM EW-GL123456", "author": {"username": "b"}, "created_at": "2026-12-24T02:00:00Z"},
+                ]
+            return {"approved_by": [{"user": {"username": "reviewer1"}}]}
+
+        out = mod.poll({"target_ref": "grp/repo!42", "cursor": "note:10"}, api_get=fake_api)
+        self.assertEqual(out["cursor"], "note:12")
+        self.assertEqual(len(out["events"]), 2)
+        self.assertEqual(out["events"][0]["correlation_token"], "EW-GL123456")
+        self.assertEqual(out["events"][1]["event_type"], "approval")
+
+    def test_dingtalk_poller_incremental(self):
+        mod = _load_module("dt_wait", LOOME_ROOT / "adapters" / "dingtalk" / "wait" / "poller.py")
+
+        def fake_dws(args):
+            self.assertIn("+chat-messages", args)
+            return {"messages": [
+                {"message_id": "m1", "createTime": "2026-12-24T01:00:00Z", "senderId": "u1", "text": "old"},
+                {"message_id": "m2", "createTime": "2026-12-24T02:00:00Z", "senderId": "u2", "text": "done EW-DT123456"},
+            ]}
+
+        out = mod.poll({"target_ref": "cid-abc", "cursor": "2026-12-24T01:00:00Z"}, runner=fake_dws)
+        self.assertEqual(out["cursor"], "2026-12-24T02:00:00Z")
+        self.assertEqual(len(out["events"]), 1)
+        self.assertEqual(out["events"][0]["correlation_token"], "EW-DT123456")
+
+    def test_tapd_poller_incremental_and_graceful_unconfigured(self):
+        mod = _load_module("tp_wait", LOOME_ROOT / "adapters" / "tapd" / "wait" / "poller.py")
+        self.assertEqual(mod.poll({"target_ref": "tapd:bug:123:456"}, client=None)["events"], [])
+
+        class FakeClient:
+            def get_comments(self, entity_type, ws, eid, since=None):
+                return [{"id": "c2", "created": "2026-12-24T03:00:00Z", "author": "qa", "description": "verified EW-TP123456"}]
+
+            def get_entity(self, entity_type, ws, eid):
+                return {"status": "closed", "current_owner": "qa", "modified": "2026-12-24T03:05:00Z"}
+
+        out = mod.poll({"target_ref": "tapd:bug:123:456", "cursor": "2026-12-24T01:00:00Z"}, client=FakeClient())
+        self.assertEqual(len(out["events"]), 2)
+        self.assertEqual(out["events"][0]["correlation_token"], "EW-TP123456")
+        self.assertEqual(out["events"][1]["event_type"], "status_change")
+
+
+if __name__ == "__main__":
+    unittest.main()

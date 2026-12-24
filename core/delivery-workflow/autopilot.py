@@ -86,9 +86,9 @@ import worktree_bootstrap  # noqa: E402
 import worktree_gc  # noqa: E402
 from core.handoff import hitl, structured_hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
-from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduled_task, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
+from core.workflow import admission, autopilot_config, external_wait, failure_triage, liveness, plugins, scheduled_task, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
-from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
+from core.workflow.run_store import EXTERNAL_WAIT_REASON, TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
 BIG = 100000
 DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
@@ -3221,6 +3221,88 @@ def _pool_model_retries(
                  old_pool=old_pool, attempt=n + 1)
 
 
+def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
+    """Resume runs waiting on external callbacks once all required waits/fan-in groups are satisfied."""
+    for row in _target_rows(store, "waiting", run_ids):
+        if row.get("wait_reason") != EXTERNAL_WAIT_REASON:
+            continue
+        run_id = row["run_id"]
+        sa = _sa(row)
+        ap = _ap(sa)
+        seen = set(ap.get("answered_external_waits") or [])
+        waits = store.list_external_waits(owner_kind="run", owner_id=run_id, limit=200)
+        if not waits:
+            waits = store.list_external_waits(run_id=run_id, limit=200)
+        if not waits:
+            continue
+
+        # Evaluate fan-in per group_id (any/all) and require all ungrouped waits to settle as resolved.
+        groups_checked: set[str] = set()
+        ready_waits: list[dict] = []
+        all_ready = True
+        for w in waits:
+            gid = w.get("group_id")
+            if gid:
+                if gid in groups_checked:
+                    continue
+                groups_checked.add(gid)
+                state = store.group_fan_in_state(gid)
+                if not state["satisfied"]:
+                    all_ready = False
+                    break
+                ready_waits.extend(x for x in state["waits"] if x["status"] == "resolved" and x["wait_id"] not in seen)
+            else:
+                if w["status"] == "pending":
+                    all_ready = False
+                    break
+                if w["status"] == "resolved" and w["wait_id"] not in seen:
+                    ready_waits.append(w)
+
+        if not all_ready or not ready_waits:
+            continue
+
+        # Drift check before resuming (do not resume if worktree HEAD drifted off branch).
+        code = _head_code(row)
+        if code:
+            out.setdefault("held_messages", []).append({"run_id": run_id, "code": code, "reason": "external_wait_drift"})
+            continue
+
+        events_by_id: dict[str, dict] = {}
+        for w in ready_waits:
+            ev_id = w.get("resolved_event_id")
+            if ev_id:
+                for ev in store.list_external_events(matched_wait_id=w["wait_id"], limit=10):
+                    if ev.get("event_id") == ev_id:
+                        events_by_id[ev_id] = ev
+                        break
+
+        resume_body = external_wait.render_resume_data(ready_waits, events_by_id)
+        ap["answered_external_waits"] = [*seen, *(w["wait_id"] for w in ready_waits)]
+        ap["resume"] = {
+            "prompt_file": _prompt_file(sr, f"{run_id}-external", _resume_text(ap, resume_body)),
+            "reason": "external_wait",
+        }
+        ap.pop("processed", None)
+        if store.transition(run_id, ["waiting"], "queued", wait_reason=None, start_args=sa,
+                            exclude_custody=("abandoned", "releasing", "released")):
+            out["answered"].append({"run_id": run_id, "external_waits": [w["wait_id"] for w in ready_waits]})
+    return True
+
+
+def _external_wait_timers(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
+    """Process ExternalWait dual timers (`nudge_at` reminder + `deadline_at` Owner HITL)."""
+    res = external_wait.check_timers(store, state_root=sr, now=now)
+    if res["nudged"] or res["escalated"] or res["expired"]:
+        out["external_wait_timers"] = res
+
+
+def _external_wait_poll(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
+    """Poll discovered `adapters/*/wait/poller.py` plugins for pending external waits."""
+    res = external_wait.poll_adapters(store, state_root=sr, now=now)
+    if res["polled"] or res["errors"]:
+        out["external_wait_poll"] = res
+
+
 def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, out: dict) -> None:
     """Retry `manual` background/scheduled runs that failed with `transient_network` up to `resume.max_attempts`."""
     import quota_runs
@@ -6011,7 +6093,7 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
     """
     for status in ("waiting", "ready", "manual"):
         for row in _target_rows(store, status, run_ids):
-            if status == "waiting" and row.get("wait_reason") in (*TIMED_WAITS, "human"):
+            if status == "waiting" and row.get("wait_reason") in (*TIMED_WAITS, "human", EXTERNAL_WAIT_REASON):
                 continue
             sa = _sa(row)
             ap = _ap(sa)
@@ -15973,12 +16055,16 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     _phase(out, sr, "defaults", _apply_defaults, sr, ctx, now, out)
     _phase(out, sr, "expire_notices", _expire_notices, sr, cfg, now, out)
     if out["enabled"]:
+        _phase(out, sr, "external_wait_timers", _external_wait_timers, sr, store, now, out)
+        if not intake_only:
+            _phase(out, sr, "external_wait_poll", _external_wait_poll, sr, store, now, out)
         ok_answers = _phase(out, sr, "answers", _answered_waits, sr, store, out, keyed_ids)
+        ok_external = _phase(out, sr, "external_answers", _answered_external_waits, sr, store, out, keyed_ids)
         ok_questions = _phase(out, sr, "questions", _answered_questions, sr, store, items, out, keyed_ids)
         ok_rework = _phase(out, sr, "h4_rework", _answered_h4_rework, sr, store, cfg, out, now, resolve_repo, keyed_ids)
         ok_messages = _phase(out, sr, "messages", _messages, sr, store, out, keyed_ids)
         ok_interrupted = _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
-        if keyed_runs and ok_answers and ok_questions and ok_rework and ok_messages and ok_interrupted:
+        if keyed_runs and ok_answers and ok_external and ok_questions and ok_rework and ok_messages and ok_interrupted:
             _phase(out, sr, "consume_wake_runs", _consume_handled_wakes, sr, store, keyed_runs)
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         if not intake_only:
