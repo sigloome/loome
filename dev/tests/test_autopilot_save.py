@@ -196,7 +196,7 @@ class DecisionTests(SaveBase):
 
 class SaveContentTests(SaveBase):
     def test_ap_save_ac3_uncommitted_deleted_and_untracked_files_restore_byte_for_byte(self):
-        """[AP-SAVE.AC3] modified, deleted and untracked files, an executable, a symlink and a binary file."""
+        """[AP-SAVE.AC3] [WI-97cf49bd] modified, deleted and untracked files, an executable, a symlink and a binary file."""
         path = self.manual(commits=1)
         (path / "a.txt").write_bytes(b"changed\r\n\x00tail")
         os.remove(path / "f0.txt")

@@ -1263,7 +1263,7 @@ class FailOpenTests(Case):
             self.assertEqual(names & banned, set(), path.name)
 
     def test_ac8_run_on_fixtures_is_fast(self):
-        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] hook logic stays under 300 ms in-process and exits cleanly via subprocess."""
+        """[stop-control-phase1.AC8] [IT-59bb0e3a.AC8] [WI-97cf49bd] hook logic stays under 300 ms in-process and exits cleanly via subprocess."""
         for i in range(20):
             self.issue(f"IT-{i}", session=f"s{i}", desktop=f"local_{i}")
         stops_cli.ask(self.sr, "IT-1", gate="acceptance", title="Accept IT-1", choices=["accept", "rework"])
@@ -1271,7 +1271,7 @@ class FailOpenTests(Case):
             stops.append_record(self.sr, {"ts": stops.now_iso(), "class": "done", "session": "s1", "issue": "IT-1"})
         subprocess.run(["git", "init", "-q", str(self.work)], check=True, capture_output=True)
         in_process_best = {}
-        subprocess_best = {}
+        subprocess_elapsed = {}
         for mode, payload in (("stop", self.stop()), ("ask", self.wrap_up("Continue with the tests?"))):
             in_process_times = []
             for _ in range(3):
@@ -1281,13 +1281,13 @@ class FailOpenTests(Case):
             in_process_best[mode] = min(in_process_times)
             start = time.monotonic()
             proc = self.hook(mode, payload)
-            subprocess_best[mode] = time.monotonic() - start
+            subprocess_elapsed[mode] = time.monotonic() - start
             self.assertEqual(proc.returncode, 0)
         self.assertLess(in_process_best["stop"], 0.3, in_process_best)
         self.assertLess(in_process_best["ask"], 0.3, in_process_best)
         # Generous ceiling for loaded parallel test runs: subprocess timing includes Python startup.
-        self.assertLess(subprocess_best["stop"], 3.0, subprocess_best)
-        self.assertLess(subprocess_best["ask"], 3.0, subprocess_best)
+        self.assertLess(subprocess_elapsed["stop"], 3.0, subprocess_elapsed)
+        self.assertLess(subprocess_elapsed["ask"], 3.0, subprocess_elapsed)
 
 
 class ReportTests(Case):
