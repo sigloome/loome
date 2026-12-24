@@ -50,7 +50,9 @@ class ProseAuditorUnitTests(unittest.TestCase):
         self.sr = self.root / "state"
         self.sr.mkdir(parents=True)
         self._orig_env = dict(os.environ)
+        os.environ.pop(prose_auditor.AUDITOR_ACTIVE_ENV, None)
         os.environ["HOME"] = str(self.root / "home")
+        os.environ["CODEX_HOME"] = str(self.root / "codex_home")
         os.environ["LOOME_STATE_ROOT"] = str(self.sr)
         self.addCleanup(self._restore_env)
 
@@ -742,6 +744,221 @@ class ProseAuditorUnitTests(unittest.TestCase):
         )
         self.assertIsNone(third)
         self.assertEqual(len(spawned), 1)
+
+    def test_route_suggestions_propagates_client_add_failure_to_suggestion_error(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        failing_client = mock.Mock()
+        failing_client.add.side_effect = RuntimeError("store unreadable")
+
+        def _failing_router(sr, suggestions, **kwargs):
+            return prose_auditor.route_suggestions(
+                suggestions,
+                issue_ref=kwargs.get("issue_ref"),
+                audit_id=kwargs.get("audit_id"),
+                work_items_client=failing_client,
+            )
+
+        rec = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-sug-err",
+                "session": "s-sug-err",
+                "issue": "WI-12345678",
+                "subcause": "uncertain:unbound",
+                "reply_text": "All done. Optionally add a caching layer later.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "optional_suggestion",
+                "confidence": "high",
+                "suggestions": [{
+                    "title": "Add caching layer",
+                    "summary": "Optional perf boost.",
+                    "evidence_quote": "Optionally add a caching layer later.",
+                }],
+            }),
+            suggestion_router=_failing_router,
+        )
+        self.assertEqual(rec["suggestions_routed"], [])
+        self.assertIsNotNone(rec["suggestion_error"])
+        self.assertIn("RuntimeError", rec["suggestion_error"])
+        self.assertIn("store unreadable", rec["suggestion_error"])
+
+    def test_enforce_skips_stale_resolved_newer_turn_and_done_issue(self):
+        prose_auditor.save_auditor_config(
+            self.sr,
+            {"enabled": True, "modes": {"uncertain:unbound": "enforce"}},
+        )
+        finding_runner = lambda _p, _c: json.dumps({
+            "verdict": "remaining_work",
+            "confidence": "high",
+            "remaining_work": [{
+                "summary": "Finish pending edit",
+                "evidence_quote": "I still need to finish the pending edit.",
+            }],
+        })
+
+        # 1. Resolved checkpoint updated AFTER the audited turn must not be unlinked/reopened.
+        cp_res_ref = "WI-11111111"
+        t_old_ns = 1_000_000_000
+        stops.write_checkpoint(
+            self.sr, cp_res_ref, session="s-res", state="active", incomplete=True, summary="Initial"
+        )
+        stops.resolve_checkpoint(self.sr, cp_res_ref, note="resolved in newer turn")
+        rec_res = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-stale-res",
+                "ts": "2020-01-01T00:00:00Z",
+                "ts_ns": t_old_ns,
+                "session": "s-res",
+                "issue": cp_res_ref,
+                "subcause": "uncertain:unbound",
+                "reply_text": "I still need to finish the pending edit.",
+            },
+            runner=finding_runner,
+        )
+        self.assertFalse(rec_res["enforced"])
+        self.assertEqual(rec_res["enforce_skipped_reason"], "checkpoint_updated")
+        cp_after = stops.read_checkpoint(self.sr, cp_res_ref)
+        self.assertEqual(cp_after["state"], "resolved")
+        self.assertFalse(cp_after["incomplete"])
+
+        # 2. Session moved to a newer turn_id before async audit completed.
+        stops.begin_prompt(self.sr, "s-turn", "turn-2")
+        rec_turn = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-stale-turn",
+                "ts_ns": 1_000_000_000,
+                "turn_id": "turn-1",
+                "session": "s-turn",
+                "issue": "WI-22222222",
+                "subcause": "uncertain:unbound",
+                "reply_text": "I still need to finish the pending edit.",
+            },
+            runner=finding_runner,
+        )
+        self.assertFalse(rec_turn["enforced"])
+        self.assertEqual(rec_turn["enforce_skipped_reason"], "stale_turn")
+        self.assertIsNone(stops.read_checkpoint(self.sr, "WI-22222222"))
+
+        # 3. Bound issue is already done.
+        issues = stops.load_issues(self.sr)
+        iss = stops._issue(issues, "WI-33333333", create=True)
+        iss["status"] = "done"
+        stops._save_issues(self.sr, issues)
+        rec_done = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-stale-done",
+                "ts_ns": 1_000_000_000,
+                "session": "s-done",
+                "issue": "WI-33333333",
+                "subcause": "uncertain:unbound",
+                "reply_text": "I still need to finish the pending edit.",
+            },
+            runner=finding_runner,
+        )
+        self.assertFalse(rec_done["enforced"])
+        self.assertEqual(rec_done["enforce_skipped_reason"], "work_done")
+        self.assertIsNone(stops.read_checkpoint(self.sr, "WI-33333333"))
+
+    def test_run_model_audit_deleted_cwd_and_inaccessible_process_cwd(self):
+        (self.root / "home").mkdir(parents=True, exist_ok=True)
+        prose_auditor.save_auditor_config(
+            self.sr, {"enabled": True, "host": "claude-code", "model": "haiku"}
+        )
+        deleted_cwd = self.root / "deleted_wt"
+        deleted_cwd.mkdir()
+        deleted_cwd.rmdir()
+
+        fake_runner = mock.Mock()
+        fake_runner.supports_read_only = True
+        fake_runner.read_only_tools = ("Read",)
+        fake_runner.scrub_env = ()
+        fake_runner.build_argv.return_value = ["echo", "ok"]
+        fake_runner.parse_output.return_value = mock.Mock(
+            status="done",
+            is_error=False,
+            text=json.dumps({"verdict": "clean", "confidence": "high"}),
+        )
+
+        with (
+            mock.patch.object(prose_auditor, "discover_runners", return_value={"claude-code": fake_runner}),
+            mock.patch("pathlib.Path.cwd", side_effect=FileNotFoundError("no such cwd")),
+            mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="{}", stderr="")),
+        ):
+            rec = prose_auditor.run_audit_payload(
+                self.sr,
+                {
+                    "audit_id": "pa-del-cwd",
+                    "session": "s-cwd",
+                    "subcause": "uncertain:unbound",
+                    "cwd": str(deleted_cwd),
+                    "reply_text": "All done.",
+                },
+            )
+        self.assertEqual(rec["verdict"], "clean")
+        self.assertIsNone(rec["error"])
+
+        # When both payload cwd and fallback cwds fail, returns invalid_cwd cleanly without raising.
+        with (
+            mock.patch.object(prose_auditor, "discover_runners", return_value={"claude-code": fake_runner}),
+            mock.patch("pathlib.Path.cwd", side_effect=FileNotFoundError("no such cwd")),
+            mock.patch("pathlib.Path.home", side_effect=OSError("no home")),
+        ):
+            out, err = prose_auditor.run_model_audit(
+                "prompt", {"host": "claude-code", "model": "haiku"}, cwd=deleted_cwd
+            )
+        self.assertIsNone(out)
+        self.assertEqual(err, "invalid_cwd")
+
+    def test_polish_corrupt_debounce_non_dict_modes_and_enforce_error(self):
+        # Non-dict modes in stop-control.json does not crash save_auditor_config.
+        cfg_path = stops.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"prose_auditor": {"modes": ["bad"]}}), encoding="utf-8")
+        saved = prose_auditor.save_auditor_config(
+            self.sr, {"enabled": True, "modes": {"uncertain:unbound": "enforce"}}
+        )
+        self.assertEqual(saved["modes"]["uncertain:unbound"], "enforce")
+
+        # Corrupt debounce JSON resets fail-open (while symlinks are still rejected).
+        dpath = prose_auditor.auditor_debounce_path(self.sr)
+        dpath.parent.mkdir(parents=True, exist_ok=True)
+        dpath.write_text("{corrupt json", encoding="utf-8")
+        spawned = []
+        aid = prose_auditor.enqueue_audit(
+            self.sr,
+            {"session": "s-deb-corrupt", "subcause": "uncertain:unbound", "reply_text": "hello"},
+            spawn=lambda _sr, p: spawned.append(p),
+        )
+        self.assertIsNotNone(aid)
+        self.assertEqual(len(spawned), 1)
+
+        # Enforce error is recorded redacted when write_checkpoint raises.
+        with mock.patch.object(stops, "write_checkpoint", side_effect=OSError("disk full")):
+            rec = prose_auditor.run_audit_payload(
+                self.sr,
+                {
+                    "audit_id": "pa-enf-err",
+                    "session": "s-enf-err",
+                    "issue": "WI-44444444",
+                    "subcause": "uncertain:unbound",
+                    "reply_text": "I still need to finish the task.",
+                },
+                runner=lambda _p, _c: json.dumps({
+                    "verdict": "remaining_work",
+                    "confidence": "high",
+                    "remaining_work": [{
+                        "summary": "Finish task",
+                        "evidence_quote": "I still need to finish the task.",
+                    }],
+                }),
+            )
+        self.assertFalse(rec["enforced"])
+        self.assertIsNotNone(rec["enforce_error"])
+        self.assertIn("OSError", rec["enforce_error"])
 
 
 class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
