@@ -4442,7 +4442,7 @@ def _schedule_sort_key(item: dict, *, lane_rank: int = 0, idx: int = 0) -> tuple
 
 def _is_auto_start_repro(item: dict) -> bool:
     rm = item.get("rule_match")
-    return isinstance(rm, dict) and rm.get("auto_start") is True
+    return isinstance(rm, dict) and (rm.get("auto_start") is True or bool(rm.get("by")))
 
 
 def _launch_implement_candidate(c: _Ctx, picked: dict) -> str:
@@ -4788,6 +4788,7 @@ def _run_fair_pass(
     prep_cap: int,
     prep_reserve_ref: list[int],
     skip_repro_quota: list[bool],
+    skip_prep_quota: list[bool],
     ready_unreadable: list[bool],
 ) -> None:
     """Schedule ready `implement` items and `rule_match.auto_start` `repro` bugs fairly by unified
@@ -4873,7 +4874,8 @@ def _run_fair_pass(
                 c.out["skipped"].append({"item": item_id, "reason": "awaiting_prep"})
                 tried_impl.add(item_id)
                 tried_repro.add(item_id)
-                if prep_attempts is not None and _active_prep_count(c.store) < prep_cap and prep_cache and prep_cache[0]:
+                if (prep_attempts is not None and not skip_prep_quota[0]
+                        and _active_prep_count(c.store) < prep_cap and prep_cache and prep_cache[0]):
                     pending_by_id, _att, active_prep_rows = prep_cache[0]
                     prep_item = pending_by_id.get(item_id)
                     if prep_item is not None:
@@ -4894,7 +4896,9 @@ def _run_fair_pass(
                             if res == "started":
                                 progressed = True
                                 break
-                            if held and res != "no_quota" and _active_prep_count(c.store) == 0:
+                            if res == "no_quota":
+                                skip_prep_quota[0] = True
+                            elif held and _active_prep_count(c.store) == 0:
                                 c.reserved["background"] += held
                                 prep_reserve_ref[0] = held
                 continue
@@ -4956,6 +4960,7 @@ def _new_fair_work(c: _Ctx) -> None:
     tried_repro: set[str] = set()
     tried_prep: set[str] = set()
     skip_repro_quota = [False]
+    skip_prep_quota = [False]
     ready_unreadable = [False]
     had_reserve_for_new_prep = False
     try:
@@ -4990,6 +4995,7 @@ def _new_fair_work(c: _Ctx) -> None:
             prep_cap=prep_cap,
             prep_reserve_ref=prep_reserve_ref,
             skip_repro_quota=skip_repro_quota,
+            skip_prep_quota=skip_prep_quota,
             ready_unreadable=ready_unreadable,
         )
         if not repro_warned and not skip_repro_quota[0]:
@@ -5001,7 +5007,8 @@ def _new_fair_work(c: _Ctx) -> None:
             prep_reserve_ref[0] = 0
 
     preps_before = _active_prep_count(c.store)
-    _new_prep(c, tried=tried_prep)
+    if not skip_prep_quota[0]:
+        _new_prep(c, tried=tried_prep)
 
     # If a reserved prep slot went unused (e.g., prep fetch failed or quota dried up), allow heavy work to use it.
     if (
@@ -5020,6 +5027,7 @@ def _new_fair_work(c: _Ctx) -> None:
             prep_cap=0,
             prep_reserve_ref=[0],
             skip_repro_quota=skip_repro_quota,
+            skip_prep_quota=skip_prep_quota,
             ready_unreadable=ready_unreadable,
         )
         if not repro_warned and not skip_repro_quota[0]:

@@ -3427,6 +3427,32 @@ class MultiAndZeroRepoTests(Base):
         self.assertEqual(set(rows_b1), {"r-p1-due"})
         self.assertEqual(rows_b1["r-p1-due"]["task_type"], "implement")
 
+        # (4) Owner-confirmed `--queue-repro` bug (rule_match.by set, auto_start=False, priority=P0)
+        #     competes fairly in _run_fair_pass ahead of lower-priority P2 ready items.
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        (self.sr / "autopilot" / "repro-attempts.json").unlink(missing_ok=True)
+        owner_qr_bug = [
+            {"id": "b-owner-qr", "alias": "WI-OQR", "title": "Owner queued P0 bug", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "boqr",
+             "priority": "P2", "received_at": "2026-12-24T10:00:00Z",
+             "rule_match": {"rule": "owner-confirmed", "by": "alice", "priority": "P0", "auto_start": False}},
+        ]
+        p2_ready = [
+            {"id": "r-p2-1", "alias": "WI-RP21", "title": "P2 ready 1", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T07:00:00Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: p2_ready,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: owner_qr_bug,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        rows_qr = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows_qr), {"b-owner-qr"})
+        self.assertEqual(rows_qr["b-owner-qr"]["task_type"], "repro")
+
 
 class CowCloneAndQuotaPrecheckTests(Base):
     """[IT-50598696] APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""
