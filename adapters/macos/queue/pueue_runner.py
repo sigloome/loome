@@ -368,8 +368,9 @@ def _run_via_pueue(
 
         timed_out = False
         wait_error: str | None = None
+        wait_proc: subprocess.CompletedProcess | None = None
         try:
-            subprocess.run(
+            wait_proc = subprocess.run(
                 [pueue_bin, "wait", "--quiet", task_id],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
@@ -379,27 +380,47 @@ def _run_via_pueue(
             )
         except subprocess.TimeoutExpired:
             timed_out = True
-            for cleanup_cmd in (
-                [pueue_bin, "kill", task_id],
-                [pueue_bin, "remove", task_id],
-            ):
-                try:
-                    subprocess.run(
-                        cleanup_cmd,
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        text=True,
-                        timeout=10,
-                        check=False,
-                    )
-                except (OSError, subprocess.SubprocessError):
-                    pass
+            try:
+                subprocess.run(
+                    [pueue_bin, "kill", task_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            # Wait briefly for pueue to mark the killed task stopped before removing it.
+            try:
+                subprocess.run(
+                    [pueue_bin, "wait", "--quiet", task_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+            try:
+                subprocess.run(
+                    [pueue_bin, "remove", task_id],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
         except (OSError, subprocess.SubprocessError) as exc:
             wait_error = f"{type(exc).__name__}: {exc}"
         finally:
-            child_pgid = _read_pgid(pgid_path)
-            if child_pgid is not None:
-                terminate_process_group(child_pgid, grace_s=grace_s)
+            if timed_out or wait_error or not rc_path.is_file():
+                child_pgid = _read_pgid(pgid_path)
+                if child_pgid is not None:
+                    terminate_process_group(child_pgid, grace_s=grace_s)
 
         stdout = _read_text(out_path)
         stderr = _read_text(err_path)
@@ -414,7 +435,7 @@ def _run_via_pueue(
         try:
             rc = int(rc_raw)
         except ValueError:
-            # Fall back to pueue log if the shim did not write its output files.
+            # Fall back to pueue log and wait diagnostics if the shim did not write rc_path.
             if not stdout and not stderr:
                 try:
                     logged = subprocess.run(
@@ -429,7 +450,12 @@ def _run_via_pueue(
                     stderr = logged.stderr or ""
                 except (OSError, subprocess.SubprocessError):
                     pass
-            rc = 1
+            if wait_proc is not None and (wait_proc.returncode != 0 or wait_proc.stderr):
+                diag = f"pueue wait exited {wait_proc.returncode}"
+                if (wait_proc.stderr or "").strip():
+                    diag = f"{diag}: {(wait_proc.stderr or '').strip()}"
+                stderr = f"{stderr}\n{diag}" if stderr else diag
+            rc = wait_proc.returncode if (wait_proc is not None and wait_proc.returncode != 0) else 1
         return subprocess.CompletedProcess(orig_argv, rc, stdout, stderr)
 
 

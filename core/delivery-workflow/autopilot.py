@@ -338,9 +338,14 @@ def active_self_apply_path(sr: Path) -> Path:
     return ap_dir(sr) / ACTIVE_SELF_APPLY_FILE
 
 
+_EXEC_QUEUE_CACHE: dict[tuple[str, int], Any] = {}
+
+
 def _exec_queue_adapter(adapters_root: Path | None = None):
     """Load the optional platform execution/queue adapter (`adapters/*/queue/*.py`).
 
+    Caches the loaded module by `(resolved_path, mtime_ns)` so adapter-level caches
+    (such as taskpolicy flag probes) persist across calls.
     Returns None when no adapter is installed or it cannot be loaded.
     """
     env = os.environ.get(EXEC_QUEUE_ENV)
@@ -368,6 +373,13 @@ def _exec_queue_adapter(adapters_root: Path | None = None):
     if path is None:
         return None
     try:
+        cache_key = (str(path), path.stat().st_mtime_ns)
+    except OSError:
+        return None
+    cached = _EXEC_QUEUE_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    try:
         spec = importlib.util.spec_from_file_location(f"loome_exec_queue_{abs(hash(str(path)))}", path)
         if spec is None or spec.loader is None:
             return None
@@ -378,6 +390,7 @@ def _exec_queue_adapter(adapters_root: Path | None = None):
             spec.loader.exec_module(mod)
         finally:
             sys.dont_write_bytecode = previous
+        _EXEC_QUEUE_CACHE[cache_key] = mod
         return mod
     except Exception:  # noqa: BLE001 - optional platform adapter must never break autopilot
         return None
@@ -430,18 +443,6 @@ def _terminate_pgid(pgid: Any, *, grace_s: float = 2.0) -> None:
         pass
 
 
-def _pid_is_alive(pid: Any) -> bool:
-    if not _is_valid_pid(pid):
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
 def _write_private_nofollow(path: Path, text: str) -> Path:
     if path.is_symlink():
         raise OSError(f"refusing to overwrite symlink {path}")
@@ -477,6 +478,18 @@ def _read_active_self_apply_raw(sr: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+def _inside_maintenance_dir(sr: Path, path: str | None) -> bool:
+    """Whether `path` is strictly inside `<state-root>/autopilot/maintenance`."""
+    if not path:
+        return False
+    root = (ap_dir(sr) / "maintenance").resolve()
+    try:
+        p = Path(path).expanduser().resolve()
+    except OSError:
+        return False
+    return p != root and root in p.parents
+
+
 def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
     path = active_self_apply_path(sr)
     try:
@@ -485,12 +498,12 @@ def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
     except OSError:
         pass
     if isinstance(raw, dict):
-        for key in ("result_path", "spec_path"):
+        for key in ("result_path", "staging_path", "spec_path"):
             p_str = raw.get(key)
             if isinstance(p_str, str) and p_str:
                 try:
                     p = Path(p_str)
-                    if not p.is_symlink() and _inside(sr, str(p)):
+                    if not p.is_symlink() and _inside_maintenance_dir(sr, str(p)):
                         p.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -570,9 +583,13 @@ def _should_run_self_apply_async(self_apply: Callable[[str, str], dict | None] |
 def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
     """Inspect active detached self-apply.
 
+    Only reaps `result_path` and clears `active-self-apply.json` after confirming the
+    detached worker process has exited, so a second worker can never overlap the tail
+    of a finishing worker.
+
     Returns `(active_view, reaped)`:
     - `(view, None)` while still running or unverifiable;
-    - `(None, {"run_id": ..., "result": {...}})` when finished or crashed (state cleaned up);
+    - `(None, {"run_id": ..., "result": {...}})` when exited (with result or synthesized error);
     - `(None, None)` when idle.
     """
     raw = _read_active_self_apply_raw(sr)
@@ -580,21 +597,6 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
         return None, None
     pid = raw.get("pid")
     valid_pid = pid if _is_valid_pid(pid) else None
-    res_path_str = raw.get("result_path")
-    res_path = Path(res_path_str) if isinstance(res_path_str, str) and res_path_str else None
-    result: dict | None = None
-    if res_path is not None and res_path.is_file() and not res_path.is_symlink():
-        try:
-            loaded = json.loads(res_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                result = loaded
-        except (OSError, ValueError):
-            result = None
-    if result is not None:
-        if valid_pid is not None:
-            liveness.try_reap_child(valid_pid)
-        _clear_active_self_apply(sr, raw)
-        return None, {"run_id": raw.get("run_id"), "repo": raw.get("repo"), "branch": raw.get("branch"), "result": result}
     recorded_boot = raw.get("boot_time")
     boot_now = liveness.boot_time(reader) if recorded_boot else None
     same_boot = not (recorded_boot and boot_now and recorded_boot != boot_now)
@@ -608,6 +610,21 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
     )
     if state != "exited":
         return _maintenance_view(raw, now=now, reader=reader, liveness_state=state), None
+
+    res_path_str = raw.get("result_path")
+    res_path = Path(res_path_str) if isinstance(res_path_str, str) and res_path_str else None
+    result: dict | None = None
+    if res_path is not None and res_path.is_file() and not res_path.is_symlink():
+        try:
+            loaded = json.loads(res_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                result = loaded
+        except (OSError, ValueError):
+            result = None
+    if result is not None:
+        _clear_active_self_apply(sr, raw)
+        return None, {"run_id": raw.get("run_id"), "repo": raw.get("repo"), "branch": raw.get("branch"), "result": result}
+
     pgid = raw.get("pgid")
     # Never signal a PGID across a reboot or when the original PID appears reused.
     if same_boot and _is_valid_pid(pgid) and (valid_pid is None or not liveness.pid_exists(valid_pid)):
@@ -643,12 +660,14 @@ def _launch_self_apply_async(
     maint_dir = _private_dir(ap_dir(sr) / "maintenance")
     log_path = logs / f"self-apply-{slug}.log"
     spec_path = maint_dir / f"self-apply-{slug}.spec.json"
+    staging_path = maint_dir / f"self-apply-{slug}.staging.json"
     result_path = maint_dir / f"self-apply-{slug}.result.json"
-    try:
-        if result_path.exists() and not result_path.is_symlink():
-            result_path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    for stale in (staging_path, result_path):
+        try:
+            if stale.exists() and not stale.is_symlink():
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
     spec = {
         "run_id": run_id,
         "repo": repo,
@@ -656,6 +675,7 @@ def _launch_self_apply_async(
         "origin": origin,
         "state_root": str(sr),
         "log_path": str(log_path),
+        "staging_path": str(staging_path),
         "result_path": str(result_path),
         "group": SELF_APPLY_GROUP,
         "timeout": SELF_APPLY_TIMEOUT,
@@ -689,6 +709,7 @@ def _launch_self_apply_async(
         "boot_time": recorded_boot,
         "started_at": started_at,
         "log_path": str(log_path),
+        "staging_path": str(staging_path),
         "result_path": str(result_path),
         "spec_path": str(spec_path),
     }
@@ -706,10 +727,10 @@ def _launch_self_apply_async(
 
 
 def _run_self_apply_exec(spec_path: str) -> int:
-    """Execute `self_apply.apply(...)` for a spec and write result JSON atomically."""
+    """Execute `self_apply.apply(...)` for a spec and write output to `staging_path`."""
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
-    result_path = Path(spec["result_path"])
+    out_path = Path(spec.get("staging_path") or spec["result_path"])
     import self_apply as self_apply_mod
     try:
         out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
@@ -717,7 +738,7 @@ def _run_self_apply_exec(spec_path: str) -> int:
             out = {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"}
     except Exception as exc:  # noqa: BLE001
         out = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
-    _write_private_nofollow(result_path, json.dumps(out, ensure_ascii=False))
+    _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
     return 0 if out.get("ok") else 1
 
 
@@ -819,6 +840,12 @@ def _run_self_apply_worker(spec_path: str) -> int:
         sys.stdout.write(proc.stdout)
     if proc.stderr:
         sys.stderr.write(proc.stderr)
+    staging_str = spec.get("staging_path")
+    staging_path = Path(staging_str) if isinstance(staging_str, str) and staging_str else None
+    if staging_path is not None and staging_path != result_path and staging_path.is_file() and not staging_path.is_symlink():
+        if result_path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink {result_path}")
+        os.replace(staging_path, result_path)
     if not result_path.is_file():
         tail = " | ".join(((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-5:])
         fallback = {
@@ -1727,6 +1754,7 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
                                                         _resume_text(ap, *(t for _p, t in msgs))),
                             "reason": reason, "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
+            ap.pop("denials_gate_raised", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa,
                                 exclude_custody=("abandoned", "releasing", "released")):
                 out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
@@ -5351,6 +5379,7 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     ]
     next_ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue"}
     next_ap.pop("processed", None)
+    next_ap.pop("denials_gate_raised", None)
     next_ap.pop("accepted", None)
     next_ap.pop("safety_paths", None)
     next_ap.pop("auto_continue_stopped", None)
@@ -5365,6 +5394,155 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
         "run_id": row["run_id"], "reason": reason, "attempt": next_attempt, "max_attempts": max_attempts,
     })
     return "continued"
+
+
+def _settle_self_apply_result(
+    sr: Path,
+    store: RunStore,
+    items: _Items,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    cfg: dict | None,
+    out: dict,
+    now: dt.datetime | None,
+    on_completed: Callable[[str, str, dict], Any] | None,
+    target: dict,
+    changed: list[dict],
+    applied: dict | None,
+    accepted: dict | None,
+    opened: list[str],
+    gate_raised: bool,
+    ac_stopped_now: bool = False,
+) -> bool:
+    """Apply review/safety/auto-continue/clone-cleanup/H4 settlement for a finished run.
+
+    Returns True when `_maybe_auto_continue` already transitioned the row (caller should continue).
+    """
+    for res in (applied, accepted):
+        if res and res.get("review"):  # the kept verdict, relative to the state root
+            ap["review"] = res["review"]
+        if res and res.get("reviews"):
+            ap["reviews"] = res["reviews"]
+    ap.pop("safety_paths", None)
+    if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
+        ap["safety_paths"] = applied["safety_paths"]
+    if (not ac_stopped_now and applied is not None and not applied.get("ok") and not applied.get("sha")
+            and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
+        ac_reason = applied["code"]
+        ac_findings = (_read_review_must_fix(sr, applied.get("review"))
+                       if ac_reason == "review_must_fix" else "")
+        if _maybe_auto_continue(
+            sr, store, row, sa, ap, cfg, out, now,
+            reason=ac_reason, detail=applied.get("detail") or "",
+            findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
+        ) in ("continued", "transition_failed"):
+            return True
+    elif (not ac_stopped_now and accepted is not None and not accepted.get("ok")
+          and accepted.get("code") in AUTO_CONTINUE_ACCEPT_CODES):
+        ac_findings = _read_review_must_fix(sr, accepted.get("review"))
+        if _maybe_auto_continue(
+            sr, store, row, sa, ap, cfg, out, now,
+            reason="accept_review_must_fix", detail=accepted.get("detail") or "",
+            findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
+        ) in ("continued", "transition_failed"):
+            return True
+    folder = None
+    if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
+        brought = {e["clone"] for e in changed if e.get("clone")}
+        if _remove_clone(sr, row, ap, out, lambda: None, brought_back=brought):  # row is written below
+            ap["cleaned"] = True
+            if ap["save"].get("state") == "saved":
+                if ap["save"].get("repos"):
+                    refs_desc = ", ".join(
+                        f"{s.get('name') or s.get('repo')}:{s['ref']}" for s in ap["save"]["repos"]
+                    )
+                    folder = (f"its uncommitted work was saved ({refs_desc}) "
+                              "and the run directory was removed.")
+                else:
+                    folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
+                              "and the run directory was removed.")
+        else:
+            folder = f"the run directory was kept ({ap['save']['reason']})."
+    if applied is not None and applied.get("ok"):
+        ap["applied"] = applied["sha"]
+        notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
+        if notes:  # what the install left alone in the host's settings
+            ap["install"] = notes
+        if applied.get("safety_paths"):
+            notes = {**notes, "safety_paths": applied["safety_paths"]}
+        out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
+        if on_completed is not None:
+            try:
+                on_completed(ap["item"]["id"], "work_item.merged", {
+                    "run_id": row["run_id"],
+                    "repo": target["repo"],
+                    "branch": target["branch"],
+                    "base": target["base"],
+                    "sha": applied.get("sha"),
+                    "review": applied.get("review"),
+                    "summary": (ap.get("outcome") or {}).get("summary"),
+                    "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
+                    "verified": True,
+                })
+            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                     callback_event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
+    elif accepted is not None and accepted.get("ok"):
+        ap["accepted"] = "agent"
+        out["accepted"].append({
+            "run_id": row["run_id"],
+            "review": accepted.get("review"),
+            **({"reviews": accepted["reviews"]} if accepted.get("reviews") else {}),
+        })
+        if on_completed is not None:
+            try:
+                cb_repo = (target["repo"] if len(changed) == 1
+                           else ", ".join(e["name"] for e in changed))
+                on_completed(ap["item"]["id"], "work_item.accepted", {
+                    "run_id": row["run_id"],
+                    "repo": cb_repo,
+                    **({"repos": [
+                        {"name": e["name"], "repo": e["repo"], "branch": e["branch"], "base": e["base"]}
+                        for e in changed
+                    ]} if len(changed) > 1 else {}),
+                    "branch": target["branch"],
+                    "base": target["base"],
+                    "review": accepted.get("review"),
+                    "summary": (ap.get("outcome") or {}).get("summary"),
+                    "verification": [v for v in [accepted.get("review")] if v],
+                    "verified": True,
+                })
+            except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
+                _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
+                     callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
+    else:
+        h4_item = items.h4(
+            row, target["repo"], target["base"], applied, folder, accepted,
+            ap["outcome"], changed=changed if len(changed) > 1 else None,
+            auto_continue_stopped=ap.get("auto_continue_stopped"),
+            auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
+        )
+        opened.append(h4_item["id"])
+        if applied is not None and applied.get("sha"):
+            ft_rec = failure_triage.upsert_failure(
+                sr,
+                source="self_apply_failed",
+                primary_id=row["run_id"],
+                episode=str(applied["sha"]),
+                code=str(applied.get("code") or "post_merge_failed"),
+                work_item=ap["item"]["id"],
+                run_id=row["run_id"],
+                error_code=str(applied.get("code") or "post_merge_failed"),
+                error_detail=str(applied.get("detail") or ""),
+                failure_trace=[f"post-merge self_apply failure on {applied['sha']}: {applied.get('code')}"],
+                meta={"post_merge_sha": applied["sha"], "rollback_ref": applied.get("rollback_ref")},
+                now=now,
+            )
+            failure_triage.update_failure(
+                sr, ft_rec["failure_key"], state="escalated_hitl", hitl_id=h4_item["id"], now=now,
+            )
+    return False
 
 
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
@@ -5439,108 +5617,20 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 changed = ap.pop("self_apply_changed", None) or [target]
                 gate_raised = bool(ap.pop("self_apply_gate_raised", False) or ap.pop("denials_gate_raised", False))
                 ap.pop("self_apply_pending", None)
-                ap.pop("denials_raised", None)
                 opened = []
-                final = status
-                ac_stopped_now = False
-                accepted = None
                 ap["phase"] = "review"
                 ap.pop("accepted", None)
-                for res in (applied, accepted):
-                    if res and res.get("review"):
-                        ap["review"] = res["review"]
-                    if res and res.get("reviews"):
-                        ap["reviews"] = res["reviews"]
-                ap.pop("safety_paths", None)
-                if applied and applied.get("sha") and applied.get("safety_paths"):
-                    ap["safety_paths"] = applied["safety_paths"]
-                if (applied is not None and not applied.get("ok") and not applied.get("sha")
-                        and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
-                    ac_reason = applied["code"]
-                    ac_findings = (_read_review_must_fix(sr, applied.get("review"))
-                                   if ac_reason == "review_must_fix" else "")
-                    if _maybe_auto_continue(
-                        sr, store, row, sa, ap, cfg, out, now,
-                        reason=ac_reason, detail=applied.get("detail") or "",
-                        findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-                    ) in ("continued", "transition_failed"):
-                        continue
-                folder = None
-                if _inside(sr, row.get("worktree")):
-                    brought = {e["clone"] for e in changed if e.get("clone")}
-                    if _remove_clone(sr, row, ap, out, lambda: None, brought_back=brought):
-                        ap["cleaned"] = True
-                        if ap["save"].get("state") == "saved":
-                            if ap["save"].get("repos"):
-                                refs_desc = ", ".join(
-                                    f"{s.get('name') or s.get('repo')}:{s['ref']}" for s in ap["save"]["repos"]
-                                )
-                                folder = (f"its uncommitted work was saved ({refs_desc}) "
-                                          "and the run directory was removed.")
-                            else:
-                                folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
-                                          "and the run directory was removed.")
-                    else:
-                        folder = f"the run directory was kept ({ap['save']['reason']})."
-                if applied is not None and applied.get("ok"):
-                    ap["applied"] = applied["sha"]
-                    notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
-                    if notes:
-                        ap["install"] = notes
-                    if applied.get("safety_paths"):
-                        notes = {**notes, "safety_paths": applied["safety_paths"]}
-                    out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
-                    if on_completed is not None:
-                        try:
-                            on_completed(ap["item"]["id"], "work_item.merged", {
-                                "run_id": row["run_id"],
-                                "repo": target["repo"],
-                                "branch": target["branch"],
-                                "base": target["base"],
-                                "sha": applied.get("sha"),
-                                "review": applied.get("review"),
-                                "summary": (ap.get("outcome") or {}).get("summary"),
-                                "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
-                                "verified": True,
-                            })
-                        except Exception as exc:  # noqa: BLE001
-                            _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                 callback_event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
-                else:
-                    h4_item = items.h4(
-                        row, target["repo"], target["base"], applied, folder, accepted,
-                        ap["outcome"], changed=changed if len(changed) > 1 else None,
-                        auto_continue_stopped=ap.get("auto_continue_stopped"),
-                        auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
-                    )
-                    opened.append(h4_item["id"])
-                    if applied is not None and applied.get("sha"):
-                        ft_rec = failure_triage.upsert_failure(
-                            sr,
-                            source="self_apply_failed",
-                            primary_id=row["run_id"],
-                            episode=str(applied["sha"]),
-                            code=str(applied.get("code") or "post_merge_failed"),
-                            work_item=ap["item"]["id"],
-                            run_id=row["run_id"],
-                            error_code=str(applied.get("code") or "post_merge_failed"),
-                            error_detail=str(applied.get("detail") or ""),
-                            failure_trace=[f"post-merge self_apply failure on {applied['sha']}: {applied.get('code')}"],
-                            meta={"post_merge_sha": applied["sha"], "rollback_ref": applied.get("rollback_ref")},
-                            now=now,
-                        )
-                        failure_triage.update_failure(
-                            sr, ft_rec["failure_key"], state="escalated_hitl", hitl_id=h4_item["id"], now=now,
-                        )
-                ap.pop("denials_raised", None)
-                ap.pop("denials_gate_raised", None)
-                ap["processed"] = final
-                if final in ("ready", "manual"):
-                    ap["phase"] = "settled"
+                if _settle_self_apply_result(
+                    sr, store, items, row, sa, ap, cfg, out, now, on_completed,
+                    target, changed, applied, None, opened, gate_raised,
+                ):
+                    continue
+                ap["processed"] = status
+                ap["phase"] = "settled"
                 ap["items"] = [*ap.get("items", []), *opened]
-                store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
+                store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
                 continue
-            opened = [] if ap.get("denials_raised") else _raise_denials(row, sa, items, out)
+            opened = _raise_denials(row, sa, items, out)
             gate_raised = bool(opened or ap.get("denials_gate_raised"))
             final = status
             if status != "waiting":
@@ -5671,7 +5761,6 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             if _should_run_self_apply_async(self_apply, target["repo"]):
                                 if active_maint is not None:
                                     ap["items"] = [*ap.get("items", []), *opened]
-                                    ap["denials_raised"] = True
                                     ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply_waiting"
                                     out["skipped"].append({"run_id": row["run_id"], "reason": "self_apply_busy"})
@@ -5688,7 +5777,6 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 else:
                                     out["active_maintenance"] = active_maint
                                     ap["items"] = [*ap.get("items", []), *opened]
-                                    ap["denials_raised"] = True
                                     ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply"
                                     ap["self_apply_pending"] = True
@@ -5706,129 +5794,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             applied = None  # NEVER do partial self_apply when multiple repos changed
                             ap.pop("accepted", None)
                             accepted = _accept_many(accept, row, changed)
-                        for res in (applied, accepted):
-                            if res and res.get("review"):  # the kept verdict, relative to the state root
-                                ap["review"] = res["review"]
-                            if res and res.get("reviews"):
-                                ap["reviews"] = res["reviews"]
-                        ap.pop("safety_paths", None)
-                        if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
-                            ap["safety_paths"] = applied["safety_paths"]
-                        if (not ac_stopped_now and applied is not None and not applied.get("ok") and not applied.get("sha")
-                                and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
-                            ac_reason = applied["code"]
-                            ac_findings = (_read_review_must_fix(sr, applied.get("review"))
-                                           if ac_reason == "review_must_fix" else "")
-                            if _maybe_auto_continue(
-                                sr, store, row, sa, ap, cfg, out, now,
-                                reason=ac_reason, detail=applied.get("detail") or "",
-                                findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-                            ) in ("continued", "transition_failed"):
-                                continue
-                        elif (not ac_stopped_now and accepted is not None and not accepted.get("ok")
-                              and accepted.get("code") in AUTO_CONTINUE_ACCEPT_CODES):
-                            ac_findings = _read_review_must_fix(sr, accepted.get("review"))
-                            if _maybe_auto_continue(
-                                sr, store, row, sa, ap, cfg, out, now,
-                                reason="accept_review_must_fix", detail=accepted.get("detail") or "",
-                                findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-                            ) in ("continued", "transition_failed"):
-                                continue
-                        folder = None
-                        if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
-                            brought = {e["clone"] for e in changed if e.get("clone")}
-                            if _remove_clone(sr, row, ap, out, lambda: None, brought_back=brought):  # row is written below
-                                ap["cleaned"] = True
-                                if ap["save"].get("state") == "saved":
-                                    if ap["save"].get("repos"):
-                                        refs_desc = ", ".join(
-                                            f"{s.get('name') or s.get('repo')}:{s['ref']}" for s in ap["save"]["repos"]
-                                        )
-                                        folder = (f"its uncommitted work was saved ({refs_desc}) "
-                                                  "and the run directory was removed.")
-                                    else:
-                                        folder = (f"its uncommitted work was saved as {ap['save']['ref']} "
-                                                  "and the run directory was removed.")
-                            else:
-                                folder = f"the run directory was kept ({ap['save']['reason']})."
-                        if applied is not None and applied.get("ok"):
-                            ap["applied"] = applied["sha"]
-                            notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
-                            if notes:  # what the install left alone in the host's settings
-                                ap["install"] = notes
-                            if applied.get("safety_paths"):
-                                notes = {**notes, "safety_paths": applied["safety_paths"]}
-                            out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
-                            if on_completed is not None:
-                                try:
-                                    on_completed(ap["item"]["id"], "work_item.merged", {
-                                        "run_id": row["run_id"],
-                                        "repo": target["repo"],
-                                        "branch": target["branch"],
-                                        "base": target["base"],
-                                        "sha": applied.get("sha"),
-                                        "review": applied.get("review"),
-                                        "summary": (ap.get("outcome") or {}).get("summary"),
-                                        "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
-                                        "verified": True,
-                                    })
-                                except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                    _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         callback_event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
-                        elif accepted is not None and accepted.get("ok"):
-                            ap["accepted"] = "agent"
-                            out["accepted"].append({
-                                "run_id": row["run_id"],
-                                "review": accepted.get("review"),
-                                **({"reviews": accepted["reviews"]} if accepted.get("reviews") else {}),
-                            })
-                            if on_completed is not None:
-                                try:
-                                    cb_repo = (target["repo"] if len(changed) == 1
-                                               else ", ".join(e["name"] for e in changed))
-                                    on_completed(ap["item"]["id"], "work_item.accepted", {
-                                        "run_id": row["run_id"],
-                                        "repo": cb_repo,
-                                        **({"repos": [
-                                            {"name": e["name"], "repo": e["repo"], "branch": e["branch"], "base": e["base"]}
-                                            for e in changed
-                                        ]} if len(changed) > 1 else {}),
-                                        "branch": target["branch"],
-                                        "base": target["base"],
-                                        "review": accepted.get("review"),
-                                        "summary": (ap.get("outcome") or {}).get("summary"),
-                                        "verification": [v for v in [accepted.get("review")] if v],
-                                        "verified": True,
-                                    })
-                                except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
-                                    _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
-                                         callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
-                        else:
-                            h4_item = items.h4(
-                                row, target["repo"], target["base"], applied, folder, accepted,
-                                ap["outcome"], changed=changed if len(changed) > 1 else None,
-                                auto_continue_stopped=ap.get("auto_continue_stopped"),
-                                auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
-                            )
-                            opened.append(h4_item["id"])
-                            if applied is not None and applied.get("sha"):
-                                ft_rec = failure_triage.upsert_failure(
-                                    sr,
-                                    source="self_apply_failed",
-                                    primary_id=row["run_id"],
-                                    episode=str(applied["sha"]),
-                                    code=str(applied.get("code") or "post_merge_failed"),
-                                    work_item=ap["item"]["id"],
-                                    run_id=row["run_id"],
-                                    error_code=str(applied.get("code") or "post_merge_failed"),
-                                    error_detail=str(applied.get("detail") or ""),
-                                    failure_trace=[f"post-merge self_apply failure on {applied['sha']}: {applied.get('code')}"],
-                                    meta={"post_merge_sha": applied["sha"], "rollback_ref": applied.get("rollback_ref")},
-                                    now=now,
-                                )
-                                failure_triage.update_failure(
-                                    sr, ft_rec["failure_key"], state="escalated_hitl", hitl_id=h4_item["id"], now=now,
-                                )
+                        if _settle_self_apply_result(
+                            sr, store, items, row, sa, ap, cfg, out, now, on_completed,
+                            target, changed, applied, accepted, opened, gate_raised,
+                            ac_stopped_now=ac_stopped_now,
+                        ):
+                            continue
             elif status == "manual":
                 code = row.get("error_code") or "manual"
                 pool = row.get("pool")
@@ -5840,7 +5811,6 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         env_health.report(sr, scope, "config", code, "run", now or _utcnow(), sched_cfg, model=model)
                 else:
                     opened.append(items.h6(row, code)["id"])
-            ap.pop("denials_raised", None)
             ap.pop("denials_gate_raised", None)
             ap["processed"] = final
             if final in ("ready", "manual"):
@@ -7594,7 +7564,7 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
             raise AutopilotError(
                 f"{run_id} process is live or unverifiable; cannot send follow-up", "invalid"
             )
-    if row["status"] == "ready" and ap.get("self_apply_pending"):
+    if ap.get("self_apply_pending"):
         raise AutopilotError(
             f"{run_id} has a detached self-apply in progress; wait for it to finish before sending a follow-up",
             "invalid",
@@ -7626,6 +7596,7 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
         ap["follow_up"] = True
         ap["follow_up_count"] = int(ap.get("follow_up_count") or 0) + 1
         ap.pop("processed", None)
+        ap.pop("denials_gate_raised", None)
         ap.pop("hold_messages", None)
         ap.pop("save", None)
         ap.pop("cleaned", None)
@@ -7783,6 +7754,7 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
     if row.get("error_code") == "resume_attempts":
         ap["crash_attempts"] = 0
     ap.pop("processed", None)
+    ap.pop("denials_gate_raised", None)
     ap.pop("hold_messages", None)
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
@@ -7950,6 +7922,12 @@ def release(state_root: Path | str, run_id: str, *, now: dt.datetime | None = No
             f"{run_id} is already releasing",
             "invalid",
             reason="releasing",
+        )
+    if ap.get("self_apply_pending"):
+        raise AutopilotError(
+            f"{run_id} has a detached self-apply in progress; wait for it to finish before releasing",
+            "invalid",
+            reason="self_apply_pending",
         )
     current_boot = liveness.boot_time(reader)
     recorded_boot = row.get("boot_time")

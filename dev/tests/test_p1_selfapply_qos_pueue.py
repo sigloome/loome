@@ -9,12 +9,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
-import signal
 import stat
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 from pathlib import Path
@@ -213,7 +211,8 @@ if cmd == "log":
     sys.exit(0)
 sys.exit(2)
 """)
-        with mock.patch.dict(os.environ, {}, clear=False):
+        with mock.patch.dict(os.environ, {}, clear=False), \
+                mock.patch.object(self.mod, "terminate_process_group") as term_mock:
             os.environ.pop("LOOME_NO_PUEUE", None)
             os.environ["LOOME_NO_TASKPOLICY"] = "1"
             res = self.mod.run_serialized(
@@ -227,6 +226,7 @@ sys.exit(2)
                 qos=False,
                 timeout=30,
             )
+            term_mock.assert_not_called()
         self.assertEqual(res.returncode, 7)
         self.assertIn("OUT:hello", res.stdout)
         self.assertIn("ERR:boom", res.stderr)
@@ -562,24 +562,39 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
             rendered = rmod.render(snap)
             self.assertIn("self-apply", rendered)
 
-            # Now write a successful result and let the worker exit, then tick to reap r1 and launch r2!
-            result_holder["path"].write_text(
+        # Write result_path while worker is still alive: tick MUST wait until worker exits!
+            r1_raw = autopilot._read_active_self_apply_raw(self.sr)
+            r1_spec = Path(r1_raw["spec_path"])
+            r1_result = Path(r1_raw["result_path"])
+            r1_result.write_text(
                 json.dumps({"ok": True, "sha": "deadbeef" * 5, "review": "autopilot/reviews/r1.json"}),
                 encoding="utf-8",
             )
+            out_still_alive = self._tick()
+            self.assertEqual(out_still_alive["applied"], [])
+            self.assertIsNotNone(out_still_alive.get("active_maintenance"))
+            self.assertEqual(out_still_alive["active_maintenance"]["run_id"], "r1")
+            self.assertEqual(len(spawned), 1)
+
+            # Now let the worker exit, then tick to reap r1, delete maintenance files, and launch r2!
             release.write_text("go", encoding="utf-8")
             procs[0].wait(timeout=5)
             release.unlink(missing_ok=True)
 
             out3 = self._tick()
             self.assertEqual(out3["applied"], [{"run_id": "r1", "sha": "deadbeef" * 5}])
+            self.assertFalse(r1_spec.exists())
+            self.assertFalse(r1_result.exists())
             # r2 should now have been launched as the next maintenance job.
             self.assertEqual(len(spawned), 2)
             self.assertEqual(out3["active_maintenance"]["run_id"], "r2")
             self.assertEqual(hitl.list_items(self.sr, status="open"), [])
 
             # Complete r2 too (cleanly as a failure so we also verify H4 handling).
-            result_holder["path"].write_text(
+            r2_raw = autopilot._read_active_self_apply_raw(self.sr)
+            r2_spec = Path(r2_raw["spec_path"])
+            r2_result = Path(r2_raw["result_path"])
+            r2_result.write_text(
                 json.dumps({"ok": False, "code": "check_failed", "detail": "1 test failed"}),
                 encoding="utf-8",
             )
@@ -588,6 +603,8 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
 
             out4 = self._tick()
             self.assertIsNone(out4.get("active_maintenance"))
+            self.assertFalse(r2_spec.exists())
+            self.assertFalse(r2_result.exists())
             self.assertFalse(autopilot.active_self_apply_path(self.sr).exists())
             h4s = [i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"]
             self.assertEqual(len(h4s), 1)
@@ -655,7 +672,6 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
     def test_reboot_and_pid_reuse_never_signal_unrelated_pgid_and_bool_rejected(self) -> None:
         """[WI-55bbcdff] bool pid rejected; reboot and PID reuse skip _terminate_pgid when reaping."""
         self.assertEqual(autopilot.SELF_APPLY_TIMEOUT, 3600)
-        self.assertFalse(autopilot._pid_is_alive(True))
         with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=None), \
                 mock.patch.object(autopilot.os, "killpg") as killpg_mock:
             autopilot._terminate_pgid(True)
@@ -728,9 +744,26 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         store.set_fields("r1", start_args=sa)
         row = store.get_run("r1")
 
-        # ready_reconcile must classify as undecided
+        # ready_reconcile must classify as undecided (single-repo)
         inspected = ready_reconcile._inspect_run(self.sr, row, ready_reconcile._WorkIndex(None), {}, None)
         self.assertEqual(inspected["classification"], "undecided")
+
+        # ready_reconcile must also classify multi-repo (dict_repos) as undecided while self_apply_pending
+        sa_multi = dict(row["start_args"])
+        sa_multi["autopilot"]["repos"] = [{"name": "loome", "repo": row["start_args"]["autopilot"]["repo"],
+                                           "base": row["start_args"]["autopilot"]["base"], "branch": "autopilot/r1"}]
+        sa_multi["autopilot"]["self_apply_pending"] = True
+        store.set_fields("r1", start_args=sa_multi)
+        inspected_multi = ready_reconcile._inspect_run(
+            self.sr, store.get_run("r1"), ready_reconcile._WorkIndex(None), {}, None,
+        )
+        self.assertTrue(inspected_multi["multi"])
+        self.assertEqual(inspected_multi["classification"], "undecided")
+
+        # autopilot.release() must refuse while self_apply_pending
+        with self.assertRaises(autopilot.AutopilotError) as rel_ctx:
+            autopilot.release(self.sr, "r1", reader=self.reader)
+        self.assertEqual(rel_ctx.exception.extra.get("reason"), "self_apply_pending")
 
         # autopilot.send() must refuse while self_apply_pending
         with self.assertRaises(autopilot.AutopilotError) as ctx:
@@ -745,7 +778,8 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         self.assertEqual(store.get_run("r1")["status"], "ready")
 
     def test_denials_gate_raised_persists_across_self_apply_waiting(self) -> None:
-        """[WI-55bbcdff] denials_gate_raised survives self_apply_waiting ticks and reaches _maybe_auto_continue."""
+        """[WI-55bbcdff] denials_gate_raised survives self_apply_waiting ticks and clears on re-queue."""
+        from core.workflow import wake
         self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
         self._make_loome_repo_with_ready_run("r2", "autopilot/r2")
         real_popen = subprocess.Popen
@@ -770,7 +804,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
             self._tick()
             r2 = RunStore(default_db_path(self.sr)).get_run("r2")
             r2_ap = r2["start_args"]["autopilot"]
-            self.assertTrue(r2_ap.get("denials_raised"))
+            self.assertNotIn("denials_raised", r2_ap)
             self.assertTrue(r2_ap.get("denials_gate_raised"))
 
             # Finish r1 so r2 enters self_apply with denials_gate_raised carried forward!
@@ -781,6 +815,122 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
             self._tick()
             r2_after = RunStore(default_db_path(self.sr)).get_run("r2")
             self.assertTrue(r2_after["start_args"]["autopilot"].get("self_apply_gate_raised"))
+
+        # Verify _messages() clears denials_gate_raised when re-queuing a waiting run
+        self._make_loome_repo_with_ready_run("r3", "autopilot/r3")
+        store = RunStore(default_db_path(self.sr))
+        r3 = store.get_run("r3")
+        sa3 = dict(r3["start_args"])
+        sa3["autopilot"]["denials_gate_raised"] = True
+        store.set_fields("r3", start_args=sa3)
+        wake.write_inbox_message(self.sr, "r3", "continue please")
+        autopilot._messages(self.sr, store, {"held_messages": [], "messages": []})
+        r3_q = store.get_run("r3")
+        self.assertEqual(r3_q["status"], "queued")
+        self.assertNotIn("denials_gate_raised", r3_q["start_args"]["autopilot"])
+
+    def test_sociable_worker_exec_staging_wake_and_poll_chain(self) -> None:
+        """[WI-55bbcdff] real chain: --self-apply-worker -> pueue_runner -> --self-apply-exec -> staging -> result -> wake -> _poll_self_apply."""
+        from core.workflow import wake
+        repo = self._make_loome_repo_with_ready_run("r-soc", "autopilot/r-soc")
+        maint_dir = autopilot.ap_dir(self.sr) / "maintenance"
+        maint_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = maint_dir / "self-apply-r-soc.spec.json"
+        staging_path = maint_dir / "self-apply-r-soc.staging.json"
+        result_path = maint_dir / "self-apply-r-soc.result.json"
+        spec = {
+            "run_id": "r-soc",
+            "repo": str(repo),
+            "branch": "autopilot/r-soc",
+            "origin": "accepted",
+            "state_root": str(self.sr),
+            "log_path": str(autopilot.ap_dir(self.sr) / "logs" / "self-apply-r-soc.log"),
+            "staging_path": str(staging_path),
+            "result_path": str(result_path),
+            "group": "tests",
+            "timeout": 30,
+        }
+        spec_path.write_text(json.dumps(spec), encoding="utf-8")
+
+        # Run real autopilot.py __main__ --self-apply-worker (with LOOME_NO_PUEUE=1 so host pueued is untouched).
+        proc = subprocess.run(
+            [sys.executable, "-B", str(REPO / "core" / "delivery-workflow" / "autopilot.py"),
+             "--self-apply-worker", str(spec_path)],
+            capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr),
+                 "LOOME_NO_PUEUE": "1", "LOOME_NO_TASKPOLICY": "1"},
+        )
+        self.assertEqual(proc.returncode, 1)  # temp repo has no origin -> clean self_apply error dict
+        self.assertFalse(staging_path.exists())  # promoted atomically to result_path
+        self.assertTrue(result_path.is_file())
+        self.assertTrue(any("self-apply-r-soc" in n for n in wake.pending_wake_names(self.sr)))
+
+        # Record exited worker pid in active-self-apply.json and verify _poll_self_apply reaps and deletes all 3 files.
+        raw = {
+            "kind": "self-apply", "run_id": "r-soc", "repo": str(repo), "branch": "autopilot/r-soc",
+            "pid": 999999, "pgid": 999999, "pid_started_at": "old", "boot_time": "boot-1",
+            "started_at": "2026-12-24T04:00:00Z", "log_path": spec["log_path"],
+            "staging_path": str(staging_path), "result_path": str(result_path), "spec_path": str(spec_path),
+        }
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw))
+        view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view)
+        self.assertIsNotNone(reaped)
+        self.assertEqual(reaped["run_id"], "r-soc")
+        self.assertEqual(reaped["result"]["ok"], False)
+        self.assertFalse(spec_path.exists())
+        self.assertFalse(staging_path.exists())
+        self.assertFalse(result_path.exists())
+        self.assertFalse(autopilot.active_self_apply_path(self.sr).exists())
+
+    def test_async_self_apply_triggers_auto_continue_on_check_failed(self) -> None:
+        """[WI-55bbcdff] reaped async check_failed and review_must_fix flow through _settle_self_apply_result into _maybe_auto_continue."""
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "auto_continue": {"enabled": True, "max_attempts": 2}}),
+            encoding="utf-8",
+        )
+        for run_id, payload in (
+            ("r-ac", {"ok": False, "code": "check_failed", "detail": "FAILED test_x.py"}),
+            ("r-rmf", {"ok": False, "code": "review_must_fix", "detail": "1 must-fix: x.py:1: bad"}),
+        ):
+            self._make_loome_repo_with_ready_run(run_id, f"autopilot/{run_id}")
+            RunStore(default_db_path(self.sr)).set_fields(run_id, session_id=f"sess-{run_id}")
+            real_popen = subprocess.Popen
+            procs: list[subprocess.Popen] = []
+
+            def fake_spawn(argv, **kwargs):
+                if "--self-apply-worker" not in argv:
+                    return real_popen(argv, **kwargs)
+                p = real_popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+                procs.append(p)
+                return p
+
+            self.addCleanup(lambda ps=procs: [p.kill() for p in ps if p.poll() is None])
+            with mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn):
+                autopilot.tick(
+                    self.sr, now=dt.datetime(2026, 12, 24, 4, 0, 0, tzinfo=dt.timezone.utc),
+                    reader=self.reader, hitl_ctx={}, launcher=lambda _a, _n: 4242,
+                    self_apply=self_apply.for_tick,
+                )
+                raw = autopilot._read_active_self_apply_raw(self.sr)
+                Path(raw["result_path"]).write_text(json.dumps(payload), encoding="utf-8")
+                procs[0].kill()
+                procs[0].wait(timeout=5)
+                out = autopilot.tick(
+                    self.sr, now=dt.datetime(2026, 12, 24, 4, 1, 0, tzinfo=dt.timezone.utc),
+                    reader=self.reader, hitl_ctx={}, launcher=lambda _a, _n: 4242,
+                    self_apply=self_apply.for_tick,
+                )
+            self.assertEqual([e["run_id"] for e in out["auto_continued"]], [run_id])
+            self.assertEqual(RunStore(default_db_path(self.sr)).get_run(run_id)["status"], "queued")
+
+    def test_exec_queue_adapter_cached_by_path_and_mtime(self) -> None:
+        """[WI-55bbcdff] _exec_queue_adapter caches loaded module by (resolved_path, mtime_ns)."""
+        autopilot._EXEC_QUEUE_CACHE.clear()
+        mod1 = autopilot._exec_queue_adapter()
+        mod2 = autopilot._exec_queue_adapter()
+        self.assertIsNotNone(mod1)
+        self.assertIs(mod1, mod2)
 
     def test_worker_non_adapter_timeout_writes_result_and_drops_wake(self) -> None:
         """[WI-55bbcdff] non-adapter worker fallback uses flock+pgid timeout, writes result_path, and drops wake."""

@@ -704,7 +704,7 @@ def _inspect_run(
         is_self_applied = bool(ap.get("applied"))
         merge_reason_out = primary["merge_reason"]
         merged_into_out = primary["merged_into"]
-        if pending_msgs is None or pending_msgs > 0:
+        if pending_msgs is None or pending_msgs > 0 or ap.get("self_apply_pending"):
             classification = "undecided"
         elif is_self_applied and all_repos_resolved and all_branches_absent and not wt_exists:
             classification = "merged" if not open_non_h4 else "undecided"
@@ -751,7 +751,7 @@ def _inspect_run(
         }
 
     if not branch and sa.get("plain_directory") and raw_repos == []:
-        if pending_msgs is None or pending_msgs > 0:
+        if pending_msgs is None or pending_msgs > 0 or ap.get("self_apply_pending"):
             classification = "undecided"
         elif not wt_exists:
             classification = "ghost" if not open_hitl else "undecided"
