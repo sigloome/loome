@@ -239,5 +239,176 @@
     return root;
   }
 
-  window.WBActions = { buttons, post, setRefresh(fn) { refreshFn = fn; } };
+  /* ---------------- shared work-item quick triage (overview.html & work-items.html) ---------------- */
+  const stop = e => e.stopPropagation();
+  const WI_TRIAGE = new Map();
+  function wiTriageState(ref, defaultPri) {
+    let s = WI_TRIAGE.get(ref);
+    if (!s) WI_TRIAGE.set(ref, s = { open: null, field: null, placeholder: '', draft: '', busy: false, msg: null, priority: defaultPri || 'P2' });
+    return s;
+  }
+  function isUnreproducedBug(wi) {
+    const kind = String((wi && (wi.type || wi.kind)) || '').toLowerCase();
+    return kind === 'bug' && !(wi && wi.repro);
+  }
+  async function decideWorkItem(wi, decision, extra) {
+    const ref = wi && (wi.alias || wi.number || wi.id || wi.ref);
+    if (!ref) return { ok: false, status: 'error', message: 'missing work item ref' };
+    const payload = Object.assign({ action: 'work_item_decide', work_item: ref, decision }, extra || {});
+    if (wi.updated_at) payload.expect_updated_at = wi.updated_at;
+    let res;
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 640000);
+      try {
+        res = await request('/api/action', {
+          method: 'POST', signal: ctl.signal,
+          headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        });
+      } finally { clearTimeout(to); }
+    } catch (e) {
+      return { ok: false, status: 'error', message: e && e.name === 'AbortError' ? '等待超时' : ((e && e.message) ? e.message : String(e)) };
+    }
+    const j = await res.json().catch(() => null);
+    if (!res.ok || !j || j.ok === false) {
+      return { ok: false, status: 'error', message: (j && (j.error || j.message)) || ('HTTP ' + res.status) };
+    }
+    afterSuccess();
+    return { ok: true, status: 'ok', data: j };
+  }
+  function workItemQuickActions(wi, opts) {
+    opts = opts || {};
+    const ref = wi && (wi.alias || wi.number || wi.id || wi.ref);
+    if (!ref) return null;
+    const pfx = opts.clsPrefix || 'wi-q';
+    const okCls = opts.primaryClass || 'primary';
+    const badCls = opts.dangerClass || 'danger';
+    const compact = !!opts.compact;
+    const rawPri = wi.priority || wi.pri;
+    const priDefault = (rawPri && /^P[0-3]$/.test(rawPri)) ? rawPri : 'P2';
+    const s = wiTriageState(ref, priDefault);
+    const wrap = opts.container || node('div', null, pfx + 'acts' + (compact ? ' compact' : ''));
+    const formHost = opts.formHost || node('div');
+    if (!opts.formHost) formHost.style.width = '100%';
+    wrap.addEventListener('click', stop);
+
+    const DECIDE_LABELS = { accept: '已接受', defer: '已推迟', decline: '已拒绝', needs_info: '已标待补充' };
+    async function submitDecision(decision, extra) {
+      s.busy = true;
+      s.msg = { text: '提交中…', err: false };
+      renderQuick();
+      const res = await decideWorkItem(wi, decision, extra);
+      s.busy = false;
+      if (res.ok) {
+        s.open = null; s.draft = '';
+        const lbl = DECIDE_LABELS[decision] || '已处理';
+        s.msg = { text: lbl, err: false };
+        if (typeof opts.onNotify === 'function') opts.onNotify(ref + ' ' + lbl, false);
+      } else {
+        s.msg = { text: '失败：' + res.message, err: true };
+        if (typeof opts.onNotify === 'function') opts.onNotify('操作失败：' + res.message, true);
+      }
+      renderQuick();
+    }
+
+    function renderQuick() {
+      wrap.replaceChildren();
+      if (opts.formHost) formHost.replaceChildren();
+      const btns = [];
+      let priSel = null;
+      if (opts.showPriority) {
+        priSel = node('select', null, pfx + 'sel');
+        priSel.title = '接受优先级';
+        priSel.disabled = s.busy;
+        for (const p of ['P0', 'P1', 'P2', 'P3']) {
+          const o = node('option', p); o.value = p; priSel.append(o);
+        }
+        priSel.value = s.priority || priDefault;
+        priSel.addEventListener('change', () => { s.priority = priSel.value; });
+        wrap.append(priSel);
+      }
+      const mkBtn = (label, cls, onClick) => {
+        const b = node('button', label, pfx + 'btn' + (cls ? ' ' + cls : ''));
+        b.type = 'button';
+        b.disabled = s.busy;
+        b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
+        btns.push(b);
+        return b;
+      };
+      const openInline = (openKey, field, placeholder) => {
+        s.open = openKey; s.field = field; s.placeholder = placeholder;
+        renderQuick();
+        const inp = formHost.querySelector('input');
+        if (inp) inp.focus();
+      };
+      const acceptBtn = mkBtn('接受', okCls, () => {
+        const pri = priSel ? priSel.value : (s.priority || priDefault);
+        if (isUnreproducedBug(wi)) {
+          openInline('repro', 'repro', '复现证据（bug 接受必填）…');
+          return;
+        }
+        submitDecision('accept', { priority: pri });
+      });
+      const deferBtn = mkBtn('推迟', '', () => openInline('defer', 'reason', '推迟原因…'));
+      const declineBtn = mkBtn('拒绝', badCls, () => openInline('decline', 'reason', '拒绝原因…'));
+      wrap.append(acceptBtn, deferBtn, declineBtn);
+      if (opts.showNeedsInfo) {
+        wrap.append(mkBtn('待补充', '', () => openInline('needs_info', 'waiting_on', '等待谁回复…')));
+      }
+      if (opts.decideHref) {
+        const a = node('a', opts.decideLabel || '待决策', pfx + 'btn link');
+        a.href = opts.decideHref;
+        wrap.append(a);
+      } else if (typeof opts.onNavigateDecide === 'function') {
+        wrap.append(mkBtn(opts.decideLabel || '待决策', 'link', () => opts.onNavigateDecide()));
+      }
+      const msgEl = node('span', s.msg ? s.msg.text : '', pfx + 'msg' + (s.msg && s.msg.err ? ' err' : ''));
+      wrap.append(msgEl);
+      if (!opts.formHost) wrap.append(formHost);
+
+      if (s.open) {
+        const f = node('div', null, pfx + 'form');
+        const inp = node('input', null, pfx + 'input');
+        inp.type = 'text';
+        inp.placeholder = s.placeholder || '';
+        inp.value = s.draft || '';
+        inp.disabled = s.busy;
+        inp.addEventListener('click', stop);
+        inp.addEventListener('input', () => { s.draft = inp.value; });
+        const submit = () => {
+          const val = (inp.value || '').trim();
+          if (!val) {
+            const what = s.field === 'waiting_on' ? '等待对象' : (s.field === 'repro' ? '复现证据' : '原因');
+            s.msg = { text: '请填写' + what, err: true };
+            msgEl.className = pfx + 'msg err';
+            msgEl.textContent = s.msg.text;
+            inp.focus();
+            return;
+          }
+          const extra = s.open === 'repro'
+            ? { priority: priSel ? priSel.value : (s.priority || priDefault), repro: val }
+            : { [s.field]: val };
+          submitDecision(s.open === 'repro' ? 'accept' : s.open, extra);
+        };
+        const okBtn = mkBtn('确认', okCls, submit);
+        const cancelBtn = mkBtn('取消', '', () => { s.open = null; s.draft = ''; renderQuick(); });
+        inp.addEventListener('keydown', e => {
+          if (e.key === 'Enter') { e.stopPropagation(); submit(); }
+          else if (e.key === 'Escape') { e.stopPropagation(); s.open = null; s.draft = ''; renderQuick(); }
+        });
+        f.append(inp, okBtn, cancelBtn);
+        formHost.append(f);
+      }
+    }
+    renderQuick();
+    return { wrap, formHost, state: s, render: renderQuick };
+  }
+
+  window.WBActions = {
+    buttons,
+    post,
+    decideWorkItem,
+    workItemQuickActions,
+    isUnreproducedBug,
+    setRefresh(fn) { refreshFn = fn; },
+  };
 })();

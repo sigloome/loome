@@ -763,22 +763,162 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
   assert.equal(isFuture(cleared), false)
 })
 
-test('work-items.html and overview.html provide one-click triage actions and mode links for actionable items (WI-1d7e71ca)', async () => {
+test('WBActions.workItemQuickActions and overview/work-items modeHref behave correctly (WI-1d7e71ca)', async () => {
+  const actionsJs = await readFile(path.join('src', 'wb', 'actions.js'), 'utf8')
   const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
   const ovHtml = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
 
-  // work-items.html honors ?mode= query param and exposes quick triage actions only for isWorkItemTriage(wi)
-  assert.ok(wiHtml.includes("new URLSearchParams(location.search).get('mode')"), 'work-items.html must read ?mode=')
-  assert.ok(wiHtml.includes('function wiQuickActions(wi, opts)'), 'work-items.html must define wiQuickActions')
-  assert.ok(wiHtml.includes('if (!isWorkItemTriage(wi)) return null;'), 'wiQuickActions must exclude gated/future items')
-  assert.ok(wiHtml.includes("action: 'work_item_decide'"), 'work-items.html quick actions must call work_item_decide')
-  assert.ok(wiHtml.includes("'在待决策中处理 →'"), 'work-items.html detail view must link to decide mode')
-  assert.ok(wiHtml.includes("openInline('needs_info', 'waiting_on'"), 'work-items.html detail view must offer needs_info')
+  // Minimal DOM harness supporting classList, children, event listeners, focus, and fetch
+  class El {
+    tagName: string
+    className = ''
+    textContent = ''
+    children: El[] = []
+    style: Record<string, string> = {}
+    dataset: Record<string, string> = {}
+    attrs: Record<string, string> = {}
+    listeners: Record<string, Array<(e: unknown) => void>> = {}
+    disabled = false
+    value = ''
+    type = ''
+    href = ''
+    title = ''
+    placeholder = ''
+    rows = 0
+    maxLength = 0
+    classList = {
+      add: (c: string) => { if (!this.className.split(/\s+/).includes(c)) this.className = (this.className + ' ' + c).trim() },
+      contains: (c: string) => this.className.split(/\s+/).includes(c),
+    }
+    constructor(tag: string) { this.tagName = tag.toUpperCase() }
+    append(...nodes: Array<El | string>) {
+      for (const n of nodes) if (n != null && n !== '') this.children.push(typeof n === 'string' ? new TextEl(n) : n)
+    }
+    replaceChildren(...nodes: Array<El | string>) { this.children = []; this.append(...nodes) }
+    setAttribute(k: string, v: string) { this.attrs[k] = String(v) }
+    addEventListener(ev: string, fn: (e: unknown) => void) { (this.listeners[ev] ||= []).push(fn) }
+    click() {
+      const ev = { stopPropagation() {}, preventDefault() {} }
+      for (const fn of this.listeners.click || []) fn(ev)
+    }
+    focus() { doc.activeElement = this }
+    querySelector(sel: string): El | null {
+      const tag = sel.toUpperCase()
+      return this.all.find(e => e !== this && e.tagName === tag) || null
+    }
+    get all(): El[] {
+      const out: El[] = [this]
+      for (const c of this.children) out.push(...c.all)
+      return out
+    }
+  }
+  class TextEl extends El {
+    constructor(t: string) { super('#text'); this.textContent = t }
+  }
+  const doc = {
+    activeElement: null as El | null,
+    createElement: (tag: string) => new El(tag),
+    createTextNode: (t: string) => new TextEl(t),
+  }
+  const calls: Array<{ url: string; body: Record<string, unknown>; headers: Record<string, string> }> = []
+  let nextFail: { status: number; body: Record<string, unknown> } | null = null
+  let changedCount = 0
+  const fetchMock = async (url: string, opts: { body?: string; headers?: Record<string, string> } = {}) => {
+    if (url === '/api/token') {
+      return { ok: true, status: 200, clone() { return this }, json: async () => ({ token: 'tok-123' }) }
+    }
+    const body = JSON.parse(opts.body || '{}')
+    calls.push({ url, body, headers: opts.headers || {} })
+    if (nextFail) {
+      const f = nextFail; nextFail = null
+      return { ok: f.status < 400, status: f.status, clone() { return this }, json: async () => f.body }
+    }
+    return { ok: true, status: 200, clone() { return this }, json: async () => ({ ok: true }) }
+  }
+  const win: Record<string, unknown> = {
+    WBData: { changed() { changedCount++ } },
+  }
+  const ctx: Record<string, unknown> = {
+    window: win, document: doc, fetch: fetchMock, AbortController,
+    setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+  }
+  vm.runInNewContext(actionsJs, ctx)
+  const WBActions = win.WBActions as {
+    workItemQuickActions: (wi: Record<string, unknown>, opts?: Record<string, unknown>) => { wrap: El; formHost: El; state: Record<string, unknown> }
+  }
 
-  // overview.html loads actions.js, links triage preview to ?mode=decide and ?mode=triage, and renders inline quick actions
-  assert.ok(ovHtml.includes('<script src="actions.js"></script>'), 'overview.html must load actions.js for WBRequest')
-  assert.ok(ovHtml.includes("modeHref('decide')") && ovHtml.includes('去待决策一键处理 →'), 'overview.html must link to decide mode')
-  assert.ok(ovHtml.includes("modeHref(activeStage === 'triage' ? 'triage'"), 'overview.html must link triage stage to ?mode=triage')
-  assert.ok(ovHtml.includes("if (itemSt === 'triage' && !item.future_why)"), 'overview.html must guard quick actions against gated items')
-  assert.ok(ovHtml.includes("action: 'work_item_decide'"), 'overview.html quick actions must post work_item_decide')
+  // 1. Non-bug item: one-click accept sends work_item_decide with X-WB-Token and triggers WBData.changed()
+  const notifies: Array<[string, boolean]> = []
+  const feat = { alias: 'IN-10', type: 'feature', priority: 'P1', status: 'intake', updated_at: '2026-12-24T00:00:00Z' }
+  const q1 = WBActions.workItemQuickActions(feat, {
+    showPriority: true,
+    showNeedsInfo: true,
+    onNotify: (m: string, err: boolean) => notifies.push([m, err]),
+  })
+  const acceptBtn = q1.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!
+  acceptBtn.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].headers['X-WB-Token'], 'tok-123')
+  assert.deepEqual(calls[0].body, {
+    action: 'work_item_decide', work_item: 'IN-10', decision: 'accept', priority: 'P1', expect_updated_at: '2026-12-24T00:00:00Z',
+  })
+  assert.equal(changedCount, 1)
+  assert.equal(notifies[0][1], false)
+
+  // 2. Unreproduced bug: clicking 接受 opens inline repro form instead of posting immediately; empty rejected; filled posts repro
+  const bug = { alias: 'IN-11', type: 'bug', priority: 'P2', status: 'intake' }
+  const q2 = WBActions.workItemQuickActions(bug, { onNotify: (m: string, err: boolean) => notifies.push([m, err]) })
+  q2.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  assert.equal(calls.length, 1, 'unreproduced bug must not post accept without repro')
+  const reproInp = q2.formHost.querySelector('input')!
+  assert.ok(reproInp, 'repro input must open for unreproduced bug')
+  q2.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!.click()
+  assert.equal(calls.length, 1, 'empty repro must be rejected')
+  reproInp.value = 'repro step 1'
+  for (const fn of reproInp.listeners.input || []) fn({})
+  // Simulate 15s poll re-render while inline form is open: draft and open state must survive!
+  const q2Re = WBActions.workItemQuickActions(bug, { onNotify: (m: string, err: boolean) => notifies.push([m, err]) })
+  assert.equal(q2Re.formHost.querySelector('input')?.value, 'repro step 1')
+  q2Re.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls.length, 2)
+  assert.deepEqual(calls[1].body, { action: 'work_item_decide', work_item: 'IN-11', decision: 'accept', priority: 'P2', repro: 'repro step 1' })
+
+  // 3. HTTP error restores buttons, keeps error message across re-render, and invokes onNotify(..., true)
+  nextFail = { status: 409, body: { ok: false, error: 'conflict' } }
+  const q3 = WBActions.workItemQuickActions({ alias: 'IN-12', type: 'feature', status: 'intake' }, {
+    onNotify: (m: string, err: boolean) => notifies.push([m, err]),
+  })
+  q3.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟')!.click()
+  const deferInp = q3.formHost.querySelector('input')!
+  deferInp.value = 'wait for api'
+  for (const fn of deferInp.listeners.input || []) fn({})
+  q3.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(notifies[notifies.length - 1][1], true)
+  const q3Re = WBActions.workItemQuickActions({ alias: 'IN-12', type: 'feature', status: 'intake' })
+  assert.ok(q3Re.wrap.all.some(e => e.className.includes('err') && e.textContent.includes('conflict')))
+  assert.equal(q3Re.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, false)
+
+  // 4. overview.html modeHref deletes mode when empty, and work-items.html strips ?mode= via history.replaceState
+  const modeFnStart = ovHtml.indexOf('const modeHref = (mode) =>')
+  const modeFnEnd = ovHtml.indexOf('const qlinks =', modeFnStart)
+  const modeCtx: Record<string, unknown> = { qs: '?p=1&mode=decide', URLSearchParams }
+  vm.runInNewContext(ovHtml.slice(modeFnStart, modeFnEnd).replace('const modeHref', 'var modeHref'), modeCtx)
+  const modeHref = modeCtx.modeHref as (m: string) => string
+  assert.equal(modeHref('triage'), 'work-items.html?p=1&mode=triage')
+  assert.equal(modeHref(''), 'work-items.html?p=1')
+
+  let replacedUrl = ''
+  const wiUrlBlock = wiHtml.slice(wiHtml.indexOf('const urlParams ='), wiHtml.indexOf('let DECIDE = null'))
+  const wiCtx: Record<string, unknown> = {
+    location: { search: '?p=1&mode=decide', pathname: '/work-items.html', hash: '' },
+    history: { replaceState: (_s: unknown, _t: string, u: string) => { replacedUrl = u } },
+    ui: { mode: 'triage' },
+    URLSearchParams,
+  }
+  vm.runInNewContext(wiUrlBlock, wiCtx)
+  assert.equal((wiCtx.ui as { mode: string }).mode, 'decide')
+  assert.equal(replacedUrl, '/work-items.html?p=1')
 })

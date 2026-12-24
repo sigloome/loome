@@ -67,7 +67,12 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
             warnings.append(f"{name}: {type(exc).__name__}: {exc}")
             return default
 
-    empty_work_items = {"counts": {}, "open": [], "auto_declined": []}
+    empty_work_items = {
+        "counts": {},
+        "queue_counts": {"actionable_intake": 0, "waiting_conditions": 0, "deferred": 0},
+        "open": [],
+        "auto_declined": [],
+    }
     ap = section("autopilot", lambda: autopilot.status(sr, reader=reader, now=now), {})
     warnings.extend(ap.get("warnings") or [])
     runs = section("runs", lambda: _runs(sr), {})
@@ -214,13 +219,17 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
     now_iso = work_items.now()
 
     queue_counts = {"actionable_intake": 0, "waiting_conditions": 0, "deferred": 0}
+    reasons_by_id: dict[str, list[str]] = {}
     for i in live:
-        if (i.get("bucket") or work_items.DEFAULT_BUCKET) == "telemetry":
+        if (i.get("bucket") or work_items.DEFAULT_BUCKET) != work_items.DEFAULT_BUCKET:
+            continue
+        if i["status"] not in work_items.OPEN_STATES:
             continue
         b = blockers.get(i["_id"], [])
         pre_out = pre_out_map.get(i["_id"]) or {}
         pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
         reasons = work_items.gating_reasons(i, b, pre_links, now_iso=now_iso)
+        reasons_by_id[i["_id"]] = reasons
         is_overdue = work_items.is_overdue_revisit(i, now_iso)
         if reasons:
             queue_counts["waiting_conditions"] += 1
@@ -240,7 +249,10 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
             view_item["blocks_release"] = pre_out["blocks_release"]
         if pre_out.get("warns_release"):
             view_item["warns_release"] = pre_out["warns_release"]
-        view_item["_gating_reasons"] = work_items.gating_reasons(i, b, pre_links, now_iso=now_iso)
+        cached = reasons_by_id.get(i["_id"])
+        view_item["_gating_reasons"] = cached if cached is not None else work_items.gating_reasons(
+            i, b, pre_links, now_iso=now_iso
+        )
         return _work_item_brief(view_item)
 
     referenced = [_enriched_brief(i) for i in referenced_raw]

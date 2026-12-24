@@ -1455,6 +1455,7 @@
     const modeHref = (mode) => {
       const p = new URLSearchParams(qs);
       if (mode) p.set('mode', mode);
+      else p.delete('mode');
       const s = p.toString();
       return 'work-items.html' + (s ? '?' + s : '');
     };
@@ -1480,36 +1481,6 @@
       qlinks
     );
     prev.append(phd);
-    const postOvDecision = async (item, decision, extra, msgEl, btns) => {
-      const ref = item && (item.ref || item.alias || item.number || item.id);
-      if (!ref) return;
-      const payload = Object.assign({ action: 'work_item_decide', work_item: ref, decision }, extra || {});
-      if (item.updated_at) payload.expect_updated_at = item.updated_at;
-      if (btns) btns.forEach(b => { b.disabled = true; });
-      if (msgEl) { msgEl.className = 'ov-qmsg'; msgEl.textContent = '提交中…'; }
-      try {
-        const req = window.WBRequest || ((u, o) => fetch(u, o));
-        const res = await req('/api/action', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(payload),
-        });
-        const j = await res.json().catch(() => null);
-        if (!res.ok || !j || j.ok === false) {
-          const errText = (j && (j.error || j.message)) || ('HTTP ' + res.status);
-          if (msgEl) { msgEl.className = 'ov-qmsg err'; msgEl.textContent = '失败：' + errText; }
-          if (btns) btns.forEach(b => { b.disabled = false; });
-          return;
-        }
-        const labelMap = { accept: '已接受', defer: '已推迟', decline: '已拒绝' };
-        if (msgEl) { msgEl.className = 'ov-qmsg'; msgEl.textContent = labelMap[decision] || '已处理'; }
-        if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed();
-      } catch (e) {
-        if (msgEl) { msgEl.className = 'ov-qmsg err'; msgEl.textContent = '失败：' + (e && e.message ? e.message : String(e)); }
-        if (btns) btns.forEach(b => { b.disabled = false; });
-      }
-    };
     if (!matched.length) {
       prev.append(el('div', 'item-row', '该阶段暂无工作项'));
     } else {
@@ -1540,47 +1511,18 @@
           el('span', 'tag', item.type || item.kind || 'feature'),
           el('span', 'item-day', item.upd_day || '')
         );
-        if (itemSt === 'triage' && !item.future_why) {
+        if (itemSt === 'triage' && !item.future_why && window.WBActions && typeof window.WBActions.workItemQuickActions === 'function') {
           formHost = el('div', '');
           const qacts = el('span', 'ov-qacts');
-          const msg = el('span', 'ov-qmsg');
-          const pri = (item.pri && /^P[0-3]$/.test(item.pri)) ? item.pri : 'P2';
-          const btns = [];
-          const acceptBtn = el('button', 'ov-qbtn ok', '接受');
-          acceptBtn.type = 'button';
-          acceptBtn.onclick = () => postOvDecision(item, 'accept', { priority: pri }, msg, btns);
-          const openReason = (decision, placeholder) => {
-            formHost.replaceChildren();
-            const f = el('div', 'ov-qform');
-            const inp = el('input', 'ov-qinput');
-            inp.type = 'text';
-            inp.placeholder = placeholder;
-            const ok = el('button', 'ov-qbtn ok', '确认');
-            ok.type = 'button';
-            const cancel = el('button', 'ov-qbtn', '取消');
-            cancel.type = 'button';
-            cancel.onclick = () => formHost.replaceChildren();
-            const submit = () => {
-              const reason = inp.value.trim();
-              if (!reason) { msg.className = 'ov-qmsg err'; msg.textContent = '请填写原因'; inp.focus(); return; }
-              postOvDecision(item, decision, { reason }, msg, [...btns, ok, cancel]);
-            };
-            ok.onclick = submit;
-            inp.addEventListener('keydown', e => { if (e.key === 'Enter') submit(); else if (e.key === 'Escape') formHost.replaceChildren(); });
-            f.append(inp, ok, cancel);
-            formHost.append(f);
-            inp.focus();
-          };
-          const deferBtn = el('button', 'ov-qbtn', '推迟');
-          deferBtn.type = 'button';
-          deferBtn.onclick = () => openReason('defer', '推迟原因…');
-          const declineBtn = el('button', 'ov-qbtn bad', '拒绝');
-          declineBtn.type = 'button';
-          declineBtn.onclick = () => openReason('decline', '拒绝原因…');
-          const decLink = el('a', 'ov-qbtn link', '待决策');
-          decLink.href = modeHref('decide');
-          btns.push(acceptBtn, deferBtn, declineBtn);
-          qacts.append(acceptBtn, deferBtn, declineBtn, decLink, msg);
+          window.WBActions.workItemQuickActions(item, {
+            compact: true,
+            clsPrefix: 'ov-q',
+            primaryClass: 'ok',
+            dangerClass: 'bad',
+            container: qacts,
+            formHost,
+            decideHref: modeHref('decide'),
+          });
           row.append(qacts);
         }
         prev.append(row);
@@ -1700,6 +1642,8 @@
 
   WBData.watch(function (snapshot) {
     state.snapshot = snapshot;
+    const active = document.activeElement;
+    if (active && active.classList && active.classList.contains('ov-qinput')) return;
     render();
   });
 })();

@@ -853,6 +853,56 @@ class OrcaBrowserVerifyTests(unittest.TestCase):
         self.assertTrue(by_name["int_matches_int"]["ok"])
         self.assertTrue(by_name["bool_matches_bool"]["ok"])
 
+    def test_workbench_triage_mode_href_and_actions_vm(self):
+        """[WI-1d7e71ca] Behavioral node:vm verification for modeHref, ?mode= strip, and WBActions.workItemQuickActions."""
+        if not shutil.which("node"):
+            self.skipTest("node is required for workbench JS vm test")
+        wb_dir = Path(__file__).resolve().parents[2] / "adapters" / "orca" / "workbench-plugin" / "src" / "wb"
+        ov_html = (wb_dir / "overview.html").read_text(encoding="utf-8")
+        wi_html = (wb_dir / "work-items.html").read_text(encoding="utf-8")
+        actions_js = (wb_dir / "actions.js").read_text(encoding="utf-8")
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const ov = process.env.OV_HTML;
+const wi = process.env.WI_HTML;
+const actions = process.env.ACTIONS_JS;
+
+// modeHref clears mode when empty
+const mStart = ov.indexOf('const modeHref = (mode) =>');
+const mEnd = ov.indexOf('const qlinks =', mStart);
+const mCtx = { qs: '?p=1&mode=decide', URLSearchParams };
+vm.runInNewContext(ov.slice(mStart, mEnd).replace('const modeHref', 'var modeHref'), mCtx);
+assert.equal(mCtx.modeHref('triage'), 'work-items.html?p=1&mode=triage');
+assert.equal(mCtx.modeHref(''), 'work-items.html?p=1');
+
+// work-items.html strips ?mode= via history.replaceState
+let replaced = '';
+const uStart = wi.indexOf('const urlParams =');
+const uEnd = wi.indexOf('let DECIDE = null', uStart);
+const uCtx = {
+  location: { search: '?p=1&mode=triage', pathname: '/work-items.html', hash: '' },
+  history: { replaceState(_s, _t, u) { replaced = u; } },
+  ui: { mode: 'agents' },
+  URLSearchParams,
+};
+vm.runInNewContext(wi.slice(uStart, uEnd), uCtx);
+assert.equal(uCtx.ui.mode, 'triage');
+assert.equal(replaced, '/work-items.html?p=1');
+
+// actions.js exposes WBActions.workItemQuickActions and isUnreproducedBug
+const doc = { activeElement: null, createElement(t) { return { tagName: t.toUpperCase(), className: '', textContent: '', children: [], style: {}, attrs: {}, classList: { add() {}, contains() { return false; } }, append(...ns) { this.children.push(...ns); }, replaceChildren(...ns) { this.children = [...ns]; }, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}, querySelector() { return null; } }; }, createTextNode(t) { return { textContent: t }; } };
+const win = {};
+vm.runInNewContext(actions, { window: win, document: doc, fetch: async () => ({ ok: true, json: async () => ({}) }), AbortController, setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON });
+assert.equal(typeof win.WBActions.workItemQuickActions, 'function');
+assert.equal(win.WBActions.isUnreproducedBug({ type: 'bug' }), true);
+assert.equal(win.WBActions.isUnreproducedBug({ type: 'bug', repro: 'steps' }), false);
+assert.equal(win.WBActions.isUnreproducedBug({ type: 'feature' }), false);
+"""
+        env = dict(os.environ, OV_HTML=ov_html, WI_HTML=wi_html, ACTIONS_JS=actions_js)
+        proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

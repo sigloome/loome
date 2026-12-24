@@ -1680,6 +1680,12 @@ class PreReleaseGatesTests(DeliveryTestCase):
         overdue = self.add("qc-due", "Overdue deferred", "manual")
         self.ok("work-item", "decide", overdue["alias"], "--decision", "defer", "--by", "alice",
                 "--reason", "revisit now", "--revisit-at", "2020-01-01")
+        # Non-OPEN_STATES (in_progress) with gating & non-default bucket (suggestion) must NOT be counted.
+        active_gated = self.add("qc-active-gated", "Active gated item", "manual", "--blocks-release", "1.2.0")
+        self.ok("work-item", "decide", active_gated["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+        self.data_cli("update", active_gated["alias"], "--set", "status=in_progress")
+        self.ok("work-item", "add", "--source", "manual", "--ref", "qc-sug", "--title", "Suggestion item",
+                "--bucket", "suggestion")
         self.env["LOOME_STATE_ROOT"] = str(self.tmp / "state")
         land = self.ok("status", "--full")
         qc = land["work_items"]["queue_counts"]
