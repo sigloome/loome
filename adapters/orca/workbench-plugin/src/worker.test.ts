@@ -1,6 +1,15 @@
+import http from 'node:http'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
-import { formatWbStatusBar, isAllowedWbPath, proxyWbFetch, serveScriptPath } from './worker'
+import {
+  clearWbFetchChunks,
+  formatWbStatusBar,
+  getWbFetchChunk,
+  isAllowedWbPath,
+  proxyWbFetch,
+  serveScriptPath,
+  splitStringByJsonBytes
+} from './worker'
 
 test('serveScriptPath resolves LOOME_WB_SERVE_PY, LOOME_WORKSPACE, then HOME fallback', () => {
   const prevServe = process.env.LOOME_WB_SERVE_PY
@@ -93,4 +102,138 @@ test('worker mounts cleanly and handles wb.fetch forbidden path via host', async
   assert.equal(res.status, 403)
   assert.deepEqual(worker.refusals, [])
   await worker.deactivate()
+})
+
+async function withMockWbServer(
+  handler: (req: http.IncomingMessage, res: http.ServerResponse) => void,
+  fn: () => Promise<void>
+): Promise<void> {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/token') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ token: 'test-token' }))
+      return
+    }
+    handler(req, res)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  const prevUrl = process.env.LOOME_WB_URL
+  process.env.LOOME_WB_URL = `http://127.0.0.1:${addr.port}`
+  try {
+    await fn()
+  } finally {
+    clearWbFetchChunks()
+    if (prevUrl === undefined) delete process.env.LOOME_WB_URL
+    else process.env.LOOME_WB_URL = prevUrl
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+}
+
+test('WI-86cbb216: small wb.fetch response stays single-chunk without chunkId', async () => {
+  const payload = JSON.stringify({ ok: true, items: ['alpha', 'beta'] })
+  await withMockWbServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(payload)
+    },
+    async () => {
+      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' })
+      assert.equal(res.status, 200)
+      assert.equal(res.body, payload)
+      assert.equal(res.chunkId, undefined)
+      assert.equal(res.chunkCount, undefined)
+    }
+  )
+})
+
+test('WI-86cbb216: splitStringByJsonBytes never splits UTF-16 surrogate pairs and respects JSON byte limit', () => {
+  // Construct string with ASCII, Chinese, escaped quotes, and emoji surrogate pairs at boundary
+  const unit = 'a"中文😀'
+  const repeated = unit.repeat(100)
+  const chunks = splitStringByJsonBytes(repeated, 64)
+  assert.ok(chunks.length > 1)
+  for (const chunk of chunks) {
+    assert.ok(Buffer.byteLength(JSON.stringify(chunk), 'utf8') <= 64, 'chunk exceeds maxJsonBytes')
+    // Ensure no unpaired leading/trailing surrogates
+    const first = chunk.charCodeAt(0)
+    const last = chunk.charCodeAt(chunk.length - 1)
+    assert.ok(!(first >= 0xdc00 && first <= 0xdfff), 'chunk starts with orphan low surrogate')
+    assert.ok(!(last >= 0xd800 && last <= 0xdbff), 'chunk ends with orphan high surrogate')
+  }
+  assert.equal(chunks.join(''), repeated)
+})
+
+test('WI-86cbb216: large >1.3 MiB wb.fetch response chunks under 1 MiB IPC cap, reassembles identically, and cleans up', async () => {
+  const rows = Array.from({ length: 12000 }, (_, i) => ({
+    id: `WI-${i}`,
+    title: `中文标题 "${i}" 😀`,
+    notes: '测试长文本内容与转义引号 "quote" 和表情 😀🎉'
+  }))
+  const largePayload = JSON.stringify({ rows })
+  assert.ok(Buffer.byteLength(largePayload, 'utf8') > 1.3 * 1024 * 1024, 'fixture must exceed 1.3 MiB')
+
+  await withMockWbServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+      res.end(largePayload)
+    },
+    async () => {
+      const host = mockHost()
+      const worker = await mountWorker(main, { host })
+      try {
+        const res = await worker.request('wb.fetch', { url: '/data.json?t=1', method: 'GET' })
+        assert.equal(res.status, 200)
+        assert.ok(typeof res.chunkId === 'string' && res.chunkId.length > 0, 'expected chunkId')
+        assert.ok(typeof res.chunkCount === 'number' && res.chunkCount >= 3, 'expected >= 3 chunks')
+        assert.ok(
+          Buffer.byteLength(JSON.stringify(res), 'utf8') < 1024 * 1024,
+          'initial wb.fetch response must be strictly < 1 MiB'
+        )
+
+        const parts = [res.body]
+        for (let idx = 1; idx < res.chunkCount!; idx++) {
+          const part = await worker.request('wb.fetch.chunk', { chunkId: res.chunkId!, index: idx })
+          assert.ok(
+            Buffer.byteLength(JSON.stringify(part), 'utf8') < 1024 * 1024,
+            `chunk ${idx} must be strictly < 1 MiB`
+          )
+          parts.push(part.chunk)
+        }
+        assert.equal(parts.join(''), largePayload)
+
+        // Store must clean up after final chunk is consumed
+        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }), /not found|expired/)
+        // Invalid chunkId and invalid index fail cleanly
+        assert.throws(() => getWbFetchChunk({ chunkId: 'nonexistent', index: 1 }), /not found|expired/)
+        assert.throws(() => getWbFetchChunk({ chunkId: '', index: 1 }), /non-empty chunkId/)
+        assert.throws(() => getWbFetchChunk({ chunkId: 'abc', index: 1.5 }), /integer index/)
+      } finally {
+        await worker.deactivate()
+      }
+    }
+  )
+})
+
+test('WI-86cbb216: duplicate chunk request and out-of-range index fail cleanly', async () => {
+  const largePayload = JSON.stringify({ data: '中文😀"x"'.repeat(100_000) })
+  await withMockWbServer(
+    (_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(largePayload)
+    },
+    async () => {
+      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' })
+      assert.ok(res.chunkId && res.chunkCount && res.chunkCount >= 2)
+      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 0 }), /out of range/)
+      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: res.chunkCount! }), /out of range/)
+      const first = getWbFetchChunk({ chunkId: res.chunkId!, index: 1 })
+      assert.ok(typeof first.chunk === 'string')
+      if (res.chunkCount! > 2) {
+        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }), /already consumed/)
+      } else {
+        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }), /not found|expired/)
+      }
+    }
+  )
 })

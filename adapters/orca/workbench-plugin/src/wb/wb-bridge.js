@@ -100,7 +100,27 @@
         }
       }
       const isNullBody = status === 204 || status === 205 || status === 304;
-      const resBody = isNullBody ? null : (res.body != null ? String(res.body) : '');
+      let resBody = isNullBody ? null : (res.body != null ? String(res.body) : '');
+      if (!isNullBody && res.chunkId != null) {
+        if (typeof res.chunkId !== 'string' || !res.chunkId) {
+          throw new Error('wb.fetch returned invalid chunkId');
+        }
+        if (!Number.isInteger(res.chunkCount) || res.chunkCount <= 1 || res.chunkCount > 1024) {
+          throw new Error('wb.fetch returned invalid chunkCount: ' + String(res.chunkCount));
+        }
+        const parts = [resBody];
+        for (let idx = 1; idx < res.chunkCount; idx++) {
+          const part = await orca.plugin.request('wb.fetch.chunk', {
+            chunkId: res.chunkId,
+            index: idx
+          });
+          if (!part || typeof part.chunk !== 'string') {
+            throw new Error('wb.fetch.chunk returned invalid chunk');
+          }
+          parts.push(part.chunk);
+        }
+        resBody = parts.join('');
+      }
       return new Response(resBody, {
         status: status,
         headers: cleanHeaders

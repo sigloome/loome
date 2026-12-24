@@ -1,8 +1,10 @@
 import { existsSync } from 'node:fs'
 import { readdir, readFile } from 'node:fs/promises'
+import http from 'node:http'
 import path from 'node:path'
 import vm from 'node:vm'
 import { assert, test } from 'orca/testing'
+import { clearWbFetchChunks, getWbFetchChunk, proxyWbFetch } from './worker'
 
 const WB_FILES = [
   'overview.html',
@@ -214,6 +216,90 @@ test('wb-bridge.js sends strict JsonValue payloads and handles GET data.json + P
   const extRes = await bridgedFetch('https://example.com/ping')
   assert.equal(await extRes.text(), 'external')
   assert.deepEqual(origCalls, ['https://example.com/ping'])
+})
+
+test('WI-86cbb216: wb-bridge.js + proxyWbFetch + getWbFetchChunk end-to-end >1.3 MiB /data.json under 1 MiB IPC cap', async () => {
+  const bridgeSrc = await readFile(path.join('src', 'wb', 'wb-bridge.js'), 'utf8')
+  const items = Array.from({ length: 12000 }, (_, i) => ({
+    id: `IT-${i}`,
+    title: `工作项 "${i}" 😀`,
+    summary: '测试超过 1 MiB 的大响应分片传输与无损重组 😀'
+  }))
+  const expectedObj = { items, errors: {} }
+  const expectedJson = JSON.stringify(expectedObj)
+  assert.ok(Buffer.byteLength(expectedJson, 'utf8') > 1.3 * 1024 * 1024)
+
+  const server = http.createServer((req, res) => {
+    if (req.url === '/api/token') {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ token: 'ok' }))
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(expectedJson)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address() as { port: number }
+  const prevUrl = process.env.LOOME_WB_URL
+  process.env.LOOME_WB_URL = `http://127.0.0.1:${addr.port}`
+
+  try {
+    const ipcMethods: string[] = []
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: 'null', href: 'about:srcdoc' },
+      fetch: async () => new Response('external', { status: 200 }),
+      orca: {
+        on: () => ({ dispose() {} }),
+        plugin: {
+          request: async (name: string, input: unknown) => {
+            ipcMethods.push(name)
+            let out: unknown
+            if (name === 'wb.fetch') {
+              out = await proxyWbFetch(input as { url: string; method?: string })
+            } else if (name === 'wb.fetch.chunk') {
+              out = getWbFetchChunk(input as { chunkId: string; index: number })
+            } else {
+              throw new Error(`Unexpected IPC method: ${name}`)
+            }
+            const ipcBytes = Buffer.byteLength(JSON.stringify(out), 'utf8')
+            if (ipcBytes >= 1024 * 1024) {
+              throw new Error(`${name} answered with more than 1 MiB (${ipcBytes} bytes)`)
+            }
+            return out
+          }
+        }
+      }
+    }
+    const sandbox: Record<string, unknown> = {
+      window: mockWindow,
+      document: {
+        documentElement: { classList: { toggle() {} }, setAttribute() {} },
+        addEventListener() {}
+      },
+      location: mockWindow.location,
+      Response,
+      Headers,
+      Set,
+      console: { error: () => {} }
+    }
+    sandbox.globalThis = sandbox
+
+    vm.runInNewContext(bridgeSrc, sandbox, { filename: 'wb-bridge.js' })
+    const bridgedFetch = mockWindow.fetch as (input: unknown, init?: Record<string, unknown>) => Promise<Response>
+
+    const res = await bridgedFetch('data.json?t=1')
+    assert.equal(res.status, 200)
+    assert.equal(res.ok, true)
+    const parsed = await res.json()
+    assert.deepEqual(parsed, expectedObj)
+    assert.equal(ipcMethods[0], 'wb.fetch')
+    assert.ok(ipcMethods.filter((m) => m === 'wb.fetch.chunk').length >= 2)
+  } finally {
+    clearWbFetchChunks()
+    if (prevUrl === undefined) delete process.env.LOOME_WB_URL
+    else process.env.LOOME_WB_URL = prevUrl
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
 })
 
 test('work-items.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {

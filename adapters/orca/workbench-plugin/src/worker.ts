@@ -1,10 +1,118 @@
 import { execFile, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { WbFetchRequest, WbFetchResponse } from './protocol'
+import type {
+  WbFetchChunkRequest,
+  WbFetchChunkResponse,
+  WbFetchRequest,
+  WbFetchResponse
+} from './protocol'
 
 const execFileAsync = promisify(execFile)
 const POLL_INTERVAL_MS = 15_000
+const IPC_SAFE_LIMIT = 512 * 1024
+const CHUNK_TTL_MS = 60_000
+const MAX_PENDING_CHUNKS = 32
+
+interface PendingChunkEntry {
+  expiresAt: number
+  total: number
+  chunks: Map<number, string>
+}
+
+const pendingChunks = new Map<string, PendingChunkEntry>()
+
+function pruneExpiredChunks(now = Date.now()): void {
+  for (const [id, entry] of pendingChunks) {
+    if (entry.expiresAt <= now) {
+      pendingChunks.delete(id)
+    }
+  }
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff
+}
+
+export function splitStringByJsonBytes(
+  text: string,
+  maxJsonBytes: number = IPC_SAFE_LIMIT
+): string[] {
+  if (!Number.isFinite(maxJsonBytes) || maxJsonBytes < 16) {
+    throw new Error(`maxJsonBytes must be at least 16, got ${maxJsonBytes}`)
+  }
+  if (text.length === 0) return ['']
+
+  const chunks: string[] = []
+  let pos = 0
+  while (pos < text.length) {
+    let hi = Math.min(text.length, pos + maxJsonBytes)
+    if (hi < text.length && isHighSurrogate(text.charCodeAt(hi - 1))) {
+      hi -= 1
+    }
+    let lo = pos
+    while (lo < hi) {
+      let mid = Math.floor((lo + hi + 1) / 2)
+      if (mid < text.length && isHighSurrogate(text.charCodeAt(mid - 1))) {
+        if (mid - 1 > lo) {
+          mid -= 1
+        } else if (mid + 1 <= hi && isLowSurrogate(text.charCodeAt(mid))) {
+          mid += 1
+        }
+      }
+      const slice = text.slice(pos, mid)
+      if (Buffer.byteLength(JSON.stringify(slice), 'utf8') <= maxJsonBytes) {
+        lo = mid
+      } else {
+        hi = mid - 1
+        if (hi > lo && isHighSurrogate(text.charCodeAt(hi - 1))) {
+          hi -= 1
+        }
+      }
+    }
+    if (lo <= pos) {
+      throw new Error(`Single character at index ${pos} exceeds maxJsonBytes=${maxJsonBytes}`)
+    }
+    chunks.push(text.slice(pos, lo))
+    pos = lo
+  }
+  return chunks
+}
+
+export function getWbFetchChunk(req: WbFetchChunkRequest): WbFetchChunkResponse {
+  pruneExpiredChunks()
+  if (!req || typeof req.chunkId !== 'string' || !req.chunkId) {
+    throw new Error('wb.fetch.chunk requires a non-empty chunkId')
+  }
+  if (!Number.isInteger(req.index)) {
+    throw new Error('wb.fetch.chunk requires an integer index')
+  }
+  const entry = pendingChunks.get(req.chunkId)
+  if (!entry) {
+    throw new Error(`wb.fetch chunk not found or expired: ${req.chunkId}`)
+  }
+  if (req.index < 1 || req.index >= entry.total) {
+    throw new Error(`wb.fetch chunk index out of range: ${req.index} (total=${entry.total})`)
+  }
+  const chunk = entry.chunks.get(req.index)
+  if (chunk === undefined) {
+    throw new Error(`wb.fetch chunk already consumed or missing: ${req.chunkId}[${req.index}]`)
+  }
+  entry.chunks.delete(req.index)
+  if (entry.chunks.size === 0) {
+    pendingChunks.delete(req.chunkId)
+  }
+  return { chunk }
+}
+
+export function clearWbFetchChunks(): void {
+  pendingChunks.clear()
+}
 
 let pollTimer: ReturnType<typeof setInterval> | undefined
 let pollingInFlight = false
@@ -122,7 +230,52 @@ export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse
     outHeaders[k] = v
   })
   const body = await res.text()
-  return { status: res.status, headers: outHeaders, body }
+  const directResponse: WbFetchResponse = { status: res.status, headers: outHeaders, body }
+  if (Buffer.byteLength(JSON.stringify(directResponse), 'utf8') <= IPC_SAFE_LIMIT) {
+    return directResponse
+  }
+
+  const envelopeOverhead = Buffer.byteLength(
+    JSON.stringify({
+      status: res.status,
+      headers: outHeaders,
+      body: '',
+      chunkId: 'x'.repeat(36),
+      chunkCount: 9999
+    }),
+    'utf8'
+  )
+  const chunkBudget = Math.max(64 * 1024, IPC_SAFE_LIMIT - envelopeOverhead)
+  const chunks = splitStringByJsonBytes(body, chunkBudget)
+  if (chunks.length <= 1) {
+    return directResponse
+  }
+
+  pruneExpiredChunks()
+  while (pendingChunks.size >= MAX_PENDING_CHUNKS) {
+    const oldestKey = pendingChunks.keys().next().value
+    if (oldestKey === undefined) break
+    pendingChunks.delete(oldestKey)
+  }
+
+  const chunkId = randomUUID()
+  const tailChunks = new Map<number, string>()
+  for (let i = 1; i < chunks.length; i++) {
+    tailChunks.set(i, chunks[i])
+  }
+  pendingChunks.set(chunkId, {
+    expiresAt: Date.now() + CHUNK_TTL_MS,
+    total: chunks.length,
+    chunks: tailChunks
+  })
+
+  return {
+    status: res.status,
+    headers: outHeaders,
+    body: chunks[0],
+    chunkId,
+    chunkCount: chunks.length
+  }
 }
 
 export function formatWbStatusBar(data: unknown): {
@@ -204,6 +357,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wb.fetch', async (req) => {
     return proxyWbFetch(req)
   })
+  orca.panels.handle('wb.fetch.chunk', async (req) => {
+    return getWbFetchChunk(req)
+  })
 
   orca.commands.register('open-workbench', async () => {
     try {
@@ -243,4 +399,5 @@ export function deactivate(): void {
     clearInterval(pollTimer)
     pollTimer = undefined
   }
+  clearWbFetchChunks()
 }
