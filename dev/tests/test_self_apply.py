@@ -465,6 +465,57 @@ class ApplyTests(Base):
         self.assertEqual(sleeps_push, [2.0, 4.0])
         self.assertEqual(self.reinstall_calls(), [])
 
+    def test_wi_84fdebc1_non_transient_fetch_and_ssl_and_refspec_errors_do_not_retry(self):
+        """[WI-84fdebc1, D-5468c4ec] permission/host-key/refspec/SHA-with-502/SSL-cert errors never retry."""
+        self.branch(name="autopilot/no-retry-fetch")
+        for stderr in (
+            "ERROR: Permission to org/repo.git denied to user.\nfatal: Could not read from remote repository.",
+            "Host key verification failed.\nfatal: Could not read from remote repository.",
+            "fatal: couldn't find remote ref main",
+            "error: src refspec deadbeef502deadbeef does not match any",
+            "fatal: unable to access 'https://example.test/repo.git/': SSL certificate problem: unable to get local issuer certificate",
+        ):
+            with self.subTest(stderr=stderr):
+                sleeps: list[float] = []
+                fetch_calls = 0
+
+                def run(argv, timeout, err=stderr):
+                    nonlocal fetch_calls
+                    if argv[0] == "git" and "fetch" in argv:
+                        fetch_calls += 1
+                        return subprocess.CompletedProcess(argv, 128, "", err)
+                    return self.run_cmd(argv, timeout)
+
+                out = self_apply.apply(self.repo, "autopilot/no-retry-fetch", run=run, home=self.home, sleep=sleeps.append)
+                self.assertEqual(out["code"], "fetch_failed", out)
+                self.assertEqual(fetch_calls, 1)
+                self.assertEqual(sleeps, [])
+
+    def test_wi_84fdebc1_transient_hung_up_and_http_503_retry_and_succeed(self):
+        """[WI-84fdebc1, D-5468c4ec] 'the remote end hung up unexpectedly' and 'returned error: 503' retry."""
+        for idx, stderr in enumerate((
+            "fatal: the remote end hung up unexpectedly",
+            "fatal: unable to access 'https://example.test/repo.git/': The requested URL returned error: 503",
+        )):
+            with self.subTest(stderr=stderr):
+                bname = f"autopilot/transient-{idx}"
+                self.branch(name=bname, files=((f"tr{idx}.txt", "t\n"),))
+                sleeps: list[float] = []
+                fetch_calls = 0
+
+                def run(argv, timeout, err=stderr):
+                    nonlocal fetch_calls
+                    if argv[0] == "git" and "fetch" in argv:
+                        fetch_calls += 1
+                        if fetch_calls == 1:
+                            return subprocess.CompletedProcess(argv, 128, "", err)
+                    return self.run_cmd(argv, timeout)
+
+                out = self_apply.apply(self.repo, bname, run=run, home=self.home, sleep=sleeps.append)
+                self.assertTrue(out["ok"], out)
+                self.assertEqual(fetch_calls, 4)  # 2 attempts on initial fetch + 1 each on post-check and post-review
+                self.assertEqual(sleeps, [2.0])
+
 
 class CommandTests(Base):
     """`delivery.py self-apply <branch>`: the same guarded path, started by a person's agent."""

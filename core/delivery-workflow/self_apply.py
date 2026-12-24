@@ -116,6 +116,18 @@ _NON_TRANSIENT_GIT_ERRORS = (
     "rejected",
     "authentication failed",
     "permission denied",
+    "permission to ",
+    "not allowed to push",
+    "access denied",
+    "host key verification failed",
+    "repository not found",
+    "does not appear to be a git repository",
+    "couldn't find remote ref",
+    "does not match any",
+    "returned error: 401",
+    "returned error: 403",
+    "ssl certificate problem",
+    "certificate verify failed",
 )
 _TRANSIENT_GIT_ERRORS = (
     "connection closed",
@@ -123,15 +135,23 @@ _TRANSIENT_GIT_ERRORS = (
     "connection refused",
     "timed out",
     "timeout",
-    "could not read from remote",
     "temporary failure",
-    "eof",
     "broken pipe",
-    "ssl",
-    "tls",
-    "502",
-    "503",
-    "504",
+    "the remote end hung up unexpectedly",
+    "kex_exchange_identification",
+    "could not resolve host",
+    "network is unreachable",
+    "early eof",
+    "unexpected eof",
+    "eof occurred in violation of protocol",
+    "ssl_error_syscall",
+    "tls handshake",
+    "gnutls_handshake() failed",
+    "ssl_read",
+)
+_TRANSIENT_HTTP_STATUS_RE = re.compile(
+    r"\b(?:http(?:/\d(?:\.\d)?)?\s+|returned error:\s*)(?:502|503|504)\b",
+    re.IGNORECASE,
 )
 
 
@@ -140,7 +160,7 @@ def _is_transient_git_error(proc: subprocess.CompletedProcess) -> bool:
     text = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
     if any(tok in text for tok in _NON_TRANSIENT_GIT_ERRORS):
         return False
-    return any(tok in text for tok in _TRANSIENT_GIT_ERRORS)
+    return any(tok in text for tok in _TRANSIENT_GIT_ERRORS) or bool(_TRANSIENT_HTTP_STATUS_RE.search(text))
 
 
 def _tail(proc: subprocess.CompletedProcess, n: int = 5) -> str:
