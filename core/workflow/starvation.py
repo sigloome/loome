@@ -9,14 +9,16 @@ cooldown suppression. Persists minimal state atomically (`0o600`), refusing syml
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import tempfile
-import time
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from . import admission
+
+_LOG = logging.getLogger(__name__)
 STATE_NAME = "starvation-state.json"
 DEFAULT_THRESHOLD_MIN = 30.0
 DEFAULT_COOLDOWN_MIN = 60.0
@@ -24,14 +26,6 @@ DEFAULT_COOLDOWN_MIN = 60.0
 
 def state_path(state_root: Path | str) -> Path:
     return Path(state_root) / "workflow" / STATE_NAME
-
-
-def _epoch(now: Any) -> float:
-    if now is None:
-        return time.time()
-    if isinstance(now, datetime):
-        return now.timestamp()
-    return float(now)
 
 
 def _valid_ts(value: Any) -> float | None:
@@ -98,6 +92,8 @@ def _optional_minutes(value: Any, name: str) -> float | None:
     out = float(value)
     if not math.isfinite(out):
         raise ValueError(f"{name} must be finite, got {value!r}")
+    if out < 0:
+        raise ValueError(f"{name} must be >= 0, got {value!r}")
     return out
 
 
@@ -124,7 +120,7 @@ def check(
     if _is_symlinked(path):
         return None
 
-    t_now = _epoch(now)
+    t_now = admission.epoch(now)
     state = _load_state(path)
     orig = dict(state)
 
@@ -141,8 +137,8 @@ def check(
         if record and state != orig:
             try:
                 _write_state(path, state)
-            except OSError:
-                pass
+            except OSError as exc:
+                _LOG.warning("starvation state not saved: %s", exc)
         return None
 
     since_t = state["since_t"]
@@ -175,6 +171,6 @@ def check(
     if record and state != orig:
         try:
             _write_state(path, state)
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOG.warning("starvation state not saved: %s", exc)
     return event

@@ -21,10 +21,12 @@ state itself.
 
 Fail closed: a reading that is None for an enabled signal is itself a pause reason, and
 so is an unusable reader, a bad reading type or a bad config value (optional load/uptime/
-CPU keys omitted by older custom readers are skipped when absent, and fail closed if
-present as None). Only a disabled threshold (set to null in config, or 0 for
-boot_cooldown_sec) skips a signal. A run that is already running is never stopped by
-this module.
+CPU keys omitted by older custom readers are skipped when absent; unreadable CPU% stays
+paused if a CPU hysteresis pause is already active, warms up on a valid initial
+`cpu_ticks` baseline, and otherwise falls back to `load_max_per_core` when enabled with
+`load_1m` present, failing closed when that fallback is unavailable or disabled). Only a
+disabled threshold (set to null in config, or 0 for boot_cooldown_sec) skips a signal.
+A run that is already running is never stopped by this module.
 """
 
 from __future__ import annotations
@@ -243,10 +245,25 @@ def _sanitize_top_processes(raw: Any, limit: int = 5) -> list[dict[str, Any]]:
         if cls not in _PROCESS_CLASSES:
             cls = "external"
         try:
-            pid = int(item["pid"])
-            ppid = int(item.get("ppid", 0))
-            cpu_pct = round(max(0.0, float(item.get("cpu_pct", 0.0))), 1)
-            rss_mib = round(max(0.0, float(item.get("rss_mib", 0.0))), 1)
+            raw_pid = item["pid"]
+            raw_ppid = item.get("ppid", 0)
+            raw_cpu = item.get("cpu_pct", 0.0)
+            raw_rss = item.get("rss_mib", 0.0)
+            if (
+                isinstance(raw_pid, bool)
+                or isinstance(raw_ppid, bool)
+                or isinstance(raw_cpu, bool)
+                or isinstance(raw_rss, bool)
+            ):
+                continue
+            pid = int(raw_pid)
+            ppid = int(raw_ppid)
+            cpu_f = float(raw_cpu)
+            rss_f = float(raw_rss)
+            if not math.isfinite(cpu_f) or not math.isfinite(rss_f):
+                continue
+            cpu_pct = round(max(0.0, cpu_f), 1)
+            rss_mib = round(max(0.0, rss_f), 1)
         except (KeyError, TypeError, ValueError):
             continue
         out.append({
@@ -494,14 +511,14 @@ def _evaluate(
 
         if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
             max_background_slots = 1
-    elif (
-        cpu_pause is not None
-        and has_cpu_keys
-        and signal_pct is None
-        and not warming_up_ticks
-        and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
-    ):
-        reasons.append("CPU utilization unreadable")
+    elif cpu_pause is not None and has_cpu_keys and signal_pct is None:
+        if state.get("cpu_paused"):
+            reasons.append("CPU utilization unreadable while CPU hysteresis pause is active")
+        elif (
+            not warming_up_ticks
+            and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
+        ):
+            reasons.append("CPU utilization unreadable")
 
     if record and has_cpu_keys and state_dirty and not state_symlinked:
         try:
@@ -510,9 +527,9 @@ def _evaluate(
             notes.append(f"admission state not saved: {exc}")
 
     # 1-minute load average per CPU core.
-    # Demoted to `load_extreme_per_core` when real CPU% is present and valid; otherwise keeps
-    # the legacy `load_max_per_core` threshold for older custom readers or unreadable CPU%.
-    if cpu_signal_valid:
+    # Demoted to `load_extreme_per_core` only when CPU% gating is active and valid; otherwise
+    # keeps the legacy `load_max_per_core` threshold for older readers, disabled CPU%, or unreadable CPU%.
+    if cpu_pause is not None and cpu_signal_valid:
         load_key = "load_extreme_per_core"
         load_max = cfg.get("load_extreme_per_core")
     else:

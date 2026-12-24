@@ -148,9 +148,7 @@ def _ratio_to_pct(value: Any) -> float | None:
     num = float(value)
     if not math.isfinite(num) or num < 0:
         return None
-    if num <= 1.0:
-        num *= 100.0
-    return round(max(0.0, min(100.0, num)), 2)
+    return round(min(100.0, num * 100.0), 2)
 
 
 def _finite_float(value: Any) -> float | None:
@@ -314,20 +312,18 @@ def _safe_proc_name(raw: str) -> str:
     return (text or "unknown")[:48]
 
 
+_LOOME_MARKERS = ("/.loome/", "/loome/", "loome-wt-", "/autopilot/worktrees/")
+
+
 def classify_process(name: str, args: str | None = None) -> str:
     """Structurally classify a process by script/path identity without free-text wordlists."""
     haystack = (args if args is not None else name).lower()
+    in_loome = any(marker in haystack for marker in _LOOME_MARKERS)
     if "self_apply" in haystack or "self-apply" in haystack or "loome-self-apply" in haystack:
         return "loome_self_apply"
-    if "dev/run_tests.py" in haystack or "dev/check.sh" in haystack or "unittest" in haystack:
+    if "dev/run_tests.py" in haystack or "dev/check.sh" in haystack or (in_loome and "unittest" in haystack):
         return "loome_test"
-    if (
-        "/.loome/" in haystack
-        or "/loome/" in haystack
-        or "loome-wt-" in haystack
-        or "delivery.py" in haystack
-        or "autopilot.py" in haystack
-    ):
+    if in_loome or "delivery.py" in haystack or "autopilot.py" in haystack:
         return "loome_run"
     return "external"
 
@@ -352,6 +348,8 @@ def parse_top_processes(
             cpu_pct = float(parts[2])
             rss_kib = int(parts[3])
         except ValueError:
+            continue
+        if not math.isfinite(cpu_pct):
             continue
         raw_comm = parts[4]
         name = _safe_proc_name(raw_comm)

@@ -412,6 +412,13 @@ class MacosReaderTests(unittest.TestCase):
         cls.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.mod)
 
+    def setUp(self):
+        self._saved_ticks = self.mod._last_cpu_ticks
+        self.mod._last_cpu_ticks = None
+
+    def tearDown(self):
+        self.mod._last_cpu_ticks = self._saved_ticks
+
     def test_ap1_ac8_parsers(self):
         """[AP1.AC8] vm_stat, swapusage and pressure parsers on sample text."""
         vm = ("Mach Virtual Memory Statistics: (page size of 16384 bytes)\n"
@@ -431,6 +438,8 @@ class MacosReaderTests(unittest.TestCase):
     def test_ap1_ac8_failed_subreads_give_none(self):
         """[AP1.AC8] failing commands yield None per key, never an exception."""
         with mock.patch.dict(os.environ, {"LOOME_NO_MACMON": "1"}), \
+                mock.patch.object(self.mod, "read_mach_cpu_ticks", return_value=None), \
+                mock.patch.object(self.mod.time, "sleep", return_value=None), \
                 mock.patch.object(self.mod, "_run", return_value=None):
             out = self.mod.read(tempfile.gettempdir())
         self.assertEqual(out["compressed"], None)
@@ -466,6 +475,8 @@ class MacosReaderTests(unittest.TestCase):
         )
         self.assertIsNone(self.mod.parse_boottime_sec("garbage"))
         with mock.patch.dict(os.environ, {"LOOME_NO_MACMON": "1"}), \
+                mock.patch.object(self.mod, "read_mach_cpu_ticks", return_value=None), \
+                mock.patch.object(self.mod.time, "sleep", return_value=None), \
                 mock.patch.object(self.mod, "_run", side_effect=lambda *argv: (
                 "{ sec = 1000, usec = 0 }" if "kern.boottime" in argv else None)), \
                 mock.patch.object(self.mod.os, "getloadavg", return_value=(3.25, 2.0, 1.5)), \
@@ -477,6 +488,8 @@ class MacosReaderTests(unittest.TestCase):
         self.assertAlmostEqual(out["uptime_s"], 300.0)
 
         with mock.patch.dict(os.environ, {"LOOME_NO_MACMON": "1"}), \
+                mock.patch.object(self.mod, "read_mach_cpu_ticks", return_value=None), \
+                mock.patch.object(self.mod.time, "sleep", return_value=None), \
                 mock.patch.object(self.mod, "_run", side_effect=lambda *argv: (
                 "8\n" if "hw.ncpu" in argv else None)), \
                 mock.patch.object(self.mod.os, "getloadavg", side_effect=OSError("unavailable")), \
@@ -639,6 +652,13 @@ class MacosCpuAndMacmonTests(unittest.TestCase):
         cls.mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.mod)
 
+    def setUp(self):
+        self._saved_ticks = self.mod._last_cpu_ticks
+        self.mod._last_cpu_ticks = None
+
+    def tearDown(self):
+        self.mod._last_cpu_ticks = self._saved_ticks
+
     def test_cpu_ticks_delta_calculation(self):
         """[WI-55bbcdff] Mach CPU tick deltas compute busy percentage accurately and reject wraps/zeros."""
         prev = (1000, 500, 8500, 0)
@@ -684,9 +704,46 @@ class MacosCpuAndMacmonTests(unittest.TestCase):
         self.assertIsNone(self.mod._ratio_to_pct(float("nan")))
         self.assertIsNone(self.mod._ratio_to_pct(float("inf")))
         self.assertIsNone(self.mod._ratio_to_pct(float("-inf")))
+        # Unconditional ratio scaling clamps float rounding > 1.0 to 100.0 (not 1.0%).
+        self.assertAlmostEqual(self.mod._ratio_to_pct(1.0001), 100.0)
+        self.assertAlmostEqual(self.mod._ratio_to_pct(0.0), 0.0)
 
         self.assertEqual(self.mod.parse_macmon_json("not json"), {})
         self.assertEqual(self.mod.parse_macmon_json(""), {})
+
+    def test_macmon_read_branches_and_warm_read_forwarding(self):
+        """[WI-55bbcdff] _read_macmon handles non-zero/empty/valid JSON and read() forwards enrichment on warm call."""
+        valid_json = json.dumps({
+            "cpu_usage_pct": 0.55,
+            "pcpu_usage": [3000, 0.72],
+            "ecpu_usage": [2000, 0.25],
+            "temp": {"cpu_temp_avg": 68.5},
+            "chip_power": 24.3,
+        })
+        with mock.patch.dict(os.environ, {"LOOME_MACMON_BIN": "/fake/macmon"}):
+            os.environ.pop("LOOME_NO_MACMON", None)
+            with mock.patch.object(self.mod, "_run_bounded", return_value=None):
+                self.assertEqual(self.mod._read_macmon(), {})
+            with mock.patch.object(self.mod, "_run_bounded", return_value=""):
+                self.assertEqual(self.mod._read_macmon(), {})
+            with mock.patch.object(self.mod, "_run_bounded", return_value=valid_json):
+                parsed = self.mod._read_macmon()
+                self.assertAlmostEqual(parsed["p_core_pct"], 72.0)
+
+            # Warm read() uses _last_cpu_ticks without sleeping and forwards macmon keys.
+            self.mod._last_cpu_ticks = (1000, 500, 8500, 0)
+            with mock.patch.object(self.mod, "read_mach_cpu_ticks", return_value=(1200, 700, 9100, 0)), \
+                    mock.patch.object(self.mod.time, "sleep") as sleep_mock, \
+                    mock.patch.object(self.mod, "_run_bounded", side_effect=lambda argv, timeout: (
+                        valid_json if argv[0] == "/fake/macmon" else None
+                    )):
+                out = self.mod.read(tempfile.gettempdir())
+            sleep_mock.assert_not_called()
+            self.assertAlmostEqual(out["cpu_pct"], 40.0)
+            self.assertAlmostEqual(out["p_core_pct"], 72.0)
+            self.assertAlmostEqual(out["e_core_pct"], 25.0)
+            self.assertAlmostEqual(out["soc_temp_c"], 68.5)
+            self.assertAlmostEqual(out["package_watts"], 24.3)
 
     def test_macmon_fallback_when_missing_disabled_or_times_out(self):
         """[WI-55bbcdff] missing, opted-out, failing, or timed-out macmon never breaks read()."""
@@ -758,6 +815,37 @@ class MacosCpuAndMacmonTests(unittest.TestCase):
             self.assertNotIn("token", entry["name"])
             self.assertNotIn("secret", entry["name"])
 
+        # unittest outside loome paths is external; inside loome paths is loome_test;
+        # /autopilot/worktrees/ classifies as loome_run.
+        self.assertEqual(self.mod.classify_process("python3", "python3 -m unittest tests/test_app.py"), "external")
+        self.assertEqual(
+            self.mod.classify_process("python3", "python3 -m unittest /Users/me/code/loome/dev/tests/test_x.py"),
+            "loome_test",
+        )
+        self.assertEqual(
+            self.mod.classify_process("python3", "python3 /Users/me/.loome/local/autopilot/worktrees/foo/run.py"),
+            "loome_run",
+        )
+        # Non-finite cpu_pct rows are skipped cleanly.
+        self.assertEqual(self.mod.parse_top_processes("999 1 nan 1024 python3\n888 1 inf 1024 node"), [])
+
+    def test_top_processes_two_step_ps(self):
+        """[WI-55bbcdff] top_processes() runs two-step ps and falls back cleanly when argv lookup fails."""
+        ps_list = "10 1 55.0 2048 python3\n20 1 12.0 1024 WindowServer\n"
+        ps_args = "10 python3 /Users/me/.loome/local/autopilot/worktrees/w1/dev/run_tests.py\n20 WindowServer\n"
+        with mock.patch.object(self.mod, "_run", return_value=ps_list), \
+                mock.patch.object(self.mod, "_run_bounded", return_value=ps_args):
+            procs = self.mod.top_processes(limit=5)
+        self.assertEqual(len(procs), 2)
+        self.assertEqual(procs[0]["class"], "loome_test")
+        self.assertEqual(procs[1]["class"], "external")
+
+        with mock.patch.object(self.mod, "_run", return_value=ps_list), \
+                mock.patch.object(self.mod, "_run_bounded", return_value=None):
+            fallback = self.mod.top_processes(limit=5)
+        self.assertEqual([p["pid"] for p in fallback], [10, 20])
+        self.assertEqual(fallback[0]["class"], "external")
+
 
 class AdmissionCpuHysteresisTests(TmpCase):
     def check(self, data, *, reader=None, **kw):
@@ -803,6 +891,160 @@ class AdmissionCpuHysteresisTests(TmpCase):
         )
         self.assertFalse(d.admit)
         self.assertIn("CPU utilization unreadable", d.reasons)
+
+    def test_cpu_pause_null_does_not_demote_load_and_active_pause_fails_closed(self):
+        """[WI-55bbcdff] cpu_pause_pct=None keeps load_max_per_core=0.85; active pause stays paused on None CPU."""
+        cfg_off = autopilot_config.load(self.root)
+        cfg_off["admission"]["cpu_pause_pct"] = None
+        # 18 cores * 0.85 = 15.3; load 20.0 MUST pause even with valid cpu_pct=30.0.
+        d_off = self.check(
+            reading(load_1m=20.0, cpu_count=18, cpu_pct=30.0),
+            config=cfg_off, record=False, now=1000.0,
+        )
+        self.assertFalse(d_off.admit)
+        self.assertIn("1m load average 20.00", d_off.reasons[0])
+
+        # Trigger active CPU hysteresis pause, then feed unreadable CPU with low load_1m.
+        cfg = autopilot_config.load(self.root)
+        self.assertTrue(self.check(reading(cpu_pct=90.0), config=cfg, now=1000.0).admit)
+        self.assertFalse(self.check(reading(cpu_pct=90.0), config=cfg, now=1060.0).admit)
+        d_unreadable = self.check(
+            reading(cpu_pct=None, cpu_ticks=None, load_1m=1.0, cpu_count=18),
+            config=cfg, now=1120.0,
+        )
+        self.assertFalse(d_unreadable.admit)
+        self.assertTrue(any("hysteresis pause is active" in r for r in d_unreadable.reasons))
+        # Recovery below resume threshold clears the pause.
+        self.assertTrue(self.check(reading(cpu_pct=65.0), config=cfg, now=1180.0).admit)
+
+    def test_cpu_non_consecutive_reset_and_exact_boundaries(self):
+        """[WI-55bbcdff] non-consecutive spikes reset counter; exact 85.0/84.9, 65.0/65.1, 60.0/59.9 boundaries."""
+        cfg = autopilot_config.load(self.root)
+        # Non-consecutive: 85.0 (1/2) -> 84.9 (reset to 0) -> 85.0 (1/2, still admits).
+        self.assertTrue(self.check(reading(cpu_pct=85.0), config=cfg, now=1000.0).admit)
+        d_drop = self.check(reading(cpu_pct=84.9), config=cfg, now=1060.0)
+        self.assertTrue(d_drop.admit)
+        self.assertEqual(d_drop.max_background_slots, 1)
+        d_again = self.check(reading(cpu_pct=85.0), config=cfg, now=1120.0)
+        self.assertTrue(d_again.admit)
+        # Consecutive 85.0 -> pauses (2/2).
+        self.assertFalse(self.check(reading(cpu_pct=85.0), config=cfg, now=1180.0).admit)
+        # Hysteresis exact resume boundary: 65.1 stays paused, 65.0 resumes.
+        self.assertFalse(self.check(reading(cpu_pct=65.1), config=cfg, now=1240.0).admit)
+        d_resume = self.check(reading(cpu_pct=65.0), config=cfg, now=1300.0)
+        self.assertTrue(d_resume.admit)
+        self.assertEqual(d_resume.max_background_slots, 1)
+        # Stepped concurrency exact boundary: 60.0 caps at 1, 59.9 uncapped.
+        self.assertEqual(self.check(reading(cpu_pct=60.0), config=cfg, now=1360.0).max_background_slots, 1)
+        self.assertIsNone(self.check(reading(cpu_pct=59.9), config=cfg, now=1420.0).max_background_slots)
+
+    def test_cpu_invalid_config_and_readings_fail_closed(self):
+        """[WI-55bbcdff] invalid CPU config and reading values fail closed."""
+        for bad_cfg in (
+            {"cpu_pause_pct": 60.0, "cpu_resume_pct": 65.0},
+            {"cpu_consecutive_samples": 0},
+            {"cpu_consecutive_samples": -1},
+            {"cpu_consecutive_samples": True},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                cfg = autopilot_config.load(self.root)
+                cfg["admission"].update(bad_cfg)
+                d = self.check(reading(cpu_pct=50.0), config=cfg, record=False, now=1000.0)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
+
+        cfg = autopilot_config.load(self.root)
+        for bad_read in (
+            reading(cpu_pct=-0.1),
+            reading(cpu_pct=100.1),
+            reading(cpu_pct=float("nan")),
+            reading(cpu_pct=True),
+            reading(cpu_ticks=[1, 2, 3]),
+            reading(cpu_ticks=[1, -2, 3, 4]),
+            reading(cpu_ticks=[True, 0, 0, 0]),
+        ):
+            with self.subTest(bad_read=bad_read):
+                d = self.check(bad_read, config=cfg, record=False, now=1000.0)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
+
+    def test_cpu_clock_skew_and_tick_wraparound(self):
+        """[WI-55bbcdff] backward clock skew and counter wraparound do not cause false pauses or clear active pause."""
+        cfg = autopilot_config.load(self.root)
+        self.assertTrue(self.check(reading(cpu_ticks=[1000, 500, 8500, 0]), config=cfg, now=1000.0).admit)
+        # Backward clock skew (t_now=900 < prev_t=1000) -> skips delta cleanly.
+        d_skew = self.check(reading(cpu_ticks=[2000, 1000, 8500, 0], load_1m=1.0, cpu_count=18), config=cfg, now=900.0)
+        self.assertTrue(d_skew.admit)
+        # Tick wraparound (curr < prev) -> skips delta cleanly.
+        d_wrap = self.check(reading(cpu_ticks=[10, 5, 50, 0], load_1m=1.0, cpu_count=18), config=cfg, now=1060.0)
+        self.assertTrue(d_wrap.admit)
+
+        # While paused, wraparound keeps the pause active.
+        self.assertTrue(self.check(reading(cpu_pct=90.0), config=cfg, now=1120.0).admit)
+        self.assertFalse(self.check(reading(cpu_pct=90.0), config=cfg, now=1180.0).admit)
+        d_wrap_paused = self.check(reading(cpu_ticks=[1, 1, 10, 0], load_1m=1.0, cpu_count=18), config=cfg, now=1240.0)
+        self.assertFalse(d_wrap_paused.admit)
+        self.assertTrue(any("hysteresis pause is active" in r for r in d_wrap_paused.reasons))
+
+    def test_sociable_macos_reader_to_admission_chain(self):
+        """[WI-55bbcdff] sociable chain: macOS reader -> core admission hysteresis + top_processes attribution."""
+        import importlib.util
+        path = REPO / "adapters" / "macos" / "admission" / "reader.py"
+        spec = importlib.util.spec_from_file_location("macos_reader_chain_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        mod._last_cpu_ticks = (1000, 500, 8500, 0)
+
+        macmon_hot = json.dumps({
+            "cpu_usage_pct": 0.90,
+            "pcpu_usage": [3000, 0.92],
+            "ecpu_usage": [2000, 0.40],
+            "temp": {"cpu_temp_avg": 81.0},
+            "chip_power": 42.0,
+        })
+        ps_list = "42 1 95.0 262144 python3\n"
+        ps_args = "42 python3 /Users/me/code/loome/core/delivery-workflow/delivery.py self-apply feat/x\n"
+
+        def fake_run(*argv):
+            if "hw.memsize" in argv:
+                return str(64 * GIB)
+            if "vm.swapusage" in argv:
+                return "total = 4096.00M  used = 0.00M  free = 4096.00M"
+            if "kern.memorystatus_vm_pressure_level" in argv:
+                return "1"
+            if "kern.boottime" in argv:
+                return "{ sec = 1000, usec = 0 }"
+            if "/bin/ps" in argv:
+                return ps_list
+            return None
+
+        def fake_run_bounded(argv, timeout):
+            if argv[0] == "/fake/macmon":
+                return macmon_hot
+            if "-p" in argv:
+                return ps_args
+            return None
+
+        cfg = autopilot_config.load(self.root)
+        with mock.patch.dict(os.environ, {"LOOME_MACMON_BIN": "/fake/macmon"}), \
+                mock.patch.object(mod, "_run", side_effect=fake_run), \
+                mock.patch.object(mod, "_run_bounded", side_effect=fake_run_bounded), \
+                mock.patch.object(mod, "_disk", return_value=(200 * GIB, 500 * GIB)), \
+                mock.patch.object(mod, "read_mach_cpu_ticks", return_value=(1900, 500, 8600, 0)), \
+                mock.patch.object(mod.os, "getloadavg", return_value=(25.0, 10.0, 5.0)), \
+                mock.patch.object(mod.os, "cpu_count", return_value=18), \
+                mock.patch.object(mod.time, "time", return_value=2000.0):
+            os.environ.pop("LOOME_NO_MACMON", None)
+            d1 = admission.check("background", state_root=self.root, config=cfg, reader=mod, now=2000.0)
+            self.assertTrue(d1.admit)
+            self.assertEqual(d1.max_background_slots, 1)
+            self.assertAlmostEqual(d1.readings["p_core_pct"], 92.0)
+
+            d2 = admission.check("background", state_root=self.root, config=cfg, reader=mod, now=2060.0)
+            self.assertFalse(d2.admit)
+            self.assertTrue(any("P-core CPU" in r for r in d2.reasons))
+            self.assertEqual(d2.readings["top_processes"][0]["class"], "loome_self_apply")
+            self.assertEqual(d2.readings["top_processes"][0]["name"], "python3")
 
     def test_cpu_hysteresis_consecutive_pause_and_resume(self):
         """[WI-55bbcdff] 2 consecutive ticks >= 85% pause; stays paused at 72%; resumes at <= 65%."""
@@ -876,7 +1118,15 @@ class AdmissionCpuHysteresisTests(TmpCase):
             {"pid": i, "ppid": 1, "cpu_pct": 100.0 - i, "rss_mib": 128.0,
              "name": f"/secret/path/proc{i}?token=xyz", "class": "loome_run" if i == 1 else "bogus"}
             for i in range(1, 8)
+        ] + [
+            {"pid": True, "ppid": 1, "cpu_pct": 50.0, "rss_mib": 10.0, "name": "boolpid"},
+            {"pid": 99, "ppid": 1, "cpu_pct": float("inf"), "rss_mib": 10.0, "name": "infcpu"},
+            {"pid": 100, "ppid": 1, "cpu_pct": 10.0, "rss_mib": float("nan"), "name": "nanrss"},
         ]
+        self.assertEqual(
+            admission._sanitize_top_processes(fake_top[-3:], limit=5),
+            [],
+        )
         reader = FakeReaderWithTop(reading(load_1m=40.0, cpu_count=18, cpu_pct=50.0), top=fake_top)
         d_pause = self.check({}, reader=reader, config=cfg, now=1000.0)
         self.assertFalse(d_pause.admit)
@@ -1015,11 +1265,35 @@ class StarvationMonitorTests(TmpCase):
                 starvation.check(fresh, ready_auto_start=1, admit=True, running=0, threshold_min=bad, now=1.0)
             with self.assertRaises(TypeError):
                 starvation.check(fresh, ready_auto_start=1, admit=True, running=0, cooldown_min=bad, now=1.0)
-        for bad_f in (float("nan"), float("inf")):
+        for bad_f in (float("nan"), float("inf"), -1.0):
             with self.assertRaises(ValueError):
                 starvation.check(fresh, ready_auto_start=1, admit=True, running=0, threshold_min=bad_f, now=1.0)
             with self.assertRaises(ValueError):
                 starvation.check(fresh, ready_auto_start=1, admit=True, running=0, cooldown_min=bad_f, now=1.0)
+
+        # admit=False resets since_t while preserving last_emitted_t (cooldown stays active).
+        cd_sr = Path(tempfile.mkdtemp(dir=self.root))
+        self.assertIsNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=1000.0))
+        self.assertIsNotNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=1000.0 + 30 * 60))
+        self.assertIsNone(starvation.check(cd_sr, ready_auto_start=1, admit=False, running=0, now=1000.0 + 31 * 60))
+        # Restart timer at T=32m; at T=62m (30m starved, only 32m after emission < 60m cooldown) suppressed.
+        self.assertIsNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=1000.0 + 32 * 60))
+        self.assertIsNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=1000.0 + 62 * 60))
+        # At T=90m (60m after emission) fires again.
+        self.assertIsNotNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=1000.0 + 90 * 60))
+
+        # reset() clears state and refuses symlinks.
+        self.assertTrue(starvation.state_path(cd_sr).is_file())
+        starvation.reset(cd_sr)
+        self.assertFalse(starvation.state_path(cd_sr).exists())
+        starvation.reset(self.root)  # symlinked path must remain untouched
+        self.assertTrue(target.is_file())
+
+        # _write_state OSError logs a warning instead of failing silently.
+        with mock.patch.object(starvation, "_write_state", side_effect=OSError("disk full")), \
+                self.assertLogs(starvation._LOG.name, level="WARNING") as logs:
+            self.assertIsNone(starvation.check(cd_sr, ready_auto_start=1, admit=True, running=0, now=2000.0))
+        self.assertTrue(any("disk full" in msg for msg in logs.output))
 
         # record=False leaves no files.
         self.assertIsNone(starvation.check(
