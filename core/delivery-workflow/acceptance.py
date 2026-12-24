@@ -9,6 +9,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import json
 import subprocess
 
 import apply_review
@@ -118,12 +119,12 @@ MAX_PARENT_DEPTH = 20
 
 def is_h4_item(item: dict) -> bool:
     """True for H4 branch/delivery acceptance HITL items."""
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or item.get("hard_gate"):
         return False
-    if item.get("gate") == "H4":
-        return True
     choices = list(item.get("choices") or [])
-    return item.get("hitl_type") == "acceptance_release" and choices == ["accept", "rework"]
+    if not ("accept" in choices and "rework" in choices):
+        return False
+    return item.get("gate") == "H4" or item.get("hitl_type") == "acceptance_release"
 
 
 def _normalize_wi(raw: dict) -> dict:
@@ -189,7 +190,7 @@ def resolve_root_work_item(
                         if k:
                             wi_index[str(k)] = wi
                     return wi
-            except (data_mod.DataError, Exception):  # noqa: BLE001
+            except data_mod.DataError:
                 return None
         return None
 
@@ -199,10 +200,11 @@ def resolve_root_work_item(
 
     seen: set[str] = set()
     for _ in range(MAX_PARENT_DEPTH):
-        cid = str(cur.get("id") or cur.get("alias") or "")
-        if cid in seen:
+        cid = str(cur.get("id") or cur.get("alias") or cur.get("number") or "")
+        if cid and cid in seen:
             break
-        seen.add(cid)
+        if cid:
+            seen.add(cid)
         parent_ref = cur.get("parent")
         if not parent_ref:
             break
@@ -211,43 +213,78 @@ def resolve_root_work_item(
             break
         cur = parent_wi
 
-    root_key = str(cur.get("id") or cur.get("alias") or ref_or_id)
+    root_key = str(cur.get("id") or cur.get("alias") or cur.get("number") or ref_or_id)
     return root_key, cur
 
 
-def _extract_test_status(run: dict | None, outcome: dict | None) -> str:
-    """Return structural test status from run/outcome fields without free-text parsing."""
-    for src in (outcome or {}, run or {}):
-        for key in ("test_status", "tests", "checks"):
-            val = src.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip().lower()
-            if isinstance(val, dict):
-                st = val.get("status") or val.get("result")
-                if isinstance(st, str) and st.strip():
-                    return st.strip().lower()
-                if val.get("ok") is True:
-                    return "pass"
-                if val.get("ok") is False:
-                    return "fail"
+def _wi_refs(wi: dict | None, *extra: str | None) -> list[str]:
+    """Return deduplicated non-empty identifiers for a work item."""
+    out: list[str] = []
+    seen: set[str] = set()
+    candidates = [
+        *((wi.get(k) for k in ("id", "alias", "number", "full_number")) if wi else ()),
+        *extra,
+    ]
+    for raw in candidates:
+        if raw:
+            s = str(raw).strip()
+            if s and s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out
+
+
+def _index_testruns_by_target(db) -> dict[str, dict]:
+    """Query `testrun` records from `db` and return the latest non-expected-fail run per target ref."""
+    if db is None:
+        return {}
+    try:
+        rows = db.q(kind="testrun") or []
+    except data_mod.DataError:
+        return {}
+    by_target: dict[str, dict] = {}
+    for rec in sorted(rows, key=lambda r: (str((r.get("data") or {}).get("at") or r.get("updated_at") or ""), str(r.get("id") or ""))):
+        d = rec.get("data") or {}
+        if d.get("expect") == "fail":
+            continue
+        for target in d.get("verifies") or ():
+            if target:
+                by_target[str(target).upper()] = d
+    return by_target
+
+
+def _extract_test_status(wi: dict | None, wi_ref: str | None, testruns_by_target: dict[str, dict]) -> str:
+    """Return structural test status from real `testrun` records verifying this work item."""
+    if not testruns_by_target:
+        return "unknown"
+    for ref in _wi_refs(wi, wi_ref):
+        tr = testruns_by_target.get(ref.upper())
+        if tr:
+            outcome = str(tr.get("outcome") or "").strip().lower()
+            if outcome == "passed":
+                return "pass"
+            if outcome in ("failed", "error"):
+                return "fail"
     return "unknown"
 
 
-def _extract_review_status(run: dict | None, outcome: dict | None) -> str:
-    """Return structural review/acceptance status from run/outcome fields."""
-    for src in (outcome or {}, run or {}):
-        for key in ("review_status", "review", "acceptance"):
-            val = src.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip().lower()
-            if isinstance(val, dict):
-                st = val.get("status") or val.get("verdict")
-                if isinstance(st, str) and st.strip():
-                    return st.strip().lower()
-                if val.get("ok") is True:
-                    return "pass"
-                if val.get("ok") is False:
-                    return "fail"
+def _extract_review_status(run: dict | None) -> str:
+    """Return structural review/acceptance verdict from real `start_args.autopilot` fields if present."""
+    if not isinstance(run, dict):
+        return "unknown"
+    sa = run.get("start_args")
+    if isinstance(sa, str):
+        try:
+            sa = json.loads(sa)
+        except ValueError:
+            sa = None
+    ap = sa.get("autopilot") if isinstance(sa, dict) else None
+    if not isinstance(ap, dict):
+        return "unknown"
+    if ap.get("accepted") == "agent":
+        return "pass"
+    if ap.get("review_must_fix") or ap.get("auto_continue_stopped") in ("max_attempts", "loop_detected"):
+        return "fail"
     return "unknown"
 
 
@@ -274,10 +311,17 @@ def _item_sort_key(item: dict) -> tuple[str, str, str]:
     )
 
 
-def _child_entry(item: dict, run: dict | None, wi: dict | None, superseded_ids: list[str]) -> dict:
+def _child_entry(
+    item: dict,
+    run: dict | None,
+    wi: dict | None,
+    superseded_ids: list[str],
+    testruns_by_target: dict[str, dict],
+) -> dict:
     origin = item.get("origin") or {}
     outcome = item.get("outcome") if isinstance(item.get("outcome"), dict) else None
     wi_ref = _wi_ref_of(wi, (run or {}).get("work_item_ref") or origin.get("ref"))
+    wi_refs = _wi_refs(wi, wi_ref)
     repos = list((wi or {}).get("repos") or [])
     branch = (run or {}).get("branch")
     return {
@@ -288,12 +332,16 @@ def _child_entry(item: dict, run: dict | None, wi: dict | None, superseded_ids: 
         "choices": list(item.get("choices") or []),
         "run_id": origin.get("run_id"),
         "work_item_id": (wi or {}).get("id"),
+        "work_item_alias": (wi or {}).get("alias"),
+        "work_item_number": (wi or {}).get("number"),
+        "work_item_full_number": (wi or {}).get("full_number"),
         "work_item_ref": wi_ref,
+        "work_item_refs": wi_refs,
         "work_item_title": (wi or {}).get("title") or item.get("title"),
         "branch": branch,
         "repos": repos,
-        "test_status": _extract_test_status(run, outcome),
-        "review_status": _extract_review_status(run, outcome),
+        "test_status": _extract_test_status(wi, wi_ref, testruns_by_target),
+        "review_status": _extract_review_status(run),
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at") or item.get("created_at"),
         "superseded_ids": list(superseded_ids),
@@ -316,6 +364,7 @@ def group_h4_items(
     """
     runs = runs_by_id or {}
     wi_index = build_work_item_index(work_items_list)
+    testruns_by_target = _index_testruns_by_target(db)
 
     by_work_item: dict[str, list[tuple[dict, dict | None, dict | None, str, dict | None]]] = {}
     for item in hitl_items or ():
@@ -336,7 +385,7 @@ def group_h4_items(
                     for k in (wi.get("id"), wi.get("alias"), wi.get("number"), wi.get("full_number")):
                         if k:
                             wi_index[str(k)] = wi
-            except (data_mod.DataError, Exception):  # noqa: BLE001
+            except data_mod.DataError:
                 wi = None
 
         if wi_ref:
@@ -355,17 +404,22 @@ def group_h4_items(
         candidates.sort(key=lambda t: _item_sort_key(t[0]), reverse=True)
         latest_item, latest_run, latest_wi, group_key, root_wi = candidates[0]
         superseded_ids = [t[0]["id"] for t in candidates[1:]]
-        child = _child_entry(latest_item, latest_run, latest_wi, superseded_ids)
+        child = _child_entry(latest_item, latest_run, latest_wi, superseded_ids, testruns_by_target)
 
         grp = grouped.get(group_key)
         if grp is None:
             root_ref = _wi_ref_of(root_wi, child.get("work_item_ref") or group_key)
+            root_refs = _wi_refs(root_wi, root_ref, group_key)
             root_title = (root_wi or {}).get("title") or child.get("work_item_title") or latest_item.get("title")
             grp = {
                 "group_key": group_key,
                 "root_work_item": {
                     "id": (root_wi or {}).get("id"),
+                    "alias": (root_wi or {}).get("alias"),
+                    "number": (root_wi or {}).get("number"),
+                    "full_number": (root_wi or {}).get("full_number"),
                     "ref": root_ref,
+                    "refs": root_refs,
                     "title": root_title,
                     "status": (root_wi or {}).get("status"),
                     "repos": list((root_wi or {}).get("repos") or []),
@@ -423,17 +477,20 @@ def group_h4_items(
 
 
 def find_h4_group(groups: list[dict], target: str) -> dict | None:
-    """Find an H4 group matching a group_key, root ref/id, child ref/id, or HITL item id."""
+    """Find an H4 group matching a group_key, any root identifier, any child identifier, or HITL item id."""
     t = str(target or "").strip()
     if not t:
         return None
     for g in groups:
         root = g.get("root_work_item") or {}
-        if t in (g.get("group_key"), root.get("id"), root.get("ref")):
+        if t in (g.get("group_key"), root.get("id"), root.get("alias"), root.get("number"),
+                 root.get("full_number"), root.get("ref")) or t in (root.get("refs") or ()):
             return g
         if t in (g.get("all_item_ids") or ()):
             return g
         for c in g.get("items") or ():
-            if t in (c.get("work_item_id"), c.get("work_item_ref"), c.get("run_id")):
+            if (t in (c.get("work_item_id"), c.get("work_item_alias"), c.get("work_item_number"),
+                      c.get("work_item_full_number"), c.get("work_item_ref"), c.get("run_id"))
+                    or t in (c.get("work_item_refs") or ())):
                 return g
     return None

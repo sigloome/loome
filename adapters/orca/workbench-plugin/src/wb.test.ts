@@ -1212,3 +1212,272 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.ok(linkBtn.classList.contains('qlink'), 'onNavigateDecide button must have qlink class')
   assert.equal(linkBtn.classList.contains('link'), false, 'onNavigateDecide button must not have bare link class')
 })
+
+test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details open state, and scopes j/k focus to .wbq-card[data-id]', async () => {
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  interface QEl {
+    tagName: string
+    className: string
+    hidden: boolean
+    open?: boolean
+    disabled?: boolean
+    isConnected: boolean
+    dataset: Record<string, string>
+    attrs: Record<string, string>
+    style: Record<string, string>
+    children: QEl[]
+    parentNode: QEl | null
+    _text: string
+    textContent: string
+    onclick?: (ev: unknown) => unknown
+    ontoggle?: (ev: unknown) => unknown
+    classList: {
+      add: (...cls: string[]) => void
+      remove: (...cls: string[]) => void
+      toggle: (cls: string, force?: boolean) => void
+      contains: (cls: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | undefined
+    append: (...nodes: Array<QEl | string | null>) => void
+    prepend: (...nodes: Array<QEl | string | null>) => void
+    replaceChildren: (...nodes: Array<QEl | string | null>) => void
+    querySelectorAll: (sel: string) => QEl[]
+    querySelector: (sel: string) => QEl | null
+    closest: (sel: string) => QEl | null
+    focus: () => void
+    scrollIntoView: () => void
+    getClientRects: () => Array<unknown>
+    listeners: Record<string, Array<(ev: unknown) => unknown>>
+    addEventListener: (ev: string, fn: (ev: unknown) => unknown) => void
+    dispatch: (ev: string) => void
+    remove: () => void
+  }
+
+  const matchesSel = (el: QEl, sel: string): boolean => {
+    if (sel === '.wbq-card[data-id]') return el.classList.contains('wbq-card') && Boolean(el.dataset.id)
+    if (sel === '.wbq-card') return el.classList.contains('wbq-card')
+    if (sel === 'details.wbq-h4-children') return el.tagName === 'DETAILS' && el.classList.contains('wbq-h4-children')
+    const m = sel.match(/^\.wbq-card\[data-id="([^"]+)"\]$/)
+    if (m) return el.classList.contains('wbq-card') && el.dataset.id === m[1]
+    return false
+  }
+  const collect = (root: QEl, sel: string, out: QEl[] = []): QEl[] => {
+    for (const c of root.children) {
+      if (matchesSel(c, sel)) out.push(c)
+      collect(c, sel, out)
+    }
+    return out
+  }
+  class MockNode {}
+  const makeEl = (tag: string): QEl => {
+    const el: QEl = Object.assign(Object.create(MockNode.prototype), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      hidden: false,
+      isConnected: true,
+      dataset: {},
+      attrs: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      _text: '',
+      get textContent() {
+        return this.children.length ? this.children.map((c) => c.textContent).join('') : this._text
+      },
+      set textContent(v: string) {
+        this.children = []
+        this._text = v == null ? '' : String(v)
+      },
+      classList: {
+        add(...cls: string[]) {
+          const s = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) s.add(c)
+          el.className = Array.from(s).join(' ')
+        },
+        remove(...cls: string[]) {
+          const r = new Set(cls)
+          el.className = el.className.split(/\s+/).filter((c) => c && !r.has(c)).join(' ')
+        },
+        toggle(cls: string, force?: boolean) {
+          const has = el.classList.contains(cls)
+          const next = force === undefined ? !has : Boolean(force)
+          if (next) el.classList.add(cls)
+          else el.classList.remove(cls)
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls)
+        }
+      },
+      setAttribute(k: string, v: string) {
+        this.attrs[k] = String(v)
+        if (k === 'open') this.open = true
+        if (k === 'class') this.className = String(v)
+        if (k.startsWith('data-')) {
+          const dk = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+          this.dataset[dk] = String(v)
+        }
+      },
+      getAttribute(k: string) {
+        return this.attrs[k]
+      },
+      append(...nodes: Array<QEl | string | null>) {
+        for (const n of nodes) {
+          if (!n) continue
+          if (typeof n === 'string') {
+            const t = makeEl('#text')
+            t.textContent = n
+            t.parentNode = this
+            this.children.push(t)
+          } else {
+            n.parentNode = this
+            this.children.push(n)
+          }
+        }
+      },
+      prepend(...nodes: Array<QEl | string | null>) {
+        const added: QEl[] = []
+        for (const n of nodes) {
+          if (!n) continue
+          if (typeof n === 'string') {
+            const t = makeEl('#text')
+            t.textContent = n
+            t.parentNode = this
+            added.push(t)
+          } else {
+            n.parentNode = this
+            added.push(n)
+          }
+        }
+        this.children.unshift(...added)
+      },
+      replaceChildren(...nodes: Array<QEl | string | null>) {
+        this.children = []
+        this.append(...nodes)
+      },
+      querySelectorAll(sel: string) {
+        return collect(this, sel)
+      },
+      querySelector(sel: string) {
+        return collect(this, sel)[0] || null
+      },
+      closest(sel: string) {
+        let cur: QEl | null = this
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      },
+      focus() {},
+      scrollIntoView() {},
+      getClientRects() {
+        return [{ width: 100, height: 100 }]
+      },
+      listeners: {},
+      addEventListener(ev: string, fn: (ev: unknown) => unknown) {
+        if (!this.listeners[ev]) this.listeners[ev] = []
+        this.listeners[ev].push(fn)
+      },
+      dispatch(ev: string) {
+        for (const fn of this.listeners[ev] || []) fn({})
+      },
+      remove() {}
+    })
+    return el
+  }
+
+  let keyHandler: ((e: unknown) => void) | null = null
+  const mockWindow: Record<string, unknown> = {
+    addEventListener(ev: string, fn: (e: unknown) => void) {
+      if (ev === 'keydown' && !keyHandler) keyHandler = fn
+    }
+  }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      activeElement: null,
+      createElement: makeEl,
+      createDocumentFragment: () => makeEl('#fragment'),
+      createTextNode: (s: string) => s,
+      body: makeEl('body'),
+      addEventListener() {}
+    },
+    Node: MockNode,
+    location: { search: '' },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    localStorage: { getItem: () => null, setItem() {} },
+    CSS: { escape: (s: string) => s },
+    getComputedStyle: () => ({ overflowY: 'visible', display: 'block' }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    Date, Math, JSON, Object, Array, Map, Set, String, Number, RegExp, console
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(qJs, sandbox, { filename: 'questions.js' })
+  const WBQ = (sandbox.window as Record<string, unknown>).WBQuestions as {
+    mount: (c: QEl, d: unknown, o: unknown) => {
+      list: QEl
+      focusId: string | null
+      openH4Groups: Set<string>
+      render: () => void
+    }
+    groupH4: (d: unknown) => Array<Record<string, unknown>>
+  }
+
+  const data = {
+    questions: [
+      { id: 'H-old', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Old', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r1' }, created_at: '2026-12-24T01:00:00Z' },
+      { id: 'H-a', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Child A', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r1' }, created_at: '2026-12-24T02:00:00Z' },
+      { id: 'H-b', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Child B', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r2' }, created_at: '2026-12-24T02:10:00Z' },
+    ],
+    loome: {
+      h4_groups: [{
+        group_key: 'wi-root',
+        root_work_item: { id: 'wi-root', ref: 'WI-ROOT', title: 'Epic Root', repos: ['loome'] },
+        superseded_ids: ['H-old'],
+        items: [
+          { item_id: 'H-a', work_item_ref: 'WI-A', branch: 'feat/a', test_status: 'pass', review_status: 'pass', superseded_ids: ['H-old'] },
+          { item_id: 'H-b', work_item_ref: 'WI-B', branch: 'feat/b', test_status: 'pass', review_status: 'unknown', superseded_ids: [] },
+        ],
+      }],
+    },
+  }
+
+  const groups = WBQ.groupH4(data)
+  assert.equal(groups.length, 1)
+  assert.equal(groups[0].group_key, 'wi-root')
+
+  const container = makeEl('div')
+  const inst = WBQ.mount(container, data, { mode: 'inline', outline: false, keyboard: true })
+  const findDetails = (root: QEl): QEl | null => {
+    if (root.tagName === 'DETAILS' && root.classList.contains('wbq-h4-children')) return root
+    for (const c of root.children) {
+      const hit = findDetails(c)
+      if (hit) return hit
+    }
+    return null
+  }
+  const det1 = findDetails(inst.list)
+  assert.ok(det1, 'renderH4GroupCard must render .wbq-h4-children details')
+  assert.equal(Boolean(det1.open), false, '2+ child group starts collapsed')
+
+  // User expands <details>, triggers toggle, and re-render preserves open state.
+  det1.open = true
+  det1.dispatch('toggle')
+  assert.ok(inst.openH4Groups.has('wi-root'), 'openH4Groups must record expanded group')
+  inst.render()
+  const det2 = findDetails(inst.list)
+  assert.ok(det2 && det2.open === true, 'expanded H4 details must stay open across render()')
+
+  // Collapse again, then press 'j' via keyboard handler -> focuses H-a (not undefined outer card) and opens details.
+  det2.open = false
+  det2.dispatch('toggle')
+  assert.ok(keyHandler)
+  keyHandler({ key: 'j', target: container, preventDefault() {}, stopImmediatePropagation() {} })
+  assert.equal(inst.focusId, 'H-a')
+  assert.equal(det2.open, true, 'focusing a child H4 card must open its enclosing details')
+})

@@ -13,6 +13,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -2616,14 +2617,16 @@ def _load_h4_groups(sr: Path, db_arg: str | None, items: list[dict]) -> list[dic
             store = autopilot_mod.RunStore(db_path, read_only=True)
             for row in store.list_runs(limit=autopilot_mod.BIG):
                 runs_by_id[str(row["run_id"])] = row
-        except Exception:  # noqa: BLE001 - fall back to origin-only grouping
-            pass
+        except (OSError, sqlite3.Error) as exc:
+            sys.stderr.write(f"warning: failed to read run store for H4 grouping: {exc}\n")
     wi_list: list[dict] = []
     db_client = None
     try:
         db_client = data_mod.Data(db_arg)
         wi_list = db_client.q(kind="work_item") or []
-    except Exception:  # noqa: BLE001 - fall back gracefully when no store is initialized
+    except data_mod.DataError as exc:
+        if exc.code != "uninitialized":
+            sys.stderr.write(f"warning: failed to read work_items for H4 grouping: {exc}\n")
         db_client = None
     return acceptance.group_h4_items(h4_open, runs_by_id, wi_list, db=db_client)
 
@@ -2634,8 +2637,9 @@ def _close_superseded_h4(sr: Path, superseded_ids: list[str], by: str) -> list[s
         try:
             hitl_items.close_item(sr, sid, reason="superseded", answer=None, by=by)
             closed.append(sid)
-        except hitl_items.HitlError:
-            pass
+        except hitl_items.HitlError as exc:
+            if exc.code != "conflict":
+                raise
     return closed
 
 
@@ -2649,12 +2653,24 @@ def run_hitl(a):
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
         if getattr(a, "group", False):
+            if not (getattr(a, "by", None) or "").strip():
+                raise hitl_items.HitlError("--by must be a non-empty string", "usage")
+            if getattr(a, "answer", None):
+                raise hitl_items.HitlError("--answer cannot be used with --group", "usage")
             open_items = hitl_items.list_items(sr, status="open")
             groups = _load_h4_groups(sr, getattr(a, "db", None), open_items)
             grp = acceptance.find_h4_group(groups, a.item_id)
             if grp is None:
                 raise hitl_items.HitlError(f"no open H4 acceptance group found for {a.item_id!r}", "not_found")
+            for child in grp["items"]:
+                choices = list(child.get("choices") or [])
+                if not choices or a.choice not in choices:
+                    raise hitl_items.HitlError(
+                        f"invalid choice {a.choice!r} for {child['item_id']}; expected: {', '.join(choices) or 'none'}",
+                        "usage",
+                    )
             answered: list[dict] = []
+            superseded_closed: list[str] = []
             errors: list[dict] = []
             for child in grp["items"]:
                 cid = child["item_id"]
@@ -2663,18 +2679,35 @@ def run_hitl(a):
                         sr, cid, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx
                     )
                     answered.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "result": res})
+                    if a.choice == "accept" and child.get("superseded_ids"):
+                        superseded_closed.extend(_close_superseded_h4(sr, child.get("superseded_ids") or [], a.by))
                 except hitl_items.HitlError as exc:
-                    errors.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "error": str(exc)})
-            superseded_closed: list[str] = []
-            if a.choice == "accept" and not errors:
-                superseded_closed = _close_superseded_h4(sr, grp.get("superseded_ids") or [], a.by)
+                    errors.append({
+                        "id": cid,
+                        "work_item_ref": child.get("work_item_ref"),
+                        "error": str(exc),
+                        "code": exc.code,
+                    })
+            if errors:
+                raise hitl_items.HitlError(
+                    f"{len(errors)} of {len(grp['items'])} group item(s) failed: {errors[0]['error']}",
+                    errors[0].get("code") or "conflict",
+                    extra={
+                        "group_key": grp["group_key"],
+                        "root_work_item": grp["root_work_item"],
+                        "choice": a.choice,
+                        "answered": answered,
+                        "superseded_closed": superseded_closed,
+                        "errors": errors,
+                    },
+                )
             return {
                 "group_key": grp["group_key"],
                 "root_work_item": grp["root_work_item"],
                 "choice": a.choice,
                 "answered": answered,
                 "superseded_closed": superseded_closed,
-                "errors": errors,
+                "errors": [],
             }
         item = hitl_items.get(sr, a.item_id)
         origin = item.get("origin") or {}

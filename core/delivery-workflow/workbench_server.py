@@ -309,6 +309,13 @@ function refresh() {
     .catch(() => renderTelemetryError('Failed to load telemetry.'));
   return dPromise;
 }
+function ungroupedNeeds(d) {
+  const h4Groups = d.h4_groups || [];
+  const groupedH4Ids = new Set();
+  for (const g of h4Groups) for (const id of (g.all_item_ids || g.item_ids || [])) groupedH4Ids.add(id);
+  const items = (d.needs_me || []).filter(item => !(item.kind === 'hitl' && groupedH4Ids.has(item.id)));
+  return { h4Groups, items };
+}
 function renderFleet(d) {
   const f = d.fleet || {}, adm = f.admission || {}, c = f.counts || {};
   const slots = Object.entries(f.slots || {}).map(([k, v]) => `${k} ${v.used}/${v.limit}`).join(' · ');
@@ -321,7 +328,8 @@ function renderFleet(d) {
     (pools ? ` <span>Pools: ${esc(pools)}</span>` : '') +
     ` <span>Running: ${c.running_agents || 0}</span>` +
     ` <span>Updated: ${esc(d.generated_at || '')}</span>`;
-  document.getElementById('cnt-needs').textContent = (d.needs_me || []).length;
+  const { h4Groups, items: ungroupedItems } = ungroupedNeeds(d);
+  document.getElementById('cnt-needs').textContent = h4Groups.length + ungroupedItems.length;
   document.getElementById('cnt-issues').textContent = (d.issues || []).length;
   document.getElementById('cnt-ready').textContent = (d.ready_branches || []).length + (d.upgrades || []).length;
   const pendingArch = ((d.callbacks_pending || {}).drafts || []).length + ((d.callbacks_pending || {}).relay || []).length;
@@ -330,10 +338,7 @@ function renderFleet(d) {
 }
 function renderNeeds(d) {
   const el = document.getElementById('view-needs');
-  const h4Groups = d.h4_groups || [];
-  const groupedH4Ids = new Set();
-  for (const g of h4Groups) for (const id of (g.all_item_ids || g.item_ids || [])) groupedH4Ids.add(id);
-  const items = (d.needs_me || []).filter(item => !(item.kind === 'hitl' && groupedH4Ids.has(item.id)));
+  const { h4Groups, items } = ungroupedNeeds(d);
   if (!h4Groups.length && !items.length) { el.innerHTML = '<div class="card muted">Nothing is waiting on you.</div>'; return; }
   const h4Html = h4Groups.map(g => {
     const root = g.root_work_item || {};
@@ -346,24 +351,30 @@ function renderNeeds(d) {
       ? `<span class="badge ${sum.review === 'pass' ? 'ok' : sum.review === 'fail' ? 'bad' : 'warn'}">review: ${esc(sum.review)}</span>` : '';
     const dupBadge = sum.total_superseded > 0
       ? `<span class="badge">collapsed ${esc(sum.total_superseded)} stale</span>` : '';
+    const acceptableCount = (g.items || []).filter(c => (c.choices || []).includes('accept')).length;
     const childrenHtml = (g.items || []).map(c => {
       const repoBranch = [((c.repos || []).join(', ')), c.branch].filter(Boolean).join(' · ') || '-';
+      const choices = c.choices || [];
+      const btns = choices.map(ch => {
+        const cls = ch === 'rework' ? 'danger' : (ch === 'accept' ? 'primary' : '');
+        const label = ch === 'accept' ? 'Accept' : (ch === 'rework' ? 'Rework' : ch);
+        return `<button class="${cls}" data-hitl-id="${esc(c.item_id)}" data-choice="${esc(ch)}">${esc(label)}</button>`;
+      }).join('');
+      const noteInput = choices.includes('rework')
+        ? `<input data-note placeholder="Rework note..." style="width:180px;margin-top:0">` : '';
       return `<div class="run-row" data-card-id="${esc(c.item_id)}">` +
         `<div><strong>${esc(c.work_item_ref || c.item_id)}</strong> · ${esc(c.work_item_title || c.title)} ` +
         `<span class="muted">${esc(repoBranch)}</span> ` +
         `<span class="badge">${esc(c.item_id)}</span></div>` +
-        `<div class="row">` +
-        `<input data-note placeholder="Rework note..." style="width:180px;margin-top:0">` +
-        `<button data-hitl-id="${esc(c.item_id)}" data-choice="accept">Accept</button>` +
-        `<button class="danger" data-hitl-id="${esc(c.item_id)}" data-choice="rework">Rework</button>` +
-        `</div></div>`;
+        `<div class="row">${noteInput}${btns}</div></div>`;
     }).join('');
+    const acceptAllBtn = acceptableCount > 0
+      ? `<button class="primary" data-h4-group="${esc(g.group_key)}" data-choice="accept">Accept All (${esc(acceptableCount)})</button>`
+      : '';
     return `<div class="card" data-group-key="${esc(g.group_key)}">` +
       `<div class="row between"><div class="card-title">${esc(ref)} · ${esc(title)}</div>` +
       `<div class="row"><span class="badge warn">H4 · ${esc(sum.total_active || (g.items || []).length)} item(s)</span>${testsBadge}${revBadge}${dupBadge}</div></div>` +
-      `<div class="row" style="margin-top:8px">` +
-      `<button class="primary" data-h4-group="${esc(g.group_key)}" data-choice="accept">Accept All (${esc(sum.total_active || (g.items || []).length)})</button>` +
-      `</div>` +
+      (acceptAllBtn ? `<div class="row" style="margin-top:8px">${acceptAllBtn}</div>` : '') +
       `<details style="margin-top:8px"><summary class="muted">Child deliveries (${esc((g.items || []).length)})</summary>${childrenHtml}</details></div>`;
   }).join('');
   const restHtml = items.map(item => {
@@ -635,7 +646,12 @@ document.addEventListener('click', async ev => {
     if (t.dataset.copy) {
       await navigator.clipboard.writeText(t.dataset.copy); toast('Copied: ' + t.dataset.copy);
     } else if (t.dataset.h4Group) {
-      await postAction({ action: 'hitl_answer_group', group_key: t.dataset.h4Group, choice: t.dataset.choice });
+      t.disabled = true;
+      try {
+        await postAction({ action: 'hitl_answer_group', group_key: t.dataset.h4Group, choice: t.dataset.choice });
+      } finally {
+        t.disabled = false;
+      }
     } else if (t.dataset.hitlId) {
       const card = t.closest('[data-card-id]');
       const choice = t.dataset.choice;

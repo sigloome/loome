@@ -252,7 +252,8 @@
 
   /* ---------------- H4 root-work-item aggregation & dedup (D-64f9fa9e) ---------------- */
   function isH4Q(q) {
-    return !!(q && q.op && q.op.table === 'H4');
+    return !!(q && !q.hard_gate && q.op && q.op.table === 'H4' &&
+      Array.isArray(q.choices) && q.choices.includes('accept') && q.choices.includes('rework'));
   }
   function buildWiIndex(d) {
     const idx = new Map();
@@ -290,20 +291,6 @@
     }
     return { key: String(cur.id || cur.alias || cur.number || ref), wi: start, root: cur };
   }
-  function statusFromObj(src, keys, okKeys) {
-    if (!src || typeof src !== 'object') return 'unknown';
-    for (const k of keys) {
-      const v = src[k];
-      if (typeof v === 'string' && v.trim()) return v.trim().toLowerCase();
-      if (v && typeof v === 'object') {
-        const st = v.status || v.result || v.verdict;
-        if (typeof st === 'string' && st.trim()) return st.trim().toLowerCase();
-        if (v.ok === true) return 'pass';
-        if (v.ok === false) return 'fail';
-      }
-    }
-    return 'unknown';
-  }
   function aggStatus(values) {
     const norm = values.filter(v => v && v !== 'unknown');
     if (!norm.length) return 'unknown';
@@ -328,7 +315,9 @@
   function annotateAndDedupH4(out, d) {
     const h4s = out.filter(isH4Q);
     if (!h4s.length) return out;
-    const serverGroups = Array.isArray(d && d.h4_groups) ? d.h4_groups : null;
+    const serverGroups = Array.isArray(d?.h4_groups)
+      ? d.h4_groups
+      : (Array.isArray(d?.loome?.h4_groups) ? d.loome.h4_groups : null);
     if (serverGroups && serverGroups.length) {
       const superseded = new Set();
       const childMeta = new Map();
@@ -387,10 +376,8 @@
         repos: resolved.wi && Array.isArray(resolved.wi.repos) ? resolved.wi.repos.slice() : [],
       };
       q.superseded_ids = sup;
-      q.h4_test_status = statusFromObj(q.outcome, ['test_status', 'tests', 'checks']);
-      if (q.h4_test_status === 'unknown') q.h4_test_status = statusFromObj(r, ['test_status', 'tests', 'checks']);
-      q.h4_review_status = statusFromObj(q.outcome, ['review_status', 'review', 'acceptance']);
-      if (q.h4_review_status === 'unknown') q.h4_review_status = statusFromObj(r, ['review_status', 'review', 'acceptance']);
+      q.h4_test_status = 'unknown';
+      q.h4_review_status = 'unknown';
     }
     return out.filter(q => !(isH4Q(q) && dropIds.has(q.id)));
   }
@@ -996,7 +983,7 @@
       this.groupBy = this.o.groupBy || 'type';
       this.lane = 'owner';
       this.openRecords = new Set();
-      this.collapsed = new Set(); this.openEv = new Set(); this.closedRep = new Set(); this.focusId = null; this.sheet = null; this.pending = false;
+      this.collapsed = new Set(); this.openEv = new Set(); this.closedRep = new Set(); this.openH4Groups = new Set(); this.focusId = null; this.sheet = null; this.pending = false;
       this.root = h('div', { class: 'wbq wbq-' + this.o.mode });
       this.head = h('div', { class: 'wbq-head' });
       this.list = h('div', { class: 'wbq-list' });
@@ -1148,7 +1135,7 @@
       const version = JSON.stringify([this.lane, qs.map(q => [q.id, q.updated_at]),
         this.lane === 'archive' ? this.sections('archive').map(g => g.rows.map(r => r.id || r.alias)) : null]);
       const active = this.typing() ? document.activeElement : null;
-      const editing = active?.closest('.wbq-card');
+      const editing = active?.closest('.wbq-card[data-id]');
       if ((active && version === this.renderedVersion) || (this.sheet && this.sheet.phase !== 'done')) {
         this.pending = true;
         if (!this.sheet) { this.renderHead(qs); this.renderFoot(); }
@@ -1399,18 +1386,18 @@
       const meta = h('div', { class: 'wbq-meta' },
         root.repos && root.repos.length ? h('span', { class: 'mono', text: root.repos.join(', ') }) : null,
         branchText ? h('span', { class: 'mono', text: branchText }) : null);
+      const acceptable = sg.items.filter(q => choicesOf(q).includes('accept'));
       const actions = h('div', { class: 'wbq-h4-actions' },
         h('button', {
           class: 'wbq-primary',
-          text: `批量验收 (${sg.items.length})`,
+          text: `批量验收 (${acceptable.length})`,
+          disabled: !acceptable.length,
           onclick: ev => {
             ev.stopPropagation();
             const ids = [];
-            for (const q of sg.items) {
-              if (choicesOf(q).includes('accept')) {
-                setSel(q, 'accept', 'group');
-                ids.push(q.id);
-              }
+            for (const q of acceptable) {
+              setSel(q, 'accept', 'group');
+              ids.push(q.id);
             }
             this.render();
             if (ids.length) this.openSheet(ids);
@@ -1425,7 +1412,17 @@
             this.render();
           },
         }));
-      const children = h('details', { class: 'wbq-h4-children', open: sg.items.length === 1 || sg.items.some(q => sel(q) && sel(q).choice === 'rework') },
+      const defaultOpen = sg.items.length === 1 || sg.items.some(q => sel(q) && sel(q).choice === 'rework');
+      const children = h('details', {
+        class: 'wbq-h4-children',
+        'data-h4-group': sg.group_key,
+        open: defaultOpen || this.openH4Groups.has(sg.group_key),
+        ontoggle: () => {
+          if (!children.isConnected) return;
+          if (children.open) this.openH4Groups.add(sg.group_key);
+          else this.openH4Groups.delete(sg.group_key);
+        },
+      },
         h('summary', { text: `展开子工作项与分支 (${sg.items.length}) · 可单项返工` }),
         ...sg.items.map(q => this.renderCard(q, g)));
       card.append(head, meta, actions, children);
@@ -1711,10 +1708,18 @@
       for (const i of instances) if (i !== this) i.render();
     }
     focus(id, scroll) {
+      if (!id) return;
       this.focusId = id;
-      for (const el of this.list.querySelectorAll('.wbq-card')) el.classList.toggle('focus', el.dataset.id === id);
+      for (const el of this.list.querySelectorAll('.wbq-card[data-id]')) el.classList.toggle('focus', el.dataset.id === id);
       const el = this.list.querySelector(`.wbq-card[data-id="${CSS.escape(id)}"]`);
-      if (el && scroll) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      if (el) {
+        const det = el.closest('details.wbq-h4-children');
+        if (det && !det.open) {
+          det.open = true;
+          if (det.dataset.h4Group) this.openH4Groups.add(det.dataset.h4Group);
+        }
+        if (scroll) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
     }
     report(q) { // what the stopped agent itself said: conclusion, gaps, questions (agent text: WBMd only, never HTML)
       const out = q.outcome;
@@ -1974,7 +1979,7 @@
     /* ---- keyboard ---- */
     key(e) {
       if (this.sheet) { if (e.key === 'Escape' && this.sheet.phase !== 'sending') { this.closeSheet(); return true; } return false; }
-      const cards = [...this.list.querySelectorAll('.wbq-card')];
+      const cards = [...this.list.querySelectorAll('.wbq-card[data-id]')];
       if (!cards.length) return false;
       const idx = cards.findIndex(c => c.dataset.id === this.focusId);
       if (e.key === 'j' || e.key === 'k') {

@@ -12,9 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
@@ -24,6 +26,7 @@ sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 
 import acceptance  # noqa: E402
 import dashboard  # noqa: E402
+import data as data_mod  # noqa: E402
 import landscape  # noqa: E402
 import workbench_server  # noqa: E402
 from core.handoff import hitl  # noqa: E402
@@ -31,71 +34,123 @@ from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 
 class H4GroupingUnitTests(unittest.TestCase):
-    def test_groups_by_root_dedups_stale_and_rolls_up_status(self):
+    def test_groups_by_root_dedups_stale_and_rolls_up_real_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "store.db"
+            data_cli = REPO / "core" / "store" / "loome_data.py"
+            init_res = subprocess.run(
+                [sys.executable, "-B", str(data_cli), "--db", str(db_path), "init"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(init_res.returncode, 0, init_res.stderr + init_res.stdout)
+            db = data_mod.Data(db_path)
+            root = db.add("work_item", {
+                "title": "Big Parent Issue", "status": "in_progress", "type": "feature", "repos": ["repo-a", "repo-b"],
+            })["record"]
+            mid = db.add("work_item", {
+                "title": "Middle Task", "status": "in_progress", "type": "feature", "parent": root["id"], "repos": ["repo-a"],
+            })["record"]
+            c1 = db.add("work_item", {
+                "title": "Child 1", "status": "verifying", "type": "feature", "parent": mid["id"], "repos": ["repo-a"],
+            })["record"]
+            c2 = db.add("work_item", {
+                "title": "Child 2", "status": "verifying", "type": "feature", "parent": root["id"], "repos": ["repo-b"],
+            })["record"]
+            other = db.add("work_item", {
+                "title": "Unrelated Issue", "status": "verifying", "type": "feature", "repos": ["repo-c"],
+            })["record"]
+            db.add("testrun", {
+                "title": "unit tests of repo-a: passed",
+                "repo": "repo-a", "mode": "unit", "outcome": "passed", "verifies": [c1["alias"]],
+                "at": "2026-12-24T01:50:00Z",
+            })
+            db.add("testrun", {
+                "title": "unit tests of repo-b: failed",
+                "repo": "repo-b", "mode": "unit", "outcome": "failed", "verifies": [c2["alias"]],
+                "at": "2026-12-24T02:20:00Z",
+            })
+
+            runs = {
+                "r-c1-old": {"run_id": "r-c1-old", "work_item_ref": c1["alias"], "branch": "feat/c1-v1"},
+                "r-c1-new": {
+                    "run_id": "r-c1-new", "work_item_ref": c1["alias"], "branch": "feat/c1-v2",
+                    "start_args": json.dumps({"autopilot": {"accepted": "agent"}}),
+                },
+                "r-c2": {
+                    "run_id": "r-c2", "work_item_ref": c2["alias"], "branch": "feat/c2",
+                    "start_args": {"autopilot": {"accepted": "agent"}},
+                },
+                "r-other": {"run_id": "r-other", "work_item_ref": other["alias"], "branch": "feat/other"},
+            }
+            hitl_items = [
+                {
+                    "id": "H-c1old", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+                    "title": f"Branch ready for {c1['alias']}", "choices": ["accept", "rework"],
+                    "origin": {"kind": "run", "mode": "question", "run_id": "r-c1-old"},
+                    "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-24T01:00:00Z",
+                },
+                {
+                    "id": "H-c1new", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+                    "title": f"Branch ready for {c1['alias']}", "choices": ["accept", "rework"],
+                    "origin": {"kind": "run", "mode": "question", "run_id": "r-c1-new"},
+                    "created_at": "2026-12-24T02:00:00Z", "updated_at": "2026-12-24T02:00:00Z",
+                },
+                {
+                    "id": "H-c2", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+                    "title": f"Branch ready for {c2['alias']}", "choices": ["accept", "rework"],
+                    "origin": {"kind": "run", "mode": "question", "run_id": "r-c2"},
+                    "created_at": "2026-12-24T02:30:00Z", "updated_at": "2026-12-24T02:30:00Z",
+                },
+                {
+                    "id": "H-other", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+                    "title": f"Branch ready for {other['alias']}", "choices": ["accept", "rework"],
+                    "origin": {"kind": "run", "mode": "question", "run_id": "r-other"},
+                    "created_at": "2026-12-24T00:30:00Z", "updated_at": "2026-12-24T00:30:00Z",
+                },
+                {
+                    "id": "H-hard", "hitl_type": "permission_admin", "gate": "H4", "hard_gate": True, "status": "open",
+                    "title": "Hard gate item", "choices": ["do not"],
+                    "origin": {"kind": "run", "mode": "question", "run_id": "r-c2"},
+                    "created_at": "2026-12-24T02:40:00Z",
+                },
+            ]
+
+            groups = acceptance.group_h4_items(hitl_items, runs, db.q(kind="work_item"), db=db)
+            self.assertEqual(len(groups), 2)
+
+            root_grp = acceptance.find_h4_group(groups, root["alias"])
+            self.assertIsNotNone(root_grp)
+            self.assertEqual(root_grp["root_work_item"]["title"], "Big Parent Issue")
+            self.assertEqual(root_grp["item_ids"], ["H-c1new", "H-c2"])
+            self.assertEqual(root_grp["superseded_ids"], ["H-c1old"])
+            self.assertEqual(root_grp["summary"]["total_active"], 2)
+            self.assertEqual(root_grp["summary"]["total_superseded"], 1)
+            self.assertEqual(root_grp["summary"]["tests"], "fail")
+            self.assertEqual(root_grp["summary"]["review"], "pass")
+            self.assertEqual({b["branch"] for b in root_grp["branches"]}, {"feat/c1-v2", "feat/c2"})
+
+            # Lookup by child id/alias, superseded item id, and active item id all resolve to root group.
+            self.assertIs(acceptance.find_h4_group(groups, c1["id"]), root_grp)
+            self.assertIs(acceptance.find_h4_group(groups, c1["alias"]), root_grp)
+            self.assertIs(acceptance.find_h4_group(groups, "H-c1old"), root_grp)
+            self.assertIs(acceptance.find_h4_group(groups, "H-c2"), root_grp)
+
+    def test_find_h4_group_matches_number_alias_full_number_and_id(self):
         work_items = [
-            {"id": "wi-root", "alias": "WI-ROOT", "title": "Big Parent Issue", "status": "in_progress", "repos": ["repo-a", "repo-b"]},
-            {"id": "wi-mid", "alias": "WI-MID", "parent": "wi-root", "title": "Middle Task", "status": "in_progress", "repos": ["repo-a"]},
-            {"id": "wi-c1", "alias": "WI-C1", "parent": "wi-mid", "title": "Child 1", "status": "verifying", "repos": ["repo-a"]},
-            {"id": "wi-c2", "alias": "WI-C2", "parent": "wi-root", "title": "Child 2", "status": "verifying", "repos": ["repo-b"]},
-            {"id": "wi-other", "alias": "WI-OTHER", "title": "Unrelated Issue", "status": "verifying", "repos": ["repo-c"]},
+            {"id": "wi-r", "alias": "WI-R", "number": "I-100", "full_number": "PROJ-I-100", "title": "Root"},
+            {"id": "wi-c", "alias": "WI-C", "number": "I-101", "full_number": "PROJ-I-101", "parent": "wi-r", "title": "Child"},
         ]
-        runs = {
-            "r-c1-old": {"run_id": "r-c1-old", "work_item_ref": "WI-C1", "branch": "feat/c1-v1"},
-            "r-c1-new": {"run_id": "r-c1-new", "work_item_ref": "WI-C1", "branch": "feat/c1-v2", "test_status": "pass", "review_status": "pass"},
-            "r-c2": {"run_id": "r-c2", "work_item_ref": "WI-C2", "branch": "feat/c2", "test_status": "fail", "review_status": "pass"},
-            "r-other": {"run_id": "r-other", "work_item_ref": "WI-OTHER", "branch": "feat/other"},
-        }
-        hitl_items = [
-            {
-                "id": "H-c1old", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
-                "title": "Branch ready for WI-C1", "choices": ["accept", "rework"],
-                "origin": {"kind": "run", "mode": "question", "run_id": "r-c1-old"},
-                "created_at": "2026-12-24T01:00:00Z", "updated_at": "2026-12-24T01:00:00Z",
-            },
-            {
-                "id": "H-c1new", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
-                "title": "Branch ready for WI-C1", "choices": ["accept", "rework"],
-                "origin": {"kind": "run", "mode": "question", "run_id": "r-c1-new"},
-                "created_at": "2026-12-24T02:00:00Z", "updated_at": "2026-12-24T02:00:00Z",
-            },
-            {
-                "id": "H-c2", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
-                "title": "Branch ready for WI-C2", "choices": ["accept", "rework"],
-                "origin": {"kind": "run", "mode": "question", "run_id": "r-c2"},
-                "created_at": "2026-12-24T02:30:00Z", "updated_at": "2026-12-24T02:30:00Z",
-            },
-            {
-                "id": "H-other", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
-                "title": "Branch ready for WI-OTHER", "choices": ["accept", "rework"],
-                "origin": {"kind": "run", "mode": "question", "run_id": "r-other"},
-                "created_at": "2026-12-24T00:30:00Z", "updated_at": "2026-12-24T00:30:00Z",
-            },
-            {
-                "id": "H-h6", "hitl_type": "permission_admin", "gate": "GATE", "status": "open",
-                "title": "Denied request", "choices": ["do not"],
-                "origin": {"kind": "run", "mode": "question", "run_id": "r-c2"},
-                "created_at": "2026-12-24T02:40:00Z",
-            },
-        ]
-
-        groups = acceptance.group_h4_items(hitl_items, runs, work_items)
-        self.assertEqual(len(groups), 2)
-
-        root_grp = acceptance.find_h4_group(groups, "WI-ROOT")
-        self.assertIsNotNone(root_grp)
-        self.assertEqual(root_grp["root_work_item"]["title"], "Big Parent Issue")
-        self.assertEqual(root_grp["item_ids"], ["H-c1new", "H-c2"])
-        self.assertEqual(root_grp["superseded_ids"], ["H-c1old"])
-        self.assertEqual(root_grp["summary"]["total_active"], 2)
-        self.assertEqual(root_grp["summary"]["total_superseded"], 1)
-        self.assertEqual(root_grp["summary"]["tests"], "fail")
-        self.assertEqual(root_grp["summary"]["review"], "pass")
-        self.assertEqual({b["branch"] for b in root_grp["branches"]}, {"feat/c1-v2", "feat/c2"})
-
-        # Lookup by child ref, superseded item id, and active item id all resolve to root group.
-        self.assertIs(acceptance.find_h4_group(groups, "WI-C1"), root_grp)
-        self.assertIs(acceptance.find_h4_group(groups, "H-c1old"), root_grp)
-        self.assertIs(acceptance.find_h4_group(groups, "H-c2"), root_grp)
+        runs = {"r-1": {"run_id": "r-1", "work_item_ref": "I-101", "branch": "feat/101"}}
+        items = [{
+            "id": "H-num1", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+            "title": "Ready", "choices": ["accept", "rework"],
+            "origin": {"kind": "run", "mode": "question", "run_id": "r-1"},
+            "created_at": "2026-12-24T01:00:00Z",
+        }]
+        groups = acceptance.group_h4_items(items, runs, work_items)
+        self.assertEqual(len(groups), 1)
+        for ident in ("wi-r", "WI-R", "I-100", "PROJ-I-100", "wi-c", "WI-C", "I-101", "PROJ-I-101"):
+            self.assertIsNotNone(acceptance.find_h4_group(groups, ident), f"failed to match {ident}")
 
     def test_parent_cycle_terminates_cleanly(self):
         work_items = [
@@ -231,37 +286,105 @@ class H4CliAndDashboardTests(unittest.TestCase):
         self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, h1_old["id"])["status"], "open")
 
-    def test_workbench_server_action_command_and_dashboard_projection(self):
-        cmd = workbench_server.build_action_command({
-            "action": "hitl_answer_group",
-            "group_key": "WI-BIG",
-            "choice": "accept",
-            "text": "looks good",
-        })
-        self.assertEqual(
-            cmd,
-            ["hitl", "answer", "WI-BIG", "accept", "--group", "--by=workbench-ui", "--text=looks good"],
-        )
-        self.assertIn("hitl_answer_group", workbench_server.INDEX_HTML)
-        self.assertIn("data-h4-group", workbench_server.INDEX_HTML)
+    def test_cli_list_without_grouped_and_single_accept_closes_superseded(self):
+        root_id, _root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
 
-        snap = {
-            "generated_at": "2026-12-24T03:00:00Z",
-            "enabled": True,
-            "admission": {"admit": True, "reasons": []},
-            "slots": {},
-            "runs": {},
-            "hitl": [],
-            "h4_groups": [{"group_key": "WI-BIG", "root_work_item": {"ref": "WI-BIG", "title": "Big"}, "items": []}],
-            "notices": [],
-            "work_items": {"open": []},
-            "session_work_items": [],
-            "worktrees": [],
-            "warnings": [],
-        }
+        # Without --grouped, `items` retains all open items including superseded ones while returning h4_groups.
+        code, out = self.run_cli("--db", str(self.db_path), "hitl", "list")
+        self.assertEqual(code, 0)
+        self.assertEqual({i["id"] for i in out["data"]["items"]}, {h1_old["id"], h1_new["id"], h2["id"]})
+        self.assertEqual(len(out["data"]["h4_groups"]), 1)
+        self.assertEqual(out["data"]["h4_groups"][0]["root_work_item"]["id"], root_id)
+
+        # Single-item accept on the active H4 item auto-closes its superseded duplicate.
+        code, ans = self.run_cli("--db", str(self.db_path), "hitl", "answer", h1_new["id"], "accept", "--by", "owner")
+        self.assertEqual(code, 0)
+        self.assertEqual(ans["data"]["superseded_closed"], [h1_old["id"]])
+        self.assertEqual(hitl.get(self.sr, h1_old["id"])["close_reason"], "superseded")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["status"], "open")
+
+    def test_cli_group_answer_error_paths_exit_nonzero(self):
+        _root_id, root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
+
+        # 1. Unknown group -> not_found (exit != 0)
+        code, out = self.run_cli("--db", str(self.db_path), "hitl", "answer", "WI-NOPE", "accept", "--group", "--by", "owner")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["code"], "not_found")
+
+        # 2. Invalid choice -> usage (exit != 0), nothing mutated
+        code, out = self.run_cli("--db", str(self.db_path), "hitl", "answer", root_ref, "bogus", "--group", "--by", "owner")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["code"], "usage")
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["status"], "open")
+
+        # 3. --answer rejected with --group -> usage (exit != 0)
+        code, out = self.run_cli(
+            "--db", str(self.db_path), "hitl", "answer", root_ref, "accept", "--group", "--by", "owner", "--answer", "q1=yes"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["code"], "usage")
+
+        # 4. Blank --by rejected -> usage (exit != 0)
+        code, out = self.run_cli("--db", str(self.db_path), "hitl", "answer", root_ref, "accept", "--group", "--by", "   ")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["code"], "usage")
+        self.assertEqual(hitl.get(self.sr, h1_old["id"])["status"], "open")
+
+    def test_landscape_snapshot_to_dashboard_and_http_post_actions(self):
+        root_id, root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
+        db = data_mod.Data(self.db_path)
+
+        # End-to-end landscape.snapshot() -> dashboard.from_snapshot()
+        snap = landscape.snapshot(self.sr, db=db)
+        self.assertEqual(len(snap["h4_groups"]), 1)
+        self.assertEqual(snap["h4_groups"][0]["root_work_item"]["id"], root_id)
         vm = dashboard.from_snapshot(snap, self.sr)
         self.assertEqual(len(vm["h4_groups"]), 1)
-        self.assertEqual(vm["h4_groups"][0]["group_key"], "WI-BIG")
+        self.assertEqual(vm["h4_groups"][0]["superseded_ids"], [h1_old["id"]])
+        self.assertIn("ungroupedNeeds", workbench_server.INDEX_HTML)
+
+        # Real HTTP POST /api/actions on WorkbenchHTTPServer
+        srv = workbench_server.WorkbenchHTTPServer(
+            ("127.0.0.1", 0),
+            state_root=self.sr,
+            db=db,
+            db_path=str(self.db_path),
+        )
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        port = srv.server_address[1]
+
+        def post(payload: dict):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/actions",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read().decode("utf-8"))
+
+        # Error path: invalid choice returns non-200 HTTP status
+        err_status, err_body = post({"action": "hitl_answer_group", "group_key": root_ref, "choice": "invalid"})
+        self.assertGreaterEqual(err_status, 400)
+        self.assertFalse(err_body.get("ok"))
+
+        # Success path: valid group accept returns HTTP 200 and closes active + superseded items
+        ok_status, ok_body = post({"action": "hitl_answer_group", "group_key": root_ref, "choice": "accept"})
+        self.assertEqual(ok_status, 200)
+        self.assertTrue(ok_body.get("ok"))
+        self.assertEqual(hitl.get(self.sr, h1_old["id"])["close_reason"], "superseded")
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["answer"], "accept")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["answer"], "accept")
 
 
 class H4QuestionsJsParityTests(unittest.TestCase):
@@ -290,8 +413,8 @@ vm.runInNewContext(code, sandbox);
 const sample = {{
   questions: [
     {{ id: 'H-old1', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Branch ready for WI-C1', choices: ['accept', 'rework'], origin: {{ kind: 'run', mode: 'question', run_id: 'r1-old' }}, created_at: '2026-12-24T01:00:00Z' }},
-    {{ id: 'H-new1', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Branch ready for WI-C1', choices: ['accept', 'rework'], origin: {{ kind: 'run', mode: 'question', run_id: 'r1-new' }}, created_at: '2026-12-24T02:00:00Z', outcome: {{ test_status: 'pass', review_status: 'pass' }} }},
-    {{ id: 'H-sub2', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Branch ready for WI-C2', choices: ['accept', 'rework'], origin: {{ kind: 'run', mode: 'question', run_id: 'r2' }}, created_at: '2026-12-24T02:30:00Z', outcome: {{ test_status: 'fail', review_status: 'pass' }} }},
+    {{ id: 'H-new1', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Branch ready for WI-C1', choices: ['accept', 'rework'], origin: {{ kind: 'run', mode: 'question', run_id: 'r1-new' }}, created_at: '2026-12-24T02:00:00Z' }},
+    {{ id: 'H-sub2', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Branch ready for WI-C2', choices: ['accept', 'rework'], origin: {{ kind: 'run', mode: 'question', run_id: 'r2' }}, created_at: '2026-12-24T02:30:00Z' }},
   ],
   loome: {{
     runs: {{ ready: [
@@ -308,7 +431,21 @@ const sample = {{
 }};
 const norm = sandbox.window.WBQuestions.normalize(sample);
 const groups = sandbox.window.WBQuestions.groupH4(sample);
-console.log(JSON.stringify({{ normIds: norm.map(q => q.id), groups }}));
+const serverSample = Object.assign({{}}, sample, {{
+  loome: Object.assign({{}}, sample.loome, {{
+    h4_groups: [{{
+      group_key: 'wi-srv',
+      root_work_item: {{ id: 'wi-srv', ref: 'WI-SRV', title: 'Server Root', repos: ['r-a', 'r-b'] }},
+      superseded_ids: ['H-old1'],
+      items: [
+        {{ item_id: 'H-new1', work_item_ref: 'WI-C1', branch: 'feat/c1-srv', test_status: 'pass', review_status: 'pass', superseded_ids: ['H-old1'] }},
+        {{ item_id: 'H-sub2', work_item_ref: 'WI-C2', branch: 'feat/c2-srv', test_status: 'fail', review_status: 'pass', superseded_ids: [] }},
+      ],
+    }}],
+  }}),
+}});
+const srvGroups = sandbox.window.WBQuestions.groupH4(serverSample);
+console.log(JSON.stringify({{ normIds: norm.map(q => q.id), groups, srvGroups }}));
 """
         proc = subprocess.run([node, "-e", script], capture_output=True, text=True)
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -320,9 +457,14 @@ console.log(JSON.stringify({{ normIds: norm.map(q => q.id), groups }}));
         self.assertEqual(g["superseded_ids"], ["H-old1"])
         self.assertEqual(g["summary"]["total_active"], 2)
         self.assertEqual(g["summary"]["total_superseded"], 1)
-        self.assertEqual(g["summary"]["tests"], "fail")
-        self.assertEqual(g["summary"]["review"], "pass")
+        self.assertEqual(g["summary"]["tests"], "unknown")
+        self.assertEqual(g["summary"]["review"], "unknown")
         self.assertEqual(set(g["branches"]), {"feat/c1-new", "feat/c2"})
+
+        sg = res["srvGroups"][0]
+        self.assertEqual(sg["group_key"], "wi-srv")
+        self.assertEqual(sg["summary"]["tests"], "fail")
+        self.assertEqual(sg["summary"]["review"], "pass")
 
 
 if __name__ == "__main__":
