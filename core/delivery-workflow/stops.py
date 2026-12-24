@@ -1191,10 +1191,8 @@ def _audit_suggestion_router(
 
     loaded = cfg_mod.load(str(config_path) if config_path else None, cwd=Path(cwd) if cwd else None)
     data = Data(Path(db_path) if db_path else None)
-    rules = wi_mod.load_rules(loaded.rules_path) if loaded.rules_path else None
-    client = wi_mod.WorkItems(data, loaded.project, rules, delivery_cfg=loaded.delivery)
+    client = wi_mod.WorkItems(data, loaded.project, None, delivery_cfg=loaded.delivery)
     return prose_auditor.route_suggestions(
-        sr,
         suggestions,
         issue_ref=issue_ref,
         audit_id=audit_id,

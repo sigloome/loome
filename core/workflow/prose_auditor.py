@@ -34,6 +34,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from ..runner.port import RunnerRequest, UnsupportedRequest
+from ..runner.registry import discover_runners
 from . import stops, wake
 
 AUDIT_SUBCAUSES: tuple[str, ...] = (
@@ -43,7 +45,6 @@ AUDIT_SUBCAUSES: tuple[str, ...] = (
     "done",
 )
 MODES: tuple[str, ...] = ("observe", "enforce")
-VERDICTS: tuple[str, ...] = ("clean", "remaining_work", "optional_suggestion", "mixed", "error")
 CONFIDENCE_LEVELS: tuple[str, ...] = ("high", "medium", "low")
 LABELS: tuple[str, ...] = ("tp", "fp")
 
@@ -53,12 +54,15 @@ MAX_REPLY_CHARS = 8000
 MAX_SUGGESTIONS_PER_TURN = 5
 MAX_REMAINING_PER_TURN = 5
 DEFAULT_TIMEOUT_SEC = 30
+DEFAULT_MAX_CONCURRENT = 2
+DEFAULT_DEBOUNCE_SEC = 5
 MAX_TITLE_CHARS = 120
 MAX_SUMMARY_CHARS = 400
 MAX_AUDIT_RECORDS_BYTES = 8 * 1024 * 1024
 
 AUDITOR_RECORDS_FILE = "auditor.jsonl"
 AUDITOR_LABELS_FILE = "auditor-labels.json"
+AUDITOR_DEBOUNCE_FILE = "auditor-debounce.json"
 AUDITOR_PENDING_DIR = "auditor-pending"
 AUDITOR_ACTIVE_ENV = "LOOME_PROSE_AUDITOR_ACTIVE"
 
@@ -72,9 +76,12 @@ DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
     "max_reply_chars": MAX_REPLY_CHARS,
     "max_suggestions_per_turn": MAX_SUGGESTIONS_PER_TURN,
     "timeout_sec": DEFAULT_TIMEOUT_SEC,
+    "max_concurrent": DEFAULT_MAX_CONCURRENT,
+    "debounce_sec": DEFAULT_DEBOUNCE_SEC,
     "min_precision": PRECISION_THRESHOLD,
     "modes": {sub: "observe" for sub in AUDIT_SUBCAUSES},
-    "runner_argv": [],
+    "host": "",
+    "model": "",
 }
 
 
@@ -84,6 +91,10 @@ def auditor_records_path(sr: Path | str) -> Path:
 
 def auditor_labels_path(sr: Path | str) -> Path:
     return stops.stops_dir(sr) / AUDITOR_LABELS_FILE
+
+
+def auditor_debounce_path(sr: Path | str) -> Path:
+    return stops.stops_dir(sr) / AUDITOR_DEBOUNCE_FILE
 
 
 def auditor_pending_dir(sr: Path | str) -> Path:
@@ -96,7 +107,6 @@ def load_auditor_config(sr: Path | str) -> dict[str, Any]:
     if not isinstance(raw, dict):
         out = dict(DEFAULT_AUDITOR_CONFIG)
         out["modes"] = dict(DEFAULT_AUDITOR_CONFIG["modes"])
-        out["runner_argv"] = []
         return out
 
     def _int(key: str, default: int, lo: int, hi: int) -> int:
@@ -113,21 +123,22 @@ def load_auditor_config(sr: Path | str) -> dict[str, Any]:
 
     raw_modes = raw.get("modes") if isinstance(raw.get("modes"), dict) else {}
     modes = {sub: raw_modes[sub] if raw_modes.get(sub) in MODES else "observe" for sub in AUDIT_SUBCAUSES}
-    raw_argv = raw.get("runner_argv")
-    runner_argv = (
-        [str(x) for x in raw_argv if isinstance(x, str) and x.strip()]
-        if isinstance(raw_argv, list)
-        else []
-    )
+    raw_host = raw.get("host")
+    host = raw_host.strip() if isinstance(raw_host, str) else ""
+    raw_model = raw.get("model")
+    model = raw_model.strip() if isinstance(raw_model, str) else ""
     return {
         "enabled": raw.get("enabled") is True,
         "min_done_chars": _int("min_done_chars", MIN_DONE_CHARS, 1, 20000),
         "max_reply_chars": _int("max_reply_chars", MAX_REPLY_CHARS, 200, 50000),
         "max_suggestions_per_turn": _int("max_suggestions_per_turn", MAX_SUGGESTIONS_PER_TURN, 1, 20),
         "timeout_sec": _int("timeout_sec", DEFAULT_TIMEOUT_SEC, 1, 120),
+        "max_concurrent": _int("max_concurrent", DEFAULT_MAX_CONCURRENT, 1, 8),
+        "debounce_sec": _int("debounce_sec", DEFAULT_DEBOUNCE_SEC, 0, 300),
         "min_precision": _float("min_precision", PRECISION_THRESHOLD, 0.5, 1.0),
         "modes": modes,
-        "runner_argv": runner_argv,
+        "host": host,
+        "model": model,
     }
 
 
@@ -347,8 +358,10 @@ def run_model_audit(
     cfg: dict[str, Any],
     *,
     runner: Callable[[str, dict[str, Any]], str | tuple[str | None, str | None]] | None = None,
+    cwd: Path | str | None = None,
+    adapters_root: Path | str | None = None,
 ) -> tuple[str | None, str | None]:
-    """Invoke the configured small-model runner (or injected test callable). Never raises."""
+    """Invoke the configured HeadlessRunner in read-only mode (or injected test callable). Never raises."""
     if runner is not None:
         try:
             res = runner(prompt, cfg)
@@ -358,18 +371,45 @@ def run_model_audit(
         except Exception as exc:  # noqa: BLE001 - auditor always fails open
             return None, f"runner_error:{type(exc).__name__}"
 
-    argv = cfg.get("runner_argv") if isinstance(cfg.get("runner_argv"), list) else []
-    argv = [str(x) for x in argv if isinstance(x, str) and x.strip()]
-    if not argv:
+    host = str(cfg.get("host") or "").strip()
+    if not host:
         return None, "no_runner_configured"
 
+    ar = Path(adapters_root) if adapters_root is not None else Path(__file__).resolve().parents[2] / "adapters"
+    hr: Any = discover_runners(ar).get(host)
+    if hr is None:
+        return None, f"unknown_host:{host}"
+    if not (getattr(hr, "supports_read_only", False) or getattr(hr, "read_only_tools", None)):
+        return None, f"unsupported_read_only:{host}"
+
     timeout = max(1, int(cfg.get("timeout_sec", DEFAULT_TIMEOUT_SEC)))
-    env = dict(os.environ, **{AUDITOR_ACTIVE_ENV: "1"})
+    run_cwd = Path(cwd) if cwd and Path(cwd).is_dir() else Path.cwd()
+    request = RunnerRequest(
+        prompt=prompt,
+        cwd=run_cwd,
+        model=str(cfg.get("model") or ""),
+        tools=tuple(getattr(hr, "read_only_tools", ()) or ()),
+        write_access=False,
+        restricted=True,
+        persist_session=False,
+        disable_slash_commands=True,
+        timeout=timeout,
+        extra_env={AUDITOR_ACTIVE_ENV: "1"},
+    )
+    try:
+        argv = hr.build_argv(request)
+    except UnsupportedRequest as exc:
+        return None, f"unsupported_request:{exc}"
+
+    scrub = set(getattr(hr, "scrub_env", ()) or ())
+    proc_env = {k: v for k, v in os.environ.items() if k not in scrub}
+    proc_env.update(request.extra_env)
     try:
         proc = subprocess.run(
             argv,
-            input=prompt,
-            env=env,
+            cwd=str(request.cwd),
+            env=proc_env,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             errors="replace",
@@ -380,9 +420,23 @@ def run_model_audit(
         return None, "timeout"
     except OSError as exc:
         return None, f"spawn_error:{exc.errno or 'os'}"
-    if proc.returncode != 0:
-        return None, f"runner_exit:{proc.returncode}"
-    return proc.stdout, None
+
+    try:
+        parsed_res = hr.parse_output(proc.stdout, proc.returncode)
+    except Exception as exc:  # noqa: BLE001 - auditor always fails open
+        return None, f"parse_error:{type(exc).__name__}"
+    if parsed_res.status == "quota":
+        return None, "quota"
+    if parsed_res.status != "done" or parsed_res.is_error:
+        err_code = parsed_res.error_code
+        if not err_code and hasattr(hr, "parse_error_stream"):
+            try:
+                err_code = hr.parse_error_stream(proc.stderr)
+            except Exception:  # noqa: BLE001
+                err_code = ""
+        detail = err_code or parsed_res.status or f"exit_{proc.returncode}"
+        return None, f"runner_error:{detail}"
+    return parsed_res.text, None
 
 
 def _suggestion_ref(title: str, issue_ref: str | None) -> str:
@@ -391,15 +445,11 @@ def _suggestion_ref(title: str, issue_ref: str | None) -> str:
 
 
 def route_suggestions(
-    sr: Path | str,
     suggestions: list[dict[str, str]],
     *,
     issue_ref: str | None = None,
     audit_id: str | None = None,
     work_items_client: Any = None,
-    db_path: Path | None = None,
-    config_path: Path | None = None,
-    cwd: Path | None = None,
 ) -> list[str]:
     """Route optional prose follow-ups into `bucket='suggestion'` (private, P3, intake, auto_start=False)."""
     if not suggestions or work_items_client is None:
@@ -457,9 +507,7 @@ def route_suggestions(
             alias = res.get("alias") or res.get("id") or ref
             if isinstance(alias, str):
                 routed.append(alias)
-        except Exception as exc:  # noqa: BLE001 - dedup conflict or store error never fails audit
-            if getattr(exc, "code", None) == "conflict":
-                continue
+        except Exception:  # noqa: BLE001 - dedup conflict or store error never fails audit
             continue
     return routed
 
@@ -568,6 +616,10 @@ def compute_precision_stats(
             "labelled_total": 0,
             "precision": None,
             "ready_for_enforce": False,
+            "suggestion_labelled_tp": 0,
+            "suggestion_labelled_fp": 0,
+            "suggestion_labelled_total": 0,
+            "suggestion_precision": None,
         }
         for sub in AUDIT_SUBCAUSES
     }
@@ -617,19 +669,30 @@ def compute_precision_stats(
         if verdict not in ("clean", "error"):
             lbl = labels.get(rec.get("audit_id"))
             if isinstance(lbl, dict) and lbl.get("label") in LABELS:
-                row["labelled_total"] += 1
-                if lbl["label"] == "tp":
-                    row["labelled_tp"] += 1
-                else:
-                    row["labelled_fp"] += 1
+                is_tp = lbl["label"] == "tp"
+                if rec.get("would_enforce"):
+                    row["labelled_total"] += 1
+                    if is_tp:
+                        row["labelled_tp"] += 1
+                    else:
+                        row["labelled_fp"] += 1
+                elif verdict == "optional_suggestion":
+                    row["suggestion_labelled_total"] += 1
+                    if is_tp:
+                        row["suggestion_labelled_tp"] += 1
+                    else:
+                        row["suggestion_labelled_fp"] += 1
 
     overall_tp = overall_fp = overall_total = overall_routed = overall_errors = overall_enforced = overall_would = 0
     for row in per_sub.values():
         lt = row["labelled_total"]
         if lt > 0:
-            prec = round(row["labelled_tp"] / lt, 4)
-            row["precision"] = prec
-            row["ready_for_enforce"] = prec >= threshold
+            exact_prec = row["labelled_tp"] / lt
+            row["precision"] = round(exact_prec, 4)
+            row["ready_for_enforce"] = exact_prec >= threshold
+        slt = row["suggestion_labelled_total"]
+        if slt > 0:
+            row["suggestion_precision"] = round(row["suggestion_labelled_tp"] / slt, 4)
         overall_tp += row["labelled_tp"]
         overall_fp += row["labelled_fp"]
         overall_total += row["total"]
@@ -639,7 +702,8 @@ def compute_precision_stats(
         overall_would += row["would_enforce"]
 
     overall_labelled = overall_tp + overall_fp
-    overall_precision = round(overall_tp / overall_labelled, 4) if overall_labelled > 0 else None
+    overall_exact = (overall_tp / overall_labelled) if overall_labelled > 0 else None
+    overall_precision = round(overall_exact, 4) if overall_exact is not None else None
     return {
         "enabled": bool(cfg.get("enabled")),
         "min_precision": threshold,
@@ -652,7 +716,7 @@ def compute_precision_stats(
         "labelled_fp": overall_fp,
         "labelled_total": overall_labelled,
         "precision": overall_precision,
-        "ready_for_enforce": bool(overall_precision is not None and overall_precision >= threshold),
+        "ready_for_enforce": bool(overall_exact is not None and overall_exact >= threshold),
         "by_subcause": per_sub,
     }
 
@@ -677,7 +741,7 @@ def set_auditor_mode(
         sub_stats = stats["by_subcause"][subcause]
         threshold = stats["min_precision"]
         prec = sub_stats["precision"]
-        if sub_stats["labelled_total"] == 0 or prec is None or prec < threshold:
+        if sub_stats["labelled_total"] == 0 or not sub_stats["ready_for_enforce"]:
             raise stops.StopsError(
                 f"cannot enforce {subcause!r}: precision={prec} (labelled={sub_stats['labelled_total']}), "
                 f"requires >= {threshold:.2f}",
@@ -723,7 +787,7 @@ def run_audit_payload(
         {"subcause": subcause, "issue": issue_ref, "rule": rule, "reply_text": reply_text},
         max_reply_chars=int(cfg.get("max_reply_chars", MAX_REPLY_CHARS)),
     )
-    raw_out, run_err = run_model_audit(prompt, cfg, runner=runner)
+    raw_out, run_err = run_model_audit(prompt, cfg, runner=runner, cwd=cwd or sr_path)
     if run_err or raw_out is None:
         rec = {
             "audit_id": audit_id,
@@ -754,23 +818,27 @@ def run_audit_payload(
         reply_text,
         max_suggestions=int(cfg.get("max_suggestions_per_turn", MAX_SUGGESTIONS_PER_TURN)),
     )
-    router = suggestion_router or route_suggestions
     routed: list[str] = []
+    suggestion_error: str | None = None
     if parsed["suggestions"]:
-        try:
-            routed = list(
-                router(
-                    sr_path,
-                    parsed["suggestions"],
-                    issue_ref=issue_ref,
-                    audit_id=audit_id,
-                    db_path=Path(payload["db_path"]) if payload.get("db_path") else None,
-                    config_path=Path(payload["config_path"]) if payload.get("config_path") else None,
-                    cwd=Path(cwd) if cwd else None,
+        if suggestion_router is None:
+            suggestion_error = "skipped:no_router"
+        else:
+            try:
+                routed = list(
+                    suggestion_router(
+                        sr_path,
+                        parsed["suggestions"],
+                        issue_ref=issue_ref,
+                        audit_id=audit_id,
+                        db_path=Path(payload["db_path"]) if payload.get("db_path") else None,
+                        config_path=Path(payload["config_path"]) if payload.get("config_path") else None,
+                        cwd=Path(cwd) if cwd else None,
+                    )
                 )
-            )
-        except Exception:  # noqa: BLE001 - suggestion routing never breaks audit record
-            routed = []
+            except Exception as exc:  # noqa: BLE001 - suggestion routing never breaks audit record
+                routed = []
+                suggestion_error = f"error:{stops._redact_text(f'{type(exc).__name__}: {exc}', limit=160)}"
 
     has_remaining = bool(parsed["remaining_work"])
     would_enforce = has_remaining
@@ -799,10 +867,12 @@ def run_audit_payload(
                         for r in existing_rem
                         if isinstance(r, dict)
                     }
-                    pa_idx = sum(
-                        1 for r in existing_rem
-                        if isinstance(r, dict) and str(r.get("id") or "").startswith("PA-")
-                    )
+                    pa_idx = 0
+                    for r in existing_rem:
+                        if isinstance(r, dict):
+                            rid = str(r.get("id") or "")
+                            if rid.startswith("PA-") and rid[3:].isdigit():
+                                pa_idx = max(pa_idx, int(rid[3:]))
                     merged_rem = list(existing_rem)
                     for item in parsed["remaining_work"]:
                         action = item["summary"].strip()
@@ -864,6 +934,7 @@ def run_audit_payload(
         "enforced": enforced,
         "checkpoint_ref": checkpoint_ref,
         "error": parsed["error"],
+        "suggestion_error": suggestion_error,
         "reply_chars": len(reply_text),
     }
     append_audit_record(sr_path, rec)
@@ -883,15 +954,23 @@ def run_audit_file(
     p = Path(payload_path)
     sr_path = Path(sr)
     raw_pending = auditor_pending_dir(sr_path)
-    try:
-        wake.check_no_symlinks_under(sr_path, raw_pending)
-        wake.check_no_symlinks_under(sr_path, p)
-    except OSError as exc:
-        raise stops.StopsError(f"refusing symlinked audit path: {exc}", "usage") from exc
     stops._reject_symlink_chain(raw_pending, stop_at=sr_path)
-    stops._reject_symlink_chain(p, stop_at=sr_path)
+    if p.is_symlink():
+        raise stops.StopsError(f"refusing symlinked audit path: {p}", "usage")
+    if p.is_relative_to(sr_path):
+        stops._reject_symlink_chain(p, stop_at=sr_path)
+        try:
+            wake.check_no_symlinks_under(sr_path, raw_pending)
+            wake.check_no_symlinks_under(sr_path, p)
+        except OSError as exc:
+            raise stops.StopsError(f"refusing symlinked audit path: {exc}", "usage") from exc
     sr_resolved = sr_path.resolve()
     pending_dir = raw_pending.resolve()
+    if p.is_relative_to(sr_resolved):
+        try:
+            wake.check_no_symlinks_under(sr_resolved, p)
+        except OSError as exc:
+            raise stops.StopsError(f"refusing symlinked audit path: {exc}", "usage") from exc
     try:
         resolved = p.resolve()
     except OSError as exc:
@@ -907,9 +986,9 @@ def run_audit_file(
         payload = stops._read_private_json(resolved, {}, stop_at=sr_resolved)
         if not payload:
             return {"skipped": True, "reason": "empty_payload"}
-        if config_path and not payload.get("config_path"):
+        if config_path:
             payload = dict(payload, config_path=str(config_path))
-        if db_path and not payload.get("db_path"):
+        if db_path:
             payload = dict(payload, db_path=str(db_path))
         return run_audit_payload(sr_path, payload, runner=runner, suggestion_router=suggestion_router)
     finally:
@@ -932,6 +1011,26 @@ def _default_spawn(sr_path: Path, payload_path: Path) -> None:
         start_new_session=True,
         close_fds=True,
     )
+
+
+def _prune_and_count_pending(pdir: Path, stale_after_sec: int) -> int:
+    now_epoch = time.time()
+    active = 0
+    for item in pdir.glob("*.json"):
+        if item.is_symlink():
+            continue
+        try:
+            st = item.stat()
+        except OSError:
+            continue
+        if now_epoch - st.st_mtime > stale_after_sec:
+            try:
+                item.unlink()
+            except OSError:
+                pass
+            continue
+        active += 1
+    return active
 
 
 def enqueue_audit(
@@ -957,8 +1056,6 @@ def enqueue_audit(
         audit_id = _validate_audit_id(str(raw_aid)) if raw_aid is not None else build_audit_id(
             session, subcause, ts, len(reply_text)
         )
-        pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
-        payload_path = pdir / f"{audit_id}.json"
         cfg_path = event.get("config_path") or os.environ.get("LOOME_PROJECT_CONFIG") or None
         db_path = event.get("db_path") or os.environ.get("LOOME_DATA_DB") or None
         payload = {
@@ -974,11 +1071,39 @@ def enqueue_audit(
             "db_path": str(db_path) if db_path else None,
             "reply_text": reply_text[: int(cfg.get("max_reply_chars", MAX_REPLY_CHARS))],
         }
-        stops._write_private(
-            payload_path,
-            json.dumps(payload, ensure_ascii=False),
-            stop_at=sr_path,
-        )
+        max_concurrent = int(cfg.get("max_concurrent", DEFAULT_MAX_CONCURRENT))
+        debounce_sec = int(cfg.get("debounce_sec", DEFAULT_DEBOUNCE_SEC))
+        stale_sec = max(int(cfg.get("timeout_sec", DEFAULT_TIMEOUT_SEC)) * 2, 120)
+        with stops._Lock(sr_path):
+            pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
+            if _prune_and_count_pending(pdir, stale_sec) >= max_concurrent:
+                return None
+            if debounce_sec > 0:
+                now_epoch = time.time()
+                dpath = auditor_debounce_path(sr_path)
+                dmap = stops._read_private_json(dpath, {}, stop_at=sr_path)
+                if not isinstance(dmap, dict):
+                    dmap = {}
+                last_ts = dmap.get(session)
+                if isinstance(last_ts, (int, float)) and (now_epoch - float(last_ts)) < debounce_sec:
+                    return None
+                keep_after = now_epoch - max(debounce_sec * 4, 3600)
+                dmap = {
+                    k: v for k, v in dmap.items()
+                    if isinstance(k, str) and isinstance(v, (int, float)) and float(v) >= keep_after
+                }
+                dmap[session] = now_epoch
+                stops._write_private(
+                    dpath,
+                    json.dumps(dmap, ensure_ascii=False, sort_keys=True),
+                    stop_at=sr_path,
+                )
+            payload_path = pdir / f"{audit_id}.json"
+            stops._write_private(
+                payload_path,
+                json.dumps(payload, ensure_ascii=False),
+                stop_at=sr_path,
+            )
         (spawn or _default_spawn)(sr_path, payload_path)
         return audit_id
     except Exception:  # noqa: BLE001 - Stop hook must never block or fail on async enqueue

@@ -492,29 +492,54 @@ class ProseAuditorUnitTests(unittest.TestCase):
         with self.assertRaises(stops.StopsError):
             prose_auditor.record_audit_label(self.sr, "pa-dup-1", "fp")
 
-    def test_run_model_audit_subprocess_paths_and_secret_redaction(self):
+    def test_run_model_audit_headless_runner_paths_and_secret_redaction(self):
         cfg = prose_auditor.load_auditor_config(self.sr)
         self.assertEqual(prose_auditor.run_model_audit("p", cfg), (None, "no_runner_configured"))
+        self.assertEqual(
+            prose_auditor.run_model_audit("p", dict(cfg, host="nonexistent-host")),
+            (None, "unknown_host:nonexistent-host"),
+        )
 
-        ok_cfg = dict(cfg, runner_argv=[
-            sys.executable, "-c",
-            "import os, sys; sys.stdin.read(); print('{\"verdict\":\"clean\",\"active\":\"' + os.environ.get('LOOME_PROSE_AUDITOR_ACTIVE','') + '\"}')",
-        ])
-        out, err = prose_auditor.run_model_audit("hi", ok_cfg)
+        fake_bin = self.root / "fake_claude.py"
+        fake_bin.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "assert '-p' in sys.argv\n"
+            "assert '--restricted' in sys.argv\n"
+            "assert os.environ.get('LOOME_PROSE_AUDITOR_ACTIVE') == '1'\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, "
+            "'result': json.dumps({'verdict': 'clean', 'confidence': 'high'})}))\n",
+            encoding="utf-8",
+        )
+        fake_bin.chmod(0o755)
+        ok_cfg = dict(cfg, host="claude-code", model="haiku")
+        with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": str(fake_bin)}):
+            out, err = prose_auditor.run_model_audit("hi", ok_cfg, cwd=self.root)
         self.assertIsNone(err)
-        self.assertEqual(json.loads(out)["active"], "1")
+        self.assertEqual(json.loads(out)["verdict"], "clean")
 
-        fail_cfg = dict(cfg, runner_argv=[sys.executable, "-c", "import sys; sys.exit(2)"])
-        self.assertEqual(prose_auditor.run_model_audit("hi", fail_cfg), (None, "runner_exit:2"))
+        fail_bin = self.root / "fail_claude.py"
+        fail_bin.write_text("#!/usr/bin/env python3\nimport sys; sys.exit(2)\n", encoding="utf-8")
+        fail_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": str(fail_bin)}):
+            out_fail, err_fail = prose_auditor.run_model_audit("hi", ok_cfg, cwd=self.root)
+        self.assertIsNone(out_fail)
+        self.assertTrue(str(err_fail).startswith("runner_error:"))
 
-        timeout_cfg = dict(cfg, timeout_sec=1, runner_argv=[sys.executable, "-c", "import time; time.sleep(5)"])
-        self.assertEqual(prose_auditor.run_model_audit("hi", timeout_cfg), (None, "timeout"))
+        slow_bin = self.root / "slow_claude.py"
+        slow_bin.write_text("#!/usr/bin/env python3\nimport time; time.sleep(5)\n", encoding="utf-8")
+        slow_bin.chmod(0o755)
+        with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": str(slow_bin)}):
+            self.assertEqual(
+                prose_auditor.run_model_audit("hi", dict(ok_cfg, timeout_sec=1), cwd=self.root),
+                (None, "timeout"),
+            )
 
-        missing_cfg = dict(cfg, runner_argv=["/nonexistent-loome-auditor-bin"])
-        _, spawn_err = prose_auditor.run_model_audit("hi", missing_cfg)
+        with mock.patch.dict(os.environ, {"LOOME_CLAUDE_BIN": "/nonexistent-loome-auditor-bin"}):
+            _, spawn_err = prose_auditor.run_model_audit("hi", ok_cfg, cwd=self.root)
         self.assertTrue(str(spawn_err).startswith("spawn_error:"))
 
-        # Secret redaction in parse_audit_result & record_audit_label.
+        # Secret redaction in parse_audit_result.
         secret = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
         parsed = prose_auditor.parse_audit_result(
             json.dumps({"verdict": "clean", "confidence": "high", "reason": f"token {secret} leaked"}),
@@ -609,6 +634,114 @@ class ProseAuditorUnitTests(unittest.TestCase):
         self.assertNotIn("import work_items", src)
         self.assertNotIn("import config", src)
         self.assertFalse(hasattr(prose_auditor, "_default_work_items_client"))
+        self.assertFalse(hasattr(prose_auditor, "VERDICTS"))
+
+    def test_precision_gate_excludes_optional_suggestion_and_uses_unrounded_comparison(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        # 20 optional_suggestion TPs must NOT unlock enforce mode for remaining_work.
+        for i in range(20):
+            prose_auditor.run_audit_payload(
+                self.sr,
+                {
+                    "audit_id": f"pa-sug-only-{i:02d}",
+                    "subcause": "uncertain:unbound",
+                    "reply_text": f"Optionally add metric {i}.",
+                },
+                runner=lambda _p, _c: json.dumps({
+                    "verdict": "optional_suggestion",
+                    "confidence": "high",
+                    "suggestions": [{"title": "Add metric", "evidence_quote": "Optionally add metric"}],
+                }),
+            )
+            prose_auditor.record_audit_label(self.sr, f"pa-sug-only-{i:02d}", "tp")
+
+        stats = prose_auditor.compute_precision_stats(self.sr)
+        sub = stats["by_subcause"]["uncertain:unbound"]
+        self.assertEqual(sub["labelled_total"], 0)
+        self.assertIsNone(sub["precision"])
+        self.assertFalse(sub["ready_for_enforce"])
+        self.assertEqual(sub["suggestion_labelled_total"], 20)
+        self.assertEqual(sub["suggestion_precision"], 1.0)
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.set_auditor_mode(self.sr, "uncertain:unbound", "enforce")
+
+        # Unrounded comparison: 2/3 = 0.666666... rounds to 0.6667, but < 0.6667 threshold.
+        prose_auditor.save_auditor_config(self.sr, {"min_precision": 0.6667})
+        for i, lbl in enumerate(("tp", "tp", "fp")):
+            aid = f"pa-round-{i}"
+            prose_auditor.run_audit_payload(
+                self.sr,
+                {"audit_id": aid, "subcause": "uncertain:question", "reply_text": "still need tests"},
+                runner=lambda _p, _c: json.dumps({
+                    "verdict": "remaining_work",
+                    "confidence": "high",
+                    "remaining_work": [{"summary": "Run tests", "evidence_quote": "still need tests"}],
+                }),
+            )
+            prose_auditor.record_audit_label(self.sr, aid, lbl)
+        stats_round = prose_auditor.compute_precision_stats(self.sr)
+        q_sub = stats_round["by_subcause"]["uncertain:question"]
+        self.assertEqual(q_sub["precision"], 0.6667)
+        self.assertFalse(q_sub["ready_for_enforce"])
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.set_auditor_mode(self.sr, "uncertain:question", "enforce")
+
+    def test_run_audit_file_allows_parent_symlink_mismatch_and_suggestion_error_recorded(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        real_sr = self.root / "real_parent" / "state"
+        real_sr.mkdir(parents=True)
+        link_parent = self.root / "alias_parent"
+        link_parent.symlink_to(self.root / "real_parent")
+        alias_sr = link_parent / "state"
+
+        prose_auditor.save_auditor_config(real_sr, {"enabled": True})
+        spawned = []
+        aid = prose_auditor.enqueue_audit(
+            alias_sr,
+            {"subcause": "uncertain:unbound", "reply_text": "Optionally refactor later."},
+            spawn=lambda _sr, p: spawned.append(p),
+        )
+        self.assertIsNotNone(aid)
+        # Pass canonicalized real_sr with uncanonicalized alias payload path (like /private/var vs /var).
+        rec = prose_auditor.run_audit_file(
+            real_sr.resolve(),
+            spawned[0],
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "optional_suggestion",
+                "confidence": "high",
+                "suggestions": [{"title": "Refactor", "evidence_quote": "Optionally refactor later."}],
+            }),
+        )
+        self.assertEqual(rec["audit_id"], aid)
+        self.assertEqual(rec["suggestion_error"], "skipped:no_router")
+        self.assertFalse(spawned[0].exists())
+
+    def test_enqueue_debounce_and_concurrency_cap(self):
+        prose_auditor.save_auditor_config(
+            self.sr, {"enabled": True, "debounce_sec": 60, "max_concurrent": 1}
+        )
+        spawned = []
+        first = prose_auditor.enqueue_audit(
+            self.sr,
+            {"session": "s-deb", "subcause": "uncertain:unbound", "reply_text": "first"},
+            spawn=lambda _sr, p: spawned.append(p),
+        )
+        self.assertIsNotNone(first)
+        # Second call for same session within debounce_sec is skipped.
+        second = prose_auditor.enqueue_audit(
+            self.sr,
+            {"session": "s-deb", "subcause": "uncertain:unbound", "reply_text": "second"},
+            spawn=lambda _sr, p: spawned.append(p),
+        )
+        self.assertIsNone(second)
+        # Different session is blocked by max_concurrent=1 while first pending file exists.
+        third = prose_auditor.enqueue_audit(
+            self.sr,
+            {"session": "s-other", "subcause": "uncertain:unbound", "reply_text": "third"},
+            spawn=lambda _sr, p: spawned.append(p),
+        )
+        self.assertIsNone(third)
+        self.assertEqual(len(spawned), 1)
 
 
 class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
@@ -637,7 +770,6 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
             }
         ]
         first = prose_auditor.route_suggestions(
-            self.sr,
             suggestions,
             issue_ref="WI-99999999",
             audit_id="pa-route-1",
@@ -654,7 +786,6 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
 
         # Repeated audit with the same title & issue deduplicates cleanly.
         second = prose_auditor.route_suggestions(
-            self.sr,
             suggestions,
             issue_ref="WI-99999999",
             audit_id="pa-route-2",
@@ -688,20 +819,27 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
         self.assertEqual(bad_mix.returncode, 2)
 
     def test_real_chain_enqueue_cli_run_and_default_work_items_client(self):
-        # Omit intake_rules from project.json so loaded.rules_path is None (no intake-rules.json).
+        # Configure intake_rules pointing to a missing file to verify _audit_suggestion_router
+        # passes rules=None instead of failing on load_rules.
         self.data_cli("init")
         cfg_file = self.tmp / "custom-project.json"
         write_json(cfg_file, {
-            "paths": {"intake_guide": "project/delivery/intake.md", "requirements": "local/requirements"},
+            "paths": {
+                "intake_guide": "project/delivery/intake.md",
+                "intake_rules": "project/delivery/nonexistent-intake-rules.json",
+                "requirements": "local/requirements",
+            },
             "delivery": {"project": "demo",
                          "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
                                          "development": {"skill": "development-workflow", "method": "plain"}}},
         })
-        runner_script = self.tmp / "fake_auditor_runner.py"
+        runner_script = self.tmp / "fake_claude_runner.py"
         runner_script.write_text(
+            "#!/usr/bin/env python3\n"
             "import json, sys\n"
-            "sys.stdin.read()\n"
-            "print(json.dumps({\n"
+            "assert '-p' in sys.argv\n"
+            "assert '--restricted' in sys.argv\n"
+            "inner = json.dumps({\n"
             "  'verdict': 'optional_suggestion',\n"
             "  'confidence': 'high',\n"
             "  'reason': 'Optional cleanup',\n"
@@ -711,12 +849,14 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
             "    'summary': 'Optional future cleanup.',\n"
             "    'evidence_quote': 'Optionally add a telemetry helper later.'\n"
             "  }]\n"
-            "}))\n",
+            "})\n"
+            "print(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': inner}))\n",
             encoding="utf-8",
         )
+        runner_script.chmod(0o755)
         prose_auditor.save_auditor_config(
             self.sr,
-            {"enabled": True, "runner_argv": [sys.executable, str(runner_script)]},
+            {"enabled": True, "host": "claude-code", "model": "haiku"},
         )
         spawned_paths = []
         env = dict(
@@ -724,6 +864,7 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
             LOOME_STATE_ROOT=str(self.sr),
             LOOME_PROJECT_CONFIG=str(cfg_file),
             LOOME_DATA_DB=str(self.env["LOOME_DATA_DB"]),
+            LOOME_CLAUDE_BIN=str(runner_script),
         )
         with mock.patch.dict(os.environ, env):
             aid = prose_auditor.enqueue_audit(

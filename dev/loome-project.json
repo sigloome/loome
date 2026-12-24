@@ -115,6 +115,10 @@
           {"from": "install/(loome\\.py|loome_install/(installer|pointers)\\.py)", "to": "dev/tests/test_install_hooks_only.py"},
           {"from": "adapters/(claude-code/stops|codex|antigravity)/.*", "to": "dev/tests/test_stop_control.py"},
           {"from": "dev/tests/test_stop_control\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/workflow/prose_auditor\\.py", "to": "dev/tests/test_prose_auditor.py"},
+          {"from": "core/hooks/stop_judge\\.py", "to": "dev/tests/test_prose_auditor.py"},
+          {"from": "core/delivery-workflow/(stops|delivery)\\.py", "to": "dev/tests/test_prose_auditor.py"},
+          {"from": "dev/tests/test_prose_auditor\\.py", "to": "dev/tests/test_prose_auditor.py"},
 
           {"from": "core/rules/.*", "to": "dev/tests/test_skills.py"},
           {"from": "core/(rules/.*|router\\.md|skills/reviewing-changes/.*)", "to": "dev/tests/test_autonomy_rules.py"},
