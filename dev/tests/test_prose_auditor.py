@@ -199,10 +199,9 @@ class ProseAuditorUnitTests(unittest.TestCase):
             prose_auditor.set_auditor_mode(self.sr, "uncertain:unbound", "enforce")
         self.assertEqual(ctx.exception.code, "conflict")
 
-        # 19 tp + 1 fp = 95% -> allowed; add 1 more fp -> refused.
-        records = []
+        # 19 tp + 1 fp = 95% on positive findings -> allowed.
         for i in range(20):
-            r = prose_auditor.run_audit_payload(
+            prose_auditor.run_audit_payload(
                 self.sr,
                 {
                     "audit_id": f"pa-seed-{i:02d}",
@@ -210,11 +209,14 @@ class ProseAuditorUnitTests(unittest.TestCase):
                     "session": "sess-seed",
                     "issue": "WI-aaaaaaaa",
                     "subcause": "uncertain:unbound",
-                    "reply_text": "seed reply " + str(i),
+                    "reply_text": f"seed reply {i} needs follow up",
                 },
-                runner=lambda _p, _c: json.dumps({"verdict": "clean", "confidence": "high"}),
+                runner=lambda _p, _c: json.dumps({
+                    "verdict": "remaining_work",
+                    "confidence": "high",
+                    "remaining_work": [{"summary": "Follow up", "evidence_quote": "needs follow up"}],
+                }),
             )
-            records.append(r)
 
         prose_auditor.record_audit_label(self.sr, "pa-seed-00", "fp", note="false alarm")
         for i in range(1, 20):
@@ -322,7 +324,8 @@ class ProseAuditorUnitTests(unittest.TestCase):
             mocked.assert_called_once()
             self.assertEqual(mocked.call_args.args[1]["subcause"], "uncertain:unbound")
 
-        # Spawn error fails open and never breaks Stop hook.
+        # Spawn error fails open, cleans up payload file, and never breaks Stop hook.
+        pdir = prose_auditor.auditor_pending_dir(self.sr)
         with mock.patch("core.workflow.prose_auditor._default_spawn", side_effect=OSError("boom")):
             out = stop_judge.handle(
                 "stop",
@@ -334,6 +337,190 @@ class ProseAuditorUnitTests(unittest.TestCase):
                 state_root=self.sr,
             )
             self.assertIsNone(out)
+        self.assertEqual(list(pdir.glob("*.json")) if pdir.exists() else [], [])
+
+    def test_empty_or_omitted_evidence_quote_is_dropped(self):
+        reply = "I still need to run tests. Optionally add metrics."
+        raw = json.dumps({
+            "verdict": "mixed",
+            "confidence": "high",
+            "remaining_work": [
+                {"summary": "Empty quote", "evidence_quote": ""},
+                {"summary": "Whitespace quote", "evidence_quote": "   "},
+                {"summary": "Omitted quote"},
+            ],
+            "suggestions": [
+                {"title": "Empty sug quote", "summary": "x", "evidence_quote": ""},
+            ],
+        })
+        parsed = prose_auditor.parse_audit_result(raw, reply)
+        self.assertEqual(parsed["verdict"], "clean")
+        self.assertEqual(parsed["remaining_work"], [])
+        self.assertEqual(parsed["suggestions"], [])
+        self.assertEqual(parsed["dropped_ungrounded"], 4)
+
+    def test_enforce_preserves_existing_checkpoint_state_and_merges_items(self):
+        prose_auditor.save_auditor_config(
+            self.sr, {"enabled": True, "modes": {"uncertain:unbound": "enforce"}}
+        )
+        stops.write_checkpoint(
+            self.sr,
+            "WI-cccccccc",
+            session="sess-existing",
+            state="stalled",
+            incomplete=True,
+            needs_replan=True,
+            summary="Existing stall summary.",
+            remaining=[{"id": "PA-1", "action": "Existing remaining step"}],
+            follow_ups=["Existing follow up"],
+        )
+        reply = "I still need to update docs."
+        rec = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-preserve-1",
+                "host": "claude-code",
+                "session": "sess-existing",
+                "issue": "WI-cccccccc",
+                "subcause": "uncertain:unbound",
+                "reply_text": reply,
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [
+                    {"summary": "Update docs", "evidence_quote": "still need to update docs."}
+                ],
+                "suggestions": [],
+            }),
+        )
+        self.assertTrue(rec["enforced"])
+        cp = stops.read_checkpoint(self.sr, "WI-cccccccc")
+        self.assertEqual(cp["state"], "stalled")
+        self.assertTrue(cp["needs_replan"])
+        self.assertEqual(cp["summary"], "Existing stall summary.")
+        self.assertEqual([r["action"] for r in cp["remaining"]], ["Existing remaining step", "Update docs"])
+        self.assertEqual(cp["remaining"][1]["id"], "PA-2")
+        self.assertEqual([f["text"] for f in cp["follow_ups"]], ["Existing follow up"])
+
+    def test_path_traversal_and_symlink_rejected_without_unlinking(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        outside = self.root / "outside.json"
+        outside.write_text('{"secret": true}', encoding="utf-8")
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.run_audit_file(self.sr, outside)
+        self.assertTrue(outside.exists())
+
+        pdir = stops._private_dir(prose_auditor.auditor_pending_dir(self.sr), stop_at=self.sr)
+        link = pdir / "pa-link.json"
+        link.symlink_to(outside)
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.run_audit_file(self.sr, link)
+        self.assertTrue(outside.exists())
+        self.assertTrue(link.is_symlink())
+
+        bad_aid = prose_auditor.enqueue_audit(
+            self.sr,
+            {
+                "audit_id": "../../outside",
+                "subcause": "uncertain:unbound",
+                "reply_text": "Should not write outside pending dir.",
+            },
+            spawn=lambda _s, _p: None,
+        )
+        self.assertIsNone(bad_aid)
+
+    def test_recursion_guard_skips_nested_auditor_turns(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        with mock.patch.dict(os.environ, {prose_auditor.AUDITOR_ACTIVE_ENV: "1"}):
+            self.assertIsNone(
+                prose_auditor.enqueue_audit(
+                    self.sr,
+                    {"subcause": "uncertain:unbound", "reply_text": "nested"},
+                    spawn=lambda _s, _p: (_ for _ in ()).throw(AssertionError("should not spawn")),
+                )
+            )
+            with mock.patch("core.workflow.prose_auditor.enqueue_audit") as mocked:
+                stop_judge.handle(
+                    "stop",
+                    {
+                        "session_id": "sess-nested",
+                        "cwd": str(self.root),
+                        "last_assistant_message": "nested output",
+                    },
+                    state_root=self.sr,
+                )
+                mocked.assert_not_called()
+
+    def test_precision_accounting_rejects_error_ignores_clean_dedups_and_fails_closed(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        prose_auditor.run_audit_payload(
+            self.sr,
+            {"audit_id": "pa-clean-1", "subcause": "uncertain:unbound", "reply_text": "all good"},
+            runner=lambda _p, _c: json.dumps({"verdict": "clean", "confidence": "high"}),
+        )
+        prose_auditor.run_audit_payload(
+            self.sr,
+            {"audit_id": "pa-err-1", "subcause": "uncertain:unbound", "reply_text": "boom"},
+            runner=lambda _p, _c: (None, "timeout"),
+        )
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.record_audit_label(self.sr, "pa-err-1", "tp")
+        prose_auditor.record_audit_label(self.sr, "pa-clean-1", "tp")
+        stats = prose_auditor.compute_precision_stats(self.sr)
+        sub = stats["by_subcause"]["uncertain:unbound"]
+        self.assertEqual(sub["labelled_total"], 0)
+        self.assertIsNone(sub["precision"])
+
+        # Duplicate audit_id records are deduplicated in precision stats.
+        for _ in range(2):
+            prose_auditor.run_audit_payload(
+                self.sr,
+                {"audit_id": "pa-dup-1", "subcause": "uncertain:unbound", "reply_text": "need more tests"},
+                runner=lambda _p, _c: json.dumps({
+                    "verdict": "remaining_work",
+                    "confidence": "high",
+                    "remaining_work": [{"summary": "More tests", "evidence_quote": "need more tests"}],
+                }),
+            )
+        prose_auditor.record_audit_label(self.sr, "pa-dup-1", "tp")
+        stats2 = prose_auditor.compute_precision_stats(self.sr)
+        self.assertEqual(stats2["by_subcause"]["uncertain:unbound"]["labelled_tp"], 1)
+
+        # Corrupt auditor-labels.json fails closed instead of wiping existing labels.
+        stops._write_private(prose_auditor.auditor_labels_path(self.sr), "{corrupt", stop_at=self.sr)
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.record_audit_label(self.sr, "pa-dup-1", "fp")
+
+    def test_run_model_audit_subprocess_paths_and_secret_redaction(self):
+        cfg = prose_auditor.load_auditor_config(self.sr)
+        self.assertEqual(prose_auditor.run_model_audit("p", cfg), (None, "no_runner_configured"))
+
+        ok_cfg = dict(cfg, runner_argv=[
+            sys.executable, "-c",
+            "import os, sys; sys.stdin.read(); print('{\"verdict\":\"clean\",\"active\":\"' + os.environ.get('LOOME_PROSE_AUDITOR_ACTIVE','') + '\"}')",
+        ])
+        out, err = prose_auditor.run_model_audit("hi", ok_cfg)
+        self.assertIsNone(err)
+        self.assertEqual(json.loads(out)["active"], "1")
+
+        fail_cfg = dict(cfg, runner_argv=[sys.executable, "-c", "import sys; sys.exit(2)"])
+        self.assertEqual(prose_auditor.run_model_audit("hi", fail_cfg), (None, "runner_exit:2"))
+
+        timeout_cfg = dict(cfg, timeout_sec=1, runner_argv=[sys.executable, "-c", "import time; time.sleep(5)"])
+        self.assertEqual(prose_auditor.run_model_audit("hi", timeout_cfg), (None, "timeout"))
+
+        missing_cfg = dict(cfg, runner_argv=["/nonexistent-loome-auditor-bin"])
+        _, spawn_err = prose_auditor.run_model_audit("hi", missing_cfg)
+        self.assertTrue(str(spawn_err).startswith("spawn_error:"))
+
+        # Secret redaction in parse_audit_result & record_audit_label.
+        secret = "sk-" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4"
+        parsed = prose_auditor.parse_audit_result(
+            json.dumps({"verdict": "clean", "confidence": "high", "reason": f"token {secret} leaked"}),
+            f"reply {secret}",
+        )
+        self.assertNotIn(secret, parsed["reason"])
 
 
 class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
@@ -404,6 +591,89 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
         )
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("precision", blocked.stdout + blocked.stderr)
+
+    def test_real_chain_enqueue_cli_run_and_default_work_items_client(self):
+        # Omit intake_rules from project.json so loaded.rules_path is None (no intake-rules.json).
+        self.data_cli("init")
+        cfg_file = self.repo / ".loome" / "config" / "project.json"
+        write_json(cfg_file, {
+            "paths": {"intake_guide": "project/delivery/intake.md", "requirements": "local/requirements"},
+            "delivery": {"project": "demo",
+                         "entrypoints": {"requirements": {"skill": "requirements-management", "provider": "local"},
+                                         "development": {"skill": "development-workflow", "method": "plain"}}},
+        })
+        runner_script = self.tmp / "fake_auditor_runner.py"
+        runner_script.write_text(
+            "import json, sys\n"
+            "sys.stdin.read()\n"
+            "print(json.dumps({\n"
+            "  'verdict': 'optional_suggestion',\n"
+            "  'confidence': 'high',\n"
+            "  'reason': 'Optional cleanup',\n"
+            "  'remaining_work': [],\n"
+            "  'suggestions': [{\n"
+            "    'title': 'Add telemetry helper',\n"
+            "    'summary': 'Optional future cleanup.',\n"
+            "    'evidence_quote': 'Optionally add a telemetry helper later.'\n"
+            "  }]\n"
+            "}))\n",
+            encoding="utf-8",
+        )
+        prose_auditor.save_auditor_config(
+            self.sr,
+            {"enabled": True, "runner_argv": [sys.executable, str(runner_script)]},
+        )
+        spawned_paths = []
+        env = dict(
+            self.env,
+            LOOME_STATE_ROOT=str(self.sr),
+            LOOME_CONFIG=str(cfg_file),
+            LOOME_DATA_DB=str(self.env["LOOME_DATA_DB"]),
+        )
+        with mock.patch.dict(os.environ, env):
+            aid = prose_auditor.enqueue_audit(
+                self.sr,
+                {
+                    "host": "claude-code",
+                    "session": "sess-chain",
+                    "issue": "WI-77777777",
+                    "subcause": "uncertain:unbound",
+                    "rule": "no_binding",
+                    "cwd": str(self.repo),
+                    "reply_text": "All done. Optionally add a telemetry helper later.",
+                },
+                spawn=lambda _sr, p: spawned_paths.append(p),
+            )
+        self.assertIsNotNone(aid)
+        self.assertEqual(len(spawned_paths), 1)
+        run_res = subprocess.run(
+            [
+                sys.executable, "-B", DELIVERY_CLI,
+                "--config", str(cfg_file),
+                "--db", str(self.env["LOOME_DATA_DB"]),
+                "stops", "audit", "--run", str(spawned_paths[0]),
+            ],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=True,
+        )
+        rec = json.loads(run_res.stdout)["data"]
+        self.assertEqual(rec["verdict"], "optional_suggestion")
+        self.assertEqual(len(rec["suggestions_routed"]), 1)
+        self.assertFalse(spawned_paths[0].exists())
+
+        client = work_items.WorkItems(Data(self.env["LOOME_DATA_DB"]), "demo", None)
+        item, _ = client.load(rec["suggestions_routed"][0])
+        self.assertEqual(item["bucket"], "suggestion")
+        self.assertEqual(item["priority"], "P3")
+        self.assertEqual(item["visibility"], "private")
+        self.assertEqual(item["status"], "intake")
+        self.assertIs(item["auto_start"], False)
+
+        # CLI --label rejects clean/error? clean is allowed to label (ignored in precision), error is rejected.
+        lbl_res = subprocess.run(
+            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "--label", aid, "tp", "--note", "valid"],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(lbl_res.stdout)["data"]["label"], "tp")
 
 
 if __name__ == "__main__":

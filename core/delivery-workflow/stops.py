@@ -1178,7 +1178,12 @@ def audit_cmd(sr: Path, a) -> dict:
     """Run an async prose-audit payload, report precision stats, label records, or toggle modes."""
     run_file = getattr(a, "run_file", None)
     if run_file:
-        return prose_auditor.run_audit_file(sr, Path(run_file))
+        return prose_auditor.run_audit_file(
+            sr,
+            Path(run_file),
+            config_path=getattr(a, "config", None),
+            db_path=getattr(a, "db", None),
+        )
     label_id = getattr(a, "label_id", None)
     label_val = getattr(a, "label_val", None)
     if label_id or label_val:

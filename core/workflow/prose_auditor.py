@@ -29,6 +29,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
@@ -59,8 +60,10 @@ MAX_AUDIT_RECORDS_BYTES = 8 * 1024 * 1024
 AUDITOR_RECORDS_FILE = "auditor.jsonl"
 AUDITOR_LABELS_FILE = "auditor-labels.json"
 AUDITOR_PENDING_DIR = "auditor-pending"
+AUDITOR_ACTIVE_ENV = "LOOME_PROSE_AUDITOR_ACTIVE"
 
 _FENCE_RE = re.compile(r"```(?:json)?\s*\n(.*?)\n```", re.DOTALL | re.IGNORECASE)
+_SAFE_AUDIT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 DEFAULT_AUDITOR_CONFIG: dict[str, Any] = {
@@ -164,8 +167,15 @@ def should_audit(cls: str, reply_text: str, cfg: dict[str, Any] | None) -> bool:
     return True
 
 
+def _validate_audit_id(audit_id: str) -> str:
+    aid = (audit_id or "").strip()
+    if not aid or ".." in aid or "/" in aid or "\\" in aid or not _SAFE_AUDIT_ID_RE.fullmatch(aid):
+        raise stops.StopsError(f"invalid audit_id {audit_id!r}", "usage")
+    return aid
+
+
 def build_audit_id(session: str, cls: str, ts: str, reply_chars: int) -> str:
-    raw = json.dumps([session, cls, ts, reply_chars], separators=(",", ":"))
+    raw = json.dumps([session, cls, ts, reply_chars, time.time_ns()], separators=(",", ":"))
     return "pa-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -235,9 +245,9 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
 
 def _quote_grounded(quote: str, reply_text: str) -> bool:
     """Structural verbatim-quote containment invariant (D-b2af464b)."""
-    q = quote.strip()
+    q = (quote or "").strip()
     if not q:
-        return True
+        return False
     return q in (reply_text or "")
 
 
@@ -284,7 +294,7 @@ def parse_audit_result(
         quote = str(item.get("evidence_quote") or "")
         if not summary:
             continue
-        if quote.strip() and not _quote_grounded(quote, reply_text):
+        if not _quote_grounded(quote, reply_text):
             dropped += 1
             continue
         remaining.append({
@@ -302,7 +312,7 @@ def parse_audit_result(
         quote = str(item.get("evidence_quote") or "")
         if not title:
             continue
-        if quote.strip() and not _quote_grounded(quote, reply_text):
+        if not _quote_grounded(quote, reply_text):
             dropped += 1
             continue
         suggestions.append({
@@ -354,10 +364,12 @@ def run_model_audit(
         return None, "no_runner_configured"
 
     timeout = max(1, int(cfg.get("timeout_sec", DEFAULT_TIMEOUT_SEC)))
+    env = dict(os.environ, **{AUDITOR_ACTIVE_ENV: "1"})
     try:
         proc = subprocess.run(
             argv,
             input=prompt,
+            env=env,
             capture_output=True,
             text=True,
             errors="replace",
@@ -378,7 +390,11 @@ def _suggestion_ref(title: str, issue_ref: str | None) -> str:
     return "sug-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _default_work_items_client(db_path: Path | None = None, config_path: Path | None = None):
+def _default_work_items_client(
+    db_path: Path | None = None,
+    config_path: Path | None = None,
+    cwd: Path | None = None,
+):
     dw_dir = Path(__file__).resolve().parents[1] / "delivery-workflow"
     if str(dw_dir) not in sys.path:
         sys.path.insert(0, str(dw_dir))
@@ -386,11 +402,10 @@ def _default_work_items_client(db_path: Path | None = None, config_path: Path | 
     import work_items as wi_mod  # noqa: PLC0415
     from data import Data  # noqa: PLC0415
 
-    if config_path is None:
-        return None
-    loaded = cfg_mod.load(Path(config_path))
+    loaded = cfg_mod.load(str(config_path) if config_path else None, cwd=Path(cwd) if cwd else None)
     data = Data(Path(db_path) if db_path else None)
-    return wi_mod.WorkItems(data, loaded.project, wi_mod.load_rules(Path(config_path).parent / "intake-rules.json"))
+    rules = wi_mod.load_rules(loaded.rules_path) if loaded.rules_path else None
+    return wi_mod.WorkItems(data, loaded.project, rules, delivery_cfg=loaded.delivery)
 
 
 def route_suggestions(
@@ -402,6 +417,7 @@ def route_suggestions(
     work_items_client: Any = None,
     db_path: Path | None = None,
     config_path: Path | None = None,
+    cwd: Path | None = None,
 ) -> list[str]:
     """Route optional prose follow-ups into `bucket='suggestion'` (private, P3, intake, auto_start=False)."""
     if not suggestions:
@@ -409,7 +425,7 @@ def route_suggestions(
     client = work_items_client
     if client is None:
         try:
-            client = _default_work_items_client(db_path=db_path, config_path=config_path)
+            client = _default_work_items_client(db_path=db_path, config_path=config_path, cwd=cwd)
         except Exception:  # noqa: BLE001 - best-effort routing
             return []
     if client is None:
@@ -506,8 +522,8 @@ def read_audit_records(sr: Path | str) -> list[dict[str, Any]]:
     return out
 
 
-def load_audit_labels(sr: Path | str) -> dict[str, dict[str, Any]]:
-    data = stops._read_private_json(auditor_labels_path(sr), {}, stop_at=Path(sr), fail_open=True)
+def load_audit_labels(sr: Path | str, *, fail_open: bool = True) -> dict[str, dict[str, Any]]:
+    data = stops._read_private_json(auditor_labels_path(sr), {}, stop_at=Path(sr), fail_open=fail_open)
     return data if isinstance(data, dict) else {}
 
 
@@ -525,8 +541,11 @@ def record_audit_label(
         raise stops.StopsError("audit_id is required", "usage")
     if label_val not in LABELS:
         raise stops.StopsError(f"label must be one of {', '.join(LABELS)}", "usage")
-    if not any(r.get("audit_id") == aid for r in read_audit_records(sr)):
+    matches = [r for r in read_audit_records(sr) if r.get("audit_id") == aid]
+    if not matches:
         raise stops.StopsError(f"unknown audit_id {aid!r}", "invalid")
+    if matches[-1].get("verdict") == "error":
+        raise stops.StopsError(f"cannot label error audit record {aid!r}", "conflict")
     entry = {
         "audit_id": aid,
         "label": label_val,
@@ -534,7 +553,7 @@ def record_audit_label(
         "at": stops.now_iso(now),
     }
     with stops._Lock(sr):
-        labels = load_audit_labels(sr)
+        labels = load_audit_labels(sr, fail_open=False)
         labels[aid] = entry
         stops._write_private(
             auditor_labels_path(sr),
@@ -578,7 +597,18 @@ def compute_precision_stats(
         for sub in AUDIT_SUBCAUSES
     }
 
-    for rec in read_audit_records(sr):
+    deduped: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for rec in reversed(read_audit_records(sr)):
+        aid = rec.get("audit_id")
+        if isinstance(aid, str) and aid:
+            if aid in seen_ids:
+                continue
+            seen_ids.add(aid)
+        deduped.append(rec)
+    deduped.reverse()
+
+    for rec in deduped:
         sub = rec.get("subcause")
         if sub not in per_sub:
             continue
@@ -609,13 +639,14 @@ def compute_precision_stats(
         if rec.get("enforced"):
             row["enforced"] += 1
 
-        lbl = labels.get(rec.get("audit_id"))
-        if isinstance(lbl, dict) and lbl.get("label") in LABELS:
-            row["labelled_total"] += 1
-            if lbl["label"] == "tp":
-                row["labelled_tp"] += 1
-            else:
-                row["labelled_fp"] += 1
+        if verdict not in ("clean", "error"):
+            lbl = labels.get(rec.get("audit_id"))
+            if isinstance(lbl, dict) and lbl.get("label") in LABELS:
+                row["labelled_total"] += 1
+                if lbl["label"] == "tp":
+                    row["labelled_tp"] += 1
+                else:
+                    row["labelled_fp"] += 1
 
     overall_tp = overall_fp = overall_total = overall_routed = overall_errors = overall_enforced = overall_would = 0
     for row in per_sub.values():
@@ -760,6 +791,7 @@ def run_audit_payload(
                     audit_id=audit_id,
                     db_path=Path(payload["db_path"]) if payload.get("db_path") else None,
                     config_path=Path(payload["config_path"]) if payload.get("config_path") else None,
+                    cwd=Path(cwd) if cwd else None,
                 )
             )
         except Exception:  # noqa: BLE001 - suggestion routing never breaks audit record
@@ -773,20 +805,60 @@ def run_audit_payload(
         cp_ref = issue_ref or f"session-{session}"
         if stops.safe_session(session) or issue_ref:
             try:
-                stops.write_checkpoint(
-                    sr_path,
-                    cp_ref,
-                    session=session,
-                    state="active",
-                    incomplete=True,
-                    summary=f"Prose auditor ({audit_id}) flagged unrecorded remaining work.",
-                    remaining=[
-                        {"id": f"PA-{i + 1}", "action": item["summary"]}
-                        for i, item in enumerate(parsed["remaining_work"])
-                    ],
-                    follow_ups=[item["title"] for item in parsed["suggestions"]],
-                    cwd=cwd,
-                )
+                with stops._Lock(sr_path):
+                    existing = stops.read_checkpoint(sr_path, cp_ref, fail_open=True) or {}
+                    cur_state = existing.get("state")
+                    preserved_state = (
+                        cur_state
+                        if cur_state in ("stalled", "replanning", "escalated_hitl")
+                        else "active"
+                    )
+                    existing_rem = list(existing.get("remaining") or [])
+                    seen_actions = {
+                        str(r.get("action") or "").strip().lower()
+                        for r in existing_rem
+                        if isinstance(r, dict)
+                    }
+                    pa_idx = sum(
+                        1 for r in existing_rem
+                        if isinstance(r, dict) and str(r.get("id") or "").startswith("PA-")
+                    )
+                    merged_rem = list(existing_rem)
+                    for item in parsed["remaining_work"]:
+                        action = item["summary"].strip()
+                        if action.lower() in seen_actions:
+                            continue
+                        seen_actions.add(action.lower())
+                        pa_idx += 1
+                        merged_rem.append({"id": f"PA-{pa_idx}", "action": action})
+                    existing_fu = list(existing.get("follow_ups") or [])
+                    seen_fu = {
+                        str(x.get("text") if isinstance(x, dict) else x).strip().lower()
+                        for x in existing_fu
+                        if str(x.get("text") if isinstance(x, dict) else x).strip()
+                    }
+                    merged_fu = list(existing_fu)
+                    for item in parsed["suggestions"]:
+                        t = item["title"].strip()
+                        if t and t.lower() not in seen_fu:
+                            seen_fu.add(t.lower())
+                            merged_fu.append(t)
+                    stops.write_checkpoint(
+                        sr_path,
+                        cp_ref,
+                        session=session,
+                        state=preserved_state,
+                        incomplete=True,
+                        needs_replan=bool(existing.get("needs_replan")),
+                        summary=(
+                            str(existing.get("summary") or "").strip()
+                            or f"Prose auditor ({audit_id}) flagged unrecorded remaining work."
+                        ),
+                        remaining=merged_rem,
+                        follow_ups=merged_fu if merged_fu else None,
+                        cwd=cwd,
+                        _locked=True,
+                    )
                 enforced = True
                 checkpoint_ref = cp_ref
             except Exception:  # noqa: BLE001 - never crash auditor on checkpoint write
@@ -824,26 +896,41 @@ def run_audit_file(
     *,
     runner: Callable[[str, dict[str, Any]], str | tuple[str | None, str | None]] | None = None,
     suggestion_router: Callable[..., list[str]] | None = None,
+    config_path: Path | str | None = None,
+    db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Read an ephemeral pending audit payload, run it, and delete the payload file."""
     p = Path(payload_path)
     sr_path = Path(sr)
+    if p.is_symlink():
+        raise stops.StopsError("refusing symlink audit payload", "usage")
+    pending_dir = auditor_pending_dir(sr_path).resolve()
     try:
-        payload = stops._read_private_json(p, {}, stop_at=sr_path)
+        resolved = p.resolve()
+    except OSError as exc:
+        raise stops.StopsError(f"invalid audit payload path: {exc}", "usage") from exc
+    if resolved.parent != pending_dir or resolved.suffix != ".json" or not _validate_audit_id(resolved.stem):
+        raise stops.StopsError("audit payload must reside inside auditor-pending/", "usage")
+    try:
+        payload = stops._read_private_json(resolved, {}, stop_at=sr_path)
         if not payload:
             return {"skipped": True, "reason": "empty_payload"}
+        if config_path and not payload.get("config_path"):
+            payload = dict(payload, config_path=str(config_path))
+        if db_path and not payload.get("db_path"):
+            payload = dict(payload, db_path=str(db_path))
         return run_audit_payload(sr_path, payload, runner=runner, suggestion_router=suggestion_router)
     finally:
         try:
-            if p.is_file() and not p.is_symlink():
-                p.unlink()
+            if resolved.is_file() and not resolved.is_symlink():
+                resolved.unlink()
         except OSError:
             pass
 
 
 def _default_spawn(sr_path: Path, payload_path: Path) -> None:
     delivery_py = Path(__file__).resolve().parents[1] / "delivery-workflow" / "delivery.py"
-    env = dict(os.environ, LOOME_STATE_ROOT=str(sr_path))
+    env = dict(os.environ, LOOME_STATE_ROOT=str(sr_path), **{AUDITOR_ACTIVE_ENV: "1"})
     subprocess.Popen(
         [sys.executable, "-B", str(delivery_py), "stops", "audit", "--run", str(payload_path)],
         env=env,
@@ -862,7 +949,10 @@ def enqueue_audit(
     spawn: Callable[[Path, Path], None] | None = None,
 ) -> str | None:
     """Write a private ephemeral payload and spawn the async auditor detached. Fails open."""
+    payload_path: Path | None = None
     try:
+        if os.environ.get(AUDITOR_ACTIVE_ENV):
+            return None
         sr_path = Path(sr)
         cfg = load_auditor_config(sr_path)
         subcause = str(event.get("subcause") or "")
@@ -871,9 +961,14 @@ def enqueue_audit(
             return None
         session = str(event.get("session") or "unknown")
         ts = str(event.get("ts") or stops.now_iso())
-        audit_id = str(event.get("audit_id") or build_audit_id(session, subcause, ts, len(reply_text)))
+        raw_aid = event.get("audit_id")
+        audit_id = _validate_audit_id(str(raw_aid)) if raw_aid is not None else build_audit_id(
+            session, subcause, ts, len(reply_text)
+        )
         pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
         payload_path = pdir / f"{audit_id}.json"
+        cfg_path = event.get("config_path") or os.environ.get("LOOME_CONFIG") or None
+        db_path = event.get("db_path") or os.environ.get("LOOME_DATA_DB") or None
         payload = {
             "audit_id": audit_id,
             "ts": ts,
@@ -883,6 +978,8 @@ def enqueue_audit(
             "subcause": subcause,
             "rule": str(event.get("rule") or ""),
             "cwd": event.get("cwd"),
+            "config_path": str(cfg_path) if cfg_path else None,
+            "db_path": str(db_path) if db_path else None,
             "reply_text": reply_text[: int(cfg.get("max_reply_chars", MAX_REPLY_CHARS))],
         }
         stops._write_private(
@@ -893,4 +990,10 @@ def enqueue_audit(
         (spawn or _default_spawn)(sr_path, payload_path)
         return audit_id
     except Exception:  # noqa: BLE001 - Stop hook must never block or fail on async enqueue
+        if payload_path is not None:
+            try:
+                if payload_path.is_file() and not payload_path.is_symlink():
+                    payload_path.unlink()
+            except OSError:
+                pass
         return None
