@@ -382,11 +382,14 @@ const urlParams = new URLSearchParams(location.search);
 const urlMode = urlParams.get('mode');
 if (urlMode && ['triage', 'future', 'all', 'agents', 'decide'].includes(urlMode)) {
   ui.mode = urlMode;
+  save();
   urlParams.delete('mode');
-  if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-    const nextQs = urlParams.toString();
-    history.replaceState(null, '', location.pathname + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
-  }
+  try {
+    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+      const nextQs = urlParams.toString();
+      history.replaceState(null, '', location.pathname + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
+    }
+  } catch (e) {}
 }
 let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};

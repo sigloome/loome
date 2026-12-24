@@ -883,6 +883,7 @@ const uEnd = wi.indexOf('let DECIDE = null', uStart);
 const uCtx = {
   location: { search: '?p=1&mode=triage', pathname: '/work-items.html', hash: '' },
   history: { replaceState(_s, _t, u) { replaced = u; } },
+  save() {},
   ui: { mode: 'agents' },
   URLSearchParams,
 };

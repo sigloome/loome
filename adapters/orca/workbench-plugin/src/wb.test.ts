@@ -885,7 +885,83 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.equal(calls.length, 2)
   assert.deepEqual(calls[1].body, { action: 'work_item_decide', work_item: 'IN-11', decision: 'accept', priority: 'P2', repro: 'repro step 1' })
 
-  // 3. HTTP error restores buttons, keeps error message across re-render, and invokes onNotify(..., true)
+  // 3. Cancel / Escape / action-switching on the SAME formHost (opts.formHost omitted), decline & needs_info payloads
+  const qSwitch = WBActions.workItemQuickActions({ alias: 'IN-13', type: 'feature', status: 'intake' }, {
+    showNeedsInfo: true,
+    onNotify: (m: string, err: boolean) => notifies.push([m, err]),
+  })
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟')!.click()
+  let swInp = qSwitch.formHost.querySelector('input')!
+  swInp.value = 'stale draft'
+  for (const fn of swInp.listeners.input || []) fn({})
+  // Switching to 拒绝 must clear stale draft and replace (not duplicate) inline form
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '拒绝')!.click()
+  assert.equal(qSwitch.wrap.all.filter(e => e.tagName === 'INPUT').length, 1, 'must not stack duplicate inline forms')
+  swInp = qSwitch.formHost.querySelector('input')!
+  assert.equal(swInp.value, '', 'switching inline action must clear previous draft')
+  // Cancel closes the inline form on the same formHost
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '取消')!.click()
+  assert.equal(qSwitch.formHost.querySelector('input'), null, '取消 must close inline form')
+  // Escape closes the inline form too
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '待补充')!.click()
+  swInp = qSwitch.formHost.querySelector('input')!
+  for (const fn of swInp.listeners.keydown || []) fn({ key: 'Escape', stopPropagation() {} })
+  assert.equal(qSwitch.formHost.querySelector('input'), null, 'Escape must close inline form')
+  // needs_info submits waiting_on, decline submits reason
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '待补充')!.click()
+  swInp = qSwitch.formHost.querySelector('input')!
+  swInp.value = 'bob'
+  for (const fn of swInp.listeners.input || []) fn({})
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(calls[calls.length - 1].body, { action: 'work_item_decide', work_item: 'IN-13', decision: 'needs_info', waiting_on: 'bob' })
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '拒绝')!.click()
+  swInp = qSwitch.formHost.querySelector('input')!
+  swInp.value = 'out of scope'
+  for (const fn of swInp.listeners.input || []) fn({})
+  qSwitch.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(calls[calls.length - 1].body, { action: 'work_item_decide', work_item: 'IN-13', decision: 'decline', reason: 'out of scope' })
+
+  // 4. Busy re-entrancy guard & multi-pane sync (list row + detail pane sharing same ref)
+  let resolveSlow: ((v: unknown) => void) | null = null
+  const slowCtx: Record<string, unknown> = {
+    window: {} as Record<string, unknown>,
+    document: doc,
+    fetch: async (url: string, opts: { body?: string } = {}) => {
+      if (url === '/api/token') return { ok: true, status: 200, clone() { return this }, json: async () => ({ token: 'tok' }) }
+      calls.push({ url, body: JSON.parse(opts.body || '{}'), headers: {} })
+      return new Promise(r => { resolveSlow = r })
+    },
+    AbortController, setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+  }
+  vm.runInNewContext(actionsJs, slowCtx)
+  const SlowWBA = (slowCtx.window as { WBActions: typeof WBActions }).WBActions
+  const slowItem = { alias: 'IN-14', type: 'feature', status: 'intake' }
+  const paneRow = SlowWBA.workItemQuickActions(slowItem, { compact: true })
+  const paneDetail = SlowWBA.workItemQuickActions(slowItem, { compact: false })
+  const callsBeforeSlow = calls.length
+  paneRow.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(calls.length, callsBeforeSlow + 1)
+  assert.equal(paneDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, true, 'sibling pane must disable while busy')
+  paneDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  assert.equal(calls.length, callsBeforeSlow + 1, 'busy guard must block duplicate submit from sibling pane')
+  resolveSlow!({ ok: true, status: 200, clone() { return this }, json: async () => ({ ok: true }) })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(paneDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, false)
+
+  // 5. HTTP 200 { error: '...' } without ok:true must be treated as failure
+  nextFail = { status: 200, body: { error: 'bad state' } }
+  const qErr200 = WBActions.workItemQuickActions({ alias: 'IN-15', type: 'feature', status: 'intake' }, {
+    onNotify: (m: string, err: boolean) => notifies.push([m, err]),
+  })
+  qErr200.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(notifies[notifies.length - 1][1], true)
+  assert.ok(qErr200.wrap.all.some(e => e.className.includes('err') && e.textContent.includes('bad state')))
+
+  // 6. HTTP error restores buttons, keeps error message across re-render, and invokes onNotify(..., true)
   nextFail = { status: 409, body: { ok: false, error: 'conflict' } }
   const q3 = WBActions.workItemQuickActions({ alias: 'IN-12', type: 'feature', status: 'intake' }, {
     onNotify: (m: string, err: boolean) => notifies.push([m, err]),
@@ -901,7 +977,7 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.ok(q3Re.wrap.all.some(e => e.className.includes('err') && e.textContent.includes('conflict')))
   assert.equal(q3Re.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, false)
 
-  // 4. overview.html modeHref deletes mode when empty, and work-items.html strips ?mode= via history.replaceState
+  // 7. overview.html modeHref deletes mode when empty; work-items.html calls save() & wraps replaceState; nav.js strips mode
   const modeFnStart = ovHtml.indexOf('const modeHref = (mode) =>')
   const modeFnEnd = ovHtml.indexOf('const qlinks =', modeFnStart)
   const modeCtx: Record<string, unknown> = { qs: '?p=1&mode=decide', URLSearchParams }
@@ -911,14 +987,38 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.equal(modeHref(''), 'work-items.html?p=1')
 
   let replacedUrl = ''
+  let savedCount = 0
   const wiUrlBlock = wiHtml.slice(wiHtml.indexOf('const urlParams ='), wiHtml.indexOf('let DECIDE = null'))
   const wiCtx: Record<string, unknown> = {
     location: { search: '?p=1&mode=decide', pathname: '/work-items.html', hash: '' },
     history: { replaceState: (_s: unknown, _t: string, u: string) => { replacedUrl = u } },
+    save: () => { savedCount++ },
     ui: { mode: 'triage' },
     URLSearchParams,
   }
   vm.runInNewContext(wiUrlBlock, wiCtx)
   assert.equal((wiCtx.ui as { mode: string }).mode, 'decide')
+  assert.equal(savedCount, 1)
   assert.equal(replacedUrl, '/work-items.html?p=1')
+
+  // Opaque-origin replaceState SecurityError must not abort init
+  const wiErrCtx: Record<string, unknown> = {
+    location: { search: '?mode=future', pathname: 'about:srcdoc', hash: '' },
+    history: { replaceState: () => { throw new Error('SecurityError') } },
+    save: () => { savedCount++ },
+    ui: { mode: 'triage' },
+    URLSearchParams,
+  }
+  vm.runInNewContext(wiUrlBlock, wiErrCtx)
+  assert.equal((wiErrCtx.ui as { mode: string }).mode, 'future')
+
+  // nav.js strips ?mode= from shared qs
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  assert.ok(navJs.includes("p.delete('mode')"), 'nav.js must strip mode from shared qs')
+
+  // Page wiring: overview.html & work-items.html delegate to WBActions.workItemQuickActions and guard active inputs
+  assert.ok(ovHtml.includes('WBActions.workItemQuickActions('), 'overview.html must use WBActions.workItemQuickActions')
+  assert.ok(ovHtml.includes("classList.contains('ov-qinput')"), 'overview.html must skip poll render while editing ov-qinput')
+  assert.ok(wiHtml.includes('WBActions.workItemQuickActions('), 'work-items.html must use WBActions.workItemQuickActions')
+  assert.ok(wiHtml.includes("classList.contains('wi-qinput')"), 'work-items.html must skip poll render while editing wi-qinput')
 })

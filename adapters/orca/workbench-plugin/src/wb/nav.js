@@ -10,7 +10,13 @@
     { file: 'graph.html', ic: '◎', t: '关系图', key: 'r' },
   ];
   const here = (location.pathname.split('/').pop() || 'decide.html');
-  const qs = location.search;
+  const qs = (() => {
+    if (typeof URLSearchParams !== 'function') return location.search;
+    const p = new URLSearchParams(location.search);
+    p.delete('mode');
+    const s = p.toString();
+    return s ? '?' + s : '';
+  })();
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
   const bar = el('nav', 'wbnav'); bar.setAttribute('aria-label', 'loome 工作台视图');

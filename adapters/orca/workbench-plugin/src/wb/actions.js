@@ -244,7 +244,10 @@
   const WI_TRIAGE = new Map();
   function wiTriageState(ref, defaultPri) {
     let s = WI_TRIAGE.get(ref);
-    if (!s) WI_TRIAGE.set(ref, s = { open: null, field: null, placeholder: '', draft: '', busy: false, msg: null, priority: defaultPri || 'P2' });
+    if (!s) WI_TRIAGE.set(ref, s = {
+      open: null, field: null, placeholder: '', draft: '', busy: false, msg: null,
+      priority: defaultPri || 'P2', listeners: new Set(),
+    });
     return s;
   }
   function isUnreproducedBug(wi) {
@@ -269,7 +272,7 @@
       return { ok: false, status: 'error', message: e && e.name === 'AbortError' ? '等待超时' : ((e && e.message) ? e.message : String(e)) };
     }
     const j = await res.json().catch(() => null);
-    if (!res.ok || !j || j.ok === false) {
+    if (!res.ok || !j || j.ok !== true) {
       return { ok: false, status: 'error', message: (j && (j.error || j.message)) || ('HTTP ' + res.status) };
     }
     afterSuccess();
@@ -292,10 +295,20 @@
     wrap.addEventListener('click', stop);
 
     const DECIDE_LABELS = { accept: '已接受', defer: '已推迟', decline: '已拒绝', needs_info: '已标待补充' };
+    const notifyAll = () => {
+      for (const entry of [...s.listeners]) {
+        if (entry.wrap !== wrap && entry.wrap.isConnected === false) {
+          s.listeners.delete(entry);
+          continue;
+        }
+        entry.render();
+      }
+    };
     async function submitDecision(decision, extra) {
+      if (s.busy) return;
       s.busy = true;
       s.msg = { text: '提交中…', err: false };
-      renderQuick();
+      notifyAll();
       const res = await decideWorkItem(wi, decision, extra);
       s.busy = false;
       if (res.ok) {
@@ -307,13 +320,12 @@
         s.msg = { text: '失败：' + res.message, err: true };
         if (typeof opts.onNotify === 'function') opts.onNotify('操作失败：' + res.message, true);
       }
-      renderQuick();
+      notifyAll();
     }
 
     function renderQuick() {
       wrap.replaceChildren();
-      if (opts.formHost) formHost.replaceChildren();
-      const btns = [];
+      formHost.replaceChildren();
       let priSel = null;
       if (opts.showPriority) {
         priSel = node('select', null, pfx + 'sel');
@@ -331,16 +343,21 @@
         b.type = 'button';
         b.disabled = s.busy;
         b.addEventListener('click', e => { e.stopPropagation(); onClick(); });
-        btns.push(b);
         return b;
       };
       const openInline = (openKey, field, placeholder) => {
+        if (s.busy) return;
+        if (s.open !== openKey) {
+          s.draft = '';
+          s.msg = null;
+        }
         s.open = openKey; s.field = field; s.placeholder = placeholder;
         renderQuick();
         const inp = formHost.querySelector('input');
         if (inp) inp.focus();
       };
       const acceptBtn = mkBtn('接受', okCls, () => {
+        if (s.busy) return;
         const pri = priSel ? priSel.value : (s.priority || priDefault);
         if (isUnreproducedBug(wi)) {
           openInline('repro', 'repro', '复现证据（bug 接受必填）…');
@@ -375,6 +392,7 @@
         inp.addEventListener('click', stop);
         inp.addEventListener('input', () => { s.draft = inp.value; });
         const submit = () => {
+          if (s.busy) return;
           const val = (inp.value || '').trim();
           if (!val) {
             const what = s.field === 'waiting_on' ? '等待对象' : (s.field === 'repro' ? '复现证据' : '原因');
@@ -390,15 +408,16 @@
           submitDecision(s.open === 'repro' ? 'accept' : s.open, extra);
         };
         const okBtn = mkBtn('确认', okCls, submit);
-        const cancelBtn = mkBtn('取消', '', () => { s.open = null; s.draft = ''; renderQuick(); });
+        const cancelBtn = mkBtn('取消', '', () => { s.open = null; s.draft = ''; s.msg = null; renderQuick(); });
         inp.addEventListener('keydown', e => {
           if (e.key === 'Enter') { e.stopPropagation(); submit(); }
-          else if (e.key === 'Escape') { e.stopPropagation(); s.open = null; s.draft = ''; renderQuick(); }
+          else if (e.key === 'Escape') { e.stopPropagation(); s.open = null; s.draft = ''; s.msg = null; renderQuick(); }
         });
         f.append(inp, okBtn, cancelBtn);
         formHost.append(f);
       }
     }
+    s.listeners.add({ wrap, render: renderQuick });
     renderQuick();
     return { wrap, formHost, state: s, render: renderQuick };
   }
