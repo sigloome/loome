@@ -11,7 +11,9 @@ import type {
 
 const execFileAsync = promisify(execFile)
 const POLL_INTERVAL_MS = 15_000
+// Keep each IPC payload safely under Orca's 1 MiB per-response limit.
 const IPC_SAFE_LIMIT = 512 * 1024
+const MAX_CHUNK_COUNT = 1024
 const CHUNK_TTL_MS = 60_000
 const MAX_PENDING_CHUNKS = 32
 
@@ -23,7 +25,7 @@ interface PendingChunkEntry {
 
 const pendingChunks = new Map<string, PendingChunkEntry>()
 
-function pruneExpiredChunks(now = Date.now()): void {
+function pruneExpiredChunks(now: number): void {
   for (const [id, entry] of pendingChunks) {
     if (entry.expiresAt <= now) {
       pendingChunks.delete(id)
@@ -39,53 +41,62 @@ function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff
 }
 
+function jsonCharBytes(code: number, next: number): { bytes: number; units: number } {
+  if (
+    code === 0x22 ||
+    code === 0x5c ||
+    code === 0x08 ||
+    code === 0x09 ||
+    code === 0x0a ||
+    code === 0x0c ||
+    code === 0x0d
+  ) {
+    return { bytes: 2, units: 1 }
+  }
+  if (code < 0x20) return { bytes: 6, units: 1 }
+  // Keep valid UTF-16 surrogate pairs together so a chunk boundary never splits them.
+  if (isHighSurrogate(code) && isLowSurrogate(next)) {
+    return { bytes: 4, units: 2 }
+  }
+  if (code >= 0xd800 && code <= 0xdfff) return { bytes: 6, units: 1 }
+  if (code < 0x80) return { bytes: 1, units: 1 }
+  if (code < 0x800) return { bytes: 2, units: 1 }
+  return { bytes: 3, units: 1 }
+}
+
 export function splitStringByJsonBytes(
   text: string,
   maxJsonBytes: number = IPC_SAFE_LIMIT
 ): string[] {
   if (!Number.isFinite(maxJsonBytes) || maxJsonBytes < 16) {
-    throw new Error(`maxJsonBytes must be at least 16, got ${maxJsonBytes}`)
+    throw new RangeError(`maxJsonBytes must be a finite number >= 16, got ${maxJsonBytes}`)
   }
   if (text.length === 0) return ['']
 
   const chunks: string[] = []
-  let pos = 0
-  while (pos < text.length) {
-    let hi = Math.min(text.length, pos + maxJsonBytes)
-    if (hi < text.length && isHighSurrogate(text.charCodeAt(hi - 1))) {
-      hi -= 1
+  let start = 0
+  let bytes = 2 // Surrounding JSON quotes.
+  let i = 0
+  while (i < text.length) {
+    const next = i + 1 < text.length ? text.charCodeAt(i + 1) : -1
+    const { bytes: charBytes, units } = jsonCharBytes(text.charCodeAt(i), next)
+    if (bytes + charBytes > maxJsonBytes) {
+      chunks.push(text.slice(start, i))
+      start = i
+      bytes = 2
     }
-    let lo = pos
-    while (lo < hi) {
-      let mid = Math.floor((lo + hi + 1) / 2)
-      if (mid < text.length && isHighSurrogate(text.charCodeAt(mid - 1))) {
-        if (mid - 1 > lo) {
-          mid -= 1
-        } else if (mid + 1 <= hi && isLowSurrogate(text.charCodeAt(mid))) {
-          mid += 1
-        }
-      }
-      const slice = text.slice(pos, mid)
-      if (Buffer.byteLength(JSON.stringify(slice), 'utf8') <= maxJsonBytes) {
-        lo = mid
-      } else {
-        hi = mid - 1
-        if (hi > lo && isHighSurrogate(text.charCodeAt(hi - 1))) {
-          hi -= 1
-        }
-      }
-    }
-    if (lo <= pos) {
-      throw new Error(`Single character at index ${pos} exceeds maxJsonBytes=${maxJsonBytes}`)
-    }
-    chunks.push(text.slice(pos, lo))
-    pos = lo
+    bytes += charBytes
+    i += units
   }
+  chunks.push(text.slice(start))
   return chunks
 }
 
-export function getWbFetchChunk(req: WbFetchChunkRequest): WbFetchChunkResponse {
-  pruneExpiredChunks()
+export function getWbFetchChunk(
+  req: WbFetchChunkRequest,
+  now: number = Date.now()
+): WbFetchChunkResponse {
+  pruneExpiredChunks(now)
   if (!req || typeof req.chunkId !== 'string' || !req.chunkId) {
     throw new Error('wb.fetch.chunk requires a non-empty chunkId')
   }
@@ -186,7 +197,10 @@ export async function ensureServeRunning(): Promise<boolean> {
   return ensureServeInFlight
 }
 
-export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse> {
+export async function proxyWbFetch(
+  req: WbFetchRequest,
+  now: number = Date.now()
+): Promise<WbFetchResponse> {
   if (!isAllowedWbPath(req.url)) {
     return {
       status: 403,
@@ -231,7 +245,10 @@ export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse
   })
   const body = await res.text()
   const directResponse: WbFetchResponse = { status: res.status, headers: outHeaders, body }
-  if (Buffer.byteLength(JSON.stringify(directResponse), 'utf8') <= IPC_SAFE_LIMIT) {
+  if (
+    Buffer.byteLength(body, 'utf8') <= IPC_SAFE_LIMIT &&
+    Buffer.byteLength(JSON.stringify(directResponse), 'utf8') <= IPC_SAFE_LIMIT
+  ) {
     return directResponse
   }
 
@@ -250,8 +267,15 @@ export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse
   if (chunks.length <= 1) {
     return directResponse
   }
+  if (chunks.length > MAX_CHUNK_COUNT) {
+    return {
+      status: 502,
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ error: 'workbench response exceeds maximum chunk count' })
+    }
+  }
 
-  pruneExpiredChunks()
+  pruneExpiredChunks(now)
   while (pendingChunks.size >= MAX_PENDING_CHUNKS) {
     const oldestKey = pendingChunks.keys().next().value
     if (oldestKey === undefined) break
@@ -264,7 +288,7 @@ export async function proxyWbFetch(req: WbFetchRequest): Promise<WbFetchResponse
     tailChunks.set(i, chunks[i])
   }
   pendingChunks.set(chunkId, {
-    expiresAt: Date.now() + CHUNK_TTL_MS,
+    expiresAt: now + CHUNK_TTL_MS,
     total: chunks.length,
     chunks: tailChunks
   })

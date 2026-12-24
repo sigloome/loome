@@ -357,84 +357,6 @@ console.log('OK');
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("OK", proc.stdout)
 
-    def test_wi_86cbb216_workbench_fetch_chunks_large_payload(self):
-        """WI-86cbb216: Verify chunked wb.fetch protocol contract and wb-bridge.js chunk reassembly."""
-        protocol_ts = (WORKBENCH_PLUGIN_DIR / "src" / "protocol.ts").read_text(encoding="utf-8")
-        worker_ts = (WORKBENCH_PLUGIN_DIR / "src" / "worker.ts").read_text(encoding="utf-8")
-        bridge_js = (WORKBENCH_PLUGIN_DIR / "src" / "wb" / "wb-bridge.js").read_text(encoding="utf-8")
-
-        for token in ("chunkId?: string", "chunkCount?: number", "WbFetchChunkRequest", "WbFetchChunkResponse", "'wb.fetch.chunk'"):
-            self.assertIn(token, protocol_ts, f"protocol.ts missing {token}")
-        for token in ("splitStringByJsonBytes", "getWbFetchChunk", "clearWbFetchChunks", "IPC_SAFE_LIMIT", "wb.fetch.chunk"):
-            self.assertIn(token, worker_ts, f"worker.ts missing {token}")
-        self.assertIn("'wb.fetch.chunk'", bridge_js)
-        self.assertIn("chunkCount > 1024", bridge_js)
-
-        node = shutil.which("node")
-        if not node:
-            self.skipTest("node not installed")
-        driver = r"""
-const vm = require('node:vm');
-const assert = require('node:assert/strict');
-(async () => {
-  const chunks = ['{"items":[', '"a😀中文",', '"b\\"end\\""]}'];
-  const calls = [];
-  const mockWindow = {
-    location: { origin: 'null', href: 'about:srcdoc' },
-    fetch: async () => new Response('external', { status: 200 }),
-    orca: {
-      on: () => ({ dispose() {} }),
-      plugin: {
-        request: async (name, input) => {
-          calls.push({ name, input });
-          if (name === 'wb.fetch') {
-            return { status: 200, headers: { 'content-type': 'application/json' }, body: chunks[0], chunkId: 'cid-1', chunkCount: 3 };
-          }
-          if (name === 'wb.fetch.chunk') {
-            return { chunk: chunks[input.index] };
-          }
-          throw new Error('unexpected ' + name);
-        },
-      },
-    },
-  };
-  const sandbox = {
-    window: mockWindow,
-    document: { documentElement: { classList: { toggle() {} }, setAttribute() {} }, addEventListener() {} },
-    location: mockWindow.location,
-    Response, Headers, Set,
-    console: { error: () => {} },
-  };
-  sandbox.globalThis = sandbox;
-  vm.runInNewContext(process.env.BRIDGE_SRC, sandbox);
-  const res = await mockWindow.fetch('data.json?t=1');
-  assert.equal(res.status, 200);
-  const parsed = await res.json();
-  assert.deepEqual(parsed, { items: ['a😀中文', 'b"end"'] });
-  assert.deepEqual(calls.map(c => c.name), ['wb.fetch', 'wb.fetch.chunk', 'wb.fetch.chunk']);
-  console.log('OK');
-})();
-"""
-        proc = subprocess.run(
-            [node, "-e", driver],
-            env={**os.environ, "BRIDGE_SRC": bridge_js},
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
-        self.assertIn("OK", proc.stdout)
-
-        orca_bin = shutil.which("orca")
-        if orca_bin:
-            plugin_proc = subprocess.run(
-                [orca_bin, "plugin", "test", str(WORKBENCH_PLUGIN_DIR), "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(plugin_proc.returncode, 0, plugin_proc.stderr + plugin_proc.stdout)
-
     def test_it_f975455f_workbench_nav_removes_updated_at(self):
         """IT-f975455f: nav.js removes 更新于 freshness indicator, nav.css hides [hidden], and overview.html uses an in-card refresh button."""
         wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
@@ -633,6 +555,26 @@ const assert = require('node:assert/strict');
   const parsed = await res.json();
   assert.deepEqual(parsed, { items: ['a😀中文', 'b"end"'] });
   assert.deepEqual(calls.map(c => c.name), ['wb.fetch', 'wb.fetch.chunk', 'wb.fetch.chunk']);
+
+  // Negative cases: invalid chunkId, invalid chunkCount, malformed chunk response
+  const runBad = async (handler) => {
+    const win = {
+      location: { origin: 'null', href: 'about:srcdoc' },
+      fetch: async () => new Response('external', { status: 200 }),
+      orca: { on: () => ({ dispose() {} }), plugin: { request: handler } },
+    };
+    const sb = {
+      window: win,
+      document: { documentElement: { classList: { toggle() {} }, setAttribute() {} }, addEventListener() {} },
+      location: win.location, Response, Headers, Set, console: { error: () => {} },
+    };
+    sb.globalThis = sb;
+    vm.runInNewContext(process.env.BRIDGE_SRC, sb);
+    return win.fetch('data.json?t=1');
+  };
+  await assert.rejects(() => runBad(async () => ({ status: 200, headers: {}, body: 'x', chunkId: '', chunkCount: 2 })), /invalid chunkId/);
+  await assert.rejects(() => runBad(async () => ({ status: 200, headers: {}, body: 'x', chunkId: 'c', chunkCount: 1025 })), /invalid chunkCount/);
+  await assert.rejects(() => runBad(async (n) => n === 'wb.fetch' ? { status: 200, headers: {}, body: 'x', chunkId: 'c', chunkCount: 2 } : { chunk: null }), /invalid chunk/);
   console.log('OK');
 })();
 """
@@ -645,16 +587,6 @@ const assert = require('node:assert/strict');
         )
         self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
         self.assertIn("OK", proc.stdout)
-
-        orca_bin = shutil.which("orca")
-        if orca_bin:
-            plugin_proc = subprocess.run(
-                [orca_bin, "plugin", "test", str(WORKBENCH_PLUGIN_DIR), "--json"],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-            self.assertEqual(plugin_proc.returncode, 0, plugin_proc.stderr + plugin_proc.stdout)
 
 
 class OrcaWorkbenchLinksTests(unittest.TestCase):

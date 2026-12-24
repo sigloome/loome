@@ -302,6 +302,78 @@ test('WI-86cbb216: wb-bridge.js + proxyWbFetch + getWbFetchChunk end-to-end >1.3
   }
 })
 
+test('WI-86cbb216: wb-bridge.js rejects malformed chunk metadata and mid-stream chunk errors', async () => {
+  const bridgeSrc = await readFile(path.join('src', 'wb', 'wb-bridge.js'), 'utf8')
+  const runWithMock = async (
+    handler: (name: string, input: unknown) => Promise<unknown>
+  ): Promise<Response> => {
+    const mockWindow: Record<string, unknown> = {
+      location: { origin: 'null', href: 'about:srcdoc' },
+      fetch: async () => new Response('external', { status: 200 }),
+      orca: {
+        on: () => ({ dispose() {} }),
+        plugin: { request: handler }
+      }
+    }
+    const sandbox: Record<string, unknown> = {
+      window: mockWindow,
+      document: {
+        documentElement: { classList: { toggle() {} }, setAttribute() {} },
+        addEventListener() {}
+      },
+      location: mockWindow.location,
+      Response,
+      Headers,
+      Set,
+      console: { error: () => {} }
+    }
+    sandbox.globalThis = sandbox
+    vm.runInNewContext(bridgeSrc, sandbox, { filename: 'wb-bridge.js' })
+    const bridgedFetch = mockWindow.fetch as (input: unknown) => Promise<Response>
+    return bridgedFetch('data.json?t=1')
+  }
+
+  // Empty or non-string chunkId
+  for (const badId of ['', 123]) {
+    await assert.rejects(
+      () => runWithMock(async () => ({ status: 200, headers: {}, body: 'a', chunkId: badId, chunkCount: 2 })),
+      /invalid chunkId/
+    )
+  }
+
+  // Invalid chunkCount (1, 1025, 1.5)
+  for (const badCount of [1, 1025, 1.5]) {
+    await assert.rejects(
+      () => runWithMock(async () => ({ status: 200, headers: {}, body: 'a', chunkId: 'cid-1', chunkCount: badCount })),
+      /invalid chunkCount/
+    )
+  }
+
+  // Malformed wb.fetch.chunk response (missing or non-string chunk)
+  for (const badPart of [null, {}, { chunk: 42 }]) {
+    await assert.rejects(
+      () =>
+        runWithMock(async (name) => {
+          if (name === 'wb.fetch') return { status: 200, headers: {}, body: 'a', chunkId: 'cid-1', chunkCount: 2 }
+          return badPart
+        }),
+      /invalid chunk/
+    )
+  }
+
+  // Mid-stream wb.fetch.chunk rejection
+  await assert.rejects(
+    () =>
+      runWithMock(async (name, input) => {
+        if (name === 'wb.fetch') return { status: 200, headers: {}, body: 'a', chunkId: 'cid-1', chunkCount: 3 }
+        const req = input as { index: number }
+        if (req.index === 1) return { chunk: 'b' }
+        throw new Error('chunk 2 expired')
+      }),
+    /chunk 2 expired/
+  )
+})
+
 test('work-items.html uses flex-column viewport layout so hidden .top header never leaves a blank bottom gap', async () => {
   const html = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
   const ruleBody = (selectorRe: RegExp): string => {

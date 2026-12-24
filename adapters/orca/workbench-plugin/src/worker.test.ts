@@ -147,21 +147,35 @@ test('WI-86cbb216: small wb.fetch response stays single-chunk without chunkId', 
   )
 })
 
-test('WI-86cbb216: splitStringByJsonBytes never splits UTF-16 surrogate pairs and respects JSON byte limit', () => {
-  // Construct string with ASCII, Chinese, escaped quotes, and emoji surrogate pairs at boundary
-  const unit = 'a"中文😀'
-  const repeated = unit.repeat(100)
-  const chunks = splitStringByJsonBytes(repeated, 64)
-  assert.ok(chunks.length > 1)
-  for (const chunk of chunks) {
-    assert.ok(Buffer.byteLength(JSON.stringify(chunk), 'utf8') <= 64, 'chunk exceeds maxJsonBytes')
-    // Ensure no unpaired leading/trailing surrogates
-    const first = chunk.charCodeAt(0)
-    const last = chunk.charCodeAt(chunk.length - 1)
-    assert.ok(!(first >= 0xdc00 && first <= 0xdfff), 'chunk starts with orphan low surrogate')
-    assert.ok(!(last >= 0xd800 && last <= 0xdbff), 'chunk ends with orphan high surrogate')
+test('WI-86cbb216: splitStringByJsonBytes handles edge cases, escapes, and surrogate boundaries', () => {
+  for (const bad of [0, 15, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => splitStringByJsonBytes('abc', bad), RangeError)
   }
-  assert.equal(chunks.join(''), repeated)
+  assert.deepEqual(splitStringByJsonBytes('', 16), [''])
+
+  const cases: Array<[string, number, boolean]> = [
+    ['a"中文😀'.repeat(100), 64, true],
+    ['\x00\x01\n\t"\\abc', 16, true],
+    ['aaaaaaaaaaaa😀bbbb', 16, true], // 2 + 12 = 14; adding 4-byte 😀 (18 > 16) must push 😀 to next chunk
+    ['\uD800\uDC00\uD800x\uDC00y', 16, false] // valid pair + intentionally unpaired surrogates
+  ]
+  for (const [input, maxBytes, checkSurrogatePairs] of cases) {
+    const chunks = splitStringByJsonBytes(input, maxBytes)
+    assert.ok(chunks.length >= 1)
+    for (const chunk of chunks) {
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(chunk), 'utf8') <= maxBytes,
+        `chunk exceeds maxJsonBytes=${maxBytes}`
+      )
+      if (checkSurrogatePairs) {
+        const first = chunk.charCodeAt(0)
+        const last = chunk.charCodeAt(chunk.length - 1)
+        assert.ok(!(first >= 0xdc00 && first <= 0xdfff), 'chunk starts with orphan low surrogate')
+        assert.ok(!(last >= 0xd800 && last <= 0xdbff), 'chunk ends with orphan high surrogate')
+      }
+    }
+    assert.equal(chunks.join(''), input)
+  }
 })
 
 test('WI-86cbb216: large >1.3 MiB wb.fetch response chunks under 1 MiB IPC cap, reassembles identically, and cleans up', async () => {
@@ -215,25 +229,57 @@ test('WI-86cbb216: large >1.3 MiB wb.fetch response chunks under 1 MiB IPC cap, 
   )
 })
 
-test('WI-86cbb216: duplicate chunk request and out-of-range index fail cleanly', async () => {
+test('WI-86cbb216: duplicate chunk request, TTL expiry, FIFO eviction, MAX_CHUNK_COUNT, and deactivate cleanup', async () => {
   const largePayload = JSON.stringify({ data: '中文😀"x"'.repeat(100_000) })
+  let currentPayload = largePayload
   await withMockWbServer(
     (_req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(largePayload)
+      res.end(currentPayload)
     },
     async () => {
-      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' })
+      // 1. Out-of-range and duplicate chunk errors
+      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 1_000)
       assert.ok(res.chunkId && res.chunkCount && res.chunkCount >= 2)
-      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 0 }), /out of range/)
-      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: res.chunkCount! }), /out of range/)
-      const first = getWbFetchChunk({ chunkId: res.chunkId!, index: 1 })
+      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 0 }, 1_000), /out of range/)
+      assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: res.chunkCount! }, 1_000), /out of range/)
+      const first = getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }, 1_000)
       assert.ok(typeof first.chunk === 'string')
       if (res.chunkCount! > 2) {
-        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }), /already consumed/)
+        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }, 1_000), /already consumed/)
       } else {
-        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }), /not found|expired/)
+        assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }, 1_000), /not found|expired/)
       }
+
+      // 2. TTL expiration (CHUNK_TTL_MS = 60_000)
+      const ttlRes = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 10_000)
+      assert.ok(ttlRes.chunkId)
+      assert.throws(() => getWbFetchChunk({ chunkId: ttlRes.chunkId!, index: 1 }, 70_000), /not found|expired/)
+
+      // 3. MAX_PENDING_CHUNKS = 32 FIFO eviction (33rd large response evicts 1st)
+      clearWbFetchChunks()
+      const ids: string[] = []
+      for (let i = 0; i < 33; i++) {
+        const r = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 100_000 + i)
+        assert.ok(r.chunkId)
+        ids.push(r.chunkId!)
+      }
+      assert.throws(() => getWbFetchChunk({ chunkId: ids[0], index: 1 }, 100_100), /not found|expired/)
+      assert.ok(typeof getWbFetchChunk({ chunkId: ids[32], index: 1 }, 100_100).chunk === 'string')
+
+      // 4. deactivate() clears stored chunks
+      const host = mockHost()
+      const worker = await mountWorker(main, { host })
+      const wRes = await worker.request('wb.fetch', { url: '/data.json', method: 'GET' })
+      assert.ok(wRes.chunkId)
+      await worker.deactivate()
+      assert.throws(() => getWbFetchChunk({ chunkId: wRes.chunkId!, index: 1 }), /not found|expired/)
+
+      // 5. MAX_CHUNK_COUNT = 1024 cap returns 502 (90M * \x00 => 540 MB JSON-escaped => >1024 chunks)
+      currentPayload = '\x00'.repeat(90_000_000)
+      const capRes = await proxyWbFetch({ url: '/data.json', method: 'GET' })
+      assert.equal(capRes.status, 502)
+      assert.ok(capRes.body.includes('maximum chunk count'))
     }
   )
 })
