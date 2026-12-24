@@ -4,6 +4,7 @@ from .local import LocalOrchestrationExecutor
 from .port import (
     LIVENESS_STATES,
     ExecutorPreflight,
+    IdempotentOrchestrationExecutor,
     MailboxEvent,
     OrchestrationError,
     OrchestrationExecutor,
@@ -17,6 +18,7 @@ from .resolver import resolve_backend_id, resolve_executor
 __all__ = [
     "LIVENESS_STATES",
     "ExecutorPreflight",
+    "IdempotentOrchestrationExecutor",
     "LocalOrchestrationExecutor",
     "MailboxEvent",
     "OrchestrationError",

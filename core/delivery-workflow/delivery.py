@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import sqlite3
@@ -68,6 +69,7 @@ from core.handoff import hitl as hitl_items  # noqa: E402
 from core.handoff import routing as handoff_routing  # noqa: E402
 from core.runner import model_tiers as model_tiers_mod  # noqa: E402
 from core.workflow import autopilot_config, scheduling_history, slot_sizing, wake as wake_files  # noqa: E402
+from core.workflow.run_store import RunStore, default_db_path, request_digest, validate_request_id  # noqa: E402
 from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
@@ -618,6 +620,8 @@ def build_parser() -> argparse.ArgumentParser:
         s.add_argument("--deps", action="append", default=[],
                        help="upstream dependency run_id(s) (comma-separated or repeated)")
         s.add_argument("--parent-run", help="optional parent run_id for intra-run DAG grouping")
+        s.add_argument("--retry-request", dest="retry_request",
+                       help="explicit idempotency key; repeating with the same payload replays the first result")
         if rcmd == "start":
             s.add_argument("--out", help="write the agent's final text to this file (e.g. an off-host review)")
             s.add_argument("--dry-run", action="store_true", help="show the choice; start nothing, write nothing")
@@ -636,15 +640,27 @@ def build_parser() -> argparse.ArgumentParser:
     s = rsub.add_parser("send", help="queue a message or follow-up continuation for a run (including settled runs)")
     s.add_argument("run_id")
     s.add_argument("--text", required=True, help="the message (the same text sent twice before delivery is queued once)")
+    s.add_argument("--retry-request", dest="retry_request",
+                   help="explicit idempotency key; repeating with the same payload replays the first result")
     s = rsub.add_parser("stop", help="stop a running run (verified pid and start time) and mark it manual; no-op otherwise")
     s.add_argument("run_id")
+    s.add_argument("--retry-request", dest="retry_request",
+                   help="explicit idempotency key; repeating with the same payload replays the first result")
     s = rsub.add_parser("abandon", help="fence a run assignment as abandoned without killing its process")
     s.add_argument("run_id")
     s.add_argument("--reason", default="", help="reason for abandoning the run")
+    s.add_argument("--retry-request", dest="retry_request",
+                   help="explicit idempotency key; repeating with the same payload replays the first result")
     s = rsub.add_parser("release", help="post-settlement cleanup for a finished, settled, or abandoned run")
     s.add_argument("run_id")
+    s.add_argument("--retry-request", dest="retry_request",
+                   help="explicit idempotency key; repeating with the same payload replays the first result")
     s = rsub.add_parser("retry", help="re-queue a failed, manual or interrupted run for the tick to resume")
     s.add_argument("run_id")
+    s.add_argument("--retry-request", dest="retry_request",
+                   help="explicit idempotency key; repeating with the same payload replays the first result")
+    s = rsub.add_parser("request-show", help="read-only lookup of an idempotent mutation request by id")
+    s.add_argument("request_id", help="the --retry-request id to inspect")
     s = rsub.add_parser("list", help="list runs")
     s.add_argument("--status", help="only runs in this status")
     s.add_argument("--limit", type=int, default=50)
@@ -1988,8 +2004,10 @@ def run(a):
         return run_model_tiers(a), warnings
     if a.cmd == "autopilot":
         return run_autopilot(a)
+    if a.cmd == "run" and a.rcmd == "request-show":
+        return run_request_show(a)
     if a.cmd == "run" and a.rcmd in ("send", "stop", "retry", "abandon", "release"):
-        return run_control(a)
+        return _run_control_idempotent(a)
     if a.cmd in ("status", "workbench"):
         return run_landscape(a)
     if a.cmd == "metrics":
@@ -2007,6 +2025,8 @@ def run(a):
         ), warnings
     if a.cmd == "stops":
         return run_stops(a), warnings
+    if a.cmd == "run" and a.rcmd in ("start", "create") and getattr(a, "retry_request", None):
+        return _run_quota_idempotent(a)
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
@@ -3445,6 +3465,135 @@ def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
         return None
 
 
+def _prompt_file_sha256(prompt_file: str | None) -> str | None:
+    if not prompt_file:
+        return None
+    p = Path(prompt_file).expanduser()
+    if not p.is_file():
+        return None
+    try:
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _run_idempotent_cli(sr: Path, request_id: str | None, op: str, payload: dict, fn):
+    if request_id is None:
+        return fn()
+    try:
+        req_id = validate_request_id(request_id)
+    except ValueError as exc:
+        raise autopilot_mod.AutopilotError(f"invalid --retry-request: {exc}", "usage") from exc
+    digest = request_digest(op, payload)
+    store = RunStore(default_db_path(sr))
+    status, rec = store.claim_mutation_request(req_id, op, digest)
+    if status == "conflict":
+        raise autopilot_mod.AutopilotError(
+            f"--retry-request {req_id!r} was already used with different operation or payload",
+            "request_conflict",
+        )
+    if status == "pending":
+        raise autopilot_mod.AutopilotError(
+            f"--retry-request {req_id!r} is already in progress; check with `delivery run request-show {req_id}`",
+            "request_in_progress",
+        )
+    if status == "completed":
+        saved = rec.get("result")
+        out = dict(saved) if isinstance(saved, dict) else {"result": saved}
+        out["request_id"] = req_id
+        out["replayed"] = True
+        return out, []
+    if status == "failed":
+        err = rec.get("error") or {}
+        raise autopilot_mod.AutopilotError(
+            err.get("message") or f"--retry-request {req_id!r} previously failed",
+            err.get("code") or "request_failed",
+        )
+    try:
+        out, warnings = fn()
+    except (autopilot_mod.AutopilotError, quota_runs.QuotaRunsError) as exc:
+        if getattr(exc, "code", None) == "usage":
+            store.release_mutation_request(req_id)
+        else:
+            store.fail_mutation_request(req_id, exc.code, str(exc))
+        raise
+    except Exception as exc:
+        store.fail_mutation_request(req_id, type(exc).__name__, str(exc))
+        raise
+    if isinstance(out, dict):
+        store.complete_mutation_request(req_id, out)
+        out = {**out, "request_id": req_id, "replayed": False}
+    else:
+        store.complete_mutation_request(req_id, {"result": out})
+    return out, warnings
+
+
+def run_request_show(a):
+    """`run request-show <request_id>`: read-only lookup in workflow runs.db."""
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    try:
+        req_id = validate_request_id(a.request_id)
+    except ValueError as exc:
+        raise autopilot_mod.AutopilotError(f"invalid request_id: {exc}", "usage") from exc
+    db = default_db_path(sr)
+    if not db.is_file():
+        raise autopilot_mod.AutopilotError(f"unknown request {req_id!r}", "not_found")
+    rec = RunStore(db, read_only=True).get_mutation_request(req_id)
+    if rec is None:
+        raise autopilot_mod.AutopilotError(f"unknown request {req_id!r}", "not_found")
+    return {"found": True, **rec}, []
+
+
+def _run_control_idempotent(a):
+    req_id = getattr(a, "retry_request", None)
+    if req_id is None:
+        return run_control(a)
+    sr = cfg.state_root()
+    if sr is None:
+        raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    payload = {"run_id": a.run_id}
+    if a.rcmd == "send":
+        payload["text"] = a.text
+    elif a.rcmd == "abandon":
+        payload["reason"] = a.reason
+    return _run_idempotent_cli(sr, req_id, f"run.{a.rcmd}", payload, lambda: run_control(a))
+
+
+def _run_quota_idempotent(a):
+    sr = cfg.state_root()
+    if sr is None:
+        raise quota_runs.QuotaRunsError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+    if a.rcmd == "start" and bool(getattr(a, "dry_run", False)):
+        return quota_runs.dispatch(a, sr)
+    cwd_raw = getattr(a, "cwd", "") or ""
+    cwd_norm = str(Path(cwd_raw).expanduser().resolve()) if cwd_raw else ""
+    payload = {
+        "task_type": a.task_type,
+        "kind": a.kind,
+        "cwd": cwd_norm,
+        "prompt_file": a.prompt_file,
+        "prompt_sha256": _prompt_file_sha256(a.prompt_file),
+        "work_item": getattr(a, "work_item", None),
+        "pool": a.pool,
+        "scheduled": bool(getattr(a, "scheduled", False)),
+        "impl_host": a.impl_host,
+        "write": a.write,
+        "timeout": a.timeout,
+        "tools": a.tools,
+        "out": getattr(a, "out", None),
+        "run_id": getattr(a, "run_id", None),
+        "nonce": getattr(a, "nonce", None),
+        "adhoc": bool(getattr(a, "adhoc", False)),
+        "require_binding": bool(getattr(a, "require_binding", False)),
+        "deps": list(getattr(a, "deps", None) or ()),
+        "parent_run": getattr(a, "parent_run", None),
+        "enqueue": bool(a.rcmd == "create" or getattr(a, "enqueue", False)),
+    }
+    return _run_idempotent_cli(sr, a.retry_request, f"run.{a.rcmd}", payload, lambda: quota_runs.dispatch(a, sr))
+
+
 def run_control(a):
     """`run send|stop|retry|abandon|release`: thin writers; the autopilot tick does the resuming (autopilot.py)."""
     sr = cfg.state_root()
@@ -3935,7 +4084,7 @@ def main(argv=None) -> int:
             worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError) as exc:
         extra = getattr(exc, "extra", None) or {}
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **extra}})
-        if exc.code in ("lease_held", "lease_needed"):
+        if exc.code in ("lease_held", "lease_needed", "request_conflict", "request_in_progress"):
             return EXIT_CONFLICT
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (work_items.WorkItemError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,

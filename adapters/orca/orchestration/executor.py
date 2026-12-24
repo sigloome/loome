@@ -703,7 +703,10 @@ class OrcaOrchestrationExecutor:
         environment: str | None = None,
         *,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         env = environment or self.environment
         args = ["orchestration", "run-create", "--objective", objective]
         sender = from_handle or self.from_handle
@@ -737,7 +740,10 @@ class OrcaOrchestrationExecutor:
         parent_task_id: str | None = None,
         environment: str | None = None,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         args = ["orchestration", "task-create", "--run", run_id]
         stdin_text = None
         if len(spec) > _INLINE_SPEC_LIMIT or spec.startswith("-"):
@@ -771,7 +777,9 @@ class OrcaOrchestrationExecutor:
             "raw": res,
         }
 
-    def start_worker(self, spec: WorkerSpec) -> WorkerHandle:
+    def start_worker(self, spec: WorkerSpec, *, request_id: str | None = None) -> WorkerHandle:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         # Strict safety boundary: Orca worker-start cannot enforce read_only_tools.
         if spec.write_access is False:
             raise UnsupportedRequest(
@@ -979,7 +987,10 @@ class OrcaOrchestrationExecutor:
         run_id: str | None = None,
         for_message_id: str | None = None,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         args = [
             "orchestration", "send",
             "--to", f"dispatch:{dispatch_id}",
@@ -1079,11 +1090,15 @@ class OrcaOrchestrationExecutor:
             )
         return events
 
-    def stop_worker(self, dispatch_id: str) -> WorkerStatus:
+    def stop_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         res = self._run_json(["orchestration", "worker-stop", "--dispatch", dispatch_id], full=True)
         return _parse_worker_status(res, dispatch_id=dispatch_id)
 
-    def abandon_worker(self, dispatch_id: str) -> WorkerStatus:
+    def abandon_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         res = self._run_json(["orchestration", "worker-abandon", "--dispatch", dispatch_id], full=True)
         status = _parse_worker_status(res, dispatch_id=dispatch_id)
         if status.liveness != "unverifiable":
@@ -1095,6 +1110,11 @@ class OrcaOrchestrationExecutor:
             )
         return status
 
-    def release_worker(self, dispatch_id: str) -> WorkerStatus:
+    def release_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        if request_id is not None:
+            raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         res = self._run_json(["orchestration", "worker-release", "--dispatch", dispatch_id], full=True)
         return _parse_worker_status(res, dispatch_id=dispatch_id)
+
+    def show_request(self, request_id: str) -> dict[str, Any] | None:
+        raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request-show")

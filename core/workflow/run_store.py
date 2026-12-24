@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -64,6 +65,18 @@ CREATE TABLE IF NOT EXISTS run_steps (
 
 CREATE INDEX IF NOT EXISTS idx_run_steps_run_id ON run_steps(run_id);
 CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status, updated_at);
+
+CREATE TABLE IF NOT EXISTS mutation_requests (
+    request_id TEXT PRIMARY KEY,
+    op TEXT NOT NULL,
+    digest TEXT NOT NULL,
+    state TEXT NOT NULL,
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 # Waits that end by the clock: only `claim_resume` takes them (a person's answer ends the other kind).
@@ -125,6 +138,61 @@ CREATE_FIELDS = (MUTABLE_FIELDS - {"status"}) | {
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+MAX_REQUEST_ID_LEN = 200
+
+
+def validate_request_id(request_id: str) -> str:
+    """Validate an explicit idempotency key (`--retry-request <id>`)."""
+    if not isinstance(request_id, str):
+        raise ValueError("request_id must be a string")
+    req = request_id.strip()
+    if not req:
+        raise ValueError("request_id must be non-empty")
+    if len(req) > MAX_REQUEST_ID_LEN:
+        raise ValueError(f"request_id must be at most {MAX_REQUEST_ID_LEN} characters")
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in req):
+        raise ValueError("request_id must not contain whitespace or control characters")
+    return req
+
+
+def request_digest(op: str, payload: Any) -> str:
+    """Compute a stable SHA-256 hex digest for an idempotent mutation operation and payload."""
+    canonical = json.dumps(
+        {"op": op, "payload": payload},
+        sort_keys=True,
+        ensure_ascii=False,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _decode_request(row: sqlite3.Row) -> dict[str, Any]:
+    raw_res = row["result_json"]
+    result = None
+    if isinstance(raw_res, str) and raw_res:
+        try:
+            result = json.loads(raw_res)
+        except ValueError:
+            result = None
+    error = None
+    if row["error_code"] or row["error_message"]:
+        error = {
+            "code": row["error_code"] or "request_failed",
+            "message": row["error_message"] or "",
+        }
+    return {
+        "request_id": row["request_id"],
+        "op": row["op"],
+        "digest": row["digest"],
+        "state": row["state"],
+        "result": result,
+        "error": error,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
 
 
 def _decode(row: sqlite3.Row) -> dict[str, Any]:
@@ -851,3 +919,105 @@ class RunStore:
                 (parent_run_id, limit),
             ).fetchall()
         return [_decode(r) for r in rows]
+
+    # -- idempotent mutation requests ----------------------------------------
+
+    def claim_mutation_request(
+        self, request_id: str, op: str, digest: str
+    ) -> tuple[str, dict[str, Any]]:
+        """Atomically claim `request_id` for `(op, digest)`.
+
+        Returns `(status, record)` where `status` is one of:
+        - `"claimed"`: inserted as `pending`; caller owns execution.
+        - `"pending"`: already claimed and still in progress.
+        - `"completed"`: previously succeeded with matching `(op, digest)`.
+        - `"failed"`: previously failed with matching `(op, digest)`.
+        - `"conflict"`: already used with a different `op` or `digest`.
+        """
+        if self.read_only:
+            raise ValueError("cannot claim mutation request on read-only RunStore")
+        req_id = validate_request_id(request_id)
+        now = _now()
+        conn = sqlite3.connect(str(self.db_path), timeout=15, isolation_level=None)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM mutation_requests WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+            if row is not None:
+                rec = _decode_request(row)
+                conn.execute("COMMIT")
+                if rec["op"] != op or rec["digest"] != digest:
+                    return "conflict", rec
+                return str(rec["state"]), rec
+            conn.execute(
+                "INSERT INTO mutation_requests "
+                "(request_id, op, digest, state, result_json, error_code, error_message, created_at, updated_at) "
+                "VALUES (?, ?, ?, 'pending', NULL, NULL, NULL, ?, ?)",
+                (req_id, op, digest, now, now),
+            )
+            inserted = conn.execute(
+                "SELECT * FROM mutation_requests WHERE request_id = ?",
+                (req_id,),
+            ).fetchone()
+            conn.execute("COMMIT")
+            return "claimed", _decode_request(inserted)
+        except Exception:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            conn.close()
+
+    def complete_mutation_request(self, request_id: str, result: dict[str, Any]) -> None:
+        """Record a completed result for a previously claimed `request_id`."""
+        req_id = validate_request_id(request_id)
+        encoded = json.dumps(result, ensure_ascii=False, sort_keys=True, default=str)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE mutation_requests "
+                "SET state = 'completed', result_json = ?, error_code = NULL, error_message = NULL, updated_at = ? "
+                "WHERE request_id = ?",
+                (encoded, now, req_id),
+            )
+
+    def fail_mutation_request(self, request_id: str, error_code: str, error_message: str) -> None:
+        """Record a terminal failure for a previously claimed `request_id`."""
+        req_id = validate_request_id(request_id)
+        now = _now()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE mutation_requests "
+                "SET state = 'failed', error_code = ?, error_message = ?, updated_at = ? "
+                "WHERE request_id = ?",
+                (str(error_code or "request_failed"), str(error_message or ""), now, req_id),
+            )
+
+    def release_mutation_request(self, request_id: str) -> None:
+        """Delete a pending claim that failed pre-mutation validation (never mutated state)."""
+        req_id = validate_request_id(request_id)
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM mutation_requests WHERE request_id = ? AND state = 'pending'",
+                (req_id,),
+            )
+
+    def get_mutation_request(self, request_id: str) -> dict[str, Any] | None:
+        """Read-only lookup of an idempotent mutation request by id."""
+        req_id = validate_request_id(request_id)
+        try:
+            with self._connect() as conn:
+                row = conn.execute(
+                    "SELECT * FROM mutation_requests WHERE request_id = ?",
+                    (req_id,),
+                ).fetchone()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                return None
+            raise
+        return _decode_request(row) if row is not None else None

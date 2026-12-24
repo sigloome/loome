@@ -159,6 +159,7 @@ class OrchestrationExecutor(Protocol):
         environment: str | None = None,
         *,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     def create_task(
@@ -169,9 +170,10 @@ class OrchestrationExecutor(Protocol):
         title: str | None = None,
         *,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
 
-    def start_worker(self, spec: WorkerSpec) -> WorkerHandle: ...
+    def start_worker(self, spec: WorkerSpec, *, request_id: str | None = None) -> WorkerHandle: ...
 
     def show_worker(self, dispatch_id: str) -> WorkerStatus: ...
 
@@ -180,15 +182,28 @@ class OrchestrationExecutor(Protocol):
     def list_workers(self, run_id: str | None = None) -> list[WorkerStatus]: ...
 
     def send_message(
-        self, dispatch_id: str, subject: str, body: str, interrupt: bool = False
+        self,
+        dispatch_id: str,
+        subject: str,
+        body: str,
+        interrupt: bool = False,
+        *,
+        request_id: str | None = None,
     ) -> dict[str, Any]: ...
 
     def check_mailbox(
         self, run_id: str | None = None, wait: bool = False, peek: bool = False
     ) -> list[MailboxEvent]: ...
 
-    def stop_worker(self, dispatch_id: str) -> WorkerStatus: ...
+    def stop_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus: ...
 
-    def abandon_worker(self, dispatch_id: str) -> WorkerStatus: ...
+    def abandon_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus: ...
 
-    def release_worker(self, dispatch_id: str) -> WorkerStatus: ...
+    def release_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus: ...
+
+
+@runtime_checkable
+class IdempotentOrchestrationExecutor(OrchestrationExecutor, Protocol):
+    """Optional extension of `OrchestrationExecutor` supporting `request_id` status lookup."""
+
+    def show_request(self, request_id: str) -> dict[str, Any] | None: ...

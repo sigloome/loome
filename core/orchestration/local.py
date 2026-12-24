@@ -19,7 +19,7 @@ from typing import Any, Callable, Sequence
 
 from core.runner.registry import discover_runners
 from core.workflow import liveness, wake, worktree_state
-from core.workflow.run_store import RunStore
+from core.workflow.run_store import RunStore, request_digest, validate_request_id
 
 from .port import (
     ExecutorPreflight,
@@ -42,6 +42,115 @@ def orchestration_db_path(state_root: Path | str) -> Path:
 
 def _now_iso() -> str:
     return dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _handle_to_dict(handle: WorkerHandle) -> dict[str, Any]:
+    return {
+        "dispatch_id": handle.dispatch_id,
+        "run_id": handle.run_id,
+        "task_id": handle.task_id,
+        "worktree": handle.worktree,
+        "terminal": handle.terminal,
+        "agent": handle.agent,
+        "environment": handle.environment,
+        "placement": handle.placement,
+        "state": handle.state,
+        "receipt_mode": handle.receipt_mode,
+        "next": handle.next,
+        "raw": handle.raw,
+    }
+
+
+def _handle_from_dict(data: dict[str, Any], request_id: str) -> WorkerHandle:
+    raw = dict(data.get("raw") or {})
+    raw["replayed"] = True
+    raw["request_id"] = request_id
+    return WorkerHandle(
+        dispatch_id=str(data.get("dispatch_id") or ""),
+        run_id=data.get("run_id"),
+        task_id=data.get("task_id"),
+        worktree=data.get("worktree"),
+        terminal=data.get("terminal"),
+        agent=str(data.get("agent") or ""),
+        environment=str(data.get("environment") or "local"),
+        placement=data.get("placement"),
+        state=str(data.get("state") or ""),
+        receipt_mode=str(data.get("receipt_mode") or ""),
+        next=str(data.get("next") or ""),
+        raw=raw,
+    )
+
+
+def _status_to_dict(status: WorkerStatus) -> dict[str, Any]:
+    return {
+        "dispatch_id": status.dispatch_id,
+        "liveness": status.liveness,
+        "os_pid": status.os_pid,
+        "state": status.state,
+        "stage": status.stage,
+        "error_code": status.error_code,
+        "run_id": status.run_id,
+        "task_id": status.task_id,
+        "worktree": status.worktree,
+        "terminal": status.terminal,
+        "terminal_state": status.terminal_state,
+        "stop_reason": status.stop_reason,
+        "next": status.next,
+        "agent_wait": status.agent_wait,
+        "raw": status.raw,
+    }
+
+
+def _status_from_dict(data: dict[str, Any], request_id: str) -> WorkerStatus:
+    raw = dict(data.get("raw") or {})
+    raw["replayed"] = True
+    raw["request_id"] = request_id
+    return WorkerStatus(
+        dispatch_id=str(data.get("dispatch_id") or ""),
+        liveness=str(data.get("liveness") or "unverifiable"),
+        os_pid=data.get("os_pid"),
+        state=str(data.get("state") or ""),
+        stage=str(data.get("stage") or ""),
+        error_code=str(data.get("error_code") or ""),
+        run_id=data.get("run_id"),
+        task_id=data.get("task_id"),
+        worktree=data.get("worktree"),
+        terminal=data.get("terminal"),
+        terminal_state=str(data.get("terminal_state") or ""),
+        stop_reason=str(data.get("stop_reason") or ""),
+        next=str(data.get("next") or ""),
+        agent_wait=data.get("agent_wait"),
+        raw=raw,
+    )
+
+
+def _spec_payload(spec: WorkerSpec) -> dict[str, Any]:
+    return {
+        "prompt": spec.prompt,
+        "task_id": spec.task_id,
+        "run_id": spec.run_id,
+        "title": spec.title,
+        "deps": list(spec.deps),
+        "parent_task_id": spec.parent_task_id,
+        "agent": spec.agent,
+        "model": spec.model,
+        "effort": spec.effort,
+        "worktree": str(spec.worktree) if spec.worktree is not None else None,
+        "repo": spec.repo,
+        "base_branch": spec.base_branch,
+        "name": spec.name,
+        "display_name": spec.display_name,
+        "comment": spec.comment,
+        "environment": spec.environment,
+        "placement": spec.placement,
+        "keep_open": bool(spec.keep_open),
+        "write_access": bool(spec.write_access),
+        "setup": spec.setup,
+        "terminal": spec.terminal,
+        "from_handle": spec.from_handle,
+        "retry_of": spec.retry_of,
+        "timeout_ms": spec.timeout_ms,
+    }
 
 
 def _safe_file_stem(name: str) -> str:
@@ -162,6 +271,73 @@ class LocalOrchestrationExecutor:
         if not read_only and path == orchestration_db_path(self.state_root):
             _safe_mkdir(path.parent, root=self.state_root)
         return RunStore(path, read_only=read_only)
+
+    def _run_idempotent(
+        self,
+        request_id: str | None,
+        op: str,
+        payload: dict[str, Any],
+        fn: Callable[[], Any],
+        *,
+        encode: Callable[[Any], dict[str, Any]] | None = None,
+        decode: Callable[[dict[str, Any], str], Any] | None = None,
+    ) -> Any:
+        if request_id is None:
+            return fn()
+        req_id = validate_request_id(request_id)
+        digest = request_digest(op, payload)
+        store = self._store()
+        status, rec = store.claim_mutation_request(req_id, op, digest)
+        if status == "conflict":
+            raise OrchestrationError(
+                f"request_id {req_id!r} was already used with different op or payload",
+                code="request_conflict",
+                retryable=False,
+                detail={
+                    "request_id": req_id,
+                    "existing_op": rec.get("op"),
+                    "requested_op": op,
+                },
+            )
+        if status == "pending":
+            raise OrchestrationError(
+                f"request_id {req_id!r} is already in progress",
+                code="request_in_progress",
+                retryable=True,
+                detail={"request_id": req_id, "op": op},
+            )
+        if status == "completed":
+            saved = rec.get("result") or {}
+            if decode is not None:
+                return decode(saved, req_id)
+            return {**saved, "replayed": True, "request_id": req_id}
+        if status == "failed":
+            err = rec.get("error") or {}
+            raise OrchestrationError(
+                err.get("message") or f"request {req_id!r} previously failed",
+                code=err.get("code") or "request_failed",
+                retryable=False,
+                detail={"request_id": req_id, "replayed": True},
+            )
+        try:
+            out = fn()
+        except OrchestrationError as exc:
+            store.fail_mutation_request(req_id, exc.code, str(exc))
+            raise
+        except Exception as exc:
+            store.fail_mutation_request(req_id, type(exc).__name__, str(exc))
+            raise
+        stored = encode(out) if encode is not None else out
+        store.complete_mutation_request(req_id, stored)
+        return out
+
+    def show_request(self, request_id: str) -> dict[str, Any] | None:
+        """Read-only lookup of an idempotent mutation request record by id."""
+        req_id = validate_request_id(request_id)
+        db = self._db_path()
+        if not db.is_file():
+            return None
+        return self._store(read_only=True).get_mutation_request(req_id)
 
     def _require_worker(self, dispatch_id: str, *, read_only: bool = False) -> tuple[RunStore, dict[str, Any]]:
         db = self._db_path()
@@ -347,26 +523,32 @@ class LocalOrchestrationExecutor:
         environment: str | None = None,
         *,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(objective, str) or not objective.strip():
             raise ValueError("objective must be a non-empty string")
         env = self.environment if environment is None else (environment or self.environment)
-        run_id = f"run-{uuid.uuid4().hex[:12]}"
-        payload = {
-            "run_id": run_id,
-            "objective": objective,
-            "environment": env,
-            "from_handle": from_handle,
-            "created_at": _now_iso(),
-        }
-        _write_json_atomic(self._run_path(run_id), payload, root=self.state_root)
-        return {
-            "run_id": run_id,
-            "objective": objective,
-            "environment": env,
-            "run": payload,
-            "raw": payload,
-        }
+        payload_in = {"objective": objective, "environment": env, "from_handle": from_handle}
+
+        def _do() -> dict[str, Any]:
+            run_id = f"run-{uuid.uuid4().hex[:12]}"
+            payload = {
+                "run_id": run_id,
+                "objective": objective,
+                "environment": env,
+                "from_handle": from_handle,
+                "created_at": _now_iso(),
+            }
+            _write_json_atomic(self._run_path(run_id), payload, root=self.state_root)
+            return {
+                "run_id": run_id,
+                "objective": objective,
+                "environment": env,
+                "run": payload,
+                "raw": payload,
+            }
+
+        return self._run_idempotent(request_id, "create_run", payload_in, _do)
 
     def create_task(
         self,
@@ -376,39 +558,51 @@ class LocalOrchestrationExecutor:
         title: str | None = None,
         *,
         from_handle: str | None = None,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
-        self._load_run(run_id)
         if not isinstance(spec, str):
             raise ValueError("task spec must be a string")
-        task_id = f"task-{uuid.uuid4().hex[:12]}"
-        store = self._store()
-        try:
-            cleaned_deps = store.validate_deps(task_id, list(deps))
-        except ValueError as exc:
-            raise OrchestrationError(str(exc), code="invalid_deps") from exc
-        start_args = {
-            "parent_run_id": run_id,
-            "deps": cleaned_deps,
-            "prompt": spec,
-            "orchestration": {
-                "run_id": run_id,
-                "task_id": task_id,
-                "title": title or "",
-                "spec": spec,
-                "from_handle": from_handle,
-            },
-            "autopilot": {},
-        }
-        store.create_run(task_id, kind="background", status="queued", host="local", start_args=start_args)
-        row = store.get_run(task_id) or {}
-        return {
-            "task_id": task_id,
+        payload_in = {
             "run_id": run_id,
-            "title": title or "",
-            "deps": cleaned_deps,
-            "task": row,
-            "raw": row,
+            "spec": spec,
+            "deps": list(deps),
+            "title": title,
+            "from_handle": from_handle,
         }
+
+        def _do() -> dict[str, Any]:
+            self._load_run(run_id)
+            task_id = f"task-{uuid.uuid4().hex[:12]}"
+            store = self._store()
+            try:
+                cleaned_deps = store.validate_deps(task_id, list(deps))
+            except ValueError as exc:
+                raise OrchestrationError(str(exc), code="invalid_deps") from exc
+            start_args = {
+                "parent_run_id": run_id,
+                "deps": cleaned_deps,
+                "prompt": spec,
+                "orchestration": {
+                    "run_id": run_id,
+                    "task_id": task_id,
+                    "title": title or "",
+                    "spec": spec,
+                    "from_handle": from_handle,
+                },
+                "autopilot": {},
+            }
+            store.create_run(task_id, kind="background", status="queued", host="local", start_args=start_args)
+            row = store.get_run(task_id) or {}
+            return {
+                "task_id": task_id,
+                "run_id": run_id,
+                "title": title or "",
+                "deps": cleaned_deps,
+                "task": row,
+                "raw": row,
+            }
+
+        return self._run_idempotent(request_id, "create_task", payload_in, _do)
 
     def _check_deps_ready(self, dep_st: dict[str, Any], target_id: str) -> None:
         if dep_st["blocked"]:
@@ -426,7 +620,7 @@ class LocalOrchestrationExecutor:
                 detail=dep_st,
             )
 
-    def start_worker(self, spec: WorkerSpec) -> WorkerHandle:
+    def start_worker(self, spec: WorkerSpec, *, request_id: str | None = None) -> WorkerHandle:
         if spec.placement:
             raise UnsupportedRequest(
                 "LocalOrchestrationExecutor does not support remote worker placement"
@@ -443,6 +637,16 @@ class LocalOrchestrationExecutor:
             )
         if not spec.task_id and not (spec.prompt or "").strip():
             raise ValueError("WorkerSpec requires either task_id or a non-empty prompt")
+        return self._run_idempotent(
+            request_id,
+            "start_worker",
+            _spec_payload(spec),
+            lambda: self._start_worker_impl(spec),
+            encode=_handle_to_dict,
+            decode=_handle_from_dict,
+        )
+
+    def _start_worker_impl(self, spec: WorkerSpec) -> WorkerHandle:
 
         env = spec.environment or self.environment
         wt_str = str(spec.worktree).strip() if spec.worktree is not None and str(spec.worktree).strip() else None
@@ -751,6 +955,8 @@ class LocalOrchestrationExecutor:
         subject: str,
         body: str,
         interrupt: bool = False,
+        *,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
         if interrupt:
             raise UnsupportedRequest(
@@ -758,6 +964,25 @@ class LocalOrchestrationExecutor:
             )
         if not isinstance(body, str) or not body.strip():
             raise ValueError("message body must be non-empty")
+        payload_in = {
+            "dispatch_id": dispatch_id,
+            "subject": subject,
+            "body": body,
+            "interrupt": bool(interrupt),
+        }
+        return self._run_idempotent(
+            request_id,
+            "send_message",
+            payload_in,
+            lambda: self._send_message_impl(dispatch_id, subject, body),
+        )
+
+    def _send_message_impl(
+        self,
+        dispatch_id: str,
+        subject: str,
+        body: str,
+    ) -> dict[str, Any]:
         store, row = self._require_worker(dispatch_id)
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
@@ -944,7 +1169,17 @@ class LocalOrchestrationExecutor:
                 return events
             time.sleep(0.02)
 
-    def stop_worker(self, dispatch_id: str) -> WorkerStatus:
+    def stop_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        return self._run_idempotent(
+            request_id,
+            "stop_worker",
+            {"dispatch_id": dispatch_id},
+            lambda: self._stop_worker_impl(dispatch_id),
+            encode=_status_to_dict,
+            decode=_status_from_dict,
+        )
+
+    def _stop_worker_impl(self, dispatch_id: str) -> WorkerStatus:
         store, row = self._require_worker(dispatch_id)
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
@@ -1026,7 +1261,17 @@ class LocalOrchestrationExecutor:
         fresh = store.get_run(dispatch_id) or row
         return self._row_to_status(fresh)
 
-    def abandon_worker(self, dispatch_id: str) -> WorkerStatus:
+    def abandon_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        return self._run_idempotent(
+            request_id,
+            "abandon_worker",
+            {"dispatch_id": dispatch_id},
+            lambda: self._abandon_worker_impl(dispatch_id),
+            encode=_status_to_dict,
+            decode=_status_from_dict,
+        )
+
+    def _abandon_worker_impl(self, dispatch_id: str) -> WorkerStatus:
         store, row = self._require_worker(dispatch_id)
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
@@ -1077,7 +1322,17 @@ class LocalOrchestrationExecutor:
         fresh = store.get_run(dispatch_id) or row
         return self._row_to_status(fresh, override_liveness="unverifiable")
 
-    def release_worker(self, dispatch_id: str) -> WorkerStatus:
+    def release_worker(self, dispatch_id: str, *, request_id: str | None = None) -> WorkerStatus:
+        return self._run_idempotent(
+            request_id,
+            "release_worker",
+            {"dispatch_id": dispatch_id},
+            lambda: self._release_worker_impl(dispatch_id),
+            encode=_status_to_dict,
+            decode=_status_from_dict,
+        )
+
+    def _release_worker_impl(self, dispatch_id: str) -> WorkerStatus:
         store, row = self._require_worker(dispatch_id)
         sa = dict(row.get("start_args") or {})
         ap = dict(sa.get("autopilot") or {})
