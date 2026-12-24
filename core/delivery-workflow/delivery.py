@@ -37,6 +37,7 @@ import dashboard  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import decision_promote  # noqa: E402
+import digest_router as digest_router_mod  # noqa: E402
 import evolve as evolve_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
@@ -1063,6 +1064,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="opt-in: apply only reversible transitions (never retires automatically)",
     )
+
+    dp = sub.add_parser("digest", help="route staged observations into unified Digest output (B4 V3_two_stage_split)")
+    dp.add_argument("--owner", action="append", choices=observations_mod.OWNERS)
+    dp.add_argument("--limit", type=int)
+    dp.add_argument("--write", action="store_true", help="persist <state-root>/feedback/last-digest.json (mode 0600)")
 
     cp = sub.add_parser("checks", help="derived checks: add, transition, sync, select, record, verify")
     csub = cp.add_subparsers(dest="ccmd", required=True)
@@ -2448,6 +2454,19 @@ def run(a):
     if a.cmd == "ports":
         return ports_command(conf, a), warnings
     db = data_mod.Data(a.db, no_sync=(a.cmd == "work-item" or getattr(a, "no_sync", False)))
+    if a.cmd == "digest":
+        sr = cfg.state_root()
+        if sr is None:
+            raise digest_router_mod.DigestError(
+                "no state root found (set LOOME_STATE_ROOT or install loome)", "usage"
+            )
+        return digest_router_mod.build_digest(
+            sr,
+            db=db,
+            owners=a.owner,
+            limit=a.limit,
+            write=a.write,
+        ), warnings
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(work_items.sources())}, warnings
@@ -4459,7 +4478,7 @@ def main(argv=None) -> int:
     except (work_items.WorkItemError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
             decision_promote.DecisionPromoteError, signals_mod.SignalError, feedback_mod.FeedbackError,
             inputs_mod.InputLedgerError, callbacks_mod.CallbackError, handoff_routing.RoutingError,
-            observations_mod.ObservationError, assets_mod.AssetError) as exc:
+            observations_mod.ObservationError, assets_mod.AssetError, digest_router_mod.DigestError) as exc:
         code = getattr(exc, "code", "invalid")
         extra = getattr(exc, "extra", {})
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc), **extra}})

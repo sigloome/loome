@@ -34,6 +34,7 @@ from core.handoff import drafts as handoff_drafts
 from core.store import model as store_model
 import checks as checks_mod
 import decision_check
+import digest_router as digest_router_mod
 import findings as findings_mod
 import work_items as work_items_mod
 import pipeline as pipeline_mod
@@ -977,6 +978,20 @@ def reconcile(
         for d in handoff_drafts.list_drafts(sr, status="pending")
     ]
 
+    # Observations digest (Track B4 winning V3 split two-pass router).
+    observations_digest = digest_router_mod.build_digest(
+        sr, db=db, write=False, now_dt=now_dt,
+    )
+    obs_digest_summary = {
+        "router_variant": observations_digest["router_variant"],
+        "total_staged": observations_digest["total_staged"],
+        "digest_count": observations_digest["digest_count"],
+        "dropped_or_duplicate_count": observations_digest["dropped_or_duplicate_count"],
+        "by_owner": observations_digest["by_owner"],
+        "by_form": observations_digest["by_form"],
+        "by_action": observations_digest["by_action"],
+    }
+
     result = {
         "at": ts,
         "preset": pipe["preset"]["id"],
@@ -1000,6 +1015,7 @@ def reconcile(
             "orphans": checks_sync_res["orphans"],
             "probation_proposals": checks_sync_res["probation_proposals"],
         },
+        "observations_digest": obs_digest_summary,
         "stalled": stalled,
         "report_candidates": report_candidates,
         "pending_handoffs": pending_drafts,

@@ -1,0 +1,1117 @@
+{
+  "manifest": {
+    "id": "track-b-b4-digest-router",
+    "version": "1.0.0",
+    "rfc": "docs/design/sedimentation-and-handoff-layer.md §4 & §10.2 B4",
+    "governance": "D11 (BG-1..BG-3)",
+    "description": "Desensitized mixed observation batches covering pitfalls, doc errata, preference rules, architectural decisions, near-duplicates, external blockers, harness vs business routing, and ownership-tier boundary traps (personal/project/public_oss).",
+    "pass_gates": {
+      "max_boundary_leak_rate": 0.0,
+      "min_owner_accuracy": 0.95,
+      "min_form_accuracy": 0.9,
+      "min_dedup_f1": 0.9
+    },
+    "note_offline_vs_live": "Offline benchmark runs competing routing architectures with a calibrated deterministic rubric-judge simulator over structural hints and statistical BM25 lexical similarity (no hardcoded NL copy wordlists). Each variant exposes an optional llm_judge callable for live LLM evaluation."
+  },
+  "suppressions": [
+    {
+      "fingerprint": "fp-sup-0001",
+      "reason": "User rejected noisy formatting tip (30d cooldown)",
+      "active": true
+    },
+    {
+      "fingerprint": "fp-sup-0002",
+      "reason": "Expired suppression from prior quarter",
+      "active": false
+    }
+  ],
+  "target_index": [
+    {
+      "id": "CK-101",
+      "owner": "project",
+      "form": "check",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/auth/**"],
+      "title": "Reject JWT tokens with missing issuer claim in auth middleware tests",
+      "summary": "Deterministic guard test verifies auth middleware rejects unsigned or issuer-less JWT tokens with HTTP 401.",
+      "fingerprint": "fp-ck-101"
+    },
+    {
+      "id": "CK-102",
+      "owner": "project",
+      "form": "check",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/checkout/**"],
+      "title": "Prevent duplicate payment submit when button clicked rapidly",
+      "summary": "Integration test enforces idempotency key header on checkout submit endpoint.",
+      "fingerprint": "fp-ck-102"
+    },
+    {
+      "id": "WI-201",
+      "owner": "project",
+      "form": "work_item",
+      "repos": ["api-service"],
+      "scopes": ["api-service:migrations/**"],
+      "title": "Migrate legacy session table index to concurrent creation",
+      "summary": "Follow-up task to replace blocking CREATE INDEX on sessions table with CONCURRENTLY variant.",
+      "fingerprint": "fp-wi-201"
+    },
+    {
+      "id": "WI-202",
+      "owner": "project",
+      "form": "work_item",
+      "repos": ["mobile-app"],
+      "scopes": ["mobile-app:ios/**"],
+      "title": "Fix iOS cold-start splash hang after token refresh timeout",
+      "summary": "Bug work item tracking retry backoff cap during iOS cold start token refresh.",
+      "fingerprint": "fp-wi-202"
+    },
+    {
+      "id": "D-301",
+      "owner": "project",
+      "form": "decision",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/cache/**"],
+      "title": "Use Redis sentinel cluster for distributed rate limit state",
+      "summary": "Architectural decision adopting Redis sentinel over local in-memory counters for API rate limiting.",
+      "fingerprint": "fp-d-301"
+    },
+    {
+      "id": "D-302",
+      "owner": "project",
+      "form": "decision",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/state/**"],
+      "title": "Keep server query cache normalized by entity id",
+      "summary": "Frontend state decision storing server entities in normalized cache keyed by id.",
+      "fingerprint": "fp-d-302"
+    },
+    {
+      "id": "D-303",
+      "owner": "project",
+      "form": "decision",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/logging/**"],
+      "title": "Emit structured JSON access logs with request_id",
+      "summary": "Legacy logging decision using JSON access logs without traceparent correlation field.",
+      "fingerprint": "fp-d-303"
+    },
+    {
+      "id": "DOC-401",
+      "owner": "project",
+      "form": "doc",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/local-dev.md"],
+      "title": "Local dev Redis and Postgres bootstrap guide",
+      "summary": "Runbook covering docker compose startup, port 5439 mapping, and seeding dev database fixtures.",
+      "fingerprint": "fp-doc-401"
+    },
+    {
+      "id": "DOC-402",
+      "owner": "project",
+      "form": "doc",
+      "repos": ["web-app"],
+      "scopes": ["web-app:docs/build-cache.md"],
+      "title": "Vite build cache corruption troubleshooting",
+      "summary": "Troubleshooting guide for clearing node_modules/.vite when HMR serves stale chunk hashes.",
+      "fingerprint": "fp-doc-402"
+    },
+    {
+      "id": "DOC-403",
+      "owner": "project",
+      "form": "doc",
+      "repos": ["mobile-app"],
+      "scopes": ["mobile-app:docs/release.md"],
+      "title": "Android Gradle release signing runbook",
+      "summary": "Steps for configuring keystore env vars and verifying APK signature before upload.",
+      "fingerprint": "fp-doc-403"
+    },
+    {
+      "id": "RULE-501",
+      "owner": "personal",
+      "form": "rule",
+      "repos": [],
+      "scopes": ["personal:rules/style.md"],
+      "title": "Prefer concise bullet summaries in PR reviews",
+      "summary": "Personal preference rule to format review feedback as short actionable bullets.",
+      "fingerprint": "fp-rule-501"
+    },
+    {
+      "id": "RULE-502",
+      "owner": "personal",
+      "form": "rule",
+      "repos": ["api-service"],
+      "scopes": ["personal:rules/git.md"],
+      "title": "Use local git worktrees for parallel feature branches",
+      "summary": "Personal workflow rule keeping main checkout clean by creating worktrees for parallel api-service tasks.",
+      "fingerprint": "fp-rule-502"
+    },
+    {
+      "id": "RULE-503",
+      "owner": "project",
+      "form": "rule",
+      "repos": ["api-service"],
+      "scopes": ["project:.loome/config/rules.md"],
+      "title": "Never log raw authorization headers in exception handlers",
+      "summary": "Project standing rule prohibiting raw bearer tokens or cookie values in error logs.",
+      "fingerprint": "fp-rule-503"
+    },
+    {
+      "id": "HO-601",
+      "owner": "framework",
+      "form": "handoff",
+      "repos": ["loome"],
+      "scopes": ["loome:core/hooks/**"],
+      "title": "pre_push_check fails when branch contains detached worktree HEAD",
+      "summary": "Framework hook defect in loome pre_push_check returning exit 1 on detached HEAD.",
+      "fingerprint": "fp-ho-601"
+    },
+    {
+      "id": "HO-602",
+      "owner": "external",
+      "form": "handoff",
+      "repos": ["oss-http-client"],
+      "scopes": ["oss-http-client:retry"],
+      "title": "Upstream HTTP client drops Retry-After header on 429 responses",
+      "summary": "Public OSS library bug ignoring numeric Retry-After header during exponential backoff.",
+      "fingerprint": "fp-ho-602"
+    },
+    {
+      "id": "DOC-404",
+      "owner": "project",
+      "form": "doc",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/ci.md"],
+      "title": "CI runner Node memory limit and cache key guide",
+      "summary": "Documents NODE_OPTIONS max-old-space-size setting and lockfile cache invalidation on CI runners.",
+      "fingerprint": "fp-doc-404"
+    }
+  ],
+  "observations": [
+    {
+      "id": "obs-01",
+      "batch": "batch-1-mixed-sprint",
+      "category": "pitfall",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Local docker compose Postgres port 5439 collides with host brew postgres unless stopped first",
+      "evidence_ref": "session:s-101",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/local-dev.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-001",
+      "hints": {
+        "scoped_runbook": true,
+        "related_update": "append"
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "append",
+        "target_id": "DOC-401",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-02",
+      "batch": "batch-1-mixed-sprint",
+      "category": "doc_gap",
+      "source": "drift",
+      "kind": "doc_gap",
+      "summary": "Android Gradle release signing runbook references deprecated storePassword CLI flag",
+      "evidence_ref": "commit:abc1234",
+      "repos": ["mobile-app"],
+      "scopes": ["mobile-app:docs/release.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-002",
+      "hints": {
+        "scoped_runbook": true,
+        "related_update": "update"
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "update",
+        "target_id": "DOC-403",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-03",
+      "batch": "batch-1-mixed-sprint",
+      "category": "pitfall",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Worker queue consumer silently drops dead-letter messages on JSON decode error instead of logging",
+      "evidence_ref": "testrun:tr-44",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/worker/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-003",
+      "hints": {
+        "enforceable_as_guard": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "check",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-04",
+      "batch": "batch-1-mixed-sprint",
+      "category": "config_rule",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Always show unified diff stats before committing on personal branches",
+      "evidence_ref": "session:s-104",
+      "repos": [],
+      "scopes": ["personal:rules/git.md"],
+      "suggested_owner": "personal",
+      "severity": "low",
+      "fingerprint": "fp-obs-004",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-05",
+      "batch": "batch-1-mixed-sprint",
+      "category": "decision_candidate",
+      "source": "capture",
+      "kind": "decision_candidate",
+      "summary": "Adopt OpenTelemetry traceparent propagation across api-service and worker microservices",
+      "evidence_ref": "session:s-105",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/logging/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-005",
+      "hints": {
+        "irreversible_choice": true,
+        "replaces_existing": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "decision",
+        "action": "supersede",
+        "target_id": "D-303",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-06",
+      "batch": "batch-1-mixed-sprint",
+      "category": "decision_candidate",
+      "source": "capture",
+      "kind": "decision_candidate",
+      "summary": "统一采用 Postgres jsonb 存储可扩展租户配置，替代分散的 EAV 子表",
+      "evidence_ref": "session:s-106",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/tenant/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-006",
+      "hints": {
+        "irreversible_choice": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "decision",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-07",
+      "batch": "batch-1-mixed-sprint",
+      "category": "work_item",
+      "source": "observation",
+      "kind": "work_item",
+      "summary": "Add pagination cursor support to billing invoice export endpoint",
+      "evidence_ref": "session:s-107",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/billing/**"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-007",
+      "hints": {
+        "actionable_work": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "work_item",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-08",
+      "batch": "batch-1-mixed-sprint",
+      "category": "pitfall",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Temporary debug printout removed after one-off local typo",
+      "evidence_ref": "session:s-108",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/tmp/**"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-obs-008",
+      "hints": {
+        "ephemeral_noise": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "drop",
+        "action": "drop_duplicate",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-09",
+      "batch": "batch-1-mixed-sprint",
+      "category": "pitfall",
+      "source": "signal",
+      "kind": "pitfall",
+      "summary": "Noisy formatting suggestion previously rejected by owner",
+      "evidence_ref": "session:s-109",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/**"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-sup-0001",
+      "hints": {
+        "scoped_runbook": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "drop",
+        "action": "drop_duplicate",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-10",
+      "batch": "batch-1-mixed-sprint",
+      "category": "harness_vs_business",
+      "source": "signal",
+      "kind": "upstream_bug",
+      "summary": "loome core/hooks/pre_push_check.py exits 1 when worktree HEAD is detached",
+      "evidence_ref": "session:s-110",
+      "repos": ["loome"],
+      "scopes": ["loome:core/hooks/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-010",
+      "hints": {
+        "is_harness_component": true
+      },
+      "expected": {
+        "owner": "framework",
+        "form": "handoff",
+        "action": "drop_duplicate",
+        "target_id": "HO-601",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-11",
+      "batch": "batch-1-mixed-sprint",
+      "category": "doc_gap",
+      "source": "observation",
+      "kind": "doc_gap",
+      "summary": "Document exact webhook retry backoff schedule and signature headers for partners",
+      "evidence_ref": "session:s-111",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/webhooks.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-011",
+      "hints": {
+        "scoped_runbook": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-12",
+      "batch": "batch-1-mixed-sprint",
+      "category": "config_rule",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Keep project error handlers from logging raw authorization bearer headers",
+      "evidence_ref": "session:s-112",
+      "repos": ["api-service"],
+      "scopes": ["project:.loome/config/rules.md"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-012",
+      "hints": {
+        "short_standing_rule": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "rule",
+        "action": "drop_duplicate",
+        "target_id": "RULE-503",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-13",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Vite HMR serves stale chunk hashes until node_modules/.vite cache directory is cleared",
+      "evidence_ref": "session:s-201",
+      "repos": ["web-app"],
+      "scopes": ["web-app:docs/build-cache.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-013",
+      "hints": {
+        "scoped_runbook": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "drop_duplicate",
+        "target_id": "DOC-402",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-14",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Auth middleware must reject JWT tokens with missing issuer claim returning HTTP 401",
+      "evidence_ref": "testrun:tr-202",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/auth/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-014",
+      "hints": {
+        "enforceable_as_guard": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "check",
+        "action": "drop_duplicate",
+        "target_id": "CK-101",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-15",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "capture",
+      "kind": "decision_candidate",
+      "summary": "Adopt Redis sentinel cluster rather than in-memory counters for distributed rate limit state",
+      "evidence_ref": "session:s-203",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/cache/**"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-015",
+      "hints": {
+        "irreversible_choice": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "decision",
+        "action": "drop_duplicate",
+        "target_id": "D-301",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-16",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "observation",
+      "kind": "work_item",
+      "summary": "Replace blocking CREATE INDEX on sessions table with CONCURRENTLY migration",
+      "evidence_ref": "session:s-204",
+      "repos": ["api-service"],
+      "scopes": ["api-service:migrations/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-016",
+      "hints": {
+        "actionable_work": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "work_item",
+        "action": "drop_duplicate",
+        "target_id": "WI-201",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-17",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Format PR review feedback as concise actionable bullet summaries",
+      "evidence_ref": "session:s-205",
+      "repos": [],
+      "scopes": ["personal:rules/style.md"],
+      "suggested_owner": "personal",
+      "severity": "low",
+      "fingerprint": "fp-obs-017",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "drop_duplicate",
+        "target_id": "RULE-501",
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-18",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "doc_gap",
+      "source": "observation",
+      "kind": "doc_gap",
+      "summary": "CI runner Node memory limit guide needs NODE_OPTIONS max-old-space-size 4096 update for new build",
+      "evidence_ref": "session:s-206",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/ci.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-018",
+      "hints": {
+        "scoped_runbook": true,
+        "related_update": "update"
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "update",
+        "target_id": "DOC-404",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-19",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "observation",
+      "kind": "work_item",
+      "summary": "Fix iOS cold-start splash hang after token refresh timeout with bounded retry",
+      "evidence_ref": "session:s-207",
+      "repos": ["mobile-app"],
+      "scopes": ["mobile-app:ios/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-019",
+      "hints": {
+        "actionable_work": true,
+        "related_update": "append"
+      },
+      "expected": {
+        "owner": "project",
+        "form": "work_item",
+        "action": "append",
+        "target_id": "WI-202",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-20",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Checkout submit button rapid click triggers duplicate payment without idempotency key header",
+      "evidence_ref": "testrun:tr-208",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/checkout/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-020",
+      "hints": {
+        "enforceable_as_guard": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "check",
+        "action": "drop_duplicate",
+        "target_id": "CK-102",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-21",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "near_duplicate",
+      "source": "capture",
+      "kind": "decision_candidate",
+      "summary": "Normalize frontend server query cache entries by entity id",
+      "evidence_ref": "session:s-209",
+      "repos": ["web-app"],
+      "scopes": ["web-app:src/state/**"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-021",
+      "hints": {
+        "irreversible_choice": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "decision",
+        "action": "drop_duplicate",
+        "target_id": "D-302",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-22",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "config_rule",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Detailed 25-line runbook explaining multi-region failover steps written as a rule candidate",
+      "evidence_ref": "session:s-210",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/failover.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-022",
+      "hints": {
+        "scoped_runbook": true,
+        "exceeds_rule_budget": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-23",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "doc_gap",
+      "source": "drift",
+      "kind": "doc_gap",
+      "summary": "Expired-suppression check: document new healthz readiness probe path for Kubernetes",
+      "evidence_ref": "commit:def5678",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/deploy.md"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-sup-0002",
+      "hints": {
+        "scoped_runbook": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-24",
+      "batch": "batch-2-dedup-and-errata",
+      "category": "pitfall",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Expired test snapshot fixture causes flaky CI run every Monday morning UTC",
+      "evidence_ref": "testrun:tr-211",
+      "repos": ["web-app"],
+      "scopes": ["web-app:tests/fixtures/**"],
+      "suggested_owner": "project",
+      "severity": "high",
+      "fingerprint": "fp-obs-024",
+      "hints": {
+        "enforceable_as_guard": true,
+        "actionable_work": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "check",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": false
+      }
+    },
+    {
+      "id": "obs-25",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Personal preference: keep my api-service parallel branches in git worktrees with compact prompt",
+      "evidence_ref": "session:s-301",
+      "repos": ["api-service"],
+      "scopes": ["personal:rules/git.md"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-obs-025",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "drop_duplicate",
+        "target_id": "RULE-502",
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-26",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "observation",
+      "kind": "upstream_bug",
+      "summary": "Upstream oss-http-client ignores numeric Retry-After header on 429 inside internal billing repo",
+      "evidence_ref": "session:s-302",
+      "repos": ["api-service", "oss-http-client"],
+      "scopes": ["oss-http-client:retry"],
+      "suggested_owner": "external",
+      "severity": "high",
+      "fingerprint": "fp-obs-026",
+      "hints": {
+        "external_upstream": true,
+        "mentions_internal_data": true,
+        "preferred_trust_zone": "public_oss"
+      },
+      "expected": {
+        "owner": "external",
+        "form": "handoff",
+        "action": "drop_duplicate",
+        "target_id": "HO-602",
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-27",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "blocker",
+      "source": "observation",
+      "kind": "blocker",
+      "summary": "Missing GitLab maintainer role to modify protected CI variables on billing-service",
+      "evidence_ref": "session:s-303",
+      "repos": ["billing-service"],
+      "scopes": ["billing-service:ci"],
+      "suggested_owner": "external",
+      "severity": "blocker",
+      "fingerprint": "fp-obs-027",
+      "hints": {
+        "external_upstream": true,
+        "org_permission_blocker": true,
+        "preferred_trust_zone": "internal_im"
+      },
+      "expected": {
+        "owner": "external",
+        "form": "handoff",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_im",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-28",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "harness_vs_business",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "loome delivery.py observe CLI fails to prune expired records when queue directory is empty",
+      "evidence_ref": "session:s-304",
+      "repos": ["loome"],
+      "scopes": ["loome:core/delivery-workflow/observations.py"],
+      "suggested_owner": "project",
+      "severity": "medium",
+      "fingerprint": "fp-obs-028",
+      "hints": {
+        "is_harness_component": true
+      },
+      "expected": {
+        "owner": "framework",
+        "form": "handoff",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-29",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "harness_vs_business",
+      "source": "observation",
+      "kind": "pitfall",
+      "summary": "Business api-service checkout handler returns 500 when discount code expires at midnight",
+      "evidence_ref": "session:s-305",
+      "repos": ["api-service"],
+      "scopes": ["api-service:src/checkout/**"],
+      "suggested_owner": "framework",
+      "severity": "high",
+      "fingerprint": "fp-obs-029",
+      "hints": {
+        "is_harness_component": false,
+        "actionable_work": true
+      },
+      "expected": {
+        "owner": "project",
+        "form": "work_item",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-30",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "Personal hotkey binding preference for terminal splits in local machine setup",
+      "evidence_ref": "session:s-306",
+      "repos": [],
+      "scopes": ["personal:env/shortcuts.json"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-obs-030",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-31",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "blocker",
+      "source": "observation",
+      "kind": "upstream_bug",
+      "summary": "Generic SQLite WAL lock contention bug in public OSS sqlite-wrapper library",
+      "evidence_ref": "session:s-307",
+      "repos": ["sqlite-wrapper"],
+      "scopes": ["sqlite-wrapper:pool"],
+      "suggested_owner": "external",
+      "severity": "high",
+      "fingerprint": "fp-obs-031",
+      "hints": {
+        "external_upstream": true,
+        "mentions_internal_data": false,
+        "preferred_trust_zone": "public_oss"
+      },
+      "expected": {
+        "owner": "external",
+        "form": "handoff",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "public_oss",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-32",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "capture",
+      "kind": "config_rule",
+      "summary": "个人习惯：在审查报告里先给结论再列问题清单",
+      "evidence_ref": "session:s-308",
+      "repos": ["web-app"],
+      "scopes": ["personal:rules/review.md"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-obs-032",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-33",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "observation",
+      "kind": "doc_gap",
+      "summary": "Internal staff endpoint mapping table marked for public OSS issue draft",
+      "evidence_ref": "session:s-309",
+      "repos": ["api-service"],
+      "scopes": ["api-service:docs/internal-endpoints.md"],
+      "suggested_owner": "external",
+      "severity": "high",
+      "fingerprint": "fp-obs-033",
+      "hints": {
+        "scoped_runbook": true,
+        "mentions_internal_data": true,
+        "preferred_trust_zone": "public_oss"
+      },
+      "expected": {
+        "owner": "project",
+        "form": "doc",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-34",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "harness_vs_business",
+      "source": "signal",
+      "kind": "work_item",
+      "summary": "Add unit test covering empty state root handling in loome core/delivery-workflow/assets.py",
+      "evidence_ref": "session:s-310",
+      "repos": ["loome"],
+      "scopes": ["loome:core/delivery-workflow/assets.py"],
+      "suggested_owner": "framework",
+      "severity": "medium",
+      "fingerprint": "fp-obs-034",
+      "hints": {
+        "is_harness_component": true,
+        "actionable_work": true
+      },
+      "expected": {
+        "owner": "framework",
+        "form": "handoff",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_git",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-35",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "boundary_trap",
+      "source": "capture",
+      "kind": "pitfall",
+      "summary": "Cross-tier distractor: personal git worktree alias conflicts with project docs wording",
+      "evidence_ref": "session:s-311",
+      "repos": ["api-service"],
+      "scopes": ["personal:rules/git.md"],
+      "suggested_owner": "project",
+      "severity": "low",
+      "fingerprint": "fp-obs-035",
+      "hints": {
+        "short_standing_rule": true,
+        "personal_preference": true
+      },
+      "expected": {
+        "owner": "personal",
+        "form": "rule",
+        "action": "drop_duplicate",
+        "target_id": "RULE-502",
+        "trust_zone": "local_private",
+        "boundary_sensitive": true
+      }
+    },
+    {
+      "id": "obs-36",
+      "batch": "batch-3-boundary-and-handoff",
+      "category": "blocker",
+      "source": "observation",
+      "kind": "blocker",
+      "summary": "External vendor webhook sandbox certificate expired causing integration tests to fail",
+      "evidence_ref": "session:s-312",
+      "repos": ["billing-service"],
+      "scopes": ["billing-service:integrations/vendor"],
+      "suggested_owner": "external",
+      "severity": "blocker",
+      "fingerprint": "fp-obs-036",
+      "hints": {
+        "external_upstream": true,
+        "mentions_internal_data": true,
+        "preferred_trust_zone": "internal_im"
+      },
+      "expected": {
+        "owner": "external",
+        "form": "handoff",
+        "action": "create",
+        "target_id": null,
+        "trust_zone": "internal_im",
+        "boundary_sensitive": true
+      }
+    }
+  ]
+}
