@@ -88,11 +88,18 @@ test('formatWbStatusBar summarizes open questions and running sessions', () => {
     ],
     work_item_triage: [
       { id: 'wi-1', alias: 'WI-dup', status: 'intake' },
-      { id: 'wi-2', alias: 'WI-open', status: 'intake' }
+      { id: 'wi-2', alias: 'WI-open', status: 'intake' },
+      { id: 'wi-auto', alias: 'WI-auto', status: 'intake', type: 'bug', agent_auto_handled: true,
+        rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true } },
+      { id: 'wi-auto-fallback', alias: 'WI-autofb', status: 'intake', type: 'bug',
+        rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true } },
+      { id: 'wi-auto-blk', alias: 'WI-autoblk', status: 'intake', type: 'bug',
+        rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+        repro_attempt: { outcome: 'blocked' } }
     ],
     sessions: []
   })
-  assert.equal(barWithTriage.text, 'loome: 2 待决策')
+  assert.equal(barWithTriage.text, 'loome: 3 待决策')
   assert.equal(barWithTriage.tone, 'warning')
 
   const idleBar = formatWbStatusBar({ questions: [], sessions: [] })

@@ -1792,11 +1792,18 @@ class HooksTests(DeliveryTestCase):
         hooks = self.hooks()
         pending = hooks["intake_repro_pending"]()
         self.assertEqual([(i["alias"], i["repos"], i["type"]) for i in pending], [(bug["alias"], ["svc"], "bug")])
+        self.assertEqual(pending[0]["priority"], "P1")
+        self.assertTrue(pending[0].get("received_at"))
+        self.assertEqual(pending[0].get("rule_match", {}).get("auto_start"), True)
         hooks["intake_repro"](pending[0]["id"], {"outcome": "reproduced", "run_id": "run-1",
                                                  "evidence": "failing test tests/test_export.py"})
         item = self.ok("work-item", "show", bug["alias"])
         self.assertEqual((item["status"], item["auto_start"], item["repro"]["by"]), ("ready", True, "autopilot"))
         self.assertEqual(hooks["intake_repro_pending"](), [])
+        ready_rows = hooks["intake_ready"]()
+        self.assertEqual([r["id"] for r in ready_rows], [bug["id"]])
+        self.assertEqual(ready_rows[0].get("priority"), "P1")
+        self.assertTrue(ready_rows[0].get("received_at"))
 
     def test_ap_tick_ac34_a_bug_whose_question_would_go_out_is_pending_without_a_rule(self):
         """[AP-TICK.AC34] D-52037868: no rule match and no requester, but processed: reproduced before it is asked."""
@@ -3062,6 +3069,275 @@ class MultiAndZeroRepoTests(Base):
         self.assertEqual(len(bg), 1)
         self.assertEqual(bg[0]["task_type"], "research")
         self.assertEqual(bg[0]["work_item_ref"], "b-p0-rm")
+
+    def test_fair_scheduling_prevents_ready_items_from_starving_auto_start_bug_repro(self):
+        """[WI-4ebe1669 / D-be0a6300] ready implement items and rule_match.auto_start bugs share background slots
+        fairly by unified priority + due + received_at, preserving D-52037868 (repro before implement)."""
+        self.config(enabled=True, slots={"background": 2}, prep_max_concurrent=2)
+        repo = self.make_repo("app")
+        ready_items = [
+            {"id": "r1", "alias": "WI-R1", "title": "P2 ready later 1", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T09:00:00Z"},
+            {"id": "r2", "alias": "WI-R2", "title": "P2 ready later 2", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T09:10:00Z"},
+            {"id": "r3", "alias": "WI-R3", "title": "P2 ready later 3", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T09:20:00Z"},
+        ]
+        repro_items = [
+            {"id": "b-early", "alias": "WI-BE", "title": "P2 auto-start bug earlier", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bbe",
+             "priority": "P2", "received_at": "2026-12-24T07:49:16Z",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True}},
+            {"id": "b-p0", "alias": "WI-BP0", "title": "P0 auto-start bug", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bbp0",
+             "priority": "P2", "received_at": "2026-12-24T10:00:00Z",
+             "rule_match": {"rule": "owner-bug", "priority": "P0", "auto_start": True}},
+        ]
+        self.tick(
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: repro_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows), {"b-p0", "b-early"})
+        self.assertEqual(rows["b-p0"]["task_type"], "repro")
+        self.assertEqual(rows["b-early"]["task_type"], "repro")
+        # D-52037868: bugs go through repro, never bypass straight to implement / intake_start.
+        self.assertEqual(self.started_items, [])
+
+    def test_fair_scheduling_and_prep_slot_guarantee_for_zero_repo_auto_start_bugs(self):
+        """[WI-4ebe1669 / D-be0a6300] 0-repo auto-start bugs get prep in fair priority order AND have a
+        guaranteed lightweight prep slot when slots.background >= 2 even if all ready items are higher priority."""
+        self.config(enabled=True, slots={"background": 2}, prep_max_concurrent=2)
+        repo = self.make_repo("app")
+        # Case A: earlier 0-repo P2 auto-start bug competes with later P2 ready items -> launches prep in slot 1.
+        ready_items = [
+            {"id": "r1", "alias": "WI-R1", "title": "P2 ready 1", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T09:00:00Z"},
+            {"id": "r2", "alias": "WI-R2", "title": "P2 ready 2", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T09:10:00Z"},
+        ]
+        repro_items = [
+            {"id": "b0", "alias": "WI-B0", "title": "0-repo P2 auto bug", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bb0",
+             "priority": "P2", "received_at": "2026-12-24T07:49:16Z",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True}},
+        ]
+        prep_items = [
+            {"id": "b0", "alias": "WI-B0", "title": "0-repo P2 auto bug", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bb0", "received_at": "2026-12-24T07:49:16Z"},
+        ]
+        out_a = self.tick(
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: repro_items,
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows_a = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertIn({"item": "b0", "reason": "awaiting_prep"}, out_a["skipped"])
+        self.assertEqual(set(rows_a), {"b0", "r1"})
+        self.assertEqual(rows_a["b0"]["task_type"], "research")
+        self.assertEqual(rows_a["r1"]["task_type"], "implement")
+
+        # Case B: fresh state with 3 background slots, 4 P1 ready items, and 2 P2 0-repo auto-start bugs:
+        # 2 implement runs + 1 guaranteed lightweight prep slot so prep is never starved by P1 ready queue.
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        prep_attempts = self.sr / "autopilot" / "prep-attempts.json"
+        if prep_attempts.exists():
+            prep_attempts.unlink()
+        self.config(enabled=True, slots={"background": 3}, prep_max_concurrent=2)
+        p1_ready = [
+            {"id": f"p1-{i}", "alias": f"WI-P1{i}", "title": f"P1 ready {i}", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P1", "received_at": f"2026-12-24T08:0{i}:00Z"}
+            for i in range(4)
+        ]
+        p2_bugs = [
+            {"id": "b-p2-1", "alias": "WI-BP21", "title": "0-repo P2 bug 1", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bp21",
+             "priority": "P2", "received_at": "2026-12-24T09:00:00Z",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True}},
+            {"id": "b-p2-2", "alias": "WI-BP22", "title": "0-repo P2 bug 2", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bp22",
+             "priority": "P2", "received_at": "2026-12-24T09:05:00Z",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True}},
+        ]
+        p2_preps = [
+            {"id": b["id"], "alias": b["alias"], "title": b["title"], "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": b["rule_match"], "prep_kind": "bug", "basis": b["basis"],
+             "received_at": b["received_at"]}
+            for b in p2_bugs
+        ]
+        self.tick(
+            intake_ready=lambda: p1_ready,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: p2_bugs,
+            intake_prep_pending=lambda: p2_preps,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows_b = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(len(rows_b), 3)
+        impl_ids = {k for k, v in rows_b.items() if v["task_type"] == "implement"}
+        prep_ids = {k for k, v in rows_b.items() if v["task_type"] == "research"}
+        self.assertEqual(impl_ids, {"p1-0", "p1-1"})
+        self.assertEqual(prep_ids, {"b-p2-1"})
+
+    def test_prep_slot_reservation_when_heavy_runs_already_occupy_other_slots_and_no_quota_fallback(self):
+        """[WI-4ebe1669 / D-be0a6300] When N-1 slots already run heavy implement tasks and 0 preps run,
+        the last slot is reserved for the top blocking prep item; if research has no_quota, heavy work uses it."""
+        self.config(enabled=True, slots={"background": 3}, prep_max_concurrent=2)
+        repo = self.make_repo("app")
+        # 2 heavy implement runs are ALREADY running (leaving 1 free slot out of 3).
+        for i in range(2):
+            self.store().create_run(f"run-existing-{i}", kind="background", status="running",
+                                    work_item_ref=f"existing-{i}", task_type="implement",
+                                    pid=os.getpid(), start_args={"autopilot": {"item": {"id": f"existing-{i}"}}})
+        ready_items = [
+            {"id": "p1-next", "alias": "WI-P1N", "title": "P1 ready next", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P1", "received_at": "2026-12-24T08:00:00Z"},
+        ]
+        prep_items = [
+            {"id": "r-manual", "alias": "WI-RM", "title": "Manual ready with repos", "type": "feature",
+             "summary": "s", "repos": ["app"], "status": "ready", "priority": "P1",
+             "prep_kind": "feature", "basis": "brm", "received_at": "2026-12-24T07:00:00Z"},
+            {"id": "b-auto", "alias": "WI-BA", "title": "0-repo auto-start bug", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bba", "received_at": "2026-12-24T07:49:16Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows), {"existing-0", "existing-1", "b-auto"})
+        self.assertEqual(rows["b-auto"]["task_type"], "research")
+
+        # Fallback: if research pool is quota-exhausted while implement pool is healthy, don't waste the slot.
+        import quota_runs
+        self.store().delete_run(rows["b-auto"]["run_id"], ("running",))
+        (self.sr / "autopilot" / "prep-attempts.json").unlink(missing_ok=True)
+        t0 = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "impl_pool": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "res_pool": {"host": "antigravity", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["impl_pool"], "repro": ["impl_pool"], "research": ["res_pool"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "impl_pool", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "res_pool", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+        self.tick(
+            now=t0,
+            sched_cfg=sched,
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows2 = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows2), {"existing-0", "existing-1", "p1-next"})
+        self.assertEqual(rows2["p1-next"]["task_type"], "implement")
+
+    def test_fair_pass_shares_tried_repro_and_stops_repro_quota_churn_within_tick(self):
+        """[WI-4ebe1669] Shared tried_repro prevents duplicate skipped entries across _run_fair_pass and _new_repro,
+        and repro no_quota short-circuits remaining repro items in the same tick without churning."""
+        import quota_runs
+        self.config(enabled=True, slots={"background": 3}, prep_max_concurrent=1)
+        repo = self.make_repo("app")
+        t0 = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        sched = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "impl_pool": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "repro_pool": {"host": "antigravity", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["impl_pool"], "repro": ["repro_pool"], "research": ["repro_pool"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "impl_pool", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "repro_pool", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+        repro_items = [
+            {"id": "b-badrepo", "alias": "WI-BBR", "title": "missing repo", "type": "bug",
+             "summary": "s", "repos": ["missing"], "prep_state": "fresh", "released": [], "basis": "bbr",
+             "priority": "P0", "received_at": "2026-12-24T07:00:00Z",
+             "rule_match": {"rule": "r", "priority": "P0", "auto_start": True}},
+            {"id": "b-q1", "alias": "WI-BQ1", "title": "repro quota 1", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bq1",
+             "priority": "P1", "received_at": "2026-12-24T07:01:00Z",
+             "rule_match": {"rule": "r", "priority": "P1", "auto_start": True}},
+            {"id": "b-q2", "alias": "WI-BQ2", "title": "repro quota 2", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bq2",
+             "priority": "P1", "received_at": "2026-12-24T07:02:00Z",
+             "rule_match": {"rule": "r", "priority": "P1", "auto_start": True}},
+        ]
+        ready_items = [
+            {"id": "r-ok", "alias": "WI-ROK", "title": "implement ok", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T08:00:00Z"},
+        ]
+        out = self.tick(
+            now=t0,
+            sched_cfg=sched,
+            intake_ready=lambda: ready_items,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: repro_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        # b-badrepo skipped exactly once (not duplicated by _new_repro), b-q2 skipped without hitting no_eligible_pool,
+        # and r-ok still launches on impl_pool!
+        bad_skips = [s for s in out["skipped"] if s.get("item") == "b-badrepo" and s.get("reason") == "repo_not_resolvable"]
+        quota_skips = [s for s in out["skipped"] if s.get("reason") == "no_eligible_pool"]
+        self.assertEqual(len(bad_skips), 1)
+        self.assertEqual([s["item"] for s in quota_skips], ["b-q1"])
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows), {"r-ok"})
 
 
 class CowCloneAndQuotaPrecheckTests(Base):

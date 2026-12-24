@@ -794,8 +794,20 @@ function isWorkItemFuture(wi) {
   if ((wi.status === 'deferred' || wi.status === 'needs_info') && !wi.overdue) return true;
   return wiGatingReasons(wi).length > 0;
 }
+function isWorkItemAutoHandled(wi) {
+  if (!wi || typeof wi !== 'object') return false;
+  if (wi.agent_auto_handled === true) return true;
+  if (wi.agent_auto_handled === false) return false;
+  if (wi.status !== 'intake' || (wi.bucket && wi.bucket !== 'work')) return false;
+  const rm = wi.rule_match;
+  if (!rm || typeof rm !== 'object' || !(rm.auto_start === true || Boolean(rm.by))) return false;
+  const kind = wi.type || wi.kind;
+  if (kind !== 'bug' || wi.repro || wi.repro_attempt) return false;
+  if (wi.prep_state === 'fresh' && wi.prep && Array.isArray(wi.prep.questions) && wi.prep.questions.length > 0) return false;
+  return true;
+}
 function isWorkItemTriage(wi) {
-  if (!wi || wi.bucket === 'telemetry' || isWorkItemFuture(wi)) return false;
+  if (!wi || wi.bucket === 'telemetry' || isWorkItemFuture(wi) || isWorkItemAutoHandled(wi)) return false;
   if (wi.status === 'intake') return true;
   if ((wi.status === 'deferred' || wi.status === 'needs_info') && wi.overdue) return true;
   return false;
@@ -911,9 +923,10 @@ function wiRow(wi) {
   const key = 'wi:' + wi.id;
   const ref = wi.number || wi.alias || wi.id;
   const future = isWorkItemFuture(wi);
-  const st = !future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' && !future ? 'queued' : 'idle')));
+  const autoHandled = isWorkItemAutoHandled(wi);
+  const st = autoHandled ? 'queued' : (!future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' && !future ? 'queued' : 'idle'))));
   const badge = (wi.type || wi.kind || 'F')[0].toUpperCase();
-  const futureTag = future ? (FUTURE_WHY_ZH[wiFutureReason(wi)] || '未来/挂起') : '';
+  const futureTag = future ? (FUTURE_WHY_ZH[wiFutureReason(wi)] || '未来/挂起') : (autoHandled ? 'AI 自动处理中' : '');
   const trigDisplay = (typeof wi.trigger === 'string' && wi.trigger.trim())
     ? wi.trigger.trim()
     : (Array.isArray(wi.triggers) ? wi.triggers.map(x => String(x || '').trim()).filter(Boolean).join('；') : '');
@@ -948,7 +961,7 @@ function renderWorkItemList() {
       ? (wi.project || '未分配项目')
       : (ui.mode === 'future'
         ? wiFutureReason(wi)
-        : (isWorkItemFuture(wi) ? 'future' : (wi.status || 'intake')));
+        : (isWorkItemFuture(wi) ? 'future' : (isWorkItemAutoHandled(wi) ? 'auto_processing' : (wi.status || 'intake'))));
     if (!byGroup.has(gk)) byGroup.set(gk, []);
     byGroup.get(gk).push(wi);
   }
@@ -956,7 +969,7 @@ function renderWorkItemList() {
   for (const [gk, items] of byGroup.entries()) {
     const label = ui.mode === 'triage'
       ? gk
-      : (ui.mode === 'future' ? (FUTURE_WHY_ZH[gk] || gk) : (WI_STATUS_ZH[gk] || gk));
+      : (ui.mode === 'future' ? (FUTURE_WHY_ZH[gk] || gk) : (gk === 'auto_processing' ? 'AI 自动处理中' : (WI_STATUS_ZH[gk] || gk)));
     const dataGk = 'wi-g:' + gk;
     const g = h('section', { class: 'group' + (gk === 'intake' ? ' g-needs' : '') + (ui.collapsed[dataGk] ? ' collapsed' : ''), 'data-gk': dataGk });
     g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[dataGk] = !ui.collapsed[dataGk]; save(); renderList(); } },
@@ -1073,10 +1086,11 @@ function renderWorkItemDetail(box, wi) {
   const w = h('div', { class: 'dwrap' });
   const ref = wi.number || wi.alias || wi.id;
   const future = isWorkItemFuture(wi);
+  const autoHandled = isWorkItemAutoHandled(wi);
   const reasons = wiGatingReasons(wi);
-  const st = !future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'));
+  const st = autoHandled ? 'queued' : (!future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle')));
   w.append(h('div', { class: 'dhead' },
-    h('span', { class: 'spill ' + st }, glyph(st), future ? '未来/挂起' : (WI_STATUS_ZH[wi.status] || wi.status || 'intake')),
+    h('span', { class: 'spill ' + st }, glyph(st), future ? '未来/挂起' : (autoHandled ? 'AI 自动处理中' : (WI_STATUS_ZH[wi.status] || wi.status || 'intake'))),
     reasons.map(r => h('span', { class: 'tag', text: FUTURE_WHY_ZH[r] || r })),
     wi.type ? h('span', { class: 'tag', text: WI_TYPE_ZH[wi.type] || wi.type }) : null,
     wi.priority ? h('span', { class: 'tag ' + String(wi.priority).toLowerCase(), text: wi.priority }) : null,

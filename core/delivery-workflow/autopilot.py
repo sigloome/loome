@@ -3873,6 +3873,22 @@ def _fail_row(c: _Ctx, row: dict, code: str) -> None:
     c.out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
+def _has_quota_for_task_type(c: _Ctx, task_type: str) -> bool:
+    """Read-only quota pool eligibility check for `task_type` (never mutates `c.out["skipped"]`)."""
+    if not c.sched_cfg:
+        return True
+    import quota_runs
+    try:
+        if not quota_runs._balancing_on(c.sched_cfg):
+            return True
+        pick = quota_runs.quota_pick(c.sr, c.sched_cfg, task_type, now=c.now)
+    except Exception:  # noqa: BLE001 - unexpected quota probe/config error fails open
+        return True
+    if pick.get("pool") is None and (pick.get("rejected") or []):
+        return False
+    return True
+
+
 def _precheck_quota_eligible(c: _Ctx, sa: dict, ap: dict) -> bool:
     """Check quota pool eligibility before cloning a new workspace when balancing is enabled."""
     if not c.sched_cfg or sa.get("cwd") or (sa.get("pinned_pool") and sa.get("pool")):
@@ -4402,6 +4418,50 @@ def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str], *,
     return None
 
 
+def _parse_iso_epoch(raw: Any, default: float) -> float:
+    if not raw:
+        return default
+    try:
+        parsed = dt.datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        return parsed.timestamp()
+    except ValueError:
+        return default
+
+
+def _schedule_sort_key(item: dict, *, lane_rank: int = 0, idx: int = 0) -> tuple[str, float, float, int, int]:
+    """Unified fair scheduling order: effective priority (rule_match.priority > item.priority > P9),
+    earlier `due`, earlier `received_at`, then deterministic lane/index tie-break."""
+    rm = item.get("rule_match") if isinstance(item.get("rule_match"), dict) else {}
+    prio = str(rm.get("priority") or item.get("priority") or "P9")
+    due = _parse_iso_epoch(item.get("due"), float("inf"))
+    received = _parse_iso_epoch(item.get("received_at"), float("inf"))
+    return (prio, due, received, lane_rank, idx)
+
+
+def _is_auto_start_repro(item: dict) -> bool:
+    rm = item.get("rule_match")
+    return isinstance(rm, dict) and rm.get("auto_start") is True
+
+
+def _launch_implement_candidate(c: _Ctx, picked: dict) -> str:
+    run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+    item_meta = {
+        k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
+                                   "branch", "requirement_branches", "answers")
+        if picked.get(k) is not None
+    }
+    if "type" not in item_meta and _item_type(picked):
+        item_meta["type"] = _item_type(picked)
+    c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
+                       task_type="implement", start_args={"autopilot": {"item": item_meta}})
+    result = _launch_row(c, c.store.get_run(run_id))
+    if result in ("no_slot", "no_quota"):  # nothing happened yet: the row is not worth keeping
+        c.store.delete_run(run_id)
+    return result
+
+
 def _new_background(c: _Ctx) -> None:
     ready = c.intake_ready
     if ready is None:
@@ -4443,22 +4503,10 @@ def _new_background(c: _Ctx) -> None:
                 c.out["skipped"].append({"item": candidates[0]["id"], "reason": "already_running"})
             return
         tried.add(picked["id"])
-        run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
-        item_meta = {
-            k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                       "branch", "requirement_branches", "answers")
-            if picked.get(k) is not None
-        }
-        if "type" not in item_meta and _item_type(picked):
-            item_meta["type"] = _item_type(picked)
-        c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
-                           task_type="implement", start_args={"autopilot": {"item": item_meta}})
-        result = _launch_row(c, c.store.get_run(run_id))
-        if result == "no_slot":  # nothing happened yet: the row is not worth keeping
-            c.store.delete_run(run_id)
+        result = _launch_implement_candidate(c, picked)
+        if result == "no_slot":
             return
         if result == "no_quota":
-            c.store.delete_run(run_id)
             if c.intake_only:
                 return
             continue
@@ -4509,9 +4557,29 @@ def _used_attempts(item: dict, attempts: dict, rows: dict[str, list[dict]]) -> l
     return sorted(set(runs) - set(item.get("released") or []))
 
 
-def _new_repro(c: _Ctx) -> None:
+def _launch_repro_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
+    run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+    earlier = attempts.get(picked["id"])
+    attempts[picked["id"]] = {"run_id": run_id, "at": _iso(c.now)}
+    _write_private(_attempts_path(c.sr), json.dumps(attempts))
+    c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
+                       task_type="repro", start_args={"autopilot": {"repro": {
+                           k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
+                                                      "branch", "ref", "links", "requirement_branches", "basis")
+                           if picked.get(k) is not None}}})
+    result = _launch_row(c, c.store.get_run(run_id))
+    if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
+        c.store.delete_run(run_id)
+        del attempts[picked["id"]]
+        if earlier is not None:
+            attempts[picked["id"]] = earlier
+        _write_private(_attempts_path(c.sr), json.dumps(attempts))
+    return result
+
+
+def _new_repro(c: _Ctx, *, tried: set[str] | None = None) -> None:
     """Every bug that waits for its reproduction gets one repro run, in the free background slots after
-    ready work. The attempt is recorded before launch: a second one needs new information on the item."""
+    fair work. The attempt is recorded before launch: a second one needs new information on the item."""
     pending = c.intake_repro_pending
     if pending is None:
         return
@@ -4519,7 +4587,7 @@ def _new_repro(c: _Ctx) -> None:
     if attempts is None:  # never overwrite the record of what was tried
         c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
         return
-    tried: set[str] = set()
+    tried_set: set[str] = tried if tried is not None else set()
     while c.limit("background") - c.store.count("background") > 0:
         busy_rows = _busy_rows(c.store)
         busy = set(busy_rows)
@@ -4529,29 +4597,14 @@ def _new_repro(c: _Ctx) -> None:
             c.out["warnings"].append(f"intake repro queue not readable: {type(exc).__name__}: {exc}")
             return
         rows = _repro_rows(c.store)
-        tried |= {i["id"] for i in candidates if _used_attempts(i, attempts, rows)}
-        picked = _pick(c, candidates, busy, tried, defer_for_prep=True, busy_rows=busy_rows)
+        tried_set |= {i["id"] for i in candidates if _used_attempts(i, attempts, rows)}
+        picked = _pick(c, candidates, busy, tried_set, defer_for_prep=True, busy_rows=busy_rows)
         if picked is None:
             return
-        tried.add(picked["id"])
-        run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
-        earlier = attempts.get(picked["id"])
-        attempts[picked["id"]] = {"run_id": run_id, "at": _iso(c.now)}
-        _write_private(_attempts_path(c.sr), json.dumps(attempts))
-        c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
-                           task_type="repro", start_args={"autopilot": {"repro": {
-                               k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                                          "branch", "ref", "links", "requirement_branches", "basis")
-                               if picked.get(k) is not None}}})
-        result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
-            c.store.delete_run(run_id)
-            del attempts[picked["id"]]
-            if earlier is not None:
-                attempts[picked["id"]] = earlier
-            _write_private(_attempts_path(c.sr), json.dumps(attempts))
-            if result in ("no_slot", "no_quota"):
-                return  # the other repositories' work goes on after a failing fetch
+        tried_set.add(picked["id"])
+        result = _launch_repro_candidate(c, picked, attempts)
+        if result in ("no_slot", "no_quota"):
+            return  # the other repositories' work goes on after a failing fetch
 
 
 # -- automatic intake preprocessing (read-only research runs) ---------------------------------
@@ -4593,8 +4646,60 @@ def _active_prep_count(store: RunStore) -> int:
     )
 
 
-def _new_prep(c: _Ctx) -> None:
-    """Start read-only `research` prep runs for unprepped/stale `work` intake items after `implement` and `repro`."""
+def _launch_prep_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
+    run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
+    earlier = attempts.get(picked["id"])
+    attempts[picked["id"]] = {"basis": picked.get("basis") or "", "run_id": run_id, "at": _iso(c.now)}
+    _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
+    prep_meta = {
+        k: picked.get(k) for k in (
+            "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
+            "summary", "repos", "branch", "requester", "source", "ref", "links", "prep_kind", "basis",
+            "requirement_branches", "context",
+        ) if picked.get(k) is not None
+    }
+    c.store.create_run(
+        run_id, kind="background", status="queued", work_item_ref=picked["id"],
+        task_type="research", start_args={"autopilot": {"prep": prep_meta}},
+    )
+    result = _launch_row(c, c.store.get_run(run_id))
+    if result in ("no_slot", "fetch_failed", "no_quota"):
+        c.store.delete_run(run_id)
+        if earlier is not None:
+            attempts[picked["id"]] = earlier
+        else:
+            attempts.pop(picked["id"], None)
+        _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
+    return result
+
+
+def _has_launchable_prep(c: _Ctx, attempts: dict) -> bool:
+    if c.intake_prep_pending is None:
+        return False
+    try:
+        candidates = c.get_prep_pending() or []
+    except Exception:  # noqa: BLE001
+        return False
+    if not candidates:
+        return False
+    busy = _busy(c.store)
+    active_rows = _prep_rows(c.store)
+    for item in candidates:
+        iid = item.get("id")
+        if not iid or iid in busy:
+            continue
+        basis = item.get("basis") or ""
+        prev = attempts.get(iid)
+        if isinstance(prev, dict) and prev.get("basis") == basis:
+            continue
+        if any((_ap(_sa(r)).get("prep") or {}).get("basis") == basis for r in active_rows.get(iid, [])):
+            continue
+        return True
+    return False
+
+
+def _new_prep(c: _Ctx, *, tried: set[str] | None = None) -> None:
+    """Start read-only `research` prep runs for unprepped/stale `work` intake items."""
     pending = c.intake_prep_pending
     if pending is None:
         return
@@ -4610,22 +4715,23 @@ def _new_prep(c: _Ctx) -> None:
         if isinstance(s, dict) and s.get("reason") == "awaiting_prep" and s.get("item")
     }
 
+    def _is_blocking_prep(it: dict) -> bool:
+        if it.get("id") in awaiting_ids:
+            return True
+        if it.get("repos"):
+            return False
+        rm = it.get("rule_match")
+        return (it.get("status") == "ready" and it.get("auto_start") is True) or (
+            isinstance(rm, dict) and (rm.get("auto_start") is True or bool(rm.get("by")))
+        )
+
     def _awaiting_sort_key(it: dict) -> tuple[str, float, str]:
         rm = it.get("rule_match") if isinstance(it.get("rule_match"), dict) else {}
         prio = rm.get("priority") or it.get("priority") or "P9"
-        raw_ts = it.get("received_at")
-        epoch = float("inf")
-        if raw_ts:
-            try:
-                parsed = dt.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
-                epoch = parsed.timestamp()
-            except ValueError:
-                pass
+        epoch = _parse_iso_epoch(it.get("received_at"), float("inf"))
         return (str(prio), epoch, str(it.get("id") or ""))
 
-    tried: set[str] = set()
+    tried_set: set[str] = tried if tried is not None else set()
     while (c.limit("background") - c.store.count("background") > 0
            and _active_prep_count(c.store) < prep_cap):
         busy = _busy(c.store)
@@ -4634,20 +4740,18 @@ def _new_prep(c: _Ctx) -> None:
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake prep queue not readable: {type(exc).__name__}: {exc}")
             return
-        if awaiting_ids:
-            awaiting = sorted(
-                [it for it in candidates if it.get("id") in awaiting_ids],
-                key=_awaiting_sort_key,
-            )
-            rest = [it for it in candidates if it.get("id") not in awaiting_ids]
-            ordered_candidates = [*awaiting, *rest]
-        else:
-            ordered_candidates = candidates
+        awaiting = sorted(
+            [it for it in candidates if _is_blocking_prep(it)],
+            key=_awaiting_sort_key,
+        )
+        awaiting_set = {it.get("id") for it in awaiting}
+        rest = [it for it in candidates if it.get("id") not in awaiting_set]
+        ordered_candidates = [*awaiting, *rest] if awaiting else candidates
         active_rows = _prep_rows(c.store)
         picked = None
         for item in ordered_candidates:
             iid = item.get("id")
-            if not iid or iid in busy or iid in tried:
+            if not iid or iid in busy or iid in tried_set:
                 continue
             basis = item.get("basis") or ""
             prev = attempts.get(iid)
@@ -4659,32 +4763,230 @@ def _new_prep(c: _Ctx) -> None:
             break
         if picked is None:
             return
-        tried.add(picked["id"])
-        run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
-        earlier = attempts.get(picked["id"])
-        attempts[picked["id"]] = {"basis": picked.get("basis") or "", "run_id": run_id, "at": _iso(c.now)}
-        _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
-        prep_meta = {
-            k: picked.get(k) for k in (
-                "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
-                "summary", "repos", "branch", "requester", "source", "ref", "links", "prep_kind", "basis",
-                "requirement_branches", "context",
-            ) if picked.get(k) is not None
-        }
-        c.store.create_run(
-            run_id, kind="background", status="queued", work_item_ref=picked["id"],
-            task_type="research", start_args={"autopilot": {"prep": prep_meta}},
-        )
-        result = _launch_row(c, c.store.get_run(run_id))
-        if result in ("no_slot", "fetch_failed", "no_quota"):
-            c.store.delete_run(run_id)
-            if earlier is not None:
-                attempts[picked["id"]] = earlier
+        tried_set.add(picked["id"])
+        result = _launch_prep_candidate(c, picked, attempts)
+        if result in ("no_slot", "no_quota"):
+            return
+
+
+def _run_fair_pass(
+    c: _Ctx,
+    *,
+    blocked: set[str],
+    tried_impl: set[str],
+    tried_repro: set[str],
+    tried_prep: set[str],
+    repro_attempts: dict | None,
+    prep_attempts: dict | None,
+    prep_cap: int,
+    prep_reserve_ref: list[int],
+    skip_repro_quota: list[bool],
+) -> None:
+    """Schedule ready `implement` items and `rule_match.auto_start` `repro` bugs fairly by unified
+    priority + due + received_at (D-be0a6300). 0-repo unprepped candidates launch their lightweight
+    `prep` run directly in their priority turn (respecting `prep_max_concurrent`)."""
+    ready = c.intake_ready
+    repro_pending = c.intake_repro_pending if repro_attempts is not None else None
+    while c.limit("background") - c.store.count("background") > 0:
+        busy_rows = _busy_rows(c.store)
+        busy = set(busy_rows)
+        ready_candidates: list[dict] = []
+        if ready is not None:
+            if c.ready_items_once is not None:
+                ready_candidates = c.ready_items_once
+                c.ready_items_once = None
             else:
-                attempts.pop(picked["id"], None)
-            _write_private(_prep_attempts_path(c.sr), json.dumps(attempts))
-            if result in ("no_slot", "no_quota"):
-                return
+                try:
+                    ready_candidates = ready()
+                except Exception as exc:  # noqa: BLE001
+                    c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
+                    ready = None
+                    ready_candidates = []
+            if c.observed_background_startable is None and ready is not None:
+                skip = busy | blocked
+                c.observed_background_startable = sum(
+                    1 for i in ready_candidates if i["id"] not in skip and not _unstartable(c.resolve_repo, i)
+                )
+
+        auto_repro: list[dict] = []
+        if repro_pending is not None and repro_attempts is not None and not skip_repro_quota[0]:
+            try:
+                raw_repro = repro_pending()
+            except Exception as exc:  # noqa: BLE001
+                c.out["warnings"].append(f"intake repro queue not readable: {type(exc).__name__}: {exc}")
+                repro_pending = None
+                raw_repro = []
+            if raw_repro:
+                r_rows = _repro_rows(c.store)
+                tried_repro |= {i["id"] for i in raw_repro if _used_attempts(i, repro_attempts, r_rows)}
+                auto_repro = [i for i in raw_repro if _is_auto_start_repro(i)]
+
+        merged: list[tuple[tuple[str, float, float, int, int], str, dict]] = []
+        for idx, it in enumerate(ready_candidates):
+            merged.append((_schedule_sort_key(it, lane_rank=0, idx=idx), "implement", it))
+        for idx, it in enumerate(auto_repro):
+            merged.append((_schedule_sort_key(it, lane_rank=1, idx=idx), "repro", it))
+        merged.sort(key=lambda entry: entry[0])
+
+        prep_cache: list = []
+        progressed = False
+        for _key, lane, item in merged:
+            if lane == "repro" and skip_repro_quota[0]:
+                continue
+            item_id = item["id"]
+            lane_tried = tried_impl if lane == "implement" else tried_repro
+            if item_id in lane_tried:
+                continue
+            if item_id in busy:
+                holding = busy_rows.get(item_id) or []
+                if holding and all(r.get("status") == "manual" for r in holding):
+                    if not any(s.get("item") == item_id and s.get("reason") == "blocked_by_manual_run"
+                               for s in c.out["skipped"]):
+                        newest = sorted(holding, key=lambda r: (r.get("updated_at") or "", r["run_id"]))[-1]
+                        c.out["skipped"].append({
+                            "item": item_id,
+                            "reason": "blocked_by_manual_run",
+                            "run_id": newest["run_id"],
+                        })
+                    lane_tried.add(item_id)
+                continue
+            unresolved = _unresolved_repos(c.resolve_repo, item)
+            if unresolved:
+                c.out["skipped"].append({"item": item_id, "reason": "repo_not_resolvable"})
+                _record_repo_skip(c, item, unresolved)
+                lane_tried.add(item_id)
+                continue
+            _reset_repo_skip(c, item_id)
+            if _should_defer_for_prep(c, item, prep_cache):
+                c.out["skipped"].append({"item": item_id, "reason": "awaiting_prep"})
+                tried_impl.add(item_id)
+                tried_repro.add(item_id)
+                if prep_attempts is not None and _active_prep_count(c.store) < prep_cap and prep_cache and prep_cache[0]:
+                    pending_by_id, _att, active_prep_rows = prep_cache[0]
+                    prep_item = pending_by_id.get(item_id)
+                    if prep_item is not None:
+                        basis = prep_item.get("basis") or ""
+                        prev = prep_attempts.get(item_id)
+                        already_tried = isinstance(prev, dict) and prev.get("basis") == basis
+                        already_active = any(
+                            (_ap(_sa(r)).get("prep") or {}).get("basis") == basis
+                            for r in active_prep_rows.get(item_id, [])
+                        )
+                        if not already_tried and not already_active and item_id not in tried_prep:
+                            tried_prep.add(item_id)
+                            held = prep_reserve_ref[0]
+                            if held:
+                                c.reserved["background"] -= held
+                                prep_reserve_ref[0] = 0
+                            res = _launch_prep_candidate(c, prep_item, prep_attempts)
+                            if res == "started":
+                                progressed = True
+                                break
+                            if held and res != "no_quota" and _active_prep_count(c.store) == 0:
+                                c.reserved["background"] += held
+                                prep_reserve_ref[0] = held
+                continue
+
+            lane_tried.add(item_id)
+            if lane == "implement":
+                res = _launch_implement_candidate(c, item)
+                if res == "no_slot":
+                    return
+                if res == "no_quota":
+                    continue
+                progressed = True
+                break
+            else:
+                res = _launch_repro_candidate(c, item, repro_attempts)
+                if res == "no_slot":
+                    return
+                if res == "no_quota":
+                    skip_repro_quota[0] = True
+                    continue
+                if res == "fetch_failed":
+                    continue
+                progressed = True
+                break
+        if not progressed:
+            return
+
+
+def _new_fair_work(c: _Ctx) -> None:
+    """Coordinate fair scheduling (`implement` + auto-start `repro` + inline `awaiting_prep`) with a
+    guaranteed lightweight `prep` slot whenever `slots.background >= 2` and `prep_max_concurrent > 0`."""
+    prep_cap = max(0, int((c.cfg or {}).get("prep_max_concurrent", 2)))
+    prep_attempts = _load_prep_attempts(c.sr) if (c.intake_prep_pending is not None and prep_cap > 0) else None
+    repro_attempts = _load_attempts(c.sr) if c.intake_repro_pending is not None else None
+    repro_warned = False
+    if c.intake_repro_pending is not None and repro_attempts is None:
+        c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
+        repro_warned = True
+
+    raw_bg_limit = c.limit("background")
+    prep_reserve = (
+        1
+        if (
+            prep_cap > 0
+            and raw_bg_limit >= 2
+            and _active_prep_count(c.store) == 0
+            and prep_attempts is not None
+            and _has_launchable_prep(c, prep_attempts)
+            and _has_quota_for_task_type(c, "research")
+        )
+        else 0
+    )
+    c.reserved["background"] += prep_reserve
+    prep_reserve_ref = [prep_reserve]
+    blocked = set(_blocked_items(c.sr))
+    tried_impl: set[str] = set(blocked)
+    tried_repro: set[str] = set()
+    tried_prep: set[str] = set()
+    skip_repro_quota = [False]
+    had_reserve_for_new_prep = False
+    try:
+        _run_fair_pass(
+            c,
+            blocked=blocked,
+            tried_impl=tried_impl,
+            tried_repro=tried_repro,
+            tried_prep=tried_prep,
+            repro_attempts=repro_attempts,
+            prep_attempts=prep_attempts,
+            prep_cap=prep_cap,
+            prep_reserve_ref=prep_reserve_ref,
+            skip_repro_quota=skip_repro_quota,
+        )
+        if not repro_warned and not skip_repro_quota[0]:
+            _new_repro(c, tried=tried_repro)
+    finally:
+        if prep_reserve_ref[0]:
+            had_reserve_for_new_prep = True
+            c.reserved["background"] -= prep_reserve_ref[0]
+            prep_reserve_ref[0] = 0
+
+    preps_before = _active_prep_count(c.store)
+    _new_prep(c, tried=tried_prep)
+
+    # If a reserved prep slot went unused (e.g., prep fetch failed or quota dried up), allow heavy work to use it.
+    if (
+        had_reserve_for_new_prep
+        and _active_prep_count(c.store) == preps_before
+        and c.limit("background") - c.store.count("background") > 0
+    ):
+        _run_fair_pass(
+            c,
+            blocked=blocked,
+            tried_impl=tried_impl,
+            tried_repro=tried_repro,
+            tried_prep=tried_prep,
+            repro_attempts=repro_attempts,
+            prep_attempts=None,
+            prep_cap=0,
+            prep_reserve_ref=[0],
+            skip_repro_quota=skip_repro_quota,
+        )
+        if not repro_warned and not skip_repro_quota[0]:
+            _new_repro(c, tried=tried_repro)
 
 
 def _parse_prep_payload(text: str) -> dict | None:
@@ -7810,10 +8112,10 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.max_background_slots = decision.max_background_slots
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
-            _phase(out, sr, "new_work", _new_background, c)
-            if not intake_only:
-                _phase(out, sr, "repro", _new_repro, c)
-                _phase(out, sr, "prep", _new_prep, c)
+            if intake_only:
+                _phase(out, sr, "new_work", _new_background, c)
+            else:
+                _phase(out, sr, "new_work", _new_fair_work, c)
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})

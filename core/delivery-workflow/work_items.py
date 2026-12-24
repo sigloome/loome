@@ -870,6 +870,42 @@ def awaiting_repro(item: dict) -> bool:
             and needs_repro(item) and not item.get("repro_attempt"))
 
 
+def is_agent_auto_handled(
+    item: dict,
+    *,
+    repro_cannot: Callable[[dict], str | None] | None = None,
+    escalated_ids: set[str] | None = None,
+) -> bool:
+    """True when an `intake` work item is currently owned by the automatic agent pipeline
+    (rule_match.auto_start or owner --queue-repro bug awaiting agent prep/repro) and does not
+    require an owner decision right now (D-be0a6300).
+
+    Returns False — surfacing the item back into owner triage/decision views — whenever:
+    - repro already completed or failed/blocked (`repro_attempt` or `repro` present);
+    - fresh `prep` produced open owner `questions` not yet answered by a person;
+    - an unresolved escalated failure exists for this item (`escalated_ids`); or
+    - `repro_cannot(item)` reports the autopilot cannot proceed (`autopilot_off`, `repo_not_resolvable`, etc.).
+    """
+    if item.get("status") != "intake":
+        return False
+    if (item.get("bucket") or DEFAULT_BUCKET) != DEFAULT_BUCKET:
+        return False
+    rm = item.get("rule_match")
+    if not isinstance(rm, dict) or not (rm.get("auto_start") is True or bool(rm.get("by"))):
+        return False
+    if not awaiting_repro(item):
+        return False
+    if prep_state(item) == "fresh" and bool((item.get("prep") or {}).get("questions")) and not decided_after_prep(item):
+        return False
+    if escalated_ids:
+        keys = {item.get("_id"), item.get("id"), item.get("_alias"), item.get("alias")} - {None, ""}
+        if keys & escalated_ids:
+            return False
+    if repro_cannot is not None and repro_cannot(item):
+        return False
+    return True
+
+
 def repro_view(item: dict, cannot: Callable[[dict], str | None] | None = None) -> dict | None:
     """Where a bug's reproduction stands: `state` is `recorded`, `waiting`, an outcome of REPRO_OUTCOMES or
     `not_attempted` (with the `code` `cannot` gave); None for anything that needs no reproduction."""
@@ -1263,6 +1299,12 @@ def brief(item: dict) -> dict:
     out["gated"] = bool(reasons)
     if reasons:
         out["gating_reasons"] = list(reasons)
+    if "_agent_auto_handled" in item:
+        auto_handled = bool(item["_agent_auto_handled"])
+    else:
+        auto_handled = is_agent_auto_handled(item)
+    if auto_handled or (item.get("status") == "intake" and isinstance(item.get("rule_match"), dict)):
+        out["agent_auto_handled"] = auto_handled
     return out
 
 
@@ -2311,6 +2353,7 @@ class WorkItems:
              view: str | None = None, sources_filter: list[str] | None = None,
              open_hitl: dict[str, tuple] | None = None, reason_code: str | None = None,
              repro_cannot: Callable[[dict], str | None] | None = None,
+             escalated_ids: set[str] | None = None,
              pre_release: str | None = None, all_work: bool = False,
              parent: str | None = None, visibility: str | None = None,
              types: list[str] | None = None, include_future: bool = False) -> list[dict]:
@@ -2440,6 +2483,8 @@ class WorkItems:
                     continue
                 if reasons:
                     continue
+                if is_agent_auto_handled(item, repro_cannot=repro_cannot, escalated_ids=escalated_ids):
+                    continue
             elif view == "prep":
                 if reasons or item.get("status") not in PREP_STATES:
                     continue
@@ -2482,6 +2527,10 @@ class WorkItems:
             if pre_out.get("warns_release"):
                 view_item["warns_release"] = pre_out["warns_release"]
             view_item["_gating_reasons"] = reasons
+            if repro_cannot is not None or escalated_ids is not None:
+                view_item["_agent_auto_handled"] = is_agent_auto_handled(
+                    item, repro_cannot=repro_cannot, escalated_ids=escalated_ids
+                )
             row = brief(view_item)
             if pre_map is not None:
                 pe = pre_map[item["_id"]]
@@ -2543,6 +2592,8 @@ class WorkItems:
                 "source": item.get("source"),
                 "ref": item.get("ref"),
                 "priority": item.get("priority"),
+                "auto_start": item.get("auto_start"),
+                "due": item.get("due"),
                 "branch": item.get("branch"),
                 "links": list(item.get("links") or []),
                 "rule_match": item.get("rule_match"),
@@ -2614,7 +2665,13 @@ class WorkItems:
             return out
         return None
 
-    def show(self, ref: str) -> dict:
+    def show(
+        self,
+        ref: str,
+        *,
+        repro_cannot: Callable[[dict], str | None] | None = None,
+        escalated_ids: set[str] | None = None,
+    ) -> dict:
         rec = self.data.get(ref)
         if rec["kind"] != "work_item":
             raise WorkItemError(f"{ref} is a {rec['kind']}, not a work_item")
@@ -2655,6 +2712,9 @@ class WorkItems:
         res["gated"] = bool(reasons)
         if reasons:
             res["gating_reasons"] = reasons
+        auto_handled = is_agent_auto_handled(item, repro_cannot=repro_cannot, escalated_ids=escalated_ids)
+        if auto_handled or (item.get("status") == "intake" and isinstance(item.get("rule_match"), dict)):
+            res["agent_auto_handled"] = auto_handled
         if item["status"] == "ready":
             res["ready"] = is_ready(item, b, open_pre_links, now_iso=now_iso)
         return res

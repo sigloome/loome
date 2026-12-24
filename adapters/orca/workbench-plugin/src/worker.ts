@@ -366,10 +366,23 @@ export function formatWbStatusBar(data: unknown): {
     }
     return true
   }).length
+  const isAutoHandledWorkItem = (ir: Record<string, unknown>): boolean => {
+    if (ir.agent_auto_handled === true) return true
+    if (ir.agent_auto_handled === false) return false
+    if (ir.status !== 'intake' || (ir.bucket && ir.bucket !== 'work')) return false
+    const rm = ir.rule_match && typeof ir.rule_match === 'object' ? (ir.rule_match as Record<string, unknown>) : null
+    if (!rm || !(rm.auto_start === true || Boolean(rm.by))) return false
+    const kind = ir.type || ir.kind
+    if (kind !== 'bug' || ir.repro || ir.repro_attempt) return false
+    const prep = ir.prep && typeof ir.prep === 'object' ? (ir.prep as Record<string, unknown>) : null
+    if (ir.prep_state === 'fresh' && prep && Array.isArray(prep.questions) && prep.questions.length > 0) return false
+    return true
+  }
   const workItemTriage = Array.isArray(rec.work_item_triage) ? rec.work_item_triage : []
   const openWorkItemTriage = workItemTriage.filter((item) => {
     const ir = item && typeof item === 'object' ? (item as Record<string, unknown>) : null
     if (!ir) return false
+    if (isAutoHandledWorkItem(ir)) return false
     const id = typeof ir.id === 'string' ? ir.id : ''
     const alias = typeof ir.alias === 'string' ? ir.alias : ''
     const num = typeof ir.number === 'string' ? ir.number : ''

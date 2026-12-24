@@ -761,6 +761,94 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
   const cleared = { id: 'wi-cleared', status: 'intake', gated: false, pre_release_mode_source: 'explicit' }
   assert.equal(isTriage(cleared), true)
   assert.equal(isFuture(cleared), false)
+
+  // Agent auto-handled bugs (WI-4ebe1669 / D-be0a6300) stay out of triage unless blocked/failed/questions/explicit false
+  const autoExplicit = {
+    id: 'wi-auto-1', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+    agent_auto_handled: true
+  }
+  assert.equal(isTriage(autoExplicit), false, 'agent_auto_handled=true must not appear in triage')
+  assert.equal(isFuture(autoExplicit), false, 'agent_auto_handled=true is not future/snoozed')
+
+  const autoFallback = {
+    id: 'wi-auto-2', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true }
+  }
+  assert.equal(isTriage(autoFallback), false, 'rule_match.auto_start bug awaiting repro must not appear in triage')
+
+  const autoBlocked = {
+    id: 'wi-auto-blk', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+    repro_attempt: { outcome: 'blocked', needs: 'credentials' }
+  }
+  assert.equal(isTriage(autoBlocked), true, 'blocked auto bug must surface in triage')
+
+  const autoQuestions = {
+    id: 'wi-auto-q', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+    prep_state: 'fresh', prep: { questions: ['Need owner choice?'] }
+  }
+  assert.equal(isTriage(autoQuestions), true, 'auto bug with fresh prep.questions must surface in triage')
+
+  const autoBackendFalse = {
+    id: 'wi-auto-off', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+    agent_auto_handled: false
+  }
+  assert.equal(isTriage(autoBackendFalse), true, 'explicit agent_auto_handled=false (e.g. autopilot_off) must surface in triage')
+
+  // WBQuestions.normalize / WBQuestions.count also filter agent_auto_handled items out of 待决策
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const storage = new Map<string, string>()
+  const qWin: Record<string, unknown> = {
+    location: { search: '' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) },
+    },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: () => {},
+    },
+    document: {
+      createElement: () => ({}),
+      createTextNode: () => ({}),
+      body: {},
+    },
+    Node: function Node() {},
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
+    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+  }
+  qWin.window = qWin
+  qWin.globalThis = qWin
+  vm.runInNewContext(qJs, qWin)
+  const WBQ = qWin.WBQuestions as {
+    normalize: (d: unknown) => Array<{ id: string }>
+    count: (d: unknown) => number
+  }
+  const wbData = {
+    questions: [],
+    work_item_triage: [
+      { id: 'wi-plain', alias: 'WI-P', status: 'intake', bucket: 'work', type: 'feature', title: 'Owner triage' },
+      autoExplicit,
+      autoFallback,
+      autoBlocked,
+      autoQuestions,
+      autoBackendFalse,
+    ],
+  }
+  const normIds = Array.from(WBQ.normalize(wbData).map(x => x.id))
+  assert.deepEqual(normIds, [
+    'WORK_ITEM:wi-plain',
+    'WORK_ITEM:wi-auto-blk',
+    'WORK_ITEM:wi-auto-q',
+    'WORK_ITEM:wi-auto-off',
+  ])
+  assert.equal(WBQ.count(wbData), 4)
 })
 
 test('WBActions.workItemQuickActions and overview/work-items modeHref behave correctly (WI-1d7e71ca)', async () => {

@@ -2396,11 +2396,13 @@ def run(a):
         if do_sync:
             _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
+        need_auto_check = a.view in (None, "decide", "triage")
         out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
             bucket=a.bucket, view=a.view, sources_filter=a.source,
             open_hitl=open_intake_hitl(sr) if a.view == "decide" else None, reason_code=a.reason_code,
-            repro_cannot=repro_cannot(conf, sr) if a.view == "decide" else None,
+            repro_cannot=repro_cannot(conf, sr) if need_auto_check else None,
+            escalated_ids=landscape._escalated_work_item_ids(sr) if need_auto_check else None,
             pre_release=a.pre_release,
             parent=getattr(a, "parent", None),
             visibility=getattr(a, "visibility", None),
@@ -2424,7 +2426,11 @@ def run(a):
         if do_sync:
             _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
-        return q.show(a.id), warnings
+        return q.show(
+            a.id,
+            repro_cannot=repro_cannot(conf, sr),
+            escalated_ids=landscape._escalated_work_item_ids(sr),
+        ), warnings
     if a.icmd == "decide":
         res = q.decide(a)
         ev_name = f"work_item.{res['status']}"
@@ -2771,6 +2777,9 @@ def autopilot_hooks(a) -> dict:
             out.append({"id": b["id"], "alias": b.get("alias"), "title": b.get("title"),
                         "type": b.get("type"), "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
+                        **({"priority": b["priority"]} if b.get("priority") else {}),
+                        **({"due": b["due"]} if b.get("due") else {}),
+                        **({"received_at": b["received_at"]} if b.get("received_at") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "answers": work_items.owner_answers(item)})
@@ -2804,15 +2813,20 @@ def autopilot_hooks(a) -> dict:
             repos = list(item.get("repos") or [])
             rec = q.data.get(item["_id"])
             req_branches = _linked_requirement_branches(rec, repos or None)
+            eff_priority = priority or item.get("priority")
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "type": "bug", "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
+                        **({"priority": eff_priority} if eff_priority else {}),
+                        **({"due": item["due"]} if item.get("due") else {}),
+                        **({"received_at": item["received_at"]} if item.get("received_at") else {}),
+                        **({"rule_match": dict(match)} if isinstance(match, dict) and match else {}),
                         **({"ref": item["ref"]} if item.get("ref") else {}),
                         **({"links": list(item["links"])} if item.get("links") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "released": list(item.get("repro_released") or []), "basis": work_items.repro_basis(item),
-                        "_order": (priority or item.get("priority") or "P9", item.get("received_at") or "")})
+                        "_order": (eff_priority or "P9", item.get("received_at") or "")})
         out.sort(key=lambda i: i.pop("_order"))
         return out
 
@@ -3182,8 +3196,13 @@ def run_landscape(a):
             srv.stop_event.set()
             srv.server_close()
         return {"served": url}, warnings
+    snap_repro_cannot = None
+    try:
+        snap_repro_cannot = repro_cannot(cfg.load(a.config), sr)
+    except Exception:  # noqa: BLE001 - config may be absent for standalone status
+        pass
     snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
-                             full=getattr(a, "full", False))
+                             full=getattr(a, "full", False), repro_cannot=snap_repro_cannot)
     warnings.extend(snap["warnings"])
     if a.cmd == "status":
         if getattr(a, "view", "snapshot") == "dashboard":

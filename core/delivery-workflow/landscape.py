@@ -32,7 +32,7 @@ import worktree_bind
 from core.handoff import drafts as handoff_drafts
 from core.handoff import hitl
 from core.handoff import relay as callback_relay
-from core.workflow import stops
+from core.workflow import failure_triage, stops
 from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
@@ -52,7 +52,7 @@ def _iso(t: dt.datetime) -> str:
 
 def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = None,
              lease_dir: Path | None = None, reader: Any = None, now: dt.datetime | None = None,
-             full: bool = False) -> dict:
+             full: bool = False, repro_cannot: Callable[[dict], str | None] | None = None) -> dict:
     """One JSON-ready view of the whole landscape. `db` is the data store (`data.Data`) or None.
 
     Work item counts always cover every item; the open list keeps WORK_ITEMS_PER_STATE per state unless `full`."""
@@ -69,7 +69,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
 
     empty_work_items = {
         "counts": {},
-        "queue_counts": {"actionable_intake": 0, "waiting_conditions": 0, "deferred": 0},
+        "queue_counts": {"actionable_intake": 0, "auto_processing": 0, "waiting_conditions": 0, "deferred": 0},
         "open": [],
         "auto_declined": [],
     }
@@ -91,7 +91,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "runs": runs,
         "hitl": hitl_items,
         "notices": notices,
-        "work_items": (section("work_items", lambda: _work_items(db, project, full, keep), empty_work_items)
+        "work_items": (section("work_items", lambda: _work_items(db, project, full, keep, sr=sr, repro_cannot=repro_cannot), empty_work_items)
                        if db else empty_work_items),
         "session_work_items": section("session_work_items", lambda: stops.work_rows(sr, project=project), []),
         "worktrees": section("worktrees", lambda: worktree_bind.list_bindings(sr), []),
@@ -184,7 +184,28 @@ def _work_item_brief(item: dict) -> dict:
     return row
 
 
-def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
+def _escalated_work_item_ids(sr: Path | None) -> set[str]:
+    if sr is None:
+        return set()
+    try:
+        return {
+            str(f["work_item"])
+            for f in failure_triage.list_failures(sr, states=("escalated_hitl",))
+            if f.get("work_item")
+        }
+    except Exception:  # noqa: BLE001 - unreadable failure triage never hides status
+        return set()
+
+
+def _work_items(
+    db: Any,
+    project: str | None,
+    full: bool,
+    keep: set,
+    *,
+    sr: Path | None = None,
+    repro_cannot: Callable[[dict], str | None] | None = None,
+) -> dict:
     q = work_items.WorkItems(db, project, None)
     items = q.all()
     counts: dict[str, int] = {}
@@ -219,8 +240,10 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
     pre_out_map = q._pre_release_links_from(rec_map, enrich_pool)
     now_iso = work_items.now()
 
-    queue_counts = {"actionable_intake": 0, "waiting_conditions": 0, "deferred": 0}
+    queue_counts = {"actionable_intake": 0, "auto_processing": 0, "waiting_conditions": 0, "deferred": 0}
     reasons_by_id: dict[str, list[str]] = {}
+    auto_handled_by_id: dict[str, bool] = {}
+    escalated_ids = _escalated_work_item_ids(sr)
     for i in live:
         if (i.get("bucket") or work_items.DEFAULT_BUCKET) != work_items.DEFAULT_BUCKET:
             continue
@@ -232,8 +255,14 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
         reasons = work_items.gating_reasons(i, b, pre_links, now_iso=now_iso)
         reasons_by_id[i["_id"]] = reasons
         is_overdue = work_items.is_overdue_revisit(i, now_iso)
+        auto_handled = work_items.is_agent_auto_handled(
+            i, repro_cannot=repro_cannot, escalated_ids=escalated_ids
+        )
+        auto_handled_by_id[i["_id"]] = auto_handled
         if reasons:
             queue_counts["waiting_conditions"] += 1
+        elif auto_handled:
+            queue_counts["auto_processing"] += 1
         elif i["status"] in ("deferred", "needs_info") and not is_overdue:
             queue_counts["deferred"] += 1
         elif i["status"] == "intake" or (i["status"] in ("deferred", "needs_info") and is_overdue):
@@ -253,6 +282,12 @@ def _work_items(db: Any, project: str | None, full: bool, keep: set) -> dict:
         cached = reasons_by_id.get(i["_id"])
         view_item["_gating_reasons"] = cached if cached is not None else work_items.gating_reasons(
             i, b, pre_links, now_iso=now_iso
+        )
+        cached_auto = auto_handled_by_id.get(i["_id"])
+        view_item["_agent_auto_handled"] = (
+            cached_auto
+            if cached_auto is not None
+            else work_items.is_agent_auto_handled(i, repro_cannot=repro_cannot, escalated_ids=escalated_ids)
         )
         return _work_item_brief(view_item)
 

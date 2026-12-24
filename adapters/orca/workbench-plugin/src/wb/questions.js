@@ -300,8 +300,21 @@
     for (const q of out) {
       if (q.origin && q.origin.record_kind === 'work_item' && q.origin.ref) coveredWorkItem.add(q.origin.ref);
     }
+    function isAutoHandledWorkItem(item) {
+      if (!item || typeof item !== 'object') return false;
+      if (item.agent_auto_handled === true) return true;
+      if (item.agent_auto_handled === false) return false;
+      if (item.status !== 'intake' || (item.bucket && item.bucket !== 'work')) return false;
+      const rm = item.rule_match;
+      if (!rm || typeof rm !== 'object' || !(rm.auto_start === true || Boolean(rm.by))) return false;
+      const kind = item.type || item.kind;
+      if (kind !== 'bug' || item.repro || item.repro_attempt) return false;
+      if (item.prep_state === 'fresh' && item.prep && Array.isArray(item.prep.questions) && item.prep.questions.length > 0) return false;
+      return true;
+    }
     for (const rawItem of (Array.isArray(d.work_item_triage) ? d.work_item_triage : [])) {
       if (!rawItem || !rawItem.id) continue;
+      if (isAutoHandledWorkItem(rawItem)) continue;
       const refs = [rawItem.id, rawItem.alias, rawItem.number, rawItem.full_number].filter(Boolean);
       if (refs.some(r => coveredWorkItem.has(r))) continue;
       const qid = 'WORK_ITEM:' + rawItem.id;

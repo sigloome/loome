@@ -1693,6 +1693,116 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(qc["waiting_conditions"], 4)  # qc-trig + qc-dep + qc-pre + qc-def (future revisit_at)
         self.assertEqual(qc["deferred"], 1)  # qc-def-plain
 
+    def test_triage_and_status_exclude_agent_auto_handled_bugs_but_surface_failures_and_questions(self):
+        """[WI-4ebe1669 / D-be0a6300] rule_match.auto_start bugs awaiting agent prep/repro stay out of
+        --view triage and actionable_intake, remain visible in work-item list, and re-surface whenever
+        repro fails/blocks, autopilot is off/unresolvable, prep has owner questions, or failure is escalated."""
+        import datetime as dt
+        from types import SimpleNamespace
+        rules_path = self.repo / "project" / "delivery" / "intake-rules.json"
+        rules_path.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "trusted_requesters": ["xiaomeidan"],
+            "rules": [
+                {"id": "trusted-requesters-any", "when": {"requester": ["$trusted_requesters"]},
+                 "then": {"decision": "accept", "priority": "P2", "auto_start": True}},
+            ],
+        }), encoding="utf-8")
+        sr = self.tmp / "state"
+        (sr / "config").mkdir(parents=True, exist_ok=True)
+        (sr / "autopilot").mkdir(parents=True, exist_ok=True)
+        (sr / "config" / "autopilot.json").write_text(json.dumps({"enabled": True, "slots": {"background": 2}}), encoding="utf-8")
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (sr / "autopilot" / "last_tick.json").write_text(json.dumps({"at": now_iso, "enabled": True}), encoding="utf-8")
+        self.env["LOOME_STATE_ROOT"] = str(sr)
+
+        plain = self.add("tri-plain", "Untrusted requester feature", "gitlab", "--requester", "stranger")
+        auto_bug = self.add("tri-auto-bug", "Trusted requester 0-repo bug", "gitlab",
+                            "--requester", "xiaomeidan", "--type", "bug")
+        # 1. Auto-handled bug is NOT in --view triage or actionable_intake, IS in auto_processing & default list.
+        triage_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(plain["id"], triage_ids)
+        self.assertNotIn(auto_bug["id"], triage_ids)
+        all_ids = {r["id"] for r in self.ok("work-item", "list")}
+        self.assertIn(auto_bug["id"], all_ids)
+        shown = self.ok("work-item", "show", auto_bug["alias"])
+        self.assertIs(shown.get("agent_auto_handled"), True)
+        land = self.ok("status", "--full")
+        self.assertEqual(land["work_items"]["queue_counts"]["actionable_intake"], 1)
+        self.assertEqual(land["work_items"]["queue_counts"]["auto_processing"], 1)
+        land_by_id = {r["id"]: r for r in land["work_items"]["open"]}
+        self.assertIs(land_by_id[auto_bug["id"]].get("agent_auto_handled"), True)
+
+        # 2. If fresh prep produces open owner questions -> surfaces back into triage & actionable_intake!
+        q_bug = self.add("tri-q-bug", "Auto bug with owner question", "gitlab",
+                         "--requester", "xiaomeidan", "--type", "bug")
+        prep_json = json.dumps({
+            "type": "bug",
+            "summary": "Needs clarification on expected label copy",
+            "questions": ["Should both views show 退校时间?"],
+        })
+        self.ok("work-item", "prep-record", q_bug["alias"], "--data", prep_json, "--by", "autopilot:prep")
+        triage_q = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(q_bug["id"], triage_q)
+        self.assertIs(self.ok("work-item", "show", q_bug["alias"]).get("agent_auto_handled"), False)
+
+        # 3. If repro fails/blocks (repro_attempt recorded) -> surfaces back into triage!
+        blk_bug = self.add("tri-blk-bug", "Auto bug blocked in repro", "gitlab",
+                           "--requester", "xiaomeidan", "--type", "bug")
+        if str(DELIVERY.parent) not in sys.path:
+            sys.path.insert(0, str(DELIVERY.parent))
+        import delivery
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.repo / ".loome" / "config" / "project.json"),
+                                                         db=self.env["LOOME_DATA_DB"]))
+        hooks["intake_repro"](blk_bug["id"], {
+            "outcome": "blocked", "run_id": "run-blk-1", "needs": "staging login credentials",
+            "evidence": "cannot log into staging",
+        })
+        triage_blk = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(blk_bug["id"], triage_blk)
+        self.assertIs(self.ok("work-item", "show", blk_bug["alias"]).get("agent_auto_handled"), False)
+
+        # 4. If repo is unresolvable -> surfaces back into triage & default list emits agent_auto_handled=False!
+        bad_repo_bug = self.add("tri-bad-repo", "Auto bug with missing repo", "gitlab",
+                                "--requester", "xiaomeidan", "--type", "bug", "--repo", "no-such-repo-xyz")
+        triage_bad = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(bad_repo_bug["id"], triage_bad)
+        self.assertIs(self.ok("work-item", "show", bad_repo_bug["alias"]).get("agent_auto_handled"), False)
+        list_bad = {r["id"]: r for r in self.ok("work-item", "list")}
+        self.assertIs(list_bad[bad_repo_bug["id"]].get("agent_auto_handled"), False)
+        self.assertIs(list_bad[auto_bug["id"]].get("agent_auto_handled"), True)
+
+        # 5. If failure_triage escalates a prep failure for auto_bug -> surfaces back into triage!
+        from core.workflow import failure_triage
+        rec = failure_triage.upsert_failure(
+            sr, source="prep_failed", primary_id=auto_bug["id"], episode="ep1", code="timeout",
+            work_item=auto_bug["id"], run_id="run-prep-1", error_code="timeout", error_detail="timed out",
+        )
+        failure_triage.update_failure(sr, rec["failure_key"], state="escalated_hitl")
+        triage_esc = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(auto_bug["id"], triage_esc)
+        list_esc = {r["id"]: r for r in self.ok("work-item", "list")}
+        self.assertIs(list_esc[auto_bug["id"]].get("agent_auto_handled"), False)
+        failure_triage.update_failure(sr, rec["failure_key"], state="resolved")
+        self.assertNotIn(auto_bug["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "triage")})
+
+        # 6. If autopilot is turned off (autopilot_off) -> auto_bug surfaces back into triage & default list!
+        (sr / "config" / "autopilot.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
+        triage_off = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
+        self.assertIn(auto_bug["id"], triage_off)
+        self.assertIs(self.ok("work-item", "show", auto_bug["alias"]).get("agent_auto_handled"), False)
+        list_off = {r["id"]: r for r in self.ok("work-item", "list")}
+        self.assertIs(list_off[auto_bug["id"]].get("agent_auto_handled"), False)
+
+        # Verify prep_pending() emits auto_start for ready items so _is_blocking_prep works against real store data.
+        r0 = self.add("tri-r0", "0-repo ready auto_start", "manual")
+        self.ok("work-item", "decide", r0["alias"], "--decision", "accept", "--priority", "P1",
+                "--auto-start", "--by", "alice")
+        prep_by_id = {p["id"]: p for p in hooks["intake_prep_pending"]()}
+        self.assertIs(prep_by_id[r0["id"]].get("auto_start"), True)
+
     def test_add_auto_mode_classification_and_confirmation(self):
         """[IN-4ad0a35f] --pre-release auto classifies structurally, emits pre_release_confirm + warning, and confirms via link."""
         it = self.make_iteration("1.1.2")
