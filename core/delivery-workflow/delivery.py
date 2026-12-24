@@ -395,7 +395,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("item_id", help="HITL item id, or with --group a root/child work item ref or H4 item id")
     s.add_argument("choice", help="one of the item's choices, or free text when it has none")
     s.add_argument("--group", action="store_true",
-                   help="answer all active H4 items under the matching root work item (and close superseded duplicates on accept)")
+                   help="answer all active H4 items under the matching root work item (and close superseded duplicates on accept/rework)")
     s.add_argument("--text", help="extra text delivered with the answer")
     s.add_argument("--answer", action="append", metavar="QUESTION=ANSWER",
                    help="a stopped run's question, with the choice `answer and continue`: the answer to one of "
@@ -2705,7 +2705,7 @@ def run_hitl(a, *, warnings: list[str] | None = None):
                         sr, cid, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx
                     )
                     answered.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "result": res})
-                    if a.choice == "accept" and child.get("superseded_ids"):
+                    if a.choice in ("accept", "rework") and child.get("superseded_ids"):
                         superseded_closed.extend(_close_superseded_h4(sr, child.get("superseded_ids") or [], a.by))
                 except hitl_items.HitlError as exc:
                     errors.append({
@@ -2743,7 +2743,7 @@ def run_hitl(a, *, warnings: list[str] | None = None):
         if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
         superseded_for_child: list[str] = []
-        if a.choice == "accept" and acceptance.is_h4_item(item) and item.get("status") == "open":
+        if a.choice in ("accept", "rework") and acceptance.is_h4_item(item) and item.get("status") == "open":
             open_items = hitl_items.list_items(sr, status="open")
             groups = _load_h4_groups(sr, getattr(a, "db", None), open_items, strict=True)
             for grp in groups:

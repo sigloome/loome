@@ -288,7 +288,7 @@ def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | Non
         target = (base / rel).resolve()
         if base not in target.parents:
             return None
-        fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
@@ -327,7 +327,7 @@ def _extract_review_status(run: dict | None, state_root: Path | str | None = Non
     code = _read_review_verdict_code(state_root, ap.get("review"))
     if code == "clean":
         return "pass"
-    if code in ("must_fix", "malformed", "error", "failed", "fail"):
+    if code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail"):
         return "fail"
     if ap.get("accepted") == "agent":
         return "pass"

@@ -209,12 +209,16 @@ class H4GroupingUnitTests(unittest.TestCase):
             (rev_dir / "clean.json").write_text(json.dumps({"code": "clean"}), encoding="utf-8")
             (rev_dir / "must_fix.json").write_text(json.dumps({"code": "must_fix"}), encoding="utf-8")
             (rev_dir / "malformed.json").write_text(json.dumps({"code": "malformed"}), encoding="utf-8")
+            (rev_dir / "mismatch.json").write_text(json.dumps({"code": "mismatch"}), encoding="utf-8")
+            (rev_dir / "incomplete.json").write_text(json.dumps({"code": "incomplete"}), encoding="utf-8")
             outside = Path(td) / "outside.json"
             outside.write_text(json.dumps({"code": "clean"}), encoding="utf-8")
 
             r_clean = {"start_args": json.dumps({"autopilot": {"review": "local/autopilot/reviews/clean.json"}})}
             r_mf = {"start_args": json.dumps({"autopilot": {"review": "local/autopilot/reviews/must_fix.json"}})}
             r_mal = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/malformed.json"}}}
+            r_mis = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/mismatch.json"}}}
+            r_inc = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/incomplete.json"}}}
             r_trav = {"start_args": {"autopilot": {"review": "../../outside.json"}}}
             r_stopped = {"start_args": {"autopilot": {"auto_continue_stopped": "max_attempts"}}}
             r_agent = {"start_args": {"autopilot": {"accepted": "agent"}}}
@@ -222,6 +226,8 @@ class H4GroupingUnitTests(unittest.TestCase):
             self.assertEqual(acceptance._extract_review_status(r_clean, state_root=sr), "pass")
             self.assertEqual(acceptance._extract_review_status(r_mf, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_mal, state_root=sr), "fail")
+            self.assertEqual(acceptance._extract_review_status(r_mis, state_root=sr), "fail")
+            self.assertEqual(acceptance._extract_review_status(r_inc, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_trav, state_root=sr), "unknown")
             self.assertEqual(acceptance._extract_review_status(r_stopped, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_agent, state_root=sr), "pass")
@@ -341,6 +347,42 @@ class H4CliAndDashboardTests(unittest.TestCase):
         self.assertEqual(ans["data"]["item"]["answer"], "rework")
         self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, h1_old["id"])["status"], "open")
+
+    def test_cli_single_rework_closes_superseded_and_never_resurrects(self):
+        _root_id, _root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
+        code, ans = self.run_cli(
+            "--db", str(self.db_path), "hitl", "answer", h1_new["id"], "rework",
+            "--text", "fix issue", "--by", "owner"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(ans["data"]["item"]["answer"], "rework")
+        self.assertEqual(ans["data"]["superseded_closed"], [h1_old["id"]])
+        self.assertEqual(hitl.get(self.sr, h1_old["id"])["close_reason"], "superseded")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["status"], "open")
+
+        code, listed = self.run_cli("--db", str(self.db_path), "hitl", "list", "--grouped")
+        self.assertEqual(code, 0)
+        self.assertEqual([i["id"] for i in listed["data"]["items"]], [h2["id"]])
+        self.assertEqual(listed["data"]["h4_groups"][0]["item_ids"], [h2["id"]])
+        self.assertEqual(listed["data"]["h4_groups"][0]["superseded_ids"], [])
+
+    def test_cli_group_rework_closes_superseded_and_never_resurrects(self):
+        _root_id, root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
+        code, ans = self.run_cli(
+            "--db", str(self.db_path), "hitl", "answer", root_ref, "rework", "--group",
+            "--text", "rework all", "--by", "owner"
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual({a["id"] for a in ans["data"]["answered"]}, {h1_new["id"], h2["id"]})
+        self.assertEqual(ans["data"]["superseded_closed"], [h1_old["id"]])
+        self.assertEqual(hitl.get(self.sr, h1_old["id"])["close_reason"], "superseded")
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["answer"], "rework")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["answer"], "rework")
+
+        code, listed = self.run_cli("--db", str(self.db_path), "hitl", "list", "--grouped")
+        self.assertEqual(code, 0)
+        self.assertEqual(listed["data"]["items"], [])
+        self.assertEqual(listed["data"]["h4_groups"], [])
 
     def test_cli_list_without_grouped_and_single_accept_closes_superseded(self):
         root_id, _root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
