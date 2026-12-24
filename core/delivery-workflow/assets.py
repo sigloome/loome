@@ -1,0 +1,1028 @@
+"""Sidecar asset registry, zero-invasion stock scan, private read telemetry,
+and host-independent Git anchor drift detection.
+
+Design: docs/design/sedimentation-and-handoff-layer.md §9 & §10.1 (A9).
+Two-tier storage:
+  - Shared versioned registry: `<project>/.loome/asset-registry.jsonl`
+  - Private local telemetry: `<state-root>/telemetry/asset_health.jsonl`
+    (directory mode `0700`, file mode `0600`, `O_NOFOLLOW`, symlink rejection; PV-1/PV-3)
+  - Private telemetry state: `<state-root>/telemetry/asset_health_state.json`
+    (stores `telemetry_enabled_at` for the cold-start watermark `max(baseline_at, telemetry_enabled_at)`)
+
+Python standard library only; names no host tool.
+"""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import datetime as dt
+import fcntl
+import hashlib
+import json
+import os
+import posixpath
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+ASSET_TYPES = ("check", "doc", "rule")
+ORIGINS = ("stock", "incremental")
+STATUSES = ("draft", "active", "suspect", "probation", "shadow_demoted", "retired")
+ACCESS_KINDS = ("direct", "shell")
+
+ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
+    "draft": frozenset(("active",)),
+    "active": frozenset(("suspect", "probation", "shadow_demoted")),
+    "suspect": frozenset(("active", "retired")),
+    "probation": frozenset(("active", "retired")),
+    "shadow_demoted": frozenset(("active", "retired")),
+    "retired": frozenset(),
+}
+
+REGISTRY_REL = Path(".loome") / "asset-registry.jsonl"
+RECORDS_REL = Path(".loome") / "records.loome.jsonl"
+TELEMETRY_DIRNAME = "telemetry"
+TELEMETRY_FILENAME = "asset_health.jsonl"
+TELEMETRY_STATE_FILENAME = "asset_health_state.json"
+TELEMETRY_LOCK_FILENAME = ".asset_health.lock"
+
+DEFAULT_DOC_DIRS = ("docs",)
+DEFAULT_RULE_FILES = (".loome/config/rules.md", "AGENTS.md", "CLAUDE.md")
+IGNORED_DIR_NAMES = frozenset((".git", "node_modules", ".loome", "__pycache__", ".venv", "venv"))
+
+_HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_GIT_SEP = "\x1f"
+
+
+class AssetError(ValueError):
+    """Structured error raised for invalid asset registry or telemetry operations."""
+
+    def __init__(self, message: str, code: str = "invalid") -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def iso_now(now_dt: dt.datetime | None = None) -> str:
+    cur = now_dt if now_dt is not None else dt.datetime.now(dt.timezone.utc)
+    return cur.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_iso(value: str) -> dt.datetime:
+    if not isinstance(value, str) or not value.strip():
+        raise AssetError(f"invalid ISO-8601 timestamp: {value!r}")
+    s = value.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(s)
+    except ValueError as exc:
+        raise AssetError(f"invalid ISO-8601 timestamp: {value!r}") from exc
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def format_iso(ts: dt.datetime) -> str:
+    return ts.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def registry_path(project_root: Path) -> Path:
+    return Path(project_root) / REGISTRY_REL
+
+
+def telemetry_dir(state_root: Path) -> Path:
+    return Path(state_root) / TELEMETRY_DIRNAME
+
+
+def telemetry_path(state_root: Path) -> Path:
+    return telemetry_dir(state_root) / TELEMETRY_FILENAME
+
+
+def telemetry_state_path(state_root: Path) -> Path:
+    return telemetry_dir(state_root) / TELEMETRY_STATE_FILENAME
+
+
+def make_asset_id(asset_type: str, path_or_ref: str) -> str:
+    """Deterministic short asset ID derived from asset type and canonical path/ref."""
+    if asset_type not in ASSET_TYPES:
+        raise AssetError(f"invalid asset_type {asset_type!r} (valid: {', '.join(ASSET_TYPES)})")
+    raw = f"{asset_type}:{path_or_ref}".encode("utf-8")
+    return f"A-{hashlib.sha256(raw).hexdigest()[:10]}"
+
+
+def compute_dedup_key(
+    host: str,
+    session_id: str,
+    tool_call_id_or_step: str,
+    canonical_rel_path: str,
+) -> str:
+    """Idempotent read-event dedup key: sha1(host, session_id, tool_call_id_or_step, canonical_rel_path)."""
+    payload = "\x00".join((
+        str(host).strip(),
+        str(session_id).strip(),
+        str(tool_call_id_or_step).strip(),
+        str(canonical_rel_path).strip(),
+    ))
+    return hashlib.sha1(payload.encode("utf-8")).hexdigest()
+
+
+def canonicalize_rel_path(value: str, *, project_root: Path | None = None, allow_ref: bool = False) -> str:
+    """Normalize a file path to POSIX relative form without escaping `project_root`."""
+    if not isinstance(value, str) or not value.strip():
+        raise AssetError("path_or_ref must be a non-empty string")
+    raw = value.strip().replace("\\", "/")
+    if allow_ref and not raw.startswith("/") and "/" not in raw and not raw.startswith("."):
+        return raw
+    if raw.startswith("/"):
+        if project_root is None:
+            raise AssetError(f"absolute path requires project_root: {value!r}")
+        root_res = Path(project_root).resolve()
+        candidate = Path(raw).resolve()
+        try:
+            rel = candidate.relative_to(root_res)
+        except ValueError as exc:
+            raise AssetError(f"path escapes project root: {value!r}") from exc
+        norm = rel.as_posix()
+    else:
+        norm = posixpath.normpath(raw)
+    if norm == "." or not norm:
+        raise AssetError(f"invalid empty relative path: {value!r}")
+    if norm == ".." or norm.startswith("../"):
+        raise AssetError(f"path escapes project root: {value!r}")
+    return norm
+
+
+def effective_cold_start_at(baseline_at: str, telemetry_enabled_at: str) -> str:
+    """Cold-start anti-false-eviction watermark: max(baseline_at, telemetry_enabled_at)."""
+    return format_iso(max(parse_iso(baseline_at), parse_iso(telemetry_enabled_at)))
+
+
+# --- private & symlink-safe storage helpers (PV-1) ----------------------------
+
+
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise AssetError(f"{path}: refusing to traverse or modify symlink", "security")
+
+
+def _ensure_private_dir(path: Path) -> None:
+    _reject_symlink(path)
+    path.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(path)
+    os.chmod(path, 0o700)
+
+
+def _ensure_dir(path: Path) -> None:
+    _reject_symlink(path)
+    path.mkdir(parents=True, exist_ok=True)
+    _reject_symlink(path)
+
+
+@contextmanager
+def _telemetry_lock(state_root: Path):
+    tdir = telemetry_dir(state_root)
+    _ensure_private_dir(tdir)
+    lock_file = tdir / TELEMETRY_LOCK_FILENAME
+    _reject_symlink(lock_file)
+    flags = os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW
+    try:
+        fd = os.open(str(lock_file), flags, 0o600)
+    except OSError as exc:
+        raise AssetError(f"{lock_file}: cannot open telemetry lock file ({exc})", "security") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _append_jsonl_nofollow(path: Path, payload: str, *, mode: int = 0o600) -> None:
+    _reject_symlink(path.parent)
+    _reject_symlink(path)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags, mode)
+    except OSError as exc:
+        raise AssetError(f"{path}: cannot open log file ({exc})", "security") from exc
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), mode)
+        fh.write(payload)
+
+
+def _read_jsonl_nofollow(path: Path) -> list[dict]:
+    _reject_symlink(path.parent)
+    _reject_symlink(path)
+    if not path.is_file():
+        return []
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise AssetError(f"{path}: cannot read log file ({exc})", "security") from exc
+    out: list[dict] = []
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(obj, dict):
+                out.append(obj)
+    return out
+
+
+def _read_json_nofollow(path: Path) -> dict | None:
+    _reject_symlink(path.parent)
+    _reject_symlink(path)
+    if not path.is_file():
+        return None
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise AssetError(f"{path}: cannot read state file ({exc})", "security") from exc
+    with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as fh:
+        try:
+            obj = json.loads(fh.read())
+        except ValueError:
+            return None
+    return obj if isinstance(obj, dict) else None
+
+
+def _write_atomic(path: Path, text: str, *, mode: int = 0o600, private_dir: bool = True) -> None:
+    _reject_symlink(path.parent)
+    _reject_symlink(path)
+    if private_dir:
+        _ensure_private_dir(path.parent)
+    else:
+        _ensure_dir(path.parent)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _load_telemetry_state_unlocked(state_root: Path) -> dict:
+    data = _read_json_nofollow(telemetry_state_path(state_root))
+    return dict(data) if data else {}
+
+
+def _ensure_telemetry_enabled_at_unlocked(
+    state_root: Path,
+    *,
+    now_dt: dt.datetime | None = None,
+    override_at: str | None = None,
+) -> str:
+    state = _load_telemetry_state_unlocked(state_root)
+    existing = state.get("telemetry_enabled_at")
+    if isinstance(existing, str) and existing.strip():
+        return format_iso(parse_iso(existing))
+    enabled_at = format_iso(parse_iso(override_at)) if override_at else iso_now(now_dt)
+    state["telemetry_enabled_at"] = enabled_at
+    _write_atomic(
+        telemetry_state_path(state_root),
+        json.dumps(state, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        mode=0o600,
+        private_dir=True,
+    )
+    return enabled_at
+
+
+def get_telemetry_enabled_at(state_root: Path) -> str | None:
+    tdir = telemetry_dir(state_root)
+    _reject_symlink(tdir)
+    if not tdir.is_dir():
+        return None
+    state = _load_telemetry_state_unlocked(state_root)
+    val = state.get("telemetry_enabled_at")
+    if isinstance(val, str) and val.strip():
+        return format_iso(parse_iso(val))
+    return None
+
+
+# --- git helpers (host-independent) -------------------------------------------
+
+
+def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _git_head_commit(repo_root: Path, ref: str = "HEAD") -> str:
+    proc = _git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    if proc.returncode != 0:
+        return ""
+    return proc.stdout.strip()
+
+
+def _git_last_commit_for_path(repo_root: Path, rel_path: str) -> tuple[str, str]:
+    """Return `(commit_sha, commit_iso_utc)` from `git log -1`, or `('', '')` if unavailable."""
+    proc = _git(repo_root, "log", "-1", f"--format=%H{_GIT_SEP}%cI", "--", rel_path)
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return "", ""
+    parts = proc.stdout.strip().splitlines()[0].split(_GIT_SEP, 1)
+    sha = parts[0].strip() if parts else ""
+    ts = ""
+    if len(parts) == 2 and parts[1].strip():
+        try:
+            ts = format_iso(parse_iso(parts[1].strip()))
+        except AssetError:
+            ts = ""
+    return sha, ts
+
+
+def _git_diff_anchors(
+    repo_root: Path,
+    verified_commit: str,
+    head_ref: str,
+    anchors: list[str],
+) -> tuple[bool, str, list[str], str]:
+    """Run host-independent `git diff --stat <verified_commit>..HEAD -- <anchors>`.
+
+    Returns `(drifted, stat_text, changed_files, error_message)`.
+    """
+    if not _HEX_COMMIT_RE.fullmatch(verified_commit):
+        return False, "", [], f"invalid verified_commit: {verified_commit!r}"
+    if not anchors:
+        return False, "", [], ""
+    rev_range = f"{verified_commit}..{head_ref}"
+    stat_proc = _git(repo_root, "diff", "--stat", rev_range, "--", *anchors)
+    if stat_proc.returncode != 0:
+        err = (stat_proc.stderr or stat_proc.stdout or "git diff failed").strip()
+        return False, "", [], err
+    stat_text = stat_proc.stdout.strip()
+    if not stat_text:
+        return False, "", [], ""
+    names_proc = _git(repo_root, "diff", "--name-only", rev_range, "--", *anchors)
+    changed_files = [
+        line.strip()
+        for line in names_proc.stdout.splitlines()
+        if line.strip()
+    ] if names_proc.returncode == 0 else []
+    return True, stat_text, changed_files, ""
+
+
+# --- registry validation & IO -------------------------------------------------
+
+
+def validate_asset(record: dict) -> dict:
+    """Validate and normalize one shared sidecar registry record."""
+    if not isinstance(record, dict):
+        raise AssetError("asset record must be a JSON object")
+
+    asset_type = record.get("asset_type")
+    if not isinstance(asset_type, str) or asset_type not in ASSET_TYPES:
+        raise AssetError(f"invalid asset_type {asset_type!r} (valid: {', '.join(ASSET_TYPES)})")
+
+    origin = record.get("origin") or "incremental"
+    if not isinstance(origin, str) or origin not in ORIGINS:
+        raise AssetError(f"invalid origin {origin!r} (valid: {', '.join(ORIGINS)})")
+
+    status = record.get("status") or ("active" if origin == "stock" else "draft")
+    if not isinstance(status, str) or status not in STATUSES:
+        raise AssetError(f"invalid status {status!r} (valid: {', '.join(STATUSES)})")
+
+    raw_path = record.get("path_or_ref")
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        raise AssetError("asset.path_or_ref must be a non-empty string")
+    path_or_ref = canonicalize_rel_path(raw_path, allow_ref=(asset_type == "check"))
+
+    asset_id = record.get("asset_id")
+    if not asset_id:
+        asset_id = make_asset_id(asset_type, path_or_ref)
+    elif not isinstance(asset_id, str) or not asset_id.strip():
+        raise AssetError("asset.asset_id must be a non-empty string")
+    else:
+        asset_id = asset_id.strip()
+
+    baseline_commit = str(record.get("baseline_commit") or "").strip()
+    if baseline_commit and not _HEX_COMMIT_RE.fullmatch(baseline_commit):
+        raise AssetError(f"invalid baseline_commit: {baseline_commit!r}")
+    verified_commit = str(record.get("verified_commit") or baseline_commit).strip()
+    if verified_commit and not _HEX_COMMIT_RE.fullmatch(verified_commit):
+        raise AssetError(f"invalid verified_commit: {verified_commit!r}")
+
+    baseline_at_raw = record.get("baseline_at") or iso_now()
+    baseline_at = format_iso(parse_iso(baseline_at_raw))
+    verified_at_raw = record.get("verified_at") or baseline_at
+    verified_at = format_iso(parse_iso(verified_at_raw))
+
+    raw_anchors = record.get("anchors") or []
+    if not isinstance(raw_anchors, (list, tuple)):
+        raise AssetError("asset.anchors must be a list of strings")
+    anchors = sorted({
+        canonicalize_rel_path(a, allow_ref=False)
+        for a in raw_anchors
+        if isinstance(a, str) and a.strip()
+    })
+
+    origin_fp = str(record.get("origin_signal_fingerprint") or "").strip()
+
+    out: dict = {
+        "asset_id": asset_id,
+        "path_or_ref": path_or_ref,
+        "asset_type": asset_type,
+        "origin": origin,
+        "baseline_commit": baseline_commit,
+        "baseline_at": baseline_at,
+        "verified_commit": verified_commit,
+        "verified_at": verified_at,
+        "anchors": anchors,
+        "origin_signal_fingerprint": origin_fp,
+        "status": status,
+    }
+    if record.get("updated_at"):
+        out["updated_at"] = format_iso(parse_iso(record["updated_at"]))
+    if record.get("status_reason"):
+        out["status_reason"] = str(record["status_reason"]).strip()
+    return out
+
+
+def load_registry(path: Path) -> list[dict]:
+    items: list[dict] = []
+    for raw in _read_jsonl_nofollow(path):
+        try:
+            items.append(validate_asset(raw))
+        except AssetError:
+            continue
+    return items
+
+
+def save_registry(path: Path, records: list[dict]) -> None:
+    body = "".join(json.dumps(r, ensure_ascii=False, separators=(",", ":")) + "\n" for r in records)
+    _write_atomic(path, body, mode=0o644, private_dir=False)
+
+
+def _resolve_asset_index(records: list[dict], ref: str) -> int:
+    target = ref.strip()
+    for idx, rec in enumerate(records):
+        if rec["asset_id"] == target:
+            return idx
+    for idx, rec in enumerate(records):
+        if rec["path_or_ref"] == target:
+            return idx
+    raise AssetError(f"asset not found: {target}", "not_found")
+
+
+# --- public API ---------------------------------------------------------------
+
+
+def register_asset(
+    project_root: Path,
+    *,
+    path_or_ref: str,
+    asset_type: str,
+    origin: str = "incremental",
+    status: str | None = None,
+    anchors: list[str] | tuple[str, ...] | None = None,
+    origin_signal_fingerprint: str = "",
+    baseline_commit: str | None = None,
+    baseline_at: str | None = None,
+    verified_commit: str | None = None,
+    verified_at: str | None = None,
+    registry: Path | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Register one asset in the shared sidecar registry."""
+    if asset_type not in ASSET_TYPES:
+        raise AssetError(f"invalid asset_type {asset_type!r} (valid: {', '.join(ASSET_TYPES)})", "usage")
+    reg_file = Path(registry) if registry is not None else registry_path(project_root)
+    canon = canonicalize_rel_path(path_or_ref, project_root=project_root, allow_ref=(asset_type == "check"))
+
+    norm_anchors = [
+        canonicalize_rel_path(a, project_root=project_root, allow_ref=False)
+        for a in (anchors or ())
+        if isinstance(a, str) and a.strip()
+    ]
+
+    git_sha, git_ts = "", ""
+    if asset_type != "check":
+        git_sha, git_ts = _git_last_commit_for_path(project_root, canon)
+    now_str = iso_now(now_dt)
+
+    b_commit = baseline_commit if baseline_commit is not None else git_sha
+    b_at = baseline_at if baseline_at is not None else (git_ts or now_str)
+    v_commit = verified_commit if verified_commit is not None else b_commit
+    v_at = verified_at if verified_at is not None else b_at
+
+    rec = validate_asset({
+        "path_or_ref": canon,
+        "asset_type": asset_type,
+        "origin": origin,
+        "status": status or ("active" if origin == "stock" else "draft"),
+        "baseline_commit": b_commit,
+        "baseline_at": b_at,
+        "verified_commit": v_commit,
+        "verified_at": v_at,
+        "anchors": norm_anchors,
+        "origin_signal_fingerprint": origin_signal_fingerprint,
+    })
+
+    records = load_registry(reg_file)
+    for existing in records:
+        if existing["asset_id"] == rec["asset_id"] or existing["path_or_ref"] == rec["path_or_ref"]:
+            raise AssetError(
+                f"asset already registered: {existing['asset_id']} ({existing['path_or_ref']})",
+                "conflict",
+            )
+    records.append(rec)
+    save_registry(reg_file, records)
+    return {"created": True, "registry": str(reg_file), "record": rec}
+
+
+def _discover_stock_candidates(
+    project_root: Path,
+    *,
+    doc_dirs: list[str] | None = None,
+    rule_files: list[str] | None = None,
+    include_checks: bool = True,
+) -> list[tuple[str, str]]:
+    """Zero-invasion discovery of existing docs, rules, and checks.
+
+    Returns sorted list of `(asset_type, path_or_ref)` pairs without modifying any file.
+    """
+    found: set[tuple[str, str]] = set()
+    root = Path(project_root).resolve()
+
+    scan_doc_dirs = list(doc_dirs) if doc_dirs is not None else list(DEFAULT_DOC_DIRS)
+    for rel_dir in scan_doc_dirs:
+        try:
+            canon_dir = canonicalize_rel_path(rel_dir, project_root=root, allow_ref=False)
+        except AssetError:
+            continue
+        target = root / canon_dir
+        if target.is_symlink() or not target.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in IGNORED_DIR_NAMES and not (Path(dirpath) / d).is_symlink()
+            )
+            for fname in sorted(filenames):
+                if not fname.lower().endswith(".md"):
+                    continue
+                fpath = Path(dirpath) / fname
+                if fpath.is_symlink() or not fpath.is_file():
+                    continue
+                rel = fpath.resolve().relative_to(root).as_posix()
+                found.add(("doc", rel))
+
+    scan_rules = list(rule_files) if rule_files is not None else list(DEFAULT_RULE_FILES)
+    for rel_rule in scan_rules:
+        try:
+            canon_rule = canonicalize_rel_path(rel_rule, project_root=root, allow_ref=False)
+        except AssetError:
+            continue
+        fpath = root / canon_rule
+        if fpath.is_symlink() or not fpath.is_file():
+            continue
+        found.add(("rule", canon_rule))
+
+    if include_checks:
+        rec_file = root / RECORDS_REL
+        if rec_file.is_file() and not rec_file.is_symlink():
+            for obj in _read_jsonl_nofollow(rec_file):
+                if obj.get("kind") != "check":
+                    continue
+                ref = obj.get("id") or obj.get("number") or obj.get("alias")
+                if isinstance(ref, str) and ref.strip():
+                    found.add(("check", ref.strip()))
+
+    return sorted(found, key=lambda pair: (pair[0], pair[1]))
+
+
+def scan_stock(
+    project_root: Path,
+    *,
+    registry: Path | None = None,
+    state_root: Path | None = None,
+    doc_dirs: list[str] | None = None,
+    rule_files: list[str] | None = None,
+    include_checks: bool = True,
+    register: bool = False,
+    telemetry_enabled_at: str | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Scan existing project assets without modifying historical file contents.
+
+    When `register=True`, registers newly discovered items as `origin="stock"` in the
+    shared sidecar registry. Existing entries are never duplicated or overwritten.
+    """
+    root = Path(project_root).resolve()
+    reg_file = Path(registry) if registry is not None else registry_path(root)
+    now_str = iso_now(now_dt)
+
+    if state_root is not None and register:
+        with _telemetry_lock(state_root):
+            enabled_at = _ensure_telemetry_enabled_at_unlocked(
+                state_root, now_dt=now_dt, override_at=telemetry_enabled_at
+            )
+    elif telemetry_enabled_at is not None:
+        enabled_at = format_iso(parse_iso(telemetry_enabled_at))
+    elif state_root is not None:
+        enabled_at = get_telemetry_enabled_at(state_root) or now_str
+    else:
+        enabled_at = now_str
+
+    existing = load_registry(reg_file)
+    existing_keys = {r["path_or_ref"] for r in existing}
+    candidates = _discover_stock_candidates(
+        root,
+        doc_dirs=doc_dirs,
+        rule_files=rule_files,
+        include_checks=include_checks,
+    )
+
+    added: list[dict] = []
+    skipped: list[str] = []
+    preview: list[dict] = []
+
+    for asset_type, path_or_ref in candidates:
+        if path_or_ref in existing_keys:
+            skipped.append(path_or_ref)
+            continue
+        git_sha, git_ts = ("", "") if asset_type == "check" else _git_last_commit_for_path(root, path_or_ref)
+        baseline_at = git_ts or now_str
+        rec = validate_asset({
+            "path_or_ref": path_or_ref,
+            "asset_type": asset_type,
+            "origin": "stock",
+            "baseline_commit": git_sha,
+            "baseline_at": baseline_at,
+            "verified_commit": git_sha,
+            "verified_at": baseline_at,
+            "anchors": [],
+            "origin_signal_fingerprint": "",
+            "status": "active",
+        })
+        item_info = {
+            **rec,
+            "cold_start_watermark": effective_cold_start_at(rec["baseline_at"], enabled_at),
+        }
+        preview.append(item_info)
+        if register:
+            existing.append(rec)
+            added.append(item_info)
+            existing_keys.add(path_or_ref)
+
+    if register and added:
+        save_registry(reg_file, existing)
+
+    return {
+        "registry": str(reg_file),
+        "registered": register,
+        "telemetry_enabled_at": enabled_at,
+        "discovered_count": len(candidates),
+        "added_count": len(added),
+        "skipped_count": len(skipped),
+        "added": added if register else [],
+        "candidates": preview if not register else [],
+        "skipped": skipped,
+    }
+
+
+def list_assets(
+    project_root: Path,
+    *,
+    registry: Path | None = None,
+    asset_types: list[str] | tuple[str, ...] | None = None,
+    origins: list[str] | tuple[str, ...] | None = None,
+    statuses: list[str] | tuple[str, ...] | None = None,
+) -> dict:
+    reg_file = Path(registry) if registry is not None else registry_path(project_root)
+    records = load_registry(reg_file)
+    type_set = set(asset_types or ())
+    origin_set = set(origins or ())
+    status_set = set(statuses or ())
+    filtered = [
+        r for r in records
+        if (not type_set or r["asset_type"] in type_set)
+        and (not origin_set or r["origin"] in origin_set)
+        and (not status_set or r["status"] in status_set)
+    ]
+    return {"registry": str(reg_file), "count": len(filtered), "items": filtered}
+
+
+def transition_asset(
+    project_root: Path,
+    ref: str,
+    target_status: str,
+    *,
+    registry: Path | None = None,
+    confirm: bool = False,
+    reason: str = "",
+    verified_commit: str | None = None,
+    refresh_verified: bool = False,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Validate and apply an AssetHealth lifecycle transition."""
+    if target_status not in STATUSES:
+        raise AssetError(f"invalid target status {target_status!r} (valid: {', '.join(STATUSES)})", "usage")
+    reg_file = Path(registry) if registry is not None else registry_path(project_root)
+    records = load_registry(reg_file)
+    idx = _resolve_asset_index(records, ref)
+    rec = dict(records[idx])
+    prev = rec["status"]
+    allowed = ALLOWED_TRANSITIONS.get(prev, frozenset())
+    if target_status not in allowed:
+        raise AssetError(
+            f"invalid transition {prev!r} -> {target_status!r} "
+            f"(allowed from {prev!r}: {', '.join(sorted(allowed)) or 'none'})",
+            "conflict",
+        )
+    if target_status == "retired" and not confirm:
+        raise AssetError("retiring an asset requires --confirm (user confirmation)", "usage")
+
+    now_str = iso_now(now_dt)
+    rec["status"] = target_status
+    rec["updated_at"] = now_str
+    if reason:
+        rec["status_reason"] = reason.strip()
+
+    if verified_commit is not None:
+        vc = verified_commit.strip()
+        if not _HEX_COMMIT_RE.fullmatch(vc):
+            raise AssetError(f"invalid verified_commit: {vc!r}", "usage")
+        rec["verified_commit"] = vc
+        rec["verified_at"] = now_str
+    elif refresh_verified:
+        head = _git_head_commit(project_root)
+        if not head:
+            raise AssetError("cannot resolve HEAD commit to refresh verified_commit", "invalid")
+        rec["verified_commit"] = head
+        rec["verified_at"] = now_str
+
+    rec = validate_asset(rec)
+    records[idx] = rec
+    save_registry(reg_file, records)
+    return {
+        "registry": str(reg_file),
+        "previous_status": prev,
+        "record": rec,
+    }
+
+
+def check_drift(
+    project_root: Path,
+    *,
+    registry: Path | None = None,
+    asset_ids: list[str] | tuple[str, ...] | None = None,
+    head_ref: str = "HEAD",
+    mark_suspect: bool = False,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Host-independent Git anchor drift check (`git diff --stat <verified_commit>..HEAD -- <anchors>`)."""
+    root = Path(project_root).resolve()
+    reg_file = Path(registry) if registry is not None else registry_path(root)
+    records = load_registry(reg_file)
+    head_commit = _git_head_commit(root, head_ref)
+    filter_ids = set(asset_ids or ())
+    now_str = iso_now(now_dt)
+
+    results: list[dict] = []
+    drifted_count = 0
+    marked_count = 0
+    changed = False
+
+    for idx, rec in enumerate(records):
+        if filter_ids and rec["asset_id"] not in filter_ids and rec["path_or_ref"] not in filter_ids:
+            continue
+        if rec["status"] == "retired":
+            continue
+        if not rec["verified_commit"] or not rec["anchors"]:
+            continue
+        drifted, stat_text, changed_files, err = _git_diff_anchors(
+            root, rec["verified_commit"], head_ref, rec["anchors"]
+        )
+        entry: dict = {
+            "asset_id": rec["asset_id"],
+            "path_or_ref": rec["path_or_ref"],
+            "asset_type": rec["asset_type"],
+            "status": rec["status"],
+            "verified_commit": rec["verified_commit"],
+            "head_commit": head_commit,
+            "anchors": rec["anchors"],
+            "drifted": drifted,
+            "stat": stat_text,
+            "changed_files": changed_files,
+        }
+        if err:
+            entry["error"] = err
+        if drifted:
+            drifted_count += 1
+            if mark_suspect and rec["status"] == "active":
+                updated = dict(rec)
+                updated["status"] = "suspect"
+                updated["updated_at"] = now_str
+                updated["status_reason"] = f"anchor drift detected against {head_commit[:12] or head_ref}"
+                records[idx] = updated
+                entry["status"] = "suspect"
+                entry["marked_suspect"] = True
+                marked_count += 1
+                changed = True
+        results.append(entry)
+
+    if changed:
+        save_registry(reg_file, records)
+
+    return {
+        "registry": str(reg_file),
+        "head_commit": head_commit,
+        "checked_count": len(results),
+        "drifted_count": drifted_count,
+        "marked_suspect_count": marked_count,
+        "results": results,
+    }
+
+
+def record_read(
+    state_root: Path,
+    project_root: Path,
+    *,
+    host: str,
+    session_id: str,
+    tool_call_id: str,
+    path_or_ref: str,
+    access_kind: str = "direct",
+    registry: Path | None = None,
+    at: str | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Record a managed-asset read event into private `<state-root>/telemetry/asset_health.jsonl`.
+
+    Enforces:
+      - Managed-path allowlist (ignores unregistered paths such as business source code).
+      - Idempotent `dedup_key = sha1(host, session_id, tool_call_id_or_step, canonical_rel_path)`.
+      - `PV-1`: `0700` dir, `0600` file, `O_NOFOLLOW`, symlink rejection.
+    """
+    if not isinstance(host, str) or not host.strip():
+        raise AssetError("host must be a non-empty string", "usage")
+    if not isinstance(session_id, str) or not session_id.strip():
+        raise AssetError("session_id must be a non-empty string", "usage")
+    if not isinstance(tool_call_id, str) or not tool_call_id.strip():
+        raise AssetError("tool_call_id must be a non-empty string", "usage")
+    if access_kind not in ACCESS_KINDS:
+        raise AssetError(f"invalid access_kind {access_kind!r} (valid: {', '.join(ACCESS_KINDS)})", "usage")
+
+    reg_file = Path(registry) if registry is not None else registry_path(project_root)
+    records = load_registry(reg_file)
+    try:
+        canon = canonicalize_rel_path(path_or_ref, project_root=project_root, allow_ref=True)
+    except AssetError:
+        return {"recorded": False, "deduplicated": False, "reason": "unregistered"}
+
+    matched = None
+    for rec in records:
+        if rec["asset_id"] == path_or_ref.strip() or rec["path_or_ref"] == canon:
+            matched = rec
+            break
+    if matched is None:
+        return {"recorded": False, "deduplicated": False, "reason": "unregistered"}
+
+    dedup_key = compute_dedup_key(host, session_id, tool_call_id, matched["path_or_ref"])
+    event_at = format_iso(parse_iso(at)) if at else iso_now(now_dt)
+    event = {
+        "asset_id": matched["asset_id"],
+        "dedup_key": dedup_key,
+        "host": host.strip(),
+        "access_kind": access_kind,
+        "at": event_at,
+    }
+
+    with _telemetry_lock(state_root):
+        _ensure_telemetry_enabled_at_unlocked(state_root, now_dt=now_dt)
+        tpath = telemetry_path(state_root)
+        existing = _read_jsonl_nofollow(tpath)
+        for item in existing:
+            if item.get("dedup_key") == dedup_key:
+                return {
+                    "recorded": False,
+                    "deduplicated": True,
+                    "dedup_key": dedup_key,
+                    "event": item,
+                }
+        _append_jsonl_nofollow(
+            tpath,
+            json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n",
+            mode=0o600,
+        )
+
+    return {
+        "recorded": True,
+        "deduplicated": False,
+        "dedup_key": dedup_key,
+        "event": event,
+    }
+
+
+def _group_health_bucket(items: list[dict]) -> dict:
+    by_status: dict[str, int] = {}
+    for item in items:
+        st = item["status"]
+        by_status[st] = by_status.get(st, 0) + 1
+    return {
+        "total": len(items),
+        "by_status": by_status,
+        "items": items,
+    }
+
+
+def health_summary(
+    project_root: Path,
+    state_root: Path,
+    *,
+    registry: Path | None = None,
+    telemetry_enabled_at: str | None = None,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Aggregate AssetHealth split between Stock Health and Incremental Delta (§9.2)."""
+    reg_file = Path(registry) if registry is not None else registry_path(project_root)
+    records = load_registry(reg_file)
+    ref_now = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+    now_str = format_iso(ref_now)
+
+    if telemetry_enabled_at is not None:
+        enabled_at = format_iso(parse_iso(telemetry_enabled_at))
+    else:
+        enabled_at = get_telemetry_enabled_at(state_root) or now_str
+
+    tpath = telemetry_path(state_root)
+    events = _read_jsonl_nofollow(tpath) if tpath.parent.is_dir() or tpath.is_symlink() else []
+
+    counts: dict[str, int] = {}
+    hosts: dict[str, dict[str, int]] = {}
+    last_hit: dict[str, str] = {}
+    seen_keys: set[str] = set()
+
+    for ev in events:
+        dk = ev.get("dedup_key")
+        if isinstance(dk, str) and dk:
+            if dk in seen_keys:
+                continue
+            seen_keys.add(dk)
+        aid = ev.get("asset_id")
+        if not isinstance(aid, str) or not aid:
+            continue
+        counts[aid] = counts.get(aid, 0) + 1
+        host = str(ev.get("host") or "unknown")
+        hmap = hosts.setdefault(aid, {})
+        hmap[host] = hmap.get(host, 0) + 1
+        ev_at = ev.get("at")
+        if isinstance(ev_at, str) and ev_at:
+            prev = last_hit.get(aid)
+            if prev is None or parse_iso(ev_at) > parse_iso(prev):
+                last_hit[aid] = format_iso(parse_iso(ev_at))
+
+    stock_items: list[dict] = []
+    inc_items: list[dict] = []
+    for rec in records:
+        aid = rec["asset_id"]
+        hit_at = last_hit.get(aid)
+        if rec["origin"] == "stock":
+            clock_start = effective_cold_start_at(rec["baseline_at"], enabled_at)
+        else:
+            clock_start = rec["baseline_at"]
+        anchor_dt = parse_iso(clock_start)
+        if hit_at:
+            hit_dt = parse_iso(hit_at)
+            if hit_dt > anchor_dt:
+                anchor_dt = hit_dt
+        unused_days = max(0, (ref_now - anchor_dt).days)
+        entry = {
+            **rec,
+            "read_count": counts.get(aid, 0),
+            "hosts": hosts.get(aid, {}),
+            "last_hit_at": hit_at,
+            "clock_start_at": clock_start,
+            "unused_days": unused_days,
+        }
+        if rec["origin"] == "stock":
+            stock_items.append(entry)
+        else:
+            inc_items.append(entry)
+
+    return {
+        "registry": str(reg_file),
+        "telemetry_path": str(tpath),
+        "telemetry_enabled_at": enabled_at,
+        "as_of": now_str,
+        "stock": _group_health_bucket(stock_items),
+        "incremental": _group_health_bucket(inc_items),
+    }

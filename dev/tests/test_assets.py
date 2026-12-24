@@ -1,0 +1,351 @@
+"""Tests for sidecar asset registry, stock scan, private read telemetry,
+Git anchor drift detection, and AssetHealth state machine (WI-2421abd4 / RFC A9).
+
+Every test runs in isolated temporary directories with fake HOME, LOOME_STATE_ROOT,
+and a temporary git repository.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+DELIVERY_DIR = REPO_ROOT / "core" / "delivery-workflow"
+DELIVERY_CLI = DELIVERY_DIR / "delivery.py"
+
+if str(DELIVERY_DIR) not in sys.path:
+    sys.path.insert(0, str(DELIVERY_DIR))
+
+import assets as assets_mod  # noqa: E402
+
+
+class AssetsTestCase(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._td.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.state_root = self.tmp / "state-root"
+        self.state_root.mkdir()
+        self.project = self.tmp / "project"
+        self.project.mkdir()
+        self.env = {
+            **os.environ,
+            "HOME": str(self.home),
+            "LOOME_STATE_ROOT": str(self.state_root),
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+        self._init_git_repo()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def _git(self, *args: str, date: str | None = None) -> str:
+        env = dict(self.env)
+        if date:
+            env["GIT_AUTHOR_DATE"] = date
+            env["GIT_COMMITTER_DATE"] = date
+        proc = subprocess.run(
+            ["git", "-C", str(self.project), *args],
+            capture_output=True, text=True, env=env, check=True,
+        )
+        return proc.stdout.strip()
+
+    def _init_git_repo(self):
+        self._git("init", "-b", "main")
+        (self.project / "docs").mkdir()
+        (self.project / "src").mkdir()
+        (self.project / ".loome").mkdir()
+        (self.project / "docs" / "guide.md").write_text("# Setup Guide\n\nOriginal body.\n", encoding="utf-8")
+        (self.project / "AGENTS.md").write_text("# Repo Rules\n", encoding="utf-8")
+        (self.project / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+        (self.project / ".loome" / "records.loome.jsonl").write_text(
+            json.dumps({"id": "CHK-001", "kind": "check", "title": "lint check"}) + "\n",
+            encoding="utf-8",
+        )
+        self._git("add", ".")
+        self._git("commit", "-m", "initial commit", date="2025-01-01T00:00:00Z")
+        self.initial_sha = self._git("rev-parse", "HEAD")
+
+    def cli(self, *args: str, expect: int = 0) -> dict:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "assets", *args, "--project-root", str(self.project)],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp,
+        )
+        self.assertEqual(proc.returncode, expect, f"{args}: stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
+        return json.loads(proc.stdout)
+
+    def test_zero_invasion_stock_scan_and_idempotency(self):
+        guide = self.project / "docs" / "guide.md"
+        rules = self.project / "AGENTS.md"
+        before_guide = guide.read_text(encoding="utf-8")
+        before_rules = rules.read_text(encoding="utf-8")
+
+        # Dry-run scan discovers without writing registry
+        dry = self.cli("scan", "--telemetry-enabled-at", "2026-12-20T00:00:00Z")
+        self.assertTrue(dry["ok"])
+        self.assertFalse(dry["data"]["registered"])
+        self.assertEqual(dry["data"]["discovered_count"], 3)
+        self.assertEqual(dry["data"]["added_count"], 0)
+        self.assertFalse(assets_mod.registry_path(self.project).exists())
+
+        # Register stock assets
+        reg = self.cli("scan", "--register-stock", "--telemetry-enabled-at", "2026-12-20T00:00:00Z")
+        self.assertTrue(reg["ok"])
+        self.assertTrue(reg["data"]["registered"])
+        self.assertEqual(reg["data"]["added_count"], 3)
+        self.assertEqual(reg["data"]["skipped_count"], 0)
+        self.assertTrue(assets_mod.registry_path(self.project).is_file())
+
+        # Files are completely untouched (zero-invasion)
+        self.assertEqual(guide.read_text(encoding="utf-8"), before_guide)
+        self.assertEqual(rules.read_text(encoding="utf-8"), before_rules)
+
+        by_path = {item["path_or_ref"]: item for item in reg["data"]["added"]}
+        self.assertEqual(by_path["docs/guide.md"]["origin"], "stock")
+        self.assertEqual(by_path["docs/guide.md"]["baseline_commit"], self.initial_sha)
+        self.assertEqual(by_path["docs/guide.md"]["verified_commit"], self.initial_sha)
+        self.assertEqual(by_path["docs/guide.md"]["status"], "active")
+        # Cold-start watermark uses max(baseline_at, telemetry_enabled_at)
+        self.assertEqual(by_path["docs/guide.md"]["baseline_at"], "2025-01-01T00:00:00Z")
+        self.assertEqual(by_path["docs/guide.md"]["cold_start_watermark"], "2026-12-20T00:00:00Z")
+        self.assertIn("CHK-001", by_path)
+        self.assertEqual(by_path["CHK-001"]["asset_type"], "check")
+
+        # Re-scanning is idempotent
+        again = self.cli("scan", "--register-stock")
+        self.assertEqual(again["data"]["added_count"], 0)
+        self.assertEqual(again["data"]["skipped_count"], 3)
+
+    def test_cold_start_watermark_prevents_false_eviction(self):
+        assets_mod.scan_stock(
+            self.project,
+            state_root=self.state_root,
+            register=True,
+            telemetry_enabled_at="2026-12-20T00:00:00Z",
+        )
+        # Add a newer stock doc committed after telemetry_enabled_at
+        new_doc = self.project / "docs" / "new.md"
+        new_doc.write_text("# New Doc\n", encoding="utf-8")
+        self._git("add", "docs/new.md")
+        self._git("commit", "-m", "add new doc", date="2026-12-22T00:00:00Z")
+        assets_mod.scan_stock(self.project, state_root=self.state_root, register=True)
+
+        summary = assets_mod.health_summary(
+            self.project,
+            self.state_root,
+            now_dt=dt.datetime(2026, 12, 24, 0, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(summary["telemetry_enabled_at"], "2026-12-20T00:00:00Z")
+        by_path = {i["path_or_ref"]: i for i in summary["stock"]["items"]}
+        self.assertEqual(by_path["docs/guide.md"]["clock_start_at"], "2026-12-20T00:00:00Z")
+        self.assertEqual(by_path["docs/guide.md"]["unused_days"], 4)
+        self.assertEqual(by_path["docs/new.md"]["clock_start_at"], "2026-12-22T00:00:00Z")
+        self.assertEqual(by_path["docs/new.md"]["unused_days"], 2)
+
+    def test_private_telemetry_allowlist_dedup_and_symlink_rejection(self):
+        self.cli("scan", "--register-stock", "--telemetry-enabled-at", "2026-12-20T00:00:00Z")
+
+        # Unregistered source file is ignored
+        unreg = self.cli(
+            "record-read",
+            "--host", "codex",
+            "--session", "s1",
+            "--tool-call-id", "c0",
+            "--path", "src/app.py",
+            "--access-kind", "shell",
+        )
+        self.assertFalse(unreg["data"]["recorded"])
+        self.assertEqual(unreg["data"]["reason"], "unregistered")
+
+        # First read recorded with exact dedup_key = sha1(host, session_id, tool_call_id, canonical_rel_path)
+        expected_key = hashlib.sha1(b"codex\x00s1\x00c1\x00docs/guide.md").hexdigest()
+        first = self.cli(
+            "record-read",
+            "--host", "codex",
+            "--session", "s1",
+            "--tool-call-id", "c1",
+            "--path", "./docs/guide.md",
+            "--access-kind", "direct",
+            "--at", "2026-12-21T12:00:00Z",
+        )
+        self.assertTrue(first["data"]["recorded"])
+        self.assertFalse(first["data"]["deduplicated"])
+        self.assertEqual(first["data"]["dedup_key"], expected_key)
+
+        # Duplicate from transcript backfill (same key, different access_kind) is deduplicated
+        dup = self.cli(
+            "record-read",
+            "--host", "codex",
+            "--session", "s1",
+            "--tool-call-id", "c1",
+            "--path", "docs/guide.md",
+            "--access-kind", "shell",
+            "--at", "2026-12-21T12:00:05Z",
+        )
+        self.assertFalse(dup["data"]["recorded"])
+        self.assertTrue(dup["data"]["deduplicated"])
+        self.assertEqual(dup["data"]["dedup_key"], expected_key)
+
+        # Different host is recorded independently
+        second_host = self.cli(
+            "record-read",
+            "--host", "claude-code",
+            "--session", "s2",
+            "--tool-call-id", "c1",
+            "--path", "docs/guide.md",
+            "--access-kind", "direct",
+            "--at", "2026-12-22T09:00:00Z",
+        )
+        self.assertTrue(second_host["data"]["recorded"])
+
+        # PV-1 permissions check: 0700 dir, 0600 file
+        tpath = assets_mod.telemetry_path(self.state_root)
+        self.assertTrue(tpath.is_file())
+        self.assertEqual(stat.S_IMODE(tpath.parent.stat().st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(tpath.stat().st_mode), 0o600)
+
+        # Health summary aggregates counts & hosts across stock bucket
+        health = self.cli("health")["data"]
+        guide_health = next(i for i in health["stock"]["items"] if i["path_or_ref"] == "docs/guide.md")
+        self.assertEqual(guide_health["read_count"], 2)
+        self.assertEqual(guide_health["hosts"], {"codex": 1, "claude-code": 1})
+        self.assertEqual(guide_health["last_hit_at"], "2026-12-22T09:00:00Z")
+
+        # Symlink rejection (PV-1 / O_NOFOLLOW)
+        evil_target = self.tmp / "evil.jsonl"
+        evil_target.write_text("", encoding="utf-8")
+        tpath.unlink()
+        tpath.symlink_to(evil_target)
+        res = self.cli(
+            "record-read",
+            "--host", "codex",
+            "--session", "s3",
+            "--tool-call-id", "c9",
+            "--path", "docs/guide.md",
+            expect=1,
+        )
+        self.assertEqual(res["error"]["code"], "security")
+
+    def test_git_anchor_drift_and_refresh(self):
+        reg = self.cli(
+            "register",
+            "--path", "docs/guide.md",
+            "--type", "doc",
+            "--origin", "incremental",
+            "--status", "active",
+            "--anchor", "src/app.py",
+        )
+        self.assertTrue(reg["data"]["created"])
+        aid = reg["data"]["record"]["asset_id"]
+        self.assertEqual(reg["data"]["record"]["verified_commit"], self.initial_sha)
+
+        # No drift before changing anchored file
+        clean = self.cli("drift")["data"]
+        self.assertEqual(clean["checked_count"], 1)
+        self.assertEqual(clean["drifted_count"], 0)
+        self.assertFalse(clean["results"][0]["drifted"])
+
+        # Modify anchored file and commit
+        (self.project / "src" / "app.py").write_text("VALUE = 2\nEXTRA = True\n", encoding="utf-8")
+        self._git("add", "src/app.py")
+        self._git("commit", "-m", "update app", date="2026-12-23T00:00:00Z")
+        new_sha = self._git("rev-parse", "HEAD")
+
+        # Drift detected, dry-run leaves status active
+        dry = self.cli("drift")["data"]
+        self.assertEqual(dry["drifted_count"], 1)
+        self.assertTrue(dry["results"][0]["drifted"])
+        self.assertEqual(dry["results"][0]["changed_files"], ["src/app.py"])
+        self.assertIn("src/app.py", dry["results"][0]["stat"])
+        self.assertEqual(dry["results"][0]["status"], "active")
+
+        # --mark-suspect transitions active -> suspect
+        marked = self.cli("drift", "--mark-suspect")["data"]
+        self.assertEqual(marked["marked_suspect_count"], 1)
+        self.assertEqual(marked["results"][0]["status"], "suspect")
+
+        # Refreshing verified_commit to HEAD transitions suspect -> active and clears drift
+        self.cli("transition", aid, "--to", "active", "--refresh-verified", "--reason", "updated guide")
+        after = self.cli("drift")["data"]
+        self.assertEqual(after["drifted_count"], 0)
+        self.assertEqual(after["results"][0]["verified_commit"], new_sha)
+
+    def test_asset_health_state_machine_and_confirm_gate(self):
+        reg = self.cli(
+            "register",
+            "--path", "AGENTS.md",
+            "--type", "rule",
+            "--origin", "incremental",
+            "--origin-signal-fingerprint", "sig-abc123",
+        )
+        aid = reg["data"]["record"]["asset_id"]
+        self.assertEqual(reg["data"]["record"]["status"], "draft")
+
+        # Invalid jump draft -> retired refused
+        self.cli("transition", aid, "--to", "retired", "--confirm", expect=3)
+
+        # draft -> active
+        self.cli("transition", aid, "--to", "active")
+
+        # Invalid jump active -> retired refused
+        self.cli("transition", aid, "--to", "retired", "--confirm", expect=3)
+
+        # active -> probation -> active
+        self.cli("transition", aid, "--to", "probation", "--reason", "high override rate")
+        self.cli("transition", aid, "--to", "active", "--reason", "rewritten rule")
+
+        # active -> shadow_demoted
+        self.cli("transition", aid, "--to", "shadow_demoted", "--reason", "unused 30d")
+
+        # shadow_demoted -> retired requires --confirm
+        no_confirm = self.cli("transition", aid, "--to", "retired", expect=2)
+        self.assertEqual(no_confirm["error"]["code"], "usage")
+
+        # shadow_demoted -> retired with --confirm succeeds
+        retired = self.cli("transition", aid, "--to", "retired", "--confirm", "--reason", "no rebound")
+        self.assertEqual(retired["data"]["record"]["status"], "retired")
+
+        # retired is terminal
+        self.cli("transition", aid, "--to", "active", expect=3)
+
+    def test_backfilled_record_read_does_not_rewind_telemetry_enabled_at(self):
+        assets_mod.register_asset(
+            self.project,
+            path_or_ref="docs/guide.md",
+            asset_type="doc",
+            origin="stock",
+            baseline_at="2025-01-01T00:00:00Z",
+        )
+        now = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
+        res = assets_mod.record_read(
+            self.state_root,
+            self.project,
+            host="codex",
+            session_id="s-backfill",
+            tool_call_id="c-1",
+            path_or_ref="docs/guide.md",
+            at="2020-01-01T00:00:00Z",
+            now_dt=now,
+        )
+        self.assertTrue(res["recorded"])
+        self.assertEqual(
+            assets_mod.get_telemetry_enabled_at(self.state_root),
+            "2026-12-24T12:00:00Z",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

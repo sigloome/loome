@@ -56,6 +56,7 @@ import ready_reconcile as ready_reconcile_mod  # noqa: E402
 import run_outcome  # noqa: E402
 import self_apply as self_apply_mod  # noqa: E402
 import acceptance  # noqa: E402
+import assets as assets_mod  # noqa: E402
 import signals as signals_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import telemetry as telemetry_mod  # noqa: E402
@@ -983,6 +984,67 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = osub.add_parser("prune", help="delete staged observations older than N days (default 90)")
     s.add_argument("--days", type=int, default=observations_mod.RETENTION_DAYS)
+
+    ap = sub.add_parser("assets", help="sidecar asset registry, stock scan, private read telemetry, and git anchor drift")
+    asub = ap.add_subparsers(dest="acmd", required=True)
+
+    def _add_asset_root_args(sp):
+        sp.add_argument("--project-root", help="project repository root (default: git toplevel or cwd)")
+        sp.add_argument("--registry", help="override registry path (default: <project>/.loome/asset-registry.jsonl)")
+
+    s = asub.add_parser("scan", help="zero-invasion scan of existing docs, rules, and checks")
+    _add_asset_root_args(s)
+    s.add_argument("--register-stock", action="store_true",
+                   help="register newly discovered assets as origin=stock in the sidecar registry")
+    s.add_argument("--doc-dir", action="append", help="doc directory to scan relative to project root (repeatable)")
+    s.add_argument("--rule-file", action="append", help="rule file to scan relative to project root (repeatable)")
+    s.add_argument("--no-checks", action="store_true", help="skip reading kind=check entries from records.loome.jsonl")
+    s.add_argument("--telemetry-enabled-at", help="optional ISO-8601 UTC telemetry enablement watermark")
+
+    s = asub.add_parser("register", help="register a single asset (default origin=incremental)")
+    _add_asset_root_args(s)
+    s.add_argument("--path", dest="path_or_ref", required=True, help="canonical relative path or check ref")
+    s.add_argument("--type", dest="asset_type", required=True, choices=assets_mod.ASSET_TYPES)
+    s.add_argument("--origin", choices=assets_mod.ORIGINS, default="incremental")
+    s.add_argument("--status", choices=assets_mod.STATUSES)
+    s.add_argument("--anchor", action="append", help="code/doc anchor path relative to project root (repeatable)")
+    s.add_argument("--origin-signal-fingerprint", default="", help="motivating signal fingerprint for rules")
+    s.add_argument("--baseline-commit", help="optional baseline git commit SHA")
+    s.add_argument("--verified-commit", help="optional verified git commit SHA")
+
+    s = asub.add_parser("list", help="list registered assets")
+    _add_asset_root_args(s)
+    s.add_argument("--type", action="append", choices=assets_mod.ASSET_TYPES)
+    s.add_argument("--origin", action="append", choices=assets_mod.ORIGINS)
+    s.add_argument("--status", action="append", choices=assets_mod.STATUSES)
+
+    s = asub.add_parser("transition", help="transition an asset through the AssetHealth state machine")
+    _add_asset_root_args(s)
+    s.add_argument("id", help="asset_id or path_or_ref")
+    s.add_argument("--to", dest="target_status", required=True, choices=assets_mod.STATUSES)
+    s.add_argument("--confirm", action="store_true", help="required when transitioning to retired")
+    s.add_argument("--reason", default="", help="optional transition reason")
+    s.add_argument("--verified-commit", help="optional verified git commit SHA to record")
+    s.add_argument("--refresh-verified", action="store_true", help="refresh verified_commit to HEAD")
+
+    s = asub.add_parser("drift", help="host-independent git anchor drift check")
+    _add_asset_root_args(s)
+    s.add_argument("--asset", action="append", help="filter by asset_id or path_or_ref (repeatable)")
+    s.add_argument("--head", default="HEAD", help="target git ref to diff against (default: HEAD)")
+    s.add_argument("--mark-suspect", action="store_true", help="transition drifted active assets to suspect")
+
+    s = asub.add_parser("record-read", help="append a deduplicated managed-asset read event to private telemetry")
+    _add_asset_root_args(s)
+    s.add_argument("--host", required=True, help="source host identifier")
+    s.add_argument("--session", dest="session_id", required=True, help="session identifier")
+    s.add_argument("--tool-call-id", required=True, help="tool call ID or step index")
+    s.add_argument("--path", dest="path_or_ref", required=True, help="managed path or asset_id")
+    s.add_argument("--access-kind", choices=assets_mod.ACCESS_KINDS, default="direct")
+    s.add_argument("--at", help="optional ISO-8601 UTC timestamp")
+
+    s = asub.add_parser("health", help="show AssetHealth summary split between Stock Health and Incremental Delta")
+    _add_asset_root_args(s)
+    s.add_argument("--telemetry-enabled-at", help="optional ISO-8601 UTC override for cold-start watermark")
 
     cp = sub.add_parser("checks", help="derived checks: add, transition, sync, select, record, verify")
     csub = cp.add_subparsers(dest="ccmd", required=True)
@@ -2231,6 +2293,87 @@ def run(a):
                 promoted_to=a.promoted_to,
             ), warnings
         return observations_mod.prune_observations(sr, retention_days=a.days), warnings
+    if a.cmd == "assets":
+        proj_root = (
+            Path(a.project_root).expanduser().resolve()
+            if a.project_root
+            else (cfg.git_toplevel(Path.cwd()) or Path.cwd().resolve())
+        )
+        reg_override = Path(a.registry).expanduser() if a.registry else None
+        if a.acmd == "scan":
+            return assets_mod.scan_stock(
+                proj_root,
+                registry=reg_override,
+                state_root=cfg.state_root(),
+                doc_dirs=a.doc_dir,
+                rule_files=a.rule_file,
+                include_checks=not a.no_checks,
+                register=a.register_stock,
+                telemetry_enabled_at=a.telemetry_enabled_at,
+            ), warnings
+        if a.acmd == "register":
+            return assets_mod.register_asset(
+                proj_root,
+                path_or_ref=a.path_or_ref,
+                asset_type=a.asset_type,
+                origin=a.origin,
+                status=a.status,
+                anchors=a.anchor,
+                origin_signal_fingerprint=a.origin_signal_fingerprint,
+                baseline_commit=a.baseline_commit,
+                verified_commit=a.verified_commit,
+                registry=reg_override,
+            ), warnings
+        if a.acmd == "list":
+            return assets_mod.list_assets(
+                proj_root,
+                registry=reg_override,
+                asset_types=a.type,
+                origins=a.origin,
+                statuses=a.status,
+            ), warnings
+        if a.acmd == "transition":
+            return assets_mod.transition_asset(
+                proj_root,
+                a.id,
+                a.target_status,
+                registry=reg_override,
+                confirm=a.confirm,
+                reason=a.reason,
+                verified_commit=a.verified_commit,
+                refresh_verified=a.refresh_verified,
+            ), warnings
+        if a.acmd == "drift":
+            return assets_mod.check_drift(
+                proj_root,
+                registry=reg_override,
+                asset_ids=a.asset,
+                head_ref=a.head,
+                mark_suspect=a.mark_suspect,
+            ), warnings
+        sr = cfg.state_root()
+        if sr is None:
+            raise assets_mod.AssetError(
+                "no state root found (set LOOME_STATE_ROOT or install loome)", "usage"
+            )
+        if a.acmd == "record-read":
+            return assets_mod.record_read(
+                sr,
+                proj_root,
+                host=a.host,
+                session_id=a.session_id,
+                tool_call_id=a.tool_call_id,
+                path_or_ref=a.path_or_ref,
+                access_kind=a.access_kind,
+                registry=reg_override,
+                at=a.at,
+            ), warnings
+        return assets_mod.health_summary(
+            proj_root,
+            sr,
+            registry=reg_override,
+            telemetry_enabled_at=a.telemetry_enabled_at,
+        ), warnings
     conf = cfg.load(a.config)
     if a.cmd == "ports":
         return ports_command(conf, a), warnings
@@ -4246,7 +4389,7 @@ def main(argv=None) -> int:
     except (work_items.WorkItemError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,
             decision_promote.DecisionPromoteError, signals_mod.SignalError, feedback_mod.FeedbackError,
             inputs_mod.InputLedgerError, callbacks_mod.CallbackError, handoff_routing.RoutingError,
-            observations_mod.ObservationError) as exc:
+            observations_mod.ObservationError, assets_mod.AssetError) as exc:
         code = getattr(exc, "code", "invalid")
         extra = getattr(exc, "extra", {})
         emit({"schema": 1, "ok": False, "error": {"code": code, "message": str(exc), **extra}})
