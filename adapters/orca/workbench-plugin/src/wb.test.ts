@@ -839,9 +839,14 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   const win: Record<string, unknown> = {
     WBData: { changed() { changedCount++ } },
   }
+  const vmSetTimeout = (fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const t = setTimeout(fn, ms, ...args)
+    if (typeof (t as { unref?: () => void }).unref === 'function') (t as { unref: () => void }).unref()
+    return t
+  }
   const ctx: Record<string, unknown> = {
     window: win, document: doc, fetch: fetchMock, AbortController,
-    setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+    setTimeout: vmSetTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
   }
   vm.runInNewContext(actionsJs, ctx)
   const WBActions = win.WBActions as {
@@ -934,7 +939,7 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
       calls.push({ url, body: JSON.parse(opts.body || '{}'), headers: {} })
       return new Promise(r => { resolveSlow = r })
     },
-    AbortController, setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+    AbortController, setTimeout: vmSetTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
   }
   vm.runInNewContext(actionsJs, slowCtx)
   const SlowWBA = (slowCtx.window as { WBActions: typeof WBActions }).WBActions
@@ -1015,6 +1020,34 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   const q3Re = WBActions.workItemQuickActions({ alias: 'IN-12', type: 'feature', status: 'intake' })
   assert.ok(q3Re.wrap.all.some(e => e.className.includes('err') && e.textContent.includes('conflict')))
   assert.equal(q3Re.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, false)
+
+  // 6b. Snapshot priority update flows through to priSel and accept payload when not overridden; explicit user selection is preserved until submit
+  const priItem = { alias: 'IN-18', type: 'feature', priority: 'P2', status: 'intake' }
+  const qPri1 = WBActions.workItemQuickActions(priItem, { showPriority: true })
+  assert.equal(qPri1.wrap.querySelector('select')!.value, 'P2')
+  // Snapshot updates priority from P2 -> P1 before user touches priSel
+  const qPri2 = WBActions.workItemQuickActions({ ...priItem, priority: 'P1' }, { showPriority: true })
+  assert.equal(qPri2.wrap.querySelector('select')!.value, 'P1', 'snapshot priority update must flow through when not overridden')
+  qPri2.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(calls[calls.length - 1].body, {
+    action: 'work_item_decide', work_item: 'IN-18', decision: 'accept', priority: 'P1',
+  })
+  // Explicit user selection overrides snapshot updates until submit, and resets after submit
+  const qPri3 = WBActions.workItemQuickActions({ ...priItem, priority: 'P1' }, { showPriority: true })
+  const priSel3 = qPri3.wrap.querySelector('select')!
+  priSel3.value = 'P0'
+  for (const fn of priSel3.listeners.change || []) fn({})
+  const qPri4 = WBActions.workItemQuickActions({ ...priItem, priority: 'P3' }, { showPriority: true })
+  assert.equal(qPri4.wrap.querySelector('select')!.value, 'P0', 'explicit user selection must be preserved across snapshot updates')
+  qPri4.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(calls[calls.length - 1].body, {
+    action: 'work_item_decide', work_item: 'IN-18', decision: 'accept', priority: 'P0',
+  })
+  // After submit, s.priority is reset so subsequent snapshot priority applies
+  const qPri5 = WBActions.workItemQuickActions({ ...priItem, priority: 'P3' }, { showPriority: true })
+  assert.equal(qPri5.wrap.querySelector('select')!.value, 'P3', 'priority override must reset after successful submit')
 
   // 7. overview.html modeHref deletes mode when empty; work-items.html calls save() & wraps replaceState; nav.js strips mode
   const modeFnStart = ovHtml.indexOf('const modeHref = (mode) =>')

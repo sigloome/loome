@@ -242,11 +242,11 @@
   /* ---------------- shared work-item quick triage (overview.html & work-items.html) ---------------- */
   const stop = e => e.stopPropagation();
   const WI_TRIAGE = new Map();
-  function wiTriageState(ref, defaultPri) {
+  function wiTriageState(ref) {
     let s = WI_TRIAGE.get(ref);
     if (!s) WI_TRIAGE.set(ref, s = {
       open: null, field: null, placeholder: '', draft: '', busy: false, msg: null,
-      priority: defaultPri || 'P2', listeners: new Set(),
+      priority: null, listeners: new Set(),
     });
     return s;
   }
@@ -288,7 +288,7 @@
     const compact = !!opts.compact;
     const rawPri = wi.priority || wi.pri;
     const priDefault = (rawPri && /^P[0-3]$/.test(rawPri)) ? rawPri : 'P2';
-    const s = wiTriageState(ref, priDefault);
+    const s = wiTriageState(ref);
     const wrap = opts.container || node('div', null, pfx + 'acts' + (compact ? ' compact' : ''));
     const formHost = opts.formHost || node('div');
     if (!opts.formHost) formHost.style.width = '100%';
@@ -312,7 +312,7 @@
       const res = await decideWorkItem(wi, decision, extra);
       s.busy = false;
       if (res.ok) {
-        s.open = null; s.field = null; s.draft = '';
+        s.open = null; s.field = null; s.draft = ''; s.priority = null;
         const lbl = DECIDE_LABELS[decision] || '已处理';
         const msg = { text: lbl, err: false };
         s.msg = msg;
@@ -397,7 +397,7 @@
         inp.addEventListener('input', () => { s.draft = inp.value; });
         const submit = () => {
           if (s.busy || !activeOpen) return;
-          const val = (inp.value || '').trim();
+          const val = (inp.value || s.draft || '').trim();
           if (!val) {
             const what = activeField === 'waiting_on' ? '等待对象' : (activeField === 'repro' ? '复现证据' : '原因');
             s.msg = { text: '请填写' + what, err: true };

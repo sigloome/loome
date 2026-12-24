@@ -1278,7 +1278,7 @@ function poll(snapshot) {
     WBQuestions.update(DATA);
     if (ui.mode === 'decide' && !DECIDE) setMode('decide');
     const active = document.activeElement;
-    const editingInline = active && active.classList && active.classList.contains('wi-qinput');
+    const editingInline = active && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel'));
     renderTop(); renderBar(); if (!editingInline) renderList();
     if (!QHOST.contains(active) && !editingInline) renderDetail(false);
   } catch (e) {

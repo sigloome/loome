@@ -1519,18 +1519,20 @@
           el('span', 'item-day', item.upd_day || '')
         );
         if (itemSt === 'triage' && !item.future_why && window.WBActions && typeof window.WBActions.workItemQuickActions === 'function') {
-          formHost = el('div', '');
+          const fh = el('div', '');
           const qacts = el('span', 'ov-qacts');
-          window.WBActions.workItemQuickActions(item, {
+          if (window.WBActions.workItemQuickActions(item, {
             compact: true,
             clsPrefix: 'ov-q',
             primaryClass: 'ok',
             dangerClass: 'bad',
             container: qacts,
-            formHost,
+            formHost: fh,
             decideHref: modeHref('decide'),
-          });
-          row.append(qacts);
+          })) {
+            row.append(qacts);
+            formHost = fh;
+          }
         }
         prev.append(row);
         if (formHost) prev.append(formHost);
