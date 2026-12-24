@@ -40,7 +40,7 @@ def cli_path() -> Path:
 class Data:
     def __init__(self, db: str | None = None, home: Path | None = None, *, no_sync: bool = False):
         self.db = db
-        self.no_sync = no_sync
+        self.no_sync = bool(no_sync) or (home is not None)
         self.cli = cli_path() if home is None else LOOME_ROOT / "core" / "store" / "loome_data.py"
         self.where = (
             {}
@@ -52,9 +52,12 @@ class Data:
         cmd = [sys.executable, "-B", str(self.cli)]
         if self.db:
             cmd += ["--db", self.db]
-        if self.no_sync:
-            cmd += ["--no-sync"]
-        cmd += list(args)
+        if self.no_sync and args and args[0] in ("get", "q", "history", "projects"):
+            cmd += [args[0], "--no-sync", *args[1:]]
+        else:
+            if self.no_sync:
+                cmd += ["--no-sync"]
+            cmd += list(args)
         proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, **self.where)
         try:
             env = json.loads(proc.stdout.strip().splitlines()[-1]) if proc.stdout.strip() else None

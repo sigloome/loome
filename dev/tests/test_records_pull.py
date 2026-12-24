@@ -25,6 +25,7 @@ if str(REPO / "core" / "delivery-workflow") not in sys.path:
     sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 
 import data as data_mod  # noqa: E402
+import delivery as delivery_mod  # noqa: E402
 import work_item_sync  # noqa: E402
 import workbench_server  # noqa: E402
 
@@ -113,12 +114,32 @@ class RecordsPullTestCase(SyncTestCase):
         )
         self.assertNotIn(note2["id"], {r["id"] for r in res_off["data"]})
 
-        # --no-sync disables auto-pull even with TTL=0.
+        # --no-sync disables auto-pull even with TTL=0 (both top-level and leaf-subcommand).
         res_flag = self.data_cli(
             target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
             "--no-sync", "q", "--kind", "note",
         )
         self.assertNotIn(note2["id"], {r["id"] for r in res_flag["data"]})
+        res_leaf_q = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
+            "q", "--no-sync", "--kind", "note",
+        )
+        self.assertNotIn(note2["id"], {r["id"] for r in res_leaf_q["data"]})
+        res_leaf_get = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
+            "get", "--no-sync", note1["id"],
+        )
+        self.assertEqual(res_leaf_get["data"]["id"], note1["id"])
+        res_leaf_hist = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
+            "history", "--no-sync", note1["id"],
+        )
+        self.assertTrue(res_leaf_hist["ok"])
+        res_leaf_proj = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
+            "projects", "--no-sync",
+        )
+        self.assertTrue(res_leaf_proj["ok"])
 
         # LOOME_SYNC_ACTIVE=1 prevents recursive pull inside `loome sync`.
         res_active = self.data_cli(
@@ -240,10 +261,10 @@ class RecordsPullTestCase(SyncTestCase):
         home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-wb")
         self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
 
-        # Machine A adds a shared work_item and syncs to project_remote / env_remote.
+        # Machine A adds a private work_item (pushed to env_remote by `records_sync`) and syncs.
         wi = self.data_cli(
             self.target, self.env, "add", "work_item",
-            "--project", "loome", "--type", "feature", "--visibility", "shared",
+            "--project", "loome", "--type", "feature", "--visibility", "private",
             "--status", "ready", "--title", "Remote dashboard item",
         )["data"]["record"]
         self.ok(self.loome("sync", "--records-only", env=self.env))
@@ -257,14 +278,100 @@ class RecordsPullTestCase(SyncTestCase):
         try:
             self.assertTrue(srv.db.no_sync)
             mod = work_item_sync.load_records_pull()
-            with mock.patch.object(mod, "pull_if_stale_async", return_value=True) as async_mock:
+            with mock.patch.dict("os.environ", env_b, clear=True), \
+                    mock.patch.object(mod, "pull_if_stale_async", return_value=True) as async_mock:
                 snap = srv.build_dashboard()
             async_mock.assert_called_once_with(str(db_path))
-            # Because `srv.db.no_sync` is True, `dashboard.build()` did NOT synchronously pull `wi`.
-            wi_ids = {item.get("id") for item in snap.get("work_items", [])}
-            self.assertNotIn(wi["id"], wi_ids)
+            # Because `srv.db.no_sync` is True, `build_dashboard()` did NOT synchronously pull `wi`.
+            issue_ids = {item.get("id") for item in snap.get("issues", [])}
+            self.assertNotIn(wi["id"], issue_ids)
+            local_items = self.data_cli(
+                target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "work_item",
+            )["data"]
+            self.assertNotIn(wi["id"], {r["id"] for r in local_items})
+
+            # By contrast, a `no_sync=False` read with `env_b` active DOES pull `wi`.
+            with mock.patch.dict("os.environ", env_b, clear=True):
+                pulled_items = data_mod.Data(str(db_path), no_sync=False).q(kind="work_item")
+            self.assertIn(wi["id"], {r["id"] for r in pulled_items})
         finally:
             srv.server_close()
+
+    def test_autopilot_hooks_respects_intake_auto_false(self):
+        """[WI-b94f3c51] `autopilot_hooks()` uses `no_sync=True` on Data clients so `intake_auto: false` is honored."""
+        home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-aphooks")
+        self.set_sync_cfg(home_b, {"auto": True, "intake_auto": False, "push": True, "pull_ttl_seconds": 0})
+        wi = self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "add",
+            "--source", "manual", "--ref", "ap-hook-1", "--title", "Remote hook item",
+        )["data"]
+        self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "decide", wi["alias"],
+            "--decision", "accept", "--priority", "P1", "--by", "alice",
+        )
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        db_path = home_b / ".loome" / "local" / "data" / "loome.db"
+        cfg_path = target_b / ".loome" / "config" / "project.json"
+        args = delivery_mod.build_parser().parse_args([
+            "--config", str(cfg_path), "--db", str(db_path), "status",
+        ])
+        with mock.patch.dict("os.environ", env_b, clear=True):
+            hooks = delivery_mod.autopilot_hooks(args)
+            self.assertTrue(hooks["ready_reconcile_db"].no_sync)
+            ready_items = hooks["intake_ready"]()
+        self.assertNotIn(wi["id"], {r["id"] for r in ready_items})
+        local_items = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "work_item",
+        )["data"]
+        self.assertNotIn(wi["id"], {r["id"] for r in local_items})
+
+    def test_pull_if_stale_async_ttl_before_upstream_and_failure_cooldown(self):
+        """[WI-b94f3c51] `pull_if_stale_async()` checks TTL before `sync.upstream()` and cools down after failure."""
+        mod = work_item_sync.load_records_pull()
+        upstream_calls: list[Path] = []
+        sync_calls: list[bool] = []
+
+        class FreshSync:
+            @staticmethod
+            def upstream(repo):
+                upstream_calls.append(repo)
+                return "origin/main"
+
+            @staticmethod
+            def read_records_sync_state(_user):
+                return {"last_pull_at": time.time()}
+
+            @staticmethod
+            def records_sync(_user, pull_only=True):
+                sync_calls.append(pull_only)
+                return {"pulled": False, "problems": ["offline"], "needs": []}
+
+        fake_ctx = (object(), "local", {"pull_ttl_seconds": 300}, [Path("/tmp/fake")], FreshSync())
+        with mock.patch.object(mod, "_async_last_error_at", None), \
+                mock.patch.object(mod, "resolve_context", return_value=(fake_ctx, [])):
+            self.assertFalse(mod.pull_if_stale_async())
+            self.assertEqual(upstream_calls, [])
+
+        class FailingSync(FreshSync):
+            @staticmethod
+            def read_records_sync_state(_user):
+                return {}
+
+        failing_ctx = (object(), "local", {"pull_ttl_seconds": 0}, [Path("/tmp/fake")], FailingSync())
+        with mock.patch.object(mod, "_async_last_error_at", None), \
+                mock.patch.object(mod, "resolve_context", return_value=(failing_ctx, [])):
+            self.assertTrue(mod.pull_if_stale_async())
+            for _ in range(50):
+                with mod._async_lock:
+                    if not mod._async_in_flight:
+                        break
+                time.sleep(0.02)
+            self.assertEqual(len(sync_calls), 1)
+            # Second call immediately after failure is suppressed by cooldown without touching upstream/sync.
+            self.assertFalse(mod.pull_if_stale_async())
+            self.assertEqual(len(sync_calls), 1)
+            self.assertEqual(len(upstream_calls), 1)
 
     def test_data_home_disables_records_auto_pull(self):
         """[WI-b94f3c51] `Data(home=...)` sets `LOOME_RECORDS_SYNC=0` so owner evidence reads stay isolated."""

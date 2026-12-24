@@ -1949,7 +1949,7 @@ def run(a):
     conf = cfg.load(a.config)
     if a.cmd == "ports":
         return ports_command(conf, a), warnings
-    db = data_mod.Data(a.db, no_sync=(a.cmd in ("intake", "work-item") or getattr(a, "no_sync", False)))
+    db = data_mod.Data(a.db, no_sync=(a.cmd == "work-item" or getattr(a, "no_sync", False)))
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(work_items.sources())}, warnings
@@ -2870,7 +2870,7 @@ def autopilot_hooks(a) -> dict:
         if not parts:
             conf = cfg.load(a.config)
             rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
-            parts.update(conf=conf, q=work_items.WorkItems(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery))
+            parts.update(conf=conf, q=work_items.WorkItems(data_mod.Data(a.db, no_sync=True), conf.project, rules, delivery_cfg=conf.delivery))
         return parts
 
     def _requirement_branches_map() -> dict[str, list[str]]:
@@ -3091,14 +3091,14 @@ def autopilot_hooks(a) -> dict:
 
     def accept(item_id: str, repo: str, branch: str, base: str) -> dict | None:
         p = project()
-        return acceptance.for_tick(p["conf"], data_mod.Data(a.db), item_id, repo, branch, base)
+        return acceptance.for_tick(p["conf"], data_mod.Data(a.db, no_sync=True), item_id, repo, branch, base)
 
     def on_completed(item_id: str, event_name: str, ctx: dict) -> dict | None:
         sr_cb = cfg.state_root()
         if sr_cb is None or event_name not in callbacks_mod.EVENTS:
             return None
         p = project()
-        db_cb = data_mod.Data(a.db)
+        db_cb = data_mod.Data(a.db, no_sync=True)
         item, _ = p["q"].load(item_id)
         parent_rec = None
         parent_id = item.get("parent")
@@ -3194,7 +3194,7 @@ def autopilot_hooks(a) -> dict:
             "intake_prep_pending": prep_pending, "intake_prep_record": record_prep,
             "intake_auto_dedup": auto_dedup, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
-            "ready_reconcile_db": data_mod.Data(a.db), "intake_collect": collect_intake,
+            "ready_reconcile_db": data_mod.Data(a.db, no_sync=True), "intake_collect": collect_intake,
             "intake_archive_stale": archive_stale_items, "intake_split": split_work_item}
 
 

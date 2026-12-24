@@ -256,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("get", help="one record with its links, or several records")
     g.add_argument("refs", nargs="+", metavar="ref",
                    help="several give a list; no loop needed")
+    g.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                   help="skip automatic records pull before read")
     output_args(g)
 
     q = sub.add_parser("q", help="query records")
@@ -283,10 +285,14 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--include-superseded", action="store_true")
     q.add_argument("--limit", type=non_negative, default=0, help="at most N records (0: all)")
     q.add_argument("--offset", type=non_negative, default=0, help="skip the first N records")
+    q.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                   help="skip automatic records pull before read")
     output_args(q)
 
     h = sub.add_parser("history", help="all versions of a record")
     h.add_argument("ref")
+    h.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                   help="skip automatic records pull before read")
 
     for name, help_ in (("link", "add a link"), ("unlink", "remove a link")):
         lp = sub.add_parser(name, help=help_)
@@ -318,7 +324,9 @@ def build_parser() -> argparse.ArgumentParser:
     sm.add_argument("--remove", action="store_true", help="remove the registration")
 
     sub.add_parser("conflicts", help="list unresolved merge conflicts")
-    sub.add_parser("projects", help="list the project slugs the project part names")
+    pr = sub.add_parser("projects", help="list the project slugs the project part names")
+    pr.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                    help="skip automatic records pull before read")
 
     r = sub.add_parser("resolve", help="settle a merge conflict")
     r.add_argument("ref")

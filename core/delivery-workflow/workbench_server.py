@@ -26,7 +26,6 @@ import telemetry
 import work_item_sync
 
 HERE = Path(__file__).resolve().parent
-LOOME_ROOT = HERE.parents[1]
 DELIVERY_PY = HERE / "delivery.py"
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")
 DEFAULT_HOST = "127.0.0.1"

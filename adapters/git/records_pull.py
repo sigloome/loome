@@ -25,6 +25,8 @@ _TRUE_VALUES = ("1", "true", "on", "yes")
 _async_lock = threading.Lock()
 _async_in_flight = False
 _async_last_error: str | None = None
+_async_last_error_at: float | None = None
+_ASYNC_FAILURE_COOLDOWN_SEC = 30.0
 
 
 def _load_install(loome_root: Path | None = None):
@@ -170,9 +172,11 @@ def pull_if_stale_async(
     Returns True when a refresh thread was launched, False when skipped (already running,
     disabled, no upstream repo, or still within TTL).
     """
-    global _async_in_flight
+    global _async_in_flight, _async_last_error_at
     with _async_lock:
         if _async_in_flight:
+            return False
+        if _async_last_error_at is not None and (time.monotonic() - _async_last_error_at) < _ASYNC_FAILURE_COOLDOWN_SEC:
             return False
         ctx, _ctx_warn = resolve_context(
             db_arg,
@@ -186,26 +190,28 @@ def pull_if_stale_async(
         user, env_name, cfg, repos, sync = ctx
         if skip_bot and env_name == "bot":
             return False
-        if not any(sync.upstream(r) for r in repos):
-            return False
         ttl = effective_ttl(cfg, env_vars=ttl_vars)
         if ttl > 0:
             state = sync.read_records_sync_state(user)
             last_pull = state.get("last_pull_at")
             if isinstance(last_pull, (int, float)) and (time.time() - float(last_pull)) < ttl:
                 return False
+        if not any(sync.upstream(r) for r in repos):
+            return False
         _async_in_flight = True
 
     def _run() -> None:
-        global _async_in_flight, _async_last_error
+        global _async_in_flight, _async_last_error, _async_last_error_at
         try:
             res = sync.records_sync(user, pull_only=True)
             err_parts = list(res.get("problems") or []) + list(res.get("needs") or [])
             with _async_lock:
                 _async_last_error = "; ".join(err_parts) if err_parts else None
+                _async_last_error_at = time.monotonic() if err_parts else None
         except Exception as exc:  # noqa: BLE001 - background refresh must never crash the server
             with _async_lock:
                 _async_last_error = f"{type(exc).__name__}: {exc}"
+                _async_last_error_at = time.monotonic()
         finally:
             with _async_lock:
                 _async_in_flight = False

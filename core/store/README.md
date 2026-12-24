@@ -42,10 +42,12 @@ Python standard library only.
 ## CLI
 
 ```bash
-python3 <install>/core/store/loome_data.py [--db PATH] <command> …
+python3 <install>/core/store/loome_data.py [--db PATH] [--no-sync] <command> …
 ```
 
 The database is `<state root>/data/loome.db`, using the state root of the install in use. `--db` or `LOOME_DATA_DB` overrides it. `--db` may also name a JSONL export, for example one git left conflicted. It is loaded in memory, and written back after a write command.
+
+Read commands (`get`, `q`, `history`, `projects`) automatically pull remote records when `sync.auto` is enabled and the `sync.pull_ttl_seconds` TTL has elapsed (via `adapters/git/records_pull.py`), degrading with a warning if offline. Pass `--no-sync` (top-level or on `get`/`q`/`history`/`projects`) or set `LOOME_RECORDS_SYNC=0` to skip the pull; `LOOME_RECORDS_PULL_TTL` overrides the TTL in seconds.
 
 | command | what it does |
 | --- | --- |
