@@ -7319,9 +7319,16 @@ def _sysmon_phase(
     out: dict,
     reader: Any = None,
     sysmon_plugin: Any = None,
+    cfg: dict | None = None,
 ) -> None:
-    """Once per tick: sample host resources via the installed sysmon plugin and emit sustained anomalies."""
+    """Periodically sample host resources via the installed sysmon plugin and emit sustained anomalies."""
     import telemetry as telemetry_mod
+    # Unit tests inject a fake `reader` to avoid real host OS probes; skip implicit host sysmon then.
+    if sysmon_plugin is None and reader is not None and not os.environ.get(telemetry_mod.SYSMON_ENV):
+        return
+    enabled, interval_s = _periodic_cfg(cfg or {}, "sysmon", 30)
+    if not enabled or not _periodic_due(sr, "sysmon", interval_s, now):
+        return
     mod = sysmon_plugin if sysmon_plugin is not None else telemetry_mod.discover_sysmon()
     if mod is None or not callable(getattr(mod, "collect_sample", None)):
         return
@@ -7369,6 +7376,7 @@ def _sysmon_phase(
         "anomalies": len(snap.get("anomalies") or []),
         "signals_emitted": int(snap.get("signals_emitted") or 0),
     }
+    _record_periodic(sr, "sysmon", now, out["sysmon"])
 
 
 def _phase(out: dict, sr: Path, name: str, fn: Callable[..., Any], *args: Any) -> Any:
@@ -7835,7 +7843,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
-        _phase(out, sr, "sysmon", lambda: _sysmon_phase(sr, store, out["admission"], now, out, reader=reader))
+        _phase(out, sr, "sysmon", lambda: _sysmon_phase(sr, store, out["admission"], now, out, reader=reader, cfg=cfg))
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         cached_ready = (
             launch_ctx.observed_ready_items

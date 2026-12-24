@@ -315,6 +315,41 @@ class TestSysmonPlugin(unittest.TestCase):
         self.assertEqual(events[0]["kind"], "sysmon_anomaly")
         self.assertEqual(events[0]["features"]["code"], "high_memory")
 
+    def test_autopilot_sysmon_phase_skips_injected_reader_and_throttles_interval(self) -> None:
+        class StubStore:
+            def list_runs(self, status=None, kind=None, limit=None):
+                return []
+
+        now = dt.datetime(2026, 12, 23, 12, 0, tzinfo=dt.timezone.utc)
+        out_injected: dict = {}
+        prev_env = os.environ.pop("LOOME_SYSMON_PLUGIN", None)
+        try:
+            # Injected fake reader (as used by unit tests) skips implicit host sysmon probes.
+            autopilot._sysmon_phase(
+                self.sr, StubStore(), {"admit": True, "reasons": []}, now, out_injected, reader=object(),
+            )
+            self.assertNotIn("sysmon", out_injected)
+        finally:
+            if prev_env is not None:
+                os.environ["LOOME_SYSMON_PLUGIN"] = prev_env
+
+        calls: list[float] = []
+
+        class CountingSysmon:
+            def collect_sample(self, sr, active_runs, admission, now_s, reader, emit_signals, record_fn):
+                calls.append(now_s)
+                return {"collected_at": "2026-12-23T12:00:00Z", "anomalies": [], "signals_emitted": 0}
+
+        stub = CountingSysmon()
+        autopilot._sysmon_phase(self.sr, StubStore(), {}, now, {}, sysmon_plugin=stub)
+        self.assertEqual(len(calls), 1)
+        # Rapid tick within 30s default interval is throttled.
+        autopilot._sysmon_phase(self.sr, StubStore(), {}, now + dt.timedelta(seconds=10), {}, sysmon_plugin=stub)
+        self.assertEqual(len(calls), 1)
+        # Once 30s elapses, it samples again.
+        autopilot._sysmon_phase(self.sr, StubStore(), {}, now + dt.timedelta(seconds=31), {}, sysmon_plugin=stub)
+        self.assertEqual(len(calls), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
