@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -281,6 +282,12 @@ class AutoPrepTests(PrepAndBranchBase):
         self.assertTrue(done_row["start_args"]["autopilot"]["prep_done"])
         self.assertTrue(any("prep" in w.lower() for w in out["warnings"]))
 
+        # Finish any spawned diagnostician run before checking same-basis dedup so
+        # the assertion isolates prep-attempts.json deduplication rather than _busy(store).
+        for dr in self.store().list_runs(kind="background"):
+            if dr["run_id"] != row["run_id"] and dr["status"] == "running":
+                self.store().transition(dr["run_id"], ["running"], "done")
+
         # Next tick with same basis does NOT re-run prep.
         self.launched.clear()
         autopilot.tick(
@@ -293,9 +300,6 @@ class AutoPrepTests(PrepAndBranchBase):
         self.assertEqual(self.launched, [])
 
         # When item is edited, basis changes -> prep triggers again automatically!
-        for dr in self.store().list_runs(kind="background"):
-            if dr["run_id"] != row["run_id"] and dr["status"] == "running":
-                self.store().transition(dr["run_id"], ["running"], "done")
         prep_items[0]["basis"] = "fp-v2"
         autopilot.tick(
             self.sr,
@@ -1178,7 +1182,7 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         }
         self.config_path.write_text(json.dumps(proj_cfg), encoding="utf-8")
 
-        item = self.ok(
+        self.ok(
             "work-item", "add", "--source", "gitlab", "--ref", "example-org/docs-repo#101",
             "--title", "Group roster displays entries from another group",
             "--summary", "Test environment sample-tenant-1",
@@ -1384,10 +1388,12 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         broken.mkdir()
         git("init", "-q", "-b", "main", cwd=broken)
         self._register_repos([("broken_single", "../broken_single", "")])
-        item = self.ok(
+        self.ok(
             "work-item", "add", "--source", "bot", "--ref", "single-broken-1",
             "--title", "Issue without explicit repos", "--requester", "alice", "--type", "bug",
         )
+        shutil.rmtree(self.repo / ".git")
+        self.assertFalse((self.repo / ".git").exists())
         self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
         hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
         out = autopilot.tick(
@@ -1410,8 +1416,43 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn("broken_single: not mounted (no_remote_branch)", prompt)
 
+    def test_prep_single_optional_context_repo_fetch_failed_refunds_attempt(self):
+        # project_root has no .git, so len(resolved_pairs) == 1 exercises single-entry fetch_failed isolation.
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
+        self._register_repos([("service_alpha", f"../{repo_a.name}", "")])
+        item = self.ok(
+            "work-item", "add", "--source", "bot", "--ref", "single-fetch-fail-1",
+            "--title", "Single repo transient fetch failure", "--requester", "alice", "--type", "bug",
+        )
+        shutil.rmtree(self.repo / ".git")
+        self.assertFalse((self.repo / ".git").exists())
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        with mock.patch.object(autopilot, "_clone_checked", side_effect=autopilot.AutopilotError("network down", "fetch_failed")):
+            out = autopilot.tick(
+                self.sr,
+                reader=self.reader,
+                launcher=self.launcher,
+                sched_cfg=SCHED,
+                intake_prep_pending=hooks["intake_prep_pending"],
+                intake_prep_record=hooks["intake_prep_record"],
+                resolve_repo=hooks["resolve_repo"],
+                project_root=hooks["project_root"],
+                repo_branches=hooks["repo_branches"],
+                available_repos=hooks["available_repos"],
+            )
+        self.assertTrue(any(s.get("item") == item["id"] and s.get("reason") == "fetch_failed" for s in out["skipped"]))
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        attempts_file = autopilot._prep_attempts_path(self.sr)
+        attempts = json.loads(attempts_file.read_text(encoding="utf-8")) if attempts_file.is_file() else {}
+        self.assertNotIn(item["id"], attempts)
+        wi = self.ok("work-item", "show", item["id"])
+        self.assertNotEqual(wi.get("prep_state"), "done")
+
     def test_repro_multi_container_partial_failure_projects_connectors_and_root_prompt(self):
         # project_root is not git; 2 context repos registered: one healthy (with connector), one broken.
+        shutil.rmtree(self.repo / ".git")
+        self.assertFalse((self.repo / ".git").exists())
         repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
         conn_dir = repo_a / ".loome" / "config"
         conn_dir.mkdir(parents=True, exist_ok=True)

@@ -2796,7 +2796,7 @@ def _match_item_repos(
     project_root: Path | None = None,
 ) -> list[str]:
     """Structurally match exact registered repo names verbatim in title/summary/ref/links."""
-    if not isinstance(item, dict) or not available:
+    if not isinstance(item, dict) or not available or resolve_repo is None:
         return []
     parts = [str(item.get(k) or "") for k in ("title", "summary", "ref") if item.get(k)]
     links = item.get("links")
@@ -2813,12 +2813,11 @@ def _match_item_repos(
         name = entry["name"]
         if not re.search(rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9._-])", text, re.IGNORECASE):
             continue
-        if resolve_repo is not None:
-            p = resolve_repo(name)
-            if p is None:
-                continue
-            if root_resolved is not None and p.resolve() == root_resolved:
-                continue
+        p = resolve_repo(name)
+        if p is None:
+            continue
+        if root_resolved is not None and p.resolve() == root_resolved:
+            continue
         if name not in matched:
             matched.append(name)
     return matched
@@ -2933,8 +2932,10 @@ def _context_repos_prompt_block(
     lines = [f"Business repositories {reason_label}:"]
     for e in biz_entries:
         lines.append(f"- {e['name']}: {e['clone']}")
-    skipped_names = {n for n, _code in skipped_repos}
-    for name, code in skipped_repos:
+    root_names = {project_root.name or "workspace"} if project_root is not None else set()
+    filtered_skipped = [(name, code) for name, code in skipped_repos if name not in root_names]
+    skipped_names = {n for n, _code in filtered_skipped}
+    for name, code in filtered_skipped:
         lines.append(f"- {name}: not mounted ({code})")
     other_unmounted = [
         a["name"] for a in available
