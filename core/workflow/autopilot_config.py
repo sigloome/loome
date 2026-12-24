@@ -89,7 +89,6 @@ DEFAULTS: dict[str, Any] = {
         "enabled": True,
         "interval_s": 86400,
         "idle_only": True,
-        "priority": "P3",
     },
 }
 
@@ -276,8 +275,6 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'evolve.interval_s' must be a finite non-negative number"
                 )
-        if "priority" in ev and (not isinstance(ev["priority"], str) or not ev["priority"].strip()):
-            raise AutopilotConfigError(f"autopilot config {path}: 'evolve.priority' must be a non-empty string")
     if "auto_continue" in data:
         ac = data["auto_continue"]
         if "enabled" in ac and not isinstance(ac["enabled"], bool):

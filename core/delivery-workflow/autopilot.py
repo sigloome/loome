@@ -9651,7 +9651,7 @@ def _evolve_phase(
             return
     res = evolve_mod.propose(sr, db=db, now=now)
     summary = {
-        "priority": str(section.get("priority") or "P3"),
+        "priority": "P3",
         "generated_at": res.get("generated_at"),
         "bundle_dir": res.get("bundle_dir"),
         "candidates": len(res.get("candidates") or []),

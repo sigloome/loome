@@ -430,11 +430,11 @@ class EvolveEngineTests(unittest.TestCase):
         self.assertEqual([c["title"] for c in direct], ["Investigate recurring run error_code=timeout (1x)"])
 
     def test_autopilot_config_validates_evolve_section(self):
-        """[WI-7036057e] autopilot_config defines P3 idle-only evolve defaults and rejects invalid values."""
+        """[WI-7036057e] autopilot_config defines idle-only evolve defaults and rejects invalid values."""
         defaults = autopilot_config.load(self.sr)
         self.assertEqual(
             defaults["evolve"],
-            {"enabled": True, "interval_s": 86400, "idle_only": True, "priority": "P3"},
+            {"enabled": True, "interval_s": 86400, "idle_only": True},
         )
         cfg_path = autopilot_config.config_path(self.sr)
         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -443,66 +443,95 @@ class EvolveEngineTests(unittest.TestCase):
             {"evolve": {"enabled": "yes"}},
             {"evolve": {"idle_only": 1}},
             {"evolve": {"interval_s": -1}},
-            {"evolve": {"priority": ""}},
         ):
             cfg_path.write_text(json.dumps(bad), encoding="utf-8")
             with self.assertRaises(autopilot_config.AutopilotConfigError):
                 autopilot_config.load(self.sr)
 
     def test_autopilot_evolve_phase_idle_only_and_periodic(self):
-        """[WI-7036057e] autopilot._evolve_phase runs only when admitted, idle, and due, updating last_run."""
+        """[WI-7036057e] autopilot.tick runs evolve only when admitted, idle, not intake_only, and due."""
+        gib = 1024 ** 3
+
+        class _Reader:
+            def __init__(self, disk_free_gib: int = 200):
+                self._disk_free = disk_free_gib * gib
+
+            def read(self):
+                return {
+                    "disk_free": self._disk_free,
+                    "disk_total": 500 * gib,
+                    "compressed": 0,
+                    "swap_used": 0,
+                    "pressure": "normal",
+                    "load_1m": 0.2,
+                    "cpu_count": 8,
+                    "uptime_s": 3600,
+                }
+
+            def boot_time(self):
+                return "boot-1"
+
+        cfg_path = autopilot_config.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        base_cfg = {
+            "enabled": True,
+            "worktree_gc": {"enabled": False},
+            "branch_sync": {"enabled": False},
+            "ready_reconcile": {"enabled": False},
+            "intake_collect_enabled": False,
+            "evolve": {"enabled": True, "interval_s": 3600, "idle_only": True},
+        }
+        sched_cfg = {"pools": {}, "task_types": {}}
         store = RunStore(default_db_path(self.sr))
         t0 = dt.datetime(2026, 12, 24, 16, 0, tzinfo=dt.timezone.utc)
-        cfg = {
-            **autopilot_config.DEFAULTS,
-            "evolve": {"enabled": True, "interval_s": 3600, "idle_only": True, "priority": "P3"},
-        }
-        admitted = mock.Mock(admit=True)
-        denied = mock.Mock(admit=False)
 
-        # Disabled config skips.
-        out_disabled: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(
-            self.sr, store, {**cfg, "evolve": {**cfg["evolve"], "enabled": False}}, admitted, t0, out_disabled
+        # Disabled config skips through real autopilot.tick.
+        cfg_path.write_text(
+            json.dumps({**base_cfg, "evolve": {**base_cfg["evolve"], "enabled": False}}),
+            encoding="utf-8",
         )
+        out_disabled = autopilot.tick(self.sr, now=t0, reader=_Reader(), sched_cfg=sched_cfg)
         self.assertIsNone(out_disabled["evolve"])
 
-        # Closed admission skips.
-        out_denied: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, denied, t0, out_denied)
+        cfg_path.write_text(json.dumps(base_cfg), encoding="utf-8")
+
+        # intake_only tick skips evolve phase.
+        out_intake = autopilot.tick(
+            self.sr, now=t0, reader=_Reader(), sched_cfg=sched_cfg, intake_only="WI-1"
+        )
+        self.assertIsNone(out_intake["evolve"])
+
+        # Closed admission (low free disk) skips evolve phase.
+        out_denied = autopilot.tick(
+            self.sr, now=t0, reader=_Reader(disk_free_gib=1), sched_cfg=sched_cfg
+        )
         self.assertIsNone(out_denied["evolve"])
 
-        # Tick that just started work skips.
-        out_started: dict = {"started": [{"run_id": "r-start"}], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out_started)
-        self.assertIsNone(out_started["evolve"])
-
-        # Active running row skips.
-        store.create_run("r-active", kind="background", status="running", task_type="code")
-        out_busy: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out_busy)
+        # Active running row skips evolve phase (stub pid check so liveness keeps it running).
+        store.create_run("r-active", kind="background", status="running", task_type="code", pid=12345)
+        with mock.patch.object(autopilot, "_check_liveness", return_value=None):
+            out_busy = autopilot.tick(self.sr, now=t0, reader=_Reader(), sched_cfg=sched_cfg)
         self.assertIsNone(out_busy["evolve"])
 
-        # Idle + admitted + due executes evolve.propose and sets last_run.
+        # Idle + admitted + due tick runs evolve.propose, records periodic.json, and sets last_run.
         store.transition("r-active", ["running"], "done")
-        out1: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out1)
+        out1 = autopilot.tick(self.sr, now=t0, reader=_Reader(), sched_cfg=sched_cfg)
+        self.assertEqual(out1["errors"], [])
         self.assertIsNotNone(out1["evolve"])
         self.assertEqual(out1["evolve"]["priority"], "P3")
         bundle1 = Path(out1["evolve"]["bundle_dir"])
         self.assertTrue((bundle1 / "proposer_brief.json").is_file())
         self.assertEqual(evolve.status(self.sr, now=t0)["last_run"], "2026-12-24T16:00:00Z")
 
-        # Within interval_s, subsequent tick skips.
+        # Within interval_s, subsequent tick is throttled.
         t1 = t0 + dt.timedelta(seconds=600)
-        out2: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, admitted, t1, out2)
+        out2 = autopilot.tick(self.sr, now=t1, reader=_Reader(), sched_cfg=sched_cfg)
         self.assertIsNone(out2["evolve"])
 
         # After interval_s elapses, next idle tick runs again.
         t2 = t0 + dt.timedelta(seconds=3601)
-        out3: dict = {"started": [], "evolve": None}
-        autopilot._evolve_phase(self.sr, store, cfg, admitted, t2, out3)
+        out3 = autopilot.tick(self.sr, now=t2, reader=_Reader(), sched_cfg=sched_cfg)
+        self.assertEqual(out3["errors"], [])
         self.assertIsNotNone(out3["evolve"])
         self.assertEqual(evolve.status(self.sr, now=t2)["last_run"], "2026-12-24T17:00:01Z")
 
