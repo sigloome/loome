@@ -87,8 +87,8 @@ DEFAULTS: dict[str, Any] = {
         "interval_s": 86400,
         "idle_only": True,
     },
-    # Per-host DingTalk bot gate (WI-961b74aa): disabled by default so primary machines
-    # (e.g. MacBook Pro) do not connect to the same DingTalk bot and steal Stream messages.
+    # Per-host channel bot gate (WI-961b74aa): disabled by default so primary machines
+    # do not connect to the same bot channel and compete for stream messages.
     "bot": {
         "enabled": False,
         "enabled_hosts": [],
@@ -375,9 +375,9 @@ def bot_status(
     *,
     hostname: str | None = None,
 ) -> dict[str, Any]:
-    """Evaluate whether the DingTalk bot is enabled on `hostname` (default: local host).
+    """Evaluate whether the channel bot is enabled on `hostname` (default: local host).
 
-    Rules (fail-closed to prevent dual-host Stream hijacking):
+    Rules (fail-closed to prevent dual-host stream contention):
     - If `bot.enabled_hosts` is non-empty, the bot is enabled ONLY when the normalized host
       appears in `bot.enabled_hosts` (even if `bot.enabled` is true).
     - Otherwise, the bot follows `bot.enabled` (default `False`).
@@ -423,5 +423,5 @@ def is_bot_enabled(
     *,
     hostname: str | None = None,
 ) -> bool:
-    """Return True if the DingTalk bot is enabled on `hostname` (default: local host)."""
+    """Return True if the channel bot is enabled on `hostname` (default: local host)."""
     return bool(bot_status(cfg_or_state_root, hostname=hostname)["enabled"])
