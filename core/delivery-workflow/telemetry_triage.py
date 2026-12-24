@@ -204,6 +204,249 @@ def _member_arrival_dt(item: dict[str, Any]) -> dt.datetime | None:
     return max(parsed) if parsed else None
 
 
+def _closed_cluster_dt(item: dict[str, Any]) -> dt.datetime | None:
+    parsed = [
+        t for t in (
+            _parse_iso_dt(item.get(k))
+            for k in ("done_at", "decided_at", "archived_at", "released_at", "updated_at")
+        )
+        if t is not None
+    ]
+    return max(parsed) if parsed else None
+
+
+def empty_result(config: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Return a clean no-op triage result (e.g. when no project config exists yet)."""
+    cfg = effective_config(config)
+    return {
+        "dry_run": False,
+        "priority": cfg["priority"],
+        "counts": {
+            "scanned": 0,
+            "archived": 0,
+            "clusters": 0,
+            "promoted": 0,
+            "proposals": 0,
+            "deferred": 0,
+        },
+        "archived": [],
+        "promoted": [],
+        "proposals": [],
+        "deferred": [],
+        "clusters": [],
+    }
+
+
+def _create_and_accept_cluster_item(
+    q: work_items_mod.WorkItems,
+    *,
+    cref: str,
+    title: str,
+    summary: str,
+    repos: list[str],
+    priority: str,
+    by: str,
+    reason: str,
+    members: list[dict[str, Any]],
+    now_dt: dt.datetime | None = None,
+) -> tuple[str, str, list[str]]:
+    """Create a cluster work item, accept it with `auto_start=True`, and archive members if active."""
+    add_res = q.add(SimpleNamespace(
+        source="telemetry",
+        ref=cref,
+        title=title,
+        summary=summary,
+        bucket="work",
+        type="improvement",
+        kind="improvement",
+        repo=repos,
+        priority=priority,
+        requester=by,
+        assignee=None,
+        link=[],
+        received_at=None,
+        due=None,
+        trigger=None,
+        by=by,
+        status="intake",
+        visibility="private",
+        parent=None,
+        channel_origin=None,
+        callback=[],
+        input_id=None,
+        subject_version=None,
+        derived_from=[],
+        depends_on=[],
+        blocks_release=[],
+        warns_release=[],
+        pre_release=[],
+        pre_release_mode=None,
+    ))
+    promoted_id = add_res["id"]
+    current_status = add_res.get("status")
+    if current_status in work_items_mod.DECIDABLE:
+        dec_res = q.decide(SimpleNamespace(
+            id=promoted_id,
+            decision="accept",
+            by=by,
+            priority=priority,
+            reason=reason,
+            duplicate_of=None,
+            auto_start=True,
+            due=None,
+            revisit_at=None,
+            trigger=None,
+            clear_trigger=False,
+            waiting_on=None,
+            repro=None,
+            fixed_in=None,
+            queue_repro=False,
+        ))
+        current_status = dec_res.get("status", current_status)
+    archived_ids: list[str] = []
+    if current_status in ACTIVE_CLUSTER_STATES:
+        for m in members:
+            if m["_id"] == promoted_id:
+                continue
+            q.archive(
+                m["_id"],
+                by=by,
+                reason=f"clustered into {cref}",
+                now_dt=now_dt,
+            )
+            archived_ids.append(m["_id"])
+    return promoted_id, str(current_status or ""), archived_ids
+
+
+def apply_proposal_answer(
+    q: work_items_mod.WorkItems,
+    origin: dict[str, Any],
+    choice: str,
+    *,
+    by: str,
+    text: str | None = None,
+    priority: str | None = None,
+    config: dict[str, Any] | None = None,
+    now_dt: dt.datetime | None = None,
+    body: str | None = None,
+) -> dict[str, Any]:
+    """Apply an owner's `accept` or `decline` answer on a `telemetry_cluster` proposal HITL item."""
+    if choice not in ("accept", "decline"):
+        raise work_items_mod.WorkItemError(
+            f"unsupported telemetry proposal choice {choice!r}; expected accept or decline", "usage"
+        )
+    key = str(origin.get("cluster_key") or "").strip()
+    base_cref = _base_cluster_ref(str(origin.get("cluster_ref") or origin.get("ref") or "").strip())
+    if not key or not base_cref:
+        raise work_items_mod.WorkItemError(
+            "telemetry_cluster origin is missing cluster_key or cluster_ref", "usage"
+        )
+
+    cfg = effective_config(config)
+    auto_promote_repos = [str(r).strip() for r in (cfg.get("auto_promote_repos") or []) if str(r).strip()]
+    eff_priority = priority or cfg["priority"]
+    if eff_priority not in work_items_mod.PRIORITIES:
+        raise work_items_mod.WorkItemError(f"invalid telemetry triage priority {eff_priority!r}", "usage")
+
+    all_items = q.all()
+    existing_cluster_refs: set[str] = set()
+    open_cluster: dict[str, Any] | None = None
+    origin_member_ids = {str(mid) for mid in (origin.get("member_ids") or []) if mid}
+    members: list[dict[str, Any]] = []
+    for item in all_items:
+        iref = str(item.get("ref") or "")
+        if iref.startswith(CLUSTER_REF_PREFIX) and _base_cluster_ref(iref) == base_cref:
+            existing_cluster_refs.add(iref)
+            if item.get("status") in OPEN_CLUSTER_STATES and open_cluster is None:
+                open_cluster = item
+        if item.get("status") != "intake":
+            continue
+        if (item.get("bucket") or work_items_mod.DEFAULT_BUCKET) != "telemetry":
+            continue
+        item_key = cluster_key_for(item, auto_promote_repos=auto_promote_repos)[0]
+        if item_key == key or item["_id"] in origin_member_ids:
+            members.append(item)
+
+    if choice == "decline":
+        reason = (text or "").strip() or f"Declined telemetry proposal {key}"
+        archived_ids: list[str] = []
+        for m in members:
+            q.archive(m["_id"], by=by, reason=reason, now_dt=now_dt)
+            archived_ids.append(m["_id"])
+        return {
+            "action": "decline",
+            "cluster_key": key,
+            "cluster_ref": base_cref,
+            "archived_ids": archived_ids,
+        }
+
+    # choice == "accept"
+    if open_cluster is not None:
+        cref = str(open_cluster.get("ref") or base_cref)
+        archived_ids = []
+        for m in members:
+            if m["_id"] == open_cluster["_id"]:
+                continue
+            q.archive(m["_id"], by=by, reason=f"clustered into {cref}", now_dt=now_dt)
+            archived_ids.append(m["_id"])
+        return {
+            "action": "accept",
+            "cluster_key": key,
+            "cluster_ref": cref,
+            "promoted_id": open_cluster["_id"],
+            "auto_start": False,
+            "already_open": True,
+            "archived_ids": archived_ids,
+        }
+
+    repos: list[str] = []
+    if isinstance(origin.get("repos"), list):
+        repos = [str(r).strip() for r in origin["repos"] if isinstance(r, str) and str(r).strip()]
+    elif isinstance(origin.get("target_repo"), str) and origin["target_repo"].strip() not in ("", "unscoped"):
+        repos = [r.strip() for r in origin["target_repo"].split("+") if r.strip()]
+    else:
+        for m in members:
+            for r in m.get("repos") or []:
+                if isinstance(r, str) and r.strip() and r.strip() not in repos:
+                    repos.append(r.strip())
+
+    cref = _next_wave_ref(base_cref, existing_cluster_refs)
+    total_events = sum(parse_signal_header(m)["event_count"] for m in members) if members else 1
+    summary = (
+        _format_cluster_summary(key, members, total_events, is_proposal=False)
+        if members
+        else ((body or "").strip() or f"Accepted telemetry proposal `{key}`.")
+    )
+    title = (
+        f"[telemetry-proposal] {key} ({len(members)} signal(s), {total_events} event(s))"[:120]
+        if members
+        else f"[telemetry-proposal] {key}"[:120]
+    )
+    reason = (text or "").strip() or f"accepted telemetry proposal {key} at {eff_priority}"
+    promoted_id, current_status, archived_ids = _create_and_accept_cluster_item(
+        q,
+        cref=cref,
+        title=title,
+        summary=summary,
+        repos=repos,
+        priority=eff_priority,
+        by=by,
+        reason=reason,
+        members=members,
+        now_dt=now_dt,
+    )
+    return {
+        "action": "accept",
+        "cluster_key": key,
+        "cluster_ref": cref,
+        "promoted_id": promoted_id,
+        "priority": eff_priority,
+        "status": current_status,
+        "auto_start": current_status in ACTIVE_CLUSTER_STATES,
+        "archived_ids": archived_ids,
+    }
+
+
 def _proposal_state(sr: Path | None) -> tuple[set[str], dict[str, dt.datetime]]:
     if sr is None:
         return set(), {}
@@ -276,6 +519,7 @@ def triage(
     all_items = q.all()
     active_cluster_bases: set[str] = set()
     owner_held_cluster_bases: set[str] = set()
+    closed_cluster_at: dict[str, dt.datetime] = {}
     existing_cluster_refs_by_base: dict[str, set[str]] = {}
     candidates: list[dict[str, Any]] = []
     for item in all_items:
@@ -288,6 +532,12 @@ def triage(
                 active_cluster_bases.add(base_ref)
             elif st in OWNER_HELD_CLUSTER_STATES:
                 owner_held_cluster_bases.add(base_ref)
+            elif st in work_items_mod.CLOSED_PRE_RELEASE_STATES:
+                cdt = _closed_cluster_dt(item)
+                if cdt is not None:
+                    prev = closed_cluster_at.get(base_ref)
+                    if prev is None or cdt > prev:
+                        closed_cluster_at[base_ref] = cdt
         if item.get("status") != "intake":
             continue
         if (item.get("bucket") or work_items_mod.DEFAULT_BUCKET) != "telemetry":
@@ -373,6 +623,8 @@ def triage(
                         "source": "autopilot:telemetry_proposal",
                         "cluster_key": key,
                         "cluster_ref": base_cref,
+                        "target_repo": target_repo,
+                        "member_ids": [m["_id"] for m in members],
                     },
                 )
                 existing_proposal_keys.add(key)
@@ -392,6 +644,12 @@ def triage(
             elif base_cref in owner_held_cluster_bases:
                 action = "owner_held"
                 deferred.append({"cluster_key": key, "reason": "owner_held", "item_count": len(members)})
+            elif base_cref in closed_cluster_at and not any(
+                (adt is not None and adt > closed_cluster_at[base_cref])
+                for adt in (_member_arrival_dt(m) for m in members)
+            ):
+                action = "suppressed_after_close"
+                deferred.append({"cluster_key": key, "reason": "suppressed_after_close", "item_count": len(members)})
             elif len(members) < min_cluster_items:
                 action = "below_threshold"
                 deferred.append({"cluster_key": key, "reason": "below_threshold", "item_count": len(members)})
@@ -406,69 +664,20 @@ def triage(
                 promoted_id = None
                 promoted_ok = not apply
                 if apply:
-                    add_res = q.add(SimpleNamespace(
-                        source="telemetry",
-                        ref=cref,
+                    promoted_id, current_status, _archived = _create_and_accept_cluster_item(
+                        q,
+                        cref=cref,
                         title=title,
                         summary=summary,
-                        bucket="work",
-                        type="improvement",
-                        kind="improvement",
-                        repo=[target_repo],
+                        repos=[target_repo],
                         priority=priority,
-                        requester=by,
-                        assignee=None,
-                        link=[],
-                        received_at=None,
-                        due=None,
-                        trigger=None,
                         by=by,
-                        status="intake",
-                        visibility="private",
-                        parent=None,
-                        channel_origin=None,
-                        callback=[],
-                        input_id=None,
-                        subject_version=None,
-                        derived_from=[],
-                        depends_on=[],
-                        blocks_release=[],
-                        warns_release=[],
-                        pre_release=[],
-                        pre_release_mode=None,
-                    ))
-                    promoted_id = add_res["id"]
-                    current_status = add_res.get("status")
-                    if current_status in work_items_mod.DECIDABLE:
-                        dec_res = q.decide(SimpleNamespace(
-                            id=promoted_id,
-                            decision="accept",
-                            by=by,
-                            priority=priority,
-                            reason=f"auto-promoted telemetry cluster {key} at {priority}",
-                            duplicate_of=None,
-                            auto_start=True,
-                            due=None,
-                            revisit_at=None,
-                            trigger=None,
-                            clear_trigger=False,
-                            waiting_on=None,
-                            repro=None,
-                            fixed_in=None,
-                            queue_repro=False,
-                        ))
-                        current_status = dec_res.get("status", current_status)
+                        reason=f"auto-promoted telemetry cluster {key} at {priority}",
+                        members=members,
+                        now_dt=now_dt,
+                    )
                     if current_status in ACTIVE_CLUSTER_STATES:
                         promoted_ok = True
-                        for m in members:
-                            if m["_id"] == promoted_id:
-                                continue
-                            q.archive(
-                                m["_id"],
-                                by=by,
-                                reason=f"clustered into {cref}",
-                                now_dt=now_dt,
-                            )
                     else:
                         action = "deferred"
                         deferred.append({

@@ -310,7 +310,7 @@ class TelemetryTriageTests(unittest.TestCase):
             repos=["loome"],
         )
 
-        opener = lambda **kw: hitl.open_item(self.sr, **kw)  # noqa: E731
+        opener = lambda **kw: hitl.open_item(self.sr, now=NOW, **kw)  # noqa: E731
         res1 = telemetry_triage.triage(
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
         )
@@ -346,7 +346,7 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertIsNone(perm_prop3["hitl_id"])
 
         # A newer signal arriving AFTER the closed proposal's created_at re-opens a fresh proposal.
-        future_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
+        future_ts = (NOW + dt.timedelta(seconds=60)).isoformat()
         self.q.mutate(p1["id"], lambda it: it.__setitem__("updated_at", future_ts) or {})
         res4 = telemetry_triage.triage(
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
@@ -430,12 +430,27 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(self.q.load(w1_id)[0]["status"], "deferred")
         self.assertEqual(self.q.load(bash2["id"])[0]["status"], "intake")
 
-        # Owner declines wave 1 (closed) -> recurrence mints :w2 and promotes cleanly!
+        # Owner declines wave 1 (closed) -> pre-decline bash2 is suppressed and does NOT override decline!
         self.q.decide(SimpleNamespace(
             id=w1_id, decision="decline", by="owner", priority=None, reason="superseded",
             duplicate_of=None, auto_start=False, due=None, revisit_at=None, trigger=None,
             clear_trigger=False, waiting_on=None, repro=None, fixed_in=None, queue_repro=False,
         ))
+        suppressed_pre = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(suppressed_pre["counts"]["promoted"], 0)
+        self.assertEqual(suppressed_pre["deferred"][0]["reason"], "suppressed_after_close")
+        self.assertEqual(self.q.load(bash2["id"])[0]["status"], "intake")
+
+        # When a genuinely newer signal arrives strictly after wave 1's close timestamp, :w2 is minted!
+        bash3 = _add_item(
+            self.q,
+            ref="fp:bash3",
+            title="[tool_error] Bash: post-decline recurrence",
+            summary="Signal group fp:bash3: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        newer_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
+        self.q.mutate(bash3["id"], lambda it: it.__setitem__("updated_at", newer_ts) or {})
         wave2 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
         self.assertEqual(wave2["counts"]["promoted"], 1)
         w2_promo = wave2["promoted"][0]
@@ -443,6 +458,22 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertNotEqual(w2_promo["id"], w1_id)
         self.assertEqual(self.q.load(w2_promo["id"])[0]["status"], "ready")
         self.assertEqual(self.q.load(bash2["id"])[0]["status"], "archived")
+        self.assertEqual(self.q.load(bash3["id"])[0]["status"], "archived")
+
+        # Completing wave 2 as `done` also suppresses pre-fix signals until a newer signal arrives.
+        pre_fix = _add_item(
+            self.q,
+            ref="fp:bash_prefx",
+            title="[tool_error] Bash: pre-fix signal",
+            summary="Signal group fp:bash_prefx: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        self.q.start(SimpleNamespace(id=w2_promo["id"], by="autopilot", force=False), self.tmp, self.tmp)
+        self.q.complete(SimpleNamespace(id=w2_promo["id"], by="autopilot", result="fixed"))
+        after_done = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(after_done["counts"]["promoted"], 0)
+        self.assertEqual(after_done["deferred"][0]["reason"], "suppressed_after_close")
+        self.assertEqual(self.q.load(pre_fix["id"])[0]["status"], "intake")
 
     def test_autopilot_config_validates_telemetry_triage(self) -> None:
         cfg_dir = self.sr / "config"
@@ -579,6 +610,7 @@ class TelemetryTriageTests(unittest.TestCase):
             title="[tool_error] Bash: recurrence",
             summary="Signal group fp:chain2: 3 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5)).isoformat(),
         )
 
         tick2 = autopilot.tick(
@@ -644,6 +676,74 @@ class TelemetryTriageTests(unittest.TestCase):
         applied = run_cli("triage-telemetry", "--priority", "P3", "--no-sync")
         self.assertFalse(applied["data"]["dry_run"])
         self.assertEqual(applied["data"]["counts"]["promoted"], 1)
+
+    def test_cli_proposal_notify_and_hitl_answer_accept_and_decline(self) -> None:
+        perm_sig = _add_item(
+            self.q,
+            ref="fp:cli_perm1",
+            title="[permission] Bash: allow test cmd",
+            summary="Signal group fp:cli_perm1: 2 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        nudge_sig = _add_item(
+            self.q,
+            ref="fp:cli_nudge1",
+            title="[nudge] Edit: rule reminder",
+            summary="Signal group fp:cli_nudge1: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        proj_cfg = self.tmp / "project.json"
+        proj_cfg.write_text(json.dumps({"delivery": {"project": "loome"}}), encoding="utf-8")
+        env = {**os.environ, "HOME": str(self.tmp), "LOOME_STATE_ROOT": str(self.sr)}
+
+        def run_delivery(*args: str) -> dict:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(DW / "delivery.py"), "--db", str(self.db_path),
+                 "--config", str(proj_cfg), *args],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            return json.loads(proc.stdout)
+
+        triaged = run_delivery("work-item", "triage-telemetry", "--no-sync")
+        self.assertEqual(triaged["data"]["counts"]["proposals"], 2)
+
+        open_items = hitl.list_items(self.sr, status="open")
+        self.assertEqual(len(open_items), 2)
+        for hitem in open_items:
+            self.assertTrue(hitem.get("queued"), f"expected proposal HITL item {hitem['id']} to be queued via notify")
+
+        perm_h = [h for h in open_items if (h.get("origin") or {}).get("cluster_key") == "permission:bash:loome"][0]
+        nudge_h = [h for h in open_items if (h.get("origin") or {}).get("cluster_key") == "nudge:edit:loome"][0]
+
+        # Accept permission proposal -> promotes work item at P3, archives signal, drops wake file.
+        accepted = run_delivery("hitl", "answer", perm_h["id"], "accept", "--by", "owner")
+        tc_acc = accepted["data"]["telemetry_cluster"]
+        self.assertEqual(tc_acc["action"], "accept")
+        promoted_id = tc_acc["promoted_id"]
+        self.assertIsNotNone(promoted_id)
+        self.assertTrue(tc_acc["auto_start"])
+        self.assertIn(perm_sig["id"], tc_acc["archived_ids"])
+        self.assertEqual(self.q.load(promoted_id)[0]["status"], "ready")
+        self.assertEqual(self.q.load(promoted_id)[0]["priority"], "P3")
+        self.assertEqual(self.q.load(perm_sig["id"])[0]["status"], "archived")
+        self.assertTrue((self.sr / "autopilot" / "wake" / f"intake-{promoted_id}").is_file())
+
+        # Decline nudge proposal -> archives signal with clear reason so it does not stay in intake.
+        declined = run_delivery("hitl", "answer", nudge_h["id"], "decline", "--by", "owner")
+        tc_dec = declined["data"]["telemetry_cluster"]
+        self.assertEqual(tc_dec["action"], "decline")
+        self.assertIn(nudge_sig["id"], tc_dec["archived_ids"])
+        nudge_loaded = self.q.load(nudge_sig["id"])[0]
+        self.assertEqual(nudge_loaded["status"], "archived")
+        self.assertIn("Declined telemetry proposal", nudge_loaded.get("archived_reason") or "")
+
+    def test_delivery_hook_missing_project_config_returns_cleanly(self) -> None:
+        missing_cfg = self.tmp / "nonexistent-project.json"
+        hooks = delivery.autopilot_hooks(SimpleNamespace(db=str(self.db_path), config=str(missing_cfg)))
+        out = hooks["intake_telemetry_triage"](sr=self.sr, now_dt=NOW)
+        self.assertEqual(out["counts"]["promoted"], 0)
+        self.assertEqual(out["counts"]["scanned"], 0)
 
 
 if __name__ == "__main__":

@@ -1402,6 +1402,42 @@ def open_intake_hitl(sr) -> dict[str, tuple]:
             and (h.get("origin") or {}).get("record_kind") == "work_item"}
 
 
+def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
+    """`hitl answer` on a telemetry_cluster proposal: close the HITL item and promote or dismiss signals."""
+    item = hitl_items.get(sr, a.item_id)
+    origin = item.get("origin") or {}
+    if a.choice not in ("accept", "decline"):
+        raise work_items.WorkItemError(
+            f"{a.choice!r} is not a valid telemetry proposal choice; expected: accept, decline", "usage"
+        )
+    if a.priority and a.priority not in work_items.PRIORITIES:
+        raise work_items.WorkItemError(f"invalid priority {a.priority!r}", "usage")
+    rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
+    rules = work_items.load_rules(rules_path) if rules_path else None
+    q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
+    tt_cfg = telemetry_triage_mod.effective_config(autopilot_config.load(sr))
+    answered = hitl_items.answer(sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
+    applied = telemetry_triage_mod.apply_proposal_answer(
+        q,
+        origin,
+        a.choice,
+        by=a.by,
+        text=a.reason or a.text,
+        priority=a.priority,
+        config=tt_cfg,
+        body=item.get("body"),
+    )
+    if applied.get("promoted_id") and applied.get("auto_start"):
+        wake_files.drop(sr, f"intake-{applied['promoted_id']}")
+    warnings: list[str] = []
+    if applied.get("promoted_id") or applied.get("archived_ids"):
+        try:
+            warnings.extend(work_item_sync.after_write(a.db))
+        except Exception:  # noqa: BLE001 - a sync problem never undoes the decision
+            pass
+    return {**answered, "telemetry_cluster": applied, "warnings": warnings}
+
+
 def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
     """`hitl answer` on a work_item: validate the application, close the HITL item, then apply it."""
     item = hitl_items.get(sr, a.item_id)
@@ -2547,8 +2583,12 @@ def run(a):
             tt_cfg["priority"] = a.priority
         hitl_open_fn = None
         if sr is not None and not a.dry_run:
+            ctx = _hitl_ctx(a)
+
             def hitl_open_fn(**kw):
-                return hitl_items.open_item(sr, **kw)
+                created = hitl_items.open_item(sr, **kw)
+                hitl_items.notify(sr, created["id"], **ctx)
+                return created
         res = telemetry_triage_mod.triage(
             q, sr=sr, config=tt_cfg, apply=not a.dry_run, by=a.by, hitl_open=hitl_open_fn,
         )
@@ -2786,6 +2826,8 @@ def run_hitl(a, *, warnings: list[str] | None = None):
         meta = run_outcome.check_answers(item, a.choice, a.answer, a.text)
         if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
+        if origin.get("kind") == "record" and origin.get("record_kind") == "telemetry_cluster":
+            return hitl_answer_telemetry_cluster(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
         if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
         superseded_for_child: list[str] = []
@@ -3106,7 +3148,10 @@ def autopilot_hooks(a) -> dict:
 
     def triage_telemetry(*, sr: Path | None = None, config: dict | None = None,
                          now_dt: dt.datetime | None = None, hitl_open=None) -> dict:
-        p = project()
+        try:
+            p = project()
+        except cfg.ConfigError:
+            return telemetry_triage_mod.empty_result(config)
         try:
             with _deadline(60, "work-item sync"):
                 work_item_sync.pull_if_stale(a.db)
