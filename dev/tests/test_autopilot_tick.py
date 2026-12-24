@@ -3576,6 +3576,83 @@ class QueueStallFixTests(Base):
         self.assertEqual(target.read_text(encoding="utf-8"), '{"sentinel": true}')
         self.assertTrue((ap / "skip-counts.json").is_symlink())
 
+    def test_skip_counts_pruned_in_prune(self):
+        """[WI-55bbcdff] _prune drops stale/malformed skip-counts.json entries and unlinks when empty."""
+        now = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        stale_ts = autopilot._iso(now - dt.timedelta(days=autopilot.KEEP_DAYS + 1))
+        fresh_ts = autopilot._iso(now - dt.timedelta(days=1))
+        skip_file = autopilot.ap_dir(self.sr) / "skip-counts.json"
+        autopilot._save_skip_counts(self.sr, {
+            "stale": {"repos": ["a"], "count": 3, "notified": True, "last_tick": stale_ts},
+            "bad-rec": "not-a-dict",
+            "no-ts": {"repos": ["b"], "count": 1, "notified": False},
+            "fresh": {"repos": ["c"], "count": 2, "notified": False, "last_tick": fresh_ts},
+        })
+        autopilot._prune(self.sr, self.store(), now)
+        self.assertEqual(list(autopilot._load_skip_counts(self.sr)), ["fresh"])
+
+        autopilot._save_skip_counts(self.sr, {
+            "stale": {"repos": ["a"], "count": 3, "notified": True, "last_tick": stale_ts},
+        })
+        autopilot._prune(self.sr, self.store(), now)
+        self.assertFalse(skip_file.exists())
+
+    def test_skip_counts_handles_corrupt_count_and_write_error(self):
+        """[WI-55bbcdff] corrupt JSON, malformed count, and write OSError never break _pick or block valid items."""
+        self.config(enabled=True, slots={"background": 4})
+        repo = self.make_repo()
+        resolve = lambda n: repo if n == "repo" else None  # noqa: E731
+        bad = self._ready_item("i0", "WI-0", repos=("missing-a",))
+        good1 = self._ready_item("i1", "WI-1", repos=("repo",))
+        good2 = self._ready_item("i2", "WI-2", repos=("repo",))
+        good3 = self._ready_item("i3", "WI-3", repos=("repo",))
+        skip_file = autopilot.ap_dir(self.sr) / "skip-counts.json"
+        skip_file.parent.mkdir(parents=True, exist_ok=True)
+
+        # Invalid JSON is ignored without crashing; valid item starts.
+        skip_file.write_text("{corrupt", encoding="utf-8")
+        out_json = self.tick(intake_ready=lambda: [bad, good1], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(out_json["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
+
+        # Malformed string/bool count resets cleanly to 1 instead of crashing.
+        for bad_count in ("bad", True):
+            skip_file.write_text(
+                json.dumps({"i0": {"repos": ["missing-a"], "count": bad_count, "notified": False}}),
+                encoding="utf-8",
+            )
+            self.tick(intake_ready=lambda: [bad], intake_start=self.start_hook, resolve_repo=resolve)
+            self.assertEqual(autopilot._load_skip_counts(self.sr)["i0"]["count"], 1)
+
+        # Write OSError in _write_private is logged and never stalls valid candidates.
+        with mock.patch.object(autopilot, "_write_private", side_effect=OSError("disk full")):
+            out_err = self.tick(
+                intake_ready=lambda: [bad, good2],
+                intake_start=self.start_hook,
+                resolve_repo=resolve,
+            )
+        self.assertEqual(out_err["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        self.assertIn(("i2", "WI-2"), self.started_items)
+        self.assertIn("skip_counts_write_failed", (autopilot.ap_dir(self.sr) / "tick.log").read_text())
+
+        # Label lookup takes precedence over alias when opening the notice.
+        skip_file.write_text(
+            json.dumps({"i0": {"repos": ["missing-a"], "count": 2, "notified": False}}),
+            encoding="utf-8",
+        )
+        self.tick(
+            intake_ready=lambda: [bad, good3],
+            intake_start=self.start_hook,
+            resolve_repo=resolve,
+            intake_label=lambda iid: "WI-999" if iid == "i0" else None,
+        )
+        ns = [
+            n for n in hitl.list_items(self.sr, status=None)
+            if (n.get("origin") or {}).get("source") == "autopilot:repo_not_resolvable"
+        ]
+        self.assertEqual(len(ns), 1)
+        self.assertIn("WI-999", ns[0]["title"])
+
 
 if __name__ == "__main__":
     unittest.main()

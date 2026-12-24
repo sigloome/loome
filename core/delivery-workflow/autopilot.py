@@ -3193,23 +3193,28 @@ def _save_skip_counts(sr: Path, data: dict) -> None:
     if not data:
         try:
             path.unlink()
-        except OSError:
+        except FileNotFoundError:
             pass
+        except OSError as exc:
+            _log(sr, "skip_counts_write_failed", path=str(path), error=f"{type(exc).__name__}: {exc}")
         return
-    _write_private(path, json.dumps(data, ensure_ascii=False))
+    try:
+        _write_private(path, json.dumps(data, ensure_ascii=False))
+    except OSError as exc:
+        _log(sr, "skip_counts_write_failed", path=str(path), error=f"{type(exc).__name__}: {exc}")
 
 
 def _repo_unresolvable_notice(c: _Ctx, item: dict, unresolved: list[str], count: int) -> dict:
     """Open one non-blocking informational notice when an item repeatedly hits `repo_not_resolvable`."""
     item_id = item["id"]
-    ref = item.get("alias") or item.get("label") or item.get("number")
-    if not ref and c.items is not None and c.items.intake_label is not None:
+    ref = None
+    if c.items is not None and c.items.intake_label is not None:
         try:
             ref = c.items.intake_label(item_id)
         except Exception as exc:  # noqa: BLE001 - a naming problem never stops the tick
             _log(c.sr, "label_failed", item=item_id, error=f"{type(exc).__name__}: {exc}")
             ref = None
-    ref = ref or item_id
+    ref = ref or item.get("number") or item.get("label") or item.get("alias") or item_id
     repos_text = ", ".join(unresolved)
     return c.items.open(
         hitl_type="triage_decision",
@@ -3241,8 +3246,17 @@ def _record_repo_skip(c: _Ctx, item: dict, unresolved: list[str]) -> None:
     repos_key = sorted(str(r) for r in (item.get("repos") or []))
     prev = counts.get(item_id)
     if isinstance(prev, dict) and prev.get("repos") == repos_key:
-        rec = dict(prev)
-        rec["count"] = int(rec.get("count") or 0) + 1
+        raw_count = prev.get("count")
+        if isinstance(raw_count, bool):
+            rec = {"repos": repos_key, "count": 1, "notified": False}
+        else:
+            try:
+                parsed = int(raw_count or 0)
+            except (TypeError, ValueError):
+                rec = {"repos": repos_key, "count": 1, "notified": False}
+            else:
+                rec = dict(prev)
+                rec["count"] = max(0, parsed) + 1
     else:
         rec = {"repos": repos_key, "count": 1, "notified": False}
     rec["last_tick"] = _iso(c.now)
@@ -4930,6 +4944,17 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
                     f.unlink()
             except OSError:
                 continue
+    skip_counts = _load_skip_counts(sr)
+    if isinstance(skip_counts, dict) and skip_counts:
+        max_age = KEEP_DAYS * 86400
+        kept = {
+            iid: rec for iid, rec in skip_counts.items()
+            if isinstance(rec, dict)
+            and (age := _age_s(rec.get("last_tick"), now)) is not None
+            and age < max_age
+        }
+        if len(kept) != len(skip_counts):
+            _save_skip_counts(sr, kept)
 
 
 # -- periodic throttled phases (ready reconcile, branch sync) ----------------------------------
