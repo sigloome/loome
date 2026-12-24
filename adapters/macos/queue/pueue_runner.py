@@ -44,7 +44,7 @@ pgid_path = Path(spec["pgid_path"])
 grace_s = float(spec.get("grace_s", 2.0))
 
 
-def _kill_group(pgid: int) -> None:
+def _kill_group(pgid: int, proc=None) -> None:
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0 or pgid == os.getpgrp():
         return
     try:
@@ -53,6 +53,8 @@ def _kill_group(pgid: int) -> None:
         return
     deadline = __import__("time").monotonic() + max(0.0, grace_s)
     while __import__("time").monotonic() < deadline:
+        if proc is not None:
+            proc.poll()
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -85,7 +87,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 def _handle_term(signum, _frame):
     if proc is not None and proc.pid > 0:
-        _kill_group(proc.pid)
+        _kill_group(proc.pid, proc=proc)
     _atomic_write_text(rc_path, str(128 + signum))
     sys.exit(128 + signum)
 
@@ -112,7 +114,7 @@ with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
         rc = 127
     finally:
         if proc is not None and proc.pid > 0:
-            _kill_group(proc.pid)
+            _kill_group(proc.pid, proc=proc)
             try:
                 proc.wait(timeout=1.0)
             except (subprocess.TimeoutExpired, OSError):
@@ -202,7 +204,8 @@ def terminate_process_group(
 
     Safely ignores invalid, missing, boolean, or inaccessible process groups and
     refuses to signal the caller's own process group. When `proc` is supplied,
-    polls it so an exited direct child does not linger as a zombie for `grace_s`.
+    reaps it during the poll loop without returning early so surviving children
+    that ignore `SIGTERM` still receive `SIGKILL`.
     """
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
         return
@@ -217,8 +220,8 @@ def terminate_process_group(
         return
     deadline = time.monotonic() + max(0.0, grace_s)
     while time.monotonic() < deadline:
-        if proc is not None and proc.poll() is not None:
-            return
+        if proc is not None:
+            proc.poll()
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -499,7 +502,23 @@ def _run_direct(
             err_path = Path(td) / "stderr.txt"
             proc = None
             timed_out = False
+            interrupted_sig: int | None = None
+            prev_handlers: dict[int, Any] = {}
             rc = 1
+
+            def _on_signal(signum: int, _frame: Any) -> None:
+                nonlocal interrupted_sig
+                interrupted_sig = signum
+                if proc is not None and proc.pid > 0:
+                    terminate_process_group(proc.pid, grace_s=grace_s, proc=proc)
+                raise InterruptedError(f"interrupted by signal {signum}")
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                try:
+                    prev_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, _on_signal)
+                except (ValueError, OSError):
+                    pass
             with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
                 try:
                     proc = subprocess.Popen(
@@ -515,10 +534,17 @@ def _run_direct(
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     rc = 124
+                except InterruptedError:
+                    rc = 128 + (interrupted_sig or signal.SIGTERM)
                 except (OSError, subprocess.SubprocessError) as exc:
                     err_fh.write(f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
                     rc = 1
                 finally:
+                    for sig, handler in prev_handlers.items():
+                        try:
+                            signal.signal(sig, handler)
+                        except (ValueError, OSError):
+                            pass
                     if proc is not None and proc.pid > 0:
                         terminate_process_group(proc.pid, grace_s=grace_s, proc=proc)
                         try:
@@ -527,7 +553,10 @@ def _run_direct(
                             pass
             stdout = _read_text(out_path)
             stderr = _read_text(err_path)
-            if timed_out:
+            if interrupted_sig is not None:
+                suffix = f"Interrupted by signal {interrupted_sig}"
+                stderr = f"{stderr}\n{suffix}" if stderr else suffix
+            elif timed_out:
                 suffix = f"TimeoutExpired: timed out after {timeout}s"
                 stderr = f"{stderr}\n{suffix}" if stderr else suffix
             return subprocess.CompletedProcess(orig_argv, rc, stdout, stderr)

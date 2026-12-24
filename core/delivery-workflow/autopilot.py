@@ -503,7 +503,7 @@ def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
     except OSError:
         pass
     if isinstance(raw, dict):
-        for key in ("result_path", "staging_path", "spec_path"):
+        for key in ("result_path", "staging_path", "spec_path", "pre_head_path"):
             p_str = raw.get(key)
             if isinstance(p_str, str) and p_str:
                 try:
@@ -556,7 +556,12 @@ def _read_active_maintenance(sr: Path, now: dt.datetime | None = None, *, reader
     if raw is None:
         return None
     res_path = raw.get("result_path")
-    has_result = isinstance(res_path, str) and bool(res_path) and Path(res_path).is_file()
+    has_result = (
+        isinstance(res_path, str)
+        and bool(res_path)
+        and not Path(res_path).is_symlink()
+        and Path(res_path).is_file()
+    )
     view = _maintenance_view(raw, now=now, reader=reader)
     if view is not None and has_result:
         view["result_ready"] = True
@@ -642,6 +647,35 @@ def _attach_post_merge_sha(result: dict, repo: str | None, base_head: str | None
     return result
 
 
+def _read_pre_apply_head(sr: Path, meta: dict) -> str | None:
+    """Return the locked pre-apply `main` HEAD if persisted, else fall back to `base_head`."""
+    p_str = meta.get("pre_head_path")
+    if isinstance(p_str, str) and p_str:
+        p = Path(p_str)
+        if not p.is_symlink() and _inside_maintenance_dir(sr, p_str) and p.is_file():
+            try:
+                sha = p.read_text(encoding="utf-8").strip()
+                if sha:
+                    return sha
+            except OSError:
+                pass
+    base_head = meta.get("base_head")
+    return base_head if isinstance(base_head, str) and base_head else None
+
+
+def _read_json_dict_maintenance(sr: Path, p_str: Any) -> dict | None:
+    if not isinstance(p_str, str) or not p_str:
+        return None
+    p = Path(p_str)
+    if p.is_symlink() or not _inside_maintenance_dir(sr, p_str) or not p.is_file():
+        return None
+    try:
+        loaded = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
 def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
     """Inspect active detached self-apply.
 
@@ -695,14 +729,9 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
     if _is_self_apply_lock_held(sr):
         return _maintenance_view(raw, now=now, reader=reader, liveness_state="live"), None
 
-    result: dict | None = None
-    if res_path is not None and res_path.is_file() and not res_path.is_symlink():
-        try:
-            loaded = json.loads(res_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                result = loaded
-        except (OSError, ValueError):
-            result = None
+    result = _read_json_dict_maintenance(sr, raw.get("result_path"))
+    if result is None:
+        result = _read_json_dict_maintenance(sr, raw.get("staging_path"))
     if result is not None:
         _clear_active_self_apply(sr, raw)
         return None, {"run_id": raw.get("run_id"), "repo": raw.get("repo"), "branch": raw.get("branch"), "result": result}
@@ -712,12 +741,13 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
     if same_boot and _is_valid_pid(pgid) and (valid_pid is None or not liveness.pid_exists(valid_pid)):
         _terminate_pgid(pgid, grace_s=1.0, pinned=True)
     log_path = raw.get("log_path") or ""
+    pre_head = _read_pre_apply_head(sr, raw)
     _clear_active_self_apply(sr, raw)
     err_detail = f"detached self-apply exited without writing a result (pid {pid}, log: {log_path})"
     synthesized = _attach_post_merge_sha(
         {"ok": False, "code": "apply_error", "detail": err_detail},
         raw.get("repo"),
-        raw.get("base_head"),
+        pre_head,
     )
     return None, {
         "run_id": raw.get("run_id"),
@@ -750,7 +780,8 @@ def _launch_self_apply_async(
     spec_path = maint_dir / f"self-apply-{slug}.spec.json"
     staging_path = maint_dir / f"self-apply-{slug}.staging.json"
     result_path = maint_dir / f"self-apply-{slug}.result.json"
-    for stale in (staging_path, result_path):
+    pre_head_path = maint_dir / f"self-apply-{slug}.pre-head"
+    for stale in (staging_path, result_path, pre_head_path):
         try:
             if stale.exists() and not stale.is_symlink():
                 stale.unlink(missing_ok=True)
@@ -762,6 +793,7 @@ def _launch_self_apply_async(
         "branch": branch,
         "origin": origin,
         "base_head": base_head,
+        "pre_head_path": str(pre_head_path),
         "state_root": str(sr),
         "log_path": str(log_path),
         "staging_path": str(staging_path),
@@ -796,6 +828,7 @@ def _launch_self_apply_async(
         "branch": branch,
         "origin": origin,
         "base_head": base_head,
+        "pre_head_path": str(pre_head_path),
         "pid": proc.pid,
         "pgid": proc.pid,
         "pid_started_at": pid_started_at,
@@ -835,13 +868,28 @@ def _run_self_apply_exec(spec_path: str) -> int:
     import self_apply as self_apply_mod
     try:
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        pre_apply_head = _read_repo_main_head(spec.get("repo"))
+        pre_head_str = spec.get("pre_head_path")
+        if pre_apply_head and isinstance(pre_head_str, str) and pre_head_str:
+            try:
+                _write_private_nofollow(Path(pre_head_str), pre_apply_head)
+            except OSError:
+                pass
         try:
             out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
-            if not isinstance(out, dict):
-                out = {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"}
         except Exception as exc:  # noqa: BLE001
-            out = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
-        out = _attach_post_merge_sha(out, spec.get("repo"), spec.get("base_head"))
+            out = _attach_post_merge_sha(
+                {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"},
+                spec.get("repo"),
+                pre_apply_head or spec.get("base_head"),
+            )
+        else:
+            if not isinstance(out, dict):
+                out = _attach_post_merge_sha(
+                    {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"},
+                    spec.get("repo"),
+                    pre_apply_head or spec.get("base_head"),
+                )
         _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
         return 0 if out.get("ok") else 1
     finally:
@@ -868,7 +916,23 @@ def _run_self_apply_direct_fallback(
         err_path = Path(td) / "stderr.txt"
         proc = None
         timed_out = False
+        interrupted_sig: int | None = None
+        prev_handlers: dict[int, Any] = {}
         rc = 1
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            nonlocal interrupted_sig
+            interrupted_sig = signum
+            if proc is not None and _is_valid_pid(proc.pid):
+                _terminate_pgid(proc.pid, grace_s=2.0, pinned=True)
+            raise InterruptedError(f"interrupted by signal {signum}")
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
         with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             try:
                 proc = subprocess.Popen(
@@ -883,10 +947,17 @@ def _run_self_apply_direct_fallback(
             except subprocess.TimeoutExpired:
                 timed_out = True
                 rc = 124
+            except InterruptedError:
+                rc = 128 + (interrupted_sig or signal.SIGTERM)
             except (OSError, subprocess.SubprocessError) as exc:
                 err_fh.write(f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
                 rc = 1
             finally:
+                for sig, handler in prev_handlers.items():
+                    try:
+                        signal.signal(sig, handler)
+                    except (ValueError, OSError):
+                        pass
                 if proc is not None and _is_valid_pid(proc.pid):
                     _terminate_pgid(proc.pid, grace_s=2.0, pinned=True)
                     try:
@@ -895,7 +966,10 @@ def _run_self_apply_direct_fallback(
                         pass
         stdout = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
         stderr = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
-        if timed_out:
+        if interrupted_sig is not None:
+            suffix = f"Interrupted by signal {interrupted_sig}"
+            stderr = f"{stderr}\n{suffix}" if stderr else suffix
+        elif timed_out:
             suffix = f"TimeoutExpired: timed out after {timeout}s"
             stderr = f"{stderr}\n{suffix}" if stderr else suffix
         return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
@@ -924,7 +998,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
     try:
         if callable(run_ser):
             # Mutual exclusion is enforced inside `--self-apply-exec` via self-apply.lock
-            # so pueue and direct runs share one lock without self-deadlocking.
+            # so queued and direct runs share one lock without self-deadlocking.
             proc = run_ser(
                 exec_cmd,
                 timeout=timeout,
@@ -962,7 +1036,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
                 "detail": f"self-apply worker exited {proc.returncode} without writing result" + (f": {tail}" if tail else ""),
             },
             spec.get("repo"),
-            spec.get("base_head"),
+            _read_pre_apply_head(sr, spec),
         )
         _write_private_nofollow(result_path, json.dumps(fallback, ensure_ascii=False))
     wake.drop(sr, f"self-apply-{_slug(str(spec.get('run_id') or 'job'))}")

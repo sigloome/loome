@@ -1051,7 +1051,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         self.assertIs(mod1, mod2)
 
     def test_worker_non_adapter_timeout_writes_result_and_drops_wake(self) -> None:
-        """[WI-55bbcdff] non-adapter worker fallback uses flock+pgid timeout, writes result_path, and drops wake."""
+        """[WI-55bbcdff] non-adapter worker fallback uses own session+pgid timeout, writes result_path, and drops wake."""
         from core.workflow import wake
         spec_path = self.tmp / "w.spec.json"
         res_path = self.tmp / "w.result.json"
@@ -1209,6 +1209,98 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         rendered = rmod.render({**snap, "hitl": []})
         self.assertIn("awaiting reap", rendered)
         self.assertNotIn("Trues", rendered)
+
+    def test_terminate_process_group_kills_sigterm_ignoring_child_even_when_leader_exited(self) -> None:
+        """[WI-55bbcdff] terminate_process_group reaps leader zombie without skipping SIGKILL for SIGTERM-ignoring child."""
+        child_pid_file = self.tmp / "stubborn_child.pid"
+        script = (
+            "import pathlib, signal, subprocess, sys, time\n"
+            "child_code = 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'\n"
+            "c = subprocess.Popen([sys.executable, '-c', child_code])\n"
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid))\n"
+            "sys.exit(0)\n"
+        )
+        # Leader exits immediately after spawning a SIGTERM-ignoring child in the same process group.
+        proc = subprocess.Popen([sys.executable, "-c", script], start_new_session=True)
+        deadline = time.monotonic() + 5.0
+        while not child_pid_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text().strip())
+        # Wait for leader to become an exited zombie before calling terminate_process_group(..., proc=proc).
+        time.sleep(0.1)
+        self.mod_runner().terminate_process_group(proc.pid, grace_s=0.3, proc=proc)
+        self.assertTrue(_wait_dead(child_pid, timeout=3.0))
+
+    def mod_runner(self):
+        import importlib.util
+        mod_path = REPO / "adapters" / "macos" / "queue" / "pueue_runner.py"
+        spec = importlib.util.spec_from_file_location("pueue_runner_r3_test", mod_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_run_self_apply_exec_does_not_inject_sha_on_pre_merge_failure(self) -> None:
+        """[WI-55bbcdff] normal dicts returned by self_apply.apply never get sha injected even if main moved."""
+        repo = self._make_loome_repo_with_ready_run("r-nomerge", "autopilot/r-nomerge")
+        base_head = _git("rev-parse", "refs/heads/main", cwd=repo)
+        maint_dir = autopilot.ap_dir(self.sr) / "maintenance"
+        maint_dir.mkdir(parents=True, exist_ok=True)
+        spec_path = maint_dir / "r-nomerge.spec.json"
+        staging_path = maint_dir / "r-nomerge.staging.json"
+        result_path = maint_dir / "r-nomerge.result.json"
+        pre_head_path = maint_dir / "r-nomerge.pre-head"
+        spec_path.write_text(json.dumps({
+            "run_id": "r-nomerge", "repo": str(repo), "branch": "autopilot/r-nomerge",
+            "origin": "accepted", "base_head": base_head, "pre_head_path": str(pre_head_path),
+            "state_root": str(self.sr), "staging_path": str(staging_path),
+            "result_path": str(result_path),
+        }), encoding="utf-8")
+
+        # Simulate concurrent main movement before apply() returns pre-merge main_moved / check_failed.
+        for code in ("main_moved", "check_failed"):
+            def fake_apply(_repo, _branch, *, origin="accepted", _code=code):
+                (repo / f"concurrent-{_code}.txt").write_text("moved\n", encoding="utf-8")
+                _git("add", ".", cwd=repo)
+                _git("commit", "-q", "-m", f"concurrent {_code}", cwd=repo)
+                return {"ok": False, "code": _code, "detail": "pre-merge failure"}
+
+            with mock.patch.object(self_apply, "apply", side_effect=fake_apply):
+                rc = autopilot._run_self_apply_exec(str(spec_path))
+            self.assertEqual(rc, 1)
+            data = json.loads(staging_path.read_text(encoding="utf-8"))
+            self.assertEqual(data["code"], code)
+            self.assertNotIn("sha", data)
+            self.assertTrue(pre_head_path.is_file())
+
+    def test_poll_self_apply_falls_back_to_staging_path_when_result_missing(self) -> None:
+        """[WI-55bbcdff] exited worker with missing result_path falls back to staging_path (including ok: True)."""
+        maint_dir = autopilot.ap_dir(self.sr) / "maintenance"
+        maint_dir.mkdir(parents=True, exist_ok=True)
+        staging_path = maint_dir / "self-apply-r-stg.staging.json"
+        result_path = maint_dir / "self-apply-r-stg.result.json"
+        spec_path = maint_dir / "self-apply-r-stg.spec.json"
+        pre_head_path = maint_dir / "self-apply-r-stg.pre-head"
+        spec_path.write_text("{}", encoding="utf-8")
+        pre_head_path.write_text("b" * 40, encoding="utf-8")
+        staging_path.write_text(json.dumps({"ok": True, "sha": "c" * 40}), encoding="utf-8")
+        raw = {
+            "kind": "self-apply", "run_id": "r-stg", "repo": "/x", "branch": "autopilot/x",
+            "pid": 999999, "pgid": 999999, "pid_started_at": "old", "boot_time": "boot-1",
+            "started_at": "2026-12-24T04:00:00Z", "log_path": "",
+            "staging_path": str(staging_path), "result_path": str(result_path),
+            "spec_path": str(spec_path), "pre_head_path": str(pre_head_path),
+        }
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw))
+        view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view)
+        self.assertIsNotNone(reaped)
+        self.assertEqual(reaped["result"], {"ok": True, "sha": "c" * 40})
+        self.assertFalse(staging_path.exists())
+        self.assertFalse(spec_path.exists())
+        self.assertFalse(pre_head_path.exists())
+        self.assertFalse(autopilot.active_self_apply_path(self.sr).exists())
 
 
 if __name__ == "__main__":
