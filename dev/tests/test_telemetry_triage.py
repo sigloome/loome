@@ -314,7 +314,7 @@ class TelemetryTriageTests(unittest.TestCase):
             summary="Signal group fp:p1: 2 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
         )
-        _add_item(
+        p2 = _add_item(
             self.q,
             ref="fp:p2",
             title="[permission] Bash: denied chmod",
@@ -356,8 +356,13 @@ class TelemetryTriageTests(unittest.TestCase):
         # Closing a proposal suppresses re-opening when no newer signal arrived.
         perm_hitl = [h for h in open_hitl if (h.get("origin") or {}).get("cluster_key") == "permission:bash:loome"][0]
         hitl.answer(self.sr, perm_hitl["id"], "decline", by="owner")
+        closed_perm = hitl.get(self.sr, perm_hitl["id"])
+        closed_perm_dt = dt.datetime.fromisoformat(str(closed_perm["updated_at"]).replace("Z", "+00:00"))
+        pre_close_perm_ts = (closed_perm_dt - dt.timedelta(seconds=5)).isoformat()
+        for item_id in (p1["id"], p2["id"]):
+            self.q.mutate(item_id, lambda row, ts=pre_close_perm_ts: row.__setitem__("updated_at", ts) or {})
         res3 = telemetry_triage.triage(
-            self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
+            self.q, sr=self.sr, apply=True, now_dt=closed_perm_dt, hitl_open=opener,
         )
         perm_prop3 = [p for p in res3["proposals"] if p["cluster_key"] == "permission:bash:loome"][0]
         self.assertFalse(perm_prop3["already_open"])
@@ -365,17 +370,17 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertIsNone(perm_prop3["hitl_id"])
 
         # A newer signal arriving AFTER the closed proposal's updated_at re-opens a fresh proposal.
-        future_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
+        future_ts = (closed_perm_dt + dt.timedelta(seconds=60)).isoformat()
         self.q.mutate(p1["id"], lambda it: it.__setitem__("updated_at", future_ts) or {})
         res4 = telemetry_triage.triage(
-            self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
+            self.q, sr=self.sr, apply=True, now_dt=closed_perm_dt + dt.timedelta(seconds=65), hitl_open=opener,
         )
         perm_prop4 = [p for p in res4["proposals"] if p["cluster_key"] == "permission:bash:loome"][0]
         self.assertFalse(perm_prop4["suppressed"])
         self.assertIsNotNone(perm_prop4["hitl_id"])
 
     def test_proposal_suppressed_while_cluster_active_owner_held_and_pre_close(self) -> None:
-        p1 = _add_item(
+        _add_item(
             self.q,
             ref="fp:p_active1",
             title="[permission] Bash: denied git push",
@@ -522,7 +527,11 @@ class TelemetryTriageTests(unittest.TestCase):
             duplicate_of=None, auto_start=False, due=None, revisit_at=None, trigger=None,
             clear_trigger=False, waiting_on=None, repro=None, fixed_in=None, queue_repro=False,
         ))
-        suppressed_pre = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        closed_w1_dt = telemetry_triage._closed_cluster_dt(self.q.load(w1_id)[0])
+        self.assertIsNotNone(closed_w1_dt)
+        pre_decline_ts = (closed_w1_dt - dt.timedelta(seconds=5)).isoformat()
+        self.q.mutate(bash2["id"], lambda it: it.__setitem__("updated_at", pre_decline_ts) or {})
+        suppressed_pre = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=closed_w1_dt)
         self.assertEqual(suppressed_pre["counts"]["promoted"], 0)
         self.assertEqual(suppressed_pre["deferred"][0]["reason"], "suppressed_after_close")
         self.assertEqual(self.q.load(bash2["id"])[0]["status"], "intake")
@@ -535,9 +544,11 @@ class TelemetryTriageTests(unittest.TestCase):
             summary="Signal group fp:bash3: 1 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
         )
-        newer_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
+        newer_ts = (closed_w1_dt + dt.timedelta(seconds=60)).isoformat()
         self.q.mutate(bash3["id"], lambda it: it.__setitem__("updated_at", newer_ts) or {})
-        wave2 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        wave2 = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=closed_w1_dt + dt.timedelta(seconds=65),
+        )
         self.assertEqual(wave2["counts"]["promoted"], 1)
         w2_promo = wave2["promoted"][0]
         self.assertEqual(w2_promo["cluster_ref"], f"{w1_ref}:w2")
@@ -556,7 +567,11 @@ class TelemetryTriageTests(unittest.TestCase):
         )
         self.q.start(SimpleNamespace(id=w2_promo["id"], by="autopilot", force=False), self.tmp, self.tmp)
         self.q.complete(SimpleNamespace(id=w2_promo["id"], by="autopilot", result="fixed"))
-        after_done = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        closed_w2_dt = telemetry_triage._closed_cluster_dt(self.q.load(w2_promo["id"])[0])
+        self.assertIsNotNone(closed_w2_dt)
+        pre_fix_ts = (closed_w2_dt - dt.timedelta(seconds=5)).isoformat()
+        self.q.mutate(pre_fix["id"], lambda it: it.__setitem__("updated_at", pre_fix_ts) or {})
+        after_done = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=closed_w2_dt)
         self.assertEqual(after_done["counts"]["promoted"], 0)
         self.assertEqual(after_done["deferred"][0]["reason"], "suppressed_after_close")
         self.assertEqual(self.q.load(pre_fix["id"])[0]["status"], "intake")
@@ -708,12 +723,14 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(len(hitl.list_items(self.sr, status="open")), 1)
 
     def test_cli_triage_telemetry_dry_run_apply_and_fail_closed(self) -> None:
+        fresh_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
         sig = _add_item(
             self.q,
             ref="fp:cli1",
             title="[tool_error] Bash: cli test",
             summary="Signal group fp:cli1: 3 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         proj_cfg = self.tmp / "project.json"
         proj_cfg.write_text(json.dumps({"delivery": {"project": "loome"}}), encoding="utf-8")
@@ -770,6 +787,7 @@ class TelemetryTriageTests(unittest.TestCase):
             title="[tool_error] Edit: cli p2 test",
             summary="Signal group fp:cli_p2: 2 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         stale_10 = _add_item(
             self.q,
@@ -796,6 +814,7 @@ class TelemetryTriageTests(unittest.TestCase):
             title="[tool_error] Write: cli p1 test",
             summary="Signal group fp:cli_p1: 2 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         p1_res = run_cli("triage-telemetry", "--no-sync")
         self.assertEqual(p1_res["data"]["priority"], "P1")
@@ -803,12 +822,14 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(self.q.load(p1_res["data"]["promoted"][0]["id"])[0]["priority"], "P1")
 
     def test_cli_proposal_notify_and_hitl_answer_accept_and_decline(self) -> None:
+        fresh_iso = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).isoformat().replace("+00:00", "Z")
         perm_sig = _add_item(
             self.q,
             ref="fp:cli_perm1",
             title="[permission] Bash: allow test cmd",
             summary="Signal group fp:cli_perm1: 2 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         nudge_sig = _add_item(
             self.q,
@@ -816,6 +837,7 @@ class TelemetryTriageTests(unittest.TestCase):
             title="[nudge] Edit: rule reminder",
             summary="Signal group fp:cli_nudge1: 1 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         proj_cfg = self.tmp / "project.json"
         proj_cfg.write_text(json.dumps({"delivery": {"project": "loome"}}), encoding="utf-8")
@@ -884,6 +906,7 @@ class TelemetryTriageTests(unittest.TestCase):
             title="[nudge] Edit: new rule reminder",
             summary="Signal group fp:cli_nudge2: 1 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
+            received_at=fresh_iso,
         )
         re_dec = run_delivery("hitl", "answer", nudge_h["id"], "decline", "--by", "owner")
         self.assertIsNone(re_dec["data"]["telemetry_cluster"])
