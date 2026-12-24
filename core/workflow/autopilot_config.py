@@ -349,9 +349,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(f"autopilot config {path}: 'bot.enabled' must be bool")
         if "enabled_hosts" in bot:
             hosts = bot["enabled_hosts"]
-            if not isinstance(hosts, list) or not all(isinstance(h, str) and h.strip() for h in hosts):
+            if not isinstance(hosts, list) or not all(
+                isinstance(h, str) and bool(normalize_host(h)) for h in hosts
+            ):
                 raise AutopilotConfigError(
-                    f"autopilot config {path}: 'bot.enabled_hosts' must be a list of non-empty strings"
+                    f"autopilot config {path}: 'bot.enabled_hosts' must be a list of non-empty hostnames"
                 )
     return _merge(DEFAULTS, data)
 
@@ -382,20 +384,51 @@ def bot_status(
       appears in `bot.enabled_hosts` (even if `bot.enabled` is true).
     - Otherwise, the bot follows `bot.enabled` (default `False`).
     """
+    host = normalize_host(hostname) if hostname is not None else current_host()
     if isinstance(cfg_or_state_root, dict):
         cfg = cfg_or_state_root
     else:
         cfg = load(cfg_or_state_root)
     raw_bot = cfg.get("bot")
-    bot_cfg = raw_bot if isinstance(raw_bot, dict) else {}
+    if raw_bot is not None and not isinstance(raw_bot, dict):
+        return {
+            "enabled": False,
+            "host": host,
+            "configured_enabled": False,
+            "enabled_hosts": [],
+            "reason": "invalid_config: 'bot' must be a dict",
+        }
+    bot_cfg = raw_bot or {}
+    if "enabled" in bot_cfg and not isinstance(bot_cfg["enabled"], bool):
+        return {
+            "enabled": False,
+            "host": host,
+            "configured_enabled": False,
+            "enabled_hosts": [],
+            "reason": "invalid_config: 'bot.enabled' must be bool",
+        }
     configured_enabled = bool(bot_cfg.get("enabled", False))
     raw_hosts = bot_cfg.get("enabled_hosts")
-    hosts = [
-        normalize_host(h)
-        for h in (raw_hosts if isinstance(raw_hosts, list) else [])
-        if isinstance(h, str) and normalize_host(h)
-    ]
-    host = normalize_host(hostname) if hostname is not None else current_host()
+    if raw_hosts is not None and not isinstance(raw_hosts, list):
+        return {
+            "enabled": False,
+            "host": host,
+            "configured_enabled": configured_enabled,
+            "enabled_hosts": [],
+            "reason": "invalid_config: 'bot.enabled_hosts' must be a list",
+        }
+    hosts: list[str] = []
+    for entry in raw_hosts or []:
+        norm = normalize_host(entry) if isinstance(entry, str) else ""
+        if not norm:
+            return {
+                "enabled": False,
+                "host": host,
+                "configured_enabled": configured_enabled,
+                "enabled_hosts": [],
+                "reason": "invalid_config: 'bot.enabled_hosts' contains an invalid hostname",
+            }
+        hosts.append(norm)
     if hosts:
         if host and host in hosts:
             enabled = True

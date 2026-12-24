@@ -95,11 +95,29 @@ class BotHostConfigTests(unittest.TestCase):
             {"bot": {"enabled": "yes"}},
             {"bot": {"enabled_hosts": "macmini"}},
             {"bot": {"enabled_hosts": [""]}},
+            {"bot": {"enabled_hosts": ["."]}},
+            {"bot": {"enabled_hosts": ["..."]}},
+            {"bot": {"enabled_hosts": [".local"]}},
+            {"bot": {"enabled_hosts": [" .local. "]}},
             {"bot": {"enabled_hosts": [123]}},
         ):
             self._write_cfg(bad)
             with self.subTest(bad=bad), self.assertRaises(autopilot_config.AutopilotConfigError):
                 autopilot_config.load(self.sr)
+
+    def test_bot_status_raw_dict_fails_closed_on_invalid_hosts(self) -> None:
+        for bad in (
+            {"bot": True},
+            {"bot": {"enabled": True, "enabled_hosts": "macmini"}},
+            {"bot": {"enabled": True, "enabled_hosts": ["."]}},
+            {"bot": {"enabled": True, "enabled_hosts": [".local"]}},
+            {"bot": {"enabled": True, "enabled_hosts": [123]}},
+            {"bot": {"enabled": "yes"}},
+        ):
+            with self.subTest(bad=bad):
+                status = autopilot_config.bot_status(bad, hostname="macmini")
+                self.assertFalse(status["enabled"])
+                self.assertTrue(status["reason"].startswith("invalid_config"), status)
 
     def test_loome_host_env_override(self) -> None:
         with patch.dict(os.environ, {"LOOME_HOST": "MacMini.local."}):
@@ -124,12 +142,21 @@ class BotLaunchdGateTests(unittest.TestCase):
 
     def test_install_refuses_bot_agent_when_disabled_and_allows_when_enabled(self) -> None:
         with patch.dict(os.environ, {"LOOME_HOST": "workstation"}):
-            with self.assertRaisesRegex(ValueError, "DingTalk bot is disabled"):
+            with self.assertRaisesRegex(ValueError, "channel bot is disabled"):
                 self.mgr.install_agent(
                     "com.loome.bot.dws",
                     _plist("com.loome.bot.dws"),
                     home=self.home,
                     state_root=self.sr,
+                    load=False,
+                )
+            # state_root=None must also fail closed using <home>/.loome/local (or $LOOME_STATE_ROOT).
+            with self.assertRaisesRegex(ValueError, "channel bot is disabled"):
+                self.mgr.install_agent(
+                    "com.loome.bot.dws",
+                    _plist("com.loome.bot.dws"),
+                    home=self.home,
+                    state_root=None,
                     load=False,
                 )
             # Non-bot agents are unaffected.
@@ -152,6 +179,45 @@ class BotLaunchdGateTests(unittest.TestCase):
                 load=False,
             )
             self.assertTrue(ok_bot["ok"])
+        with patch.dict(os.environ, {"LOOME_HOST": "macmini", "LOOME_STATE_ROOT": str(self.sr)}):
+            ok_env = self.mgr.install_agent(
+                "com.loome.bot.dws",
+                _plist("com.loome.bot.dws"),
+                home=self.home,
+                state_root=None,
+                load=False,
+            )
+            self.assertTrue(ok_env["ok"])
+
+    def test_doctor_uses_core_autopilot_config_without_repo_on_sys_path(self) -> None:
+        # Simulate install/loome.py where REPO is not on sys.path.
+        self._write_cfg({"bot": {"enabled": True, "enabled_hosts": [".local"]}})
+        with patch.dict(os.environ, {"LOOME_HOST": "macmini"}):
+            # Install using a valid config first.
+            valid_sr = self.root / "valid-state"
+            valid_sr.mkdir()
+            valid_cfg = autopilot_config.config_path(valid_sr)
+            valid_cfg.parent.mkdir(parents=True, exist_ok=True)
+            valid_cfg.write_text(json.dumps({"bot": {"enabled": True, "enabled_hosts": ["macmini"]}}), encoding="utf-8")
+            self.mgr.install_agent(
+                "com.loome.bot.dws",
+                _plist("com.loome.bot.dws"),
+                home=self.home,
+                state_root=valid_sr,
+                load=False,
+            )
+        saved_sys_path = list(sys.path)
+        try:
+            sys.path = [p for p in sys.path if Path(p or ".").resolve() != REPO.resolve()]
+            self.mgr._AUTOPILOT_CONFIG_CACHE.clear()
+            with patch.dict(os.environ, {"LOOME_HOST": "macmini"}):
+                problems, warnings, _info = self.mgr.doctor_check(
+                    {"host": self.home, "root": REPO, "state_root": self.sr}
+                )
+        finally:
+            sys.path = saved_sys_path
+        self.assertEqual(problems, [])
+        self.assertTrue(any("invalid_config" in w for w in warnings), warnings)
 
     def test_doctor_warns_when_bot_agent_installed_on_disabled_host(self) -> None:
         self._write_cfg({"bot": {"enabled": True, "enabled_hosts": ["macmini"]}})

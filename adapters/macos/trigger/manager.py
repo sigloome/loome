@@ -14,13 +14,12 @@ Safety invariants:
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
-import platform
 import plistlib
 import re
 import shutil
-import socket
 import subprocess
 import tempfile
 from pathlib import Path
@@ -81,60 +80,55 @@ def gui_domain(uid: int | None = None) -> str:
     return f"gui/{resolved}"
 
 
-def _normalize_host(name: str | None) -> str:
-    raw = str(name or "").strip().rstrip(".").lower()
-    if raw.endswith(".local"):
-        raw = raw[: -len(".local")]
-    return raw
+_AUTOPILOT_CONFIG_CACHE: dict[Path, Any] = {}
 
 
-def _current_host() -> str:
-    raw = os.environ.get("LOOME_HOST", "").strip() or socket.gethostname() or platform.node()
-    return _normalize_host(raw)
+def _resolve_state_root(state_root: str | Path | None, *, home: str | Path | None = None) -> Path:
+    """Resolve the state root for bot gating (explicit arg -> $LOOME_STATE_ROOT -> <home>/.loome/local)."""
+    if state_root is not None:
+        return Path(state_root).expanduser()
+    env_sr = os.environ.get("LOOME_STATE_ROOT", "").strip()
+    if env_sr:
+        return Path(env_sr).expanduser()
+    base = Path(home).expanduser() if home is not None else Path.home()
+    return base / ".loome" / "local"
 
 
-def _bot_status_for_state_root(state_root: str | Path, *, hostname: str | None = None) -> dict[str, Any]:
-    """Evaluate `<state-root>/config/autopilot.json` bot host gate without importing core when standalone."""
+def _load_autopilot_config(loome_root: str | Path | None = None) -> Any:
+    """Load `core/workflow/autopilot_config.py` directly so callers without LOOME_ROOT on sys.path share it."""
+    root = Path(loome_root).expanduser().resolve() if loome_root is not None else Path(__file__).resolve().parents[3]
+    cfg_py = root / "core" / "workflow" / "autopilot_config.py"
+    cached = _AUTOPILOT_CONFIG_CACHE.get(cfg_py)
+    if cached is not None:
+        return cached
+    spec = importlib.util.spec_from_file_location("loome_core_workflow_autopilot_config", cfg_py)
+    if spec is None or spec.loader is None:
+        raise ValueError(f"cannot load autopilot_config from {cfg_py}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _AUTOPILOT_CONFIG_CACHE[cfg_py] = mod
+    return mod
+
+
+def _bot_status_for_state_root(
+    state_root: str | Path,
+    *,
+    loome_root: str | Path | None = None,
+    hostname: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate `<state-root>/config/autopilot.json` bot host gate using `core/workflow/autopilot_config.py`."""
     try:
-        from core.workflow import autopilot_config  # type: ignore[import-not-found]
-        return autopilot_config.bot_status(state_root, hostname=hostname)
-    except ImportError:
-        pass
-    except Exception as exc:  # noqa: BLE001 - fail-closed on invalid config
-        host = _normalize_host(hostname) if hostname is not None else _current_host()
-        return {"enabled": False, "host": host, "configured_enabled": False, "enabled_hosts": [], "reason": f"invalid_config: {exc}"}
-
-    cfg_path = Path(state_root).expanduser() / "config" / "autopilot.json"
-    host = _normalize_host(hostname) if hostname is not None else _current_host()
-    if cfg_path.is_symlink() or cfg_path.parent.is_symlink():
-        return {"enabled": False, "host": host, "configured_enabled": False, "enabled_hosts": [], "reason": "invalid_config: symlink"}
-    if not cfg_path.is_file():
-        return {"enabled": False, "host": host, "configured_enabled": False, "enabled_hosts": [], "reason": "disabled_by_default"}
-    try:
-        data = json.loads(cfg_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("must be a JSON object")
-        raw_bot = data.get("bot")
-        if raw_bot is not None and not isinstance(raw_bot, dict):
-            raise ValueError("'bot' must be dict")
-        bot_cfg = raw_bot or {}
-        if "enabled" in bot_cfg and not isinstance(bot_cfg["enabled"], bool):
-            raise ValueError("'bot.enabled' must be bool")
-        raw_hosts = bot_cfg.get("enabled_hosts")
-        if raw_hosts is not None and (not isinstance(raw_hosts, list) or not all(isinstance(h, str) and h.strip() for h in raw_hosts)):
-            raise ValueError("'bot.enabled_hosts' must be a list of non-empty strings")
-    except Exception as exc:  # noqa: BLE001 - fail-closed on invalid config
-        return {"enabled": False, "host": host, "configured_enabled": False, "enabled_hosts": [], "reason": f"invalid_config: {exc}"}
-
-    configured_enabled = bool(bot_cfg.get("enabled", False))
-    hosts = [_normalize_host(h) for h in (raw_hosts or []) if _normalize_host(h)]
-    if hosts:
-        if host and host in hosts:
-            return {"enabled": True, "host": host, "configured_enabled": configured_enabled, "enabled_hosts": hosts, "reason": "enabled_by_host_allowlist"}
-        return {"enabled": False, "host": host, "configured_enabled": configured_enabled, "enabled_hosts": hosts, "reason": "disabled_host_not_allowed"}
-    if configured_enabled:
-        return {"enabled": True, "host": host, "configured_enabled": True, "enabled_hosts": [], "reason": "enabled_by_config"}
-    return {"enabled": False, "host": host, "configured_enabled": False, "enabled_hosts": [], "reason": "disabled_by_default"}
+        mod = _load_autopilot_config(loome_root)
+        return mod.bot_status(state_root, hostname=hostname)
+    except (OSError, ValueError) as exc:
+        # Fail closed on missing module, symlink, invalid JSON, or invalid config schema.
+        return {
+            "enabled": False,
+            "host": hostname or os.environ.get("LOOME_HOST", "").strip().lower(),
+            "configured_enabled": False,
+            "enabled_hosts": [],
+            "reason": f"invalid_config: {exc}",
+        }
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
@@ -294,11 +288,12 @@ def install_agent(
     if parsed.get("Label") != clean_label:
         raise ValueError(f"plist Label {parsed.get('Label')!r} does not match {clean_label!r}")
 
-    if clean_label.startswith(BOT_LABEL_PREFIX) and state_root is not None:
-        bstat = _bot_status_for_state_root(state_root)
+    if clean_label.startswith(BOT_LABEL_PREFIX):
+        resolved_sr = _resolve_state_root(state_root, home=home)
+        bstat = _bot_status_for_state_root(resolved_sr)
         if not bstat["enabled"]:
             raise ValueError(
-                f"refusing to install {clean_label}: DingTalk bot is disabled on host "
+                f"refusing to install {clean_label}: channel bot is disabled on host "
                 f"{bstat['host']!r} ({bstat['reason']}). Enable it in "
                 "<state-root>/config/autopilot.json via bot.enabled=true or bot.enabled_hosts."
             )
@@ -564,11 +559,12 @@ def doctor_check(ctx: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
                 f"stale trigger: {lbl} ({plist}): target missing ({', '.join(missing)})"
             )
             continue
-        if lbl.startswith(BOT_LABEL_PREFIX) and state_root is not None:
-            bstat = _bot_status_for_state_root(state_root)
+        if lbl.startswith(BOT_LABEL_PREFIX):
+            resolved_sr = _resolve_state_root(state_root, home=home)
+            bstat = _bot_status_for_state_root(resolved_sr, loome_root=loome_root)
             if not bstat["enabled"]:
                 warnings.append(
-                    f"bot trigger {lbl} ({plist}) is installed, but DingTalk bot is disabled on "
+                    f"bot trigger {lbl} ({plist}) is installed, but channel bot is disabled on "
                     f"host {bstat['host']!r} ({bstat['reason']})"
                 )
         info.append(f"trigger ({lbl}): installed ({plist})")
