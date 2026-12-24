@@ -296,11 +296,11 @@ sys.exit(2)
         self.assertTrue(_wait_dead(child_pid))
 
     def test_run_serialized_pueue_timeout_kills_task_and_reaps_pgid(self) -> None:
-        """[WI-55bbcdff] pueue timeout calls pueue kill and terminates recorded child process group."""
+        """[WI-55bbcdff] pueue timeout calls pueue kill and remove, and terminates recorded child process group."""
         state_file = self.tmp / "pueue_to_state.json"
         child_pid_file = self.tmp / "pueue_child.pid"
         state_file.write_text(json.dumps({"groups": {"tests": {"status": "Running", "parallel_tasks": 1}},
-                                          "tasks": {}, "next_id": 1, "killed": []}), encoding="utf-8")
+                                          "tasks": {}, "next_id": 1, "killed": [], "removed": []}), encoding="utf-8")
         stub_pueue = _make_executable(self.tmp / "pueue_to", f"""#!{sys.executable}
 import json, pathlib, subprocess, sys, time
 sf = pathlib.Path({str(state_file)!r})
@@ -329,6 +329,10 @@ if cmd == "kill":
     st["killed"].append(args[-1])
     sf.write_text(json.dumps(st))
     sys.exit(0)
+if cmd == "remove":
+    st["removed"].append(args[-1])
+    sf.write_text(json.dumps(st))
+    sys.exit(0)
 if cmd == "log":
     sys.exit(0)
 sys.exit(2)
@@ -354,9 +358,63 @@ sys.exit(2)
         self.assertIn("TimeoutExpired", res.stderr)
         st = json.loads(state_file.read_text())
         self.assertEqual(st["killed"], ["1"])
+        self.assertEqual(st["removed"], ["1"])
         # Wait briefly for pgid kill to settle (when child started before timeout).
         if child_pid_file.is_file():
             self.assertTrue(_wait_dead(int(child_pid_file.read_text().strip())))
+
+    def test_bool_pgid_rejected_and_paused_group_falls_back(self) -> None:
+        """[WI-55bbcdff] bool pgid never signals PGID 1; paused pueue group falls back to direct execution."""
+        with mock.patch.object(self.mod.os, "killpg") as killpg_mock:
+            self.mod.terminate_process_group(True)
+            self.mod.terminate_process_group(False)
+            killpg_mock.assert_not_called()
+
+        paused_pueue = _make_executable(self.tmp / "pueue_paused", f"""#!{sys.executable}
+import json, sys
+if sys.argv[1:] == ["status", "--json"]:
+    print(json.dumps({{"tasks": {{}}, "groups": {{"tests": {{"status": "Paused", "parallel_tasks": 1}}}}}}))
+    sys.exit(0)
+sys.exit(9)
+""")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOOME_NO_PUEUE", None)
+            res = self.mod.run_serialized(
+                [sys.executable, "-c", "print('direct-fallback')"],
+                group="tests",
+                pueue_bin=str(paused_pueue),
+                qos=False,
+                timeout=15,
+            )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(res.stdout.strip(), "direct-fallback")
+
+    def test_taskpolicy_probe_fallbacks_on_exit_70(self) -> None:
+        """[WI-55bbcdff] system taskpolicy -b exit 70 falls back to -c background, or unwrapped if both fail."""
+        cmd = [sys.executable, "-c", "print('ok')"]
+        fake_tp = "/usr/sbin/taskpolicy"
+        self.mod._TASKPOLICY_FLAGS_CACHE.clear()
+        with mock.patch.object(self.mod.sys, "platform", "darwin"), \
+                mock.patch.object(self.mod.os.path, "isfile", return_value=True), \
+                mock.patch.object(self.mod.os, "access", return_value=True), \
+                mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOOME_NO_TASKPOLICY", None)
+            # Case 1: -b returns 70, -c background returns 0
+            def fake_probe_c(argv, **kwargs):
+                if "-b" in argv:
+                    return subprocess.CompletedProcess(argv, 70, "", "")
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            with mock.patch.object(self.mod.subprocess, "run", side_effect=fake_probe_c):
+                self.assertEqual(self.mod.wrap_background_cmd(cmd), [fake_tp, "-c", "background", *cmd])
+
+            # Case 2: both -b and -c background fail -> unwrapped
+            self.mod._TASKPOLICY_FLAGS_CACHE.clear()
+            with mock.patch.object(
+                self.mod.subprocess, "run",
+                side_effect=lambda argv, **kw: subprocess.CompletedProcess(argv, 70, "", ""),
+            ):
+                self.assertEqual(self.mod.wrap_background_cmd(cmd), cmd)
+        self.mod._TASKPOLICY_FLAGS_CACHE.clear()
 
 
 class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
@@ -593,6 +651,172 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         self.assertEqual(pid, 1234)
         called_cmd = popen_mock.call_args.args[0]
         self.assertEqual(called_cmd[:2], ["/usr/sbin/taskpolicy", "-b"])
+
+    def test_reboot_and_pid_reuse_never_signal_unrelated_pgid_and_bool_rejected(self) -> None:
+        """[WI-55bbcdff] bool pid rejected; reboot and PID reuse skip _terminate_pgid when reaping."""
+        self.assertEqual(autopilot.SELF_APPLY_TIMEOUT, 3600)
+        self.assertFalse(autopilot._pid_is_alive(True))
+        with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=None), \
+                mock.patch.object(autopilot.os, "killpg") as killpg_mock:
+            autopilot._terminate_pgid(True)
+            killpg_mock.assert_not_called()
+
+        # Reboot mismatch: check_process returns exited, _terminate_pgid must NOT be called.
+        raw_reboot = {
+            "kind": "self-apply", "run_id": "r-boot", "repo": "/x", "branch": "autopilot/x",
+            "pid": 99999, "pgid": 99999, "pid_started_at": "old-start", "boot_time": "boot-OLD",
+            "started_at": "2026-12-24T03:00:00Z", "log_path": "",
+            "result_path": str(self.sr / "autopilot" / "maintenance" / "r-boot.result.json"),
+            "spec_path": str(self.sr / "autopilot" / "maintenance" / "r-boot.spec.json"),
+        }
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw_reboot))
+        with mock.patch.object(autopilot, "_terminate_pgid") as term_mock:
+            view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view)
+        self.assertIsNotNone(reaped)
+        self.assertEqual(reaped["result"]["code"], "apply_error")
+        term_mock.assert_not_called()
+
+        # PID reuse on same boot: pid exists with different start time -> must NOT call _terminate_pgid.
+        raw_reuse = {**raw_reboot, "boot_time": "boot-1", "pid": os.getpid(), "pgid": os.getpid(),
+                     "pid_started_at": "definitely-not-my-start-time"}
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw_reuse))
+        with mock.patch.object(autopilot, "_terminate_pgid") as term_mock:
+            view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view)
+        self.assertIsNotNone(reaped)
+        term_mock.assert_not_called()
+
+    def test_launch_prechecks_symlink_and_cleans_child_on_state_write_error(self) -> None:
+        """[WI-55bbcdff] symlinked active state blocks Popen; write failure terminates spawned child."""
+        repo = self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
+        ap_path = autopilot.active_self_apply_path(self.sr)
+        ap_path.parent.mkdir(parents=True, exist_ok=True)
+        ap_path.symlink_to(self.tmp / "outside.json")
+        with mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
+            with self.assertRaises(OSError):
+                autopilot._launch_self_apply_async(self.sr, "r1", str(repo), "autopilot/r1", reader=self.reader)
+            popen_mock.assert_not_called()
+        ap_path.unlink()
+
+        real_write = autopilot._write_private_nofollow
+
+        def fail_active(path, text):
+            if Path(path) == ap_path:
+                raise OSError("disk full")
+            return real_write(path, text)
+
+        with mock.patch.object(autopilot, "_write_private_nofollow", side_effect=fail_active), \
+                mock.patch.object(autopilot, "_terminate_pgid") as term_mock, \
+                mock.patch.object(autopilot.liveness, "process_started_at", return_value="start-1"), \
+                mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
+            proc_mock = mock.Mock(pid=77777)
+            popen_mock.return_value = proc_mock
+            with self.assertRaises(OSError):
+                autopilot._launch_self_apply_async(self.sr, "r1", str(repo), "autopilot/r1", reader=self.reader)
+            term_mock.assert_called_once_with(77777, grace_s=1.0)
+
+    def test_ready_reconcile_send_and_messages_guard_self_apply_pending(self) -> None:
+        """[WI-55bbcdff] ready_reconcile marks undecided; send() refuses; _messages() skips while self_apply_pending."""
+        import ready_reconcile
+        from core.workflow import wake
+        self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
+        store = RunStore(default_db_path(self.sr))
+        row = store.get_run("r1")
+        sa = dict(row["start_args"])
+        sa["autopilot"]["self_apply_pending"] = True
+        store.set_fields("r1", start_args=sa)
+        row = store.get_run("r1")
+
+        # ready_reconcile must classify as undecided
+        inspected = ready_reconcile._inspect_run(self.sr, row, ready_reconcile._WorkIndex(None), {}, None)
+        self.assertEqual(inspected["classification"], "undecided")
+
+        # autopilot.send() must refuse while self_apply_pending
+        with self.assertRaises(autopilot.AutopilotError) as ctx:
+            autopilot.send(self.sr, "r1", "please also tweak docs")
+        self.assertIn("self-apply", str(ctx.exception))
+
+        # autopilot._messages() must skip even if a message is already queued
+        wake.write_inbox_message(self.sr, "r1", "queued msg")
+        out = {"held_messages": [], "messages": []}
+        autopilot._messages(self.sr, store, out)
+        self.assertEqual(out["messages"], [])
+        self.assertEqual(store.get_run("r1")["status"], "ready")
+
+    def test_denials_gate_raised_persists_across_self_apply_waiting(self) -> None:
+        """[WI-55bbcdff] denials_gate_raised survives self_apply_waiting ticks and reaches _maybe_auto_continue."""
+        self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
+        self._make_loome_repo_with_ready_run("r2", "autopilot/r2")
+        real_popen = subprocess.Popen
+        procs: list[subprocess.Popen] = []
+
+        def fake_spawn(argv, **kwargs):
+            if "--self-apply-worker" not in argv:
+                return real_popen(argv, **kwargs)
+            p = real_popen([sys.executable, "-c", "import time; time.sleep(10)"], start_new_session=True)
+            procs.append(p)
+            return p
+
+        self.addCleanup(lambda: [p.kill() for p in procs if p.poll() is None])
+
+        real_raise = autopilot._raise_denials
+
+        def fake_raise(row, sa, items, out):
+            return ["gate-item-1"] if row["run_id"] == "r2" else real_raise(row, sa, items, out)
+
+        with mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn), \
+                mock.patch.object(autopilot, "_raise_denials", side_effect=fake_raise):
+            self._tick()
+            r2 = RunStore(default_db_path(self.sr)).get_run("r2")
+            r2_ap = r2["start_args"]["autopilot"]
+            self.assertTrue(r2_ap.get("denials_raised"))
+            self.assertTrue(r2_ap.get("denials_gate_raised"))
+
+            # Finish r1 so r2 enters self_apply with denials_gate_raised carried forward!
+            raw = autopilot._read_active_self_apply_raw(self.sr)
+            Path(raw["result_path"]).write_text(json.dumps({"ok": True, "sha": "a" * 40}), encoding="utf-8")
+            procs[0].kill()
+            procs[0].wait(timeout=5)
+            self._tick()
+            r2_after = RunStore(default_db_path(self.sr)).get_run("r2")
+            self.assertTrue(r2_after["start_args"]["autopilot"].get("self_apply_gate_raised"))
+
+    def test_worker_non_adapter_timeout_writes_result_and_drops_wake(self) -> None:
+        """[WI-55bbcdff] non-adapter worker fallback uses flock+pgid timeout, writes result_path, and drops wake."""
+        from core.workflow import wake
+        spec_path = self.tmp / "w.spec.json"
+        res_path = self.tmp / "w.result.json"
+        spec_path.write_text(json.dumps({
+            "run_id": "r-fb", "repo": str(self.tmp / "no-repo"), "branch": "autopilot/x",
+            "origin": "accepted", "state_root": str(self.sr), "log_path": str(self.tmp / "w.log"),
+            "result_path": str(res_path), "group": "tests", "timeout": 1,
+        }), encoding="utf-8")
+        # Force non-adapter path + adapter-exception path
+        with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=None), \
+                mock.patch.object(autopilot.subprocess, "Popen") as popen_mock, \
+                mock.patch.object(autopilot, "_terminate_pgid") as term_mock:
+            proc_mock = mock.Mock(pid=88888)
+            proc_mock.wait.side_effect = [subprocess.TimeoutExpired(["x"], 1), 0]
+            popen_mock.return_value = proc_mock
+            rc = autopilot._run_self_apply_worker(str(spec_path))
+        self.assertEqual(rc, 124)
+        self.assertTrue(res_path.is_file())
+        data = json.loads(res_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["code"], "apply_error")
+        self.assertIn("TimeoutExpired", data["detail"])
+        term_mock.assert_called_with(88888, grace_s=2.0)
+        self.assertTrue(any("self-apply-r-fb" in name for name in wake.pending_wake_names(self.sr)))
+
+        # Also test when run_serialized raises unexpectedly
+        res_path.unlink()
+        boom_adapter = mock.Mock()
+        boom_adapter.run_serialized.side_effect = RuntimeError("queue exploded")
+        with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=boom_adapter):
+            rc2 = autopilot._run_self_apply_worker(str(spec_path))
+        self.assertEqual(rc2, 1)
+        data2 = json.loads(res_path.read_text(encoding="utf-8"))
+        self.assertIn("queue exploded", data2["detail"])
 
 
 if __name__ == "__main__":

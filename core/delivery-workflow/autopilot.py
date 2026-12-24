@@ -96,7 +96,7 @@ TRIGGER_ENV = "LOOME_AUTOPILOT_TRIGGER"
 EXEC_QUEUE_ENV = "LOOME_EXEC_QUEUE_RUNNER"
 ACTIVE_SELF_APPLY_FILE = "active-self-apply.json"
 SELF_APPLY_GROUP = "tests"
-SELF_APPLY_TIMEOUT = 2400
+SELF_APPLY_TIMEOUT = 3600
 
 BACKGROUND_PROMPT = """\
 Implement this ready work item up to "branch ready, not pushed".
@@ -395,9 +395,13 @@ def _wrap_background_cmd(argv: list[str]) -> list[str]:
     return list(argv)
 
 
-def _terminate_pgid(pgid: int, *, grace_s: float = 2.0) -> None:
+def _is_valid_pid(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _terminate_pgid(pgid: Any, *, grace_s: float = 2.0) -> None:
     """Best-effort process-group cleanup via the platform adapter or stdlib signals."""
-    if not isinstance(pgid, int) or pgid <= 0:
+    if not _is_valid_pid(pgid):
         return
     adapter = _exec_queue_adapter()
     fn = getattr(adapter, "terminate_process_group", None) if adapter is not None else None
@@ -427,7 +431,7 @@ def _terminate_pgid(pgid: int, *, grace_s: float = 2.0) -> None:
 
 
 def _pid_is_alive(pid: Any) -> bool:
-    if not isinstance(pid, int) or pid <= 0:
+    if not _is_valid_pid(pid):
         return False
     try:
         os.kill(pid, 0)
@@ -439,15 +443,23 @@ def _pid_is_alive(pid: Any) -> bool:
 
 
 def _write_private_nofollow(path: Path, text: str) -> Path:
-    _private_dir(path.parent)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(str(tmp), flags, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(text)
     if path.is_symlink():
         raise OSError(f"refusing to overwrite symlink {path}")
-    os.replace(tmp, path)
+    _private_dir(path.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        if path.is_symlink():
+            raise OSError(f"refusing to overwrite symlink {path}")
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -484,7 +496,8 @@ def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
                     pass
 
 
-def _maintenance_view(raw: dict | None, now: dt.datetime | None = None) -> dict | None:
+def _maintenance_view(raw: dict | None, now: dt.datetime | None = None,
+                      *, reader: Any = None, liveness_state: str | None = None) -> dict | None:
     if not isinstance(raw, dict):
         return None
     now_dt = now or _utcnow()
@@ -495,6 +508,16 @@ def _maintenance_view(raw: dict | None, now: dt.datetime | None = None) -> dict 
         if age is not None:
             elapsed = max(0, int(age))
     pid = raw.get("pid")
+    if liveness_state is None:
+        valid_pid = pid if _is_valid_pid(pid) else None
+        recorded_boot = raw.get("boot_time")
+        boot_now = liveness.boot_time(reader) if recorded_boot else None
+        liveness_state = liveness.check_process(
+            valid_pid,
+            raw.get("pid_started_at"),
+            recorded_boot=recorded_boot,
+            current_boot=boot_now,
+        )
     return {
         "kind": str(raw.get("kind") or "self-apply"),
         "run_id": raw.get("run_id"),
@@ -504,18 +527,19 @@ def _maintenance_view(raw: dict | None, now: dt.datetime | None = None) -> dict 
         "pgid": raw.get("pgid"),
         "started_at": started,
         "log_path": raw.get("log_path"),
-        "alive": _pid_is_alive(pid),
+        "alive": liveness_state != "exited",
+        "liveness": liveness_state,
         "elapsed_s": elapsed,
     }
 
 
-def _read_active_maintenance(sr: Path, now: dt.datetime | None = None) -> dict | None:
+def _read_active_maintenance(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> dict | None:
     raw = _read_active_self_apply_raw(sr)
     if raw is None:
         return None
     res_path = raw.get("result_path")
     has_result = isinstance(res_path, str) and bool(res_path) and Path(res_path).is_file()
-    view = _maintenance_view(raw, now=now)
+    view = _maintenance_view(raw, now=now, reader=reader)
     if view is not None and has_result:
         view["result_ready"] = True
     return view
@@ -543,17 +567,19 @@ def _should_run_self_apply_async(self_apply: Callable[[str, str], dict | None] |
     return mod_name == "self_apply" and fn_name == "for_tick"
 
 
-def _poll_self_apply(sr: Path, now: dt.datetime | None = None) -> tuple[dict | None, dict | None]:
+def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
     """Inspect active detached self-apply.
 
     Returns `(active_view, reaped)`:
-    - `(view, None)` while still running;
+    - `(view, None)` while still running or unverifiable;
     - `(None, {"run_id": ..., "result": {...}})` when finished or crashed (state cleaned up);
     - `(None, None)` when idle.
     """
     raw = _read_active_self_apply_raw(sr)
     if raw is None:
         return None, None
+    pid = raw.get("pid")
+    valid_pid = pid if _is_valid_pid(pid) else None
     res_path_str = raw.get("result_path")
     res_path = Path(res_path_str) if isinstance(res_path_str, str) and res_path_str else None
     result: dict | None = None
@@ -565,13 +591,26 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None) -> tuple[dict | N
         except (OSError, ValueError):
             result = None
     if result is not None:
+        if valid_pid is not None:
+            liveness.try_reap_child(valid_pid)
         _clear_active_self_apply(sr, raw)
         return None, {"run_id": raw.get("run_id"), "repo": raw.get("repo"), "branch": raw.get("branch"), "result": result}
-    pid = raw.get("pid")
-    if _pid_is_alive(pid):
-        return _maintenance_view(raw, now=now), None
+    recorded_boot = raw.get("boot_time")
+    boot_now = liveness.boot_time(reader) if recorded_boot else None
+    same_boot = not (recorded_boot and boot_now and recorded_boot != boot_now)
+    if valid_pid is not None and same_boot:
+        liveness.try_reap_child(valid_pid)
+    state = liveness.check_process(
+        valid_pid,
+        raw.get("pid_started_at"),
+        recorded_boot=recorded_boot,
+        current_boot=boot_now,
+    )
+    if state != "exited":
+        return _maintenance_view(raw, now=now, reader=reader, liveness_state=state), None
     pgid = raw.get("pgid")
-    if isinstance(pgid, int) and pgid > 0:
+    # Never signal a PGID across a reboot or when the original PID appears reused.
+    if same_boot and _is_valid_pid(pgid) and (valid_pid is None or not liveness.pid_exists(valid_pid)):
         _terminate_pgid(pgid, grace_s=1.0)
     log_path = raw.get("log_path") or ""
     _clear_active_self_apply(sr, raw)
@@ -592,8 +631,12 @@ def _launch_self_apply_async(
     *,
     now: dt.datetime | None = None,
     origin: str = "accepted",
+    reader: Any = None,
 ) -> dict:
     """Spawn a detached self-apply maintenance worker and record `active-self-apply.json`."""
+    state_path = active_self_apply_path(sr)
+    if state_path.is_symlink():
+        raise OSError(f"refusing symlinked active self-apply state file: {state_path}")
     started_at = _iso(now or _utcnow())
     slug = _slug(run_id)
     logs = _private_dir(ap_dir(sr) / "logs")
@@ -622,7 +665,8 @@ def _launch_self_apply_async(
     env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
     if not env.get("LOOME_TEST_JOBS", "").strip():
         env["LOOME_TEST_JOBS"] = "4"
-    with open(log_path, "ab") as log_fh:
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(log_fd, "ab") as log_fh:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
@@ -631,6 +675,8 @@ def _launch_self_apply_async(
             start_new_session=True,
             env=env,
         )
+    pid_started_at = liveness.process_started_at(proc.pid)
+    recorded_boot = liveness.boot_time(reader)
     raw = {
         "kind": "self-apply",
         "run_id": run_id,
@@ -639,14 +685,24 @@ def _launch_self_apply_async(
         "origin": origin,
         "pid": proc.pid,
         "pgid": proc.pid,
+        "pid_started_at": pid_started_at,
+        "boot_time": recorded_boot,
         "started_at": started_at,
         "log_path": str(log_path),
         "result_path": str(result_path),
         "spec_path": str(spec_path),
     }
-    _write_private_nofollow(active_self_apply_path(sr), json.dumps(raw, ensure_ascii=False))
+    try:
+        _write_private_nofollow(state_path, json.dumps(raw, ensure_ascii=False))
+    except BaseException:
+        _terminate_pgid(proc.pid, grace_s=1.0)
+        try:
+            proc.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise
     _log(sr, "self_apply_launched", run_id=run_id, branch=branch, pid=proc.pid, log_path=str(log_path))
-    return _maintenance_view(raw, now=now) or raw
+    return _maintenance_view(raw, now=now, reader=reader, liveness_state="live") or raw
 
 
 def _run_self_apply_exec(spec_path: str) -> int:
@@ -665,8 +721,65 @@ def _run_self_apply_exec(spec_path: str) -> int:
     return 0 if out.get("ok") else 1
 
 
+def _run_self_apply_direct_fallback(
+    cmd: list[str],
+    *,
+    timeout: int,
+    env: dict[str, str],
+    lock_path: Path,
+) -> subprocess.CompletedProcess:
+    """Direct fallback when no queue adapter is installed: flock + own session + pgid cleanup."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        with tempfile.TemporaryDirectory(prefix="loome-self-apply-exec-") as td:
+            out_path = Path(td) / "stdout.txt"
+            err_path = Path(td) / "stderr.txt"
+            proc = None
+            timed_out = False
+            rc = 1
+            with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+                try:
+                    proc = subprocess.Popen(
+                        _wrap_background_cmd(cmd),
+                        stdin=subprocess.DEVNULL,
+                        stdout=out_fh,
+                        stderr=err_fh,
+                        env=env,
+                        start_new_session=True,
+                    )
+                    rc = proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    timed_out = True
+                    rc = 124
+                except (OSError, subprocess.SubprocessError) as exc:
+                    err_fh.write(f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
+                    rc = 1
+                finally:
+                    if proc is not None and _is_valid_pid(proc.pid):
+                        _terminate_pgid(proc.pid, grace_s=2.0)
+                        try:
+                            proc.wait(timeout=1.0)
+                        except (subprocess.TimeoutExpired, OSError):
+                            pass
+            stdout = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
+            stderr = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
+            if timed_out:
+                suffix = f"TimeoutExpired: timed out after {timeout}s"
+                stderr = f"{stderr}\n{suffix}" if stderr else suffix
+            return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
+    finally:
+        os.close(lock_fd)
+
+
 def _run_self_apply_worker(spec_path: str) -> int:
-    """Detached worker: run `--self-apply-exec` through the queue adapter (if available) and guarantee result JSON."""
+    """Detached worker: run `--self-apply-exec` through the queue adapter (or flock fallback),
+    guarantee `result_path` is written on timeout/error, and wake the autopilot tick."""
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
     result_path = Path(spec["result_path"])
@@ -681,26 +794,27 @@ def _run_self_apply_worker(spec_path: str) -> int:
     lock_path = ap_dir(sr) / "self-apply.lock"
     adapter = _exec_queue_adapter()
     run_ser = getattr(adapter, "run_serialized", None) if adapter is not None else None
-    if callable(run_ser):
-        proc = run_ser(
-            exec_cmd,
-            timeout=timeout,
-            env=env,
-            group=group,
-            label=label,
-            qos=True,
-            lock_path=lock_path,
-        )
-    else:
-        proc = subprocess.run(
-            _wrap_background_cmd(exec_cmd),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=timeout,
-            check=False,
-        )
+    proc: subprocess.CompletedProcess
+    try:
+        if callable(run_ser):
+            proc = run_ser(
+                exec_cmd,
+                timeout=timeout,
+                env=env,
+                group=group,
+                label=label,
+                qos=True,
+                lock_path=lock_path,
+            )
+        else:
+            proc = _run_self_apply_direct_fallback(
+                exec_cmd,
+                timeout=timeout,
+                env=env,
+                lock_path=lock_path,
+            )
+    except Exception as exc:  # noqa: BLE001
+        proc = subprocess.CompletedProcess(exec_cmd, 1, "", f"{type(exc).__name__}: {exc}")
     if proc.stdout:
         sys.stdout.write(proc.stdout)
     if proc.stderr:
@@ -713,6 +827,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
             "detail": f"self-apply worker exited {proc.returncode} without writing result" + (f": {tail}" if tail else ""),
         }
         _write_private_nofollow(result_path, json.dumps(fallback, ensure_ascii=False))
+    wake.drop(sr, f"self-apply-{_slug(str(spec.get('run_id') or 'job'))}")
     return proc.returncode
 
 
@@ -1598,7 +1713,7 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
                 continue
             sa = _sa(row)
             ap = _ap(sa)
-            if ap.get("hold_messages") or ap.get("custody") in ("abandoned", "releasing", "released") or _effective_liveness(row) != "exited":
+            if ap.get("hold_messages") or ap.get("self_apply_pending") or ap.get("custody") in ("abandoned", "releasing", "released") or _effective_liveness(row) != "exited":
                 continue
             msgs = _queued_messages(sr, row["run_id"])
             if not msgs:
@@ -5261,7 +5376,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               intake_prep_record: Callable[[str, dict], Any] | None = None,
               resolve_repo: Callable[[str], Path | None] | None = None,
               intake_auto_dedup: Callable[..., Any] | None = None,
-              cfg: dict | None = None) -> None:
+              cfg: dict | None = None,
+              reader: Any = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository is applied by `self_apply`
@@ -5269,7 +5385,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
     verdict is not clean. Quota-waiting
     rows are `quota_runs`' and never touched here."""
-    active_maint, reaped = _poll_self_apply(sr, now=now)
+    active_maint, reaped = _poll_self_apply(sr, now=now, reader=reader)
     if active_maint is not None:
         out["active_maintenance"] = active_maint
     reaped_consumed = False
@@ -5321,7 +5437,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                "detail": "active self-apply state disappeared before completion"}
                 target = ap.pop("self_apply_target", None) or {"repo": ap.get("repo"), "branch": ap.get("branch"), "base": ap.get("base")}
                 changed = ap.pop("self_apply_changed", None) or [target]
-                gate_raised = bool(ap.pop("self_apply_gate_raised", False))
+                gate_raised = bool(ap.pop("self_apply_gate_raised", False) or ap.pop("denials_gate_raised", False))
                 ap.pop("self_apply_pending", None)
                 ap.pop("denials_raised", None)
                 opened = []
@@ -5416,6 +5532,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         failure_triage.update_failure(
                             sr, ft_rec["failure_key"], state="escalated_hitl", hitl_id=h4_item["id"], now=now,
                         )
+                ap.pop("denials_raised", None)
+                ap.pop("denials_gate_raised", None)
                 ap["processed"] = final
                 if final in ("ready", "manual"):
                     ap["phase"] = "settled"
@@ -5423,7 +5541,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
                 continue
             opened = [] if ap.get("denials_raised") else _raise_denials(row, sa, items, out)
-            gate_raised = bool(opened)
+            gate_raised = bool(opened or ap.get("denials_gate_raised"))
             final = status
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
@@ -5554,13 +5672,14 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 if active_maint is not None:
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_raised"] = True
+                                    ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply_waiting"
                                     out["skipped"].append({"run_id": row["run_id"], "reason": "self_apply_busy"})
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                                 try:
                                     active_maint = _launch_self_apply_async(
-                                        sr, row["run_id"], target["repo"], target["branch"], now=now,
+                                        sr, row["run_id"], target["repo"], target["branch"], now=now, reader=reader,
                                     )
                                 except Exception as exc:  # noqa: BLE001 - launch failure falls back to H4
                                     applied = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
@@ -5570,6 +5689,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     out["active_maintenance"] = active_maint
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_raised"] = True
+                                    ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply"
                                     ap["self_apply_pending"] = True
                                     ap["self_apply_target"] = target
@@ -5720,6 +5840,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         env_health.report(sr, scope, "config", code, "run", now or _utcnow(), sched_cfg, model=model)
                 else:
                     opened.append(items.h6(row, code)["id"])
+            ap.pop("denials_raised", None)
+            ap.pop("denials_gate_raised", None)
             ap["processed"] = final
             if final in ("ready", "manual"):
                 ap["phase"] = "settled"
@@ -7360,7 +7482,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup, cfg)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup, cfg, reader)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
@@ -7472,6 +7594,11 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
             raise AutopilotError(
                 f"{run_id} process is live or unverifiable; cannot send follow-up", "invalid"
             )
+    if row["status"] == "ready" and ap.get("self_apply_pending"):
+        raise AutopilotError(
+            f"{run_id} has a detached self-apply in progress; wait for it to finish before sending a follow-up",
+            "invalid",
+        )
     if row["status"] == "ready" and _effective_liveness(row) != "exited":
         raise AutopilotError(
             f"{run_id} process is live or unverifiable; cannot send follow-up", "invalid"
@@ -8149,7 +8276,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
                          if sizing[k]["mode"] == "auto" else {})} for k in used},
         "warnings": warnings,
         "runs": by_status,
-        "active_maintenance": _read_active_maintenance(sr, now=now),
+        "active_maintenance": _read_active_maintenance(sr, now=now, reader=reader),
         "hitl": {"open": len(open_items),
                  "first": [{"id": i["id"], "title": i["title"], "choices": i.get("choices") or []}
                            for i in open_items[:5]]},

@@ -829,7 +829,7 @@ def _inspect_run(
             is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     is_self_applied = bool(ap.get("applied"))
-    if pending_msgs is None or pending_msgs > 0:
+    if pending_msgs is None or pending_msgs > 0 or ap.get("self_apply_pending"):
         classification = "undecided"
     elif is_self_applied and branch_absent and not wt_exists:
         classification = "merged" if not open_non_h4 else "undecided"

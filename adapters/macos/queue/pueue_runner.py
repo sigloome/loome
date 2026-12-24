@@ -30,7 +30,7 @@ _TRUTHY = {"1", "true", "yes", "on"}
 # Executed inside pueue (or as a standalone wrapper) to pass env/cwd privately,
 # preserve separate stdout/stderr and exit code, and reap the child process group.
 _PUEUE_SHIM = """\
-import json, os, signal, subprocess, sys
+import json, os, signal, subprocess, sys, tempfile
 from pathlib import Path
 
 spec_path = Path(sys.argv[1])
@@ -46,7 +46,7 @@ grace_s = float(spec.get("grace_s", 2.0))
 
 
 def _kill_group(pgid: int) -> None:
-    if pgid <= 0 or pgid == os.getpgrp():
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0 or pgid == os.getpgrp():
         return
     try:
         os.killpg(pgid, signal.SIGTERM)
@@ -70,10 +70,24 @@ def _kill_group(pgid: int) -> None:
 proc = None
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
 def _handle_term(signum, _frame):
     if proc is not None and proc.pid > 0:
         _kill_group(proc.pid)
-    rc_path.write_text(str(128 + signum), encoding="utf-8")
+    _atomic_write_text(rc_path, str(128 + signum))
     sys.exit(128 + signum)
 
 
@@ -92,7 +106,7 @@ with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             env=env,
             start_new_session=True,
         )
-        pgid_path.write_text(str(proc.pid), encoding="utf-8")
+        _atomic_write_text(pgid_path, str(proc.pid))
         rc = proc.wait()
     except OSError as exc:
         err_fh.write(f"{type(exc).__name__}: {exc}\\n".encode("utf-8", errors="replace"))
@@ -104,7 +118,7 @@ with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
                 proc.wait(timeout=1.0)
             except (subprocess.TimeoutExpired, OSError):
                 pass
-rc_path.write_text(str(rc), encoding="utf-8")
+_atomic_write_text(rc_path, str(rc))
 sys.exit(rc)
 """
 
@@ -117,16 +131,49 @@ def _is_taskpolicy_cmd(argv: list[str]) -> bool:
     return bool(argv) and os.path.basename(argv[0]) == "taskpolicy"
 
 
+_TASKPOLICY_FLAGS_CACHE: dict[str, tuple[str, ...] | None] = {}
+
+
+def _probe_taskpolicy_flags(tp: str) -> tuple[str, ...] | None:
+    """Probe supported QoS flags for the system taskpolicy binary (cached per path).
+
+    In sandboxed macOS, `taskpolicy -b` may fail with exit 70 (Operation not permitted);
+    fall back to `-c background`, or None (run unwrapped) if neither works.
+    """
+    if tp in _TASKPOLICY_FLAGS_CACHE:
+        return _TASKPOLICY_FLAGS_CACHE[tp]
+    chosen: tuple[str, ...] | None = None
+    probe_target = "/usr/bin/true" if os.path.isfile("/usr/bin/true") else "true"
+    for flags in (("-b",), ("-c", "background")):
+        try:
+            proc = subprocess.run(
+                [tp, *flags, probe_target],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                chosen = flags
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+    _TASKPOLICY_FLAGS_CACHE[tp] = chosen
+    return chosen
+
+
 def wrap_background_cmd(
     argv: list[str],
     *,
     enabled: bool | None = None,
     taskpolicy_path: str | None = None,
 ) -> list[str]:
-    """Prefix `argv` with `taskpolicy -b` on macOS when available and enabled.
+    """Prefix `argv` with `taskpolicy` QoS flags on macOS when available and enabled.
 
     Falls back cleanly to `list(argv)` on non-darwin hosts, when disabled via
-    `enabled=False` or `LOOME_NO_TASKPOLICY=1`, or when `taskpolicy` is absent.
+    `enabled=False` or `LOOME_NO_TASKPOLICY=1`, when `taskpolicy` is absent, or
+    when the system binary rejects both `-b` and `-c background`.
     """
     cmd = list(argv)
     if not cmd or _is_taskpolicy_cmd(cmd):
@@ -138,16 +185,21 @@ def wrap_background_cmd(
     tp = taskpolicy_path or DEFAULT_TASKPOLICY
     if not (os.path.isfile(tp) and os.access(tp, os.X_OK)):
         return cmd
+    if taskpolicy_path is None:
+        flags = _probe_taskpolicy_flags(tp)
+        if not flags:
+            return cmd
+        return [tp, *flags, *cmd]
     return [tp, "-b", *cmd]
 
 
 def terminate_process_group(pgid: int, *, grace_s: float = 2.0) -> None:
     """Terminate an entire process group (`SIGTERM`, grace poll, then `SIGKILL`).
 
-    Safely ignores invalid, missing, or inaccessible process groups and refuses
-    to signal the caller's own process group.
+    Safely ignores invalid, missing, boolean, or inaccessible process groups and
+    refuses to signal the caller's own process group.
     """
-    if not isinstance(pgid, int) or pgid <= 0:
+    if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
         return
     try:
         if pgid == os.getpgrp():
@@ -262,7 +314,12 @@ def _run_via_pueue(
     label: str | None,
     grace_s: float,
 ) -> subprocess.CompletedProcess | None:
-    """Enqueue and wait via pueue. Returns None only if enqueue itself failed."""
+    """Enqueue and wait via pueue. Returns None only if enqueue itself failed or group is paused."""
+    groups = status_data.get("groups")
+    if isinstance(groups, dict):
+        grp_info = groups.get(group)
+        if isinstance(grp_info, dict) and str(grp_info.get("status") or "") == "Paused":
+            return None
     _ensure_pueue_group(pueue_bin, group, status_data)
     with tempfile.TemporaryDirectory(prefix="loome-pueue-") as td:
         tdir = Path(td)
@@ -310,6 +367,7 @@ def _run_via_pueue(
             return None
 
         timed_out = False
+        wait_error: str | None = None
         try:
             subprocess.run(
                 [pueue_bin, "wait", "--quiet", task_id],
@@ -321,17 +379,23 @@ def _run_via_pueue(
             )
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                subprocess.run(
-                    [pueue_bin, "kill", task_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            for cleanup_cmd in (
+                [pueue_bin, "kill", task_id],
+                [pueue_bin, "remove", task_id],
+            ):
+                try:
+                    subprocess.run(
+                        cleanup_cmd,
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        timeout=10,
+                        check=False,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            wait_error = f"{type(exc).__name__}: {exc}"
         finally:
             child_pgid = _read_pgid(pgid_path)
             if child_pgid is not None:
@@ -344,6 +408,9 @@ def _run_via_pueue(
             suffix = f"TimeoutExpired: timed out after {timeout}s"
             stderr = f"{stderr}\n{suffix}" if stderr else suffix
             return subprocess.CompletedProcess(orig_argv, 124, stdout, stderr)
+        if wait_error:
+            stderr = f"{stderr}\n{wait_error}" if stderr else wait_error
+            return subprocess.CompletedProcess(orig_argv, 1, stdout, stderr)
         try:
             rc = int(rc_raw)
         except ValueError:
