@@ -45,6 +45,7 @@ DEFAULTS: dict[str, Any] = {
     "intake_collect_enabled": True,
     "intake_collect_interval_seconds": 600,
     "prep_max_concurrent": 2,
+    "prep_max_context_repos": 8,
     "diagnose_max_concurrent": 1,
     "diagnose_timeout_sec": 600,
     "diagnose_wait_cap_ticks": 3,
@@ -186,12 +187,13 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'intake_collect_interval_seconds' must be a finite non-negative number or null"
             )
-    if "prep_max_concurrent" in data:
-        pmc = data["prep_max_concurrent"]
-        if isinstance(pmc, bool) or not isinstance(pmc, int) or pmc < 0:
-            raise AutopilotConfigError(
-                f"autopilot config {path}: 'prep_max_concurrent' must be a non-negative integer"
-            )
+    for non_neg_key in ("prep_max_concurrent", "prep_max_context_repos"):
+        if non_neg_key in data:
+            val = data[non_neg_key]
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: {non_neg_key!r} must be a non-negative integer"
+                )
     for key, lo, hi in (
         ("diagnose_max_concurrent", 0, None),
         ("diagnose_timeout_sec", 30, None),

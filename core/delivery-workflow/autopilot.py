@@ -77,7 +77,7 @@ from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # no
 BIG = 100000
 DEV_TIMEOUT = 3600              # seconds an item run may take; the same value on every resume
 PREP_TIMEOUT = 900              # seconds a read-only prep run may take
-PREP_MAX_CONTEXT_REPOS = 8      # max registered business repos auto-mounted when item.repos is empty
+PREP_MAX_CONTEXT_REPOS = autopilot_config.DEFAULTS["prep_max_context_repos"]      # max registered business repos auto-mounted when item.repos is empty
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
 REPO_UNRESOLVABLE_NOTICE_THRESHOLD = 3  # consecutive ticks before a deduped notice is opened
@@ -2445,7 +2445,7 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
                 if servers:
                     projected_names, cwd_skipped_tracked = _project_one(
                         prep["cwd"], servers, None, exclude_git=False)
-        elif len(entries) == 1:
+        elif len(entries) == 1 and Path(entries[0]["clone"]).resolve() == Path(prep["cwd"]).resolve():
             entry = entries[0]
             servers, policy, borrowed = _load_repo_connectors(Path(entry["repo"]))
             effective_policy = None if borrowed else policy
@@ -2482,66 +2482,111 @@ def _project_workspace_connectors(c: _Ctx, prep: dict) -> None:
         c.out["warnings"].append(f"connector projection failed: {type(exc).__name__}: {exc}")
 
 
+def _is_multi_container(prep: dict) -> bool:
+    """True when `prep['cwd']` is a parent container holding cloned repo subdirectories."""
+    entries = prep.get("entries") or []
+    if len(entries) >= 2:
+        return True
+    if len(entries) == 1:
+        return Path(entries[0]["clone"]).resolve() != Path(prep["cwd"]).resolve()
+    return False
+
+
+def _repo_extra_branches(c: _Ctx, repo_name: str, item: dict | None) -> list[str]:
+    branches = list(c.repo_branches(repo_name, item) or []) if c.repo_branches else []
+    for b in _extract_item_branches(item, branches):
+        if b not in branches:
+            branches.append(b)
+    for b in (item or {}).get("requirement_branches") or []:
+        if b not in branches:
+            branches.append(b)
+    return branches
+
+
+def _plain_workspace(c: _Ctx, row: dict, sa: dict, suffix: str, *,
+                     project_connectors: bool,
+                     skipped_repos: list[tuple[str, str]] | None = None) -> dict:
+    """Create a plain non-git workspace directory."""
+    ap = _ap(sa)
+    wt_root = ensure_worktrees_dir(c.sr)
+    path = wt_root / f"ws-{suffix}-{row['run_id'][-6:]}"
+    path.mkdir(parents=True, exist_ok=True)
+    dir_id = _directory_id(path)
+    if not dir_id:
+        shutil.rmtree(path, ignore_errors=True)
+        raise AutopilotError("cannot identify the new run directory", "head_unreadable")
+    sa["directory_id"] = dir_id
+    sa["plain_directory"] = True
+    ap["repos"] = []
+    prep: dict[str, Any] = {
+        "cwd": path,
+        "branch": None,
+        "entries": [],
+        "plain": True,
+        "skipped_repos": list(skipped_repos or []),
+    }
+    if project_connectors:
+        _project_workspace_connectors(c, prep)
+    return prep
+
+
 def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: str, *, repro: bool,
                        item: dict | None = None, allow_project_root: bool = True,
-                       project_connectors: bool = True) -> dict:
+                       project_connectors: bool = True,
+                       resolved_pairs: list[tuple[str, Path]] | None = None,
+                       isolate_clone_errors: bool = False) -> dict:
     """Prepare an isolated workspace: 1-repo clone, multi-repo parent dir of clones, or 0-repo workspace."""
     ap = _ap(sa)
-    if any(not r for r in raw_repos):
-        raise AutopilotError("repo not resolvable", "no_repo")
-    repos = list(dict.fromkeys(raw_repos))
     wt_root = ensure_worktrees_dir(c.sr)
     suffix = f"repro-{key}" if repro else key
     branch = f"autopilot/{suffix}"
 
-    if not repos:
-        root = c.get_project_root() if allow_project_root else None
-        if root is not None and (root / ".git").exists():
-            resolved_pairs: list[tuple[str, Path]] = [(root.name or "workspace", root)]
+    if resolved_pairs is None:
+        if any(not r for r in raw_repos):
+            raise AutopilotError("repo not resolvable", "no_repo")
+        repos = list(dict.fromkeys(raw_repos))
+        if not repos:
+            root = c.get_project_root() if allow_project_root else None
+            if root is not None and (root / ".git").exists():
+                resolved_pairs = [(root.name or "workspace", root)]
+            else:
+                resolved_pairs = []
         else:
-            path = wt_root / f"ws-{suffix}-{row['run_id'][-6:]}"
-            path.mkdir(parents=True, exist_ok=True)
-            dir_id = _directory_id(path)
-            if not dir_id:
-                shutil.rmtree(path, ignore_errors=True)
-                raise AutopilotError("cannot identify the new run directory", "head_unreadable")
-            sa["directory_id"] = dir_id
-            sa["plain_directory"] = True
-            ap["repos"] = []
-            prep = {"cwd": path, "branch": None, "entries": [], "plain": True}
-            if project_connectors:
-                _project_workspace_connectors(c, prep)
-            return prep
-    else:
-        seen_paths: set[Path] = set()
-        resolved_pairs = []
-        for name in repos:
-            p = c.resolve_repo(name) if c.resolve_repo else None
-            if p is None:
-                raise AutopilotError("repo not resolvable", "no_repo")
-            rp = p.resolve()
-            if rp not in seen_paths:
-                seen_paths.add(rp)
-                resolved_pairs.append((name, p))
+            seen_paths: set[Path] = set()
+            resolved_pairs = []
+            for name in repos:
+                p = c.resolve_repo(name) if c.resolve_repo else None
+                if p is None:
+                    raise AutopilotError("repo not resolvable", "no_repo")
+                rp = p.resolve()
+                if rp not in seen_paths:
+                    seen_paths.add(rp)
+                    resolved_pairs.append((name, p))
 
-    def _repo_extra_branches(repo_name: str) -> list[str]:
-        branches = list(c.repo_branches(repo_name, item) or []) if c.repo_branches else []
-        for b in _extract_item_branches(item, branches):
-            if b not in branches:
-                branches.append(b)
-        for b in (item or {}).get("requirement_branches") or []:
-            if b not in branches:
-                branches.append(b)
-        return branches
+    if not resolved_pairs:
+        return _plain_workspace(c, row, sa, suffix, project_connectors=project_connectors)
 
     if len(resolved_pairs) == 1:
         name, real_repo = resolved_pairs[0]
         path = wt_root / f"{_slug(name)}-{suffix}-{row['run_id'][-6:]}"
         binfo: dict[str, Any] = {}
-        ap["base"] = _clone_checked(
-            c, real_repo, path, branch,
-            extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
-        )
+        try:
+            ap["base"] = _clone_checked(
+                c, real_repo, path, branch,
+                extra_branches=_repo_extra_branches(c, name, item), item=item, info_out=binfo,
+            )
+        except AutopilotError as exc:
+            if not isolate_clone_errors:
+                raise
+            shutil.rmtree(path, ignore_errors=True)
+            c.out["warnings"].append(f"{row['run_id']}: context repo {name} skipped ({exc.code})")
+            if exc.code == "fetch_failed":
+                raise
+            return _plain_workspace(
+                c, row, sa, suffix,
+                project_connectors=project_connectors,
+                skipped_repos=[(name, exc.code)],
+            )
         dir_id = _directory_id(path)
         if not dir_id:
             shutil.rmtree(path, ignore_errors=True)
@@ -2553,7 +2598,9 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
             entry["branches"] = binfo["branches"]
         if binfo.get("base_branch"):
             entry["base_branch"] = binfo["base_branch"]
-        prep = {"cwd": path, "branch": branch, "entries": [entry], "plain": False}
+        prep: dict[str, Any] = {
+            "cwd": path, "branch": branch, "entries": [entry], "plain": False, "skipped_repos": [],
+        }
         if project_connectors:
             _project_workspace_connectors(c, prep)
         return prep
@@ -2561,15 +2608,24 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
     cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
     cwd.mkdir(parents=True, exist_ok=True)
     entries: list[dict] = []
+    skipped_repos: list[tuple[str, str]] = []
     used_slugs: set[str] = set()
     try:
         for name, real_repo in resolved_pairs:
             clone_dir = cwd / _unique_slug(name, used_slugs)
             binfo = {}
-            base = _clone_checked(
-                c, real_repo, clone_dir, branch,
-                extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
-            )
+            try:
+                base = _clone_checked(
+                    c, real_repo, clone_dir, branch,
+                    extra_branches=_repo_extra_branches(c, name, item), item=item, info_out=binfo,
+                )
+            except AutopilotError as exc:
+                if not isolate_clone_errors:
+                    raise
+                shutil.rmtree(clone_dir, ignore_errors=True)
+                skipped_repos.append((name, exc.code))
+                c.out["warnings"].append(f"{row['run_id']}: context repo {name} skipped ({exc.code})")
+                continue
             if not repro:
                 _ignore_result(clone_dir)
             entry = {
@@ -2584,6 +2640,15 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
             if binfo.get("base_branch"):
                 entry["base_branch"] = binfo["base_branch"]
             entries.append(entry)
+        if not entries:
+            shutil.rmtree(cwd, ignore_errors=True)
+            if any(code == "fetch_failed" for _name, code in skipped_repos):
+                raise AutopilotError("git fetch failed for all context repositories", "fetch_failed")
+            return _plain_workspace(
+                c, row, sa, suffix,
+                project_connectors=project_connectors,
+                skipped_repos=skipped_repos,
+            )
         dir_id = _directory_id(cwd)
         if not dir_id:
             raise AutopilotError("cannot identify the new run directory", "head_unreadable")
@@ -2592,7 +2657,7 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
         raise
     sa["directory_id"] = dir_id
     ap["repos"] = entries
-    prep = {"cwd": cwd, "branch": branch, "entries": entries, "plain": False}
+    prep = {"cwd": cwd, "branch": branch, "entries": entries, "plain": False, "skipped_repos": skipped_repos}
     if project_connectors:
         _project_workspace_connectors(c, prep)
     return prep
@@ -2666,14 +2731,14 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
                 )
             except Exception:  # noqa: BLE001 - best-effort binding/adapter sync never blocks item prep
                 pass
-        if len(entries) == 1:
+        if not _is_multi_container(prep):
             _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     summary += f"{item['answers']}\n" if item.get("answers") else ""
     if prep["plain"]:
         summary += (f"Workspace note: this directory is not a git repository; "
                     f"write {run_outcome.RESULT_FILE} in this directory.\n")
-    elif len(entries) >= 2:
+    elif _is_multi_container(prep):
         summary += _multi_repo_prompt_block(entries, run_outcome.RESULT_FILE)
     summary += _branch_prompt_block(entries)
     item_type = _item_type(item)
@@ -2800,11 +2865,6 @@ def _prepare_context_workspace(
     Clone failures on individual optional context repos are isolated as warnings so one offline
     repository does not block collecting context from the remaining repositories.
     """
-    ap = _ap(sa)
-    wt_root = ensure_worktrees_dir(c.sr)
-    suffix = f"repro-{key}" if repro else key
-    branch = f"autopilot/{suffix}"
-
     target_pairs: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     root = c.get_project_root() if include_project_root else None
@@ -2822,78 +2882,11 @@ def _prepare_context_workspace(
         seen_paths.add(rp)
         target_pairs.append((name, p))
 
-    if len(target_pairs) <= 1:
-        only = [target_pairs[0][0]] if (target_pairs and (root is None or target_pairs[0][1].resolve() != root.resolve())) else []
-        prep = _prepare_workspace(
-            c, row, sa, only, key, repro=repro, item=item,
-            allow_project_root=include_project_root, project_connectors=project_connectors,
-        )
-        prep["skipped_repos"] = []
-        return prep
-
-    def _repo_extra_branches(repo_name: str) -> list[str]:
-        branches = list(c.repo_branches(repo_name, item) or []) if c.repo_branches else []
-        for b in _extract_item_branches(item, branches):
-            if b not in branches:
-                branches.append(b)
-        for b in (item or {}).get("requirement_branches") or []:
-            if b not in branches:
-                branches.append(b)
-        return branches
-
-    cwd = wt_root / f"multi-{suffix}-{row['run_id'][-6:]}"
-    cwd.mkdir(parents=True, exist_ok=True)
-    entries: list[dict] = []
-    skipped_repos: list[tuple[str, str]] = []
-    used_slugs: set[str] = set()
-    try:
-        for name, real_repo in target_pairs:
-            clone_dir = cwd / _unique_slug(name, used_slugs)
-            binfo: dict[str, Any] = {}
-            try:
-                base = _clone_checked(
-                    c, real_repo, clone_dir, branch,
-                    extra_branches=_repo_extra_branches(name), item=item, info_out=binfo,
-                )
-            except AutopilotError as exc:
-                shutil.rmtree(clone_dir, ignore_errors=True)
-                skipped_repos.append((name, exc.code))
-                c.out["warnings"].append(f"{row['run_id']}: context repo {name} skipped ({exc.code})")
-                continue
-            if not repro:
-                _ignore_result(clone_dir)
-            entry = {
-                "name": name,
-                "repo": str(real_repo),
-                "clone": str(clone_dir),
-                "base": base,
-                "branch": branch,
-            }
-            if binfo.get("branches"):
-                entry["branches"] = binfo["branches"]
-            if binfo.get("base_branch"):
-                entry["base_branch"] = binfo["base_branch"]
-            entries.append(entry)
-        if not entries:
-            shutil.rmtree(cwd, ignore_errors=True)
-            prep = _prepare_workspace(
-                c, row, sa, [], key, repro=repro, item=item,
-                allow_project_root=False, project_connectors=project_connectors,
-            )
-            prep["skipped_repos"] = skipped_repos
-            return prep
-        dir_id = _directory_id(cwd)
-        if not dir_id:
-            raise AutopilotError("cannot identify the new run directory", "head_unreadable")
-    except Exception:
-        shutil.rmtree(cwd, ignore_errors=True)
-        raise
-    sa["directory_id"] = dir_id
-    ap["repos"] = entries
-    prep = {"cwd": cwd, "branch": branch, "entries": entries, "plain": False, "skipped_repos": skipped_repos}
-    if project_connectors:
-        _project_workspace_connectors(c, prep)
-    return prep
+    return _prepare_workspace(
+        c, row, sa, [], key, repro=repro, item=item,
+        allow_project_root=False, project_connectors=project_connectors,
+        resolved_pairs=target_pairs, isolate_clone_errors=True,
+    )
 
 
 def _context_repos_prompt_block(
@@ -2931,10 +2924,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     available_repos: list[dict] = []
     skipped_repos: list[tuple[str, str]] = []
     if not raw_repos:
-        max_ctx = max(0, int((c.cfg or {}).get(
-            "repro_max_context_repos",
-            (c.cfg or {}).get("prep_max_context_repos", PREP_MAX_CONTEXT_REPOS),
-        )))
+        max_ctx = max(0, int((c.cfg or {}).get("prep_max_context_repos", PREP_MAX_CONTEXT_REPOS)))
         if max_ctx > 0:
             auto_matched, auto_context, available_repos = _resolve_context_repos(c, item, max_repos=max_ctx)
     if auto_context:
@@ -2957,7 +2947,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         summary += f"Replan guidance: {guidance}\n"
     if prep["plain"]:
         summary += f"Workspace note: this directory is not a git repository; write {REPRO_RESULT} in this directory.\n"
-    elif len(entries) >= 2:
+    elif _is_multi_container(prep):
         summary += _multi_repo_prompt_block(entries, REPRO_RESULT)
     if auto_context:
         summary += _context_repos_prompt_block(entries, auto_matched, skipped_repos, available_repos)
@@ -3041,7 +3031,7 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     if unresolvable:
         summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
-    if len(entries) >= 2:
+    if _is_multi_container(prep):
         summary += "Cloned repositories in this workspace:\n" + "\n".join(
             f"- {e['name']}: {e['clone']}" for e in entries
         ) + "\n"
