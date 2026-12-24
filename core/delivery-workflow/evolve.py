@@ -282,7 +282,7 @@ def _collect_denials(sr: Path, limit: int) -> list[dict[str, Any]]:
         return []
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return []
     if not isinstance(data, list):
         return []
@@ -326,7 +326,7 @@ def _collect_bench(sr: Path, limit: int) -> dict[str, Any]:
     for run_json in sorted(runs_dir.glob("*/run.json"))[: max(limit * 2, 40)]:
         try:
             data = json.loads(run_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         if not isinstance(data, dict):
             continue
