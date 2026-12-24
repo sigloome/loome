@@ -3553,6 +3553,121 @@ class MultiAndZeroRepoTests(Base):
         rows_nq = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(set(rows_nq), {"r-p2-1"})
 
+    def test_fair_pass_non_started_implement_continues_without_repoll(self):
+        """Non-started implement outcomes (`dropped`, `manual`) continue the same fair pass without re-polling."""
+        self.config(enabled=True, slots={"background": 1}, prep_max_concurrent=1)
+        repo = self.make_repo("app")
+        t0 = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        ready_items = [
+            {"id": "i-drop", "alias": "WI-IDROP", "title": "start fails", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P0", "received_at": "2026-12-24T07:00:00Z"},
+            {"id": "i-manual", "alias": "WI-IMAN", "title": "spawn fails", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P1", "received_at": "2026-12-24T07:01:00Z"},
+            {"id": "i-ok", "alias": "WI-IOK", "title": "starts ok", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P2", "received_at": "2026-12-24T07:02:00Z"},
+        ]
+        ready_calls = 0
+        repro_calls = 0
+        launch_calls = 0
+
+        def intake_ready_spy():
+            nonlocal ready_calls
+            ready_calls += 1
+            return ready_items
+
+        def intake_repro_spy():
+            nonlocal repro_calls
+            repro_calls += 1
+            return []
+
+        def intake_start_hook(iid, key):
+            if iid == "i-drop":
+                raise RuntimeError("start boom")
+            self.started_items.append((iid, key))
+
+        def flaky_launcher(args, name):
+            nonlocal launch_calls
+            launch_calls += 1
+            if launch_calls == 1:
+                raise OSError("no exec")
+            return self.launcher(args, name)
+
+        out = self.tick(
+            now=t0,
+            launcher=flaky_launcher,
+            intake_ready=intake_ready_spy,
+            intake_start=intake_start_hook,
+            intake_repro_pending=intake_repro_spy,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        # 1 outer-loop poll in _run_fair_pass + 3 per-item _prepare_item_row re-checks; 1 repro poll total.
+        self.assertEqual(ready_calls, 4)
+        self.assertEqual(repro_calls, 1)
+        self.assertIn({"item": "i-drop", "reason": "intake_start_failed"}, out["skipped"])
+        self.assertEqual(len(out["manual"]), 1)
+        self.assertEqual(out["manual"][0]["code"], "spawn_failed")
+        manual_row = self.row(out["manual"][0]["run_id"])
+        self.assertEqual(manual_row["work_item_ref"], "i-manual")
+        running = [r for r in self.store().list_runs(kind="background") if r["status"] == "running"]
+        self.assertEqual([r["work_item_ref"] for r in running], ["i-ok"])
+        self.assertEqual([iid for iid, _ in self.started_items], ["i-manual", "i-ok"])
+
+    def test_fair_pass_non_started_repro_continues_without_repoll(self):
+        """Non-started auto-start repro (`manual`) continues the same fair pass without re-polling."""
+        self.config(enabled=True, slots={"background": 1}, prep_max_concurrent=1)
+        repo = self.make_repo("app")
+        t0 = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        repro_items = [
+            {"id": "b-manual", "alias": "WI-BMAN", "title": "repro spawn fails", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bm",
+             "priority": "P0", "received_at": "2026-12-24T07:00:00Z",
+             "rule_match": {"rule": "r", "priority": "P0", "auto_start": True}},
+            {"id": "b-ok", "alias": "WI-BOK", "title": "repro starts ok", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bo",
+             "priority": "P1", "received_at": "2026-12-24T07:01:00Z",
+             "rule_match": {"rule": "r", "priority": "P1", "auto_start": True}},
+        ]
+        ready_calls = 0
+        repro_calls = 0
+        launch_calls = 0
+
+        def intake_ready_spy():
+            nonlocal ready_calls
+            ready_calls += 1
+            return []
+
+        def intake_repro_spy():
+            nonlocal repro_calls
+            repro_calls += 1
+            return repro_items
+
+        def flaky_launcher(args, name):
+            nonlocal launch_calls
+            launch_calls += 1
+            if launch_calls == 1:
+                raise OSError("no exec")
+            return self.launcher(args, name)
+
+        out = self.tick(
+            now=t0,
+            launcher=flaky_launcher,
+            intake_ready=intake_ready_spy,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=intake_repro_spy,
+            resolve_repo=lambda n: repo if n == "app" else None,
+        )
+        self.assertEqual(repro_calls, 1)
+        self.assertEqual(ready_calls, 1)
+        self.assertEqual(len(out["manual"]), 1)
+        self.assertEqual(out["manual"][0]["code"], "spawn_failed")
+        manual_row = self.row(out["manual"][0]["run_id"])
+        self.assertEqual(manual_row["work_item_ref"], "b-manual")
+        running = [r for r in self.store().list_runs(kind="background") if r["status"] == "running"]
+        self.assertEqual([r["work_item_ref"] for r in running], ["b-ok"])
+
 
 class CowCloneAndQuotaPrecheckTests(Base):
     """[IT-50598696] APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""
