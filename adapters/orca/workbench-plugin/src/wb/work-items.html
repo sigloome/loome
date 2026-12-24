@@ -389,7 +389,9 @@ if (urlMode && ['triage', 'future', 'all', 'agents', 'decide'].includes(urlMode)
       const nextQs = urlParams.toString();
       history.replaceState(null, '', location.pathname + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
     }
-  } catch (e) {}
+  } catch (e) {
+    // Opaque origins (e.g. about:srcdoc) disallow replaceState.
+  }
 }
 let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};
@@ -1097,7 +1099,7 @@ function renderWorkItemDetail(box, wi) {
   if (wi.summary) w.append(card('摘要', null, h('div', { class: 'quote', text: wi.summary })));
   if (wi.prep && wi.prep.summary) w.append(card('预处理摘要', wi.prep.confidence || null, h('div', { class: 'quote', text: wi.prep.summary })));
   const qbox = wiQuickActions(wi, { compact: false });
-  if (qbox) w.append(card('快速分拣', '一键处理（无需切页）', qbox));
+  if (qbox) w.append(card('快速分拣', '一键处理', qbox));
   const abox = WBActions.buttons(null, { work_item: wi });
   if (abox.querySelector('button')) w.append(card('操作', null, abox));
   box.replaceChildren(w);

@@ -312,10 +312,12 @@
       const res = await decideWorkItem(wi, decision, extra);
       s.busy = false;
       if (res.ok) {
-        s.open = null; s.draft = '';
+        s.open = null; s.field = null; s.draft = '';
         const lbl = DECIDE_LABELS[decision] || '已处理';
-        s.msg = { text: lbl, err: false };
+        const msg = { text: lbl, err: false };
+        s.msg = msg;
         if (typeof opts.onNotify === 'function') opts.onNotify(ref + ' ' + lbl, false);
+        setTimeout(() => { if (s.msg === msg) { s.msg = null; notifyAll(); } }, 8000);
       } else {
         s.msg = { text: '失败：' + res.message, err: true };
         if (typeof opts.onNotify === 'function') opts.onNotify('操作失败：' + res.message, true);
@@ -352,7 +354,7 @@
           s.msg = null;
         }
         s.open = openKey; s.field = field; s.placeholder = placeholder;
-        renderQuick();
+        notifyAll();
         const inp = formHost.querySelector('input');
         if (inp) inp.focus();
       };
@@ -383,6 +385,8 @@
       if (!opts.formHost) wrap.append(formHost);
 
       if (s.open) {
+        const activeOpen = s.open;
+        const activeField = s.field;
         const f = node('div', null, pfx + 'form');
         const inp = node('input', null, pfx + 'input');
         inp.type = 'text';
@@ -392,29 +396,38 @@
         inp.addEventListener('click', stop);
         inp.addEventListener('input', () => { s.draft = inp.value; });
         const submit = () => {
-          if (s.busy) return;
+          if (s.busy || !activeOpen) return;
           const val = (inp.value || '').trim();
           if (!val) {
-            const what = s.field === 'waiting_on' ? '等待对象' : (s.field === 'repro' ? '复现证据' : '原因');
+            const what = activeField === 'waiting_on' ? '等待对象' : (activeField === 'repro' ? '复现证据' : '原因');
             s.msg = { text: '请填写' + what, err: true };
             msgEl.className = pfx + 'msg err';
             msgEl.textContent = s.msg.text;
             inp.focus();
             return;
           }
-          const extra = s.open === 'repro'
+          const extra = activeOpen === 'repro'
             ? { priority: priSel ? priSel.value : (s.priority || priDefault), repro: val }
-            : { [s.field]: val };
-          submitDecision(s.open === 'repro' ? 'accept' : s.open, extra);
+            : { [activeField]: val };
+          submitDecision(activeOpen === 'repro' ? 'accept' : activeOpen, extra);
+        };
+        const closeInline = () => {
+          s.open = null; s.field = null; s.draft = ''; s.msg = null;
+          notifyAll();
         };
         const okBtn = mkBtn('确认', okCls, submit);
-        const cancelBtn = mkBtn('取消', '', () => { s.open = null; s.draft = ''; s.msg = null; renderQuick(); });
+        const cancelBtn = mkBtn('取消', '', closeInline);
         inp.addEventListener('keydown', e => {
           if (e.key === 'Enter') { e.stopPropagation(); submit(); }
-          else if (e.key === 'Escape') { e.stopPropagation(); s.open = null; s.draft = ''; s.msg = null; renderQuick(); }
+          else if (e.key === 'Escape') { e.stopPropagation(); closeInline(); }
         });
         f.append(inp, okBtn, cancelBtn);
         formHost.append(f);
+      }
+    }
+    for (const entry of [...s.listeners]) {
+      if (entry.wrap === wrap || entry.wrap.isConnected === false) {
+        s.listeners.delete(entry);
       }
     }
     s.listeners.add({ wrap, render: renderQuick });

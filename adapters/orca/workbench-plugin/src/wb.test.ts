@@ -778,6 +778,7 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
     dataset: Record<string, string> = {}
     attrs: Record<string, string> = {}
     listeners: Record<string, Array<(e: unknown) => void>> = {}
+    isConnected = true
     disabled = false
     value = ''
     type = ''
@@ -950,6 +951,44 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   resolveSlow!({ ok: true, status: 200, clone() { return this }, json: async () => ({ ok: true }) })
   await new Promise(r => setTimeout(r, 20))
   assert.equal(paneDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '接受')!.disabled, false)
+
+  // 4b. Multi-pane inline form sync: switching, cancelling, and Escape propagate to sibling panes
+  const mpItem = { alias: 'IN-16', type: 'feature', status: 'intake' }
+  const mpRow = WBActions.workItemQuickActions(mpItem, { compact: true })
+  const mpDetail = WBActions.workItemQuickActions(mpItem, { compact: false })
+  mpRow.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟')!.click()
+  assert.equal(mpRow.formHost.querySelector('input')?.placeholder, '推迟原因…')
+  assert.equal(mpDetail.formHost.querySelector('input')?.placeholder, '推迟原因…', 'sibling pane must open inline form too')
+  // Switching to 拒绝 in detail pane must also update row pane before submit
+  mpDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '拒绝')!.click()
+  assert.equal(mpRow.formHost.querySelector('input')?.placeholder, '拒绝原因…', 'sibling pane must switch inline form')
+  const mpRowOk = mpRow.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '确认')!
+  const mpRowInp = mpRow.formHost.querySelector('input')!
+  mpRowInp.value = 'duplicate'
+  for (const fn of mpRowInp.listeners.input || []) fn({})
+  mpRowOk.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.deepEqual(calls[calls.length - 1].body, { action: 'work_item_decide', work_item: 'IN-16', decision: 'decline', reason: 'duplicate' })
+  // Cancelling or pressing Escape in one pane must close the sibling pane's form too
+  mpRow.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟')!.click()
+  assert.ok(mpDetail.formHost.querySelector('input'))
+  mpDetail.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '取消')!.click()
+  assert.equal(mpRow.formHost.querySelector('input'), null, 'cancel in sibling pane must close row pane form')
+  assert.equal(mpDetail.formHost.querySelector('input'), null)
+  mpRow.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '拒绝')!.click()
+  const mpDetInp = mpDetail.formHost.querySelector('input')!
+  for (const fn of mpDetInp.listeners.keydown || []) fn({ key: 'Escape', stopPropagation() {} })
+  assert.equal(mpRow.formHost.querySelector('input'), null, 'Escape in sibling pane must close row pane form')
+  assert.equal(mpDetail.formHost.querySelector('input'), null)
+
+  // 4c. Disconnected wraps in s.listeners are pruned across re-renders without ever submitting
+  const leakItem = { alias: 'IN-17', type: 'feature', status: 'intake' }
+  let qLeak = WBActions.workItemQuickActions(leakItem)
+  for (let i = 0; i < 5; i++) {
+    qLeak.wrap.isConnected = false
+    qLeak = WBActions.workItemQuickActions(leakItem)
+  }
+  assert.equal((qLeak.state.listeners as Set<unknown>).size, 1, 'disconnected wraps must be pruned before adding new listener')
 
   // 5. HTTP 200 { error: '...' } without ok:true must be treated as failure
   nextFail = { status: 200, body: { error: 'bad state' } }
