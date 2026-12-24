@@ -710,7 +710,7 @@
   const qs = location.search;
   const fallbackNav = document.getElementById('nav');
   if (fallbackNav) {
-    for (const [f, t] of [['decide.html', '待决策'], ['work-items.html', '工作项'], ['swarm.html', '蜂群'], ['graph.html', '关系图']]) {
+    for (const [f, t] of [['decide.html', '待决策'], ['work-items.html', '工作项']]) {
       const a = document.createElement('a');
       a.href = f + qs;
       a.textContent = t;
@@ -1500,10 +1500,16 @@
       const s = p.toString();
       return 'work-items.html' + (s ? '?' + s : '');
     };
+    const decideHref = (() => {
+      const p = new URLSearchParams(qs);
+      p.delete('mode');
+      const s = p.toString();
+      return 'decide.html' + (s ? '?' + s : '');
+    })();
     const qlinks = el('span', 'ov-qlinks');
     if (activeStage === 'triage') {
       const goDecide = el('a', 'ov-go', '去待决策一键处理 →');
-      goDecide.href = modeHref('decide');
+      goDecide.href = decideHref;
       goDecide.dataset.testid = 'goto-decide';
       qlinks.append(goDecide);
     }
@@ -1562,7 +1568,7 @@
             dangerClass: 'bad',
             container: qacts,
             formHost: fh,
-            decideHref: modeHref('decide'),
+            decideHref: decideHref,
           })) {
             row.append(qacts);
             formHost = fh;

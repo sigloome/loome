@@ -1080,20 +1080,32 @@ vm.runInNewContext(ov.slice(mStart, mEnd).replace('const modeHref', 'var modeHre
 assert.equal(mCtx.modeHref('triage'), 'work-items.html?p=1&mode=triage');
 assert.equal(mCtx.modeHref(''), 'work-items.html?p=1');
 
-// work-items.html strips ?mode= via history.replaceState
+// work-items.html strips ?mode= and ?layout= via history.replaceState, redirects ?mode=decide -> decide.html
 let replaced = '';
+let redirected = '';
 const uStart = wi.indexOf('const urlParams =');
-const uEnd = wi.indexOf('let DECIDE = null', uStart);
+const uEnd = wi.indexOf('const QHOST =', uStart);
 const uCtx = {
-  location: { search: '?p=1&mode=triage', pathname: '/work-items.html', hash: '' },
+  location: { search: '?p=1&mode=triage&layout=card', pathname: '/work-items.html', hash: '', replace(u) { redirected = u; } },
   history: { replaceState(_s, _t, u) { replaced = u; } },
   save() {},
-  ui: { mode: 'agents' },
+  ui: { mode: 'active', layout: 'list' },
   URLSearchParams,
 };
 vm.runInNewContext(wi.slice(uStart, uEnd), uCtx);
 assert.equal(uCtx.ui.mode, 'triage');
+assert.equal(uCtx.ui.layout, 'card');
 assert.equal(replaced, '/work-items.html?p=1');
+
+const dCtx = {
+  location: { search: '?p=1&mode=decide', pathname: '/work-items.html', hash: '', replace(u) { redirected = u; } },
+  history: { replaceState() {} },
+  save() {},
+  ui: { mode: 'active', layout: 'list' },
+  URLSearchParams,
+};
+vm.runInNewContext(wi.slice(uStart, uEnd), dCtx);
+assert.equal(redirected, 'decide.html?p=1');
 
 // actions.js exposes WBActions.workItemQuickActions and isUnreproducedBug
 const doc = { activeElement: null, createElement(t) { return { tagName: t.toUpperCase(), className: '', textContent: '', children: [], style: {}, attrs: {}, classList: { add() {}, contains() { return false; } }, append(...ns) { this.children.push(...ns); }, replaceChildren(...ns) { this.children = [...ns]; }, setAttribute(k, v) { this.attrs[k] = v; }, addEventListener() {}, querySelector() { return null; } }; }, createTextNode(t) { return { textContent: t }; } };

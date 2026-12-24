@@ -5,15 +5,19 @@
   const VIEWS = [
     { file: 'overview.html', ic: '◈', t: '大盘', key: 'o' },
     { file: 'decide.html', ic: '◆', t: '待决策', key: 'd', count: 'questions' },
-    { file: 'work-items.html', ic: '▤', t: '工作项', key: 'i' },
-    { file: 'swarm.html', ic: '▦', t: '蜂群', key: 's', count: 'running' },
-    { file: 'graph.html', ic: '◎', t: '关系图', key: 'r' },
+    { file: 'work-items.html', ic: '▤', t: '工作项', key: 'i', count: 'running' },
   ];
+  const isEmbed = (() => {
+    if (typeof URLSearchParams !== 'function') return /[?&]embed=1(?:&|$)/.test(location.search);
+    return new URLSearchParams(location.search).get('embed') === '1';
+  })();
   const here = (location.pathname.split('/').pop() || 'decide.html');
   const qs = (() => {
     if (typeof URLSearchParams !== 'function') return location.search;
     const p = new URLSearchParams(location.search);
     p.delete('mode');
+    p.delete('layout');
+    p.delete('embed');
     const s = p.toString();
     return s ? '?' + s : '';
   })();
@@ -46,10 +50,16 @@
   meta.append(fleet, upd);
   bar.append(meta);
 
-  document.documentElement.classList.add('wbnav-on');
-  document.body.prepend(bar);
+  if (!isEmbed) {
+    document.documentElement.classList.add('wbnav-on');
+    document.body.prepend(bar);
+  }
 
   function syncNavHeight() {
+    if (isEmbed) {
+      document.documentElement.style.setProperty('--wbnav-h', '0px');
+      return;
+    }
     const h = Math.round(bar.getBoundingClientRect().height);
     if (h > 0) document.documentElement.style.setProperty('--wbnav-h', h + 'px');
   }
@@ -164,7 +174,7 @@
     upd.setAttribute('aria-disabled', retrying ? 'true' : 'false');
     updT.textContent = msg;
   }
-  // g then o / d / i / s / r switches view (ignored while typing).
+  // g then o / d / i switches view (ignored while typing).
   let gAt = 0;
   document.addEventListener('keydown', e => {
     const a = document.activeElement;
@@ -176,5 +186,13 @@
       gAt = 0; bar.classList.remove('armed');
     }
   }, true);
+  if (isEmbed) {
+    window.WBData = {
+      changed(broadcast = true) { if (broadcast) channel?.postMessage('changed'); return Promise.resolve(latest); },
+      poll() { return Promise.resolve(latest); },
+      watch(fn) { consume = fn; if (latest) consume(latest); },
+    };
+    return;
+  }
   poll(); setInterval(poll, 15000);
 })();

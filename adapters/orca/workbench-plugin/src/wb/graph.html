@@ -175,6 +175,13 @@ dl.kv dd { margin: 0; word-break: break-all; min-width: 0; }
 .choices { display: flex; flex-direction: column; gap: 2px; }
 .note { font-size: 12px; color: var(--muted); }
 .gone { margin-top: 10px; padding: 6px 9px; border-radius: 7px; background: var(--surface2); color: var(--muted); font-size: 12px; }
+html.embed header .chips,
+html.embed header #segLive,
+html.embed header .search,
+html.embed header #btnDecide,
+html.embed header .brand,
+html.embed header .updated { display: none !important; }
+html.embed header { min-height: 36px; padding: 5px 12px; background: var(--surface); border-bottom: 1px solid var(--line); }
 @media (max-width: 680px) {
   header { padding: 6px 8px; gap: 5px; min-height: 0; max-width: 100%; overflow-x: hidden; }
   .search { flex: 1 1 130px; min-width: 0; }
@@ -490,6 +497,12 @@ function worst(states) {
    View: filter (live / all) + bands (parent / repo / none) + layout
    ===================================================================== */
 const opts = { live: true, group: 'parent' };
+const isEmbed = (() => {
+  if (typeof URLSearchParams !== 'function') return /[?&]embed=1(?:&|$)/.test(location.search);
+  return new URLSearchParams(location.search).get('embed') === '1';
+})();
+if (isEmbed) document.documentElement.classList.add('embed');
+let embedFilter = null;           // { wiIds: Set, agentEnts: Set, hitlIds: Set } | null
 const collapsed = new Map();      // bandKey -> bool (user choice)
 let M = null;                     // model
 let V = null;                     // current view
@@ -505,14 +518,34 @@ function view() {
     }
   };
   const addAgent = (a) => { inc.agents.add(a); if (a.wi) addWi(a.wi); };
-  for (const a of m.agents.values()) if (!opts.live || a.live) addAgent(a);
-  for (const h of m.hitls) {
-    inc.hitls.add(h);
-    if (h.parent && h.parent.type === 'agent') addAgent(h.parent);
-    if (h.parent && h.parent.type === 'work_item') addWi(h.parent);
-  }
-  if (!opts.live) {
-    for (const wi of m.workItems.values()) addWi(wi);
+  if (embedFilter) {
+    for (const wi of m.workItems.values()) {
+      if (embedFilter.wiIds.has(wi.raw.id)) addWi(wi);
+    }
+    for (const a of m.agents.values()) {
+      if (embedFilter.agentEnts.has(a.ent)) addAgent(a);
+      else if (a.wi && embedFilter.wiIds.has(a.wi.raw.id) && (!opts.live || a.live)) addAgent(a);
+    }
+    for (const h of m.hitls) {
+      const matchHitl = embedFilter.hitlIds.has(h.raw.id)
+        || (h.parent && h.parent.type === 'agent' && inc.agents.has(h.parent))
+        || (h.parent && h.parent.type === 'work_item' && (inc.wis.has(h.parent) || inc.parents.has(h.parent)));
+      if (matchHitl) {
+        inc.hitls.add(h);
+        if (h.parent && h.parent.type === 'agent') addAgent(h.parent);
+        if (h.parent && h.parent.type === 'work_item') addWi(h.parent);
+      }
+    }
+  } else {
+    for (const a of m.agents.values()) if (!opts.live || a.live) addAgent(a);
+    for (const h of m.hitls) {
+      inc.hitls.add(h);
+      if (h.parent && h.parent.type === 'agent') addAgent(h.parent);
+      if (h.parent && h.parent.type === 'work_item') addWi(h.parent);
+    }
+    if (!opts.live) {
+      for (const wi of m.workItems.values()) addWi(wi);
+    }
   }
 
   const agentState = (a) => a.state;
@@ -1710,9 +1743,32 @@ function init() {
   if (window.WBOutline) { OL = WBOutline.mount(document.querySelector('main'), { id: 'graph', title: '分组' }); OL.onPick(outlinePick); }
   buildLegend();
   startMotion();
-  WBData.watch(load);
-  
-  
+  if (isEmbed) {
+    window.addEventListener('message', (ev) => {
+      if (ev.source !== window.parent) return;
+      const msg = ev.data;
+      if (!msg || msg.type !== 'wb-graph-sync') return;
+      if (msg.filter && typeof msg.filter === 'object') {
+        if (typeof msg.filter.live === 'boolean') opts.live = msg.filter.live;
+        embedFilter = {
+          wiIds: new Set(Array.isArray(msg.filter.wiIds) ? msg.filter.wiIds : []),
+          agentEnts: new Set(Array.isArray(msg.filter.agentEnts) ? msg.filter.agentEnts : []),
+          hitlIds: new Set(Array.isArray(msg.filter.hitlIds) ? msg.filter.hitlIds : []),
+        };
+      } else {
+        embedFilter = null;
+      }
+      if (msg.snapshot) load(msg.snapshot);
+      else if (M) render(true);
+    });
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: 'wb-graph-ready' }, '*');
+    }
+  } else {
+    WBData.watch(load);
+  }
+
+
   setInterval(tickUpdated, 1000);
 }
 init();

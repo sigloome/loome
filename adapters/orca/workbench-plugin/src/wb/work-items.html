@@ -129,14 +129,65 @@ button, select, input { font: inherit; color: inherit; }
 .keys kbd { font: 10.5px var(--mono); padding: 1px 4px; border-radius: 3px; border: 1px solid var(--border-2); background: var(--panel); color: var(--muted); }
 
 /* ---------- main split ---------- */
-.main, .app > .decide:not(.bar) { flex: 1 1 auto; min-height: 0; }
-.app > .decide:not(.bar) { overflow-y: auto; background: var(--bg); padding: 0; }
-.decide > .wbq:not(.has-wbol) { max-width: 1080px; margin: 0 auto; padding: 0 24px; }
-.decide .wbq-ghead { background: color-mix(in srgb, var(--bg) 92%, transparent); }
-.app.mode-decide .main { display: none; }
-.app:not(.mode-decide) .decide { display: none; }
-.chip.dec { color: var(--amber); }
+.main { flex: 1 1 auto; min-height: 0; }
 .main { display: grid; grid-template-columns: auto minmax(380px, 46%) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); min-height: 0; position: relative; }
+.app.layout-card .main { grid-template-columns: auto minmax(0, 1fr); }
+.app.layout-card .list { display: none; }
+.app.layout-card .cards { display: block; }
+.app.layout-card .detail { display: none; position: absolute; top: 0; right: 0; bottom: 0; width: min(620px, 92%); z-index: 6; box-shadow: -8px 0 24px rgba(0,0,0,.14); border-left: 1px solid var(--border-2); }
+.app.layout-card.detail-open .detail { display: block; }
+.app.layout-graph .main { grid-template-columns: minmax(0, 1fr); }
+.app.layout-graph .main > .wbol,
+.app.layout-graph .list,
+.app.layout-graph .cards,
+.app.layout-graph .detail { display: none; }
+.app.layout-graph .graph-pane { display: flex; }
+.cards { display: none; overflow-y: auto; min-height: 0; background: var(--bg); padding: 12px 16px 48px; }
+.card-group { margin-bottom: 18px; }
+.card-group > .ghead { position: sticky; top: -12px; margin: -12px -16px 10px; padding: 0 16px; border-radius: 0; }
+.card-group.collapsed .cgrid { display: none; }
+.cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; align-items: start; }
+.tile { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.03); padding: 9px 11px 9px 14px; cursor: pointer; outline: none; transition: border-color .15s, box-shadow .15s, background .15s; min-width: 0; }
+.tile:hover { border-color: var(--border-2); box-shadow: 0 4px 12px rgba(15,23,42,.07); }
+.tile.sel { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-bg); }
+.tile .tbar { position: absolute; left: 0; top: 0; bottom: 0; width: 3px; border-radius: 8px 0 0 8px; background: var(--c, var(--grey)); overflow: hidden; }
+.tile[data-s=needs] { --c: var(--amber); border-color: var(--amber-line); }
+.tile[data-s=running] { --c: var(--blue); }
+.tile[data-s=running] .tbar::after { content: ""; position: absolute; left: 0; right: 0; height: 40%; background: linear-gradient(transparent, rgba(255,255,255,.75), transparent); animation: tscan 1.8s linear infinite; }
+@keyframes tscan { from { top: -40%; } to { top: 100%; } }
+.tile[data-s=queued] { --c: var(--grey); border-style: dashed; }
+.tile[data-s=ready] { --c: var(--green); }
+.tile[data-s=failed] { --c: var(--red); border-color: color-mix(in srgb, var(--red) 45%, var(--border)); }
+.tile[data-s=done], .tile[data-s=idle] { --c: var(--faint); }
+.tile .tbanner { display: flex; align-items: flex-start; gap: 6px; margin: -2px -4px 7px; padding: 6px 8px; border-radius: 6px; background: var(--amber-bg); color: var(--amber); border: 1px solid var(--amber-line); font-size: 11.5px; font-weight: 560; line-height: 1.35; }
+.tile .thd { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.tile .tnm { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .tnm .ref { color: var(--muted); font: 500 11px var(--mono); margin-right: 5px; }
+.tile .tnow { display: flex; gap: 5px; align-items: baseline; margin-top: 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.tile .tnow .tk { flex: none; font-size: 10.5px; color: var(--c); font-weight: 650; }
+.tile .tnow .tv { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .tnow .ttool { font: 600 10.5px var(--mono); color: var(--blue); background: var(--blue-bg); border-radius: 4px; padding: 0 4px; margin-right: 4px; }
+.tile .ttodo { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+.tile .tsegs { display: flex; gap: 2px; flex: 1; height: 5px; }
+.tile .tsegs i { flex: 1; border-radius: 2px; background: var(--border-2); }
+.tile .tsegs i.c { background: var(--green); }
+.tile .tsegs i.p { background: var(--blue); }
+.tile .tfr { font: 11px var(--mono); color: var(--faint); flex: none; font-variant-numeric: tabular-nums; }
+.tile .tft { display: flex; align-items: center; gap: 6px; margin-top: 8px; font-size: 11px; color: var(--faint); min-width: 0; }
+.tile .tft .tgit { display: inline-flex; align-items: center; gap: 4px; font: 10.5px var(--mono); color: var(--muted); border: 1px solid var(--border); border-radius: 999px; padding: 0 7px; min-width: 0; max-width: 72%; overflow: hidden; white-space: nowrap; }
+.tile .tft .tgit .br { overflow: hidden; text-overflow: ellipsis; }
+.tile .tft .tgit .add { color: var(--green); } .tile .tft .tgit .del { color: var(--red); }
+.tile .tft .ttime { margin-left: auto; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.row-live { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.row-git { display: inline-flex; align-items: center; gap: 4px; font: 10.5px var(--mono); color: var(--muted); background: var(--panel-2); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; max-width: 240px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.row-git .add { color: var(--green); } .row-git .del { color: var(--red); }
+.row-prog { display: inline-flex; align-items: center; gap: 5px; font: 10.5px var(--mono); color: var(--faint); }
+.row-prog .track { width: 48px; height: 4px; border-radius: 2px; background: var(--border-2); overflow: hidden; }
+.row-prog .track span { display: block; height: 100%; background: var(--green); }
+.graph-pane { display: none; flex: 1 1 auto; min-height: 0; position: relative; background: var(--bg); }
+.graph-pane iframe { width: 100%; height: 100%; border: 0; display: block; }
+.exec-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 8px; }
+.exec-sub { font: 11.5px var(--mono); color: var(--faint); }
 .main > .wbol { height: 100%; }
 @media (max-width: 1100px) {
   .main { grid-template-columns: auto minmax(0, 1fr); }
@@ -326,12 +377,13 @@ html.dark .hb.A { color: #a5b4fc; }
 <script src="outline.js"></script>
 <div class="app">
   <header class="top wbn-hide" id="top"><div class="brand"><span class="dot" id="live"></span>loome 工作项</div><span class="spacer"></span><span class="updated" id="updated">加载中…</span></header>
-  <div class="bar" id="bar"><span class="dc" id="barA"></span><span class="searchwrap agent-only" id="barS"></span><span class="dc agent-only" id="barB"></span></div>
+  <div class="bar" id="bar"><span class="dc" id="barA"></span><span class="searchwrap" id="barS"></span><span class="dc" id="barB"></span></div>
   <div class="main">
     <div class="list" id="list" tabindex="0"></div>
+    <div class="cards" id="cards"></div>
+    <div class="graph-pane" id="graphPane"></div>
     <div class="detail" id="detail"></div>
   </div>
-  <div class="decide" id="decide"></div>
 </div>
 <div class="toast" id="toast"></div>
 <script src="actions.js"></script>
@@ -369,7 +421,7 @@ const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
 const SUB_ORDER = ['triage', 'accept', 'stuck/runner', 'stuck/no_session', 'stuck/no_commits', 'stuck/x', 'denied', 'bug', 'other'];
 const HITL_RANK = { acceptance_release: 0, triage_decision: 1, permission_admin: 2 };
 
-let DATA = null, AGENTS = [], WORK_ITEMS = [], VISIBLE = [], VISIBLE_WI = [], lastOk = 0, fetchErr = null;
+let DATA = null, AGENTS = [], WORK_ITEMS = [], STANDALONE = [], VISIBLE = [], VISIBLE_WI = [], VISIBLE_STANDALONE = [], lastOk = 0, fetchErr = null;
 const ui = load() || {};
 ui.f = Object.assign({ mine: false, hosts: [], repo: 'all', types: [], done: false, q: '', project: 'all' }, ui.f || {});
 if (!Array.isArray(ui.f.hosts)) ui.f.hosts = [];
@@ -377,27 +429,41 @@ if (!Array.isArray(ui.f.types)) ui.f.types = [];
 ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
 ui.collapsed = ui.collapsed || {};
 ui.sel = ui.sel || null; ui.open = !!ui.open;
-ui.mode = ['triage', 'future', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage';
+ui.mode = ['active', 'triage', 'future', 'all'].includes(ui.mode) ? ui.mode : 'active';
+ui.layout = ['list', 'card', 'graph'].includes(ui.layout) ? ui.layout : 'list';
 const urlParams = new URLSearchParams(location.search);
 const urlMode = urlParams.get('mode');
-if (urlMode && ['triage', 'future', 'all', 'agents', 'decide'].includes(urlMode)) {
-  ui.mode = urlMode;
-  save();
+const urlLayout = urlParams.get('layout');
+if (urlMode === 'decide') {
   urlParams.delete('mode');
+  const nextQs = urlParams.toString();
   try {
-    if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
-      const nextQs = urlParams.toString();
-      history.replaceState(null, '', location.pathname + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
-    }
+    location.replace('decide.html' + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
   } catch (e) {
-    // Opaque origins (e.g. about:srcdoc) disallow replaceState.
+    // Ignore in opaque test sandboxes.
+  }
+} else {
+  let dirtyUrl = false;
+  if (urlMode === 'agents') { ui.mode = 'active'; dirtyUrl = true; save(); urlParams.delete('mode'); }
+  else if (urlMode && ['active', 'triage', 'future', 'all'].includes(urlMode)) { ui.mode = urlMode; dirtyUrl = true; save(); urlParams.delete('mode'); }
+  if (urlLayout && ['list', 'card', 'graph'].includes(urlLayout)) { ui.layout = urlLayout; dirtyUrl = true; save(); urlParams.delete('layout'); }
+  if (dirtyUrl) {
+    try {
+      if (typeof history !== 'undefined' && typeof history.replaceState === 'function') {
+        const nextQs = urlParams.toString();
+        history.replaceState(null, '', location.pathname + (nextQs ? '?' + nextQs : '') + (location.hash || ''));
+      }
+    } catch (e) {
+      // Opaque origins (e.g. about:srcdoc) disallow replaceState.
+    }
   }
 }
-let DECIDE = null; const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
+const QHOST = document.createElement('div'); QHOST.className = 'wbq-embed'; let QINST = null;
 const choiceSel = {}; const expanded = {};
+let graphFrame = null, graphReady = false;
 
 function load() { try { return JSON.parse(localStorage.getItem('wb-work-items') || 'null'); } catch (e) { return null; } }
-function save() { try { localStorage.setItem('wb-work-items', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode })); } catch (e) {} }
+function save() { try { localStorage.setItem('wb-work-items', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode, layout: ui.layout })); } catch (e) {} }
 
 /* ---------- DOM helpers (never innerHTML with data) ---------- */
 function h(tag, props, ...kids) {
@@ -699,8 +765,8 @@ function match(a, skip) {
   return true;
 }
 function visible() { return AGENTS.filter(a => match(a)); }
-function activeN() { const f = ui.f; return (f.q.trim() ? 1 : 0) + (f.hosts.length ? 1 : 0) + (f.repo !== 'all' ? 1 : 0) + (f.types.length ? 1 : 0) + (f.mine ? 1 : 0); }
-function clearFilters() { Object.assign(ui.f, { q: '', hosts: [], repo: 'all', types: [], mine: false }); SEARCH.value = ''; save(); renderBar(); renderList(); }
+function activeN() { const f = ui.f; return (f.q.trim() ? 1 : 0) + (f.hosts.length ? 1 : 0) + (f.repo !== 'all' ? 1 : 0) + (f.project !== 'all' ? 1 : 0) + (f.types.length ? 1 : 0) + (f.mine ? 1 : 0); }
+function clearFilters() { Object.assign(ui.f, { q: '', hosts: [], repo: 'all', types: [], mine: false, project: 'all' }); SEARCH.value = ''; save(); renderBar(); renderContent(); }
 
 /* ---------- header strip ---------- */
 function renderTop() {
@@ -809,93 +875,171 @@ function isWorkItemTriage(wi) {
   if ((wi.status === 'deferred' || wi.status === 'needs_info') && wi.overdue) return true;
   return false;
 }
+function isWorkItemActive(wi) {
+  if (!wi || wi.bucket === 'telemetry') return false;
+  if (wi.agents && wi.agents.some(a => ['needs', 'running', 'ready', 'queued', 'failed'].includes(a.state))) return true;
+  if (['in_progress', 'verifying'].includes(wi.status)) return true;
+  if (wi.status === 'ready' && !isWorkItemFuture(wi)) return true;
+  return false;
+}
 function wiFutureReason(wi) {
   const reasons = wiGatingReasons(wi);
   if (reasons.length) return reasons[0];
   if (wi && (wi.status === 'deferred' || wi.status === 'needs_info')) return wi.status;
   return 'deferred';
 }
+function attachAgentsToWorkItems(wis, agents) {
+  const wiIdx = new Map();
+  for (const wi of wis) {
+    wi.agents = [];
+    wi.allHitl = [];
+    wi.askHitl = [];
+    if (wi.id) wiIdx.set(wi.id, wi);
+    if (wi.alias) wiIdx.set(wi.alias, wi);
+    if (wi.number) wiIdx.set(wi.number, wi);
+  }
+  const standalone = [];
+  for (const a of agents) {
+    const ref = a.work_item && (a.work_item.id || a.work_item.alias || a.work_item.number);
+    const wi = ref ? wiIdx.get(ref) : null;
+    if (wi) {
+      wi.agents.push(a);
+      for (const q of a.hitl || []) wi.allHitl.push(q);
+      for (const q of a.ask || []) wi.askHitl.push(q);
+    } else if (!a.work_item && !a.parent_wi) {
+      standalone.push(a);
+    }
+  }
+  for (const wi of wis) {
+    wi.agents.sort((x, y) => ORDER.indexOf(x.state) - ORDER.indexOf(y.state) || y.t - x.t);
+    wi.primaryAgent = wi.agents[0] || null;
+  }
+  return standalone;
+}
+function wiEffectiveState(wi) {
+  const pa = wi && wi.primaryAgent;
+  if (pa && ['needs', 'running', 'ready', 'queued', 'failed'].includes(pa.state)) return pa.state;
+  if (!isWorkItemFuture(wi) && wi.status === 'intake') return 'needs';
+  if (['in_progress', 'verifying'].includes(wi.status)) return 'running';
+  if (['done', 'released', 'declined', 'duplicate', 'cancelled', 'archived'].includes(wi.status)) return 'done';
+  if (wi.status === 'ready' && !isWorkItemFuture(wi)) return 'queued';
+  return 'idle';
+}
+function wiEffectiveHost(wi) {
+  return (wi && wi.primaryAgent && wi.primaryAgent.host) ? wi.primaryAgent.host : 'L';
+}
+function wiEffectiveRepo(wi) {
+  if (wi && wi.primaryAgent && wi.primaryAgent.repo) return wi.primaryAgent.repo;
+  if (wi && Array.isArray(wi.repos) && wi.repos.length) return wi.repos[0];
+  return '—';
+}
+function wiEffectiveTime(wi) {
+  const pa = wi && wi.primaryAgent;
+  return Math.max(pa ? (pa.t || 0) : 0, ts(wi && (wi.updated_at || wi.received_at || wi.created_at)));
+}
+function graphAgentEnt(a) {
+  if (!a || !a.key) return null;
+  if (a.key.startsWith('run:')) return a.key;
+  if (a.key.startsWith('s:')) return 'ses:' + a.key.slice(2);
+  return null;
+}
 
 /* ---------- toolbar ---------- */
-const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 WI 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderList(); } });
+const SEARCH = h('input', { class: 'search', id: 'q', placeholder: '搜索 WI 号、标题、分支、run、会话…  /', value: ui.f.q, oninput: e => { ui.f.q = e.target.value; save(); renderBar(); renderContent(); } });
 document.getElementById('barS').append(icon('search'), SEARCH);
-function toggleIn(k, v) { const arr = ui.f[k], i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); save(); renderBar(); renderList(); }
+function toggleIn(k, v) { const arr = ui.f[k], i = arr.indexOf(v); if (i >= 0) arr.splice(i, 1); else arr.push(v); save(); renderBar(); renderContent(); }
 function renderBar() {
-  const bar = document.getElementById('bar');
   const f = ui.f;
-  bar.classList.toggle('decide', ui.mode === 'decide');
-  const nDec = DATA ? WBQuestions.count(DATA) : 0;
+  const nActive = WORK_ITEMS.filter(isWorkItemActive).length + STANDALONE.filter(a => ['needs', 'running', 'ready', 'queued', 'failed'].includes(a.state)).length;
   const nTriage = WORK_ITEMS.filter(isWorkItemTriage).length;
   const nFuture = WORK_ITEMS.filter(isWorkItemFuture).length;
-  const modeSeg = h('span', { class: 'seg', title: '切换视图（t）' },
+  const nAll = WORK_ITEMS.length + STANDALONE.length;
+  const modeSeg = h('span', { class: 'seg', title: '生命周期筛选（t）' },
+    h('button', { class: ui.mode === 'active' ? 'on' : '', onclick: () => setMode('active') }, '执行中', h('b', { text: nActive })),
     h('button', { class: ui.mode === 'triage' ? 'on' : '', onclick: () => setMode('triage') }, '待分拣', h('b', { text: nTriage })),
     h('button', { class: ui.mode === 'future' ? 'on' : '', onclick: () => setMode('future') }, '未来/挂起', h('b', { text: nFuture })),
-    h('button', { class: ui.mode === 'all' ? 'on' : '', onclick: () => setMode('all') }, '全部工作项', h('b', { text: WORK_ITEMS.length })),
-    h('button', { class: ui.mode === 'agents' ? 'on' : '', onclick: () => setMode('agents') }, 'Agent'),
-    h('button', { class: ui.mode === 'decide' ? 'on' : '', onclick: () => setMode('decide') }, h('span', { style: 'color:var(--amber)', text: '◆' }), '待决策', h('b', { text: nDec })));
+    h('button', { class: ui.mode === 'all' ? 'on' : '', onclick: () => setMode('all') }, '全部', h('b', { text: nAll })));
+  const layoutSeg = h('span', { class: 'seg', title: '布局切换（v）' },
+    h('button', { class: ui.layout === 'list' ? 'on' : '', onclick: () => setLayout('list') }, '列表'),
+    h('button', { class: ui.layout === 'card' ? 'on' : '', onclick: () => setLayout('card') }, '卡片'),
+    h('button', { class: ui.layout === 'graph' ? 'on' : '', onclick: () => setLayout('graph') }, '关系图'));
   const keyHint = (...pairs) => h('span', { class: 'keys' }, pairs.map(([k, t]) => h('span', null, h('kbd', { text: k }), ' ' + t)));
-  if (ui.mode === 'decide') {
-    document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['1-4', '选'], ['Enter', '复查'], ['t', '切换']));
-    return;
-  }
-  if (ui.mode === 'triage' || ui.mode === 'future' || ui.mode === 'all') {
-    const projs = [...new Set(WORK_ITEMS.map(wi => wi.project).filter(Boolean))].sort();
-    const psel = h('select', { class: f.project !== 'all' ? 'on' : '', title: '按项目筛选', onchange: e => setF('project', e.target.value) },
-      h('option', { value: 'all', text: '全部项目' }),
-      projs.map(p => h('option', { value: p, text: p })));
-    psel.value = projs.includes(f.project) || f.project === 'all' ? f.project : 'all';
-    document.getElementById('barA').replaceChildren(modeSeg);
-    document.getElementById('barB').replaceChildren(
-      projs.length ? h('span', { class: 'selwrap' }, psel) : '',
-      h('span', { class: 'spacer', style: 'flex:1 1 auto' }),
-      keyHint(['j/k', '移动'], ['Enter', '打开'], ['/', '搜索'], ['t', '切换'])
-    );
-    return;
-  }
-  const hostN = {}, typeN = {}, repoN = {};
-  for (const a of AGENTS) if (match(a, 'hosts')) hostN[a.host] = (hostN[a.host] || 0) + 1;
-  for (const a of AGENTS) if (a.kind && match(a, 'types')) typeN[a.kind.cat] = (typeN[a.kind.cat] || 0) + 1;
-  for (const a of AGENTS) if (match(a, 'repo')) { const r = a.repo || '—'; repoN[r] = (repoN[r] || 0) + 1; }
-  const allRepos = new Set(AGENTS.map(a => a.repo || '—'));
-  const nNeeds = AGENTS.filter(a => a.state === 'needs').length;
-  const mine = h('span', { class: 'chip' + (f.mine ? ' on amber' : ''), title: '只看需要我（m）', onclick: () => setF('mine', !f.mine) }, '只看需要我', h('b', { text: nNeeds }));
-  const hosts = h('span', { class: 'grp', title: '宿主（可多选）' }, h('span', { class: 'lbl faint', text: '宿主' }),
-    ['C', 'X', 'A', 'L'].filter(c => AGENTS.some(a => a.host === c)).map(c => h('span', { class: 'chip' + (f.hosts.includes(c) ? ' on' : '') + (!hostN[c] ? ' zero' : ''), title: HOSTS[c], onclick: () => toggleIn('hosts', c) }, h('span', { class: 'hb ' + c, text: c }), h('b', { text: hostN[c] || 0 }))));
-  const sel = h('select', { class: f.repo !== 'all' ? 'on' : '', title: '按仓库（cwd）', onchange: e => setF('repo', e.target.value) },
+  const projs = [...new Set(WORK_ITEMS.map(wi => wi.project).filter(Boolean))].sort();
+  const psel = h('select', { class: f.project !== 'all' ? 'on' : '', title: '按项目筛选', onchange: e => setF('project', e.target.value) },
+    h('option', { value: 'all', text: '全部项目' }),
+    projs.map(p => h('option', { value: p, text: p })));
+  psel.value = projs.includes(f.project) || f.project === 'all' ? f.project : 'all';
+  const hostsPresent = ['C', 'X', 'A', 'L'].filter(c => WORK_ITEMS.some(wi => wiEffectiveHost(wi) === c) || STANDALONE.some(a => a.host === c));
+  const hosts = hostsPresent.length > 1 ? h('span', { class: 'grp', title: '宿主（可多选）' },
+    h('span', { class: 'lbl faint', text: '宿主' }),
+    hostsPresent.map(c => h('span', { class: 'chip' + (f.hosts.includes(c) ? ' on' : ''), title: HOSTS[c], onclick: () => toggleIn('hosts', c) }, h('span', { class: 'hb ' + c, text: c })))) : null;
+  const allRepos = new Set([...WORK_ITEMS.map(wiEffectiveRepo), ...STANDALONE.map(a => a.repo || '—')]);
+  const rsel = allRepos.size > 1 ? h('select', { class: f.repo !== 'all' ? 'on' : '', title: '按仓库筛选', onchange: e => setF('repo', e.target.value) },
     h('option', { value: 'all', text: '全部仓库' }),
-    [...allRepos].sort((a, b) => (repoN[b] || 0) - (repoN[a] || 0) || a.localeCompare(b)).map(r => h('option', { value: r, text: `${r === '—' ? '无仓库' : r}  ${repoN[r] || 0}` })));
-  sel.value = allRepos.has(f.repo) || f.repo === 'all' ? f.repo : 'all';
-  const types = h('span', { class: 'grp', title: '问题类型（只含需要你的，可多选）' }, h('span', { class: 'lbl faint', text: '类型' }),
-    KINDS.filter(k => AGENTS.some(a => a.kind && a.kind.cat === k.id) || f.types.includes(k.id)).map(k => h('span', { class: 'chip' + (f.types.includes(k.id) ? ' on amber' : '') + (!typeN[k.id] ? ' zero' : ''), title: k.tip, onclick: () => toggleIn('types', k.id) }, k.label, h('b', { text: typeN[k.id] || 0 }))));
-  const done = h('span', { class: 'chip' + (f.done ? ' on' : ''), title: '含已完成（d）', onclick: () => setF('done', !f.done) }, '含已完成');
-  const subSeg = h('span', { class: 'grp', title: '每个状态组内的二级分组' }, h('span', { class: 'lbl faint', text: '二级分组' }),
-    h('span', { class: 'seg' }, [['type', '按类型'], ['repo', '按仓库'], ['none', '不分']].map(([v, t]) => h('button', { class: ui.sub === v ? 'on' : '', onclick: () => { ui.sub = v; save(); renderBar(); renderList(); } }, t))));
+    [...allRepos].sort().map(r => h('option', { value: r, text: r === '—' ? '无仓库' : r }))) : null;
+  if (rsel) rsel.value = allRepos.has(f.repo) || f.repo === 'all' ? f.repo : 'all';
+  const done = (ui.mode === 'all' || ui.mode === 'active') ? h('span', { class: 'chip' + (f.done ? ' on' : ''), title: '含已完成（d）', onclick: () => setF('done', !f.done) }, '含已完成') : null;
   const n = activeN();
   const fx = n ? h('span', { class: 'fx' }, '有效筛选 ' + n, h('button', { title: '清除所有筛选', onclick: clearFilters }, '清除')) : null;
-  document.getElementById('barA').replaceChildren(modeSeg);
-  document.getElementById('barB').replaceChildren(...[hosts, h('span', { class: 'selwrap' }, sel), types, mine, done, h('span', { class: 'sep' }), subSeg, fx, h('span', { class: 'spacer', style: 'flex:1 1 auto' }), keyHint(['j/k', '移动'], ['Enter', '打开'], ['/', '搜索'], ['[', '导航'])].filter(Boolean));
+  document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'sep' }), layoutSeg);
+  document.getElementById('barB').replaceChildren(...[
+    projs.length ? h('span', { class: 'selwrap' }, psel) : null,
+    hosts,
+    rsel ? h('span', { class: 'selwrap' }, rsel) : null,
+    done,
+    fx,
+    h('span', { class: 'spacer', style: 'flex:1 1 auto' }),
+    keyHint(['j/k', '移动'], ['Enter', '打开'], ['/', '搜索'], ['t', '状态'], ['v', '布局'])
+  ].filter(Boolean));
+}
+function applyLayoutClasses() {
+  const app = document.querySelector('.app');
+  if (!app) return;
+  app.classList.toggle('layout-card', ui.layout === 'card');
+  app.classList.toggle('layout-graph', ui.layout === 'graph');
 }
 function setMode(m) {
   ui.mode = m; save();
-  document.querySelector('.app').classList.toggle('mode-decide', m === 'decide');
-  if (m === 'decide' && !DECIDE && DATA) DECIDE = WBQuestions.mount(document.getElementById('decide'), DATA, { mode: 'inline', keyboard: true });
-  renderBar(); renderList(); renderDetail(true);
+  renderBar(); renderContent(); renderDetail(true);
 }
-function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderList(); }
+function setLayout(l) {
+  ui.layout = l; save();
+  applyLayoutClasses();
+  renderBar(); renderContent();
+}
+function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderContent(); }
 
 /* ---------- list ---------- */
 const OL = WBOutline.mount(document.querySelector('.main'), { id: 'work-items', title: '分组' });
 let olInit = false, spyRaf = 0;
 function wiMatches(wi) {
+  const eff = wiEffectiveState(wi);
+  if (ui.mode === 'active' && !isWorkItemActive(wi)) return false;
   if (ui.mode === 'triage' && !isWorkItemTriage(wi)) return false;
   if (ui.mode === 'future' && !isWorkItemFuture(wi)) return false;
+  if (ui.mode === 'all' && !ui.f.done && eff === 'done') return false;
+  if (ui.f.mine && eff !== 'needs') return false;
   if (ui.f.project !== 'all' && (wi.project || '') !== ui.f.project) return false;
+  if (ui.f.hosts.length && !ui.f.hosts.includes(wiEffectiveHost(wi))) return false;
+  if (ui.f.repo !== 'all' && wiEffectiveRepo(wi) !== ui.f.repo) return false;
   const q = ui.f.q.trim().toLowerCase();
   if (q) {
     const trigText = Array.isArray(wi.triggers) ? wi.triggers.join(' ') : (wi.triggers || '');
-    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent, wi.trigger, trigText].filter(Boolean).join(' ').toLowerCase();
+    const agentSearch = (wi.agents || []).map(a => a.search || '').join(' ');
+    const hay = [wi.id, wi.alias, wi.number, wi.title, wi.summary, wi.project, wi.type, wi.status, wi.parent, wi.trigger, trigText, agentSearch].filter(Boolean).join(' ').toLowerCase();
     if (!hay.includes(q)) return false;
   }
+  return true;
+}
+function standaloneMatches(a) {
+  if (ui.mode === 'triage' || ui.mode === 'future') return false;
+  if (ui.mode === 'active' && !['needs', 'running', 'ready', 'queued', 'failed'].includes(a.state)) return false;
+  if (ui.mode === 'all' && !ui.f.done && a.state === 'done') return false;
+  if (ui.f.mine && a.state !== 'needs') return false;
+  if (ui.f.hosts.length && !ui.f.hosts.includes(a.host)) return false;
+  if (ui.f.repo !== 'all' && (a.repo || '—') !== ui.f.repo) return false;
+  const q = ui.f.q.trim().toLowerCase();
+  if (q && !(a.search || '').includes(q)) return false;
   return true;
 }
 function wiQuickActions(wi, opts) {
@@ -910,47 +1054,88 @@ function wiQuickActions(wi, opts) {
     showPriority: !compact,
     showNeedsInfo: !compact,
     decideLabel: compact ? '待决策' : '在待决策中处理 →',
-    onNavigateDecide: () => setMode('decide'),
+    onNavigateDecide: () => { location.href = 'decide.html' + location.search; },
     onNotify: msg => toast(msg),
   });
   return res ? res.wrap : null;
 }
 
-function wiRow(wi) {
-  const key = 'wi:' + wi.id;
-  const ref = wi.number || wi.alias || wi.id;
+function miniTodoEl(ac) {
+  if (!ac || !Array.isArray(ac.todos) || !ac.todos.length) return null;
+  const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
+  return h('span', { class: 'row-prog', title: `计划进度 ${done}/${n}` },
+    h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })),
+    `${done}/${n}`);
+}
+function miniGitEl(r) {
+  if (!r || (!r.branch && !r.git)) return null;
+  const git = r.git || {};
+  const ss = git.shortstat ? shortstat(git.shortstat) : null;
+  const bits = [];
+  if (r.branch) bits.push(h('span', { text: clip(r.branch, 28) }));
+  if (git.commits_ahead != null) bits.push(h('span', { text: `↑${git.commits_ahead}` }));
+  if (ss) { bits.push(h('span', { class: 'add', text: `+${ss.add}` })); bits.push(h('span', { class: 'del', text: `−${ss.del}` })); }
+  if (!bits.length) return null;
+  return h('span', { class: 'row-git', title: [r.branch, git.shortstat].filter(Boolean).join(' · ') }, bits);
+}
+function wiSummaryLine(wi) {
+  const pa = wi.primaryAgent;
+  if (pa && ['needs', 'running', 'ready', 'queued', 'failed'].includes(pa.state) && pa.summary && pa.summary.text) {
+    return { text: pa.summary.text, mono: !!pa.summary.mono };
+  }
   const future = isWorkItemFuture(wi);
   const autoHandled = isWorkItemAutoHandled(wi);
-  const st = future ? 'idle' : (autoHandled ? 'queued' : (wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' ? 'queued' : 'idle')))));
-  const badge = (wi.type || wi.kind || 'F')[0].toUpperCase();
   const futureTag = future ? (FUTURE_WHY_ZH[wiFutureReason(wi)] || '未来/挂起') : (autoHandled ? 'AI 自动处理中' : '');
   const trigDisplay = (typeof wi.trigger === 'string' && wi.trigger.trim())
     ? wi.trigger.trim()
     : (Array.isArray(wi.triggers) ? wi.triggers.map(x => String(x || '').trim()).filter(Boolean).join('；') : '');
+  const text = [wi.project, futureTag || WI_STATUS_ZH[wi.status] || wi.status, wi.priority, trigDisplay ? '触发：' + clip(trigDisplay, 50) : (wi.summary ? clip(wi.summary, 80) : '')].filter(Boolean).join(' · ');
+  return { text, mono: false };
+}
+function wiRow(wi) {
+  const key = 'wi:' + wi.id;
+  const ref = wi.number || wi.alias || wi.id;
+  const pa = wi.primaryAgent;
+  const st = wiEffectiveState(wi);
+  const host = wiEffectiveHost(wi);
+  const hostBadge = pa ? host : (wi.type || wi.kind || 'L')[0].toUpperCase();
+  const hostCls = pa ? host : 'L';
+  const sum = wiSummaryLine(wi);
+  const liveBits = pa ? [miniTodoEl(pa.act), miniGitEl(pa.run)].filter(Boolean) : [];
   const qacts = (ui.mode === 'triage' && isWorkItemTriage(wi)) ? wiQuickActions(wi, { compact: true }) : null;
+  const t = wiEffectiveTime(wi);
+  const nHitl = (wi.allHitl || []).length;
   return h('div', { class: 'row' + (ui.sel === key ? ' sel' : ''), 'data-key': key, onclick: () => select(key, true) },
     h('span', { class: 'g' }, glyph(st)),
-    h('span', { class: 'hb L', title: WI_TYPE_ZH[wi.type] || wi.type || '工作项', text: badge }),
+    h('span', { class: 'hb ' + hostCls, title: pa ? HOSTS[host] : (WI_TYPE_ZH[wi.type] || wi.type || '工作项'), text: hostBadge }),
     h('div', { class: 'body' },
       h('div', { class: 'name', title: wi.title || ref }, h('span', { class: 'ref', text: ref }), wi.title || '（无标题）'),
-      h('div', { class: 'sum', title: trigDisplay || wi.summary || '' }, [wi.project, futureTag || WI_STATUS_ZH[wi.status] || wi.status, wi.priority, trigDisplay ? '触发：' + clip(trigDisplay, 50) : (wi.summary ? clip(wi.summary, 80) : '')].filter(Boolean).join(' · ')),
+      h('div', { class: 'sum', title: sum.text }, sum.mono ? h('span', { class: 'mono', text: sum.text }) : sum.text),
+      liveBits.length ? h('div', { class: 'row-live' }, liveBits) : null,
       qacts),
     h('div', { class: 'meta' },
-      h('span', { text: wi.updated_at || wi.received_at ? rel(ts(wi.updated_at || wi.received_at)) : '' })));
+      h('span', { 'data-t': t, title: abs(t), text: t ? rel(t) : '' }),
+      nHitl > 1 ? h('span', { class: 'qcount', title: `${nHitl} 个待答问题`, text: `×${nHitl} 个问题` }) : null));
 }
-function renderWorkItemList() {
-  const list = document.getElementById('list');
-  const scroll = list.scrollTop;
+function computeGroups() {
   VISIBLE_WI = WORK_ITEMS.filter(wiMatches);
-  const frag = document.createDocumentFragment();
-  if (!VISIBLE_WI.length) {
-    const emptyMsg = ui.mode === 'triage'
-      ? '当前没有待分拣的工作项'
-      : (ui.mode === 'future' ? '当前没有未来/挂起（条件触发）的工作项' : '没有符合筛选条件的工作项');
-    frag.append(h('div', { class: 'noresult', text: emptyMsg }));
-    list.replaceChildren(frag);
-    OL.set([]);
-    return;
+  VISIBLE_STANDALONE = STANDALONE.filter(standaloneMatches);
+  const groups = [];
+  if (ui.mode === 'active') {
+    const byState = new Map();
+    for (const wi of VISIBLE_WI) {
+      const s = wiEffectiveState(wi);
+      if (!byState.has(s)) byState.set(s, []);
+      byState.get(s).push(wi);
+    }
+    for (const s of ORDER) {
+      const items = byState.get(s);
+      if (items && items.length) groups.push({ key: 'wi-s:' + s, label: STATE[s].label, cls: s === 'needs' ? 'g-needs' : '', items: items.map(wi => ({ kind: 'wi', data: wi })) });
+    }
+    if (VISIBLE_STANDALONE.length) {
+      groups.push({ key: 'solo', label: '独立会话', cls: '', items: VISIBLE_STANDALONE.map(a => ({ kind: 'agent', data: a })) });
+    }
+    return groups;
   }
   const byGroup = new Map();
   for (const wi of VISIBLE_WI) {
@@ -962,76 +1147,168 @@ function renderWorkItemList() {
     if (!byGroup.has(gk)) byGroup.set(gk, []);
     byGroup.get(gk).push(wi);
   }
-  const outline = [];
   for (const [gk, items] of byGroup.entries()) {
     const label = ui.mode === 'triage'
       ? gk
       : (ui.mode === 'future' ? (FUTURE_WHY_ZH[gk] || gk) : (gk === 'auto_processing' ? 'AI 自动处理中' : (WI_STATUS_ZH[gk] || gk)));
-    const dataGk = 'wi-g:' + gk;
-    const g = h('section', { class: 'group' + (gk === 'intake' ? ' g-needs' : '') + (ui.collapsed[dataGk] ? ' collapsed' : ''), 'data-gk': dataGk });
-    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[dataGk] = !ui.collapsed[dataGk]; save(); renderList(); } },
-      h('span', { class: 'caret', text: '▾' }), label, h('span', { class: 'n', text: items.length })));
-    const rows = h('div', { class: 'rows' });
-    for (const wi of items) rows.append(wiRow(wi));
-    g.append(rows);
-    frag.append(g);
-    outline.push({ key: dataGk, label, count: items.length });
+    groups.push({ key: 'wi-g:' + gk, label, cls: gk === 'intake' ? 'g-needs' : '', items: items.map(wi => ({ kind: 'wi', data: wi })) });
   }
-  list.replaceChildren(frag);
-  list.scrollTop = scroll;
-  OL.set(outline);
-  spy();
+  if (ui.mode === 'all' && VISIBLE_STANDALONE.length) {
+    groups.push({ key: 'solo', label: '独立会话', cls: '', items: VISIBLE_STANDALONE.map(a => ({ kind: 'agent', data: a })) });
+  }
+  return groups;
 }
-function subGroups(s, items) {
-  if (ui.sub === 'none') return [];
-  const map = new Map();
-  const add = (key, label, a) => { if (!map.has(key)) map.set(key, { key, label, items: [] }); map.get(key).items.push(a); };
-  const byKind = s === 'needs' && ui.sub === 'type';
-  for (const a of items) { if (byKind) add('needs/' + a.kind.sub, a.kind.label, a); else add(s + '/r:' + (a.repo || '—'), a.repo || '无仓库', a); }
-  const arr = [...map.values()];
-  if (byKind) arr.sort((x, y) => SUB_ORDER.indexOf(x.key.slice(6)) - SUB_ORDER.indexOf(y.key.slice(6)));
-  else arr.sort((x, y) => y.items.length - x.items.length || x.label.localeCompare(y.label));
-  if (arr.length <= 1 && !byKind) return [];
-  return arr;
-}
-function renderList() {
-  if (ui.mode === 'triage' || ui.mode === 'future' || ui.mode === 'all') { renderWorkItemList(); return; }
+function renderWorkItemList() {
   const list = document.getElementById('list');
   const scroll = list.scrollTop;
-  VISIBLE = visible();
-  const byState = {}; for (const a of VISIBLE) (byState[a.state] = byState[a.state] || []).push(a);
+  const groups = computeGroups();
   const frag = document.createDocumentFragment();
-  const showStates = ORDER.filter(s => s === 'needs' || (byState[s] && byState[s].length));
-  if (!VISIBLE.length && !ui.f.mine) frag.append(h('div', { class: 'noresult', text: '没有符合筛选条件的 agent' }));
+  if (!groups.length) {
+    const emptyMsg = ui.mode === 'active'
+      ? '当前没有执行中的工作项或活跃独立会话'
+      : (ui.mode === 'triage'
+        ? '当前没有待分拣的工作项'
+        : (ui.mode === 'future' ? '当前没有未来/挂起（条件触发）的工作项' : '没有符合筛选条件的工作项'));
+    frag.append(h('div', { class: 'noresult', text: emptyMsg }));
+    list.replaceChildren(frag);
+    OL.set([]);
+    return;
+  }
   const outline = [];
-  for (const s of showStates) {
-    const items = byState[s] || [];
-    const gk = 'g:' + s;
-    const g = h('section', { class: 'group g-' + s + (ui.collapsed[gk] ? ' collapsed' : ''), 'data-gk': gk });
-    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[gk] = !ui.collapsed[gk]; save(); renderList(); } },
-      h('span', { class: 'caret', text: '▾' }), STATE[s].label, h('span', { class: 'n', text: items.length })));
+  for (const grp of groups) {
+    const g = h('section', { class: 'group ' + grp.cls + (ui.collapsed[grp.key] ? ' collapsed' : ''), 'data-gk': grp.key });
+    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[grp.key] = !ui.collapsed[grp.key]; save(); renderContent(); } },
+      h('span', { class: 'caret', text: '▾' }), grp.label, h('span', { class: 'n', text: grp.items.length })));
     const rows = h('div', { class: 'rows' });
-    if (s === 'needs' && !items.length) rows.append(h('div', { class: 'empty-needs' }, h('span', { class: 'ok', text: '✓' }), activeN() ? h('span', null, h('b', { style: 'color:var(--text);font-weight:600', text: '当前筛选下没有' }), '  需要你的问题') : h('span', null, h('b', { style: 'color:var(--text);font-weight:600', text: '全部处理完了' }), '  没有在等你的问题')));
-    const subs = subGroups(s, items);
-    const kids = [];
-    if (!subs.length) for (const a of items) rows.append(row(a));
-    for (const sg of subs) {
-      const sk = 's:' + sg.key;
-      rows.append(h('div', { class: 'sub' + (ui.collapsed[sk] ? ' collapsed' : ''), 'data-gk': sk, 'data-parent': gk },
-        h('div', { class: 'shead', onclick: () => { ui.collapsed[sk] = !ui.collapsed[sk]; save(); renderList(); } }, h('span', { class: 'caret', text: '▾' }), sg.label, h('span', { class: 'n', text: sg.items.length })),
-        h('div', { class: 'srows' }, sg.items.map(row))));
-      kids.push({ key: sk, label: sg.label + ' · ' + sg.items.length, state: s === 'needs' ? 'needs' : undefined });
-    }
+    for (const it of grp.items) rows.append(it.kind === 'wi' ? wiRow(it.data) : row(it.data));
     g.append(rows);
     frag.append(g);
-    outline.push(Object.assign({ key: gk, label: STATE[s].label, count: items.length }, s === 'needs' && items.length ? { hot: '待处理' } : {}, kids.length ? { children: kids } : {}));
+    outline.push({ key: grp.key, label: grp.label, count: grp.items.length });
   }
   list.replaceChildren(frag);
   list.scrollTop = scroll;
   OL.set(outline);
-  if (!olInit) { olInit = true; const b = OL.root.querySelector('.wbol-tools button'); if (b) b.click(); }
   spy();
 }
+function renderCardTile(it) {
+  const isWi = it.kind === 'wi';
+  const wi = isWi ? it.data : it.data.work_item;
+  const a = isWi ? it.data.primaryAgent : it.data;
+  const key = isWi ? 'wi:' + it.data.id : it.data.key;
+  const st = isWi ? wiEffectiveState(it.data) : it.data.state;
+  const host = a ? a.host : 'L';
+  const ref = isWi ? (it.data.number || it.data.alias || it.data.id) : (it.data.ref || null);
+  const title = isWi ? (it.data.title || ref) : it.data.name;
+  const ac = a && a.act;
+  const r = a && a.run;
+  const ask = isWi ? (it.data.askHitl || []) : (it.data.ask || []);
+  const sum = isWi ? wiSummaryLine(it.data) : (it.data.summary || { text: '' });
+  const t = isWi ? wiEffectiveTime(it.data) : it.data.t;
+  const todos = ac && Array.isArray(ac.todos) && ac.todos.length ? ac.todos : null;
+  const doneCnt = todos ? todos.filter(x => x.status === 'completed').length : 0;
+  const git = r && r.git;
+  const ss = git && git.shortstat ? shortstat(git.shortstat) : null;
+  const qacts = (isWi && ui.mode === 'triage' && isWorkItemTriage(it.data)) ? wiQuickActions(it.data, { compact: true }) : null;
+  return h('div', { class: 'tile' + (ui.sel === key ? ' sel' : ''), 'data-key': key, 'data-s': st, onclick: () => select(key, true) },
+    h('span', { class: 'tbar' }),
+    ask.length ? h('div', { class: 'tbanner' }, h('span', { text: '◆' }), h('span', { text: clip(qPlain(ask[0], a || { ref, run: r }), 72) })) : null,
+    h('div', { class: 'thd' },
+      glyph(st),
+      h('span', { class: 'tnm', title }, ref ? h('span', { class: 'ref', text: ref }) : null, title),
+      h('span', { class: 'hb ' + host, title: a ? HOSTS[host] : '工作项', text: a ? host : (wi && wi.type ? wi.type[0].toUpperCase() : 'L') })),
+    sum.text ? h('div', { class: 'tnow', title: sum.text },
+      h('span', { class: 'tk', text: STATE[st] ? STATE[st].label : '' }),
+      h('span', { class: 'tv' },
+        (ac && ac.last_tool && st === 'running') ? h('span', { class: 'ttool', text: ac.last_tool.name }) : null,
+        (ac && ac.last_tool && st === 'running') ? clip(ac.last_tool.target || '', 48) : sum.text)) : null,
+    todos ? h('div', { class: 'ttodo', title: `计划 ${doneCnt}/${todos.length}` },
+      h('span', { class: 'tsegs' }, todos.slice(0, 12).map(td => h('i', { class: td.status === 'completed' ? 'c' : (td.status === 'in_progress' ? 'p' : '') }))),
+      h('span', { class: 'tfr', text: `${doneCnt}/${todos.length}` })) : null,
+    qacts,
+    h('div', { class: 'tft' },
+      (r && (r.branch || ss)) ? h('span', { class: 'tgit', title: [r.branch, git && git.shortstat].filter(Boolean).join(' · ') },
+        r.branch ? h('span', { class: 'br', text: clip(r.branch, 22) }) : null,
+        ss ? h('span', { class: 'add', text: '+' + ss.add }) : null,
+        ss ? h('span', { class: 'del', text: '−' + ss.del }) : null) : null,
+      h('span', { class: 'ttime', 'data-t': t, title: abs(t), text: t ? rel(t) : '' })));
+}
+function renderCards() {
+  const box = document.getElementById('cards');
+  const scroll = box.scrollTop;
+  const groups = computeGroups();
+  const frag = document.createDocumentFragment();
+  if (!groups.length) {
+    frag.append(h('div', { class: 'noresult', text: '当前筛选下没有工作项或会话' }));
+    box.replaceChildren(frag);
+    OL.set([]);
+    return;
+  }
+  const outline = [];
+  for (const grp of groups) {
+    const g = h('section', { class: 'card-group group ' + grp.cls + (ui.collapsed[grp.key] ? ' collapsed' : ''), 'data-gk': grp.key });
+    g.append(h('div', { class: 'ghead', onclick: () => { ui.collapsed[grp.key] = !ui.collapsed[grp.key]; save(); renderContent(); } },
+      h('span', { class: 'caret', text: '▾' }), grp.label, h('span', { class: 'n', text: grp.items.length })));
+    const grid = h('div', { class: 'cgrid' });
+    for (const it of grp.items) grid.append(renderCardTile(it));
+    g.append(grid);
+    frag.append(g);
+    outline.push({ key: grp.key, label: grp.label, count: grp.items.length });
+  }
+  box.replaceChildren(frag);
+  box.scrollTop = scroll;
+  OL.set(outline);
+}
+function ensureGraphFrame() {
+  if (graphFrame) return graphFrame;
+  const pane = document.getElementById('graphPane');
+  graphFrame = h('iframe', { id: 'graphFrame', src: 'graph.html?embed=1', title: '工作项关系图' });
+  window.addEventListener('message', ev => {
+    if (ev.source !== graphFrame.contentWindow) return;
+    if (ev.data && ev.data.type === 'wb-graph-ready') {
+      graphReady = true;
+      syncGraph();
+    }
+  });
+  pane.replaceChildren(graphFrame);
+  return graphFrame;
+}
+function syncGraph() {
+  computeGroups();
+  ensureGraphFrame();
+  if (!graphReady || !graphFrame || !graphFrame.contentWindow || !DATA) return;
+  const wiIds = VISIBLE_WI.map(wi => wi.id);
+  const agentEnts = [];
+  const hitlIds = [];
+  for (const wi of VISIBLE_WI) {
+    for (const a of wi.agents || []) {
+      const ent = graphAgentEnt(a);
+      if (ent) agentEnts.push(ent);
+    }
+    for (const q of wi.allHitl || []) if (q.id) hitlIds.push(q.id);
+  }
+  for (const a of VISIBLE_STANDALONE) {
+    const ent = graphAgentEnt(a);
+    if (ent) agentEnts.push(ent);
+    for (const q of a.hitl || []) if (q.id) hitlIds.push(q.id);
+  }
+  graphFrame.contentWindow.postMessage({
+    type: 'wb-graph-sync',
+    snapshot: DATA,
+    filter: {
+      live: ui.mode !== 'all',
+      wiIds: [...new Set(wiIds)],
+      agentEnts: [...new Set(agentEnts)],
+      hitlIds: [...new Set(hitlIds)],
+    },
+  }, '*');
+}
+function renderContent() {
+  applyLayoutClasses();
+  if (ui.layout === 'card') { renderCards(); return; }
+  if (ui.layout === 'graph') { syncGraph(); return; }
+  renderWorkItemList();
+}
+function renderList() { renderContent(); }
 OL.onPick(key => {
   const list = document.getElementById('list');
   const find = () => list.querySelector(`[data-gk="${CSS.escape(key)}"]`);
@@ -1069,8 +1346,9 @@ function row(a) {
 }
 function select(key, open) {
   ui.sel = key; if (open) ui.open = true; save();
-  for (const el of document.querySelectorAll('.row.sel')) el.classList.remove('sel');
-  const el = document.querySelector(`.row[data-key="${CSS.escape(key)}"]`);
+  for (const el of document.querySelectorAll('.row.sel, .tile.sel')) el.classList.remove('sel');
+  const selCls = ui.layout === 'card' ? '.tile' : '.row';
+  const el = document.querySelector(`${selCls}[data-key="${CSS.escape(key)}"]`);
   if (el) { el.classList.add('sel'); el.scrollIntoView({ block: 'nearest' }); }
   renderDetail(true);
 }
@@ -1079,21 +1357,90 @@ function select(key, open) {
 let toastT; function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1200); }
 function card(title, right, ...body) { return h('section', { class: 'card' }, h('div', { class: 'ch' }, title, right != null ? h('span', { class: 'r' }, right) : null), h('div', { class: 'cb' }, body)); }
 
+function renderAgentExecCards(w, a) {
+  const r = a.run, ac = a.act || {};
+  const head = h('div', { class: 'exec-head' },
+    h('span', { class: 'spill ' + a.state }, glyph(a.state), STATE[a.state].label),
+    h('span', { class: 'hb ' + a.host, text: a.host, title: HOSTS[a.host] }),
+    h('span', { class: 'muted', style: 'font-size:12px', text: HOSTS[a.host] + (r && r.pool ? ' · ' + r.pool : '') }),
+    r ? h('span', { class: 'exec-sub', text: r.run_id }) : null,
+    a.sid ? h('span', { class: 'exec-sub', text: clip(a.sid, 18) }) : null);
+  w.append(head);
+  if (ac.todos && ac.todos.length) {
+    const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
+    const G = { completed: '✓', in_progress: '●', pending: '○', canceled: '–' };
+    w.append(card('计划', h('span', { class: 'prog' }, h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })), `${done}/${n}`),
+      h('ul', { class: 'steps' }, ac.todos.map(t => h('li', { class: t.status }, h('span', { class: 'sg', text: G[t.status] || '○' }), h('span', { class: 'st', text: t.content }))))));
+  }
+  if (a.act) {
+    const parts = [];
+    if (ac.last_tool) parts.push(h('div', { class: 'kv' }, h('span', { class: 'k', text: '最后工具' }), h('div', { class: 'v tool' }, h('span', { class: 'tn', text: ac.last_tool.name }), h('span', { class: 'tt', text: ac.last_tool.target || '' }))));
+    const prompt = ac.last_prompt || ac.first_prompt;
+    if (prompt) parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: ac.last_prompt ? '最后提问' : '首条提问' }), h('div', { class: 'v quote', text: clip(prompt, 400) })));
+    if (ac.last_assistant_text) {
+      const k = a.key + ':at';
+      const long = ac.last_assistant_text.length > 260;
+      const t = h('div', { class: 'atext' + (expanded[k] ? ' open' : long ? ' clamp' : ''), text: ac.last_assistant_text });
+      const more = long ? h('button', { class: 'linkbtn', text: expanded[k] ? '收起' : '展开全部', onclick: () => { expanded[k] = !expanded[k]; renderDetail(false); } }) : null;
+      parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: '最后回复' }), h('div', { class: 'v' }, t, more)));
+    }
+    const meta = [];
+    if (ac.assistant_turns != null) meta.push(ac.assistant_turns + ' 轮');
+    if (ac.tool_calls != null) meta.push(ac.tool_calls + ' 次工具');
+    if (ac.last_event_at) meta.push(rel(ts(ac.last_event_at)));
+    if (parts.length) w.append(card('最近活动', meta.join(' · '), parts));
+  }
+  const git = r && r.git;
+  if (r && (r.branch || git)) {
+    const ss = git && shortstat(git.shortstat);
+    const kv = h('div', { class: 'kv' });
+    const add = (k, v) => kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
+    if (r.branch) add('分支', h('span', { class: 'mono', text: r.branch }));
+    if (git && git.commits_ahead != null) add('领先', `${git.commits_ahead} 个提交` + (git.base_ref ? `（相对 ${git.base_ref}）` : ''));
+    if (ss) add('改动', h('span', { class: 'diffstat' }, `${ss.files} 文件  `, h('span', { class: 'add', text: '+' + ss.add }), ' ', h('span', { class: 'del', text: '−' + ss.del })));
+    else if (git && git.shortstat) add('改动', h('span', { class: 'mono', text: git.shortstat }));
+    if (git && git.last_commit_at) add('最后提交', h('span', { title: abs(ts(git.last_commit_at)), text: rel(ts(git.last_commit_at)) }));
+    if (r.worktree) add('worktree', h('span', { class: 'mono', style: 'color:var(--muted)', text: r.worktree }));
+    const body = [kv];
+    if (git && git.log && git.log.length) body.push(h('div', { style: 'margin-top:8px' }, h('div', { class: 'faint', style: 'font-size:11.5px', text: '最近提交' }),
+      h('ul', { class: 'commits' }, git.log.slice(0, 6).map(l => { const i = String(l).indexOf(' '); return h('li', null, h('span', { class: 'sha', text: i > 0 ? l.slice(0, i) : l }), h('span', { class: 'msg', title: l, text: i > 0 ? l.slice(i + 1) : '' })); }))));
+    w.append(card('Git', null, body));
+  }
+  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
+  const abox = WBActions.buttons(null, { run: r, session: ses, work_item: a.work_item });
+  if (abox.querySelector('button')) w.append(card('执行操作', null, abox));
+}
 function renderWorkItemDetail(box, wi) {
+  const prevKey = box.dataset.key, scroll = box.scrollTop;
   const w = h('div', { class: 'dwrap' });
   const ref = wi.number || wi.alias || wi.id;
   const future = isWorkItemFuture(wi);
   const autoHandled = isWorkItemAutoHandled(wi);
   const reasons = wiGatingReasons(wi);
-  const st = future ? 'idle' : (autoHandled ? 'queued' : (wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'))));
+  const st = wiEffectiveState(wi);
+  const host = wiEffectiveHost(wi);
   w.append(h('div', { class: 'dhead' },
     h('span', { class: 'spill ' + st }, glyph(st), future ? '未来/挂起' : (autoHandled ? 'AI 自动处理中' : (WI_STATUS_ZH[wi.status] || wi.status || 'intake'))),
+    wi.primaryAgent ? h('span', { class: 'hb ' + host, text: host, title: HOSTS[host] }) : null,
     reasons.map(r => h('span', { class: 'tag', text: FUTURE_WHY_ZH[r] || r })),
     wi.type ? h('span', { class: 'tag', text: WI_TYPE_ZH[wi.type] || wi.type }) : null,
     wi.priority ? h('span', { class: 'tag ' + String(wi.priority).toLowerCase(), text: wi.priority }) : null,
     wi.visibility ? h('span', { class: 'tag', text: wi.visibility }) : null,
     h('button', { class: 'close', title: '关闭（Esc）', onclick: closeDetail }, h('kbd', { class: 'mono', style: 'font-size:10.5px', text: 'Esc' }), '关闭')));
   w.append(h('h1', { class: 'dtitle' }, wi.title || ref));
+  const ask = wi.askHitl || [];
+  const notes = (wi.allHitl || []).filter(q => !ask.includes(q));
+  if (ask.length) {
+    const ids = ask.map(q => q.id);
+    if (!QINST) QINST = WBQuestions.mount(QHOST, DATA, { mode: 'panel', keyboard: false, filter: { ids } });
+    else if (QHOST.dataset.key !== 'wi:' + wi.id) QINST.setFilter({ ids });
+    QHOST.dataset.key = 'wi:' + wi.id;
+    w.append(card('待你回答', ask.length + ' 个', QHOST));
+  }
+  if (notes.length) w.append(card('通知', notes.length + ' 条（无需回答）', notes.map(q => h('div', { class: 'q' },
+    h('div', { class: 'qt', text: qPlain(q, wi.primaryAgent || { ref }) }),
+    h('div', { class: 'qm' }, h('span', { class: 'mono', text: q.id }), h('span', { text: HITL_TYPE[q.hitl_type] || q.hitl_type }),
+      h('span', { title: abs(ts(q.created_at)), text: '提出于 ' + rel(ts(q.created_at)) }))))));
   const kv = h('div', { class: 'kv' });
   const add = (k, v) => v != null && v !== '' && kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
   add('编号', h('span', { class: 'mono', text: ref }));
@@ -1111,11 +1458,14 @@ function renderWorkItemDetail(box, wi) {
   if (wi.prep && wi.prep.summary) w.append(card('预处理摘要', wi.prep.confidence || null, h('div', { class: 'quote', text: wi.prep.summary })));
   const qbox = wiQuickActions(wi, { compact: false });
   if (qbox) w.append(card('快速分拣', '一键处理', qbox));
+  if (wi.agents && wi.agents.length) {
+    for (const a of wi.agents) renderAgentExecCards(w, a);
+  }
   const abox = WBActions.buttons(null, { work_item: wi });
-  if (abox.querySelector('button')) w.append(card('操作', null, abox));
+  if (abox.querySelector('button')) w.append(card('工作项操作', null, abox));
   box.replaceChildren(w);
   box.dataset.key = 'wi:' + wi.id;
-  box.scrollTop = 0;
+  box.scrollTop = (prevKey === 'wi:' + wi.id) ? scroll : 0;
 }
 
 function renderDetail(reset) {
@@ -1130,11 +1480,11 @@ function renderDetail(reset) {
   const prevKey = box.dataset.key, scroll = box.scrollTop;
   if (!a) {
     box.dataset.key = '';
-    const n = AGENTS.filter(x => x.state === 'needs').length;
-    box.replaceChildren(h('div', { class: 'placeholder' }, h('div', null,
-      h('div', { class: 'big', text: n ? `${n} 个 agent 在等你` : '全部处理完了' }),
-      h('div', { text: '从左侧选一个查看计划、问题、git 与命令' }),
-      h('div', { class: 'keys' }, h('span', null, h('kbd', { text: 'j' }), ' ', h('kbd', { text: 'k' }), ' 移动'), h('span', null, h('kbd', { text: 'Enter' }), ' 打开'), h('span', null, h('kbd', { text: 'Esc' }), ' 关闭')))));
+  const n = WORK_ITEMS.filter(wi => wiEffectiveState(wi) === 'needs').length + STANDALONE.filter(x => x.state === 'needs').length;
+  box.replaceChildren(h('div', { class: 'placeholder' }, h('div', null,
+    h('div', { class: 'big', text: n ? `${n} 个工作项 / 会话在等你` : '全部处理完了' }),
+    h('div', { text: '从左侧选一个工作项或独立会话查看计划、问题、git 与操作' }),
+    h('div', { class: 'keys' }, h('span', null, h('kbd', { text: 'j' }), ' ', h('kbd', { text: 'k' }), ' 移动'), h('span', null, h('kbd', { text: 'Enter' }), ' 打开'), h('span', null, h('kbd', { text: 'v' }), ' 布局'), h('span', null, h('kbd', { text: 'Esc' }), ' 关闭')))));
     return;
   }
   const r = a.run, s = a.session, ac = a.act || {};
@@ -1259,21 +1609,23 @@ function renderDetail(reset) {
 function closeDetail() { ui.open = false; save(); renderDetail(); }
 
 /* ---------- keyboard ---------- */
+const MODE_CYCLE = ['active', 'triage', 'future', 'all'];
+const LAYOUT_CYCLE = ['list', 'card', 'graph'];
 document.addEventListener('keydown', e => {
   const tag = (e.target && e.target.tagName) || '';
   if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') {
-    if (e.key === 'Escape') { if (e.target === SEARCH && SEARCH.value) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderList(); } e.target.blur(); e.preventDefault(); }
+    if (e.key === 'Escape') { if (e.target === SEARCH && SEARCH.value) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderContent(); } e.target.blur(); e.preventDefault(); }
     return;
   }
   if (e.metaKey || e.ctrlKey || e.altKey) return;
-  if (e.key === 't') { setMode(ui.mode === 'decide' ? 'agents' : 'decide'); e.preventDefault(); return; }
-  if (ui.mode === 'decide') return;
-  const rows = [...document.querySelectorAll('.row')].filter(r => r.offsetParent !== null);
+  if (e.key === 't') { setMode(MODE_CYCLE[(MODE_CYCLE.indexOf(ui.mode) + 1) % MODE_CYCLE.length]); e.preventDefault(); return; }
+  if (e.key === 'v') { setLayout(LAYOUT_CYCLE[(LAYOUT_CYCLE.indexOf(ui.layout) + 1) % LAYOUT_CYCLE.length]); e.preventDefault(); return; }
+  const rows = [...document.querySelectorAll(ui.layout === 'card' ? '.tile' : '.row')].filter(r => r.offsetParent !== null);
   const idx = rows.findIndex(r => r.dataset.key === ui.sel);
   if (e.key === 'j' || e.key === 'ArrowDown') { const n = rows[Math.min(rows.length - 1, idx + 1)] || rows[0]; if (n) select(n.dataset.key, false); e.preventDefault(); }
   else if (e.key === 'k' || e.key === 'ArrowUp') { const n = rows[Math.max(0, idx - 1)] || rows[0]; if (n) select(n.dataset.key, false); e.preventDefault(); }
   else if (e.key === 'Enter') { if (ui.sel) { ui.open = true; save(); renderDetail(true); } else if (rows[0]) select(rows[0].dataset.key, true); e.preventDefault(); }
-  else if (e.key === 'Escape') { if (ui.f.q) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderList(); } else closeDetail(); e.preventDefault(); }
+  else if (e.key === 'Escape') { if (ui.f.q) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderContent(); } else closeDetail(); e.preventDefault(); }
   else if (e.key === '/') { SEARCH.focus(); SEARCH.select(); e.preventDefault(); }
   else if (e.key === 'm') setF('mine', !ui.f.mine);
   else if (e.key === 'd') setF('done', !ui.f.done);
@@ -1285,12 +1637,12 @@ function poll(snapshot) {
     DATA = snapshot;
     WORK_ITEMS = buildWorkItems(DATA);
     AGENTS = build(DATA);
+    STANDALONE = attachAgentsToWorkItems(WORK_ITEMS, AGENTS);
     lastOk = Date.now(); fetchErr = null;
     WBQuestions.update(DATA);
-    if (ui.mode === 'decide' && !DECIDE) setMode('decide');
     const active = document.activeElement;
     const editingInline = active && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel'));
-    renderTop(); renderBar(); if (!editingInline) renderList();
+    renderTop(); renderBar(); if (!editingInline) renderContent();
     if (!QHOST.contains(active) && !editingInline) renderDetail(false);
   } catch (e) {
     fetchErr = String(e.message || e);

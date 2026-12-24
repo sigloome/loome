@@ -405,7 +405,7 @@ test('work-items.html uses flex-column viewport layout so hidden .top header nev
     !/\.main,\s*(?:\.app\s*>\s*)?\.decide\s*\{/i.test(html),
     'work-items.html must exclude .bar from .decide flex-fill rule (use .app > .decide:not(.bar) or #decide)'
   )
-  const fillRule = ruleBody(/\.main,\s*(?:\.app\s*>\s*\.decide:not\(\.bar\)|#decide)/)
+  const fillRule = ruleBody(/\.main/)
   assert.match(fillRule, /flex:\s*1\s+1\s+auto\b/i)
   assert.match(fillRule, /min-height:\s*0\b/i)
 })
@@ -413,7 +413,13 @@ test('work-items.html uses flex-column viewport layout so hidden .top header nev
 test('Scheme B unified Work Item UI contracts hold across nav, overview, graph, work-items, questions, actions', async () => {
   const nav = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
   assert.ok(nav.includes("file: 'work-items.html'") && nav.includes("t: '工作项'"))
+  assert.ok(nav.includes("file: 'overview.html'") && nav.includes("file: 'decide.html'"))
+  assert.ok(!nav.includes("file: 'swarm.html'") && !nav.includes("file: 'graph.html'"))
   assert.ok(!nav.includes('inbox.html') && !nav.includes('收件箱'))
+  assert.ok(nav.includes('isEmbed') && nav.includes("p.delete('layout')"))
+
+  const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
+  assert.ok(navCss.includes('grid-template-columns: repeat(3, minmax(0, 1fr))'))
 
   const overview = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
   assert.ok(overview.includes('工作项生命周期漏斗'))
@@ -421,14 +427,19 @@ test('Scheme B unified Work Item UI contracts hold across nav, overview, graph, 
   assert.ok(overview.includes("project: 'all'"))
   assert.ok(overview.includes('item.project'))
   assert.ok(overview.includes('work-items.html'))
+  assert.ok(overview.includes("'decide.html'"))
 
   const graph = await readFile(path.join('src', 'wb', 'graph.html'), 'utf8')
   assert.ok(graph.includes('父工作项') && graph.includes('工作项') && graph.includes('work_items'))
   assert.ok(graph.includes("group: 'parent'"))
+  assert.ok(graph.includes('wb-graph-sync') && graph.includes('embedFilter'))
 
   const wi = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
-  assert.ok(wi.includes("ui.mode = ['triage', 'future', 'all', 'agents', 'decide'].includes(ui.mode) ? ui.mode : 'triage'"))
-  assert.ok(wi.includes('待分拣') && wi.includes('未来/挂起') && wi.includes('!isWorkItemTriage(wi)'))
+  assert.ok(wi.includes("ui.mode = ['active', 'triage', 'future', 'all'].includes(ui.mode) ? ui.mode : 'active'"))
+  assert.ok(wi.includes("ui.layout = ['list', 'card', 'graph'].includes(ui.layout) ? ui.layout : 'list'"))
+  assert.ok(wi.includes('执行中') && wi.includes('待分拣') && wi.includes('未来/挂起') && wi.includes('!isWorkItemTriage(wi)'))
+  assert.ok(wi.includes('独立会话') && wi.includes('attachAgentsToWorkItems') && wi.includes('renderCards') && wi.includes('wb-graph-sync'))
+  assert.ok(!wi.includes("mode-decide"))
 
   const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
   assert.ok(qJs.includes("'WORK_ITEM:'") && qJs.includes("'work_item_decide'") && qJs.includes('work_item_triage'))
@@ -1159,26 +1170,43 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.equal(modeHref(''), 'work-items.html?p=1')
 
   let replacedUrl = ''
+  let redirectedUrl = ''
   let savedCount = 0
-  const wiUrlBlock = wiHtml.slice(wiHtml.indexOf('const urlParams ='), wiHtml.indexOf('let DECIDE = null'))
-  const wiCtx: Record<string, unknown> = {
-    location: { search: '?p=1&mode=decide', pathname: '/work-items.html', hash: '' },
+  const wiUrlBlock = wiHtml.slice(wiHtml.indexOf('const urlParams ='), wiHtml.indexOf('const QHOST ='))
+  const wiRedirectCtx: Record<string, unknown> = {
+    location: {
+      search: '?p=1&mode=decide',
+      pathname: '/work-items.html',
+      hash: '',
+      replace: (u: string) => { redirectedUrl = u },
+    },
     history: { replaceState: (_s: unknown, _t: string, u: string) => { replacedUrl = u } },
     save: () => { savedCount++ },
-    ui: { mode: 'triage' },
+    ui: { mode: 'active', layout: 'list' },
     URLSearchParams,
   }
-  vm.runInNewContext(wiUrlBlock, wiCtx)
-  assert.equal((wiCtx.ui as { mode: string }).mode, 'decide')
-  assert.equal(savedCount, 1)
+  vm.runInNewContext(wiUrlBlock, wiRedirectCtx)
+  assert.equal(redirectedUrl, 'decide.html?p=1')
+
+  const wiAgentsCtx: Record<string, unknown> = {
+    location: { search: '?p=1&mode=agents&layout=card', pathname: '/work-items.html', hash: '', replace: () => {} },
+    history: { replaceState: (_s: unknown, _t: string, u: string) => { replacedUrl = u } },
+    save: () => { savedCount++ },
+    ui: { mode: 'triage', layout: 'list' },
+    URLSearchParams,
+  }
+  vm.runInNewContext(wiUrlBlock, wiAgentsCtx)
+  assert.equal((wiAgentsCtx.ui as { mode: string }).mode, 'active')
+  assert.equal((wiAgentsCtx.ui as { layout: string }).layout, 'card')
+  assert.equal(savedCount, 2)
   assert.equal(replacedUrl, '/work-items.html?p=1')
 
   // Opaque-origin replaceState SecurityError must not abort init
   const wiErrCtx: Record<string, unknown> = {
-    location: { search: '?mode=future', pathname: 'about:srcdoc', hash: '' },
+    location: { search: '?mode=future', pathname: 'about:srcdoc', hash: '', replace: () => {} },
     history: { replaceState: () => { throw new Error('SecurityError') } },
     save: () => { savedCount++ },
-    ui: { mode: 'triage' },
+    ui: { mode: 'active', layout: 'list' },
     URLSearchParams,
   }
   vm.runInNewContext(wiUrlBlock, wiErrCtx)

@@ -1,6 +1,6 @@
 /* Shared workbench bar (Plan A · Linear 极简高密度):
    Desktop (>680px): crisp 40px single-row hairline bar with brand, view tabs, live fleet vitals & error retry.
-   Narrow (<=680px / 360px Orca sidebar): 2-row compact segmented 5-tab bar + fleet/error micro-strip. */
+   Narrow (<=680px / 360px Orca sidebar): 2-row compact segmented 3-tab bar + fleet/error micro-strip. */
 :root { --wbnav-h: 40px; }
 
 .wbnav {
@@ -203,7 +203,7 @@
   .wbnav .wbn-sp { display: none; }
   .wbnav .wbn-tabs {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     background: var(--lin-subtle, #f3f4f6);
     padding: 2px;
     border-radius: 7px;
