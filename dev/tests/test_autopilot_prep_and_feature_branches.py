@@ -293,6 +293,9 @@ class AutoPrepTests(PrepAndBranchBase):
         self.assertEqual(self.launched, [])
 
         # When item is edited, basis changes -> prep triggers again automatically!
+        for dr in self.store().list_runs(kind="background"):
+            if dr["run_id"] != row["run_id"] and dr["status"] == "running":
+                self.store().transition(dr["run_id"], ["running"], "done")
         prep_items[0]["basis"] = "fp-v2"
         autopilot.tick(
             self.sr,
