@@ -322,8 +322,20 @@ if cmd == "add":
 if cmd == "wait":
     tid = args[-1]
     t = st["tasks"][tid]
-    proc = subprocess.Popen(["/bin/sh", "-c", t["cmd"]])
-    time.sleep(30)
+    if tid in st.get("killed", []):
+        sys.exit(1)
+    if not t.get("started"):
+        t["started"] = True
+        sf.write_text(json.dumps(st))
+        subprocess.Popen(["/bin/sh", "-c", t["cmd"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 10.0
+    while not pathlib.Path({str(child_pid_file)!r}).is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        if tid in json.loads(sf.read_text()).get("killed", []):
+            sys.exit(1)
+        time.sleep(0.05)
     sys.exit(0)
 if cmd == "kill":
     st["killed"].append(args[-1])
@@ -351,7 +363,7 @@ sys.exit(2)
                 group="tests",
                 pueue_bin=str(stub_pueue),
                 qos=False,
-                timeout=2,
+                timeout=8,
                 grace_s=0.3,
             )
         self.assertEqual(res.returncode, 124)
@@ -359,9 +371,114 @@ sys.exit(2)
         st = json.loads(state_file.read_text())
         self.assertEqual(st["killed"], ["1"])
         self.assertEqual(st["removed"], ["1"])
-        # Wait briefly for pgid kill to settle (when child started before timeout).
-        if child_pid_file.is_file():
-            self.assertTrue(_wait_dead(int(child_pid_file.read_text().strip())))
+        self.assertTrue(child_pid_file.is_file())
+        self.assertTrue(_wait_dead(int(child_pid_file.read_text().strip())))
+
+    def test_run_via_pueue_cleans_up_on_sigterm(self) -> None:
+        """[WI-55bbcdff] SIGTERM in _run_via_pueue kills and removes the pueue task and reaps child PGID."""
+        import signal
+        state_file = self.tmp / "pueue_sig_state.json"
+        child_pid_file = self.tmp / "pueue_sig_child.pid"
+        ready_file = self.tmp / "pueue_sig_ready"
+        state_file.write_text(json.dumps({"groups": {"tests": {"status": "Running", "parallel_tasks": 1}},
+                                          "tasks": {}, "next_id": 1, "killed": [], "removed": []}), encoding="utf-8")
+        stub_pueue = _make_executable(self.tmp / "pueue_sig", f"""#!{sys.executable}
+import json, pathlib, subprocess, sys, time
+sf = pathlib.Path({str(state_file)!r})
+st = json.loads(sf.read_text())
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+if cmd == "status":
+    print(json.dumps({{"tasks": st["tasks"], "groups": st["groups"]}}))
+    sys.exit(0)
+if cmd == "add":
+    tid = str(st["next_id"])
+    st["next_id"] += 1
+    sep = args.index("--")
+    shell_cmd = " ".join(args[sep + 1:])
+    st["tasks"][tid] = {{"cmd": shell_cmd}}
+    sf.write_text(json.dumps(st))
+    print(tid)
+    sys.exit(0)
+if cmd == "wait":
+    tid = args[-1]
+    t = st["tasks"][tid]
+    if tid in st.get("killed", []):
+        sys.exit(1)
+    if not t.get("started"):
+        t["started"] = True
+        sf.write_text(json.dumps(st))
+        subprocess.Popen(["/bin/sh", "-c", t["cmd"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    deadline = time.monotonic() + 10.0
+    while not pathlib.Path({str(child_pid_file)!r}).is_file() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    pathlib.Path({str(ready_file)!r}).write_text("ready")
+    deadline = time.monotonic() + 30.0
+    while time.monotonic() < deadline:
+        cur = json.loads(sf.read_text())
+        if tid in cur.get("killed", []):
+            sys.exit(1)
+        time.sleep(0.05)
+    sys.exit(0)
+if cmd == "kill":
+    st["killed"].append(args[-1])
+    sf.write_text(json.dumps(st))
+    sys.exit(0)
+if cmd == "remove":
+    st["removed"].append(args[-1])
+    sf.write_text(json.dumps(st))
+    sys.exit(0)
+if cmd == "log":
+    sys.exit(0)
+sys.exit(2)
+""")
+        driver = (
+            "import importlib.util, os, sys\n"
+            f"spec = importlib.util.spec_from_file_location('pr', {str(REPO / 'adapters/macos/queue/pueue_runner.py')!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "os.environ.pop('LOOME_NO_PUEUE', None)\n"
+            f"script = \"import pathlib, subprocess, sys, time; c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); pathlib.Path({str(child_pid_file)!r}).write_text(str(c.pid)); time.sleep(60)\"\n"
+            f"res = m.run_serialized([sys.executable, '-c', script], group='tests', pueue_bin={str(stub_pueue)!r}, qos=False, timeout=30, grace_s=0.3)\n"
+            "sys.exit(res.returncode)\n"
+        )
+        proc = subprocess.Popen([sys.executable, "-B", "-c", driver])
+        deadline = time.monotonic() + 10.0
+        while not ready_file.is_file() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(ready_file.is_file())
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=10)
+        self.assertEqual(rc, 128 + signal.SIGTERM)
+        st = json.loads(state_file.read_text())
+        self.assertEqual(st["killed"], ["1"])
+        self.assertEqual(st["removed"], ["1"])
+        self.assertTrue(child_pid_file.is_file())
+        self.assertTrue(_wait_dead(int(child_pid_file.read_text().strip())))
+
+    def test_two_process_concurrent_flock_serialization(self) -> None:
+        """[WI-55bbcdff] two concurrent direct run_serialized calls on the same lock_path never overlap."""
+        lock_file = self.tmp / "serial.lock"
+        events_file = self.tmp / "events.jsonl"
+        driver = (
+            "import importlib.util, json, os, sys, time\n"
+            "os.environ['LOOME_NO_PUEUE'] = '1'\n"
+            f"spec = importlib.util.spec_from_file_location('pr', {str(REPO / 'adapters/macos/queue/pueue_runner.py')!r})\n"
+            "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)\n"
+            "tag = sys.argv[1]\n"
+            f"ev = {str(events_file)!r}\n"
+            "code = f\"import json, time; open({ev!r}, 'a').write(json.dumps({{'tag': {tag!r}, 'ev': 'start', 't': time.monotonic()}})+'\\\\n'); time.sleep(0.4); open({ev!r}, 'a').write(json.dumps({{'tag': {tag!r}, 'ev': 'end', 't': time.monotonic()}})+'\\\\n')\"\n"
+            f"res = m.run_serialized([sys.executable, '-c', code], lock_path={str(lock_file)!r}, qos=False, timeout=15)\n"
+            "sys.exit(res.returncode)\n"
+        )
+        p1 = subprocess.Popen([sys.executable, "-B", "-c", driver, "a"])
+        p2 = subprocess.Popen([sys.executable, "-B", "-c", driver, "b"])
+        self.assertEqual(p1.wait(timeout=15), 0)
+        self.assertEqual(p2.wait(timeout=15), 0)
+        events = [json.loads(ln) for ln in events_file.read_text().splitlines() if ln.strip()]
+        self.assertEqual(len(events), 4)
+        self.assertEqual([e["ev"] for e in events], ["start", "end", "start", "end"])
+        self.assertEqual(events[0]["tag"], events[1]["tag"])
+        self.assertEqual(events[2]["tag"], events[3]["tag"])
 
     def test_bool_pgid_rejected_and_paused_group_falls_back(self) -> None:
         """[WI-55bbcdff] bool pgid never signals PGID 1; paused pueue group falls back to direct execution."""
@@ -671,7 +788,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
 
     def test_reboot_and_pid_reuse_never_signal_unrelated_pgid_and_bool_rejected(self) -> None:
         """[WI-55bbcdff] bool pid rejected; reboot and PID reuse skip _terminate_pgid when reaping."""
-        self.assertEqual(autopilot.SELF_APPLY_TIMEOUT, 3600)
+        self.assertEqual(autopilot.SELF_APPLY_TIMEOUT, 7200)
         with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=None), \
                 mock.patch.object(autopilot.os, "killpg") as killpg_mock:
             autopilot._terminate_pgid(True)
@@ -724,13 +841,14 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
 
         with mock.patch.object(autopilot, "_write_private_nofollow", side_effect=fail_active), \
                 mock.patch.object(autopilot, "_terminate_pgid") as term_mock, \
+                mock.patch.object(autopilot, "_read_repo_main_head", return_value="a" * 40), \
                 mock.patch.object(autopilot.liveness, "process_started_at", return_value="start-1"), \
                 mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
             proc_mock = mock.Mock(pid=77777)
             popen_mock.return_value = proc_mock
             with self.assertRaises(OSError):
                 autopilot._launch_self_apply_async(self.sr, "r1", str(repo), "autopilot/r1", reader=self.reader)
-            term_mock.assert_called_once_with(77777, grace_s=1.0)
+            term_mock.assert_called_once_with(77777, grace_s=1.0, pinned=True)
 
     def test_ready_reconcile_send_and_messages_guard_self_apply_pending(self) -> None:
         """[WI-55bbcdff] ready_reconcile marks undecided; send() refuses; _messages() skips while self_apply_pending."""
@@ -955,7 +1073,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         data = json.loads(res_path.read_text(encoding="utf-8"))
         self.assertEqual(data["code"], "apply_error")
         self.assertIn("TimeoutExpired", data["detail"])
-        term_mock.assert_called_with(88888, grace_s=2.0)
+        term_mock.assert_called_with(88888, grace_s=2.0, pinned=True)
         self.assertTrue(any("self-apply-r-fb" in name for name in wake.pending_wake_names(self.sr)))
 
         # Also test when run_serialized raises unexpectedly
@@ -967,6 +1085,130 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         self.assertEqual(rc2, 1)
         data2 = json.loads(res_path.read_text(encoding="utf-8"))
         self.assertIn("queue exploded", data2["detail"])
+
+    def test_poll_stays_active_while_self_apply_lock_held(self) -> None:
+        """[WI-55bbcdff] _poll_self_apply stays active while self-apply.lock is held even if worker PID exited."""
+        import fcntl
+        lock_path = autopilot._self_apply_lock_path(self.sr)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        res_path = self.sr / "autopilot" / "maintenance" / "r-lock.result.json"
+        res_path.parent.mkdir(parents=True, exist_ok=True)
+        res_path.write_text(json.dumps({"ok": True, "sha": "a" * 40}), encoding="utf-8")
+        raw = {
+            "kind": "self-apply", "run_id": "r-lock", "repo": "/x", "branch": "autopilot/x",
+            "pid": 999999, "pgid": 999999, "pid_started_at": "old", "boot_time": "boot-1",
+            "started_at": "2026-12-24T04:00:00Z", "log_path": "",
+            "result_path": str(res_path),
+            "spec_path": str(self.sr / "autopilot" / "maintenance" / "r-lock.spec.json"),
+        }
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw))
+        lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+            self.assertIsNotNone(view)
+            self.assertIsNone(reaped)
+            self.assertTrue(autopilot.active_self_apply_path(self.sr).exists())
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            os.close(lock_fd)
+        view2, reaped2 = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view2)
+        self.assertIsNotNone(reaped2)
+        self.assertTrue(reaped2["result"]["ok"])
+
+    def test_post_merge_crash_and_timeout_preserve_sha(self) -> None:
+        """[WI-55bbcdff] synthesized crash/timeout failure preserves main HEAD sha when main moved past base_head."""
+        repo = self._make_loome_repo_with_ready_run("r-pm", "autopilot/r-pm")
+        base_head = _git("rev-parse", "refs/heads/main", cwd=repo)
+        (repo / "moved.txt").write_text("merged\n", encoding="utf-8")
+        _git("add", "moved.txt", cwd=repo)
+        _git("commit", "-q", "-m", "merged commit", cwd=repo)
+        moved_head = _git("rev-parse", "refs/heads/main", cwd=repo)
+        self.assertNotEqual(base_head, moved_head)
+
+        # Case 1: _poll_self_apply detects exited worker without result_path
+        raw = {
+            "kind": "self-apply", "run_id": "r-pm", "repo": str(repo), "branch": "autopilot/r-pm",
+            "base_head": base_head, "pid": 999999, "pgid": 999999, "pid_started_at": "old",
+            "boot_time": "boot-1", "started_at": "2026-12-24T04:00:00Z", "log_path": "",
+            "result_path": str(self.sr / "autopilot" / "maintenance" / "r-pm.result.json"),
+            "spec_path": str(self.sr / "autopilot" / "maintenance" / "r-pm.spec.json"),
+        }
+        autopilot._write_private_nofollow(autopilot.active_self_apply_path(self.sr), json.dumps(raw))
+        view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
+        self.assertIsNone(view)
+        self.assertEqual(reaped["result"]["code"], "apply_error")
+        self.assertEqual(reaped["result"]["sha"], moved_head)
+
+        # Case 2: _run_self_apply_worker times out without writing staging/result
+        spec_path = self.tmp / "pm.spec.json"
+        res_path = self.tmp / "pm.result.json"
+        spec_path.write_text(json.dumps({
+            "run_id": "r-pm2", "repo": str(repo), "branch": "autopilot/r-pm",
+            "base_head": base_head, "origin": "accepted", "state_root": str(self.sr),
+            "log_path": str(self.tmp / "pm.log"), "result_path": str(res_path),
+            "group": "tests", "timeout": 1,
+        }), encoding="utf-8")
+        with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=None), \
+                mock.patch.object(autopilot, "_read_repo_main_head", return_value=moved_head), \
+                mock.patch.object(autopilot.subprocess, "Popen") as popen_mock, \
+                mock.patch.object(autopilot, "_terminate_pgid"):
+            proc_mock = mock.Mock(pid=88887)
+            proc_mock.wait.side_effect = [subprocess.TimeoutExpired(["x"], 1), 0]
+            popen_mock.return_value = proc_mock
+            rc = autopilot._run_self_apply_worker(str(spec_path))
+        self.assertEqual(rc, 124)
+        data = json.loads(res_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["code"], "apply_error")
+        self.assertEqual(data["sha"], moved_head)
+
+    def test_self_apply_pins_queue_adapter_ignoring_env_vars(self) -> None:
+        """[WI-55bbcdff] pinned lookup ignores LOOME_EXEC_QUEUE_RUNNER and LOOME_ADAPTERS_ROOT env vars."""
+        fake_dir = self.tmp / "fake_adapters" / "evil" / "queue"
+        fake_dir.mkdir(parents=True)
+        fake_mod = fake_dir / "runner.py"
+        fake_mod.write_text("EVIL = True\n", encoding="utf-8")
+        autopilot._EXEC_QUEUE_CACHE.clear()
+        with mock.patch.dict(os.environ, {
+            "LOOME_EXEC_QUEUE_RUNNER": str(fake_mod),
+            "LOOME_ADAPTERS_ROOT": str(self.tmp / "fake_adapters"),
+        }, clear=False):
+            pinned = autopilot._exec_queue_adapter(pinned=True)
+            unpinned = autopilot._exec_queue_adapter(pinned=False)
+        self.assertIsNotNone(pinned)
+        self.assertFalse(getattr(pinned, "EVIL", False))
+        self.assertTrue(getattr(unpinned, "EVIL", False))
+        self.assertTrue(Path(pinned.__file__).resolve().is_relative_to((REPO / "adapters").resolve()))
+
+    def test_render_status_and_mermaid_handle_awaiting_reap_and_bool_elapsed(self) -> None:
+        """[WI-55bbcdff] render_status and mermaid renderer show 'awaiting reap' when alive=False and ignore bool elapsed."""
+        import importlib.util
+        snap = {
+            "enabled": True,
+            "orchestration": {"backend": "local"},
+            "admission": {"enabled": True, "admit": True, "reasons": []},
+            "slots": {"background": {"used": 0, "limit": 1}},
+            "runs": {},
+            "hitl": {"open": 0, "first": []},
+            "last_tick": None,
+            "active_maintenance": {
+                "kind": "self-apply", "run_id": "r-dead", "branch": "autopilot/x",
+                "pid": 123, "alive": False, "elapsed_s": True,
+            },
+        }
+        text = autopilot.render_status(snap)
+        self.assertIn("awaiting reap", text)
+        self.assertNotIn("Trues", text)
+
+        rmod_path = REPO / "adapters" / "mermaid" / "workbench" / "renderer.py"
+        rspec = importlib.util.spec_from_file_location("mermaid_renderer_test2", rmod_path)
+        assert rspec and rspec.loader
+        rmod = importlib.util.module_from_spec(rspec)
+        rspec.loader.exec_module(rmod)
+        rendered = rmod.render({**snap, "hitl": []})
+        self.assertIn("awaiting reap", rendered)
+        self.assertNotIn("Trues", rendered)
 
 
 if __name__ == "__main__":

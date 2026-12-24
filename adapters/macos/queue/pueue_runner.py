@@ -9,7 +9,6 @@ Environment opt-outs:
 
 from __future__ import annotations
 
-import argparse
 import fcntl
 import json
 import os
@@ -193,11 +192,17 @@ def wrap_background_cmd(
     return [tp, "-b", *cmd]
 
 
-def terminate_process_group(pgid: int, *, grace_s: float = 2.0) -> None:
+def terminate_process_group(
+    pgid: int,
+    *,
+    grace_s: float = 2.0,
+    proc: subprocess.Popen | None = None,
+) -> None:
     """Terminate an entire process group (`SIGTERM`, grace poll, then `SIGKILL`).
 
     Safely ignores invalid, missing, boolean, or inaccessible process groups and
-    refuses to signal the caller's own process group.
+    refuses to signal the caller's own process group. When `proc` is supplied,
+    polls it so an exited direct child does not linger as a zombie for `grace_s`.
     """
     if not isinstance(pgid, int) or isinstance(pgid, bool) or pgid <= 0:
         return
@@ -212,6 +217,8 @@ def terminate_process_group(pgid: int, *, grace_s: float = 2.0) -> None:
         return
     deadline = time.monotonic() + max(0.0, grace_s)
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
@@ -250,16 +257,6 @@ def _pueue_status(pueue_bin: str, timeout: float = 5.0) -> dict[str, Any] | None
     except ValueError:
         return None
     return data if isinstance(data, dict) else None
-
-
-def pueue_available(*, pueue_bin: str | None = None, timeout: float = 5.0) -> bool:
-    """Return True when `pueue` is installed, reachable, and not opted out."""
-    if _env_truthy("LOOME_NO_PUEUE"):
-        return False
-    binary = _resolve_pueue_bin(pueue_bin)
-    if not binary:
-        return False
-    return _pueue_status(binary, timeout=timeout) is not None
 
 
 def _ensure_pueue_group(pueue_bin: str, group: str, status_data: dict[str, Any], timeout: float = 5.0) -> None:
@@ -301,6 +298,29 @@ def _write_private_file(path: Path, text: str) -> None:
         fh.write(text)
 
 
+def _cleanup_pueue_task(pueue_bin: str, task_id: str, pgid_path: Path, grace_s: float) -> None:
+    """Kill, briefly wait on, and remove a pueue task, then reap any recorded child PGID."""
+    for cmd, cmd_timeout in (
+        ([pueue_bin, "kill", task_id], 10),
+        ([pueue_bin, "wait", "--quiet", task_id], 3),
+        ([pueue_bin, "remove", task_id], 10),
+    ):
+        try:
+            subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=cmd_timeout,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    child_pgid = _read_pgid(pgid_path)
+    if child_pgid is not None:
+        terminate_process_group(child_pgid, grace_s=grace_s)
+
+
 def _run_via_pueue(
     pueue_bin: str,
     status_data: dict[str, Any],
@@ -321,7 +341,7 @@ def _run_via_pueue(
         if isinstance(grp_info, dict) and str(grp_info.get("status") or "") == "Paused":
             return None
     _ensure_pueue_group(pueue_bin, group, status_data)
-    with tempfile.TemporaryDirectory(prefix="loome-pueue-") as td:
+    with tempfile.TemporaryDirectory(prefix="loome-pueue-", ignore_cleanup_errors=True) as td:
         tdir = Path(td)
         try:
             os.chmod(tdir, 0o700)
@@ -367,8 +387,23 @@ def _run_via_pueue(
             return None
 
         timed_out = False
+        interrupted_sig: int | None = None
         wait_error: str | None = None
         wait_proc: subprocess.CompletedProcess | None = None
+        prev_handlers: dict[int, Any] = {}
+
+        def _on_signal(signum: int, _frame: Any) -> None:
+            nonlocal interrupted_sig
+            interrupted_sig = signum
+            _cleanup_pueue_task(pueue_bin, task_id, pgid_path, grace_s)
+            raise InterruptedError(f"interrupted by signal {signum}")
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _on_signal)
+            except (ValueError, OSError):
+                pass
         try:
             wait_proc = subprocess.run(
                 [pueue_bin, "wait", "--quiet", task_id],
@@ -380,44 +415,18 @@ def _run_via_pueue(
             )
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                subprocess.run(
-                    [pueue_bin, "kill", task_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            # Wait briefly for pueue to mark the killed task stopped before removing it.
-            try:
-                subprocess.run(
-                    [pueue_bin, "wait", "--quiet", task_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
-            try:
-                subprocess.run(
-                    [pueue_bin, "remove", task_id],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    timeout=10,
-                    check=False,
-                )
-            except (OSError, subprocess.SubprocessError):
-                pass
+            _cleanup_pueue_task(pueue_bin, task_id, pgid_path, grace_s)
+        except InterruptedError:
+            pass
         except (OSError, subprocess.SubprocessError) as exc:
             wait_error = f"{type(exc).__name__}: {exc}"
         finally:
-            if timed_out or wait_error or not rc_path.is_file():
+            for sig, handler in prev_handlers.items():
+                try:
+                    signal.signal(sig, handler)
+                except (ValueError, OSError):
+                    pass
+            if interrupted_sig is None and (timed_out or wait_error or not rc_path.is_file()):
                 child_pgid = _read_pgid(pgid_path)
                 if child_pgid is not None:
                     terminate_process_group(child_pgid, grace_s=grace_s)
@@ -425,6 +434,10 @@ def _run_via_pueue(
         stdout = _read_text(out_path)
         stderr = _read_text(err_path)
         rc_raw = _read_text(rc_path).strip()
+        if interrupted_sig is not None:
+            suffix = f"Interrupted by signal {interrupted_sig}"
+            stderr = f"{stderr}\n{suffix}" if stderr else suffix
+            return subprocess.CompletedProcess(orig_argv, 128 + interrupted_sig, stdout, stderr)
         if timed_out:
             suffix = f"TimeoutExpired: timed out after {timeout}s"
             stderr = f"{stderr}\n{suffix}" if stderr else suffix
@@ -507,7 +520,7 @@ def _run_direct(
                     rc = 1
                 finally:
                     if proc is not None and proc.pid > 0:
-                        terminate_process_group(proc.pid, grace_s=grace_s)
+                        terminate_process_group(proc.pid, grace_s=grace_s, proc=proc)
                         try:
                             proc.wait(timeout=1.0)
                         except (subprocess.TimeoutExpired, OSError):
@@ -571,38 +584,3 @@ def run_serialized(
         lock_path=lock_path,
         grace_s=grace_s,
     )
-
-
-def _main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run a command with macOS QoS, pueue serialization, and pgid reaping.")
-    parser.add_argument("--group", default=DEFAULT_GROUP)
-    parser.add_argument("--label", default=None)
-    parser.add_argument("--timeout", type=int, default=1800)
-    parser.add_argument("--cwd", default=None)
-    parser.add_argument("--lock", default=None)
-    parser.add_argument("--no-qos", action="store_true")
-    parser.add_argument("cmd", nargs=argparse.REMAINDER)
-    args = parser.parse_args(argv)
-    cmd = list(args.cmd)
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
-    if not cmd:
-        parser.error("missing command after --")
-    res = run_serialized(
-        cmd,
-        timeout=args.timeout,
-        cwd=args.cwd,
-        group=args.group,
-        label=args.label,
-        qos=not args.no_qos,
-        lock_path=args.lock,
-    )
-    if res.stdout:
-        sys.stdout.write(res.stdout)
-    if res.stderr:
-        sys.stderr.write(res.stderr)
-    return res.returncode
-
-
-if __name__ == "__main__":
-    sys.exit(_main())

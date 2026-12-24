@@ -96,7 +96,7 @@ TRIGGER_ENV = "LOOME_AUTOPILOT_TRIGGER"
 EXEC_QUEUE_ENV = "LOOME_EXEC_QUEUE_RUNNER"
 ACTIVE_SELF_APPLY_FILE = "active-self-apply.json"
 SELF_APPLY_GROUP = "tests"
-SELF_APPLY_TIMEOUT = 3600
+SELF_APPLY_TIMEOUT = 7200
 
 BACKGROUND_PROMPT = """\
 Implement this ready work item up to "branch ready, not pushed".
@@ -341,21 +341,26 @@ def active_self_apply_path(sr: Path) -> Path:
 _EXEC_QUEUE_CACHE: dict[tuple[str, int], Any] = {}
 
 
-def _exec_queue_adapter(adapters_root: Path | None = None):
+def _exec_queue_adapter(adapters_root: Path | None = None, *, pinned: bool = False):
     """Load the optional platform execution/queue adapter (`adapters/*/queue/*.py`).
 
     Caches the loaded module by `(resolved_path, mtime_ns)` so adapter-level caches
-    (such as taskpolicy flag probes) persist across calls.
+    persist across calls. When `pinned=True` (used on the self-apply path), ignores
+    `LOOME_EXEC_QUEUE_RUNNER` and `LOOME_ADAPTERS_ROOT` and loads strictly from
+    `LOOME_ROOT / "adapters"` (or an explicit `adapters_root` argument).
     Returns None when no adapter is installed or it cannot be loaded.
     """
-    env = os.environ.get(EXEC_QUEUE_ENV)
+    env = None if pinned else os.environ.get(EXEC_QUEUE_ENV)
     path: Path | None = None
     if env:
         candidate = Path(env).expanduser()
         if candidate.is_file() and not candidate.is_symlink():
             path = candidate.resolve()
     else:
-        root = Path(adapters_root) if adapters_root else Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
+        if pinned:
+            root = Path(adapters_root) if adapters_root else LOOME_ROOT / "adapters"
+        else:
+            root = Path(adapters_root) if adapters_root else Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
         if root.is_dir():
             root_res = root.resolve()
             found: list[Path] = []
@@ -396,9 +401,9 @@ def _exec_queue_adapter(adapters_root: Path | None = None):
         return None
 
 
-def _wrap_background_cmd(argv: list[str]) -> list[str]:
+def _wrap_background_cmd(argv: list[str], *, pinned: bool = False) -> list[str]:
     """Delegate background command QoS wrapping to the platform queue adapter when present."""
-    adapter = _exec_queue_adapter()
+    adapter = _exec_queue_adapter(pinned=True) if pinned else _exec_queue_adapter()
     wrap = getattr(adapter, "wrap_background_cmd", None) if adapter is not None else None
     if callable(wrap):
         try:
@@ -412,11 +417,11 @@ def _is_valid_pid(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val > 0
 
 
-def _terminate_pgid(pgid: Any, *, grace_s: float = 2.0) -> None:
+def _terminate_pgid(pgid: Any, *, grace_s: float = 2.0, pinned: bool = False) -> None:
     """Best-effort process-group cleanup via the platform adapter or stdlib signals."""
     if not _is_valid_pid(pgid):
         return
-    adapter = _exec_queue_adapter()
+    adapter = _exec_queue_adapter(pinned=True) if pinned else _exec_queue_adapter()
     fn = getattr(adapter, "terminate_process_group", None) if adapter is not None else None
     if callable(fn):
         try:
@@ -580,15 +585,72 @@ def _should_run_self_apply_async(self_apply: Callable[[str, str], dict | None] |
     return mod_name == "self_apply" and fn_name == "for_tick"
 
 
+def _self_apply_lock_path(sr: Path) -> Path:
+    return ap_dir(sr) / "self-apply.lock"
+
+
+def _is_self_apply_lock_held(sr: Path) -> bool:
+    """Return True when another process currently holds `self-apply.lock`."""
+    lp = _self_apply_lock_path(sr)
+    if lp.is_symlink() or not lp.is_file():
+        return False
+    fd = None
+    try:
+        fd = os.open(str(lp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return False
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _read_repo_main_head(repo: str | Path | None) -> str | None:
+    """Return the commit SHA of `refs/heads/main` in `repo`, or None if unreadable."""
+    if not repo:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "refs/heads/main"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    sha = (proc.stdout or "").strip()
+    return sha if proc.returncode == 0 and sha else None
+
+
+def _attach_post_merge_sha(result: dict, repo: str | None, base_head: str | None) -> dict:
+    """Preserve `sha` on synthesized self-apply failures if `main` already moved."""
+    if result.get("ok") or result.get("sha") or not repo or not base_head:
+        return result
+    current = _read_repo_main_head(repo)
+    if current and current != base_head:
+        return {**result, "sha": current}
+    return result
+
+
 def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
     """Inspect active detached self-apply.
 
-    Only reaps `result_path` and clears `active-self-apply.json` after confirming the
-    detached worker process has exited, so a second worker can never overlap the tail
-    of a finishing worker.
+    Only reaps `result_path` and clears `active-self-apply.json` after confirming both
+    that the detached worker process has exited and that `self-apply.lock` is not held,
+    so a second worker can never overlap the tail of a finishing or queued job.
 
     Returns `(active_view, reaped)`:
-    - `(view, None)` while still running or unverifiable;
+    - `(view, None)` while still running, locked, or unverifiable;
     - `(None, {"run_id": ..., "result": {...}})` when exited (with result or synthesized error);
     - `(None, None)` when idle.
     """
@@ -608,11 +670,31 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
         recorded_boot=recorded_boot,
         current_boot=boot_now,
     )
-    if state != "exited":
-        return _maintenance_view(raw, now=now, reader=reader, liveness_state=state), None
-
     res_path_str = raw.get("result_path")
     res_path = Path(res_path_str) if isinstance(res_path_str, str) and res_path_str else None
+    has_result = res_path is not None and res_path.is_file() and not res_path.is_symlink()
+    # If result_path is already written while the worker is exiting, wait briefly to avoid a 300s delay.
+    if state == "live" and has_result:
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if valid_pid is not None and same_boot:
+                liveness.try_reap_child(valid_pid)
+            state = liveness.check_process(
+                valid_pid,
+                raw.get("pid_started_at"),
+                recorded_boot=recorded_boot,
+                current_boot=boot_now,
+            )
+            if state == "exited":
+                break
+            time.sleep(0.05)
+        if state != "exited":
+            wake.drop(sr, f"self-apply-{_slug(str(raw.get('run_id') or 'job'))}")
+    if state != "exited":
+        return _maintenance_view(raw, now=now, reader=reader, liveness_state=state), None
+    if _is_self_apply_lock_held(sr):
+        return _maintenance_view(raw, now=now, reader=reader, liveness_state="live"), None
+
     result: dict | None = None
     if res_path is not None and res_path.is_file() and not res_path.is_symlink():
         try:
@@ -628,15 +710,20 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
     pgid = raw.get("pgid")
     # Never signal a PGID across a reboot or when the original PID appears reused.
     if same_boot and _is_valid_pid(pgid) and (valid_pid is None or not liveness.pid_exists(valid_pid)):
-        _terminate_pgid(pgid, grace_s=1.0)
+        _terminate_pgid(pgid, grace_s=1.0, pinned=True)
     log_path = raw.get("log_path") or ""
     _clear_active_self_apply(sr, raw)
     err_detail = f"detached self-apply exited without writing a result (pid {pid}, log: {log_path})"
+    synthesized = _attach_post_merge_sha(
+        {"ok": False, "code": "apply_error", "detail": err_detail},
+        raw.get("repo"),
+        raw.get("base_head"),
+    )
     return None, {
         "run_id": raw.get("run_id"),
         "repo": raw.get("repo"),
         "branch": raw.get("branch"),
-        "result": {"ok": False, "code": "apply_error", "detail": err_detail},
+        "result": synthesized,
     }
 
 
@@ -655,6 +742,7 @@ def _launch_self_apply_async(
     if state_path.is_symlink():
         raise OSError(f"refusing symlinked active self-apply state file: {state_path}")
     started_at = _iso(now or _utcnow())
+    base_head = _read_repo_main_head(repo)
     slug = _slug(run_id)
     logs = _private_dir(ap_dir(sr) / "logs")
     maint_dir = _private_dir(ap_dir(sr) / "maintenance")
@@ -673,6 +761,7 @@ def _launch_self_apply_async(
         "repo": repo,
         "branch": branch,
         "origin": origin,
+        "base_head": base_head,
         "state_root": str(sr),
         "log_path": str(log_path),
         "staging_path": str(staging_path),
@@ -681,7 +770,10 @@ def _launch_self_apply_async(
         "timeout": SELF_APPLY_TIMEOUT,
     }
     _write_private_nofollow(spec_path, json.dumps(spec, ensure_ascii=False))
-    cmd = _wrap_background_cmd([sys.executable, "-B", str(HERE / "autopilot.py"), "--self-apply-worker", str(spec_path)])
+    cmd = _wrap_background_cmd(
+        [sys.executable, "-B", str(HERE / "autopilot.py"), "--self-apply-worker", str(spec_path)],
+        pinned=True,
+    )
     env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
     if not env.get("LOOME_TEST_JOBS", "").strip():
         env["LOOME_TEST_JOBS"] = "4"
@@ -703,6 +795,7 @@ def _launch_self_apply_async(
         "repo": repo,
         "branch": branch,
         "origin": origin,
+        "base_head": base_head,
         "pid": proc.pid,
         "pgid": proc.pid,
         "pid_started_at": pid_started_at,
@@ -716,7 +809,7 @@ def _launch_self_apply_async(
     try:
         _write_private_nofollow(state_path, json.dumps(raw, ensure_ascii=False))
     except BaseException:
-        _terminate_pgid(proc.pid, grace_s=1.0)
+        _terminate_pgid(proc.pid, grace_s=1.0, pinned=True)
         try:
             proc.wait(timeout=1.0)
         except (subprocess.TimeoutExpired, OSError):
@@ -727,19 +820,35 @@ def _launch_self_apply_async(
 
 
 def _run_self_apply_exec(spec_path: str) -> int:
-    """Execute `self_apply.apply(...)` for a spec and write output to `staging_path`."""
+    """Execute `self_apply.apply(...)` under the shared `self-apply.lock` and write `staging_path`."""
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
     out_path = Path(spec.get("staging_path") or spec["result_path"])
+    sr = Path(spec["state_root"])
+    lock_path = _self_apply_lock_path(sr)
+    _private_dir(lock_path.parent)
+    lock_fd = os.open(
+        str(lock_path),
+        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
     import self_apply as self_apply_mod
     try:
-        out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
-        if not isinstance(out, dict):
-            out = {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"}
-    except Exception as exc:  # noqa: BLE001
-        out = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
-    _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
-    return 0 if out.get("ok") else 1
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
+            if not isinstance(out, dict):
+                out = {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"}
+        except Exception as exc:  # noqa: BLE001
+            out = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
+        out = _attach_post_merge_sha(out, spec.get("repo"), spec.get("base_head"))
+        _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
+        return 0 if out.get("ok") else 1
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 def _run_self_apply_direct_fallback(
@@ -749,58 +858,53 @@ def _run_self_apply_direct_fallback(
     env: dict[str, str],
     lock_path: Path,
 ) -> subprocess.CompletedProcess:
-    """Direct fallback when no queue adapter is installed: flock + own session + pgid cleanup."""
+    """Direct fallback when no queue adapter is installed: own session + pgid cleanup.
+
+    Mutual exclusion is enforced by `--self-apply-exec` holding `lock_path`.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    lock_fd = os.open(
-        str(lock_path),
-        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        with tempfile.TemporaryDirectory(prefix="loome-self-apply-exec-") as td:
-            out_path = Path(td) / "stdout.txt"
-            err_path = Path(td) / "stderr.txt"
-            proc = None
-            timed_out = False
-            rc = 1
-            with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
-                try:
-                    proc = subprocess.Popen(
-                        _wrap_background_cmd(cmd),
-                        stdin=subprocess.DEVNULL,
-                        stdout=out_fh,
-                        stderr=err_fh,
-                        env=env,
-                        start_new_session=True,
-                    )
-                    rc = proc.wait(timeout=timeout)
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    rc = 124
-                except (OSError, subprocess.SubprocessError) as exc:
-                    err_fh.write(f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
-                    rc = 1
-                finally:
-                    if proc is not None and _is_valid_pid(proc.pid):
-                        _terminate_pgid(proc.pid, grace_s=2.0)
-                        try:
-                            proc.wait(timeout=1.0)
-                        except (subprocess.TimeoutExpired, OSError):
-                            pass
-            stdout = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
-            stderr = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
-            if timed_out:
-                suffix = f"TimeoutExpired: timed out after {timeout}s"
-                stderr = f"{stderr}\n{suffix}" if stderr else suffix
-            return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
-    finally:
-        os.close(lock_fd)
+    with tempfile.TemporaryDirectory(prefix="loome-self-apply-exec-") as td:
+        out_path = Path(td) / "stdout.txt"
+        err_path = Path(td) / "stderr.txt"
+        proc = None
+        timed_out = False
+        rc = 1
+        with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
+            try:
+                proc = subprocess.Popen(
+                    _wrap_background_cmd(cmd, pinned=True),
+                    stdin=subprocess.DEVNULL,
+                    stdout=out_fh,
+                    stderr=err_fh,
+                    env=env,
+                    start_new_session=True,
+                )
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                rc = 124
+            except (OSError, subprocess.SubprocessError) as exc:
+                err_fh.write(f"{type(exc).__name__}: {exc}\n".encode("utf-8", errors="replace"))
+                rc = 1
+            finally:
+                if proc is not None and _is_valid_pid(proc.pid):
+                    _terminate_pgid(proc.pid, grace_s=2.0, pinned=True)
+                    try:
+                        proc.wait(timeout=1.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+        stdout = out_path.read_text(encoding="utf-8", errors="replace") if out_path.is_file() else ""
+        stderr = err_path.read_text(encoding="utf-8", errors="replace") if err_path.is_file() else ""
+        if timed_out:
+            suffix = f"TimeoutExpired: timed out after {timeout}s"
+            stderr = f"{stderr}\n{suffix}" if stderr else suffix
+        return subprocess.CompletedProcess(cmd, rc, stdout, stderr)
 
 
 def _run_self_apply_worker(spec_path: str) -> int:
-    """Detached worker: run `--self-apply-exec` through the queue adapter (or flock fallback),
-    guarantee `result_path` is written on timeout/error, and wake the autopilot tick."""
+    """Detached worker: run `--self-apply-exec` through the pinned queue adapter (or direct fallback),
+    guarantee `result_path` is written on timeout/error (preserving `sha` if `main` moved),
+    and wake the autopilot tick."""
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
     result_path = Path(spec["result_path"])
@@ -812,12 +916,15 @@ def _run_self_apply_worker(spec_path: str) -> int:
     timeout = int(spec.get("timeout") or SELF_APPLY_TIMEOUT)
     group = str(spec.get("group") or SELF_APPLY_GROUP)
     label = f"self-apply:{spec.get('branch') or spec.get('run_id') or 'job'}"
-    lock_path = ap_dir(sr) / "self-apply.lock"
-    adapter = _exec_queue_adapter()
+    lock_path = _self_apply_lock_path(sr)
+    # Pin strictly to LOOME_ROOT/adapters so env vars cannot redirect self-apply's queue adapter.
+    adapter = _exec_queue_adapter(pinned=True)
     run_ser = getattr(adapter, "run_serialized", None) if adapter is not None else None
     proc: subprocess.CompletedProcess
     try:
         if callable(run_ser):
+            # Mutual exclusion is enforced inside `--self-apply-exec` via self-apply.lock
+            # so pueue and direct runs share one lock without self-deadlocking.
             proc = run_ser(
                 exec_cmd,
                 timeout=timeout,
@@ -825,7 +932,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
                 group=group,
                 label=label,
                 qos=True,
-                lock_path=lock_path,
+                lock_path=None,
             )
         else:
             proc = _run_self_apply_direct_fallback(
@@ -848,11 +955,15 @@ def _run_self_apply_worker(spec_path: str) -> int:
         os.replace(staging_path, result_path)
     if not result_path.is_file():
         tail = " | ".join(((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()[-5:])
-        fallback = {
-            "ok": False,
-            "code": "apply_error",
-            "detail": f"self-apply worker exited {proc.returncode} without writing result" + (f": {tail}" if tail else ""),
-        }
+        fallback = _attach_post_merge_sha(
+            {
+                "ok": False,
+                "code": "apply_error",
+                "detail": f"self-apply worker exited {proc.returncode} without writing result" + (f": {tail}" if tail else ""),
+            },
+            spec.get("repo"),
+            spec.get("base_head"),
+        )
         _write_private_nofollow(result_path, json.dumps(fallback, ensure_ascii=False))
     wake.drop(sr, f"self-apply-{_slug(str(spec.get('run_id') or 'job'))}")
     return proc.returncode
@@ -8282,10 +8393,15 @@ def render_status(s: dict) -> str:
     am = s.get("active_maintenance")
     if isinstance(am, dict):
         elapsed = am.get("elapsed_s")
-        age = f", running {elapsed}s" if isinstance(elapsed, (int, float)) else ""
+        parts: list[str] = []
+        if am.get("alive") is False:
+            parts.append("awaiting reap")
+        elif isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            parts.append(f"running {elapsed}s")
+        detail = f", {', '.join(parts)}" if parts else ""
         lines.append(
             f"maintenance: {am.get('kind') or 'self-apply'} {am.get('run_id') or '-'} "
-            f"{am.get('branch') or '-'} (pid {am.get('pid') or '-'}{age})"
+            f"{am.get('branch') or '-'} (pid {am.get('pid') or '-'}{detail})"
         )
     for st, rs in s["runs"].items():
         lines.append(f"{st}: {len(rs)}")

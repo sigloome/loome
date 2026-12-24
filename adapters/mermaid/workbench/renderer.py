@@ -410,10 +410,15 @@ def _capacity(snap: dict) -> list[str]:
     am = snap.get("active_maintenance")
     if isinstance(am, dict):
         elapsed = am.get("elapsed_s")
-        age = f", {elapsed}s" if isinstance(elapsed, (int, float)) else ""
+        parts: list[str] = []
+        if am.get("alive") is False:
+            parts.append("awaiting reap")
+        if isinstance(elapsed, (int, float)) and not isinstance(elapsed, bool):
+            parts.append(f"{elapsed}s")
+        detail = f", {', '.join(parts)}" if parts else ""
         out.append(
             f"- Maintenance: {cell(am.get('kind') or 'self-apply')} {cell(am.get('run_id') or '-')} "
-            f"{cell(am.get('branch') or '-')} (pid {cell(am.get('pid') or '-')}{age})"
+            f"{cell(am.get('branch') or '-')} (pid {cell(am.get('pid') or '-')}{detail})"
         )
     lt = snap.get("last_tick")
     out.append(f"- Last tick: {cell(lt['at']) if lt else 'never'}")
