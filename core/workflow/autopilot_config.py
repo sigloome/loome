@@ -5,6 +5,9 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
+import platform
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -79,21 +82,16 @@ DEFAULTS: dict[str, Any] = {
         "stale_days": 21,
         "artifact_strip_days": 7,
     },
-    "telemetry_triage": {
-        "enabled": True,
-        "interval_s": 3600,
-        "priority": "P3",
-        "stale_days": 30,
-        "disabled_hosts": [],
-        "auto_promote_repos": ["loome"],
-        "proposal_kinds": ["permission", "nudge", "decision_conflict"],
-        "min_cluster_items": 1,
-        "max_active_clusters": 1,
-    },
     "evolve": {
         "enabled": True,
         "interval_s": 86400,
         "idle_only": True,
+    },
+    # Per-host DingTalk bot gate (WI-961b74aa): disabled by default so primary machines
+    # (e.g. MacBook Pro) do not connect to the same DingTalk bot and steal Stream messages.
+    "bot": {
+        "enabled": False,
+        "enabled_hosts": [],
     },
 }
 
@@ -111,7 +109,7 @@ _SECTION_TYPES = {
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
-    "worktree_gc": dict, "telemetry_triage": dict, "evolve": dict,
+    "worktree_gc": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict,
 }
 
 
@@ -291,6 +289,7 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'auto_continue.max_attempts' must be a non-negative integer"
                 )
+<<<<<<< HEAD
     if "telemetry_triage" in data:
         tt = data["telemetry_triage"]
         if "enabled" in tt and not isinstance(tt["enabled"], bool):
@@ -344,4 +343,85 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'batched_full_suite.interval_s' must be a finite non-negative number"
                 )
+    if "bot" in data:
+        bot = data["bot"]
+        if "enabled" in bot and not isinstance(bot["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'bot.enabled' must be bool")
+        if "enabled_hosts" in bot:
+            hosts = bot["enabled_hosts"]
+            if not isinstance(hosts, list) or not all(isinstance(h, str) and h.strip() for h in hosts):
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'bot.enabled_hosts' must be a list of non-empty strings"
+                )
     return _merge(DEFAULTS, data)
+
+
+def normalize_host(name: str | None) -> str:
+    """Normalize a hostname for case-insensitive matching (strips whitespace, trailing dot and `.local`)."""
+    raw = str(name or "").strip().rstrip(".").lower()
+    if raw.endswith(".local"):
+        raw = raw[: -len(".local")]
+    return raw
+
+
+def current_host() -> str:
+    """Return the normalized local hostname (`$LOOME_HOST`, else `socket.gethostname()`, else `platform.node()`)."""
+    raw = os.environ.get("LOOME_HOST", "").strip() or socket.gethostname() or platform.node()
+    return normalize_host(raw)
+
+
+def bot_status(
+    cfg_or_state_root: dict[str, Any] | Path | str,
+    *,
+    hostname: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate whether the DingTalk bot is enabled on `hostname` (default: local host).
+
+    Rules (fail-closed to prevent dual-host Stream hijacking):
+    - If `bot.enabled_hosts` is non-empty, the bot is enabled ONLY when the normalized host
+      appears in `bot.enabled_hosts` (even if `bot.enabled` is true).
+    - Otherwise, the bot follows `bot.enabled` (default `False`).
+    """
+    if isinstance(cfg_or_state_root, dict):
+        cfg = cfg_or_state_root
+    else:
+        cfg = load(cfg_or_state_root)
+    raw_bot = cfg.get("bot")
+    bot_cfg = raw_bot if isinstance(raw_bot, dict) else {}
+    configured_enabled = bool(bot_cfg.get("enabled", False))
+    raw_hosts = bot_cfg.get("enabled_hosts")
+    hosts = [
+        normalize_host(h)
+        for h in (raw_hosts if isinstance(raw_hosts, list) else [])
+        if isinstance(h, str) and normalize_host(h)
+    ]
+    host = normalize_host(hostname) if hostname is not None else current_host()
+    if hosts:
+        if host and host in hosts:
+            enabled = True
+            reason = "enabled_by_host_allowlist"
+        else:
+            enabled = False
+            reason = "disabled_host_not_allowed"
+    elif configured_enabled:
+        enabled = True
+        reason = "enabled_by_config"
+    else:
+        enabled = False
+        reason = "disabled_by_default"
+    return {
+        "enabled": enabled,
+        "host": host,
+        "configured_enabled": configured_enabled,
+        "enabled_hosts": hosts,
+        "reason": reason,
+    }
+
+
+def is_bot_enabled(
+    cfg_or_state_root: dict[str, Any] | Path | str,
+    *,
+    hostname: str | None = None,
+) -> bool:
+    """Return True if the DingTalk bot is enabled on `hostname` (default: local host)."""
+    return bool(bot_status(cfg_or_state_root, hostname=hostname)["enabled"])
