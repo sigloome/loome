@@ -486,7 +486,7 @@ class FinishedLoopTests(unittest.TestCase):
         def _fake_launcher(args, _name):
             if "--prompt-file" in args:
                 launched_prompts.append(args[args.index("--prompt-file") + 1])
-            return 4242
+            return None
 
         ctx = autopilot._Ctx(
             self.sr, self.store, {}, items, None, _fake_launcher,
