@@ -127,7 +127,7 @@ def is_h4_item(item: dict) -> bool:
     choices = list(item.get("choices") or [])
     if not ("accept" in choices and "rework" in choices):
         return False
-    return item.get("gate") == "H4" or item.get("hitl_type") == "acceptance_release"
+    return item.get("gate") == "H4" or (not item.get("gate") and item.get("hitl_type") == "acceptance_release")
 
 
 def _normalize_wi(raw: dict) -> dict:

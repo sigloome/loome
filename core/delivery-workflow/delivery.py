@@ -2743,7 +2743,8 @@ def run_hitl(a, *, warnings: list[str] | None = None):
         if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
         superseded_for_child: list[str] = []
-        if a.choice in ("accept", "rework") and acceptance.is_h4_item(item) and item.get("status") == "open":
+        choice_norm = (a.choice or "").strip()
+        if choice_norm in ("accept", "rework") and acceptance.is_h4_item(item) and item.get("status") == "open":
             open_items = hitl_items.list_items(sr, status="open")
             groups = _load_h4_groups(sr, getattr(a, "db", None), open_items, strict=True)
             for grp in groups:
