@@ -79,6 +79,7 @@ DEV_TIMEOUT = 3600              # seconds an item run may take; the same value o
 PREP_TIMEOUT = 900              # seconds a read-only prep run may take
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
+REPO_UNRESOLVABLE_NOTICE_THRESHOLD = 3  # consecutive ticks before a deduped notice is opened
 AUTO_CONTINUE_SELF_APPLY_CODES = frozenset({"check_failed", "review_must_fix"})
 AUTO_CONTINUE_ACCEPT_CODES = frozenset({"review_must_fix"})
 AUTO_CONTINUE_MAX_DETAIL = 2000
@@ -2235,6 +2236,16 @@ class _Ctx:
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
         self._prep_pending_cache: list[dict] | None = None
         self._prep_pending_loaded: bool = False
+        self.repo_skip_checked: set[str] = set()
+        self._skip_counts: dict | None = None
+        self._skip_counts_loaded: bool = False
+
+    def get_skip_counts(self) -> dict | None:
+        """Load `skip-counts.json` once per tick and cache it on this `_Ctx`."""
+        if not self._skip_counts_loaded:
+            self._skip_counts = _load_skip_counts(self.sr)
+            self._skip_counts_loaded = True
+        return self._skip_counts
 
     def get_prep_pending(self) -> list[dict] | None:
         """Fetch `intake_prep_pending()` once per tick and cache it on this `_Ctx`."""
@@ -3106,20 +3117,152 @@ def _quota_resume(c: _Ctx) -> None:
             c.reserved[slot] += 1
 
 
+def _holds_item(row: dict) -> bool:
+    """True when an open run row blocks its work item from starting another run.
+
+    A handled repro/prep row, a released run, or a manual run whose folder was cleaned
+    via `save and remove` no longer holds the item.
+    """
+    ap = _ap(_sa(row))
+    if ap.get("repro_done") or ap.get("prep_done"):
+        return False
+    if ap.get("custody") == "released":
+        return False
+    if row.get("status") == "manual" and ap.get("cleaned") and (ap.get("save") or {}).get("state") != "kept":
+        return False
+    return True
+
+
+def _busy_rows(store: RunStore) -> dict[str, list[dict]]:
+    """Open rows holding each work item, keyed by `work_item_ref`."""
+    out: dict[str, list[dict]] = {}
+    for s in OPEN_STATUSES:
+        for r in _rows(store, s):
+            ref = r.get("work_item_ref")
+            if ref and _holds_item(r):
+                out.setdefault(ref, []).append(r)
+    return out
+
+
 def _busy(store: RunStore) -> set:
-    """Items an open row holds. A repro/prep row the tick has handled holds nothing: its item may start."""
-    return {r.get("work_item_ref") for s in OPEN_STATUSES for r in _rows(store, s)
-            if not _ap(_sa(r)).get("repro_done") and not _ap(_sa(r)).get("prep_done")}
+    """Items an open row holds. Handled repro/prep, released, and cleaned manual rows hold nothing."""
+    return set(_busy_rows(store))
+
+
+def _unresolved_repos(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> list[str]:
+    """Return repo names listed on `item` that cannot be resolved (empty list when startable)."""
+    repos = item.get("repos") or []
+    if not repos:
+        return []
+    if resolve_repo is None:
+        return [str(r) if r else "<empty>" for r in repos]
+    return [str(r) if r else "<empty>" for r in repos if not r or resolve_repo(r) is None]
 
 
 def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> str | None:
     """Why the tick can never start `item` (a skip reason), None when all listed repos resolve (0 repos allowed)."""
-    repos = item.get("repos") or []
-    if not repos:
+    return "repo_not_resolvable" if _unresolved_repos(resolve_repo, item) else None
+
+
+def _skip_counts_path(sr: Path) -> Path:
+    return ap_dir(sr) / "skip-counts.json"
+
+
+def _load_skip_counts(sr: Path) -> dict | None:
+    """Per-item `repo_not_resolvable` skip counts; {} if missing, None if symlink or unreadable."""
+    path = _skip_counts_path(sr)
+    if path.is_symlink():
+        _log(sr, "skip_counts_symlink", path=str(path))
         return None
-    if resolve_repo is None or any(not r or resolve_repo(r) is None for r in repos):
-        return "repo_not_resolvable"
-    return None
+    if not path.exists():
+        return {}
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _save_skip_counts(sr: Path, data: dict) -> None:
+    path = _skip_counts_path(sr)
+    if path.is_symlink():
+        _log(sr, "skip_counts_symlink", path=str(path))
+        return
+    if not data:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        return
+    _write_private(path, json.dumps(data, ensure_ascii=False))
+
+
+def _repo_unresolvable_notice(c: _Ctx, item: dict, unresolved: list[str], count: int) -> dict:
+    """Open one non-blocking informational notice when an item repeatedly hits `repo_not_resolvable`."""
+    item_id = item["id"]
+    ref = item.get("alias") or item.get("label") or item.get("number")
+    if not ref and c.items is not None and c.items.intake_label is not None:
+        try:
+            ref = c.items.intake_label(item_id)
+        except Exception as exc:  # noqa: BLE001 - a naming problem never stops the tick
+            _log(c.sr, "label_failed", item=item_id, error=f"{type(exc).__name__}: {exc}")
+            ref = None
+    ref = ref or item_id
+    repos_text = ", ".join(unresolved)
+    return c.items.open(
+        hitl_type="triage_decision",
+        title=f"Item {ref} skipped: unresolved repo(s) ({repos_text})",
+        body=(
+            f"Item {ref} was skipped with `repo_not_resolvable` for {count} consecutive tick(s).\n"
+            f"Unresolved repo(s): {repos_text}.\n"
+            "The autopilot leaves it in the queue and keeps starting other valid items. "
+            "Register/clone the missing repository or update the item's `repos` field to unblock it."
+        ),
+        origin={
+            "kind": "notice",
+            "source": "autopilot:repo_not_resolvable",
+            "item": item_id,
+            "repos": sorted(str(r) for r in (item.get("repos") or [])),
+        },
+    )
+
+
+def _record_repo_skip(c: _Ctx, item: dict, unresolved: list[str]) -> None:
+    """Count a `repo_not_resolvable` skip once per tick per `(item_id, sorted(repos))`; notify at threshold."""
+    item_id = item["id"]
+    if item_id in c.repo_skip_checked:
+        return
+    c.repo_skip_checked.add(item_id)
+    counts = c.get_skip_counts()
+    if counts is None:
+        return
+    repos_key = sorted(str(r) for r in (item.get("repos") or []))
+    prev = counts.get(item_id)
+    if isinstance(prev, dict) and prev.get("repos") == repos_key:
+        rec = dict(prev)
+        rec["count"] = int(rec.get("count") or 0) + 1
+    else:
+        rec = {"repos": repos_key, "count": 1, "notified": False}
+    rec["last_tick"] = _iso(c.now)
+    if rec["count"] >= REPO_UNRESOLVABLE_NOTICE_THRESHOLD and not rec.get("notified") and c.items is not None:
+        notice = _repo_unresolvable_notice(c, item, unresolved, rec["count"])
+        rec["notified"] = True
+        rec["hitl"] = notice["id"]
+        _log(c.sr, "repo_unresolvable_notice", item=item_id, repos=unresolved,
+             count=rec["count"], hitl=notice["id"])
+    counts[item_id] = rec
+    _save_skip_counts(c.sr, counts)
+
+
+def _reset_repo_skip(c: _Ctx, item_id: str) -> None:
+    """Clear a stored `repo_not_resolvable` skip record once the item's repos resolve cleanly."""
+    counts = c.get_skip_counts()
+    if counts is None or item_id not in counts:
+        return
+    counts.pop(item_id, None)
+    _save_skip_counts(c.sr, counts)
 
 
 def _prep_deferral_state(c: _Ctx) -> tuple[dict[str, dict], dict, dict] | None:
@@ -3164,21 +3307,39 @@ def _should_defer_for_prep(c: _Ctx, item: dict, prep_cache: list) -> bool:
 
 
 def _pick(c: _Ctx, candidates: list[dict], busy: set, tried: set[str], *,
-          defer_for_prep: bool = False) -> dict | None:
+          defer_for_prep: bool = False,
+          busy_rows: dict[str, list[dict]] | None = None) -> dict | None:
     """The first candidate not busy or tried whose listed repos (if any) all resolve; the others are
     skipped with a reason and added to `tried`."""
     prep_cache: list = []
     for item in candidates:
-        if item["id"] in busy or item["id"] in tried:
+        item_id = item["id"]
+        if item_id in tried:
             continue
-        reason = _unstartable(c.resolve_repo, item)
-        if reason:
-            c.out["skipped"].append({"item": item["id"], "reason": reason})
-            tried.add(item["id"])
+        if item_id in busy:
+            if busy_rows:
+                holding = busy_rows.get(item_id) or []
+                if holding and all(r.get("status") == "manual" for r in holding):
+                    if not any(s.get("item") == item_id and s.get("reason") == "blocked_by_manual_run"
+                               for s in c.out["skipped"]):
+                        newest = sorted(holding, key=lambda r: (r.get("updated_at") or "", r["run_id"]))[-1]
+                        c.out["skipped"].append({
+                            "item": item_id,
+                            "reason": "blocked_by_manual_run",
+                            "run_id": newest["run_id"],
+                        })
+                    tried.add(item_id)
             continue
+        unresolved = _unresolved_repos(c.resolve_repo, item)
+        if unresolved:
+            c.out["skipped"].append({"item": item_id, "reason": "repo_not_resolvable"})
+            _record_repo_skip(c, item, unresolved)
+            tried.add(item_id)
+            continue
+        _reset_repo_skip(c, item_id)
         if defer_for_prep and _should_defer_for_prep(c, item, prep_cache):
-            c.out["skipped"].append({"item": item["id"], "reason": "awaiting_prep"})
-            tried.add(item["id"])
+            c.out["skipped"].append({"item": item_id, "reason": "awaiting_prep"})
+            tried.add(item_id)
             continue
         return item
     return None
@@ -3193,7 +3354,8 @@ def _new_background(c: _Ctx) -> None:
         c.out["skipped"].append({"item": c.intake_only, "reason": "no_slot"})
         return
     while c.limit("background") - c.store.count("background") > 0:
-        busy = _busy(c.store)
+        busy_rows = _busy_rows(c.store)
+        busy = set(busy_rows)
         try:
             candidates = ready()
         except Exception as exc:  # noqa: BLE001
@@ -3207,7 +3369,7 @@ def _new_background(c: _Ctx) -> None:
             if candidates[0]["id"] in tried:
                 c.out["skipped"].append({"item": c.intake_only, "reason": "blocked"})
                 return
-        picked = _pick(c, candidates, busy, tried, defer_for_prep=not c.intake_only)
+        picked = _pick(c, candidates, busy, tried, defer_for_prep=not c.intake_only, busy_rows=busy_rows)
         if picked is None:
             if c.intake_only and not any(s.get("item") == candidates[0]["id"] for s in c.out["skipped"]):
                 c.out["skipped"].append({"item": candidates[0]["id"], "reason": "already_running"})
@@ -3291,7 +3453,8 @@ def _new_repro(c: _Ctx) -> None:
         return
     tried: set[str] = set()
     while c.limit("background") - c.store.count("background") > 0:
-        busy = _busy(c.store)
+        busy_rows = _busy_rows(c.store)
+        busy = set(busy_rows)
         try:
             candidates = pending()
         except Exception as exc:  # noqa: BLE001
@@ -3299,7 +3462,7 @@ def _new_repro(c: _Ctx) -> None:
             return
         rows = _repro_rows(c.store)
         tried |= {i["id"] for i in candidates if _used_attempts(i, attempts, rows)}
-        picked = _pick(c, candidates, busy, tried, defer_for_prep=True)
+        picked = _pick(c, candidates, busy, tried, defer_for_prep=True, busy_rows=busy_rows)
         if picked is None:
             return
         tried.add(picked["id"])

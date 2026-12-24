@@ -3376,5 +3376,206 @@ class CowCloneAndQuotaPrecheckTests(Base):
         self.assertEqual(out_empty["skipped"], [])
 
 
+class QueueStallFixTests(Base):
+    """[WI-55bbcdff] Prevent silent manual-run deadlocks and infinite repo_not_resolvable spinning."""
+
+    def start_hook(self, item_id, key):
+        self.started_items.append((item_id, key))
+
+    def _ready_item(self, item_id="i1", alias="WI-1", repos=("repo",)):
+        return {
+            "id": item_id,
+            "alias": alias,
+            "title": f"title {alias}",
+            "type": "feature",
+            "summary": None,
+            "repos": list(repos),
+        }
+
+    def _manual_with_h6(self, run_id, item_id, answer=None, save_state=None):
+        path = self.item_row(run_id, "manual", commits=1, item=item_id)
+        h6 = hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title=f"Run {item_id} manual",
+            choices=[autopilot.SAVE_AND_REMOVE, autopilot.KEEP_FOLDER],
+            recommended=autopilot.SAVE_AND_REMOVE,
+            origin=autopilot._item_origin(run_id),
+            gate="H6",
+        )
+        if answer is not None:
+            hitl.answer(self.sr, h6["id"], answer, by="owner")
+        sa = self.row(run_id)["start_args"]
+        sa["autopilot"]["processed"] = "manual"
+        sa["autopilot"]["items"] = [h6["id"]]
+        if save_state is not None:
+            sa["autopilot"]["save"] = save_state
+        self.store().set_fields(run_id, start_args=sa)
+        return path, h6
+
+    def test_save_and_remove_manual_run_releases_busy_item(self):
+        """[WI-55bbcdff] a ready item whose manual run completed `save and remove` starts on the next tick."""
+        repo = self.make_repo()
+        path, _h6 = self._manual_with_h6("r1", "i1", answer=autopilot.SAVE_AND_REMOVE)
+        item = self._ready_item("i1", "WI-1", repos=("repo",))
+
+        out1 = self.tick(
+            intake_ready=lambda: [item],
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertEqual(out1["cleaned"], ["r1"])
+        self.assertFalse(path.exists())
+
+        out2 = self.tick(
+            intake_ready=lambda: [item],
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
+        self.assertEqual(len(out2["started"]), 1)
+        self.assertEqual(out2["skipped"], [])
+
+        # A custody='released' manual row also does not hold its item.
+        self.mk("r-rel", "manual", work_item_ref="i2",
+                start_args={"autopilot": {"custody": "released", "processed": "manual"}})
+        self.assertNotIn("i2", autopilot._busy(self.store()))
+
+    def test_kept_or_open_manual_run_blocks_and_records_skip_reason(self):
+        """[WI-55bbcdff] kept/open/save-failed manual runs stay busy and emit explicit blocked_by_manual_run skips."""
+        self.config(enabled=True, slots={"background": 2})
+        repo = self.make_repo()
+        kept_path, _ = self._manual_with_h6("r-kept", "i-kept", answer=autopilot.KEEP_FOLDER)
+        open_path, _ = self._manual_with_h6("r-open", "i-open", answer=None)
+        sf_path, _ = self._manual_with_h6(
+            "r-sf", "i-sf", answer=autopilot.SAVE_AND_REMOVE,
+            save_state={"state": "kept", "reason": "git_failed", "episode": None},
+        )
+        # Ensure save-failed episode matches its H6 so _cleanup keeps it.
+        sf_sa = self.row("r-sf")["start_args"]
+        sf_sa["autopilot"]["save"]["episode"] = sf_sa["autopilot"]["items"][-1]
+        self.store().set_fields("r-sf", start_args=sf_sa)
+
+        items = [
+            self._ready_item("i-kept", "WI-K"),
+            self._ready_item("i-open", "WI-O"),
+            self._ready_item("i-sf", "WI-S"),
+            self._ready_item("i-ok1", "WI-1"),
+            self._ready_item("i-ok2", "WI-2"),
+        ]
+        out = self.tick(
+            intake_ready=lambda: items,
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertTrue(kept_path.exists())
+        self.assertTrue(open_path.exists())
+        self.assertTrue(sf_path.exists())
+        self.assertEqual(self.started_items, [("i-ok1", "WI-1"), ("i-ok2", "WI-2")])
+        self.assertEqual(
+            out["skipped"],
+            [
+                {"item": "i-kept", "reason": "blocked_by_manual_run", "run_id": "r-kept"},
+                {"item": "i-open", "reason": "blocked_by_manual_run", "run_id": "r-open"},
+                {"item": "i-sf", "reason": "blocked_by_manual_run", "run_id": "r-sf"},
+            ],
+        )
+
+        # intake_only targeting a manual-blocked item also reports blocked_by_manual_run.
+        self.config(enabled=True, slots={"background": 3})
+        out_only = self.tick(
+            intake_only="i-kept",
+            intake_ready=lambda: items,
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertEqual(
+            out_only["skipped"],
+            [{"item": "i-kept", "reason": "blocked_by_manual_run", "run_id": "r-kept"}],
+        )
+
+    def test_repo_not_resolvable_emits_single_deduped_notice_and_resets(self):
+        """[WI-55bbcdff] >=3 consecutive repo_not_resolvable ticks emit one deduped notice and never block queue."""
+        self.config(enabled=True, slots={"background": 4})
+        repo = self.make_repo()
+        bad = self._ready_item("i0", "WI-0", repos=("missing-a",))
+        good1 = self._ready_item("i1", "WI-1", repos=("repo",))
+        good2 = self._ready_item("i2", "WI-2", repos=("repo",))
+
+        def notices():
+            return [
+                n for n in hitl.list_items(self.sr, status=None)
+                if (n.get("origin") or {}).get("source") == "autopilot:repo_not_resolvable"
+            ]
+
+        resolve = lambda n: repo if n == "repo" else None  # noqa: E731
+
+        # Tick 1 & 2: skipped, no notice yet; good1 starts on tick 1.
+        out1 = self.tick(intake_ready=lambda: [bad, good1], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(out1["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
+        self.assertEqual(notices(), [])
+
+        out2 = self.tick(intake_ready=lambda: [bad], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(out2["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        self.assertEqual(notices(), [])
+
+        # Tick 3: exactly one notice opened naming WI-0 and missing-a; skip-counts.json is 0600.
+        out3 = self.tick(intake_ready=lambda: [bad], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(out3["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        ns = notices()
+        self.assertEqual(len(ns), 1)
+        self.assertTrue(hitl.is_notice(ns[0]))
+        self.assertIn("WI-0", ns[0]["title"])
+        self.assertIn("missing-a", ns[0]["title"])
+        self.assertIn("missing-a", ns[0]["body"])
+        skip_file = autopilot.ap_dir(self.sr) / "skip-counts.json"
+        self.assertTrue(skip_file.is_file())
+        self.assertEqual(skip_file.stat().st_mode & 0o777, 0o600)
+
+        # Tick 4 & 5: still only one notice; valid sibling good2 starts cleanly (no head-of-line block).
+        self.tick(intake_ready=lambda: [bad, good2], intake_start=self.start_hook, resolve_repo=resolve)
+        self.tick(intake_ready=lambda: [bad], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(len(notices()), 1)
+        self.assertEqual(self.started_items, [("i1", "WI-1"), ("i2", "WI-2")])
+
+        # Changing repos resets the counter and allows a fresh notice for the new unresolved tuple.
+        bad_new = self._ready_item("i0", "WI-0", repos=("missing-b",))
+        self.tick(intake_ready=lambda: [bad_new], intake_start=self.start_hook, resolve_repo=resolve)
+        self.tick(intake_ready=lambda: [bad_new], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(len(notices()), 1)
+        self.tick(intake_ready=lambda: [bad_new], intake_start=self.start_hook, resolve_repo=resolve)
+        ns = notices()
+        self.assertEqual(len(ns), 2)
+        self.assertIn("missing-b", ns[-1]["title"])
+
+        # Resolving cleanly clears the counter/dedup entry.
+        fixed = self._ready_item("i0", "WI-0", repos=("repo",))
+        self.tick(intake_ready=lambda: [fixed], intake_start=self.start_hook, resolve_repo=resolve)
+        self.assertEqual(self.started_items[-1], ("i0", "WI-0"))
+        self.assertFalse(skip_file.exists())
+
+    def test_repo_not_resolvable_skip_counts_refuses_symlink(self):
+        """[WI-55bbcdff] a symlinked skip-counts.json is neither followed nor overwritten."""
+        repo = self.make_repo()
+        target = self.tmp / "outside.json"
+        target.write_text('{"sentinel": true}', encoding="utf-8")
+        ap = autopilot.ap_dir(self.sr)
+        ap.mkdir(parents=True, exist_ok=True)
+        (ap / "skip-counts.json").symlink_to(target)
+
+        bad = self._ready_item("i0", "WI-0", repos=("missing-x",))
+        good = self._ready_item("i1", "WI-1", repos=("repo",))
+        out = self.tick(
+            intake_ready=lambda: [bad, good],
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertEqual(out["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
+        self.assertEqual(self.started_items, [("i1", "WI-1")])
+        self.assertEqual(target.read_text(encoding="utf-8"), '{"sentinel": true}')
+        self.assertTrue((ap / "skip-counts.json").is_symlink())
+
+
 if __name__ == "__main__":
     unittest.main()
