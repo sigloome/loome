@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "delivery-workflow"
 import acceptance  # noqa: E402
 import data as data_mod  # noqa: E402
 import gates  # noqa: E402
+import testing  # noqa: E402
 
 
 def main(argv=None):
@@ -34,8 +35,11 @@ def main(argv=None):
     try:
         if args.work_item is not None and gates.valid_work_item_ref(args.work_item) is None:
             raise gates.GateError("usage", f"invalid --work-item reference: {args.work_item!r}")
-        ok, message, phase = gates.check(args.evidence, args.phase, resolve=acceptance.resolver(),
-                                         fresh="ancestor" if args.commit_time else "strict", here=args.root)
+        runs = testing.RunLookup.open(cwd=gates.parse_roots(args.root)[0], no_sync=True)
+        ok, message, phase = gates.check(
+            args.evidence, args.phase, resolve=acceptance.resolver(),
+            runs=runs, fresh="ancestor" if args.commit_time else "strict", here=args.root,
+        )
         if ok and phase in gates.PRE_RELEASE_PHASES:
             _, pre_warns = gates.evaluate_pre_release_gate(
                 data_mod.Data(no_sync=True), args.evidence, phase, work_item=args.work_item,

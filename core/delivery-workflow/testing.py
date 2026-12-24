@@ -745,7 +745,7 @@ class RunLookup:
         self.db, self.conf = db, conf
 
     @classmethod
-    def open(cls, config: str | None = None, db: str | None = None, cwd=None) -> "RunLookup":
+    def open(cls, config: str | None = None, db: str | None = None, cwd=None, no_sync: bool = False) -> "RunLookup":
         """The current store and config; `cwd` (a checkout) supplies the config only when the working
         directory gives none."""
         import config as cfg
@@ -756,7 +756,7 @@ class RunLookup:
                 conf = cfg.load(config, cwd=Path(cwd))
         except cfg.ConfigError:
             conf = None
-        return cls(data_mod.Data(db), conf)
+        return cls(data_mod.Data(db, no_sync=no_sync), conf)
 
     def get(self, alias: str) -> dict | None:
         """The `testrun` record's data, or None for an unknown alias or another kind of record."""

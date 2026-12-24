@@ -44,8 +44,9 @@ def load_records_pull():
 
 
 def resolve_context(db_arg: str | None) -> tuple[tuple | None, list[str]]:
-    """Return ((user_scope, env_name, sync_cfg, env_repo_path, sync_mod), warnings).
+    """Return ((user_scope, env_name, sync_cfg, env_or_central_repo_path, sync_mod), warnings).
 
+    The 4th tuple item falls back to `repos[0]` (the central repo) when `env_repo` is absent.
     Delegates to `adapters/git/records_pull.py` while keeping the historical 5-tuple shape
     and `work-item sync skipped` warning prefix for callers and tests.
     """

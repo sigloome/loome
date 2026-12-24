@@ -715,8 +715,11 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.bind_host = server_address[0]
         self.state_root = Path(state_root)
-        if isinstance(db, data_mod.Data):
-            db.no_sync = True
+        if isinstance(db, data_mod.Data) and not db.no_sync:
+            wrapped = data_mod.Data(db.db, no_sync=True)
+            wrapped.cli = db.cli
+            wrapped.where = db.where
+            db = wrapped
         self.db = db
         self.project = project
         self.lease_dir = lease_dir
@@ -860,15 +863,14 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
     def build_dashboard(self) -> dict:
-        if self.db is not None or self.db_path is not None:
+        if self.db_path is not None or isinstance(self.db, data_mod.Data):
             target_db = self.db_path or (self.db.db if isinstance(self.db, data_mod.Data) else None)
-            if target_db is not None or self.db is not None:
-                try:
-                    records_pull = work_item_sync.load_records_pull()
-                    if records_pull is not None:
-                        records_pull.pull_if_stale_async(target_db)
-                except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads
-                    pass
+            try:
+                records_pull = work_item_sync.load_records_pull()
+                if records_pull is not None:
+                    records_pull.pull_if_stale_async(target_db)
+            except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads
+                pass
         return dashboard.build(
             self.state_root,
             db=self.db,

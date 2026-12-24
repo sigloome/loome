@@ -144,7 +144,12 @@ def pull_if_stale(
     if ttl > 0:
         state = sync.read_records_sync_state(user)
         last_pull = state.get("last_pull_at")
-        if isinstance(last_pull, (int, float)) and (time.time() - float(last_pull)) < ttl:
+        if (
+            isinstance(last_pull, (int, float))
+            and not isinstance(last_pull, bool)
+            and math.isfinite(last_pull)
+            and (time.time() - float(last_pull)) < ttl
+        ):
             return False, ctx_warn
     if not any(sync.upstream(r) for r in repos):
         return False, ctx_warn
@@ -193,7 +198,12 @@ def pull_if_stale_async(
         if ttl > 0:
             state = sync.read_records_sync_state(user)
             last_pull = state.get("last_pull_at")
-            if isinstance(last_pull, (int, float)) and (time.time() - float(last_pull)) < ttl:
+            if (
+            isinstance(last_pull, (int, float))
+            and not isinstance(last_pull, bool)
+            and math.isfinite(last_pull)
+            and (time.time() - float(last_pull)) < ttl
+        ):
                 return False
         if not any(sync.upstream(r) for r in repos):
             return False

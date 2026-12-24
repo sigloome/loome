@@ -554,15 +554,67 @@ class RecordsPullTestCase(SyncTestCase):
             verdict = acceptance.resolver(explicit=str(cfg_b), db=str(db_b))("WI-missing")
         self.assertEqual(verdict, "required")
 
-        # 4. `check_gate.py` uses `no_sync=True` and `commit_gate.run_checker()` sets `LOOME_RECORDS_SYNC=0`.
+        # 4. `check_gate.py` uses `no_sync=True` (both `RunLookup.open` and `evaluate_pre_release_gate`)
+        # and `commit_gate.run_checker()` sets `LOOME_RECORDS_SYNC=0`.
+        head_sha = subprocess.run(
+            ["git", "-C", str(target_b), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        branch_name = subprocess.run(
+            ["git", "-C", str(target_b), "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+        wi_rec = self.data_cli(
+            target_b,
+            dict(env_b, LOOME_RECORDS_SYNC="0"),
+            "add", "work_item", "--title", "Nonet gate item", "--data", json.dumps({"kind": "feature"}),
+        )["data"]["record"]
+        run_rec = self.data_cli(
+            target_b,
+            dict(env_b, LOOME_RECORDS_SYNC="0"),
+            "add", "testrun", "--data", json.dumps({
+                "title": "nonet check_gate run",
+                "repo": "project-repo",
+                "mode": "full",
+                "command": "python3 -m unittest",
+                "exit_code": 0,
+                "outcome": "passed",
+                "counts": {"total": 1, "passed": 1},
+                "source": "run",
+                "dirty": False,
+                "commit": head_sha,
+                "root": str(target_b),
+                "log": "/x.log",
+                "verifies": [wi_rec["alias"]],
+            }),
+        )["data"]["record"]
         check_gate_script = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
         ev_path = self.tmp / "gate-evidence.json"
-        ev_path.write_text(json.dumps({"schema_version": 1, "requirement_id": "WI-missing"}), encoding="utf-8")
-        proc = subprocess.run(
-            [sys.executable, "-B", str(check_gate_script), "--evidence", str(ev_path), "--phase", "dev"],
-            cwd=target_b, env=env_b, capture_output=True, text=True,
-        )
-        self.assertIn(proc.returncode, (0, 1))
+        passed_ev = {"status": "passed", "evidence": "see log"}
+        ev_path.write_text(json.dumps({
+            "schema_version": 1,
+            "requirement_id": wi_rec["alias"],
+            "phase": "merged",
+            "branches": [branch_name],
+            "evidence": {
+                "tests": {**passed_ev, "runs": [run_rec["alias"]]},
+                "review": passed_ev,
+                "specs": passed_ev,
+                "render": {**passed_ev, "no_ui_reason": "none"},
+                "design_check": {**passed_ev, "no_ui_reason": "none"},
+                "proposals": {**passed_ev, "no_ui_reason": "none"},
+                "test_deploy": passed_ev,
+                "human_acceptance": {**passed_ev, "person": "alice", "confirmed_at": "2026-12-24"},
+                "merge": {**passed_ev, "commit": head_sha},
+            },
+        }), encoding="utf-8")
+        for gate_phase in ("verified", "merged"):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(check_gate_script), "--evidence", str(ev_path), "--phase", gate_phase],
+                cwd=target_b, env=env_b, capture_output=True, text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn(f"PASS {gate_phase}", proc.stdout)
 
         hooks_dir = str(REPO / "core" / "hooks")
         if hooks_dir not in sys.path:
@@ -618,6 +670,19 @@ class RecordsPullTestCase(SyncTestCase):
             self.assertEqual(seen_args, [custom_db.db])
         finally:
             srv_custom.server_close()
+
+        # 3. Non-`Data` stub `db` with `db_path=None`: never invokes `pull_if_stale_async`.
+        class _StubDB:
+            def q(self, **_kwargs):
+                return []
+
+        srv_stub = workbench_server.create_server(state_root=sr_b, port=0, db=_StubDB())
+        try:
+            with mock.patch.object(mod, "pull_if_stale_async", side_effect=AssertionError("should not pull")):
+                snap = srv_stub.build_dashboard()
+            self.assertIn("generated_at", snap)
+        finally:
+            srv_stub.server_close()
 
         local_notes = self.data_cli(_target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "note")["data"]
         self.assertNotIn(note["id"], {r["id"] for r in local_notes})
