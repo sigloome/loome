@@ -2403,7 +2403,7 @@ def run(a):
             bucket=a.bucket, view=a.view, sources_filter=a.source,
             open_hitl=open_intake_hitl(sr) if a.view == "decide" else None, reason_code=a.reason_code,
             repro_cannot=repro_cannot(conf, sr) if need_auto_check else None,
-            escalated_ids=landscape._escalated_work_item_ids(sr) if need_auto_check else None,
+            escalated_ids=landscape.escalated_work_item_ids(sr) if need_auto_check else None,
             pre_release=a.pre_release,
             parent=getattr(a, "parent", None),
             visibility=getattr(a, "visibility", None),
@@ -2430,7 +2430,7 @@ def run(a):
         return q.show(
             a.id,
             repro_cannot=repro_cannot(conf, sr),
-            escalated_ids=landscape._escalated_work_item_ids(sr),
+            escalated_ids=landscape.escalated_work_item_ids(sr),
         ), warnings
     if a.icmd == "decide":
         res = q.decide(a)
@@ -2821,7 +2821,7 @@ def autopilot_hooks(a) -> dict:
                         **({"priority": eff_priority} if eff_priority else {}),
                         **({"due": item["due"]} if item.get("due") else {}),
                         **({"received_at": item["received_at"]} if item.get("received_at") else {}),
-                        **({"rule_match": dict(match)} if isinstance(match, dict) and match else {}),
+                        **({"rule_match": dict(match)} if rule and isinstance(match, dict) and match else {}),
                         **({"ref": item["ref"]} if item.get("ref") else {}),
                         **({"links": list(item["links"])} if item.get("links") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),

@@ -4728,11 +4728,17 @@ def _new_prep(c: _Ctx, *, tried: set[str] | None = None) -> None:
             return False
         rm = it.get("rule_match")
         return (it.get("status") == "ready" and it.get("auto_start") is True) or (
-            isinstance(rm, dict) and (rm.get("auto_start") is True or bool(rm.get("by")))
+            it.get("status") == "intake"
+            and isinstance(rm, dict)
+            and (rm.get("auto_start") is True or bool(rm.get("by")))
         )
 
     def _awaiting_sort_key(it: dict) -> tuple[str, float, float, str]:
-        rm = it.get("rule_match") if isinstance(it.get("rule_match"), dict) else {}
+        rm = (
+            it.get("rule_match")
+            if it.get("status") == "intake" and isinstance(it.get("rule_match"), dict)
+            else {}
+        )
         prio = rm.get("priority") or it.get("priority") or "P9"
         due = _parse_iso_epoch(it.get("due"), float("inf"))
         epoch = _parse_iso_epoch(it.get("received_at"), float("inf"))
@@ -4791,8 +4797,8 @@ def _run_fair_pass(
     skip_prep_quota: list[bool],
     ready_unreadable: list[bool],
 ) -> None:
-    """Schedule ready `implement` items and `rule_match.auto_start` `repro` bugs fairly by unified
-    priority + due + received_at (D-be0a6300). 0-repo unprepped candidates launch their lightweight
+    """Schedule ready `implement` items and auto-start / owner `--queue-repro` `repro` bugs fairly by
+    unified priority + due + received_at (D-be0a6300). 0-repo unprepped candidates launch their lightweight
     `prep` run directly in their priority turn (respecting `prep_max_concurrent`)."""
     ready = c.intake_ready if not ready_unreadable[0] else None
     repro_pending = c.intake_repro_pending if repro_attempts is not None else None

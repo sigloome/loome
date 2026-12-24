@@ -1805,6 +1805,18 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(ready_rows[0].get("priority"), "P1")
         self.assertTrue(ready_rows[0].get("received_at"))
 
+        # A bug that matched a rule and was then moved to `needs_info` retains `rule_match` in storage,
+        # but `repro_pending()` must NOT emit `rule_match` when `rule` is False (e.g. entered via `asked`).
+        ni_bug = self.add("m11", "needs_info rule bug", "chat", "--requester", "alice", "--type", "bug", "--repo", "svc")
+        self.ok("work-item", "decide", ni_bug["alias"], "--decision", "needs_info", "--waiting-on", "alice",
+                "--reason", "need logs", "--by", "alice")
+        prep_ni = self.tmp / "prep-ni.json"
+        prep_ni.write_text(json.dumps({"type": "bug", "summary": "s", "digest": {"decision": "defer", "reason": "r"}}))
+        self.ok("work-item", "prep-record", ni_bug["alias"], "--data", f"@{prep_ni}", "--by", "agent")
+        ni_pending = [i for i in hooks["intake_repro_pending"]() if i["id"] == ni_bug["id"]]
+        self.assertEqual(len(ni_pending), 1)
+        self.assertNotIn("rule_match", ni_pending[0])
+
     def test_ap_tick_ac34_a_bug_whose_question_would_go_out_is_pending_without_a_rule(self):
         """[AP-TICK.AC34] D-52037868: no rule match and no requester, but processed: reproduced before it is asked."""
         bug = self.add("m20", "stats time out", "manual", "--type", "bug", "--repo", "svc")
@@ -3452,6 +3464,94 @@ class MultiAndZeroRepoTests(Base):
         rows_qr = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(set(rows_qr), {"b-owner-qr"})
         self.assertEqual(rows_qr["b-owner-qr"]["task_type"], "repro")
+
+        # (5) A `needs_info` item with a leftover `rule_match` must NOT be treated as a blocking auto-start
+        #     prep item or sorted by its stale `rule_match.priority` in `_new_prep`.
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        (self.sr / "autopilot" / "prep-attempts.json").unlink(missing_ok=True)
+        prep_mixed = [
+            {"id": "ni-stale-rm", "alias": "WI-NIS", "title": "needs_info with leftover rule_match", "type": "bug",
+             "summary": "s", "repos": [], "status": "needs_info", "priority": "P3",
+             "rule_match": {"rule": "trusted", "priority": "P0", "auto_start": True},
+             "prep_kind": "bug", "basis": "bnis", "received_at": "2026-12-24T06:00:00Z"},
+            {"id": "intake-auto", "alias": "WI-IA", "title": "real intake auto bug", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "trusted", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bia", "received_at": "2026-12-24T08:00:00Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: [],
+            intake_prep_pending=lambda: prep_mixed,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows_ni = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows_ni), {"intake-auto"})
+
+        # (6) Inline prep `no_quota` in `_run_fair_pass` sets `skip_prep_quota` so later 0-repo items do not churn.
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        (self.sr / "autopilot" / "prep-attempts.json").unlink(missing_ok=True)
+        import quota_runs
+        self.config(enabled=True, slots={"background": 2}, prep_max_concurrent=2)
+        t0 = dt.datetime(2026, 12, 24, 12, 0, tzinfo=dt.timezone.utc)
+        sched_nq = {
+            "balancing": {"enabled": True},
+            "stale_after_min": 60,
+            "pools": {
+                "impl_pool": {"host": "claude-code", "enabled": True, "primary": True, "reserve_weekly": 0.05},
+                "res_pool": {"host": "antigravity", "enabled": True, "reserve_weekly": 0.05},
+            },
+            "task_types": {"implement": ["impl_pool"], "repro": ["impl_pool"], "research": ["res_pool"]},
+            "kind_task_type": {"feature": "implement"},
+        }
+        sd = quota_runs.sched_dir(self.sr)
+        sd.mkdir(parents=True, exist_ok=True)
+        reset_at = quota_runs.iso(t0 + dt.timedelta(hours=2))
+        quota_runs.snapshot_path(self.sr).write_text(json.dumps({
+            "schema": 1,
+            "refreshed_at": quota_runs.iso(t0),
+            "buckets": [
+                {"pool": "impl_pool", "window": "5h", "remaining_fraction": 0.8,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+                {"pool": "res_pool", "window": "5h", "remaining_fraction": 0.0,
+                 "reset_at": reset_at, "read_at": quota_runs.iso(t0)},
+            ],
+            "errors": {},
+        }), encoding="utf-8")
+        two_zero_repo_bugs = [
+            {"id": "b-z1", "alias": "WI-BZ1", "title": "0-repo bug 1", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bz1",
+             "priority": "P1", "received_at": "2026-12-24T07:00:00Z",
+             "rule_match": {"rule": "r", "priority": "P1", "auto_start": True}},
+            {"id": "b-z2", "alias": "WI-BZ2", "title": "0-repo bug 2", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bz2",
+             "priority": "P1", "received_at": "2026-12-24T07:05:00Z",
+             "rule_match": {"rule": "r", "priority": "P1", "auto_start": True}},
+        ]
+        two_zero_preps = [
+            {"id": b["id"], "alias": b["alias"], "title": b["title"], "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P1",
+             "rule_match": b["rule_match"], "prep_kind": "bug", "basis": b["basis"],
+             "received_at": b["received_at"]}
+            for b in two_zero_repo_bugs
+        ]
+        out_nq = self.tick(
+            now=t0,
+            sched_cfg=sched_nq,
+            intake_ready=lambda: p2_ready,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_repro_pending=lambda: two_zero_repo_bugs,
+            intake_prep_pending=lambda: two_zero_preps,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        # Only b-z1 probed research no_eligible_pool; b-z2 skipped inline prep without churning; p2_ready still ran!
+        nq_skips = [s["item"] for s in out_nq["skipped"] if s.get("reason") == "no_eligible_pool"]
+        self.assertEqual(nq_skips, ["b-z1"])
+        rows_nq = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows_nq), {"r-p2-1"})
 
 
 class CowCloneAndQuotaPrecheckTests(Base):

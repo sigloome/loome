@@ -184,7 +184,7 @@ def _work_item_brief(item: dict) -> dict:
     return row
 
 
-def _escalated_work_item_ids(sr: Path | None) -> set[str]:
+def escalated_work_item_ids(sr: Path | None) -> set[str]:
     if sr is None:
         return set()
     try:
@@ -195,6 +195,9 @@ def _escalated_work_item_ids(sr: Path | None) -> set[str]:
         }
     except Exception:  # noqa: BLE001 - unreadable failure triage never hides status
         return set()
+
+
+_escalated_work_item_ids = escalated_work_item_ids
 
 
 def _work_items(
@@ -243,7 +246,7 @@ def _work_items(
     queue_counts = {"actionable_intake": 0, "auto_processing": 0, "waiting_conditions": 0, "deferred": 0}
     reasons_by_id: dict[str, list[str]] = {}
     auto_handled_by_id: dict[str, bool] = {}
-    escalated_ids = _escalated_work_item_ids(sr)
+    escalated_ids = escalated_work_item_ids(sr)
     for i in live:
         if (i.get("bucket") or work_items.DEFAULT_BUCKET) != work_items.DEFAULT_BUCKET:
             continue
