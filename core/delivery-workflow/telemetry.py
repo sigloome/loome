@@ -308,8 +308,8 @@ def _load_sysmon_context(state_root: Path) -> tuple[list[dict[str, Any]], dict[s
     """Read active runs and last-tick admission state without importing autopilot."""
     active_runs: list[dict[str, Any]] = []
     adm: dict[str, Any] = {}
-    last_tick = Path(state_root) / "workflow" / "last-tick.json"
-    if not last_tick.is_symlink() and last_tick.is_file():
+    last_tick = Path(state_root) / "autopilot" / "last_tick.json"
+    if not last_tick.parent.is_symlink() and not last_tick.is_symlink() and last_tick.is_file():
         try:
             data = json.loads(last_tick.read_text(encoding="utf-8"))
             if isinstance(data, dict) and isinstance(data.get("admission"), dict):
@@ -317,7 +317,7 @@ def _load_sysmon_context(state_root: Path) -> tuple[list[dict[str, Any]], dict[s
         except (OSError, ValueError):
             pass
     runs_db = Path(state_root) / "workflow" / "runs.db"
-    if not runs_db.is_symlink() and runs_db.is_file():
+    if not runs_db.parent.is_symlink() and not runs_db.is_symlink() and runs_db.is_file():
         conn = None
         try:
             conn = _open_db_readonly(runs_db)

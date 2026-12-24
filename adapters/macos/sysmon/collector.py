@@ -9,13 +9,18 @@ and emits cooldown-gated diagnostic signals for sustained anomalies.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import datetime as dt
+import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
+import math
 import os
 import re
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -122,10 +127,14 @@ def _load_admission_reader() -> Any:
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
+    prev_bc = sys.dont_write_bytecode
     try:
+        sys.dont_write_bytecode = True
         spec.loader.exec_module(mod)
     except Exception:  # noqa: BLE001 - degrade gracefully if admission reader fails
         return None
+    finally:
+        sys.dont_write_bytecode = prev_bc
     _CACHED_READER = mod
     return mod
 
@@ -193,6 +202,8 @@ def parse_ps_processes(text: str) -> list[dict[str, Any]]:
             cpu_pct = float(parts[3])
             rss_bytes = int(parts[4]) * 1024
         except ValueError:
+            continue
+        if not math.isfinite(cpu_pct):
             continue
         comm = parts[5].strip()
         name = Path(comm).name if comm else ""
@@ -307,8 +318,10 @@ def attribute_processes(
             b["rss_bytes"] += rss
             b["cpu_pct"] = round(b["cpu_pct"] + cpu, 2)
             b["process_count"] += 1
-            # Agent binary reparented to init/launchd and not owned by any active RunStore run.
-            if ppid == 1:
+            # CLI/worker agent binary reparented to init/launchd and not owned by any active RunStore run.
+            # Interactive macOS GUI app bundles (.app/Contents/) normally run directly under launchd (ppid=1).
+            comm = str(row.get("comm") or "")
+            if ppid == 1 and ".app/Contents/" not in comm:
                 orphans.append({
                     "pid": pid,
                     "name": name,
@@ -388,8 +401,61 @@ def signal_state_path(state_root: Path | str) -> Path:
     return Path(state_root) / "telemetry" / SIGNAL_STATE_NAME
 
 
-def _atomic_write_private(path: Path, text: str) -> None:
+def _is_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _has_symlink_rel(path: Path, root: Path | None = None) -> bool:
+    """Return True if `path` or any parent strictly beneath `root` (or `path.parent` if no root) is a symlink."""
     if path.is_symlink():
+        return True
+    if root is None:
+        return path.parent.is_symlink()
+    cur = path.parent
+    while cur != root and cur.parent != cur:
+        if cur.is_symlink():
+            return True
+        cur = cur.parent
+    return False
+
+
+@contextmanager
+def _sysmon_lock(state_root: Path):
+    """Serialize read-modify-write across concurrent autopilot/metrics/workbench callers."""
+    sr = Path(state_root)
+    tel_dir = sr / "telemetry"
+    lock_path = tel_dir / ".sysmon.lock"
+    if _has_symlink_rel(lock_path, sr):
+        raise ValueError(f"refusing symlink path: {lock_path}")
+    existed = tel_dir.exists()
+    tel_dir.mkdir(parents=True, exist_ok=True)
+    if not existed:
+        try:
+            os.chmod(tel_dir, 0o700)
+        except OSError:
+            pass
+    flags = os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_private(path: Path, text: str, *, root: Path | None = None) -> None:
+    if _has_symlink_rel(path, root):
         raise ValueError(f"refusing symlink path: {path}")
     existed = path.parent.exists()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -420,8 +486,9 @@ def load_history(
     now_s: float | None = None,
 ) -> list[dict[str, Any]]:
     """Read rolling sysmon samples safely (refuses symlinks, skips malformed lines)."""
-    path = samples_path(state_root)
-    if path.is_symlink() or not path.is_file():
+    sr = Path(state_root)
+    path = samples_path(sr)
+    if _has_symlink_rel(path, sr) or not path.is_file():
         return []
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
@@ -449,9 +516,9 @@ def load_history(
     return out
 
 
-def _save_history(path: Path, samples: list[dict[str, Any]]) -> None:
+def _save_history(path: Path, samples: list[dict[str, Any]], *, root: Path | None = None) -> None:
     payload = "".join(json.dumps(s, ensure_ascii=False, separators=(",", ":")) + "\n" for s in samples)
-    _atomic_write_private(path, payload)
+    _atomic_write_private(path, payload, root=root)
 
 
 # --- disk rate & anomaly evaluation -----------------------------------------------
@@ -471,7 +538,7 @@ def compute_io_rates(
     if boot_session and prev_boot and boot_session != prev_boot:
         return None, None
     prev_ts = prev.get("ts")
-    if isinstance(prev_ts, bool) or not isinstance(prev_ts, (int, float)):
+    if not _is_num(prev_ts) or not _is_num(ts):
         return None, None
     dt_s = float(ts) - float(prev_ts)
     if dt_s <= 0:
@@ -481,9 +548,9 @@ def compute_io_rates(
     pw = prev_host.get("disk_write_bytes")
     read_bps: float | None = None
     write_bps: float | None = None
-    if isinstance(disk_read_bytes, int) and isinstance(pr, int) and disk_read_bytes >= pr:
+    if _is_int(disk_read_bytes) and _is_int(pr) and disk_read_bytes >= pr:
         read_bps = round((disk_read_bytes - pr) / dt_s, 1)
-    if isinstance(disk_write_bytes, int) and isinstance(pw, int) and disk_write_bytes >= pw:
+    if _is_int(disk_write_bytes) and _is_int(pw) and disk_write_bytes >= pw:
         write_bps = round((disk_write_bytes - pw) / dt_s, 1)
     return read_bps, write_bps
 
@@ -543,10 +610,10 @@ def evaluate_anomalies(
         ram = h.get("ram_total_bytes")
         used = h.get("ram_used_bytes")
         comp = h.get("compressed_bytes")
-        if isinstance(ram, (int, float)) and ram > 0:
-            if isinstance(used, (int, float)) and (used / ram) * 100.0 >= mem_pct_limit:
+        if _is_num(ram) and ram > 0:
+            if _is_num(used) and (used / ram) * 100.0 >= mem_pct_limit:
                 return True
-            if isinstance(comp, (int, float)) and (comp / ram) * 100.0 >= comp_pct_limit:
+            if _is_num(comp) and (comp / ram) * 100.0 >= comp_pct_limit:
                 return True
         return False
 
@@ -569,7 +636,7 @@ def evaluate_anomalies(
 
     def _is_write_amp(s: dict[str, Any]) -> bool:
         bps = (s.get("host") or {}).get("disk_write_bps")
-        return isinstance(bps, (int, float)) and float(bps) >= write_bps_limit
+        return _is_num(bps) and float(bps) >= write_bps_limit
 
     write_streak = _trailing_streak(history, _is_write_amp)
     if write_streak >= need:
@@ -625,8 +692,8 @@ def evaluate_anomalies(
 
 # --- signal emission (cooldown-gated, bucket=telemetry) ---------------------------
 
-def _load_signal_state(path: Path) -> dict[str, float]:
-    if path.is_symlink() or not path.is_file():
+def _load_signal_state(path: Path, *, root: Path | None = None) -> dict[str, float]:
+    if _has_symlink_rel(path, root) or not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -657,51 +724,60 @@ def emit_anomaly_signals(
     """
     if not anomalies:
         return []
+    sr = Path(state_root)
+    state_file = signal_state_path(sr)
+    if _has_symlink_rel(state_file, sr):
+        return []
     eff = load_config(cfg)
     cooldown_s = float((eff.get("thresholds") or {}).get("signal_cooldown_s", 1800))
     now_val = float(time.time() if now_s is None else now_s)
-    state_file = signal_state_path(state_root)
-    last_sent = _load_signal_state(state_file)
     emitted: list[dict[str, Any]] = []
     changed = False
 
-    for anomaly in anomalies:
-        fp = str(anomaly.get("fingerprint") or "")
-        if not fp:
-            continue
-        prev = last_sent.get(fp)
-        if prev is not None and (now_val - prev) < cooldown_s:
-            continue
-        signal_payload = {
-            "kind": "sysmon_anomaly",
-            "source": "telemetry",
-            "bucket": "telemetry",
-            "priority": "P3",
-            "code": str(anomaly.get("code") or "sysmon"),
-            "severity": str(anomaly.get("severity") or "warning"),
-            "fingerprint": fp,
-            "summary": str(anomaly.get("summary") or ""),
-            "top_actor": str(anomaly.get("top_actor") or "unknown"),
-            "consecutive": int(anomaly.get("consecutive") or 1),
-            "metrics": dict(anomaly.get("metrics") or {}),
-            "ts": _utc_iso(now_val),
-        }
-        if record_fn is not None:
-            record_fn(signal_payload)
-        if intake_fn is not None:
-            intake_fn(signal_payload)
-        last_sent[fp] = now_val
-        emitted.append(signal_payload)
-        changed = True
+    try:
+        with _sysmon_lock(sr):
+            if _has_symlink_rel(state_file, sr):
+                return []
+            last_sent = _load_signal_state(state_file, root=sr)
+            for anomaly in anomalies:
+                fp = str(anomaly.get("fingerprint") or "")
+                if not fp:
+                    continue
+                prev = last_sent.get(fp)
+                if prev is not None and 0 <= (now_val - prev) < cooldown_s:
+                    continue
+                signal_payload = {
+                    "kind": "sysmon_anomaly",
+                    "source": "telemetry",
+                    "bucket": "telemetry",
+                    "priority": "P3",
+                    "code": str(anomaly.get("code") or "sysmon"),
+                    "severity": str(anomaly.get("severity") or "warning"),
+                    "fingerprint": fp,
+                    "summary": str(anomaly.get("summary") or ""),
+                    "top_actor": str(anomaly.get("top_actor") or "unknown"),
+                    "consecutive": int(anomaly.get("consecutive") or 1),
+                    "metrics": dict(anomaly.get("metrics") or {}),
+                    "ts": _utc_iso(now_val),
+                }
+                if record_fn is not None:
+                    record_fn(signal_payload)
+                if intake_fn is not None:
+                    intake_fn(signal_payload)
+                last_sent[fp] = now_val
+                emitted.append(signal_payload)
+                changed = True
 
-    if changed and not state_file.is_symlink():
-        # Prune stale cooldown entries older than 7 days to keep file bounded.
-        keep_cutoff = now_val - 7 * 86400
-        pruned = {k: v for k, v in last_sent.items() if v >= keep_cutoff}
-        try:
-            _atomic_write_private(state_file, json.dumps(pruned, sort_keys=True, indent=2) + "\n")
-        except (OSError, ValueError):
-            pass
+            if changed and not _has_symlink_rel(state_file, sr):
+                # Prune stale cooldown entries older than 7 days to keep file bounded.
+                keep_cutoff = now_val - 7 * 86400
+                pruned = {k: v for k, v in last_sent.items() if v >= keep_cutoff}
+                try:
+                    _atomic_write_private(state_file, json.dumps(pruned, sort_keys=True, indent=2) + "\n", root=sr)
+                except (OSError, ValueError):
+                    pass
+    except (OSError, ValueError):
+        return []
     return emitted
 
 
@@ -725,15 +801,15 @@ def _build_summary(history: list[dict[str, Any]]) -> dict[str, Any]:
         ram = h.get("ram_total_bytes")
         used = h.get("ram_used_bytes")
         comp = h.get("compressed_bytes")
-        if isinstance(ram, (int, float)) and ram > 0:
-            if isinstance(used, (int, float)):
+        if _is_num(ram) and ram > 0:
+            if _is_num(used):
                 pct = round((used / ram) * 100.0, 1)
                 peak_ram = pct if peak_ram is None else max(peak_ram, pct)
-            if isinstance(comp, (int, float)):
+            if _is_num(comp):
                 cpct = round((comp / ram) * 100.0, 1)
                 peak_comp = cpct if peak_comp is None else max(peak_comp, cpct)
         wbps = h.get("disk_write_bps")
-        if isinstance(wbps, (int, float)):
+        if _is_num(wbps):
             peak_write = float(wbps) if peak_write is None else max(peak_write, float(wbps))
         if (s.get("admission") or {}).get("admit") is False:
             blocked += 1
@@ -772,7 +848,11 @@ def collect_sample(
     if adm_mod is not None:
         try:
             read_fn = adm_mod.read if hasattr(adm_mod, "read") else adm_mod
-            got = read_fn(state_root=sr)
+            try:
+                params = inspect.signature(read_fn).parameters
+            except (TypeError, ValueError):
+                params = {}
+            got = read_fn(state_root=sr) if "state_root" in params else read_fn()
             if isinstance(got, dict):
                 base = got
         except Exception:  # noqa: BLE001 - missing signal simply yields None
@@ -794,16 +874,6 @@ def collect_sample(
 
     retention_s = float(eff.get("retention_hours", 48)) * 3600.0
     max_samples = max(1, int(eff.get("max_samples", 288)))
-    history = load_history(sr, max_age_s=retention_s, now_s=ts)
-    prev = history[-1] if history else None
-
-    read_bps, write_bps = compute_io_rates(
-        prev,
-        ts=ts,
-        disk_read_bytes=read_bytes,
-        disk_write_bytes=write_bytes,
-        boot_session=boot_session,
-    )
 
     ram_total = base.get("ram")
     ram_used = top_info.get("ram_used_bytes")
@@ -811,7 +881,7 @@ def collect_sample(
     compressed = base.get("compressed") if base.get("compressed") is not None else top_info.get("compressed_bytes")
     ram_used_pct = (
         round((ram_used / ram_total) * 100.0, 1)
-        if isinstance(ram_total, (int, float)) and ram_total > 0 and isinstance(ram_used, (int, float))
+        if _is_num(ram_total) and ram_total > 0 and _is_num(ram_used)
         else None
     )
 
@@ -832,47 +902,64 @@ def collect_sample(
             "reasons": list(admission.get("reasons") or []),
         }
 
-    sample: dict[str, Any] = {
-        "ts": round(ts, 3),
-        "collected_at": _utc_iso(ts),
-        "host": {
-            "load_1m": base.get("load_1m") if base.get("load_1m") is not None else top_info.get("load_1m"),
-            "load_5m": top_info.get("load_5m"),
-            "load_15m": top_info.get("load_15m"),
-            "cpu_count": base.get("cpu_count"),
-            "cpu_user_pct": top_info.get("cpu_user_pct"),
-            "cpu_sys_pct": top_info.get("cpu_sys_pct"),
-            "cpu_idle_pct": top_info.get("cpu_idle_pct"),
-            "ram_total_bytes": ram_total,
-            "ram_used_bytes": ram_used,
-            "ram_unused_bytes": ram_free,
-            "ram_used_pct": ram_used_pct,
-            "compressed_bytes": compressed,
-            "pressure": base.get("pressure"),
-            "swap_used_bytes": base.get("swap_used"),
-            "disk_free_bytes": base.get("disk_free"),
-            "disk_total_bytes": base.get("disk_total"),
-            "disk_read_bytes": read_bytes,
-            "disk_write_bytes": write_bytes,
-            "disk_read_bps": read_bps,
-            "disk_write_bps": write_bps,
-            "uptime_s": base.get("uptime_s"),
-            "boot_session": boot_session,
-        },
-        "admission": adm_info,
-        "active_run_count": len(runs_list),
-        "attribution": attribution,
-    }
+    def _build_sample(read_bps: float | None, write_bps: float | None) -> dict[str, Any]:
+        return {
+            "ts": round(ts, 3),
+            "collected_at": _utc_iso(ts),
+            "host": {
+                "load_1m": base.get("load_1m") if base.get("load_1m") is not None else top_info.get("load_1m"),
+                "load_5m": top_info.get("load_5m"),
+                "load_15m": top_info.get("load_15m"),
+                "cpu_count": base.get("cpu_count"),
+                "cpu_user_pct": top_info.get("cpu_user_pct"),
+                "cpu_sys_pct": top_info.get("cpu_sys_pct"),
+                "cpu_idle_pct": top_info.get("cpu_idle_pct"),
+                "ram_total_bytes": ram_total,
+                "ram_used_bytes": ram_used,
+                "ram_unused_bytes": ram_free,
+                "ram_used_pct": ram_used_pct,
+                "compressed_bytes": compressed,
+                "pressure": base.get("pressure"),
+                "swap_used_bytes": base.get("swap_used"),
+                "disk_free_bytes": base.get("disk_free"),
+                "disk_total_bytes": base.get("disk_total"),
+                "disk_read_bytes": read_bytes,
+                "disk_write_bytes": write_bytes,
+                "disk_read_bps": read_bps,
+                "disk_write_bps": write_bps,
+                "uptime_s": base.get("uptime_s"),
+                "boot_session": boot_session,
+            },
+            "admission": adm_info,
+            "active_run_count": len(runs_list),
+            "attribution": attribution,
+        }
 
-    history.append(sample)
-    if len(history) > max_samples:
-        history = history[-max_samples:]
     path = samples_path(sr)
-    if not path.is_symlink():
+    history: list[dict[str, Any]] = []
+    sample = _build_sample(None, None)
+    if not _has_symlink_rel(path, sr):
         try:
-            _save_history(path, history)
+            with _sysmon_lock(sr):
+                if not _has_symlink_rel(path, sr):
+                    history = load_history(sr, max_age_s=retention_s, now_s=ts)
+                    prev = history[-1] if history else None
+                    read_bps, write_bps = compute_io_rates(
+                        prev,
+                        ts=ts,
+                        disk_read_bytes=read_bytes,
+                        disk_write_bytes=write_bytes,
+                        boot_session=boot_session,
+                    )
+                    sample = _build_sample(read_bps, write_bps)
+                    history.append(sample)
+                    if len(history) > max_samples:
+                        history = history[-max_samples:]
+                    _save_history(path, history, root=sr)
         except (OSError, ValueError):
-            pass
+            history = [sample]
+    else:
+        history = [sample]
 
     anomalies = evaluate_anomalies(history, eff)
     emitted: list[dict[str, Any]] = []
@@ -921,7 +1008,8 @@ def snapshot(
     min_interval = float(eff.get("min_interval_s", 30))
     history = load_history(sr, max_age_s=retention_s, now_s=ts)
 
-    if refresh and (not history or (ts - float(history[-1].get("ts") or 0.0)) >= min_interval):
+    last_ts = float(history[-1].get("ts") or 0.0) if history else 0.0
+    if refresh and (not history or ts < last_ts or (ts - last_ts) >= min_interval):
         return collect_sample(
             sr,
             active_runs=active_runs,

@@ -350,6 +350,139 @@ class TestSysmonPlugin(unittest.TestCase):
         autopilot._sysmon_phase(self.sr, StubStore(), {}, now + dt.timedelta(seconds=31), {}, sysmon_plugin=stub)
         self.assertEqual(len(calls), 2)
 
+    def test_telemetry_load_sysmon_context_path_and_symlink_guard(self) -> None:
+        # Must read autopilot/last_tick.json, not legacy workflow/last-tick.json.
+        wf_dir = self.sr / "workflow"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        (wf_dir / "last-tick.json").write_text(
+            json.dumps({"admission": {"admit": False, "reasons": ["wrong-path"]}}),
+            encoding="utf-8",
+        )
+        ap_dir = self.sr / "autopilot"
+        ap_dir.mkdir(parents=True, exist_ok=True)
+        (ap_dir / "last_tick.json").write_text(
+            json.dumps({"admission": {"enabled": True, "admit": True, "reasons": ["ok"]}}),
+            encoding="utf-8",
+        )
+        _, adm = telemetry._load_sysmon_context(self.sr)
+        self.assertEqual(adm, {"enabled": True, "admit": True, "reasons": ["ok"]})
+
+        # Symlinked parent dir must be refused.
+        outside = self.root / "outside_ap"
+        outside.mkdir()
+        (outside / "last_tick.json").write_text(
+            json.dumps({"admission": {"admit": False, "reasons": ["evil"]}}),
+            encoding="utf-8",
+        )
+        sr2 = self.root / "state2"
+        sr2.mkdir()
+        (sr2 / "autopilot").symlink_to(outside)
+        _, adm2 = telemetry._load_sysmon_context(sr2)
+        self.assertEqual(adm2, {})
+
+    def test_telemetry_discover_sysmon_env_override_and_disable(self) -> None:
+        collector_path = REPO / "adapters" / "macos" / "sysmon" / "collector.py"
+        for disabled in ("0", "false", "off", "none"):
+            self.assertIsNone(telemetry.discover_sysmon(env={"LOOME_SYSMON_PLUGIN": disabled}))
+        self.assertIsNone(telemetry.discover_sysmon(env={"LOOME_SYSMON_PLUGIN": str(self.root / "missing.py")}))
+        mod = telemetry.discover_sysmon(env={"LOOME_SYSMON_PLUGIN": str(collector_path)})
+        self.assertIsNotNone(mod)
+        assert mod is not None
+        self.assertTrue(callable(getattr(mod, "snapshot", None)))
+
+    def test_parent_dir_symlink_refused_across_collector(self) -> None:
+        outside = self.root / "outside_tel"
+        outside.mkdir()
+        (outside / "sysmon-samples.jsonl").write_text('{"ts": 100, "host": {}}\n', encoding="utf-8")
+        (self.sr / "telemetry").symlink_to(outside)
+
+        self.assertEqual(self.sysmon.load_history(self.sr), [])
+
+        def runner(*argv):
+            return SAMPLE_TOP if "top" in argv[0] else (SAMPLE_PS if "ps" in argv[0] else None)
+
+        self.sysmon.collect_sample(self.sr, now_s=200.0, reader=FakeReader(), runner=runner)
+        # Outside file untouched, no lockfile or signal state written outside state_root.
+        self.assertEqual((outside / "sysmon-samples.jsonl").read_text(encoding="utf-8"), '{"ts": 100, "host": {}}\n')
+        self.assertFalse((outside / ".sysmon.lock").exists())
+
+        recorded = []
+        emitted = self.sysmon.emit_anomaly_signals(
+            self.sr,
+            [{"code": "high_memory", "fingerprint": "fp-1", "summary": "x"}],
+            now_s=200.0,
+            record_fn=recorded.append,
+        )
+        self.assertEqual(emitted, [])
+        self.assertEqual(recorded, [])
+        self.assertFalse((outside / "sysmon-signal-state.json").exists())
+
+    def test_backward_clock_skew_in_emit_and_snapshot(self) -> None:
+        cfg = {"thresholds": {"signal_cooldown_s": 1800, "min_interval_s": 30}}
+        anomaly = [{"code": "high_memory", "fingerprint": "fp-skew", "summary": "mem"}]
+        recorded = []
+        e1 = self.sysmon.emit_anomaly_signals(self.sr, anomaly, cfg=cfg, now_s=5000.0, record_fn=recorded.append)
+        self.assertEqual(len(e1), 1)
+        # Forward within cooldown: suppressed.
+        e2 = self.sysmon.emit_anomaly_signals(self.sr, anomaly, cfg=cfg, now_s=5100.0, record_fn=recorded.append)
+        self.assertEqual(e2, [])
+        # Backward clock jump (now_s < prev): must NOT stay suppressed indefinitely.
+        e3 = self.sysmon.emit_anomaly_signals(self.sr, anomaly, cfg=cfg, now_s=4000.0, record_fn=recorded.append)
+        self.assertEqual(len(e3), 1)
+
+        calls = {"top": 0}
+
+        def runner(*argv):
+            if "top" in argv[0]:
+                calls["top"] += 1
+                return SAMPLE_TOP
+            return SAMPLE_PS if "ps" in argv[0] else None
+
+        # Initial sample at ts=5000, then backward jump to ts=4990 must trigger refresh.
+        self.sysmon.snapshot(self.sr, cfg=cfg, now_s=5000.0, refresh=True, reader=FakeReader(), runner=runner)
+        self.assertEqual(calls["top"], 1)
+        self.sysmon.snapshot(self.sr, cfg=cfg, now_s=5010.0, refresh=True, reader=FakeReader(), runner=runner)
+        self.assertEqual(calls["top"], 1)
+        self.sysmon.snapshot(self.sr, cfg=cfg, now_s=4990.0, refresh=True, reader=FakeReader(), runner=runner)
+        self.assertEqual(calls["top"], 2)
+
+    def test_zero_arg_admission_reader_supported(self) -> None:
+        class ZeroArgReader:
+            def read(self):
+                return {"ram": 32 * 1024**3, "pressure": "warning", "load_1m": 3.5, "cpu_count": 8}
+
+        def runner(*argv):
+            return SAMPLE_TOP if "top" in argv[0] else (SAMPLE_PS if "ps" in argv[0] else None)
+
+        snap = self.sysmon.collect_sample(self.sr, now_s=1000.0, reader=ZeroArgReader(), runner=runner)
+        self.assertEqual(snap["host"]["ram_total_bytes"], 32 * 1024**3)
+        self.assertEqual(snap["host"]["pressure"], "warning")
+        self.assertAlmostEqual(snap["host"]["load_1m"], 3.5)
+
+    def test_gui_app_ppid_1_not_flagged_as_orphan(self) -> None:
+        ps_text = """
+  500     1   500   4.0  200000 /Applications/Antigravity.app/Contents/MacOS/Antigravity
+  501     1   501   2.0   80000 /usr/local/bin/claude
+"""
+        rows = self.sysmon.parse_ps_processes(ps_text)
+        attr = self.sysmon.attribute_processes(
+            rows, [], agent_host_names=["antigravity", "claude"], external_interferer_names=[],
+        )
+        self.assertEqual(attr["agent_hosts"]["process_count"], 2)
+        self.assertEqual([o["pid"] for o in attr["orphans"]], [501])
+
+    def test_non_finite_cpu_and_bool_counters_rejected(self) -> None:
+        ps_text = """
+  600     1   600   nan  10000 /usr/bin/bad
+  601     1   601   inf  10000 /usr/bin/bad2
+  602     1   602   1.5  10000 /usr/bin/good
+"""
+        rows = self.sysmon.parse_ps_processes(ps_text)
+        self.assertEqual([r["pid"] for r in rows], [602])
+        prev = {"ts": 100.0, "host": {"disk_read_bytes": 100, "disk_write_bytes": 200}}
+        rb, wb = self.sysmon.compute_io_rates(prev, ts=110.0, disk_read_bytes=True, disk_write_bytes=False)
+        self.assertEqual((rb, wb), (None, None))
+
 
 if __name__ == "__main__":
     unittest.main()
