@@ -4247,9 +4247,15 @@ def run_wait(a):
             idempotency_key=a.idempotency_key,
             wait_id=a.wait_id,
             state_root=sr,
+            llm_judge=external_wait_mod.default_llm_judge(sr),
         )
     if a.wcmd == "poll":
-        return external_wait_mod.poll_adapters(store, channel=a.channel, state_root=sr)
+        return external_wait_mod.poll_adapters(
+            store,
+            channel=a.channel,
+            state_root=sr,
+            llm_judge=external_wait_mod.default_llm_judge(sr),
+        )
     if a.wcmd == "timers":
         return external_wait_mod.check_timers(store, state_root=sr)
     raise ValueError(f"unknown wait subcommand: {a.wcmd!r}")
@@ -4373,6 +4379,16 @@ def run_hitl(a, *, warnings: list[str] | None = None):
             result["rework_requested"] = rw_payload
         if superseded_for_child:
             result["superseded_closed"] = _close_superseded_h4(sr, superseded_for_child, a.by)
+        if origin.get("kind") == "external_wait" and origin.get("wait_id"):
+            store = RunStore(default_db_path(sr))
+            result["external_wait"] = external_wait_mod.handle_hitl_answer(
+                store,
+                origin["wait_id"],
+                a.choice,
+                text=a.text or "",
+                by=a.by,
+                state_root=sr,
+            )
         return result
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}

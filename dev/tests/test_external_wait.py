@@ -420,6 +420,110 @@ class TestWaitAdapters(unittest.TestCase):
         self.assertEqual(out["events"][0]["correlation_token"], "EW-TP123456")
         self.assertEqual(out["events"][1]["event_type"], "status_change")
 
+    def test_dingtalk_push_adapter_stream_and_card_actions(self):
+        mod = _load_module("dt_push", LOOME_ROOT / "adapters" / "dingtalk" / "wait" / "push.py")
+        # Internal card actions must be ignored.
+        self.assertIsNone(mod.parse_stream_event(
+            {"conversation_id": "dm", "staff_id": "u1", "card_action": {"event": "handoff_send"}},
+            event_type="card_action",
+        ))
+        # Regular stream message and custom card action normalize cleanly.
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-push", channel="dingtalk",
+                target_ref="cid-push", correlation_token="EW-PUSH1234", suspend_run=False,
+            )
+            res = mod.push_event(
+                store,
+                {"conversation_id": "cid-push", "staff_id": "u2", "message_id": "m-9", "text": "ok EW-PUSH1234"},
+                event_type="message",
+                state_root=sr,
+            )
+            self.assertEqual(res["resolved_waits"], [w["wait_id"]])
+
+
+class TestReviewMustFixes(unittest.TestCase):
+    def test_workbench_tab_handler_toggles_view_external(self):
+        self.assertIn("getElementById('view-external').hidden = state.tab !== 'external'", workbench_server.INDEX_HTML)
+
+    def test_deadline_hitl_item_is_answerable_and_handles_all_choices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-esc", channel="gitlab",
+                target_ref="org/repo#1", deadline_after_sec=10, state_root=sr, now=t0,
+            )
+            esc = external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=20))
+            hitl_id = esc["escalated"][0]["hitl_id"]
+            self.assertEqual(store.get_external_wait(w["wait_id"])["status"], "escalated")
+
+            # Answeraing via hitl.answer succeeds (no unsupported origin kind error).
+            ans = hitl.answer(sr, hitl_id, "keep waiting", by="owner")
+            self.assertEqual(ans["dispatch"]["kind"], "external_wait")
+            self.assertEqual(ans["dispatch"]["wait_id"], w["wait_id"])
+
+            # Reopening via handle_hitl_answer moves escalated -> pending and clears deadline_at.
+            reopen = external_wait.handle_hitl_answer(store, w["wait_id"], "keep waiting", by="owner", state_root=sr)
+            self.assertTrue(reopen["ok"])
+            fresh = store.get_external_wait(w["wait_id"])
+            self.assertEqual(fresh["status"], "pending")
+            self.assertIsNone(fresh["deadline_at"])
+
+            # continue anyway resolves wait.
+            res_ok = external_wait.handle_hitl_answer(store, w["wait_id"], "continue anyway", by="owner", state_root=sr)
+            self.assertTrue(res_ok["ok"])
+            self.assertEqual(store.get_external_wait(w["wait_id"])["status"], "resolved")
+
+            # cancel cancels an escalated wait.
+            w2 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-esc2", channel="gitlab",
+                target_ref="org/repo#2", deadline_after_sec=10, state_root=sr, now=t0,
+            )
+            external_wait.check_timers(store, state_root=sr, now=t0 + dt.timedelta(seconds=20))
+            res_c = external_wait.handle_hitl_answer(store, w2["wait_id"], "cancel", by="owner", state_root=sr)
+            self.assertTrue(res_c["ok"])
+            self.assertEqual(store.get_external_wait(w2["wait_id"])["status"], "cancelled")
+
+    def test_default_llm_judge_from_config(self):
+        from types import SimpleNamespace
+        self.assertIsNone(external_wait.default_llm_judge(config={}))
+
+        seen = {}
+
+        def fake_runner(cmd, **kwargs):
+            seen["cmd"] = cmd
+            seen["env"] = kwargs.get("env")
+            seen["input"] = kwargs.get("input")
+            return SimpleNamespace(
+                returncode=0,
+                stdout=json.dumps({"verdict": "resolved", "reason": "ok", "confidence": "high"}),
+                stderr="",
+            )
+
+        judge = external_wait.default_llm_judge(
+            config={"external_wait": {"q_llm": {"command": ["qllm-bin", "--no-tools"]}}},
+            runner=fake_runner,
+        )
+        self.assertIsNotNone(judge)
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-ql", channel="dingtalk",
+                target_ref="cid-q", correlation_token="EW-QL99999", suspend_run=False,
+            )
+            res = external_wait.ingest_event(
+                store, channel="dingtalk", source_ref="cid-q", actor="tester",
+                payload="looks good now", idempotency_key="ql-1", state_root=sr, llm_judge=judge,
+            )
+            self.assertEqual(res["resolved_waits"], [w["wait_id"]])
+            self.assertEqual(seen["cmd"], ["qllm-bin", "--no-tools"])
+            self.assertIn("EXTERNAL_DATA", seen["input"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -22,8 +22,11 @@ import datetime as dt
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import secrets
+import shlex
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Callable
@@ -316,6 +319,168 @@ def match_stage_b(
             "confidence": "low",
         }
     return _parse_stage_b_response(raw)
+
+
+Q_LLM_ENV_VAR = "LOOME_EXTERNAL_WAIT_Q_LLM_CMD"
+Q_LLM_DEFAULT_TIMEOUT_S = 20
+
+
+def default_llm_judge(
+    state_root: Path | str | None = None,
+    *,
+    config: dict[str, Any] | None = None,
+    runner: Callable[..., Any] | None = None,
+    timeout_s: int = Q_LLM_DEFAULT_TIMEOUT_S,
+) -> Callable[[str, dict[str, Any]], Any] | None:
+    """Build an isolated, tool-less Stage B Q-LLM judge from config or env.
+
+    Looks up:
+    1. `config["external_wait"]["q_llm"]["command"]` (list or shell string)
+    2. `autopilot_config.load(state_root)` when `state_root` is provided
+    3. `LOOME_EXTERNAL_WAIT_Q_LLM_CMD` environment variable
+
+    Returns `None` when unconfigured (Stage B then fails safe to `verdict="ambiguous"`).
+    The subprocess runs with stdin=prompt, minimal isolated environment, no shell expansion,
+    and strict timeout; stdout is validated strictly as JSON by `_parse_stage_b_response`.
+    """
+    raw_cmd: Any = None
+    if isinstance(config, dict):
+        ew_cfg = config.get("external_wait")
+        if isinstance(ew_cfg, dict) and isinstance(ew_cfg.get("q_llm"), dict):
+            raw_cmd = ew_cfg["q_llm"].get("command")
+            if ew_cfg["q_llm"].get("timeout_s"):
+                try:
+                    timeout_s = max(1, int(ew_cfg["q_llm"]["timeout_s"]))
+                except (TypeError, ValueError):
+                    pass
+
+    if not raw_cmd and state_root is not None:
+        try:
+            from core.workflow import autopilot_config as _ap_cfg  # noqa: E402
+            loaded = _ap_cfg.load(Path(state_root))
+            ew_cfg = loaded.get("external_wait") if isinstance(loaded, dict) else None
+            if isinstance(ew_cfg, dict) and isinstance(ew_cfg.get("q_llm"), dict):
+                raw_cmd = ew_cfg["q_llm"].get("command")
+        except Exception:  # noqa: BLE001
+            pass
+
+    if not raw_cmd:
+        raw_cmd = os.environ.get(Q_LLM_ENV_VAR)
+
+    if isinstance(raw_cmd, str) and raw_cmd.strip():
+        cmd = shlex.split(raw_cmd.strip())
+    elif isinstance(raw_cmd, list) and raw_cmd:
+        cmd = [str(x) for x in raw_cmd if str(x).strip()]
+    else:
+        return None
+    if not cmd:
+        return None
+
+    run_fn = runner or subprocess.run
+
+    def _judge(prompt: str, _ctx: dict[str, Any]) -> str:
+        safe_env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+            if k in os.environ
+        }
+        proc = run_fn(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            env=safe_env,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"Q-LLM exit {proc.returncode}")
+        return proc.stdout or ""
+
+    return _judge
+
+
+def handle_hitl_answer(
+    store: RunStore,
+    wait_id: str,
+    choice: str,
+    *,
+    text: str = "",
+    by: str = "owner",
+    state_root: Path | str | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Apply an owner's HITL answer to a deadline-escalated ExternalWait.
+
+    Choices:
+    - `continue anyway`: resolve the wait with owner note and wake the owning run.
+    - `keep waiting`: reopen `escalated -> pending`, clearing `escalated_hitl_id` and `deadline_at`
+      so push/pull continues without immediately re-escalating.
+    - `cancel`: cancel the wait and wake the owning run if any.
+    """
+    w = store.get_external_wait(wait_id)
+    if w is None:
+        return {"ok": False, "wait_id": wait_id, "reason": "unknown_wait"}
+    norm = str(choice or "").strip().lower()
+    sr_path = Path(state_root) if state_root is not None else None
+    if norm == "continue anyway":
+        summary = text.strip() or f"owner chose 'continue anyway' ({by})"
+        if w["status"] == "pending":
+            return resolve_wait_manual(store, wait_id, summary=summary, actor=by, state_root=sr_path, now=now)
+        clean = sanitize_external_payload(summary)
+        ts = _iso(_now_utc(now))
+        ev, _ = store.record_external_event(
+            new_event_id(),
+            channel=w["channel"],
+            source_ref=w.get("target_ref") or "",
+            actor=by,
+            event_type="owner_override",
+            correlation_token=w.get("correlation_token"),
+            payload_sanitized=clean,
+            payload_sha256=payload_sha256(clean),
+            match_stage="manual",
+            match_verdict="resolved",
+            match_reason=f"owner chose 'continue anyway' ({by})",
+            matched_wait_id=wait_id,
+            received_at=ts,
+        )
+        ok = store.transition_external_wait(
+            wait_id,
+            ["escalated", "pending"],
+            "resolved",
+            expected_version=w["version"],
+            resolved_event_id=ev["event_id"],
+            resolved_summary=clean[:500],
+        )
+        if ok and sr_path is not None:
+            wake_mod.drop(sr_path, f"ew-{wait_id}")
+            if w.get("run_id"):
+                wake_mod.drop(sr_path, f"run-{w['run_id']}")
+        return {"ok": ok, "action": "resolved", "wait": store.get_external_wait(wait_id), "event": ev}
+    if norm == "keep waiting":
+        ok = store.transition_external_wait(
+            wait_id,
+            ["escalated"],
+            "pending",
+            expected_version=w["version"],
+            escalated_hitl_id=None,
+            deadline_at=None,
+            resolved_at=None,
+            resolved_summary=f"owner chose 'keep waiting' ({by})",
+        )
+        return {"ok": ok, "action": "reopened", "wait": store.get_external_wait(wait_id)}
+    if norm == "cancel":
+        ok = store.transition_external_wait(
+            wait_id,
+            ["escalated", "pending"],
+            "cancelled",
+            expected_version=w["version"],
+            resolved_summary=sanitize_external_payload(text.strip() or f"owner cancelled ({by})", max_len=300),
+        )
+        if ok and sr_path is not None:
+            wake_mod.drop(sr_path, f"ew-cancel-{wait_id}")
+        return {"ok": ok, "action": "cancelled", "wait": store.get_external_wait(wait_id)}
+    return {"ok": False, "wait_id": wait_id, "reason": f"unsupported choice: {choice!r}"}
 
 
 def _open_owner_notice(

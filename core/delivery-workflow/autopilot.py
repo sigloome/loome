@@ -3298,7 +3298,12 @@ def _external_wait_timers(sr: Path, store: RunStore, now: dt.datetime, out: dict
 
 def _external_wait_poll(sr: Path, store: RunStore, now: dt.datetime, out: dict) -> None:
     """Poll discovered `adapters/*/wait/poller.py` plugins for pending external waits."""
-    res = external_wait.poll_adapters(store, state_root=sr, now=now)
+    res = external_wait.poll_adapters(
+        store,
+        state_root=sr,
+        llm_judge=external_wait.default_llm_judge(sr),
+        now=now,
+    )
     if res["polled"] or res["errors"]:
         out["external_wait_poll"] = res
 

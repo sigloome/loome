@@ -1591,6 +1591,7 @@ ORIGIN_CHAT = "chat_thread"
 # A record owned by another CLI (for example a work item): answering only closes the item
 # and hands the answer back; the owning CLI applies it.
 ORIGIN_RECORD = "record"
+ORIGIN_EXTERNAL_WAIT = "external_wait"
 ORIGIN_NOTICE = "notice"
 ORIGIN_SUMMARY = "summary"
 EMPTY_ORIGIN_KINDS = (None, "", ORIGIN_NOTICE, ORIGIN_SUMMARY)
@@ -1614,6 +1615,9 @@ def _check_origin(origin: dict[str, Any]) -> str:
         if not (isinstance(origin.get("record_kind"), str) and origin["record_kind"].strip()
                 and isinstance(origin.get("ref"), str) and origin["ref"].strip()):
             raise HitlError("record origin needs record_kind and ref", "invalid")
+    elif kind == ORIGIN_EXTERNAL_WAIT:
+        if not (isinstance(origin.get("wait_id"), str) and origin["wait_id"].strip()):
+            raise HitlError("external_wait origin needs wait_id", "invalid")
     else:
         raise HitlError(f"unsupported origin kind {kind!r}", "unsupported")
     return kind
@@ -1740,6 +1744,17 @@ def answer(
             "kind": ORIGIN_RECORD, "record_kind": origin["record_kind"], "ref": origin["ref"],
             "basis": origin.get("basis"), "answer": closed.get("answer"), "text": closed.get("answer_text"),
             "meta": closed.get("answer_meta")}}
+    if kind == ORIGIN_EXTERNAL_WAIT:
+        path = _touch_wake(state_root, closed["id"])
+        return {"item": closed, "dispatch": {
+            "kind": ORIGIN_EXTERNAL_WAIT,
+            "wait_id": origin["wait_id"],
+            "run_id": origin.get("run_id"),
+            "work_item_ref": origin.get("work_item_ref"),
+            "answer": closed.get("answer"),
+            "text": closed.get("answer_text"),
+            "wake": str(path),
+        }}
     if kind in EMPTY_ORIGIN_KINDS:
         return {"item": closed, "dispatch": {"kind": ORIGIN_NOTICE if kind == ORIGIN_NOTICE else "none"}}
     if kind != ORIGIN_CHAT:

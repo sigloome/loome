@@ -935,6 +935,7 @@ document.querySelectorAll('.tab').forEach(btn => btn.addEventListener('click', (
   document.getElementById('view-needs').hidden = state.tab !== 'needs';
   document.getElementById('view-issues').hidden = state.tab !== 'issues';
   document.getElementById('view-ready').hidden = state.tab !== 'ready';
+  document.getElementById('view-external').hidden = state.tab !== 'external';
   document.getElementById('view-archive').hidden = state.tab !== 'archive';
   document.getElementById('view-telemetry').hidden = state.tab !== 'telemetry';
 }));
@@ -1566,6 +1567,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 wait_id=str(body["wait_id"]) if body.get("wait_id") else None,
                 received_at=str(body["received_at"]) if body.get("received_at") else None,
                 state_root=self.server.state_root,
+                llm_judge=external_wait_mod.default_llm_judge(self.server.state_root),
             )
         except Exception as exc:  # noqa: BLE001
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": str(exc)})
