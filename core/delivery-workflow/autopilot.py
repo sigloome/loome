@@ -2966,6 +2966,7 @@ class _Ctx:
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
         self.ready_items_once: list[dict] | None = None  # reused once from `_record_slot_sizing`
         self.observed_background_startable: int | None = None  # counted once by `_new_background`
+        self.observed_ready_items: list[dict] | None = None  # reused by `_check_starvation`
         self.max_background_slots: int | None = None  # stepped concurrency cap from admission
         self._prep_pending_cache: list[dict] | None = None
         self._prep_pending_loaded: bool = False
@@ -4421,6 +4422,8 @@ def _new_background(c: _Ctx) -> None:
             except Exception as exc:  # noqa: BLE001
                 c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
                 return
+        if c.observed_ready_items is None:
+            c.observed_ready_items = list(candidates)
         if c.observed_background_startable is None:
             skip = busy | tried
             c.observed_background_startable = sum(
@@ -7554,19 +7557,36 @@ def _check_starvation(
     sr: Path, store: RunStore, items: _Items | None, cfg: dict[str, Any],
     decision: admission.Decision | None, intake_ready: Any, intake_only: str | None,
     reader: Any, now: dt.datetime, out: dict[str, Any],
+    cached_ready: list[dict[str, Any]] | None = None,
 ) -> None:
     if decision is None or intake_only:
         return
+    try:
+        bg_spec = slot_sizing.spec("background", cfg)
+    except Exception:  # noqa: BLE001 - malformed slot config handled by slot_sizing phase
+        bg_spec = None
+    if isinstance(bg_spec, dict) and bg_spec.get("mode") == "fixed" and int(bg_spec.get("n") or 0) <= 0:
+        return
+    running = store.count("background")
     ready_items: list[dict[str, Any]] = []
-    if intake_ready is not None:
-        try:
-            raw_ready = intake_ready()
-            if isinstance(raw_ready, list):
-                ready_items = [i for i in raw_ready if isinstance(i, dict)]
-        except Exception as exc:  # noqa: BLE001 - starvation check never breaks the tick
-            _log(sr, "starvation_ready_failed", error=f"{type(exc).__name__}: {exc}")
-            return
-    ready_auto_start = sum(1 for i in ready_items if i.get("auto_start", True) is not False)
+    if cached_ready is not None:
+        ready_items = [i for i in cached_ready if isinstance(i, dict)]
+        ready_auto_start = sum(1 for i in ready_items if i.get("auto_start", True) is not False)
+    elif running > 0:
+        ready_auto_start = 0
+    elif not decision.admit:
+        # Preserve starvation cooldown while admission is closed without re-reading intake.
+        ready_auto_start = 1
+    else:
+        if intake_ready is not None:
+            try:
+                raw_ready = intake_ready()
+                if isinstance(raw_ready, list):
+                    ready_items = [i for i in raw_ready if isinstance(i, dict)]
+            except Exception as exc:  # noqa: BLE001 - starvation check never breaks the tick
+                _log(sr, "starvation_ready_failed", error=f"{type(exc).__name__}: {exc}")
+                return
+        ready_auto_start = sum(1 for i in ready_items if i.get("auto_start", True) is not False)
     active_maint = out.get("active_maintenance") or _read_active_maintenance(sr, now=now, reader=reader)
     blocked_by_manual = sum(
         1 for s in out.get("skipped") or []
@@ -7582,7 +7602,7 @@ def _check_starvation(
         sr,
         ready_auto_start=ready_auto_start,
         admit=bool(decision.admit),
-        running=store.count("background"),
+        running=running,
         active_maintenance=1 if active_maint else 0,
         blocked_by_manual=blocked_by_manual,
         skipped_reasons=skipped_reasons,
@@ -7749,8 +7769,13 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
+        cached_ready = (
+            launch_ctx.observed_ready_items
+            if launch_ctx is not None and launch_ctx.observed_ready_items is not None
+            else (sizing_snap or {}).get("ready_items")
+        )
         _phase(out, sr, "starvation", _check_starvation, sr, store, items, cfg, decision,
-               intake_ready, intake_only, reader, now, out)
+               intake_ready, intake_only, reader, now, out, cached_ready)
         out["items_opened"] = items.opened
         if decision is not None:
             def _record_scheduling_history() -> None:
