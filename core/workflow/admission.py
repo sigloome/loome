@@ -595,7 +595,7 @@ def _evaluate(
                 reasons.append(f"memory pressure reading {pressure!r} not recognised")
             elif _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
                 reasons.append(f"memory pressure is {pressure} (pause at {level})")
-    return reasons, max_background_slots
+    return reasons, (None if reasons else max_background_slots)
 
 
 def check(

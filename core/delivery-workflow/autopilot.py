@@ -7569,6 +7569,7 @@ def _check_starvation(
         return
     try:
         if not slot_sizing.is_enabled("background", cfg):
+            starvation.reset(sr)
             return
     except Exception:  # noqa: BLE001 - malformed slot config handled by slot_sizing phase
         pass
@@ -7765,6 +7766,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                               intake_prep_pending, repo_branches)
                 c_diag.readings = sizing_readings
                 c_diag.quota_cap = quota_cap
+                c_diag.max_background_slots = decision.max_background_slots
                 _phase(out, sr, "new_diagnose", _new_diagnose, c_diag)
             else:
                 _phase(out, sr, "diagnose_wait_cap", _advance_diagnose_wait_cap, sr, cfg, out, now,

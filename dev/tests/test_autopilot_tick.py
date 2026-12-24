@@ -4004,6 +4004,52 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
         self.tick(now=t0 + dt.timedelta(minutes=10), intake_ready=ready_once, resolve_repo=resolve_none)
         self.assertEqual(len(calls), 1)
 
+    def test_stepped_concurrency_caps_new_diagnose_background_launch(self):
+        """[WI-55bbcdff] elevated CPU (max_background_slots=1) also caps new_diagnose when 1 background run is active."""
+        from core.workflow import failure_triage
+
+        t0 = dt.datetime(2026, 12, 24, 3, 0, 0, tzinfo=dt.timezone.utc)
+        self.config(enabled=True, slots={"background": 3})
+
+        class SteppedReader(Reader):
+            def __init__(self, pct: float):
+                super().__init__()
+                self._pct = pct
+
+            def read(self):
+                return {**super().read(), "cpu_pct": self._pct}
+
+        # One background run is already running (fills the stepped cap of 1, even though slots.background == 3).
+        store = RunStore(default_db_path(self.sr))
+        store.create_run("r-active", kind="background", status="running", pid=os.getpid())
+        # Pending failure record eligible for new_diagnose.
+        failure_triage.upsert_failure(
+            self.sr,
+            source="self_apply_failed",
+            primary_id="r-failed",
+            work_item="WI-DIAG1",
+            run_id="r-failed",
+            error_code="check_failed",
+            error_detail="unit test check failed",
+            now=t0,
+        )
+        launched_before = len(self.launched)
+        out_capped = self.tick(now=t0, reader=SteppedReader(70.0), intake_ready=lambda: [], resolve_repo=lambda _n: None)
+        self.assertTrue(out_capped["admission"]["admit"])
+        self.assertEqual(out_capped["admission"]["max_background_slots"], 1)
+        self.assertEqual(len(self.launched), launched_before)
+
+        # Once CPU drops below cpu_step_down_pct, the cap lifts and new_diagnose launches the second background run.
+        out_free = self.tick(
+            now=t0 + dt.timedelta(seconds=30),
+            reader=SteppedReader(30.0),
+            intake_ready=lambda: [],
+            resolve_repo=lambda _n: None,
+        )
+        self.assertTrue(out_free["admission"]["admit"])
+        self.assertIsNone(out_free["admission"].get("max_background_slots"))
+        self.assertEqual(len(self.launched), launched_before + 1)
+
 
 if __name__ == "__main__":
     unittest.main()
