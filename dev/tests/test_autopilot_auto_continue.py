@@ -345,6 +345,91 @@ class AutopilotAutoContinueTests(unittest.TestCase):
         self.assertIn("`left` is only for unfinished local work", run_outcome.RULES)
         self.assertIn("set `left: []`", run_outcome.RULES)
 
+    def test_left_stop_skips_self_apply_and_accept_and_opens_h4(self) -> None:
+        self.write_cfg({"enabled": True, "auto_continue": {"enabled": True, "max_attempts": 1}})
+        _, clone, _ = self.make_item_run(
+            outcome={"outcome": "done", "summary": "partial", "done": ["a"], "left": ["finish b"], "needs": []}
+        )
+        # Round 1: auto-continues (attempt 1/1).
+        self.tick()
+        self.assertEqual(self.row()["status"], "queued")
+        # Round 2: new commit still has non-empty `left`; max_attempts reached -> must NOT call self_apply/accept.
+        (clone / "f2.txt").write_text("more\n", encoding="utf-8")
+        git("add", ".", cwd=clone)
+        git("commit", "-q", "-m", "c2", cwd=clone)
+        self.store.transition("r1", ["queued"], "ready")
+        sa_called = []
+        acc_called = []
+        out = self.tick(
+            self_apply=lambda r, b: sa_called.append((r, b)) or {"ok": True, "sha": "deadbeef"},
+            accept=lambda i, r, b, base: acc_called.append((i, r, b, base)) or {"ok": True},
+        )
+        self.assertEqual(sa_called, [])
+        self.assertEqual(acc_called, [])
+        self.assertEqual(out["applied"], [])
+        self.assertEqual(out["accepted"], [])
+        h4 = self.open_items("H4")
+        self.assertEqual(len(h4), 1)
+        self.assertIn("Auto-continue stopped after 1 attempt(s).", h4[0]["body"])
+
+    def test_custody_releasing_race_during_auto_continue_skips_cleanup_and_h4(self) -> None:
+        _, clone, _ = self.make_item_run(
+            outcome={"outcome": "done", "summary": "partial", "done": ["a"], "left": ["finish b"], "needs": []}
+        )
+        orig_transition = RunStore.transition
+
+        def racing_transition(store_self, run_id, expected_from, to_status, **kwargs):
+            if run_id == "r1" and expected_from == ["ready"] and to_status == "queued":
+                # Simulate concurrent `delivery.py run release` claiming custody='releasing'.
+                row = store_self.get_run(run_id)
+                sa = dict(row["start_args"])
+                sa["autopilot"] = {**sa["autopilot"], "custody": "releasing"}
+                store_self.set_fields(run_id, start_args=sa)
+                return orig_transition(store_self, run_id, expected_from, to_status, **kwargs)
+            return orig_transition(store_self, run_id, expected_from, to_status, **kwargs)
+
+        with mock.patch.object(RunStore, "transition", racing_transition):
+            out = self.tick(self_apply=lambda _r, _b: {"ok": False, "code": "check_failed", "detail": "boom"})
+
+        self.assertEqual(out.get("auto_continued", []), [])
+        self.assertEqual(self.open_items("H4"), [])
+        self.assertTrue(clone.exists())
+        r = self.row()
+        self.assertEqual(r["status"], "ready")
+        ap = r["start_args"]["autopilot"]
+        self.assertEqual(ap["custody"], "releasing")
+        self.assertNotIn("resume", ap)
+        self.assertNotIn("auto_continue_attempts", ap)
+        self.assertNotIn("auto_continue_history", ap)
+
+    def test_clean_completion_after_prior_auto_continue_stop_clears_stale_message(self) -> None:
+        self.make_item_run(
+            outcome={"outcome": "done", "summary": "all done", "done": ["everything"], "left": [], "needs": []},
+            extra_ap={"auto_continue_stopped": "max_attempts", "auto_continue_attempts": 2},
+        )
+        out = self.tick(self_apply=lambda _r, _b: None, accept=lambda _i, _r, _b, _base: None)
+        self.assertEqual(out.get("auto_continued", []), [])
+        h4 = self.open_items("H4")
+        self.assertEqual(len(h4), 1)
+        self.assertNotIn("Auto-continue stopped", h4[0]["body"])
+        self.assertIsNone(self.row()["start_args"]["autopilot"].get("auto_continue_stopped"))
+
+    def test_read_review_must_fix_rejects_absolute_and_symlinked_paths(self) -> None:
+        real_file = self.root / "secret.json"
+        real_file.write_text(json.dumps({"verdict": {"must_fix": [{"issue": "leak"}]}}), encoding="utf-8")
+        self.assertEqual(autopilot._read_review_must_fix(self.sr, str(real_file)), "")
+        reviews_dir = self.sr / "autopilot" / "reviews"
+        reviews_dir.mkdir(parents=True, exist_ok=True)
+        link = reviews_dir / "sym.json"
+        link.symlink_to(real_file)
+        self.assertEqual(autopilot._read_review_must_fix(self.sr, "autopilot/reviews/sym.json"), "")
+
+    def test_auto_continue_prompt_forbids_amend_and_rebase(self) -> None:
+        prompt = autopilot._auto_continue_prompt(
+            "check_failed", 1, 3, {"outcome": "done"}, detail="fail"
+        )
+        self.assertIn("do NOT amend or rebase earlier commits", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

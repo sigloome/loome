@@ -37,6 +37,7 @@ text yet), so the tick never starts them (known gap, design section 9).
 from __future__ import annotations
 
 from collections import Counter
+import copy
 import datetime as dt
 import fcntl
 import hashlib
@@ -78,7 +79,6 @@ DEV_TIMEOUT = 3600              # seconds an item run may take; the same value o
 PREP_TIMEOUT = 900              # seconds a read-only prep run may take
 KEEP_DAYS = 14                  # prompts and logs older than this are pruned
 MAX_PREPARE_FAILURES = 3        # consecutive clone or prepare failures before the owner is asked
-AUTO_CONTINUE_DEFAULT_MAX = 3   # max auto-continue rounds for unfinished `left` / check / review failures
 AUTO_CONTINUE_SELF_APPLY_CODES = frozenset({"check_failed", "review_must_fix"})
 AUTO_CONTINUE_ACCEPT_CODES = frozenset({"review_must_fix"})
 AUTO_CONTINUE_MAX_DETAIL = 2000
@@ -2928,6 +2928,7 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     ap.pop("processed", None)
     ap.pop("launcher", None)
     ap.pop("outcome", None)
+    ap.pop("auto_continue_stopped", None)
     sa.pop("last_result", None)
     kind = _slot_kind(row)
     if not slots.acquire(c.store, row["run_id"], kind, c.limit(kind), start_args=sa, pid=None,
@@ -4136,13 +4137,14 @@ def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row
 
 def _auto_continue_settings(cfg: dict | None) -> tuple[bool, int]:
     """Return `(enabled, max_attempts)` for auto-continuing unfinished `ready` runs."""
+    default_max = autopilot_config.DEFAULTS["auto_continue"]["max_attempts"]
     ac = (cfg or {}).get("auto_continue")
     if not isinstance(ac, dict):
-        return True, AUTO_CONTINUE_DEFAULT_MAX
+        return True, default_max
     enabled = bool(ac.get("enabled", True))
-    raw_max = ac.get("max_attempts", AUTO_CONTINUE_DEFAULT_MAX)
+    raw_max = ac.get("max_attempts", default_max)
     if isinstance(raw_max, bool) or not isinstance(raw_max, int) or raw_max < 0:
-        max_attempts = AUTO_CONTINUE_DEFAULT_MAX
+        max_attempts = default_max
     else:
         max_attempts = raw_max
     return enabled, max_attempts
@@ -4166,14 +4168,19 @@ def _auto_continue_head_sha(row: dict, ap: dict, entries: list[dict] | None = No
 
 def _read_review_must_fix(sr: Path, rel_path: str | None) -> str:
     """Safely read bounded, redacted `must_fix` findings from a kept review JSON under `sr`."""
-    if not isinstance(rel_path, str) or not rel_path.strip():
+    if not isinstance(rel_path, str) or not rel_path.strip() or Path(rel_path).is_absolute():
         return ""
     base = Path(sr).resolve()
-    target = (base / rel_path).resolve()
-    if base not in target.parents or target.is_symlink():
+    raw_target = base / rel_path
+    try:
+        wake.check_no_symlinks_under(base, raw_target)
+    except OSError:
+        return ""
+    target = raw_target.resolve()
+    if base not in target.parents:
         return ""
     try:
-        fd = os.open(str(target), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(str(raw_target), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             os.close(fd)
@@ -4210,7 +4217,8 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
     )
     rules = (
         "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree. "
-        "Commit your fixes locally on the branch you are on, and re-run the relevant tests."
+        "Add new commit(s) locally on the branch you are on (do NOT amend or rebase earlier commits), "
+        "and re-run the relevant tests."
     )
     if reason == "left":
         left_lines = "\n".join(f"- {x}" for x in (outcome.get("left") or []))
@@ -4246,27 +4254,29 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
                          cfg: dict | None, out: dict, now: dt.datetime | None, *,
                          reason: str, detail: str = "", findings: str = "",
                          brought_entries: list[dict] | None = None,
-                         gate_raised: bool = False) -> bool:
+                         gate_raised: bool = False) -> str:
     """Re-queue a `ready` item run to keep working when `left` is non-empty or check/review failed.
 
-    Returns True when the run was re-queued (caller must skip `_remove_clone` and H4), else False
-    so the caller falls back to the normal H4/H6 path. Never bypasses hard gates, `asks`,
-    `nothing_to_do`, `applied.sha`, max_attempts or loop detection."""
+    Returns `"continued"` when the run was re-queued (caller must skip `_remove_clone` and H4),
+    `"transition_failed"` when `store.transition` lost a custody race (caller must `continue`
+    without touching the clone or opening H4), or `"not_continued"` so the caller falls back to
+    the normal H4/H6 path. Never bypasses hard gates, `asks`, `nothing_to_do`, `applied.sha`,
+    max_attempts or loop detection."""
     enabled, max_attempts = _auto_continue_settings(cfg)
     if not enabled or max_attempts <= 0:
-        return False
+        return "not_continued"
     outcome = ap.get("outcome") or {}
     if gate_raised or run_outcome.asks(outcome) or outcome.get("outcome") == "nothing_to_do":
-        return False
+        return "not_continued"
     if ap.get("custody") in ("releasing", "released"):
-        return False
+        return "not_continued"
     if not _session(row) or _head_code(row) is not None or _effective_liveness(row) != "exited":
-        return False
+        return "not_continued"
     n = int(ap.get("auto_continue_attempts") or 0)
     if n >= max_attempts:
         ap["auto_continue_stopped"] = "max_attempts"
         _log(sr, "auto_continue_exhausted", run_id=row["run_id"], reason=reason, attempts=n, max_attempts=max_attempts)
-        return False
+        return "not_continued"
     entries = brought_entries if brought_entries is not None else _repo_entries(row, ap)
     head_sha = _auto_continue_head_sha(row, ap, entries)
     payload_obj = outcome.get("left") if reason == "left" else (findings or detail)
@@ -4276,10 +4286,12 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     if history and isinstance(history[-1], dict) and history[-1].get("fingerprint") == fp:
         ap["auto_continue_stopped"] = "loop_detected"
         _log(sr, "auto_continue_loop_detected", run_id=row["run_id"], reason=reason, head=head_sha, fingerprint=fp)
-        return False
+        return "not_continued"
     next_attempt = n + 1
+    next_sa = copy.deepcopy(sa)
+    next_ap = _ap(next_sa)
     if brought_entries:
-        brought_map = dict(ap.get("brought_back_shas") or {})
+        brought_map = dict(next_ap.get("brought_back_shas") or {})
         for entry in brought_entries:
             repo_path, clone_path = entry.get("repo"), entry.get("clone")
             if not (repo_path and clone_path):
@@ -4287,31 +4299,31 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
             head_proc = _git(clone_path, "rev-parse", "HEAD", timeout=15)
             if head_proc is not None and head_proc.returncode == 0 and head_proc.stdout.strip():
                 brought_map[str(repo_path)] = head_proc.stdout.strip()
-        ap["brought_back_shas"] = brought_map
+        next_ap["brought_back_shas"] = brought_map
     prompt_body = _auto_continue_prompt(reason, next_attempt, max_attempts, outcome, detail, findings)
-    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", _resume_text(ap, prompt_body))
-    ap["auto_continue_attempts"] = next_attempt
-    ap["auto_continue_history"] = [
+    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", _resume_text(next_ap, prompt_body))
+    next_ap["auto_continue_attempts"] = next_attempt
+    next_ap["auto_continue_history"] = [
         *history[-19:],
         {"attempt": next_attempt, "reason": reason, "fingerprint": fp, "head": head_sha,
          "at": _iso(now or _utcnow())},
     ]
-    ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue"}
-    ap.pop("processed", None)
-    ap.pop("accepted", None)
-    ap.pop("safety_paths", None)
-    ap.pop("auto_continue_stopped", None)
+    next_ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue"}
+    next_ap.pop("processed", None)
+    next_ap.pop("accepted", None)
+    next_ap.pop("safety_paths", None)
+    next_ap.pop("auto_continue_stopped", None)
     if not store.transition(row["run_id"], ["ready"], "queued", error_code=None, error_detail=None,
-                            wait_reason=None, resume_after=None, start_args=sa,
+                            wait_reason=None, resume_after=None, start_args=next_sa,
                             exclude_custody=("releasing", "released")):
-        return False
+        return "transition_failed"
     wake.drop(sr, f"auto-continue-{row['run_id']}")
     _log(sr, "auto_continue", run_id=row["run_id"], reason=reason, attempt=next_attempt,
          max_attempts=max_attempts, head=head_sha)
     out.setdefault("auto_continued", []).append({
         "run_id": row["run_id"], "reason": reason, "attempt": next_attempt, "max_attempts": max_attempts,
     })
-    return True
+    return "continued"
 
 
 def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
@@ -4373,6 +4385,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if status != "waiting":
                 ap["outcome"] = _outcome(sr, row)
             if status == "ready" and ap.get("item"):
+                ap.pop("auto_continue_stopped", None)
                 ap["phase"] = "verify"
                 asks = run_outcome.asks(ap["outcome"])
                 ac_stopped_now = False
@@ -4385,7 +4398,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if code is None and ap["outcome"].get("left"):
                         if _maybe_auto_continue(
                             sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
-                        ):
+                        ) in ("continued", "transition_failed"):
                             continue
                         ac_stopped_now = bool(ap.get("auto_continue_stopped"))
                     if code:
@@ -4433,7 +4446,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if code in (None, "no_commits") and ap["outcome"].get("left"):
                         if _maybe_auto_continue(
                             sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
-                        ):
+                        ) in ("continued", "transition_failed"):
                             continue
                         ac_stopped_now = bool(ap.get("auto_continue_stopped"))
                     code = code or _bring_back(row, ap)
@@ -4486,7 +4499,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         opened.append(items.h6(row, code)["id"])
                     elif final != "done":  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
                         ap["phase"] = "review"
-                        if len(changed) == 1:
+                        if ac_stopped_now:
+                            target = changed[0]
+                            applied = None
+                            ap.pop("accepted", None)
+                            accepted = None
+                        elif len(changed) == 1:
                             target = changed[0]
                             applied = _self_apply(self_apply, target["repo"], target["branch"])
                             ap.pop("accepted", None)  # an earlier verdict was on other commits
@@ -4513,7 +4531,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 sr, store, row, sa, ap, cfg, out, now,
                                 reason=ac_reason, detail=applied.get("detail") or "",
                                 findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-                            ):
+                            ) in ("continued", "transition_failed"):
                                 continue
                         elif (not ac_stopped_now and accepted is not None and not accepted.get("ok")
                               and accepted.get("code") in AUTO_CONTINUE_ACCEPT_CODES):
@@ -4522,7 +4540,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 sr, store, row, sa, ap, cfg, out, now,
                                 reason="accept_review_must_fix", detail=accepted.get("detail") or "",
                                 findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-                            ):
+                            ) in ("continued", "transition_failed"):
                                 continue
                         folder = None
                         if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
