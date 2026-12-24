@@ -3091,7 +3091,7 @@ def run_control(a):
 
 
 def run_autopilot(a):
-    """`autopilot tick|status|trigger`: the tick wires intake, repositories and the launcher in here."""
+    """`autopilot tick|status|history|trigger`: the tick wires intake, repositories and the launcher in here."""
     sr = cfg.state_root()
     if sr is None:
         raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")

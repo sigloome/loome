@@ -6,8 +6,9 @@ auto slot-sizing layers, AIMD feedback transitions, queue demand and quota caps 
 real history.
 
 The timestamp fields (`timestamp` UTC ISO-8601 and `ts_ms` epoch milliseconds) and snapshot envelope
-(`schema`, `generated_at`, `window_minutes`) align with `telemetry.py` and system monitoring plugins
-for downstream Workbench integration. No secrets, paths, tokens or message bodies are stored.
+(`generated_at`, `window_minutes`) align with `telemetry.py` and system monitoring plugins for
+downstream Workbench integration. No secrets, tokens or message bodies are stored (note that
+`admission.reasons` may include local configuration or reader error text from the admission plugin).
 """
 
 from __future__ import annotations
@@ -276,11 +277,7 @@ def _parse_line(raw: str) -> dict[str, Any] | None:
     return item
 
 
-def _needs_rotation(target: Path, cutoff_ms: int, max_records: int) -> bool:
-    try:
-        raw_bytes = target.read_bytes()
-    except OSError:
-        return False
+def _needs_rotation_bytes(raw_bytes: bytes, cutoff_ms: int, max_records: int) -> bool:
     if not raw_bytes:
         return False
     if not raw_bytes.endswith(b"\n"):
@@ -301,7 +298,7 @@ def append_record(
     retention_days: int = DEFAULT_RETENTION_DAYS,
     max_records: int = DEFAULT_MAX_RECORDS,
     path: Path | None = None,
-) -> Path | None:
+) -> Path:
     """Append one record atomically to the rolling `0600` JSONL log; refuses symlinks."""
     target = Path(path) if path is not None else history_path(state_root)
     if _is_symlink_path(target):
@@ -318,13 +315,13 @@ def append_record(
     with _lock(target):
         if _is_symlink_path(target):
             raise OSError(f"refusing to write scheduling history through a symlink: {target}")
-        if target.exists() and _needs_rotation(target, cutoff_ms, eff_max):
+        try:
+            raw_bytes = target.read_bytes()
+        except FileNotFoundError:
+            raw_bytes = None
+        if raw_bytes is not None and _needs_rotation_bytes(raw_bytes, cutoff_ms, eff_max):
             kept_lines: list[str] = []
-            try:
-                raw_lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-            except OSError:
-                raw_lines = []
-            for raw in raw_lines:
+            for raw in raw_bytes.decode("utf-8", errors="replace").splitlines():
                 parsed = _parse_line(raw)
                 if parsed is not None and parsed["ts_ms"] >= cutoff_ms:
                     kept_lines.append(raw)
@@ -335,15 +332,13 @@ def append_record(
         else:
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(str(target), flags, 0o600)
-            try:
-                payload = (encoded + "\n").encode("utf-8")
-                os.write(fd, payload)
+            with os.fdopen(fd, "ab") as fh:
+                fh.write((encoded + "\n").encode("utf-8"))
+                fh.flush()
                 try:
-                    os.fchmod(fd, 0o600)
+                    os.fchmod(fh.fileno(), 0o600)
                 except OSError:
                     pass
-            finally:
-                os.close(fd)
     return target
 
 
@@ -358,9 +353,11 @@ def load_records(
     target = Path(path) if path is not None else history_path(state_root)
     if _is_symlink_path(target) or not target.is_file():
         return []
+    now_ms: int | None = None
     cutoff_ms: int | None = None
     if window_min is not None:
-        cutoff_ms = _to_epoch_ms(now) - int(window_min) * 60_000
+        now_ms = _to_epoch_ms(now)
+        cutoff_ms = now_ms - int(window_min) * 60_000
     out: list[dict[str, Any]] = []
     try:
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -371,6 +368,8 @@ def load_records(
         if item is None:
             continue
         if cutoff_ms is not None and item["ts_ms"] < cutoff_ms:
+            continue
+        if now_ms is not None and item["ts_ms"] > now_ms:
             continue
         out.append(item)
     return out
@@ -493,8 +492,8 @@ def summarize(
         "window_minutes": int(window_min),
         "total_ticks": total,
         "time_range": {
-            "first": _utc_iso(records[0]["ts_ms"]) if records else None,
-            "last": _utc_iso(records[-1]["ts_ms"]) if records else None,
+            "first": _utc_iso(min(r["ts_ms"] for r in records)) if records else None,
+            "last": _utc_iso(max(r["ts_ms"] for r in records)) if records else None,
         },
         "admission": {
             "admitted": admitted,

@@ -2245,6 +2245,7 @@ class _Ctx:
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
+        self.ready_items_once: list[dict] | None = None  # reused once from `_record_slot_sizing`
         self._prep_pending_cache: list[dict] | None = None
         self._prep_pending_loaded: bool = False
         self.repo_skip_checked: set[str] = set()
@@ -3687,11 +3688,15 @@ def _new_background(c: _Ctx) -> None:
     while c.limit("background") - c.store.count("background") > 0:
         busy_rows = _busy_rows(c.store)
         busy = set(busy_rows)
-        try:
-            candidates = ready()
-        except Exception as exc:  # noqa: BLE001
-            c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
-            return
+        if c.ready_items_once is not None:
+            candidates = c.ready_items_once
+            c.ready_items_once = None
+        else:
+            try:
+                candidates = ready()
+            except Exception as exc:  # noqa: BLE001
+                c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
+                return
         if c.intake_only:
             candidates = [i for i in candidates if c.intake_only in (i["id"], i.get("alias"))]
             if not candidates:
@@ -6505,11 +6510,14 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
                if not boot or not r.get("boot_time") or r["boot_time"] == boot]
     queued = Counter(_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG))
     startable = 0
-    if admitted and intake_ready is not None and any_auto and slot_sizing.spec("background", cfg)["mode"] == "auto":
+    ready_items: list[dict] | None = None
+    if admitted and intake_ready is not None:
         try:  # items the tick could start (the same checks as `_pick`) are demand for background slots
+            ready_items = list(intake_ready())
             skip = _busy(store) | _blocked_items(sr)
-            startable = sum(1 for i in intake_ready() if i["id"] not in skip and not _unstartable(resolve_repo, i))
+            startable = sum(1 for i in ready_items if i["id"] not in skip and not _unstartable(resolve_repo, i))
         except Exception:  # noqa: BLE001 - unknown demand counts as none
+            ready_items = None
             startable = 0
     slot_details: dict[str, dict[str, Any]] = {}
     adm_cfg = cfg.get("admission") or autopilot_config.DEFAULTS["admission"]
@@ -6520,15 +6528,15 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
     )
     for kind in autopilot_config.DEFAULTS["slots"]:
         running_k = sum(1 for r in running if r["kind"] == kind)
-        if kind == "chat":  # a full chat slot denies instead of queueing: assume one more request would come
-            waiting = 1
-        else:
-            waiting = queued[kind] + (startable if kind == "background" else 0)
+        observed_waiting = queued[kind] + (startable if kind == "background" else 0)
+        # A full chat slot denies instead of queueing: assume one more request would come for AIMD only.
+        aimd_waiting = 1 if kind == "chat" else observed_waiting
         try:
             detail = slot_sizing.limit_detail(
                 kind, state_root=sr, config=cfg, readings=readings, record=any_auto, now=now,
-                admitted=admitted, running=running_k, waiting=waiting, quota_cap=quota_cap,
+                admitted=admitted, running=running_k, waiting=aimd_waiting, quota_cap=quota_cap,
             )
+            detail["waiting"] = observed_waiting
             slot_details[kind] = detail
             if detail.get("early_pressure"):
                 early_signs = detail["early_pressure"]
@@ -6536,7 +6544,7 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
             continue  # an unreadable value of one kind does not stop the others
     if any_auto:
         slot_sizing.sample_runs(sr, _measurable_rows(running), reader=reader, now=now)
-    return {"slot_sizing": slot_details, "early_pressure": early_signs}
+    return {"slot_sizing": slot_details, "early_pressure": early_signs, "ready_items": ready_items}
 
 
 def _intake_collect(
@@ -6765,6 +6773,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                      intake_prep_pending, repo_branches, available_repos)
             c.readings = sizing_readings
             c.quota_cap = quota_cap
+            c.ready_items_once = (sizing_snap or {}).get("ready_items")
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
@@ -6802,19 +6811,22 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         out["items_opened"] = items.opened
         if decision is not None:
-            hist_rec = scheduling_history.build_record(
-                now=now,
-                readings=sizing_readings,
-                admission_enabled=adm_enabled,
-                admit=decision.admit,
-                reasons=decision.reasons,
-                early_pressure=(sizing_snap or {}).get("early_pressure") or [],
-                slot_sizing_info=(sizing_snap or {}).get("slot_sizing") or {},
-                started=len(out["started"]),
-                skipped=len(out["skipped"]),
-                quota_cap=quota_cap,
-            )
-            _phase(out, sr, "scheduling_history", scheduling_history.append_record, sr, hist_rec)
+            def _record_scheduling_history() -> None:
+                hist_rec = scheduling_history.build_record(
+                    now=now,
+                    readings=sizing_readings,
+                    admission_enabled=adm_enabled,
+                    admit=decision.admit,
+                    reasons=decision.reasons,
+                    early_pressure=(sizing_snap or {}).get("early_pressure") or [],
+                    slot_sizing_info=(sizing_snap or {}).get("slot_sizing") or {},
+                    started=len(out["started"]),
+                    skipped=len(out["skipped"]),
+                    quota_cap=quota_cap,
+                )
+                scheduling_history.append_record(sr, hist_rec)
+
+            _phase(out, sr, "scheduling_history", _record_scheduling_history)
     if intake_only and not out["enabled"]:
         out["skipped"].append({"item": intake_only, "reason": "autopilot_disabled"})
     _handle_phase_errors(sr, out, now, notify_ctx=ctx)
