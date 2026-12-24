@@ -1,13 +1,18 @@
+import fs from 'node:fs'
 import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import * as main from './worker'
 import {
   clearWbFetchChunks,
+  ensureServeRunning,
   formatWbStatusBar,
   getWbFetchChunk,
   isAllowedWbPath,
   proxyWbFetch,
   serveScriptPath,
+  serveWorkDir,
   splitStringByJsonBytes
 } from './worker'
 
@@ -324,4 +329,133 @@ test('WI-86cbb216: duplicate chunk request, TTL expiry, FIFO eviction, MAX_CHUNK
       assert.ok(capRes.body.includes('maximum chunk count'))
     }
   )
+})
+
+test('WI-b0b0798b: serveWorkDir prefers existing LOOME_WORKSPACE, then script dir, then HOME', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'loome-wb-workdir-'))
+  const wsDir = path.join(tmp, 'ws')
+  const scriptDir = path.join(tmp, 'scripts')
+  const homeDir = path.join(tmp, 'home')
+  fs.mkdirSync(wsDir)
+  fs.mkdirSync(scriptDir)
+  fs.mkdirSync(homeDir)
+  const scriptPath = path.join(scriptDir, 'serve.py')
+  fs.writeFileSync(scriptPath, '')
+
+  const prevWs = process.env.LOOME_WORKSPACE
+  const prevHome = process.env.HOME
+  const prevUserProfile = process.env.USERPROFILE
+  try {
+    process.env.LOOME_WORKSPACE = wsDir
+    process.env.HOME = homeDir
+    assert.equal(serveWorkDir(scriptPath), wsDir)
+
+    process.env.LOOME_WORKSPACE = path.join(tmp, 'missing-ws')
+    assert.equal(serveWorkDir(scriptPath), scriptDir)
+
+    delete process.env.LOOME_WORKSPACE
+    assert.equal(serveWorkDir(path.join(tmp, 'missing-dir', 'serve.py')), homeDir)
+
+    // Relative and bare script paths must not resolve to '.' or a relative dir.
+    assert.equal(serveWorkDir('serve.py'), homeDir)
+    assert.equal(serveWorkDir('scripts/serve.py'), homeDir)
+    assert.equal(serveWorkDir('   '), homeDir)
+
+    // Regular file candidate is skipped; whitespace-only HOME falls through to USERPROFILE.
+    process.env.LOOME_WORKSPACE = scriptPath
+    process.env.HOME = '   '
+    process.env.USERPROFILE = homeDir
+    assert.equal(serveWorkDir('serve.py'), homeDir)
+
+    delete process.env.LOOME_WORKSPACE
+    delete process.env.HOME
+    delete process.env.USERPROFILE
+    assert.equal(serveWorkDir(path.join(tmp, 'missing-dir', 'serve.py')), undefined)
+  } finally {
+    if (prevWs === undefined) delete process.env.LOOME_WORKSPACE
+    else process.env.LOOME_WORKSPACE = prevWs
+    if (prevHome === undefined) delete process.env.HOME
+    else process.env.HOME = prevHome
+    if (prevUserProfile === undefined) delete process.env.USERPROFILE
+    else process.env.USERPROFILE = prevUserProfile
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('WI-b0b0798b: ensureServeRunning spawns serve.py with an existing directory as cwd', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'loome-wb-spawn-'))
+  const scriptDir = path.join(tmp, 'script-dir')
+  const parentCwd = path.join(tmp, 'parent-cwd')
+  fs.mkdirSync(scriptDir)
+  fs.mkdirSync(parentCwd)
+  const scriptPath = path.join(scriptDir, 'serve.py')
+  const infoPath = path.join(tmp, 'info.json')
+
+  // Pick a free ephemeral port first.
+  const probe = http.createServer()
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()))
+  const port = (probe.address() as { port: number }).port
+  await new Promise<void>((resolve) => probe.close(() => resolve()))
+
+  fs.writeFileSync(
+    scriptPath,
+    [
+      'import json, os, threading',
+      'from http.server import BaseHTTPRequestHandler, HTTPServer',
+      'threading.Timer(15.0, lambda: os._exit(0)).start()',
+      `with open(${JSON.stringify(infoPath)}, 'w') as f:`,
+      '    json.dump({"cwd": os.getcwd(), "pid": os.getpid()}, f)',
+      'class H(BaseHTTPRequestHandler):',
+      '    def do_GET(self):',
+      '        self.send_response(200)',
+      '        self.send_header("content-type", "application/json")',
+      '        self.end_headers()',
+      '        self.wfile.write(b\'{"token":"ok"}\')',
+      '    def log_message(self, *args): pass',
+      `HTTPServer(("127.0.0.1", ${port}), H).serve_forever()`
+    ].join('\n')
+  )
+
+  const prevCwd = process.cwd()
+  const prevUrl = process.env.LOOME_WB_URL
+  const prevServe = process.env.LOOME_WB_SERVE_PY
+  const prevWs = process.env.LOOME_WORKSPACE
+  let childPid: number | undefined
+  try {
+    process.chdir(parentCwd)
+    process.env.LOOME_WB_URL = `http://127.0.0.1:${port}`
+    process.env.LOOME_WB_SERVE_PY = scriptPath
+    delete process.env.LOOME_WORKSPACE
+
+    const ok = await ensureServeRunning()
+    assert.equal(ok, true)
+    const info = JSON.parse(fs.readFileSync(infoPath, 'utf8')) as { cwd: string; pid: number }
+    childPid = info.pid
+    assert.equal(fs.realpathSync(info.cwd), fs.realpathSync(scriptDir))
+    assert.notEqual(fs.realpathSync(info.cwd), fs.realpathSync(parentCwd))
+  } finally {
+    if (!childPid && fs.existsSync(infoPath)) {
+      try {
+        const info = JSON.parse(fs.readFileSync(infoPath, 'utf8')) as { pid?: number }
+        if (typeof info.pid === 'number') childPid = info.pid
+      } catch {
+        // Ignore malformed info file.
+      }
+    }
+    if (childPid) {
+      try {
+        process.kill(childPid, 'SIGTERM')
+      } catch {
+        // Ignore if already exited.
+      }
+    }
+    process.chdir(prevCwd)
+    if (prevUrl === undefined) delete process.env.LOOME_WB_URL
+    else process.env.LOOME_WB_URL = prevUrl
+    if (prevServe === undefined) delete process.env.LOOME_WB_SERVE_PY
+    else process.env.LOOME_WB_SERVE_PY = prevServe
+    if (prevWs === undefined) delete process.env.LOOME_WORKSPACE
+    else process.env.LOOME_WORKSPACE = prevWs
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
 })

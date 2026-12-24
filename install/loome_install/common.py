@@ -84,13 +84,20 @@ def repo_scope(path: Path) -> Scope:
     return Scope("repo", root, root / LOOME_DIRNAME)
 
 
-def active_scope(cwd: Path) -> Scope | None:
+def active_scope(cwd: Path | None) -> Scope | None:
     """The install in use at cwd: a repo install wins inside its repo."""
-    proc = safe_git(cwd, "rev-parse", "--show-toplevel", check=False)
-    if proc.returncode == 0:
-        repo = Path(proc.stdout.strip()).resolve()
-        if (repo / LOOME_DIRNAME / LEDGER_NAME).is_file():
-            return Scope("repo", repo, repo / LOOME_DIRNAME)
+    cwd_ok = False
+    if cwd is not None:
+        try:
+            cwd_ok = cwd.is_dir()
+        except OSError:
+            cwd_ok = False
+    if cwd_ok and cwd is not None:
+        proc = safe_git(cwd, "rev-parse", "--show-toplevel", check=False)
+        if proc.returncode == 0:
+            repo = Path(proc.stdout.strip()).resolve()
+            if (repo / LOOME_DIRNAME / LEDGER_NAME).is_file():
+                return Scope("repo", repo, repo / LOOME_DIRNAME)
     user = user_scope()
     if user.ledger.is_file():
         return user

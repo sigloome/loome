@@ -1,5 +1,7 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { statSync } from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
 import { promisify } from 'node:util'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -169,6 +171,29 @@ async function probeServe(baseUrl: string): Promise<boolean> {
   }
 }
 
+function isExistingDir(dir: string | undefined): dir is string {
+  if (!dir || !isAbsolute(dir)) return false
+  try {
+    return statSync(dir).isDirectory()
+  } catch {
+    return false
+  }
+}
+
+export function serveWorkDir(scriptPath?: string): string | undefined {
+  const trimmedScript = scriptPath?.trim()
+  const candidates = [
+    process.env.LOOME_WORKSPACE?.trim(),
+    trimmedScript && isAbsolute(trimmedScript) ? dirname(trimmedScript) : undefined,
+    process.env.HOME?.trim(),
+    process.env.USERPROFILE?.trim()
+  ]
+  for (const dir of candidates) {
+    if (isExistingDir(dir)) return dir
+  }
+  return undefined
+}
+
 export async function ensureServeRunning(): Promise<boolean> {
   const baseUrl = wbBaseUrl()
   if (await probeServe(baseUrl)) return true
@@ -176,7 +201,17 @@ export async function ensureServeRunning(): Promise<boolean> {
 
   ensureServeInFlight = (async () => {
     try {
-      const child = spawn('python3', ['-B', serveScriptPath()], {
+      let script = serveScriptPath()
+      if (!isAbsolute(script)) {
+        try {
+          script = resolve(script)
+        } catch {
+          // Keep script as-is if the parent cwd is already unavailable.
+        }
+      }
+      const cwd = serveWorkDir(script)
+      const child = spawn('python3', ['-B', script], {
+        ...(cwd ? { cwd } : {}),
         detached: true,
         stdio: 'ignore'
       })

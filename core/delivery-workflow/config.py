@@ -30,6 +30,22 @@ def git_toplevel(cwd: Path) -> Path | None:
     return Path(proc.stdout.strip()) if proc.returncode == 0 and proc.stdout.strip() else None
 
 
+def _safe_cwd() -> Path | None:
+    try:
+        return Path.cwd()
+    except OSError:
+        return None
+
+
+def _is_existing_dir(path: Path | None) -> bool:
+    if path is None:
+        return False
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
 def state_root() -> Path | None:
     env = os.environ.get("LOOME_STATE_ROOT")
     if env:
@@ -39,7 +55,7 @@ def state_root() -> Path | None:
         from loome_install.common import active_scope, resolve_state_root  # noqa: E402
     except ImportError:
         return None
-    scope = active_scope(Path.cwd())
+    scope = active_scope(_safe_cwd())
     if scope is None:
         return None
     root, _ = resolve_state_root(scope)
@@ -114,12 +130,15 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     top level (or the current directory), so intake works before a project is set up.
     """
     value = explicit or os.environ.get("LOOME_PROJECT_CONFIG")
-    base_cwd = cwd or Path.cwd()
-    top = git_toplevel(base_cwd)
+    base_cwd = cwd if cwd is not None else _safe_cwd()
+    top = git_toplevel(base_cwd) if _is_existing_dir(base_cwd) else None
     root: Path | None = None
     central = False
     if value:
-        path = Path(value).expanduser().resolve()
+        try:
+            path = Path(value).expanduser().resolve()
+        except OSError as exc:
+            raise ConfigError(f"cannot resolve project config {value!r}: {exc}") from exc
         if not path.is_file():
             raise ConfigError(f"project config not found: {path}")
     else:
@@ -129,7 +148,7 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
             path, root = found.config_dir / "project.json", found.project_root
             central = bool(found.central)
         if path is None or not path.is_file():
-            return Config(None, {}, top or base_cwd)
+            return Config(None, {}, top or (base_cwd if base_cwd is not None else Path.home()))
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except ValueError as exc:
