@@ -41,11 +41,15 @@ ACTIVE_CLUSTER_STATES = frozenset({"ready", "in_progress", "verifying"})
 OWNER_HELD_CLUSTER_STATES = frozenset({"intake", "needs_info", "deferred"})
 OPEN_CLUSTER_STATES = ACTIVE_CLUSTER_STATES | OWNER_HELD_CLUSTER_STATES
 _WAVE_SUFFIX_RE = re.compile(r":w(\d+)$")
-_AUTOPILOT_TOP_KEYS = frozenset(autopilot_config.DEFAULTS.keys()) - {"telemetry_triage"}
+_AUTOPILOT_TOP_KEYS = (
+    frozenset(autopilot_config.DEFAULTS.keys())
+    - frozenset(autopilot_config.DEFAULTS["telemetry_triage"].keys())
+    - {"telemetry_triage"}
+)
 
 # Canonical protocol-syntax headers emitted by `feedback.py` (never free-text intent matching).
 _TITLE_KIND_RE = re.compile(r"^\[([A-Za-z0-9_.:-]+)\]\s*(.*)$")
-_COMPONENT_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\s*:|\s+took\b|\s+|$)")
+_COMPONENT_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\s*:|\s+|$)")
 _HOSTS_RE = re.compile(r"\(hosts:\s*([^)]*)\)")
 _EVENTS_RE = re.compile(r":\s*(\d+)\s+events?\b")
 
@@ -318,6 +322,17 @@ def _create_and_accept_cluster_item(
     return promoted_id, str(current_status or ""), archived_ids
 
 
+def validate_proposal_origin(origin: dict[str, Any]) -> tuple[str, str]:
+    """Validate and return `(cluster_key, base_cluster_ref)` from a proposal HITL origin."""
+    key = str(origin.get("cluster_key") or "").strip()
+    base_cref = _base_cluster_ref(str(origin.get("cluster_ref") or origin.get("ref") or "").strip())
+    if not key or not base_cref:
+        raise work_items_mod.WorkItemError(
+            "telemetry_cluster origin is missing cluster_key or cluster_ref", "usage"
+        )
+    return key, base_cref
+
+
 def apply_proposal_answer(
     q: work_items_mod.WorkItems,
     origin: dict[str, Any],
@@ -335,12 +350,7 @@ def apply_proposal_answer(
         raise work_items_mod.WorkItemError(
             f"unsupported telemetry proposal choice {choice!r}; expected accept or decline", "usage"
         )
-    key = str(origin.get("cluster_key") or "").strip()
-    base_cref = _base_cluster_ref(str(origin.get("cluster_ref") or origin.get("ref") or "").strip())
-    if not key or not base_cref:
-        raise work_items_mod.WorkItemError(
-            "telemetry_cluster origin is missing cluster_key or cluster_ref", "usage"
-        )
+    key, base_cref = validate_proposal_origin(origin)
 
     cfg = effective_config(config)
     auto_promote_repos = [str(r).strip() for r in (cfg.get("auto_promote_repos") or []) if str(r).strip()]
@@ -498,7 +508,6 @@ def triage(
     clusters_out: list[dict[str, Any]] = []
 
     # 1. Stale idle telemetry archival (reuses existing `WorkItems.archive_stale`).
-    ref_by_id = {it["_id"]: it.get("ref") for it in q.all()}
     stale_res = q.archive_stale(
         bucket="telemetry",
         days=stale_days,
@@ -507,6 +516,10 @@ def triage(
         now_dt=now_dt,
     )
     stale_ids = {a.get("id") for a in (stale_res.get("archived") or []) if a.get("id")}
+
+    # 2. Load remaining open telemetry intake items and existing cluster items.
+    all_items = q.all()
+    ref_by_id = {it["_id"]: it.get("ref") for it in all_items}
     for entry in stale_res.get("archived") or []:
         eid = entry.get("id")
         archived.append({
@@ -514,9 +527,6 @@ def triage(
             "ref": entry.get("ref") or ref_by_id.get(eid),
             "reason": f"idle telemetry item for >{stale_days}d",
         })
-
-    # 2. Load remaining open telemetry intake items and existing cluster items.
-    all_items = q.all()
     active_cluster_bases: set[str] = set()
     owner_held_cluster_bases: set[str] = set()
     closed_cluster_at: dict[str, dt.datetime] = {}
@@ -602,14 +612,22 @@ def triage(
             opened_hitl = None
             already_open = key in existing_proposal_keys
             suppressed = False
-            if not already_open and key in closed_proposal_at:
-                prior_at = closed_proposal_at[key]
-                has_newer = any(
-                    (adt is not None and adt > prior_at)
-                    for adt in (_member_arrival_dt(m) for m in members)
-                )
-                if not has_newer:
+            if not already_open:
+                if base_cref in active_cluster_bases or base_cref in owner_held_cluster_bases:
                     suppressed = True
+                else:
+                    prior_candidates = [
+                        dt_val for dt_val in (closed_proposal_at.get(key), closed_cluster_at.get(base_cref))
+                        if dt_val is not None
+                    ]
+                    if prior_candidates:
+                        prior_at = max(prior_candidates)
+                        has_newer = any(
+                            (adt is not None and adt > prior_at)
+                            for adt in (_member_arrival_dt(m) for m in members)
+                        )
+                        if not has_newer:
+                            suppressed = True
             if apply and not already_open and not suppressed and hitl_open is not None:
                 opened_hitl = hitl_open(
                     hitl_type="triage_decision",

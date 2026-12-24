@@ -134,6 +134,23 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(autopilot_config.DEFAULTS["telemetry_triage"]["disabled_hosts"], [])
         self.assertEqual(telemetry_triage.DEFAULT_CONFIG["disabled_hosts"], [])
 
+        # Idempotency: passing effective_config() output back into effective_config() must preserve all fields.
+        custom = {
+            "enabled": False,
+            "interval_s": 1200,
+            "priority": "P2",
+            "stale_days": 14,
+            "disabled_hosts": ["codex"],
+            "auto_promote_repos": ["loome", "other"],
+            "proposal_kinds": ["permission"],
+            "min_cluster_items": 2,
+            "max_active_clusters": 3,
+        }
+        once = telemetry_triage.effective_config(custom)
+        twice = telemetry_triage.effective_config(once)
+        self.assertEqual(once, custom)
+        self.assertEqual(twice, custom)
+
     def test_auto_archive_fixed_disabled_host_and_stale(self) -> None:
         stale = _add_item(
             self.q,
@@ -354,6 +371,73 @@ class TelemetryTriageTests(unittest.TestCase):
         perm_prop4 = [p for p in res4["proposals"] if p["cluster_key"] == "permission:bash:loome"][0]
         self.assertFalse(perm_prop4["suppressed"])
         self.assertIsNotNone(perm_prop4["hitl_id"])
+
+    def test_proposal_suppressed_while_cluster_active_owner_held_and_pre_close(self) -> None:
+        p1 = _add_item(
+            self.q,
+            ref="fp:p_active1",
+            title="[permission] Bash: denied git push",
+            summary="Signal group fp:p_active1: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+            received_at=NOW.isoformat(),
+        )
+        opener = lambda **kw: hitl.open_item(self.sr, now=NOW, **kw)  # noqa: E731
+        res1 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener)
+        self.assertEqual(res1["counts"]["proposals"], 1)
+        h_id = res1["proposals"][0]["hitl_id"]
+        hitl.answer(self.sr, h_id, "accept", by="owner")
+        applied = telemetry_triage.apply_proposal_answer(
+            self.q, hitl.get(self.sr, h_id)["origin"], "accept", by="owner", now_dt=NOW,
+        )
+        cluster_id = applied["promoted_id"]
+        self.assertEqual(self.q.load(cluster_id)[0]["status"], "ready")
+
+        # 1. Signal arriving while cluster is active (`ready`) must be suppressed.
+        t_while_active = NOW + dt.timedelta(seconds=30)
+        p2 = _add_item(
+            self.q,
+            ref="fp:p_active2",
+            title="[permission] Bash: denied git push again",
+            summary="Signal group fp:p_active2: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+            received_at=t_while_active.isoformat(),
+        )
+        res_active = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=t_while_active, hitl_open=opener,
+        )
+        self.assertTrue(res_active["proposals"][0]["suppressed"])
+        self.assertIsNone(res_active["proposals"][0]["hitl_id"])
+
+        # 2. Signal while cluster is owner-held (`needs_info`) must also be suppressed.
+        self.q.mutate(cluster_id, lambda it: it.__setitem__("status", "needs_info") or {})
+        res_held = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=t_while_active, hitl_open=opener,
+        )
+        self.assertTrue(res_held["proposals"][0]["suppressed"])
+        self.assertIsNone(res_held["proposals"][0]["hitl_id"])
+
+        # 3. After cluster closes, pre-close signal (even though > proposal.created_at) stays suppressed.
+        self.q.mutate(cluster_id, lambda it: it.__setitem__("status", "ready") or {})
+        self.q.start(SimpleNamespace(id=cluster_id, by="autopilot", force=False), self.tmp, self.tmp)
+        self.q.complete(SimpleNamespace(id=cluster_id, by="autopilot", result="fixed"))
+        closed_dt = telemetry_triage._closed_cluster_dt(self.q.load(cluster_id)[0])
+        self.assertIsNotNone(closed_dt)
+        pre_close_ts = (closed_dt - dt.timedelta(seconds=5)).isoformat()
+        self.q.mutate(p2["id"], lambda it: it.__setitem__("updated_at", pre_close_ts) or {})
+        res_pre = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=closed_dt, hitl_open=opener,
+        )
+        self.assertTrue(res_pre["proposals"][0]["suppressed"])
+        self.assertIsNone(res_pre["proposals"][0]["hitl_id"])
+
+        # 4. Signal arriving strictly AFTER cluster closed opens a fresh wave proposal.
+        post_close_ts = (closed_dt + dt.timedelta(seconds=5)).isoformat()
+        self.q.mutate(p2["id"], lambda it: it.__setitem__("updated_at", post_close_ts) or {})
+        res_post = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=closed_dt + dt.timedelta(seconds=10), hitl_open=opener,
+        )
+        self.assertFalse(res_post["proposals"][0]["suppressed"])
+        self.assertIsNotNone(res_post["proposals"][0]["hitl_id"])
 
     def test_proposal_state_propagates_hitl_security_errors(self) -> None:
         items_file = hitl.items_path(self.sr)
@@ -677,6 +761,45 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertFalse(applied["data"]["dry_run"])
         self.assertEqual(applied["data"]["counts"]["promoted"], 1)
 
+        # CLI --priority P2 and --stale-days overrides must take effect (not be wiped by effective_config).
+        _add_item(
+            self.q,
+            ref="fp:cli_p2",
+            title="[tool_error] Edit: cli p2 test",
+            summary="Signal group fp:cli_p2: 2 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        stale_10 = _add_item(
+            self.q,
+            ref="fp:cli_stale10",
+            title="[tool_error] Read: old 10d",
+            summary="Signal group fp:cli_stale10: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+            received_at=(dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=10)).isoformat(),
+        )
+        # Raise max_active_clusters via autopilot.json so the second cluster can also promote.
+        ap_cfg.write_text(json.dumps({
+            "telemetry_triage": {"priority": "P1", "stale_days": 20, "max_active_clusters": 5}
+        }), encoding="utf-8")
+        p2_res = run_cli("triage-telemetry", "--priority", "P2", "--stale-days", "5", "--no-sync")
+        self.assertEqual(p2_res["data"]["priority"], "P2")
+        self.assertEqual(p2_res["data"]["counts"]["promoted"], 1)
+        self.assertEqual(self.q.load(p2_res["data"]["promoted"][0]["id"])[0]["priority"], "P2")
+        self.assertEqual(self.q.load(stale_10["id"])[0]["status"], "archived")
+
+        # Custom autopilot.json telemetry_triage priority ("P1") applies when CLI --priority is omitted.
+        _add_item(
+            self.q,
+            ref="fp:cli_p1",
+            title="[tool_error] Write: cli p1 test",
+            summary="Signal group fp:cli_p1: 2 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        p1_res = run_cli("triage-telemetry", "--no-sync")
+        self.assertEqual(p1_res["data"]["priority"], "P1")
+        self.assertEqual(p1_res["data"]["counts"]["promoted"], 1)
+        self.assertEqual(self.q.load(p1_res["data"]["promoted"][0]["id"])[0]["priority"], "P1")
+
     def test_cli_proposal_notify_and_hitl_answer_accept_and_decline(self) -> None:
         perm_sig = _add_item(
             self.q,
@@ -737,6 +860,61 @@ class TelemetryTriageTests(unittest.TestCase):
         nudge_loaded = self.q.load(nudge_sig["id"])[0]
         self.assertEqual(nudge_loaded["status"], "archived")
         self.assertIn("Declined telemetry proposal", nudge_loaded.get("archived_reason") or "")
+
+        # Re-answering closed accept after cluster completion must be an idempotent no-op (no :w2 minted).
+        self.q.start(SimpleNamespace(id=promoted_id, by="autopilot", force=False), self.tmp, self.tmp)
+        self.q.complete(SimpleNamespace(id=promoted_id, by="autopilot", result="done"))
+        wake_file = self.sr / "autopilot" / "wake" / f"intake-{promoted_id}"
+        wake_file.unlink()
+        re_acc = run_delivery("hitl", "answer", perm_h["id"], "accept", "--by", "owner")
+        self.assertIsNone(re_acc["data"]["telemetry_cluster"])
+        self.assertFalse(wake_file.exists())
+        base_perm_cref = telemetry_triage.cluster_ref("permission:bash:loome")
+        self.assertEqual(
+            [it for it in self.q.all() if str(it.get("ref") or "").startswith(base_perm_cref)],
+            [self.q.load(promoted_id)[0]],
+        )
+
+        # Re-answering closed decline after a new signal arrives must NOT archive the new signal.
+        new_nudge = _add_item(
+            self.q,
+            ref="fp:cli_nudge2",
+            title="[nudge] Edit: new rule reminder",
+            summary="Signal group fp:cli_nudge2: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        re_dec = run_delivery("hitl", "answer", nudge_h["id"], "decline", "--by", "owner")
+        self.assertIsNone(re_dec["data"]["telemetry_cluster"])
+        self.assertEqual(self.q.load(new_nudge["id"])[0]["status"], "intake")
+
+        # Re-answering with a different --priority or --reason must fail with usage error.
+        def run_delivery_err(*args: str) -> dict:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(DW / "delivery.py"), "--db", str(self.db_path),
+                 "--config", str(proj_cfg), *args],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            return json.loads(proc.stdout)
+
+        diff_prio = run_delivery_err("hitl", "answer", perm_h["id"], "accept", "--by", "owner", "--priority", "P2")
+        self.assertEqual(diff_prio["error"]["code"], "usage")
+        diff_reason = run_delivery_err("hitl", "answer", nudge_h["id"], "decline", "--by", "owner", "--reason", "other")
+        self.assertEqual(diff_reason["error"]["code"], "usage")
+
+        # Malformed origin on an open proposal fails BEFORE closing the HITL item.
+        bad_h = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Bad proposal",
+            body="missing cluster_key",
+            choices=["accept", "decline"],
+            origin={"kind": "record", "record_kind": "telemetry_cluster", "ref": "telemetry-cluster:x"},
+            now=NOW,
+        )
+        bad_ans = run_delivery_err("hitl", "answer", bad_h["id"], "accept", "--by", "owner")
+        self.assertEqual(bad_ans["error"]["code"], "usage")
+        self.assertEqual(hitl.get(self.sr, bad_h["id"])["status"], "open")
 
     def test_delivery_hook_missing_project_config_returns_cleanly(self) -> None:
         missing_cfg = self.tmp / "nonexistent-project.json"

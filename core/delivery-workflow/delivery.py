@@ -1412,11 +1412,28 @@ def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
         )
     if a.priority and a.priority not in work_items.PRIORITIES:
         raise work_items.WorkItemError(f"invalid priority {a.priority!r}", "usage")
+    telemetry_triage_mod.validate_proposal_origin(origin)
     rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
     rules = work_items.load_rules(rules_path) if rules_path else None
     q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     tt_cfg = telemetry_triage_mod.effective_config(autopilot_config.load(sr))
-    answered = hitl_items.answer(sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx)
+    was_open = item.get("status") == "open"
+    if was_open:
+        eff_priority = (a.priority or tt_cfg["priority"]) if a.choice == "accept" else a.priority
+        meta = {"priority": eff_priority, "reason": a.reason or a.text}
+    else:
+        meta = item.get("answer_meta")
+        if meta is not None and ((a.priority and a.priority != meta.get("priority"))
+                                 or (a.reason and a.reason != meta.get("reason"))):
+            raise work_items.WorkItemError(
+                f"{a.item_id} was already answered with a different priority or reason "
+                f"(priority {meta.get('priority')!r}, reason {meta.get('reason')!r})", "usage"
+            )
+    answered = hitl_items.answer(
+        sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx
+    )
+    if not was_open:
+        return {**answered, "telemetry_cluster": None, "warnings": []}
     applied = telemetry_triage_mod.apply_proposal_answer(
         q,
         origin,
