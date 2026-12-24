@@ -197,9 +197,6 @@ def escalated_work_item_ids(sr: Path | None) -> set[str]:
         return set()
 
 
-_escalated_work_item_ids = escalated_work_item_ids
-
-
 def _work_items(
     db: Any,
     project: str | None,
