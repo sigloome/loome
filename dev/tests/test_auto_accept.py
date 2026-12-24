@@ -43,6 +43,23 @@ def _git(cwd: Path, *args: str) -> str:
 
 
 class ConfigValidationTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        home = self.tmp / "home"
+        home.mkdir()
+        sr = self.tmp / "state"
+        sr.mkdir()
+        env = mock.patch.dict(os.environ, {
+            "HOME": str(home),
+            "CODEX_HOME": str(home / ".codex"),
+            "LOOME_STATE_ROOT": str(sr),
+        })
+        env.start()
+        self.addCleanup(env.stop)
+        os.environ.pop("LOOME_PROJECT_CONFIG", None)
+
     def test_wi_d69febf5_defaults_and_bool_shorthand(self):
         self.assertFalse(cfg_mod.validate_auto_accept(None)["enabled"])
         self.assertFalse(cfg_mod.validate_auto_accept(False)["enabled"])
@@ -119,6 +136,20 @@ class ConfigValidationTests(unittest.TestCase):
             with mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(Path(tmp) / "state")}):
                 self.assertFalse(cfg_mod.resolve_repo_auto_accept(root)["enabled"])
                 self.assertIsNone(self_apply.for_tick(str(root), "autopilot/x"))
+
+    def test_wi_d69febf5_symlinked_dev_dir_is_rejected(self):
+        root = self.tmp / "fake-loome-sym"
+        root.mkdir()
+        real_dev = self.tmp / "real-dev"
+        real_dev.mkdir()
+        (real_dev / "loome-project.json").write_text(json.dumps({
+            "delivery": {
+                "project": "fake-loome-sym",
+                "repositories": {"fake-loome-sym": {"auto_accept": True}},
+            },
+        }), encoding="utf-8")
+        (root / "dev").symlink_to(real_dev)
+        self.assertFalse(cfg_mod.resolve_repo_auto_accept(root)["enabled"])
 
     def test_wi_d69febf5_for_tick_gates_on_auto_accept_and_loome_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -209,6 +240,24 @@ class RecoveryDecisionTests(unittest.TestCase):
                 self.assertEqual(action, "hitl")
                 self.assertEqual(info["reason"], expected_reason)
 
+    def test_wi_d69febf5_zero_limit_policy_boundaries(self):
+        zero_policy = cfg_mod.validate_auto_accept({
+            "enabled": True,
+            "max_retries": 0,
+            "rebase_retries": 0,
+            "fetch_retries": 0,
+        })
+        for code, expected_reason in (
+            ("check_failed", "max_retries_exhausted"),
+            ("main_moved", "rebase_retries_exhausted"),
+            ("fetch_failed", "fetch_retries_exhausted"),
+        ):
+            with self.subTest(code=code):
+                action, info = autopilot._auto_accept_recovery(
+                    zero_policy, {}, {"ok": False, "code": code}, None, self.now,
+                )
+                self.assertEqual((action, info["reason"]), ("hitl", expected_reason))
+
 
 class FinishedLoopTests(unittest.TestCase):
     def setUp(self):
@@ -227,6 +276,7 @@ class FinishedLoopTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("LOOME_PROJECT_CONFIG", None)
         self.store = RunStore(autopilot.default_db_path(self.sr))
         self.now = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
         self.repo, self.clone, self.base = self._make_repo()
@@ -262,6 +312,7 @@ class FinishedLoopTests(unittest.TestCase):
         prompt = self.tmp / "orig-prompt.txt"
         prompt.write_text("Implement WI-d69febf5\n", encoding="utf-8")
         sa = {
+            "cwd": str(self.clone),
             "prompt_file": str(prompt),
             "autopilot": {
                 "item": {"id": "wi-1"},
@@ -409,6 +460,177 @@ class FinishedLoopTests(unittest.TestCase):
         self.assertEqual(aa["escalated_reason"], "missing_prompt_file")
         self.assertIn("missing_prompt_file", h4[0]["body"])
 
+    def test_wi_d69febf5_non_session_restart_bad_cwd_escalates(self):
+        # Missing or mismatched cwd escalates to H4 with concrete escalated_reason
+        self._make_row("r_bad_cwd")
+        sa_cwd = dict(self.store.get_run("r_bad_cwd")["start_args"])
+        sa_cwd.pop("cwd", None)
+        self.store.set_fields("r_bad_cwd", session_id=None, start_args=sa_cwd)
+        out3 = self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "AssertionError",
+        })
+        self.assertNotIn("auto_accept_retries", out3)
+        aa_cwd = self.store.get_run("r_bad_cwd")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa_cwd["escalated_reason"], "cwd_mismatch")
+
+    def test_wi_d69febf5_non_session_restart_launch_row_two_consecutive_restarts(self):
+        self._make_row("r_launch")
+        self.store.set_fields("r_launch", session_id=None)
+        out_ctx = {
+            "started": [], "manual": [], "warnings": [], "skipped": [],
+            "applied": [], "accepted": [], "cleaned": [], "items_opened": [], "denials": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        launched_prompts: list[str] = []
+
+        def _fake_launcher(args, _name):
+            if "--prompt-file" in args:
+                launched_prompts.append(args[args.index("--prompt-file") + 1])
+            return 4242
+
+        ctx = autopilot._Ctx(
+            self.sr, self.store, {}, items, None, _fake_launcher,
+            None, None, None, None, self.now, out_ctx,
+        )
+
+        # Round 1: _finished -> _launch_row
+        self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "First failure detail",
+        })
+        row1 = self.store.get_run("r_launch")
+        self.assertEqual(row1["status"], "queued")
+        self.assertEqual(autopilot._launch_row(ctx, row1), "started")
+        launched1 = self.store.get_run("r_launch")
+        ap1 = launched1["start_args"]["autopilot"]
+        self.assertNotIn("restart_attempt", ap1)
+        self.assertEqual(ap1["orig_prompt_file"], str(self.tmp / "orig-prompt.txt"))
+
+        # Simulate runner finishing round 1 and hitting a 2nd failure -> _finished -> _launch_row
+        self.store.transition("r_launch", ["running"], "ready", pid=None, pid_started_at=None, boot_time=None)
+        self._run_finished(lambda _r, _b: {
+            "ok": False, "code": "check_failed", "detail": "Second failure detail",
+        })
+        row2 = self.store.get_run("r_launch")
+        self.assertEqual(row2["status"], "queued")
+        self.assertEqual(autopilot._launch_row(ctx, row2), "started")
+        launched2 = self.store.get_run("r_launch")
+        ap2 = launched2["start_args"]["autopilot"]
+        self.assertNotIn("restart_attempt", ap2)
+        self.assertEqual(ap2["orig_prompt_file"], str(self.tmp / "orig-prompt.txt"))
+
+        # 2nd restart prompt uses original prompt, NOT nested 1st restart prompt
+        p2_text = Path(launched2["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Implement WI-d69febf5", p2_text)
+        self.assertIn("Second failure detail", p2_text)
+        self.assertNotIn("First failure detail", p2_text)
+        self.assertEqual(p2_text.count(autopilot.RESUME_PREAMBLE), 1)
+
+    def test_wi_d69febf5_left_and_auto_accept_continue_budgets_independent(self):
+        # Part A: prior reason='left' attempts do not consume auto_accept.max_retries (2)
+        self._make_row("r_indep_a")
+        sa = dict(self.store.get_run("r_indep_a")["start_args"])
+        sa["autopilot"]["auto_continue_attempts"] = 2
+        self.store.set_fields("r_indep_a", start_args=sa)
+        for expected_attempt in (1, 2):
+            out = self._run_finished(lambda _r, _b, i=expected_attempt: {
+                "ok": False, "code": "check_failed", "detail": f"fail {i}",
+            })
+            self.assertEqual(out["auto_accept_retries"][0]["attempt"], expected_attempt)
+            row = self.store.get_run("r_indep_a")
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["start_args"]["autopilot"]["auto_continue_attempts"], 2)
+            self.assertEqual(row["start_args"]["autopilot"]["auto_accept"]["continue_attempts"], expected_attempt)
+            self.store.transition("r_indep_a", ["queued"], "ready")
+
+        # 3rd failure exhausts auto_accept.max_retries=2 and escalates
+        self._run_finished(lambda _r, _b: {"ok": False, "code": "check_failed", "detail": "fail 3"})
+        self.assertEqual(len(self._open_h4()), 1)
+
+    def test_wi_d69febf5_auto_accept_attempts_do_not_exhaust_left_budget(self):
+        # Prior auto_accept continue_attempts do not trigger ac_stopped_now on reason='left'
+        self._make_row("r_indep_b")
+        sa_b = dict(self.store.get_run("r_indep_b")["start_args"])
+        sa_b["autopilot"]["auto_accept"] = {"continue_attempts": 3}
+        self.store.set_fields("r_indep_b", start_args=sa_b)
+        out_b = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        with mock.patch.object(autopilot, "_outcome", return_value={
+            "outcome": "done", "needs": [], "left": ["finish docs"], "error": None,
+        }), \
+                mock.patch.object(autopilot, "_auto_continue_settings", return_value=(True, 2)):
+            autopilot._finished(
+                self.sr, self.store, items, out_b,
+                self_apply=lambda _r, _b: {"ok": True, "sha": "c" * 40},
+                now=self.now,
+            )
+        row_b = self.store.get_run("r_indep_b")
+        self.assertEqual(row_b["status"], "queued")
+        self.assertEqual(out_b["auto_continued"][0]["reason"], "left")
+        self.assertEqual(row_b["start_args"]["autopilot"]["auto_continue_attempts"], 1)
+
+    def test_wi_d69febf5_non_loome_accept_failure_does_not_enter_auto_accept_recovery(self):
+        self._make_row("r_non_loome")
+        out = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(self.policy)), \
+                mock.patch.object(autopilot, "_auto_continue_settings", return_value=(False, 0)):
+            autopilot._finished(
+                self.sr, self.store, items, out,
+                self_apply=lambda _r, _b: None,
+                accept=lambda *_a: {"ok": False, "code": "review_must_fix", "detail": "missing doc", "review": "r.json"},
+                now=self.now,
+            )
+        self.assertNotIn("auto_accept_retries", out)
+        row = self.store.get_run("r_non_loome")
+        self.assertIsNone(row["start_args"]["autopilot"].get("auto_accept"))
+        h4 = self._open_h4()
+        self.assertEqual(len(h4), 1)
+        self.assertNotIn("Auto-accept escalated", h4[0]["body"])
+
+    def test_wi_d69febf5_send_and_retry_clear_stale_auto_accept_state(self):
+        # 1. `run send` on ready + `_messages` clears ap["auto_accept"]
+        self._make_row("r_send")
+        sa = dict(self.store.get_run("r_send")["start_args"])
+        sa["autopilot"]["auto_accept"] = {
+            "fetch_attempts": 1,
+            "escalated_reason": "fetch_retries_exhausted",
+        }
+        self.store.set_fields("r_send", start_args=sa)
+        autopilot.send(self.sr, "r_send", "please check again")
+        out = {"messages": [], "held_messages": [], "warnings": []}
+        autopilot._messages(self.sr, self.store, out)
+        row_send = self.store.get_run("r_send")
+        self.assertEqual(row_send["status"], "queued")
+        self.assertNotIn("auto_accept", row_send["start_args"]["autopilot"])
+
+        # 2. `run retry` on manual clears ap["auto_accept"]
+        self._make_row("r_retry")
+        sa_r = dict(self.store.get_run("r_retry")["start_args"])
+        sa_r["autopilot"]["auto_accept"] = {
+            "continue_attempts": 2,
+            "escalated_reason": "max_retries_exhausted",
+        }
+        self.store.set_fields("r_retry", status="manual", start_args=sa_r)
+        autopilot.retry(self.sr, "r_retry")
+        row_retry = self.store.get_run("r_retry")
+        self.assertEqual(row_retry["status"], "queued")
+        self.assertNotIn("auto_accept", row_retry["start_args"]["autopilot"])
+
+        # 3. Fresh settlement pops stale escalated_reason when auto_accept succeeds
+        self._make_row("r_fresh")
+        sa_f = dict(self.store.get_run("r_fresh")["start_args"])
+        sa_f["autopilot"]["auto_accept"] = {"escalated_reason": "stale_reason"}
+        self.store.set_fields("r_fresh", start_args=sa_f)
+        self._run_finished(lambda _r, _b: {"ok": True, "sha": "d" * 40})
+        aa_f = self.store.get_run("r_fresh")["start_args"]["autopilot"].get("auto_accept") or {}
+        self.assertNotIn("escalated_reason", aa_f)
+
     def test_wi_d69febf5_disallowed_custody_blocks_continue_run(self):
         self._make_row("r_custody")
         sa = dict(self.store.get_run("r_custody")["start_args"])
@@ -487,6 +709,7 @@ class SociableChainTests(unittest.TestCase):
         })
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("LOOME_PROJECT_CONFIG", None)
         self.store = RunStore(autopilot.default_db_path(self.sr))
         self.now = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
 
@@ -631,6 +854,87 @@ class SociableChainTests(unittest.TestCase):
         self.assertEqual(out["auto_accept_retries"][0]["action"], "continue_run")
         self.assertEqual(out["auto_accept_retries"][0]["code"], "check_failed")
         self.assertEqual([i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"], [])
+
+    def test_wi_d69febf5_logical_repo_name_auto_accept_false_skips_sync_and_async_self_apply(self):
+        repo, clone, base = self._make_loome_checkout(
+            project_json=json.dumps({
+                "delivery": {
+                    "project": "loome-proj",
+                    "repositories": {"loome": {"auto_accept": False}},
+                },
+            }),
+            dev_json=json.dumps({
+                "delivery": {
+                    "project": "loome",
+                    "repositories": {"loome": {"auto_accept": True}},
+                },
+            }),
+        )
+        sa = {
+            "autopilot": {
+                "item": {
+                    "id": "wi-1",
+                    "repos": [{"name": "loome", "repo": str(repo), "branch": "autopilot/x", "base": base}],
+                },
+                "repo": str(repo),
+                "repos": [{"name": "loome", "repo": str(repo), "clone": str(clone), "branch": "autopilot/x", "base": base}],
+                "branch": "autopilot/x",
+                "base": base,
+            },
+        }
+        self.store.create_run(
+            run_id="r_logical",
+            kind="background",
+            status="ready",
+            worktree=str(clone),
+            branch="autopilot/x",
+            session_id="sess-1",
+            work_item_ref="WI-d69febf5",
+            start_args=sa,
+        )
+        out = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+        with mock.patch.dict(os.environ, {"LOOME_SYNC_SELF_APPLY": "1"}), \
+                mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=AssertionError("must not launch async")), \
+                mock.patch.object(self_apply, "apply", side_effect=AssertionError("must not call apply")):
+            autopilot._finished(
+                self.sr, self.store, items, out,
+                self_apply=self_apply.for_tick, now=self.now,
+            )
+        self.assertEqual(out["applied"], [])
+        self.assertNotIn("active_maintenance", out)
+        h4 = [i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"]
+        self.assertEqual(len(h4), 1)
+
+    def test_wi_d69febf5_run_self_apply_exec_respects_logical_repo_name_true(self):
+        repo, _clone, base = self._make_loome_checkout(
+            project_json=json.dumps({
+                "delivery": {
+                    "project": "loome-proj",
+                    "repositories": {"loome": {"auto_accept": True}},
+                },
+            }),
+        )
+        spec_path = self.tmp / "spec_named.json"
+        out_path = self.tmp / "staging_named.json"
+        spec_path.write_text(json.dumps({
+            "state_root": str(self.sr),
+            "repo": str(repo),
+            "repo_name": "loome",
+            "branch": "autopilot/x",
+            "base_head": base,
+            "staging_path": str(out_path),
+            "result_path": str(self.tmp / "result_named.json"),
+        }), encoding="utf-8")
+        with mock.patch.object(self_apply, "apply", return_value={"ok": True, "sha": "e" * 40}) as mock_apply:
+            rc = autopilot._run_self_apply_exec(str(spec_path))
+        self.assertEqual(rc, 0)
+        mock_apply.assert_called_once_with(str(repo), "autopilot/x", origin="accepted")
+        res = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertTrue(res["ok"])
 
 
 if __name__ == "__main__":

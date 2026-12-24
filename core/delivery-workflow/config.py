@@ -299,7 +299,7 @@ def resolve_repo_auto_accept(
         if found:
             return policy
         dev_cfg = repo_path / "dev" / "loome-project.json"
-        if dev_cfg.is_file() and not dev_cfg.is_symlink():
+        if not dev_cfg.parent.is_symlink() and not dev_cfg.is_symlink() and dev_cfg.is_file():
             try:
                 loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path)
             except ConfigError:

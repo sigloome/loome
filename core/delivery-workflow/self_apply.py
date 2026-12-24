@@ -1,7 +1,8 @@
 """Apply a finished autopilot branch of loome's own repository (decisions D-4ba728c7, D-2d0de44c,
 D-17137585).
 
-When an autopilot run's repository is the loome source checkout, its branch is applied instead of
+When an autopilot run's repository is the loome source checkout with `auto_accept` enabled in its
+repository config (`delivery.repositories.<repo>.auto_accept`), its branch is applied instead of
 waiting for the owner's acceptance (H4): rebase onto `main` in a temporary worktree, run
 `dev/check.sh --changed <main>` (must print PASS), have a fresh agent review exactly those commits
 (apply_review.py, no must-fix item), fast-forward `main`, push `origin main`, then reinstall
@@ -426,14 +427,14 @@ def auto_accept_policy(repo: str | Path, *, name: str | None = None, conf=None) 
     return cfg_mod.resolve_repo_auto_accept(repo, conf=conf, name=name)
 
 
-def for_tick(repo: str, branch: str, *, origin: str = "accepted") -> dict | None:
+def for_tick(repo: str, branch: str, *, origin: str = "accepted", name: str | None = None) -> dict | None:
     """The tick's hook: None unless `repo` is a loome checkout with `auto_accept` enabled in its
     repository config (`delivery.repositories.<repo>.auto_accept`).
 
     Non-loome repositories return None here and continue to follow `delivery.policies.review_gate`
     via `acceptance.for_tick`.
     """
-    policy = auto_accept_policy(repo)
+    policy = auto_accept_policy(repo, name=name)
     if not policy.get("enabled") or not is_loome_checkout(repo):
         return None
     return apply(repo, branch) if origin == "accepted" else apply(repo, branch, origin=origin)

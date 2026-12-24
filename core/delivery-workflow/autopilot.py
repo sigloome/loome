@@ -23,10 +23,11 @@ message file under `autopilot/inbox/<run_id>/` plus a wake file, and the `messag
 queued messages of a stopped row into a resume prompt; `retry` re-queues a failed, manual or
 interrupted row; `stop` marks a running row `manual` (code `stopped`) before it signals the process.
 
-A ready branch of loome's own repository is applied by the `self_apply` hook (self_apply.py,
-D-4ba728c7) instead of waiting for acceptance, once its check and an independent review pass
-(D-2d0de44c); H4 opens only when one of them or a later step stops it. A branch of another
-repository is accepted by the `accept` hook (acceptance.py) when its work item's review gate is `auto`:
+A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept` enabled
+is applied by the `self_apply` hook (self_apply.py, D-4ba728c7) instead of waiting for acceptance,
+once its check and an independent review pass (D-2d0de44c); H4 opens only when one of them or a
+later step stops it. A branch of another repository is accepted by the `accept` hook (acceptance.py)
+when its work item's review gate is `auto`:
 the verdict is recorded and nothing is merged; H4 opens when a person accepts or the verdict is not clean.
 
 Only background rows are the tick's. Bot-queued chat runs are left alone for now: starting or
@@ -763,6 +764,7 @@ def _launch_self_apply_async(
     repo: str,
     branch: str,
     *,
+    repo_name: str | None = None,
     now: dt.datetime | None = None,
     origin: str = "accepted",
     reader: Any = None,
@@ -790,6 +792,7 @@ def _launch_self_apply_async(
     spec = {
         "run_id": run_id,
         "repo": repo,
+        "repo_name": repo_name,
         "branch": branch,
         "origin": origin,
         "base_head": base_head,
@@ -876,7 +879,7 @@ def _run_self_apply_exec(spec_path: str) -> int:
             except OSError:
                 pass
         try:
-            policy = self_apply_mod.auto_accept_policy(spec["repo"])
+            policy = self_apply_mod.auto_accept_policy(spec["repo"], name=spec.get("repo_name"))
             if not policy.get("enabled"):
                 out = {
                     "ok": False,
@@ -1958,6 +1961,7 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
                             "reason": reason, "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
             ap.pop("denials_gate_raised", None)
+            ap.pop("auto_accept", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa,
                                 exclude_custody=("abandoned", "releasing", "released")):
                 out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
@@ -4006,9 +4010,12 @@ def _launch_row(c: _Ctx, row: dict) -> str:
             _escalate(c.store, c.items, row, code, c.out, from_status="queued")
             return "manual"
         if restart:
+            if sa.get("prompt_file") and "orig_prompt_file" not in ap:
+                ap["orig_prompt_file"] = sa["prompt_file"]
             sa["prompt_file"] = resume["prompt_file"]
             ap["restart_messages"] = resume.get("messages", [])
-            ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
+            if not resume.get("auto_continue"):
+                ap["restart_attempt"] = True  # the launch gives the crash attempt back if its pool fails
     elif not sa.get("cwd") and not ap.get("item") and not ap.get("repro") and not ap.get("prep"):
         _fail_row(c, row, "no_start_args")
         return "manual"
@@ -5743,11 +5750,22 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
     return [items.gate(row, raised)["id"]] if raised else []
 
 
-def _self_apply(self_apply: Callable[[str, str], dict | None] | None, repo: str, branch: str) -> dict | None:
+def _is_real_self_apply_for_tick(self_apply: Callable[..., dict | None] | None) -> bool:
+    return (
+        self_apply is not None
+        and getattr(self_apply, "__module__", "") == "self_apply"
+        and getattr(self_apply, "__name__", "") == "for_tick"
+    )
+
+
+def _self_apply(self_apply: Callable[..., dict | None] | None, repo: str, branch: str,
+                *, repo_name: str | None = None) -> dict | None:
     """The self-apply hook's result for a ready branch (None: not loome's repository, the owner accepts)."""
     if self_apply is None:
         return None
     try:
+        if _is_real_self_apply_for_tick(self_apply):
+            return self_apply(repo, branch, name=repo_name)
         return self_apply(repo, branch)
     except Exception as exc:  # noqa: BLE001 - a failed apply falls back to the acceptance item
         return {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
@@ -5851,21 +5869,6 @@ def _read_review_must_fix(sr: Path, rel_path: str | None) -> str:
     return hitl.redact(text, AUTO_CONTINUE_MAX_DETAIL) if text else ""
 
 
-def _record_brought_back_shas(ap: dict, brought_entries: list[dict] | None) -> None:
-    """Record current clone HEAD SHAs in `ap['brought_back_shas']` before re-queuing a run."""
-    if not brought_entries:
-        return
-    brought_map = dict(ap.get("brought_back_shas") or {})
-    for entry in brought_entries:
-        repo_path, clone_path = entry.get("repo"), entry.get("clone")
-        if not (repo_path and clone_path):
-            continue
-        head_proc = _git(clone_path, "rev-parse", "HEAD", timeout=15)
-        if head_proc is not None and head_proc.returncode == 0 and head_proc.stdout.strip():
-            brought_map[str(repo_path)] = head_proc.stdout.strip()
-    ap["brought_back_shas"] = brought_map
-
-
 def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome: dict,
                           detail: str = "", findings: str = "",
                           review_path: str | None = None) -> str:
@@ -5925,6 +5928,8 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
                          brought_entries: list[dict] | None = None,
                          gate_raised: bool = False,
                          max_attempts_override: int | None = None,
+                         attempt_count: int | None = None,
+                         track_attempts: bool = True,
                          allow_restart: bool = False,
                          review_path: str | None = None,
                          ap_updates: dict | None = None) -> str:
@@ -5967,12 +5972,22 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
         return "not_continued"
     use_resume = bool(_session(row))
     orig_task = ""
+    orig_prompt_path = ap.get("orig_prompt_file") or sa.get("prompt_file")
     if not use_resume:
         if not allow_restart:
             ap["auto_continue_blocked_reason"] = "missing_session"
             return "not_continued"
         try:
-            pfile = Path(sa["prompt_file"])
+            cwd_val = sa.get("cwd")
+            wt_val = row.get("worktree")
+            if not cwd_val or not wt_val or not Path(cwd_val).samefile(wt_val):
+                ap["auto_continue_blocked_reason"] = "cwd_mismatch"
+                return "not_continued"
+        except (TypeError, OSError, ValueError):
+            ap["auto_continue_blocked_reason"] = "cwd_unreadable"
+            return "not_continued"
+        try:
+            pfile = Path(orig_prompt_path)
             orig_task = (pfile.read_text(encoding="utf-8")
                          if pfile.is_file() and not pfile.is_symlink() else "")
         except (KeyError, TypeError, OSError, ValueError):
@@ -5980,9 +5995,10 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
         if not orig_task.strip():
             ap["auto_continue_blocked_reason"] = "missing_prompt_file"
             return "not_continued"
-    n = int(ap.get("auto_continue_attempts") or 0)
+    n = int(attempt_count if attempt_count is not None else (ap.get("auto_continue_attempts") or 0))
     if n >= max_attempts:
-        ap["auto_continue_stopped"] = "max_attempts"
+        if track_attempts:
+            ap["auto_continue_stopped"] = "max_attempts"
         ap["auto_continue_blocked_reason"] = "max_retries_exhausted"
         _log(sr, "auto_continue_exhausted", run_id=row["run_id"], reason=reason, attempts=n, max_attempts=max_attempts)
         return "not_continued"
@@ -5993,7 +6009,8 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     fp = hashlib.sha256(f"{reason}|{head_sha}|{payload_text}".encode("utf-8")).hexdigest()[:16]
     history = list(ap.get("auto_continue_history") or [])
     if history and isinstance(history[-1], dict) and history[-1].get("fingerprint") == fp:
-        ap["auto_continue_stopped"] = "loop_detected"
+        if track_attempts:
+            ap["auto_continue_stopped"] = "loop_detected"
         ap["auto_continue_blocked_reason"] = "loop_detected"
         _log(sr, "auto_continue_loop_detected", run_id=row["run_id"], reason=reason, head=head_sha, fingerprint=fp)
         return "not_continued"
@@ -6011,13 +6028,20 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
         else _resume_text(next_ap, RESUME_PREAMBLE, orig_task, prompt_body)
     )
     prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", full_prompt)
-    next_ap["auto_continue_attempts"] = next_attempt
+    if track_attempts:
+        next_ap["auto_continue_attempts"] = next_attempt
+    if not use_resume and orig_prompt_path:
+        next_ap["orig_prompt_file"] = str(orig_prompt_path)
     next_ap["auto_continue_history"] = [
         *history[-19:],
         {"attempt": next_attempt, "reason": reason, "fingerprint": fp, "head": head_sha,
          "at": _iso(now or _utcnow())},
     ]
-    next_ap["resume"] = {"prompt_file": prompt_path, "reason": "auto_continue" if use_resume else "restart"}
+    next_ap["resume"] = {
+        "prompt_file": prompt_path,
+        "reason": "auto_continue" if use_resume else "restart",
+        **({"auto_continue": True} if not use_resume else {}),
+    }
     next_ap.pop("processed", None)
     next_ap.pop("denials_gate_raised", None)
     next_ap.pop("accepted", None)
@@ -6164,12 +6188,15 @@ def _settle_self_apply_result(
     aa_state = dict(ap.get("auto_accept") or {}) if aa_enabled else {}
     if aa_enabled:
         aa_state.pop("next_retry_at", None)
-    failure_res = (
-        applied if (applied is not None and not applied.get("ok"))
-        else (accepted if (accepted is not None and not accepted.get("ok")) else None)
-    )
-    if not ac_stopped_now and aa_enabled and failure_res is not None:
+        aa_state.pop("escalated_reason", None)
+        if isinstance(ap.get("auto_accept"), dict):
+            ap["auto_accept"].pop("escalated_reason", None)
+    else:
+        ap.pop("auto_accept", None)
+    if not ac_stopped_now and aa_enabled and applied is not None and not applied.get("ok"):
+        failure_res = applied
         aa_candidate = dict(aa_state)
+        prior_continue_attempts = int(aa_state.get("continue_attempts") or 0)
         action, aa_info = _auto_accept_recovery(
             aa_policy, aa_candidate, failure_res, ap.get("outcome"), cur_now,
         )
@@ -6202,6 +6229,8 @@ def _settle_self_apply_result(
                 brought_entries=changed,
                 gate_raised=gate_raised,
                 max_attempts_override=int(aa_policy.get("max_retries") or 0),
+                attempt_count=prior_continue_attempts,
+                track_attempts=False,
                 allow_restart=True,
                 review_path=failure_res.get("review"),
                 ap_updates={"auto_accept": aa_candidate},
@@ -6356,11 +6385,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               reader: Any = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
-    committed. A ready branch of loome's own repository is applied by `self_apply`
-    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check, review or a later step
-    stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
-    verdict is not clean. Quota-waiting
-    rows are `quota_runs`' and never touched here."""
+    committed. A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept`
+    enabled is applied by `self_apply` instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check,
+    review or a later step stops it. Another repository's branch goes to `accept`; H4 opens when a
+    person accepts it or the verdict is not clean. Quota-waiting rows are `quota_runs`' and never
+    touched here."""
     active_maint, reaped = _poll_self_apply(sr, now=now, reader=reader)
     if active_maint is not None:
         out["active_maintenance"] = active_maint
@@ -6587,7 +6616,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     continue
                                 try:
                                     active_maint = _launch_self_apply_async(
-                                        sr, row["run_id"], target["repo"], target["branch"], now=now, reader=reader,
+                                        sr, row["run_id"], target["repo"], target["branch"],
+                                        repo_name=target.get("name"), now=now, reader=reader,
                                     )
                                 except Exception as exc:  # noqa: BLE001 - launch failure falls back to H4
                                     applied = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
@@ -6605,7 +6635,13 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                             else:
-                                applied = _self_apply(self_apply, target["repo"], target["branch"])
+                                if not aa_enabled and _is_real_self_apply_for_tick(self_apply):
+                                    applied = None
+                                else:
+                                    applied = _self_apply(
+                                        self_apply, target["repo"], target["branch"],
+                                        repo_name=target.get("name"),
+                                    )
                                 ap.pop("accepted", None)  # an earlier verdict was on other commits
                                 accepted = _accept(accept, row, target) if applied is None else None
                         else:
@@ -8601,6 +8637,7 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
         ap.pop("hold_messages", None)
         ap.pop("save", None)
         ap.pop("cleaned", None)
+        ap.pop("auto_accept", None)
         ap["resume"] = {
             "prompt_file": _prompt_file(sr, f"{run_id}-followup", _resume_text(ap, *(t for _p, t in msgs))),
             "reason": "follow_up",
@@ -8758,6 +8795,7 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
     ap.pop("denials_gate_raised", None)
     ap.pop("hold_messages", None)
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
+    ap.pop("auto_accept", None)
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released"), **extra_fields):
