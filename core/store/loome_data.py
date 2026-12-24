@@ -193,12 +193,22 @@ def query_records(db, args, warnings: list[str]):
                     type_=args.type, decision_scope=args.scope, decision_origin=args.origin, stage=args.stage,
                     branch=args.branch, visibility=args.visibility, parent=args.parent)
     total = len(out)
-    out = out[args.offset:]
-    if args.limit:
-        out = out[:args.limit]
+    folded_ai: list[dict] = []
+    if args.kind == "decision" and args.limit:
+        ranked = ops.rank_decisions_by_origin(out)
+        selected = ops.select_decisions_for_context(ranked[args.offset:], limit=args.limit)
+        out = selected["kept"]
+        folded_ai = selected["folded"]
+    else:
+        out = out[args.offset:]
+        if args.limit:
+            out = out[:args.limit]
     if len(out) < total:
-        warnings.append(f"showing {len(out)} of {total} matching records "
-                        "(--offset and --limit page through them)")
+        msg = (f"showing {len(out)} of {total} matching records "
+               "(--offset and --limit page through them)")
+        if folded_ai:
+            msg += f"; folded {len(folded_ai)} ai_recommended decision(s)"
+        warnings.append(msg)
     clip = brief_clip(args)
     if clip is not None:
         return [ops.brief(item, clip) for item in out]

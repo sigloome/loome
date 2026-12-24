@@ -51,8 +51,11 @@ def _norm(text) -> str:
 
 def _short(rec: dict) -> dict:
     data = rec.get("data", {})
+    origin = data.get("decision_origin")
     out = {**numbers(rec), "alias": rec["alias"], "title": data.get("title"),
-           "status": data.get("status")}
+           "status": data.get("status"),
+           "origin_weight": store_model.decision_origin_weight(origin),
+           "foldable": origin == "ai_recommended"}
     for key in ("type", "scope", "stage", "decided_by", "decision_origin", "repos", "legacy", "decision", "scopes"):
         if data.get(key):
             out[key] = data[key]
@@ -379,9 +382,14 @@ def check(db, work_item: str, paths: list[str] | None = None) -> dict:
 
     cross_stage = _find_cross_stage_candidates(db, in_force, full_by_id)
 
+    ordered_found = sorted(
+        found.values(),
+        key=lambda r: (-store_model.decision_origin_weight(r["data"].get("decision_origin")), r["alias"]),
+    )
+
     return {
         "work_item": {**numbers(it), "alias": it["alias"], "title": it["data"].get("title")},
-        "decisions": [{**_short(r), "via": via[r["id"]]} for r in found.values()],
+        "decisions": [{**_short(r), "via": via[r["id"]]} for r in ordered_found],
         "findings": findings,
         "conflicts": conflicts,
         "cross_stage_candidates": cross_stage,

@@ -1,8 +1,15 @@
-"""Tests for optional `decision_origin` provenance on decisions and ADRs."""
+"""Tests for optional `decision_origin` provenance on decisions and ADRs [WI-e48ed3e6].
+
+Covers model validation, `loome_data.py` CLI (`--origin` and `--limit` recall ranking/folding),
+`loome_decisions.py record --origin`, `decision_promote`, `decision_check`, `checks.select`,
+`feedback._stalled_chains`, and the `review-desk` sibling writer. All CLI subprocesses run
+with isolated `HOME`, `CODEX_HOME`, `LOOME_STATE_ROOT`, and git config.
+"""
 
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -29,8 +36,41 @@ DECISIONS_CLI = REPO / "core" / "decisions" / "loome_decisions.py"
 REVIEW_DESK_RECORD = REPO / "adapters" / "review-desk" / "tools" / "record_decision.py"
 
 
+def _isolated_env(root: Path) -> dict[str, str]:
+    """Build a minimal isolated env for subprocess CLI tests without touching user config."""
+    fake_home = root / "home"
+    fake_codex = root / "codex-home"
+    fake_state = root / "state"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_codex.mkdir(parents=True, exist_ok=True)
+    fake_state.mkdir(parents=True, exist_ok=True)
+    gitconfig = root / "gitconfig"
+    gitconfig.write_text(
+        "[user]\n\tname = Test User\n\temail = test-user@example.com\n",
+        encoding="utf-8",
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("HOME", "CODEX_HOME", "LOOME_STATE_ROOT", "LOOME_DATA_DB", "GIT_CONFIG_GLOBAL")
+    }
+    env.update(
+        {
+            "HOME": str(fake_home),
+            "CODEX_HOME": str(fake_codex),
+            "LOOME_STATE_ROOT": str(fake_state),
+            "GIT_CONFIG_GLOBAL": str(gitconfig),
+            "GIT_CONFIG_NOSYSTEM": "1",
+        }
+    )
+    return env
+
+
 class DecisionOriginModelTests(unittest.TestCase):
+    """[WI-e48ed3e6] Model validation and origin weighting helpers."""
+
     def test_validate_accepts_valid_values_omits_legacy_and_clears_null(self):
+        """[WI-e48ed3e6] Accept valid origins, keep legacy records valid, clear on null."""
         self.assertEqual(
             store_model.DECISION_ORIGINS,
             ("user_override", "user_authored", "ai_recommended"),
@@ -52,6 +92,7 @@ class DecisionOriginModelTests(unittest.TestCase):
         self.assertNotIn("decision_origin", cleared)
 
     def test_validate_rejects_invalid_origin(self):
+        """[WI-e48ed3e6] Reject unknown decision_origin values."""
         with self.assertRaises(store_model.ModelError) as ctx:
             store_model.validate(
                 "decision",
@@ -60,6 +101,7 @@ class DecisionOriginModelTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "invalid")
 
     def test_origin_weights_and_context_truncation_folding(self):
+        """[WI-e48ed3e6] Weight user_override > user_authored > unlabeled > ai_recommended."""
         self.assertGreater(
             store_model.decision_origin_weight("user_override"),
             store_model.decision_origin_weight("user_authored"),
@@ -89,13 +131,16 @@ class DecisionOriginModelTests(unittest.TestCase):
 
 
 class DecisionOriginCLITests(unittest.TestCase):
+    """[WI-e48ed3e6] Isolated CLI tests for loome_data.py and loome_decisions.py."""
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
+        self.env = _isolated_env(self.tmp)
         self.db = self.tmp / "store.db"
-        self.state = self.tmp / "state"
+        self.state = Path(self.env["LOOME_STATE_ROOT"])
         self.capture = self.state / "capture"
-        self.capture.mkdir(parents=True)
+        self.capture.mkdir(parents=True, exist_ok=True)
         self.data("init")
 
     def tearDown(self):
@@ -104,7 +149,7 @@ class DecisionOriginCLITests(unittest.TestCase):
     def data(self, *args, expect: int = 0):
         proc = subprocess.run(
             [sys.executable, "-B", str(DATA_CLI), "--db", str(self.db), *map(str, args)],
-            capture_output=True, text=True, cwd=self.tmp,
+            capture_output=True, text=True, cwd=self.tmp, env=self.env,
         )
         self.assertEqual(proc.returncode, expect, f"{args}: {proc.stdout}\n{proc.stderr}")
         return json.loads(proc.stdout)
@@ -112,7 +157,7 @@ class DecisionOriginCLITests(unittest.TestCase):
     def decisions(self, *args, expect: int = 0):
         proc = subprocess.run(
             [sys.executable, "-B", str(DECISIONS_CLI), *map(str, args)],
-            capture_output=True, text=True, cwd=self.tmp,
+            capture_output=True, text=True, cwd=self.tmp, env=self.env,
         )
         self.assertEqual(proc.returncode, expect, f"{args}: {proc.stdout}\n{proc.stderr}")
         return json.loads(proc.stdout)
@@ -132,6 +177,7 @@ class DecisionOriginCLITests(unittest.TestCase):
             fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def test_store_cli_add_update_and_query_by_origin(self):
+        """[WI-e48ed3e6] Add/update/query decision records by --origin and --origin none."""
         r_override = self.data(
             "add", "decision", "--title", "Override default", "--status", "decided",
             "--type", "technical", "--scope", "loome", "--origin", "user_override",
@@ -163,7 +209,33 @@ class DecisionOriginCLITests(unittest.TestCase):
         )
         self.assertEqual(bad["error"]["code"], "invalid")
 
+    def test_store_cli_query_limit_ranks_and_folds_ai_recommended(self):
+        """[WI-e48ed3e6] Wire origin ranking and folding into query_records under --limit."""
+        r_ai = self.data(
+            "add", "decision", "--title", "AI default", "--status", "decided",
+            "--type", "technical", "--scope", "loome", "--origin", "ai_recommended",
+        )["data"]["record"]
+        self.data(
+            "add", "decision", "--title", "Legacy row", "--status", "decided",
+            "--type", "technical", "--scope", "loome",
+        )
+        r_authored = self.data(
+            "add", "decision", "--title", "User authored", "--status", "decided",
+            "--type", "technical", "--scope", "loome", "--origin", "user_authored",
+        )["data"]["record"]
+        r_override = self.data(
+            "add", "decision", "--title", "User override", "--status", "decided",
+            "--type", "technical", "--scope", "loome", "--origin", "user_override",
+        )["data"]["record"]
+
+        env = self.data("q", "--kind", "decision", "--limit", "2", "--brief")
+        kept = env["data"]
+        self.assertEqual([r["alias"] for r in kept], [r_override["alias"], r_authored["alias"]])
+        self.assertTrue(any("folded 1 ai_recommended decision(s)" in w for w in env["warnings"]))
+        self.assertNotIn(r_ai["alias"], [r["alias"] for r in kept])
+
     def test_decisions_record_cli_origin_flag_and_backwards_compatibility(self):
+        """[WI-e48ed3e6] Record decisions with --origin and isolate default decided_by."""
         self._write_ledger("cap-1", "No, use SQLite directly instead of Postgres.")
         self._write_ledger("cap-2", "Sounds good, keep the default.")
 
@@ -174,6 +246,7 @@ class DecisionOriginCLITests(unittest.TestCase):
             "--origin", "user_override",
         )["data"]
         self.assertEqual(res_override["record"]["data"]["decision_origin"], "user_override")
+        self.assertEqual(res_override["record"]["data"]["decided_by"], "human:test-user")
 
         res_legacy = self.decisions(
             "record", "--state-root", str(self.state), "--db", str(self.db),
@@ -192,6 +265,7 @@ class DecisionOriginCLITests(unittest.TestCase):
         self.assertEqual(bad["error"]["code"], "usage")
 
     def test_parser_exposes_origin_choices(self):
+        """[WI-e48ed3e6] Parser exposes --origin choices matching store model."""
         parser = loome_decisions.build_parser()
         args = parser.parse_args([
             "record", "--ledger-id", "cap-1", "--type", "technical", "--scope", "loome",
@@ -202,7 +276,10 @@ class DecisionOriginCLITests(unittest.TestCase):
 
 
 class DecisionOriginWorkflowTests(unittest.TestCase):
+    """[WI-e48ed3e6] Workflow propagation and prioritization for decision_origin."""
+
     def test_promote_and_check_preserve_decision_origin(self):
+        """[WI-e48ed3e6] decision_promote and decision_check preserve and rank decision_origin."""
         src = {
             "title": "Use local queue",
             "status": "decided",
@@ -218,8 +295,48 @@ class DecisionOriginWorkflowTests(unittest.TestCase):
 
         short = decision_check._short({"alias": "D-1", "data": promoted})
         self.assertEqual(short["decision_origin"], "user_override")
+        self.assertEqual(short["origin_weight"], 3)
+        self.assertFalse(short["foldable"])
+
+        wi = {"id": "wi-1", "alias": "WI-1", "kind": "work_item", "data": {"title": "Test WI"}}
+        d_ai = {
+            "id": "dec-ai",
+            "alias": "D-1",
+            "data": {
+                "title": "AI default",
+                "status": "decided",
+                "decision_origin": "ai_recommended",
+            },
+        }
+        d_override = {
+            "id": "dec-ov",
+            "alias": "D-9",
+            "data": {
+                "title": "User override",
+                "status": "decided",
+                "decision_origin": "user_override",
+            },
+        }
+
+        class FakeCheckDB:
+            def get(self, ref):
+                if ref == "wi-1":
+                    return wi
+                return {"id": ref, "links": {"out": []}}
+
+            def get_many(self, ids):
+                return [{"id": i, "links": {"out": []}} for i in ids]
+
+            def run(self, *args):
+                return [d_ai, d_override]
+
+        res = decision_check.check(FakeCheckDB(), "wi-1")
+        self.assertEqual([d["alias"] for d in res["decisions"]], ["D-9", "D-1"])
+        self.assertTrue(res["decisions"][1]["foldable"])
+        self.assertFalse(res["decisions"][0]["foldable"])
 
     def test_checks_select_and_feedback_stalled_prioritize_user_origins(self):
+        """[WI-e48ed3e6] checks.select and feedback._stalled_chains prioritize user origins."""
         records = [
             {
                 "id": "dec-ai",
@@ -289,10 +406,12 @@ class DecisionOriginWorkflowTests(unittest.TestCase):
         self.assertFalse(without_checks[0]["foldable"])
 
     def test_review_desk_sibling_accepts_origin_flag(self):
-        proc = subprocess.run(
-            [sys.executable, "-B", str(REVIEW_DESK_RECORD), "--help"],
-            capture_output=True, text=True,
-        )
+        """[WI-e48ed3e6] review-desk sibling record_decision.py exposes --origin."""
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(REVIEW_DESK_RECORD), "--help"],
+                capture_output=True, text=True, env=_isolated_env(Path(tmp)),
+            )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("--origin", proc.stdout)
         self.assertIn("user_override", proc.stdout)
