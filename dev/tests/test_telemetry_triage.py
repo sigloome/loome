@@ -20,8 +20,10 @@ for _p in (str(ROOT), str(DW)):
         sys.path.insert(0, _p)
 
 import autopilot  # noqa: E402
+import config as config_mod  # noqa: E402
 import data as data_mod  # noqa: E402
 import delivery  # noqa: E402
+import feedback as feedback_mod  # noqa: E402
 import signals  # noqa: E402
 import telemetry_triage  # noqa: E402
 import work_items  # noqa: E402
@@ -362,8 +364,8 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertTrue(perm_prop3["suppressed"])
         self.assertIsNone(perm_prop3["hitl_id"])
 
-        # A newer signal arriving AFTER the closed proposal's created_at re-opens a fresh proposal.
-        future_ts = (NOW + dt.timedelta(seconds=60)).isoformat()
+        # A newer signal arriving AFTER the closed proposal's updated_at re-opens a fresh proposal.
+        future_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
         self.q.mutate(p1["id"], lambda it: it.__setitem__("updated_at", future_ts) or {})
         res4 = telemetry_triage.triage(
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
@@ -922,6 +924,87 @@ class TelemetryTriageTests(unittest.TestCase):
         out = hooks["intake_telemetry_triage"](sr=self.sr, now_dt=NOW)
         self.assertEqual(out["counts"]["promoted"], 0)
         self.assertEqual(out["counts"]["scanned"], 0)
+
+    def test_completed_promoted_cluster_not_flagged_by_feedback_reconcile(self) -> None:
+        _add_item(
+            self.q,
+            ref="fp:reg_cluster1",
+            title="[tool_error] Bash: reconcile regression check",
+            summary="Signal group fp:reg_cluster1: 3 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        res = telemetry_triage.triage(
+            self.q,
+            sr=self.sr,
+            config={"auto_promote_repos": ["loome"], "min_cluster_items": 1, "max_active_clusters": 2},
+            apply=True,
+            now_dt=NOW,
+        )
+        self.assertEqual(len(res["promoted"]), 1)
+        promoted_id = res["promoted"][0]["id"]
+        cluster_item = self.q.load(promoted_id)[0]
+        self.assertEqual(cluster_item["source"], "other")
+        self.assertEqual(cluster_item["bucket"], "work")
+        self.assertTrue(cluster_item["ref"].startswith("telemetry-cluster:"))
+
+        # Complete the promoted cluster without setting fixed_in (as autopilot does).
+        self.q.start(SimpleNamespace(id=promoted_id, by="autopilot", force=False), self.tmp, self.tmp)
+        self.q.complete(SimpleNamespace(id=promoted_id, by="autopilot", result="fixed"))
+        self.assertIsNone(self.q.load(promoted_id)[0].get("fixed_in"))
+
+        # Also add an unaccepted telemetry-cluster work item in intake to verify it is not counted as triage_telemetry_intake.
+        self.q.add(SimpleNamespace(
+            source="other",
+            ref="telemetry-cluster:tool_error:bash:loome:w2",
+            title="[telemetry-cluster] tool_error:bash:loome",
+            summary="Pending cluster item",
+            bucket="work",
+            type="improvement",
+            kind="improvement",
+            repo=["loome"],
+            priority="P3",
+            requester="autopilot:telemetry",
+            assignee=None,
+            link=[],
+            received_at=None,
+            due=None,
+            trigger=None,
+            by="autopilot:telemetry",
+            status="intake",
+            visibility="private",
+            parent=None,
+            channel_origin=None,
+            callback=[],
+            input_id=None,
+            subject_version=None,
+            derived_from=[],
+            depends_on=[],
+            blocks_release=[],
+            warns_release=[],
+            pre_release=[],
+            pre_release_mode=None,
+        ))
+
+        proj_cfg = self.tmp / "project.json"
+        proj_cfg.write_text(json.dumps({
+            "delivery": {
+                "project": "loome",
+                "pipeline": {"preset": "full@1"},
+            },
+        }), encoding="utf-8")
+        conf = config_mod.load(explicit=str(proj_cfg), cwd=self.tmp)
+        rec = feedback_mod.reconcile(
+            conf,
+            self.db,
+            self.sr,
+            user_root=self.tmp / "user",
+            loome_root=ROOT,
+            now_dt=NOW,
+        )
+        self.assertEqual(rec["stalled"]["merged_without_fixed_in"], [])
+        actions = [a["action"] for a in rec["next_actions"]]
+        self.assertNotIn("record_fixed_in", actions)
+        self.assertNotIn("triage_telemetry_intake", actions)
 
 
 if __name__ == "__main__":

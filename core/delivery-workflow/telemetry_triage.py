@@ -256,7 +256,7 @@ def _create_and_accept_cluster_item(
 ) -> tuple[str, str, list[str]]:
     """Create a cluster work item, accept it with `auto_start=True`, and archive members if active."""
     add_res = q.add(SimpleNamespace(
-        source="telemetry",
+        source="other",
         ref=cref,
         title=title,
         summary=summary,
@@ -470,11 +470,11 @@ def _proposal_state(sr: Path | None) -> tuple[set[str], dict[str, dt.datetime]]:
         if entry.get("status") == "open":
             open_keys.add(ck)
         else:
-            created_dt = _parse_iso_dt(entry.get("created_at"))
-            if created_dt is not None:
+            closed_dt = _parse_iso_dt(entry.get("updated_at") or entry.get("created_at"))
+            if closed_dt is not None:
                 prev = latest_closed_at.get(ck)
-                if prev is None or created_dt > prev:
-                    latest_closed_at[ck] = created_dt
+                if prev is None or closed_dt > prev:
+                    latest_closed_at[ck] = closed_dt
     return open_keys, latest_closed_at
 
 
