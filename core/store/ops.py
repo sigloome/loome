@@ -289,7 +289,7 @@ TEXT_FIELDS = ("title", "body", "summary", "question", "recommendation", "decisi
 
 def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=None,
           text=None, include_superseded=False, repo=None, decision_type=None,
-          decision_scope=None, type_=None, stage=None, branch=None,
+          decision_scope=None, decision_origin=None, type_=None, stage=None, branch=None,
           visibility=None, parent=None) -> list[dict]:
     # type_ (alias decision_type): a decision label (model.DECISION_TYPES), a work_item type
     # (model.WORK_ITEM_TYPES), or model.UNTYPED (`"none"`) for records without one.
@@ -339,6 +339,9 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
                 continue
         if decision_scope and (rec["kind"] != "decision"
                                or data.get("scope") != (None if decision_scope == UNTYPED else decision_scope)):
+            continue
+        if decision_origin and (rec["kind"] != "decision"
+                                or data.get("decision_origin") != (None if decision_origin == UNTYPED else decision_origin)):
             continue
         if visibility and (rec["kind"] != "work_item" or data.get("visibility") != visibility):
             continue
@@ -417,6 +420,7 @@ def brief(item: dict, clip: int) -> dict:
            "type": data.get("type") if item.get("kind") in ("decision", "work_item") else None,
            "visibility": data.get("visibility") if item.get("kind") == "work_item" else None,
            "scope": data.get("scope") if item.get("kind") == "decision" else None,
+           "decision_origin": data.get("decision_origin") if item.get("kind") == "decision" else None,
            "stage": data.get("stage"),
            "repos": data.get("repos"),
            "date": data.get("date") or data.get("decided_at"),
@@ -434,6 +438,43 @@ def _brief_name(item: dict) -> dict:
     """The user's number (with `full_number`), else the alias, else the full ID."""
     named = {k: item[k] for k in ("number", "full_number") if k in item}
     return named or ({"alias": item["alias"]} if "alias" in item else {"id": item["id"]})
+
+
+def _item_origin(item: dict) -> str | None:
+    data = item.get("data")
+    if isinstance(data, dict) and "decision_origin" in data:
+        return data.get("decision_origin")
+    return item.get("decision_origin")
+
+
+def rank_decisions_by_origin(items: list[dict]) -> list[dict]:
+    """Order decisions so `user_override` and `user_authored` come before unlabeled and `ai_recommended`."""
+    from model import decision_origin_weight  # noqa: PLC0415
+    return sorted(
+        items,
+        key=lambda item: (
+            -decision_origin_weight(_item_origin(item)),
+            str(item.get("alias") or item.get("number") or item.get("id") or ""),
+        ),
+    )
+
+
+def select_decisions_for_context(items: list[dict], *, limit: int | None = None) -> dict:
+    """Partition decisions under a context budget, prioritizing user-authored/override entries.
+
+    `ai_recommended` records are kept at the tail and exposed in `folded` when truncated
+    so their audit trail remains visible without displacing higher-signal decisions.
+    """
+    ordered = rank_decisions_by_origin(items)
+    if limit is None or limit <= 0 or len(ordered) <= limit:
+        kept = ordered
+        dropped: list[dict] = []
+    else:
+        kept = ordered[:limit]
+        dropped = ordered[limit:]
+    folded = [item for item in dropped if _item_origin(item) == "ai_recommended"]
+    truncated = [item for item in dropped if _item_origin(item) != "ai_recommended"]
+    return {"kept": kept, "folded": folded, "truncated": truncated}
 
 
 def view_marked(db, ident: str) -> dict:

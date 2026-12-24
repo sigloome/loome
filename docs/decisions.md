@@ -20,7 +20,7 @@ python3 <loome>/core/delivery-workflow/delivery.py data get <ref>
 When the user makes or changes a decision in a conversation, record it on the spot and quote their reply verbatim in `user_words`, neither rewritten nor translated: research and state are easy to redo, but what the user said and why it was decided is hard to reproduce. The decision is the agent's summary of those words; when the two differ, the words win, and the decision and the affected docs and skills are corrected.
 
 ```bash
-python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --scope loome --title "…" --decision "…" [--repo <name>]
+python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --scope loome --title "…" --decision "…" [--origin user_override|user_authored|ai_recommended] [--repo <name>]
 ```
 
 `--ledger-id` copies the quote from the capture ledger by ID, so it is never paraphrased; `scope=loome` records get `project=loome` automatically. Without a ledger entry, `delivery.py data add decision --project loome --type … --scope loome --title … --decision … --set user_words=…`. To revise a decision, add a new record and link it (`data link <new> supersedes <old>`) or `data update` the old one. Skill `reviewing-decisions` does the batched review and recording.
@@ -34,5 +34,6 @@ Every decision carries (2026-11-30, "decision labels and the capture loop"):
 - `type`: `product` (what loome or the project does, scope, user-visible behaviour, policy), `technical` (how it is built: layout, formats, mechanisms, tooling) or `process` (how work, reviews and records run). Mixed decisions stay one record whose primary `type` is what the user's words decide.
 - `scope`: `loome` (shared harness), `project` (project repo and store) or `person` (user-managed env repo).
 - `repos`: affected business repos by registry name, omitted when none.
+- `decision_origin` (optional): `user_override` (user rejected or replaced an AI recommendation), `user_authored` (user-initiated decision) or `ai_recommended` (user accepted an AI default; kept as a low-weight, foldable audit trail during context budget truncation and periodic Check/rule extraction). Existing records without `decision_origin` remain valid and neutral-weighted.
 
 Relabel a batch with `loome.py decisions apply-labels --manifest <file.json>`.

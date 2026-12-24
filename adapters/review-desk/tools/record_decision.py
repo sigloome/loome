@@ -24,6 +24,7 @@ import serve  # noqa: E402
 
 DECISION_TYPES = ("product", "technical")
 DECISION_STATUSES = ("proposed", "decided", "rejected")
+DECISION_ORIGINS = ("user_override", "user_authored", "ai_recommended")
 
 
 def add_prototype_decision(
@@ -36,6 +37,7 @@ def add_prototype_decision(
     recommendation: str | None = None,
     decision: str | None = None,
     decided_by: str | None = None,
+    decision_origin: str | None = None,
     decided_at: str | None = None,
     user_words: str | None = None,
     repos: list[str] | None = None,
@@ -55,6 +57,8 @@ def add_prototype_decision(
         raise ValueError(f"decision_type must be one of {DECISION_TYPES}")
     if status not in DECISION_STATUSES:
         raise ValueError(f"status must be one of {DECISION_STATUSES}")
+    if decision_origin is not None and decision_origin not in DECISION_ORIGINS:
+        raise ValueError(f"decision_origin must be one of {DECISION_ORIGINS}")
 
     script = serve.loome_data_py()
     if not script.is_file():
@@ -84,6 +88,8 @@ def add_prototype_decision(
         payload["decision"] = decision
     if decided_by:
         payload["decided_by"] = decided_by
+    if decision_origin:
+        payload["decision_origin"] = decision_origin
     if decided_at:
         payload["decided_at"] = decided_at
     if user_words:
@@ -154,6 +160,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--recommendation")
     ap.add_argument("--decision")
     ap.add_argument("--decided-by")
+    ap.add_argument("--origin", choices=DECISION_ORIGINS,
+                    help="decision origin: user_override, user_authored or ai_recommended")
     ap.add_argument("--decided-at")
     ap.add_argument("--user-words")
     ap.add_argument("--repo", action="append", help="repo or <repo>:proto/<name> (repeatable)")
@@ -178,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
             recommendation=args.recommendation,
             decision=args.decision,
             decided_by=args.decided_by,
+            decision_origin=args.origin,
             decided_at=args.decided_at,
             user_words=args.user_words,
             repos=args.repo,

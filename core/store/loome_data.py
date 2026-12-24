@@ -112,6 +112,9 @@ def fields_from(args) -> dict:
     repos = getattr(args, "repo", None)
     if repos:
         data["repos"] = list(repos)
+    origin = getattr(args, "origin", None)
+    if origin is not None:
+        data["decision_origin"] = origin
     return data
 
 
@@ -187,7 +190,7 @@ def query_records(db, args, warnings: list[str]):
     out = ops.query(db, kind=args.kind, project=args.project, status=args.status, linked=args.linked,
                     rel=args.rel, path=args.path, text=args.text,
                     include_superseded=args.include_superseded, repo=args.repo,
-                    type_=args.type, decision_scope=args.scope, stage=args.stage,
+                    type_=args.type, decision_scope=args.scope, decision_origin=args.origin, stage=args.stage,
                     branch=args.branch, visibility=args.visibility, parent=args.parent)
     total = len(out)
     out = out[args.offset:]
@@ -222,6 +225,8 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument("--visibility", choices=model.WORK_ITEM_VISIBILITIES,
                    help="work_item visibility: private or shared")
     a.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
+    a.add_argument("--origin", choices=model.DECISION_ORIGINS,
+                   help="decision origin: user_override, user_authored or ai_recommended")
     a.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     a.add_argument("--stage", choices=model.STAGES, help="lifecycle stage (prototype, dev, online)")
     a.add_argument("--data", help="JSON object, '-' for stdin, or @file")
@@ -245,6 +250,8 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument("--visibility", choices=model.WORK_ITEM_VISIBILITIES,
                    help="work_item visibility: private or shared")
     u.add_argument("--scope", choices=model.DECISION_SCOPES, help="decision scope: loome, project or person")
+    u.add_argument("--origin", choices=model.DECISION_ORIGINS,
+                   help="decision origin: user_override, user_authored or ai_recommended")
     u.add_argument("--repo", action="append", help="affected business repo by registry name (repeatable)")
     u.add_argument("--stage", choices=model.STAGES, help="lifecycle stage (prototype, dev, online)")
     u.add_argument("--data")
@@ -271,6 +278,8 @@ def build_parser() -> argparse.ArgumentParser:
     q.add_argument("--parent",
                    help=f"work_items whose parent matches this ref ({model.UNTYPED!r}: top-level items)")
     q.add_argument("--scope", choices=model.DECISION_SCOPES, help="decisions with this scope")
+    q.add_argument("--origin", choices=(*model.DECISION_ORIGINS, model.UNTYPED),
+                   help=f"decisions with this decision_origin; {model.UNTYPED!r}: records without one")
     q.add_argument("--stage", choices=(*model.STAGES, model.UNSTAGED),
                    help=f"records in this lifecycle stage; {model.UNSTAGED!r}: those without one")
     q.add_argument("--linked", help="only records linked to this one")

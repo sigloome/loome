@@ -31,6 +31,7 @@ if str(LOOME_ROOT) not in sys.path:
 
 from data import DataError, numbers
 from core.handoff import drafts as handoff_drafts
+from core.store import model as store_model
 import checks as checks_mod
 import decision_check
 import findings as findings_mod
@@ -463,10 +464,17 @@ def _stalled_chains(conf, db, pipe: dict, *, intake_items: list[dict]) -> dict:
                 continue
             tokens = checks_mod._check_ident_keys(dec)
             if not (tokens & covered):
+                origin = d.get("decision_origin")
                 stalled["decisions_without_checks"].append({
                     **numbers(dec), "id": dec["id"], "alias": dec["alias"],
                     "title": d.get("title"), "scopes": d.get("scopes", []),
+                    "decision_origin": origin,
+                    "origin_weight": store_model.decision_origin_weight(origin),
+                    "foldable": origin == "ai_recommended",
                 })
+        stalled["decisions_without_checks"].sort(
+            key=lambda row: (-row["origin_weight"], row["alias"])
+        )
 
     # 2. Telemetry work items whose work is merged/done but `fixed_in` was never recorded.
     if stages["regression"]["mode"] != "off" and stages["regression"]["provider"] != "external":
@@ -773,9 +781,16 @@ def reconcile(
             for dec in db.q(kind="decision"):
                 d = dec["data"]
                 if d.get("status") == "decided" and d.get("scope") != "person" and not d.get("scopes"):
+                    origin = d.get("decision_origin")
                     decisions_without_scopes.append({
                         **numbers(dec), "id": dec["id"], "alias": dec["alias"], "title": d.get("title"),
+                        "decision_origin": origin,
+                        "origin_weight": store_model.decision_origin_weight(origin),
+                        "foldable": origin == "ai_recommended",
                     })
+            decisions_without_scopes.sort(
+                key=lambda row: (-row["origin_weight"], row["alias"])
+            )
         except DataError as exc:
             if exc.code != "uninitialized":
                 raise

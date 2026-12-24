@@ -32,6 +32,7 @@ PROMOTABLE_STAGES = ("prototype", "dev")
 DEFAULT_TARGET_BRANCH = "main"
 PRESERVED_FIELDS = (
     "decided_by",
+    "decision_origin",
     "decided_at",
     "date",
     "type",
@@ -268,7 +269,7 @@ def _record_summary(rec: dict) -> dict:
         "title": data.get("title"),
         "status": data.get("status"),
     }
-    for key in ("stage", "type", "scope", "decided_by", "repos", "scopes"):
+    for key in ("stage", "type", "scope", "decided_by", "decision_origin", "repos", "scopes"):
         if data.get(key):
             out[key] = data[key]
     return out

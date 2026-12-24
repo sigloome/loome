@@ -17,13 +17,14 @@ Every decision carries three labels:
 - `type`: `product` | `technical` | `process` (for mixed decisions, the primary type of what the user's words decide).
 - `scope`: `loome` | `project` | `person`.
 - `repos`: affected business repos by their registry name.
+- `decision_origin` (optional, backwards-compatible): `user_override` (user replaced an AI recommendation) | `user_authored` (user-initiated decision) | `ai_recommended` (user accepted an AI default; retained as a low-weight foldable audit trail in context recall and periodic Check/rule extraction).
 
 ## CLI
 
 ```bash
 python3 ~/.loome/install/loome.py decisions status
 python3 ~/.loome/install/loome.py decisions review [--format json|markdown]
-python3 ~/.loome/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--append-verbatim <ref>] […]
+python3 ~/.loome/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--origin user_override|user_authored|ai_recommended] [--append-verbatim <ref>] […]
 python3 ~/.loome/install/loome.py decisions mark-reviewed <id> [<id> …] [--outcome already_recorded|non_decision|skipped]
 python3 ~/.loome/install/loome.py decisions prune [--days 90]
 python3 ~/.loome/install/loome.py decisions apply-labels --manifest <file.json> [--dry-run]

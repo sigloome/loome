@@ -73,7 +73,23 @@ DEFAULT_STATE = {"work_item": "intake", "decision": "proposed", "check": "draft"
 # `scopes` (the list of <repo>:<path glob> a decision binds).
 DECISION_TYPES = ("product", "technical", "process")
 DECISION_SCOPES = ("loome", "project", "person")
+# Decision origin provenance (D-e1415c7f): optional so historical records stay valid.
+# `user_override` (user rejected/replaced AI recommendation) and `user_authored`
+# (user-originated decision) carry high signal; `ai_recommended` (user accepted AI default)
+# is kept as a low-weight, foldable audit trail.
+DECISION_ORIGINS = ("user_override", "user_authored", "ai_recommended")
+DECISION_ORIGIN_WEIGHTS = {
+    "user_override": 3,
+    "user_authored": 2,
+    None: 1,  # legacy/unlabeled records remain neutral and compatible
+    "ai_recommended": 0,
+}
 UNTYPED = "none"  # `q --type none`: decisions not labelled yet
+
+
+def decision_origin_weight(origin: str | None) -> int:
+    """Return the recall/check priority weight for a `decision_origin` value."""
+    return DECISION_ORIGIN_WEIGHTS.get(origin if origin in DECISION_ORIGINS else None, 1)
 # Actor provenance for decisions (docs/design/sedimentation-and-handoff-layer.md §8.2):
 # `human:<user_slug>`, `agent:<role>`, or `legacy:unattributed` for backfilled legacy records.
 DECIDED_BY_PREFIXES = ("human", "agent", "legacy")
@@ -457,7 +473,7 @@ def validate(
                 raise ModelError("invalid", f"{key} must be a list of strings")
             out[key] = value
     if kind == "decision":
-        for key, allowed in (("type", DECISION_TYPES), ("scope", DECISION_SCOPES)):
+        for key, allowed in (("type", DECISION_TYPES), ("scope", DECISION_SCOPES), ("decision_origin", DECISION_ORIGINS)):
             if key in out and out[key] is None:
                 del out[key]  # `--set type=null` clears a label
             elif key in out and (not isinstance(out[key], str) or out[key] not in allowed):

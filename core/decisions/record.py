@@ -31,6 +31,7 @@ import ops as store_ops  # noqa: E402
 
 DECISION_TYPES = store_model.DECISION_TYPES
 DECISION_SCOPES = store_model.DECISION_SCOPES
+DECISION_ORIGINS = store_model.DECISION_ORIGINS
 LOOME_PROJECT = "loome"
 CENTRAL_NOTE = ("NOTE: this loome decision stays on this machine until a central place is set up "
                 "(`loome sync --central-from <workspace repo>`); it is not yet in the workspace repo's "
@@ -266,6 +267,7 @@ def record_to_store(
     project: str | None = None,
     repos: list[str] | None = None,
     decided_by: str | None = None,
+    decision_origin: str | None = None,
     links: list[tuple[str, str]] | None = None,
     dry_run: bool = False,
 ) -> dict:
@@ -274,6 +276,8 @@ def record_to_store(
         raise RecordError(f"type must be one of {', '.join(DECISION_TYPES)}")
     if decision_scope not in DECISION_SCOPES:
         raise RecordError(f"scope must be one of {', '.join(DECISION_SCOPES)}")
+    if decision_origin is not None and decision_origin not in DECISION_ORIGINS:
+        raise RecordError(f"origin must be one of {', '.join(DECISION_ORIGINS)}")
     if not title or not title.strip():
         raise RecordError("title must be non-empty")
     actor = normalize_decided_by(decided_by)
@@ -297,6 +301,8 @@ def record_to_store(
         data["question"] = question.strip()
     if recommendation:
         data["recommendation"] = recommendation.strip()
+    if decision_origin is not None:
+        data["decision_origin"] = decision_origin
     notes: list[str] = []
     if decision_scope == "loome":
         if project and project != LOOME_PROJECT:

@@ -13,10 +13,16 @@ import re
 import tempfile
 from pathlib import Path
 
+import sys
 from data import DataError, label, numbers
 import findings as findings_mod
 import pipeline as pipeline_mod
 import testing
+
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 KINDS = ("test", "guard", "rubric")
 LEVELS = ("must-fix", "suggestion")
@@ -977,6 +983,9 @@ def select(
             "legacy": rec["data"].get("legacy", []),
             "title": rec["data"].get("title"),
             "status": rec["data"].get("status"),
+            "decision_origin": rec["data"].get("decision_origin"),
+            "origin_weight": store_model.decision_origin_weight(rec["data"].get("decision_origin")),
+            "foldable": rec["data"].get("decision_origin") == "ai_recommended",
             "scopes": rec["data"].get("scopes", []),
             "created_at": _record_created_at(rec),
             "no_check_reason": rec["data"].get("no_check_reason"),
@@ -987,7 +996,10 @@ def select(
             "evidence": rec["data"].get("evidence"),
             "reasons": reasons,
         }
-        for rec, reasons in sorted(decisions_found.values(), key=lambda x: x[0]["alias"])
+        for rec, reasons in sorted(
+            decisions_found.values(),
+            key=lambda x: (-store_model.decision_origin_weight(x[0]["data"].get("decision_origin")), x[0]["alias"]),
+        )
     ]
 
     return {

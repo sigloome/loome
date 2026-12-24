@@ -25,7 +25,7 @@ Batched review of raw user turns captured in `<state-root>/capture/ledger.jsonl`
    - `none`: acknowledgement, status update, or unanswered prompt wrapper.
    - Multi-intent turns emit one row per distinct decision or preference, all referencing the same `ledger_id`.
 3. **Stage 2 — Label & dedupe** every `decision` item:
-   - Assign `type` (`product` | `technical` | `process` — for mixed decisions, the primary type of what the user's words decide), `scope` (`loome` | `project` | `person`), and `repos` (affected business repos by registry name).
+   - Assign `type` (`product` | `technical` | `process` — for mixed decisions, the primary type of what the user's words decide), `scope` (`loome` | `project` | `person`), `repos` (affected business repos by registry name), and optional `decision_origin` (`user_override` when the user replaced an AI recommendation, `user_authored` for user-initiated choices, `ai_recommended` when the user accepted an AI default).
    - Check `dedupe` hints plus existing store records (`delivery.py data q --kind decision --text …`, loome's own with `--project loome`). Never dismiss a short reply (`needs_context_review`) without matching the paired question.
    - Combine with `doc_audit.deferrals` (every agent-decided `loome` record, to inspect for unapproved agent deferrals or unconfirmed choices) and `doc_audit.missing_verbatim` (non-agent records without `user_words`; a record is in one list only).
 4. **Stage 3 — Present ONE batched digest** in this exact order and wait for one confirmation reply (e.g. "all", "all except 3; 5 is a preference"):
@@ -38,7 +38,7 @@ Batched review of raw user turns captured in `<state-root>/capture/ledger.jsonl`
 5. **Stage 4 — Record confirmed items deterministically** (only after user confirms):
    - For every confirmed decision, run `decisions record` with `--ledger-id <id>` so the script copies the verbatim quote straight from `ledger.jsonl` without paraphrasing:
      ```bash
-     python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--project <slug>] [--repo <name>]
+     python3 <loome>/install/loome.py decisions record --ledger-id <id> --type <t> --scope <s> --title "…" --decision "…" [--origin user_override|user_authored|ai_recommended] [--project <slug>] [--repo <name>]
      ```
    - `--scope loome` records become store records of project `loome` automatically.
    - For missing verbatim on an existing record, pass `--append-verbatim <ref>`.
