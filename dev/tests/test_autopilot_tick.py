@@ -1206,9 +1206,12 @@ class FinishedTests(Base):
         self.assertEqual(outcome["evidence"], "commit deadbeef on main; intake IN-66e97017 done")
         self.assertEqual(self.open_items("H6"), [])
         self.assertEqual(hitl.list_items(self.sr, status="open", include_notices=False), [])
+        self.assertEqual(out["flushed"], [])
         notices = [i for i in hitl.list_items(self.sr, status="open", include_notices=True) if hitl.is_notice(i)]
         self.assertEqual(len(notices), 1)
         self.assertFalse(notices[0].get("queued"))
+        self.assertEqual(notices[0].get("sent"), {})
+        self.assertIsNone(notices[0].get("policy"))
         self.assertEqual(hitl.flush(self.sr), [])
 
     def test_ap_tick_nothing_to_do_dirty_keeps_manual_and_h6(self):
@@ -1234,23 +1237,50 @@ class FinishedTests(Base):
         self.assertEqual(len(self.open_items("H6")), 1)
 
     def test_ap_tick_nothing_to_do_missing_evidence_keeps_manual_and_h6(self):
-        """[WI-19a49345] nothing_to_do without evidence keeps worktree, stays manual, and opens H6."""
+        """[WI-19a49345] nothing_to_do with empty, whitespace-only, or omitted evidence keeps worktree, stays manual, and opens H6."""
         import run_outcome
-        path = self.item_row("r-ntd-noev", "ready", commits=0)
+        for idx, payload in enumerate((
+            {"outcome": "nothing_to_do", "summary": "Already done.", "evidence": "", "needs": []},
+            {"outcome": "nothing_to_do", "summary": "Already done.", "evidence": "   \n\t ", "needs": []},
+            {"outcome": "nothing_to_do", "summary": "Already done.", "needs": []},
+        )):
+            run_id = f"r-ntd-noev-{idx}"
+            path = self.item_row(run_id, "ready", commits=0)
+            autopilot._ignore_result(path)
+            (path / run_outcome.RESULT_FILE).write_text(json.dumps(payload), encoding="utf-8")
+        out = self.tick()
+        for idx in range(3):
+            run_id = f"r-ntd-noev-{idx}"
+            self.assertTrue(Path(self.row(run_id)["worktree"]).exists())
+            self.assertNotIn(run_id, out["cleaned"])
+            self.assertEqual((self.row(run_id)["status"], self.row(run_id)["error_code"]),
+                             ("manual", "nothing_to_do"))
+        self.assertEqual(len(self.open_items("H6")), 3)
+
+    def test_ap_tick_nothing_to_do_unsaved_other_branch_keeps_manual_and_h6(self):
+        """[WI-19a49345] nothing_to_do with an unsaved commit on another local branch keeps worktree, stays manual, and opens H6."""
+        import run_outcome
+        path = self.item_row("r-ntd-branch", "ready", commits=0)
         autopilot._ignore_result(path)
+        run_branch = self.row("r-ntd-branch")["branch"]
+        git("checkout", "-q", "-b", "side-work", cwd=path)
+        (path / "side.txt").write_text("unsaved commit on side branch", encoding="utf-8")
+        git("add", "side.txt", cwd=path)
+        git("commit", "-q", "-m", "side commit", cwd=path)
+        git("checkout", "-q", run_branch, cwd=path)
         (path / run_outcome.RESULT_FILE).write_text(
             json.dumps({
                 "outcome": "nothing_to_do",
-                "summary": "Already done.",
-                "evidence": "",
+                "summary": "Already completed on target branch.",
+                "evidence": "commit deadbeef on main",
                 "needs": [],
             }),
             encoding="utf-8",
         )
         out = self.tick()
         self.assertTrue(path.exists())
-        self.assertNotIn("r-ntd-noev", out["cleaned"])
-        self.assertEqual((self.row("r-ntd-noev")["status"], self.row("r-ntd-noev")["error_code"]),
+        self.assertNotIn("r-ntd-branch", out["cleaned"])
+        self.assertEqual((self.row("r-ntd-branch")["status"], self.row("r-ntd-branch")["error_code"]),
                          ("manual", "nothing_to_do"))
         self.assertEqual(len(self.open_items("H6")), 1)
 

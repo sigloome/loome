@@ -366,7 +366,7 @@ def _item_origin(run_id: str, mode: str = "question") -> dict:
 
 
 class _Items:
-    """Opens HITL items and hands them to `hitl.notify` (queued; `hitl.flush` sends them together)."""
+    """Opens HITL items and hands them to `hitl.notify` (queued; `hitl.flush` sends them together), unless `notify=False` is passed to record a silent local item."""
 
     def __init__(self, sr: Path, ctx: dict, now: dt.datetime, intake_label: Callable[[str], str | None] | None = None):
         self.sr, self.ctx, self.now = sr, ctx, now
