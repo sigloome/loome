@@ -373,11 +373,15 @@ class HostParallelismMatrixTests(ParallelismTestCase):
                     self.assertIn("Host parallelism:", text)
                     self.assertIn("Host model tiers:", text)
                     if is_agy:
+                        self.assertIn("Gemini models only", text)
+                        self.assertIn("never third-party Claude", text)
                         self.assertIn("gemini-4-neon", text)
                         self.assertIn("gemini-4-hydrogen", text)
                     elif host == "claude-code":
+                        self.assertIn("Claude aliases only", text)
                         self.assertIn("sonnet", text)
                     elif host == "codex":
+                        self.assertIn("Verified Codex models only", text)
                         self.assertIn("gpt-6.1-sol", text)
                     for needle in expected_snippets[(host, tier)]:
                         self.assertIn(needle, text)

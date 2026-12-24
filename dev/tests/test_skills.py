@@ -183,9 +183,9 @@ class SkillTests(unittest.TestCase):
         import sys
         sys.path.insert(0, str(REPO / "dev/bench"))
         import gate_bench
-        answers = ("haiku", "sonnet-low", "opus-high")
-        for pick, ok in (("haiku", True), ("sonnet-low", True), ("opus-high", False)):
-            self.assertEqual(gate_bench.passes("full", "haiku|sonnet-low", pick, "", answers), ok, pick)
+        answers = ("s:low", "m:low", "l:high")
+        for pick, ok in (("s:low", True), ("m:low", True), ("l:high", False)):
+            self.assertEqual(gate_bench.passes("full", "s:low|m:low", pick, "", answers), ok, pick)
 
     def test_gate_bench_discovers_all_three_runners(self):
         """gate_bench.ask routes through discover_runners for claude-code, antigravity, and codex."""

@@ -649,9 +649,11 @@ def main(argv: list[str] | None = None) -> int:
     rules = rules_text()
     if rules:
         rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
+        tiers_hint = model_tiers_text(host=host)
+        if tiers_hint:
+            rules = f"{rules}\n{tiers_hint}"
     fb_text, commit_ps4 = feedback_notice(cwd)
     notices = (
-        (model_tiers_text(host=host) or None) if rules else None,
         pending_decision_notice(),
         deferred_sync_notice(),
         fb_text,

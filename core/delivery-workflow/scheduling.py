@@ -110,7 +110,7 @@ def load_config(user_root: Path | None = None, default_path: Path | None = None,
     return cfg
 
 
-def validate_config(cfg: dict) -> list[str]:
+def validate_config(cfg: dict, *, adapters: Path | None = None) -> list[str]:
     """Structural validation; returns a list of error strings."""
     errors: list[str] = list(cfg.get("_load_errors") or [])
     if not isinstance(cfg, dict):
@@ -170,12 +170,19 @@ def validate_config(cfg: dict) -> list[str]:
                         else:
                             host_name = p.get("host")
                             if isinstance(host_name, str) and host_name:
-                                manifest = _model_tiers.load_adapter_manifest(host_name)
-                                if manifest is not None and isinstance(manifest.get("tiers"), dict):
-                                    if tier_name not in manifest["tiers"]:
-                                        errors.append(
-                                            f"pool {name!r}: task_tiers.{tk} tier {tier_name!r} is not mapped for host {host_name!r}"
-                                        )
+                                manifest = _model_tiers.load_adapter_manifest(
+                                    host_name,
+                                    adapters_root=adapters if adapters is not None else _model_tiers._default_adapters_root(),
+                                )
+                                tiers_map = manifest.get("tiers") if isinstance(manifest, dict) else None
+                                if not isinstance(tiers_map, dict):
+                                    errors.append(
+                                        f"pool {name!r}: task_tiers.{tk} cannot resolve host {host_name!r} (missing adapters/{host_name}/model-tiers.json)"
+                                    )
+                                elif tier_name not in tiers_map:
+                                    errors.append(
+                                        f"pool {name!r}: task_tiers.{tk} tier {tier_name!r} is not mapped for host {host_name!r}"
+                                    )
         if not isinstance(p.get("probe", True), bool):
             errors.append(f"pool {name!r}: probe must be true or false")
         if not isinstance(p.get("probe_model", ""), str):

@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "host": "claude-code",
-  "vendor_policy": "Under Claude Code, map abstract tiers to Claude aliases (refresh/pin overrides concrete version)",
+  "vendor_policy": "Claude aliases only",
   "default_tier": "m:medium",
   "tiers": {
     "s": {

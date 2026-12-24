@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "host": "antigravity",
-  "vendor_policy": "Under Antigravity (agy), default to Gemini models only (never third-party Claude unless asked)",
+  "vendor_policy": "Gemini models only (never third-party Claude unless asked)",
   "default_tier": "m:medium",
   "tiers": {
     "s": {

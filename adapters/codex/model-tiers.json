@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "host": "codex",
-  "vendor_policy": "Under Codex, bind s/m/l tiers to verified Codex models (default gpt-6.1-sol) with effort levels; refresh/pin via delivery.py model-tiers",
+  "vendor_policy": "Verified Codex models only",
   "default_tier": "m:medium",
   "tiers": {
     "s": {

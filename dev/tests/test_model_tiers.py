@@ -478,6 +478,179 @@ class TestModelTiers(unittest.TestCase):
         with self.assertRaises(model_tiers.ModelTierError):
             model_tiers.pin_tier("demo-host", "l", "x", user_root=link_dir, adapters_root=self.adapters)
 
+    def test_format_hint_includes_vendor_policy(self) -> None:
+        """[WI-10fa98aa] format_hint preserves each host's vendor_policy."""
+        demo_hint = model_tiers.format_hint(
+            "demo-host", state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertIsNotNone(demo_hint)
+        self.assertIn("Demo policy", demo_hint)
+
+        agy_hint = model_tiers.format_hint("antigravity", state_root=self.state, user_root=self.user)
+        self.assertIsNotNone(agy_hint)
+        self.assertIn("Gemini models only", agy_hint)
+        self.assertIn("never third-party Claude", agy_hint)
+
+    def test_delivery_cli_preflight_smoke_probe_rejects_invalid_model(self) -> None:
+        """[WI-10fa98aa] --preflight runs a real smoke probe and rejects invalid model IDs."""
+        fake_codex = self.tmp / "fake-codex"
+        fake_codex.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "model = sys.argv[sys.argv.index('-m') + 1] if '-m' in sys.argv else ''\n"
+            "if model == 'bogus-model':\n"
+            "    print(json.dumps({'type': 'error', 'message': 'model_not_found: bogus-model'}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'type': 'turn.completed', 'usage': {'input_tokens': 1, 'output_tokens': 1}}))\n",
+            encoding="utf-8",
+        )
+        fake_codex.chmod(0o755)
+        env = {
+            **os.environ,
+            "HOME": str(self.tmp / "home"),
+            "LOOME_STATE_ROOT": str(self.state),
+            "LOOME_MODEL_TIERS_USER": str(self.user / "model-tiers.json"),
+            "LOOME_CODEX_BIN": str(fake_codex),
+        }
+        (self.tmp / "home").mkdir(exist_ok=True)
+        cli = [sys.executable, "-B", str(REPO / "core" / "delivery-workflow" / "delivery.py")]
+
+        bad = subprocess.run(
+            cli + ["model-tiers", "refresh", "--host", "codex",
+                   "--payload", json.dumps({"m": {"model": "bogus-model"}}), "--preflight"],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("preflight_failed", bad.stdout + bad.stderr)
+        self.assertFalse((self.state / "model-tiers" / "auto.json").exists())
+
+        good = subprocess.run(
+            cli + ["model-tiers", "refresh", "--host", "codex",
+                   "--payload", json.dumps({"m": {"model": "gpt-6.1-sol-v2"}}), "--preflight"],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        data = json.loads(good.stdout)["data"]
+        self.assertIn("m", data["applied"])
+
+    def test_apply_refresh_semantic_fields_and_partial_efforts_idempotency(self) -> None:
+        """[WI-10fa98aa] default_effort/role_alias updates apply; partial efforts are idempotent."""
+        # 1. Changing default_effort with same model is NOT skipped as unchanged.
+        r1 = model_tiers.apply_refresh(
+            self.state, "demo-host",
+            {"s": {"model": "demo-small", "default_effort": "medium"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertIn("s", r1["applied"])
+        self.assertEqual(
+            model_tiers.resolve("demo-host", "s", state_root=self.state, user_root=self.user, adapters_root=self.adapters)["effort"],
+            "medium",
+        )
+        # Repeat is unchanged.
+        r1_rep = model_tiers.apply_refresh(
+            self.state, "demo-host",
+            {"s": {"model": "demo-small", "default_effort": "medium"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r1_rep["applied"], {})
+        self.assertIn("s", r1_rep["unchanged"])
+
+        # 2. Changing role_alias with same model is NOT skipped as unchanged.
+        r2 = model_tiers.apply_refresh(
+            self.state, "demo-host",
+            {"s": {"model": "demo-small", "default_effort": "medium", "role_alias": "fast"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertIn("s", r2["applied"])
+        self.assertEqual(
+            model_tiers.resolve("demo-host", "s:low", state_root=self.state, user_root=self.user, adapters_root=self.adapters)["role_alias"],
+            "fast",
+        )
+
+        # 3. Partial efforts update with unchanged model applies once and is idempotent on re-run.
+        before_count = len(model_tiers.list_history(self.state, host="demo-host", limit=50))
+        r3 = model_tiers.apply_refresh(
+            self.state, "demo-host",
+            {"m": {"model": "demo-mid", "efforts": {"medium": "demo-mid-med-v2"}}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertIn("m", r3["applied"])
+        after_first = len(model_tiers.list_history(self.state, host="demo-host", limit=50))
+        self.assertEqual(after_first, before_count + 1)
+
+        r3_rep = model_tiers.apply_refresh(
+            self.state, "demo-host",
+            {"m": {"model": "demo-mid", "efforts": {"medium": "demo-mid-med-v2"}}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r3_rep["applied"], {})
+        self.assertIn("m", r3_rep["unchanged"])
+        self.assertEqual(len(model_tiers.list_history(self.state, host="demo-host", limit=50)), after_first)
+
+    def test_sequential_default_rollback(self) -> None:
+        """[WI-10fa98aa] Default rollback steps back R2 -> R1 -> not_found."""
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"s": {"model": "demo-small-r1"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"s": {"model": "demo-small-r2"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        rb1 = model_tiers.rollback(self.state, "demo-host")
+        self.assertTrue(rb1["ok"])
+        self.assertEqual(
+            model_tiers.resolve("demo-host", "s:low", state_root=self.state, user_root=self.user, adapters_root=self.adapters)["model"],
+            "demo-small-r1",
+        )
+        rb2 = model_tiers.rollback(self.state, "demo-host")
+        self.assertTrue(rb2["ok"])
+        self.assertEqual(
+            model_tiers.resolve("demo-host", "s:low", state_root=self.state, user_root=self.user, adapters_root=self.adapters)["model"],
+            "demo-small-low",
+        )
+        with self.assertRaises(model_tiers.ModelTierError) as ctx:
+            model_tiers.rollback(self.state, "demo-host")
+        self.assertEqual(ctx.exception.code, "not_found")
+
+    def test_symlink_history_and_non_string_model_rejected(self) -> None:
+        """[WI-10fa98aa] Symlinked history.jsonl and non-string model values are rejected."""
+        for bad_model in (123, True, ["x"], ""):
+            with self.assertRaises(model_tiers.ModelTierError):
+                model_tiers.apply_refresh(
+                    self.state, "demo-host", {"s": {"model": bad_model}},
+                    user_root=self.user, adapters_root=self.adapters,
+                )
+        self.assertFalse((self.state / "model-tiers" / "auto.json").exists())
+
+        sdir = self.state / "model-tiers"
+        sdir.mkdir(parents=True, exist_ok=True)
+        outside = self.tmp / "outside-history.jsonl"
+        outside.write_text('{"id":"evil"}\n', encoding="utf-8")
+        (sdir / "history.jsonl").symlink_to(outside)
+        self.assertEqual(model_tiers.list_history(self.state, host="demo-host"), [])
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.apply_refresh(
+                self.state, "demo-host", {"s": {"model": "demo-small-v2"}},
+                user_root=self.user, adapters_root=self.adapters,
+            )
+
+    def test_scheduling_validate_config_missing_manifest_and_unmapped_tier(self) -> None:
+        """[WI-10fa98aa] validate_config reports missing adapter manifest and unmapped tiers."""
+        missing_cfg = {
+            "pools": {"p1": {"host": "no-such-host", "task_tiers": {"review": "l:high"}}},
+            "task_types": {"review": ["p1"]},
+        }
+        errs_missing = sched_mod.validate_config(missing_cfg, adapters=self.adapters)
+        self.assertTrue(any("missing adapters/no-such-host/model-tiers.json" in e for e in errs_missing), errs_missing)
+
+        unmapped_cfg = {
+            "pools": {"p1": {"host": "demo-host", "task_tiers": {"review": "xl:high"}}},
+            "task_types": {"review": ["p1"]},
+        }
+        errs_unmapped = sched_mod.validate_config(unmapped_cfg, adapters=self.adapters)
+        self.assertTrue(any("tier 'xl' is not mapped for host 'demo-host'" in e for e in errs_unmapped), errs_unmapped)
+
 
 if __name__ == "__main__":
     unittest.main()

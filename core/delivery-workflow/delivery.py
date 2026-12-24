@@ -3778,22 +3778,52 @@ def run_model_tiers(a):
             )
         preflight_fn = None
         if a.preflight:
-            from core.runner.port import RunnerRequest  # noqa: PLC0415
+            import subprocess  # noqa: PLC0415
+            from core.runner.port import RunnerRequest, UnsupportedRequest  # noqa: PLC0415
             from core.runner.registry import discover_runners  # noqa: PLC0415
             runners = discover_runners(model_tiers_mod._default_adapters_root())
             runner = runners.get(a.host)
-            if runner is None or not hasattr(runner, "preflight"):
+            if runner is None or not hasattr(runner, "build_argv") or not hasattr(runner, "parse_output"):
                 raise model_tiers_mod.ModelTierError(
-                    f"host {a.host!r} has no runner preflight implementation",
+                    f"host {a.host!r} has no runner smoke probe implementation",
                     "preflight_failed",
                 )
 
             def preflight_fn(_host: str, _tier: str, model_id: str) -> dict:
-                res = runner.preflight(RunnerRequest(
-                    prompt="ping", cwd=str(Path.cwd()), model=model_id,
-                    write_access=False, restricted=True,
-                ))
-                return {"ok": bool(getattr(res, "ok", False)), "cause": getattr(res, "cause", "")}
+                req = RunnerRequest(
+                    prompt="Reply OK.", cwd=Path.cwd(), model=model_id,
+                    write_access=False, restricted=True, persist_session=False,
+                    disable_slash_commands=True, timeout=30,
+                )
+                if hasattr(runner, "preflight"):
+                    pre = runner.preflight(req)
+                    if not getattr(pre, "ok", False):
+                        return {"ok": False, "cause": getattr(pre, "cause", "") or "preflight_failed"}
+                try:
+                    argv = runner.build_argv(req)
+                except UnsupportedRequest as exc:
+                    return {"ok": False, "cause": str(exc)}
+                env = dict(os.environ)
+                if hasattr(runner, "job_env"):
+                    env.update(runner.job_env() or {})
+                try:
+                    proc = subprocess.run(
+                        argv, capture_output=True, text=True, timeout=30, env=env, stdin=subprocess.DEVNULL,
+                    )
+                except subprocess.TimeoutExpired:
+                    return {"ok": False, "cause": "timeout"}
+                except OSError as exc:
+                    return {"ok": False, "cause": f"exec_failed: {exc}"}
+                parsed = runner.parse_output(proc.stdout or "", proc.returncode)
+                if parsed.status == "done" and not parsed.is_error and proc.returncode == 0:
+                    return {"ok": True, "cause": ""}
+                cause = (
+                    parsed.error_code
+                    or (runner.parse_error_stream(proc.stderr or "") if hasattr(runner, "parse_error_stream") else "")
+                    or parsed.error_message
+                    or (parsed.status if parsed.status != "done" else f"exit_{proc.returncode}")
+                )
+                return {"ok": False, "cause": str(cause)}
 
         updates = read_payload(a.payload)
         return model_tiers_mod.apply_refresh(

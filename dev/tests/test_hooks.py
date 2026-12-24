@@ -371,14 +371,16 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
         project_cfg.parent.unlink()
         project_cfg.parent.mkdir()
-        # A ~300-estimated-token English project rules.md still fits in full alongside parallelism.
+        # A ~240-estimated-token English project rules.md still fits in full alongside parallelism and model tiers.
         (self.repo / ".loome/config/rules.md").write_text(
-            "- Team rule: keep index files current and link designs before merging.\n" * 13)
+            "- Team rule: keep index files current and link designs before merging.\n" * 10)
         write(user_cfg, "conservative")
         r = self.run_hook(cmd, {"hook_event_name": "SessionStart", "cwd": str(self.repo)}, self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
         full = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Parallelism setting: `conservative` (from ~/.loome/config/loome.json).", full)
+        self.assertIn("Host model tiers:", full)
+        self.assertIn("Claude aliases only", full)
         self.assertIn("Project rules (from", full)
         self.assertIn("Team rule: keep index files current", full)
         self.assertNotIn("too long to include here", full)

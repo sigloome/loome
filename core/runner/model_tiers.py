@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import fcntl
 import json
 import os
 import re
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,8 +33,10 @@ DEFAULT_EFFORT_BY_TIER: dict[str, str] = {
 
 SCHEMA_VERSION = 1
 CONFIG_LIMIT = 64 * 1024
+HISTORY_LIMIT = 4 * 1024 * 1024
 _HOST_RE = re.compile(r"^[a-z0-9-]+$")
 _SPEC_RE = re.compile(r"^([a-z0-9]+)(?::([a-z0-9]+))?$")
+_SEMANTIC_FIELDS: tuple[str, ...] = ("model", "default_effort", "role_alias", "efforts")
 
 
 class ModelTierError(ValueError):
@@ -95,10 +99,31 @@ def _read_json_safe(path: Path, *, limit: int = CONFIG_LIMIT) -> dict[str, Any] 
     return data if isinstance(data, dict) else None
 
 
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+def _reject_symlink_ancestors(path: Path) -> None:
     for ancestor in (path, path.parent, path.parent.parent):
         if ancestor.is_symlink():
             raise ModelTierError(f"refusing to write through symlinked path: {ancestor}", "usage")
+
+
+@contextmanager
+def _file_lock(lock_path: Path):
+    _reject_symlink_ancestors(lock_path)
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if lock_path.parent.is_symlink() or lock_path.is_symlink():
+        raise ModelTierError(f"refusing to write through symlinked path: {lock_path}", "usage")
+    fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    _reject_symlink_ancestors(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink() or path.is_symlink():
         raise ModelTierError(f"refusing to write through symlinked path: {path}", "usage")
@@ -117,28 +142,36 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
 
 
 def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
+    _reject_symlink_ancestors(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ModelTierError(f"refusing to write through symlinked path: {path}", "usage")
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
-def _read_jsonl(path: Path) -> list[dict[str, Any]]:
-    if not path.is_file():
+def _read_jsonl(path: Path, *, limit: int = HISTORY_LIMIT) -> list[dict[str, Any]]:
+    try:
+        if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink() or not path.is_file():
+            return []
+        with path.open("rb") as fh:
+            raw = fh.read(limit + 1)
+        if len(raw) > limit:
+            return []
+        text = raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError):
         return []
     out: list[dict[str, Any]] = []
-    try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except ValueError:
-                continue
-            if isinstance(obj, dict):
-                out.append(obj)
-    except OSError:
-        return []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            out.append(obj)
     return out
 
 
@@ -196,12 +229,12 @@ def load_adapter_manifest(host: str, adapters_root: Path | None = None) -> dict[
 def discover_hosts(adapters_root: Path | None = None) -> list[str]:
     """List hosts that provide `adapters/<host>/model-tiers.json`."""
     root = adapters_root if adapters_root is not None else _default_adapters_root()
-    if not root.is_dir():
+    if root.is_symlink() or not root.is_dir():
         return []
     hosts: list[str] = []
     for path in sorted(root.glob("*/model-tiers.json")):
         host = path.parent.name
-        if _safe_host(host) and not path.is_symlink():
+        if _safe_host(host) and not path.is_symlink() and not path.parent.is_symlink():
             hosts.append(host)
     return hosts
 
@@ -224,26 +257,25 @@ def load_user_layer(user_root: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def _normalize_tier_entry(entry: Any) -> dict[str, Any]:
+def _validate_tier_entry(entry: Any, *, context: str = "tier entry") -> dict[str, Any]:
+    """Validate and normalize a tier entry (`model`, `default_effort`, `role_alias`, `efforts`)."""
     if isinstance(entry, str):
+        if not entry.strip():
+            raise ModelTierError(f"invalid model {entry!r} in {context}; expected non-empty string", "usage")
         return {"model": entry.strip()}
-    if isinstance(entry, dict):
-        out = copy.deepcopy(entry)
-        if "model" in out and isinstance(out["model"], str):
-            out["model"] = out["model"].strip()
-        if "efforts" in out and isinstance(out["efforts"], dict):
-            out["efforts"] = {
-                str(k).strip().lower(): str(v).strip()
-                for k, v in out["efforts"].items()
-                if isinstance(k, str) and isinstance(v, str) and v.strip()
-            }
-        return out
-    raise ModelTierError(f"tier entry must be an object or string, got {type(entry).__name__}", "usage")
-
-
-def _validate_tier_entry(entry: dict[str, Any], *, context: str = "tier entry") -> dict[str, Any]:
-    """Validate `default_effort` and `efforts` keys against `EFFORTS`."""
+    if not isinstance(entry, dict):
+        raise ModelTierError(f"tier entry must be an object or string in {context}, got {type(entry).__name__}", "usage")
     out = copy.deepcopy(entry)
+    if "model" in out and out["model"] is not None:
+        m = out["model"]
+        if not isinstance(m, str) or not m.strip():
+            raise ModelTierError(f"invalid model {m!r} in {context}; expected non-empty string", "usage")
+        out["model"] = m.strip()
+    if "role_alias" in out and out["role_alias"] is not None:
+        ra = out["role_alias"]
+        if not isinstance(ra, str):
+            raise ModelTierError(f"invalid role_alias {ra!r} in {context}; expected string", "usage")
+        out["role_alias"] = ra.strip()
     if "default_effort" in out and out["default_effort"] is not None:
         de = out["default_effort"]
         if not isinstance(de, str) or de.strip().lower() not in EFFORTS:
@@ -268,6 +300,23 @@ def _validate_tier_entry(entry: dict[str, Any], *, context: str = "tier entry") 
             clean_eff[k.strip().lower()] = v.strip()
         out["efforts"] = clean_eff
     return out
+
+
+def _normalize_tier_entry(entry: Any) -> dict[str, Any]:
+    if isinstance(entry, str):
+        return {"model": entry.strip()}
+    if isinstance(entry, dict):
+        out = copy.deepcopy(entry)
+        if "model" in out and isinstance(out["model"], str):
+            out["model"] = out["model"].strip()
+        if "efforts" in out and isinstance(out["efforts"], dict):
+            out["efforts"] = {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in out["efforts"].items()
+                if isinstance(k, str) and isinstance(v, str) and v.strip()
+            }
+        return out
+    raise ModelTierError(f"tier entry must be an object or string, got {type(entry).__name__}", "usage")
 
 
 def _merge_tier_entry(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
@@ -336,7 +385,7 @@ def get_effective_registry(
                     if tk not in TIERS:
                         continue
                     try:
-                        over = _validate_tier_entry(_normalize_tier_entry(tv), context=f"auto[{host}:{tk}]")
+                        over = _validate_tier_entry(tv, context=f"auto[{host}:{tk}]")
                     except ModelTierError:
                         continue
                     merged = _merge_tier_entry(tiers.get(tk, {}), over)
@@ -355,7 +404,7 @@ def get_effective_registry(
                     if tk not in TIERS:
                         continue
                     try:
-                        over = _validate_tier_entry(_normalize_tier_entry(tv), context=f"pinned[{host}:{tk}]")
+                        over = _validate_tier_entry(tv, context=f"pinned[{host}:{tk}]")
                     except ModelTierError:
                         continue
                     merged = _merge_tier_entry(tiers.get(tk, {}), over)
@@ -424,35 +473,6 @@ def resolve(
     }
 
 
-def resolve_task(
-    host: str,
-    task_type: str,
-    *,
-    state_root: Path | None = None,
-    user_root: Path | None = None,
-    adapters_root: Path | None = None,
-) -> dict[str, Any] | None:
-    """Resolve a structural `task_type` via `task_tiers` for `host`, or None if unmapped."""
-    reg = get_effective_registry(
-        host,
-        state_root=state_root,
-        user_root=user_root,
-        adapters_root=adapters_root,
-    )
-    if reg is None:
-        return None
-    spec = (reg.get("task_tiers") or {}).get(task_type) or reg.get("default_tier")
-    if not spec:
-        return None
-    return resolve(
-        host,
-        spec,
-        state_root=state_root,
-        user_root=user_root,
-        adapters_root=adapters_root,
-    )
-
-
 def format_hint(
     host: str,
     *,
@@ -493,7 +513,11 @@ def format_hint(
         hint = reg.get("hint")
         return hint.strip() if isinstance(hint, str) and hint.strip() else None
 
-    return f"{', '.join(parts)} (<tier>:<effort>)"
+    summary = f"{', '.join(parts)} (<tier>:<effort>)"
+    vendor_policy = reg.get("vendor_policy")
+    if isinstance(vendor_policy, str) and vendor_policy.strip():
+        return f"{vendor_policy.strip()}: {summary}"
+    return summary
 
 
 def pin_tier(
@@ -516,10 +540,6 @@ def pin_tier(
     if not isinstance(model, str) or not model.strip():
         raise ModelTierError("model must be a non-empty string", "usage")
     path = _default_user_path(user_root)
-    data = load_user_layer(user_root=user_root)
-    hosts = data.setdefault("hosts", {})
-    h_obj = hosts.setdefault(host, {})
-    pinned = h_obj.setdefault("pinned", {})
     entry: dict[str, Any] = {
         "model": model.strip(),
         "pinned_at": _utc_now(),
@@ -538,9 +558,14 @@ def pin_tier(
         entry["efforts"] = clean_effs
     if reason:
         entry["reason"] = reason
-    pinned[t] = entry
-    data["schema"] = SCHEMA_VERSION
-    _atomic_write_json(path, data)
+    with _file_lock(path.with_suffix(".lock")):
+        data = load_user_layer(user_root=user_root)
+        hosts = data.setdefault("hosts", {})
+        h_obj = hosts.setdefault(host, {})
+        pinned = h_obj.setdefault("pinned", {})
+        pinned[t] = entry
+        data["schema"] = SCHEMA_VERSION
+        _atomic_write_json(path, data)
     return {"host": host, "tier": t, "pinned": entry, "path": str(path)}
 
 
@@ -555,18 +580,19 @@ def unpin_tier(
         raise ModelTierError(f"invalid host {host!r}", "usage")
     t, _ = parse_tier_spec(tier)
     path = _default_user_path(user_root)
-    data = load_user_layer(user_root=user_root)
-    hosts = data.get("hosts") or {}
-    h_obj = hosts.get(host) if isinstance(hosts, dict) else None
-    pinned = h_obj.get("pinned") if isinstance(h_obj, dict) else None
     removed = None
-    if isinstance(pinned, dict) and t in pinned:
-        removed = pinned.pop(t)
-        if not pinned:
-            h_obj.pop("pinned", None)
-        if not h_obj:
-            hosts.pop(host, None)
-        _atomic_write_json(path, data)
+    with _file_lock(path.with_suffix(".lock")):
+        data = load_user_layer(user_root=user_root)
+        hosts = data.get("hosts") or {}
+        h_obj = hosts.get(host) if isinstance(hosts, dict) else None
+        pinned = h_obj.get("pinned") if isinstance(h_obj, dict) else None
+        if isinstance(pinned, dict) and t in pinned:
+            removed = pinned.pop(t)
+            if not pinned:
+                h_obj.pop("pinned", None)
+            if not h_obj:
+                hosts.pop(host, None)
+            _atomic_write_json(path, data)
     return {"host": host, "tier": t, "removed": removed is not None, "path": str(path)}
 
 
@@ -610,18 +636,7 @@ def apply_refresh(
         if tier in pinned_set:
             skipped_pinned.append(tier)
             continue
-        if isinstance(raw_entry, dict) and "efforts" in raw_entry and not isinstance(raw_entry["efforts"], dict):
-            raise ModelTierError(f"invalid efforts map for {host}:{tier}; expected object", "usage")
-        if isinstance(raw_entry, dict) and isinstance(raw_entry.get("efforts"), dict):
-            for ek, ev in raw_entry["efforts"].items():
-                if not isinstance(ek, str) or ek.strip().lower() not in EFFORTS:
-                    raise ModelTierError(
-                        f"invalid effort key {ek!r} for {host}:{tier}; expected one of: {', '.join(EFFORTS)}",
-                        "usage",
-                    )
-                if not isinstance(ev, str) or not ev.strip():
-                    raise ModelTierError(f"invalid model for effort {ek!r} in {host}:{tier}", "usage")
-        candidates[tier] = _validate_tier_entry(_normalize_tier_entry(raw_entry), context=f"{host}:{tier}")
+        candidates[tier] = _validate_tier_entry(raw_entry, context=f"{host}:{tier}")
 
     if not candidates:
         return {
@@ -678,81 +693,103 @@ def apply_refresh(
                         preflight=preflight_results,
                     )
 
-    auto_data = load_auto_layer(state_root=state_root)
-    hosts = auto_data.setdefault("hosts", {})
-    prev_host_obj = copy.deepcopy(hosts.get(host))
-    new_host_obj = copy.deepcopy(prev_host_obj) if isinstance(prev_host_obj, dict) else {"tiers": {}}
-    new_tiers = new_host_obj.setdefault("tiers", {})
-
-    applied: dict[str, dict[str, Any]] = {}
-    unchanged: list[str] = []
-    now = _utc_now()
-    for tier, entry in candidates.items():
-        cur = reg["tiers"].get(tier, {})
-        cur_cmp = {"model": cur.get("model"), "efforts": cur.get("efforts")}
-        cand_cmp = {"model": entry.get("model"), "efforts": entry.get("efforts")}
-        if cur_cmp == cand_cmp:
-            unchanged.append(tier)
-            continue
-        applied[tier] = {
-            "from": cur.get("model"),
-            "to": entry.get("model"),
-            "from_efforts": cur.get("efforts"),
-            "to_efforts": entry.get("efforts"),
-        }
-        stored = copy.deepcopy(entry)
-        stored["updated_at"] = now
-        if sources:
-            stored["sources"] = list(sources)
-        new_tiers[tier] = stored
-
-    if not applied:
-        return {
-            "ok": True,
-            "host": host,
-            "applied": {},
-            "skipped_pinned": sorted(skipped_pinned),
-            "unchanged": sorted(unchanged),
-            "history_id": None,
-            "rollback_cmd": None,
-            "preflight": preflight_results,
-            "notification": None,
-        }
-
-    new_host_obj["updated_at"] = now
-    if sources:
-        new_host_obj["sources"] = list(sources)
-    if reason:
-        new_host_obj["reason"] = reason
-    hosts[host] = new_host_obj
-    auto_data["schema"] = SCHEMA_VERSION
-
     sdir = _default_state_dir(state_root)
     assert sdir is not None
-    _atomic_write_json(sdir / "auto.json", auto_data)
+    default_reg = get_effective_registry(
+        host,
+        state_root=state_root,
+        user_root=user_root,
+        adapters_root=adapters_root,
+        include_auto=False,
+        include_user=False,
+    )
+    default_tiers = (default_reg or {}).get("tiers") or {}
 
-    history_id = f"mt-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    rollback_cmd = f"python3 -B ~/.loome/core/delivery-workflow/delivery.py model-tiers rollback --host {host} --id {history_id}"
-    summary_parts = [f"{t}: {c.get('from')} -> {c.get('to')}" for t, c in sorted(applied.items())]
-    notification = {
-        "title": f"Model tiers refreshed ({host})",
-        "body": ", ".join(summary_parts) + (f" (skipped pinned: {', '.join(sorted(skipped_pinned))})" if skipped_pinned else ""),
-        "rollback_cmd": rollback_cmd,
-    }
-    record = {
-        "id": history_id,
-        "at": now,
-        "host": host,
-        "actor": "agent",
-        "reason": reason,
-        "sources": list(sources),
-        "changed_tiers": applied,
-        "skipped_pinned": sorted(skipped_pinned),
-        "prev_auto_host": prev_host_obj,
-        "new_auto_host": copy.deepcopy(new_host_obj),
-        "preflight": preflight_results,
-    }
-    _append_jsonl(sdir / "history.jsonl", record)
+    with _file_lock(sdir / ".lock"):
+        reg = get_effective_registry(
+            host,
+            state_root=state_root,
+            user_root=user_root,
+            adapters_root=adapters_root,
+        ) or reg
+        auto_data = load_auto_layer(state_root=state_root)
+        hosts = auto_data.setdefault("hosts", {})
+        prev_host_obj = copy.deepcopy(hosts.get(host))
+        new_host_obj = copy.deepcopy(prev_host_obj) if isinstance(prev_host_obj, dict) else {"tiers": {}}
+        new_tiers = new_host_obj.setdefault("tiers", {})
+
+        applied: dict[str, dict[str, Any]] = {}
+        unchanged: list[str] = []
+        now = _utc_now()
+        for tier, entry in candidates.items():
+            cur = reg["tiers"].get(tier, {})
+            merged_cand = _merge_tier_entry(default_tiers.get(tier, {}), entry)
+            cur_cmp = {k: (cur.get(k) or None) for k in _SEMANTIC_FIELDS}
+            cand_cmp = {k: (merged_cand.get(k) or None) for k in _SEMANTIC_FIELDS}
+            if cur_cmp == cand_cmp:
+                unchanged.append(tier)
+                continue
+            applied[tier] = {
+                "from": cur.get("model"),
+                "to": merged_cand.get("model"),
+                "from_efforts": cur.get("efforts"),
+                "to_efforts": merged_cand.get("efforts"),
+                "from_default_effort": cur.get("default_effort"),
+                "to_default_effort": merged_cand.get("default_effort"),
+                "from_role_alias": cur.get("role_alias"),
+                "to_role_alias": merged_cand.get("role_alias"),
+            }
+            stored = copy.deepcopy(entry)
+            stored["updated_at"] = now
+            if sources:
+                stored["sources"] = list(sources)
+            new_tiers[tier] = stored
+
+        if not applied:
+            return {
+                "ok": True,
+                "host": host,
+                "applied": {},
+                "skipped_pinned": sorted(skipped_pinned),
+                "unchanged": sorted(unchanged),
+                "history_id": None,
+                "rollback_cmd": None,
+                "preflight": preflight_results,
+                "notification": None,
+            }
+
+        new_host_obj["updated_at"] = now
+        if sources:
+            new_host_obj["sources"] = list(sources)
+        if reason:
+            new_host_obj["reason"] = reason
+        hosts[host] = new_host_obj
+        auto_data["schema"] = SCHEMA_VERSION
+
+        _atomic_write_json(sdir / "auto.json", auto_data)
+
+        history_id = f"mt-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+        rollback_cmd = f"python3 -B ~/.loome/core/delivery-workflow/delivery.py model-tiers rollback --host {host} --id {history_id}"
+        summary_parts = [f"{t}: {c.get('from')} -> {c.get('to')}" for t, c in sorted(applied.items())]
+        notification = {
+            "title": f"Model tiers refreshed ({host})",
+            "body": ", ".join(summary_parts) + (f" (skipped pinned: {', '.join(sorted(skipped_pinned))})" if skipped_pinned else ""),
+            "rollback_cmd": rollback_cmd,
+        }
+        record = {
+            "id": history_id,
+            "at": now,
+            "host": host,
+            "actor": "agent",
+            "reason": reason,
+            "sources": list(sources),
+            "changed_tiers": applied,
+            "skipped_pinned": sorted(skipped_pinned),
+            "prev_auto_host": prev_host_obj,
+            "new_auto_host": copy.deepcopy(new_host_obj),
+            "preflight": preflight_results,
+        }
+        _append_jsonl(sdir / "history.jsonl", record)
     return {
         "ok": True,
         "host": host,
@@ -796,39 +833,49 @@ def rollback(
     sdir = _default_state_dir(state_root)
     if sdir is None:
         raise ModelTierError("no state root available for rollback", "usage")
-    rows = [r for r in _read_jsonl(sdir / "history.jsonl") if r.get("host") == host and r.get("actor") != "rollback"]
-    if not rows:
-        raise ModelTierError(f"no refresh history found for host {host!r}", "not_found")
-    if entry_id:
-        target = next((r for r in rows if r.get("id") == entry_id), None)
-        if target is None:
-            raise ModelTierError(f"history entry {entry_id!r} not found for host {host!r}", "not_found")
-    else:
-        target = rows[-1]
+    with _file_lock(sdir / ".lock"):
+        all_rows = [r for r in _read_jsonl(sdir / "history.jsonl") if r.get("host") == host]
+        rows = [r for r in all_rows if r.get("actor") != "rollback"]
+        if not rows:
+            raise ModelTierError(f"no refresh history found for host {host!r}", "not_found")
+        if entry_id:
+            target = next((r for r in rows if r.get("id") == entry_id), None)
+            if target is None:
+                raise ModelTierError(f"history entry {entry_id!r} not found for host {host!r}", "not_found")
+        else:
+            rolled_back_ids = {
+                rb.get("rolled_back_id") or rb.get("rolled_back") or rb.get("target_id")
+                for rb in all_rows
+                if rb.get("actor") == "rollback"
+            }
+            active_rows = [r for r in rows if r.get("id") not in rolled_back_ids]
+            if not active_rows:
+                raise ModelTierError(f"no refresh history left to roll back for host {host!r}", "not_found")
+            target = active_rows[-1]
 
-    auto_data = load_auto_layer(state_root=state_root)
-    hosts = auto_data.setdefault("hosts", {})
-    prev_current = copy.deepcopy(hosts.get(host))
-    restore_obj = target.get("prev_auto_host")
-    if isinstance(restore_obj, dict):
-        hosts[host] = copy.deepcopy(restore_obj)
-    else:
-        hosts.pop(host, None)
-    auto_data["schema"] = SCHEMA_VERSION
-    _atomic_write_json(sdir / "auto.json", auto_data)
+        auto_data = load_auto_layer(state_root=state_root)
+        hosts = auto_data.setdefault("hosts", {})
+        prev_current = copy.deepcopy(hosts.get(host))
+        restore_obj = target.get("prev_auto_host")
+        if isinstance(restore_obj, dict):
+            hosts[host] = copy.deepcopy(restore_obj)
+        else:
+            hosts.pop(host, None)
+        auto_data["schema"] = SCHEMA_VERSION
+        _atomic_write_json(sdir / "auto.json", auto_data)
 
-    now = _utc_now()
-    rb_id = f"rb-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
-    record = {
-        "id": rb_id,
-        "at": now,
-        "host": host,
-        "actor": "rollback",
-        "rolled_back_id": target.get("id"),
-        "prev_auto_host": prev_current,
-        "new_auto_host": copy.deepcopy(restore_obj),
-    }
-    _append_jsonl(sdir / "history.jsonl", record)
+        now = _utc_now()
+        rb_id = f"rb-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+        record = {
+            "id": rb_id,
+            "at": now,
+            "host": host,
+            "actor": "rollback",
+            "rolled_back_id": target.get("id"),
+            "prev_auto_host": prev_current,
+            "new_auto_host": copy.deepcopy(restore_obj),
+        }
+        _append_jsonl(sdir / "history.jsonl", record)
     return {
         "ok": True,
         "host": host,
