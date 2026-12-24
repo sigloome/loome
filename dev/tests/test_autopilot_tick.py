@@ -4304,6 +4304,7 @@ class QueueStallFixTests(Base):
         self.assertEqual(out3["skipped"], [{"item": "i0", "reason": "repo_not_resolvable"}])
         ns = notices()
         self.assertEqual(len(ns), 1)
+        first_id = ns[0]["id"]
         self.assertTrue(hitl.is_notice(ns[0]))
         self.assertIn("WI-0", ns[0]["title"])
         self.assertIn("missing-a", ns[0]["title"])
@@ -4326,7 +4327,10 @@ class QueueStallFixTests(Base):
         self.tick(intake_ready=lambda: [bad_new], intake_start=self.start_hook, resolve_repo=resolve)
         ns = notices()
         self.assertEqual(len(ns), 2)
-        self.assertIn("missing-b", ns[-1]["title"])
+        new_ids = {n["id"] for n in ns} - {first_id}
+        self.assertEqual(len(new_ids), 1)
+        new_notice = next(n for n in ns if n["id"] in new_ids)
+        self.assertIn("missing-b", new_notice["title"])
 
         # Resolving cleanly clears the counter/dedup entry.
         fixed = self._ready_item("i0", "WI-0", repos=("repo",))
