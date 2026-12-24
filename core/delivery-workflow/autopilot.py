@@ -3879,6 +3879,26 @@ def _new_prep(c: _Ctx) -> None:
     prep_cap = max(0, int((c.cfg or {}).get("prep_max_concurrent", 2)))
     if prep_cap == 0:
         return
+    awaiting_ids = {
+        s.get("item") for s in (c.out.get("skipped") or [])
+        if isinstance(s, dict) and s.get("reason") == "awaiting_prep" and s.get("item")
+    }
+
+    def _awaiting_sort_key(it: dict) -> tuple[str, float, str]:
+        rm = it.get("rule_match") if isinstance(it.get("rule_match"), dict) else {}
+        prio = rm.get("priority") or it.get("priority") or "P9"
+        raw_ts = it.get("received_at")
+        epoch = float("inf")
+        if raw_ts:
+            try:
+                parsed = dt.datetime.fromisoformat(str(raw_ts).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=dt.timezone.utc)
+                epoch = parsed.timestamp()
+            except ValueError:
+                pass
+        return (str(prio), epoch, str(it.get("id") or ""))
+
     tried: set[str] = set()
     while (c.limit("background") - c.store.count("background") > 0
            and _active_prep_count(c.store) < prep_cap):
@@ -3888,9 +3908,18 @@ def _new_prep(c: _Ctx) -> None:
         except Exception as exc:  # noqa: BLE001
             c.out["warnings"].append(f"intake prep queue not readable: {type(exc).__name__}: {exc}")
             return
+        if awaiting_ids:
+            awaiting = sorted(
+                [it for it in candidates if it.get("id") in awaiting_ids],
+                key=_awaiting_sort_key,
+            )
+            rest = [it for it in candidates if it.get("id") not in awaiting_ids]
+            ordered_candidates = [*awaiting, *rest]
+        else:
+            ordered_candidates = candidates
         active_rows = _prep_rows(c.store)
         picked = None
-        for item in candidates:
+        for item in ordered_candidates:
             iid = item.get("id")
             if not iid or iid in busy or iid in tried:
                 continue

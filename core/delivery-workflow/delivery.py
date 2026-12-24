@@ -1468,7 +1468,7 @@ def _emit_collected_intake_events(
             except Exception as exc:  # noqa: BLE001 - a callback issue never fails committed items
                 if warnings is not None:
                     warnings.append(f"callbacks not emitted for {entry.get('id')}: {type(exc).__name__}: {exc}")
-        if entry.get("status") == "ready":
+        if entry.get("status") == "ready" or (entry.get("rule_match") or {}).get("auto_start"):
             wake_files.drop(sr, f"intake-{entry.get('id')}")
         _maybe_drop_prep_wake(sr, q, entry.get("id"))
 
@@ -2370,7 +2370,7 @@ def run(a):
                 fired.extend(callbacks_mod.emit_event(conf, db, sr, "work_item.ready", work_item=item).get("fired") or [])
             if fired:
                 res["callbacks"] = fired
-        if res.get("status") == "ready":
+        if res.get("status") == "ready" or (res.get("rule_match") or {}).get("auto_start"):
             wake_files.drop(sr, f"intake-{res.get('id')}")
         _maybe_drop_prep_wake(sr, q, res.get("id"))
         warnings.extend(q.notes)
@@ -2536,6 +2536,10 @@ def run(a):
             warnings.extend(work_item_sync.after_write(a.db))
         return out, warnings
     out = q.apply_all()
+    if sr is not None and out:
+        for matched_row in out:
+            if matched_row.get("status") == "ready" or (matched_row.get("rule_match") or {}).get("auto_start"):
+                wake_files.drop(sr, f"intake-{matched_row.get('id')}")
     if do_sync and out:
         warnings.extend(work_item_sync.after_write(a.db))
     return out, warnings

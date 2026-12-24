@@ -2991,6 +2991,78 @@ class MultiAndZeroRepoTests(Base):
         self.assertTrue(any(r["work_item_ref"] == "f-fail" and r["task_type"] == "implement"
                             for r in self.store().list_runs(kind="background")))
 
+    def test_new_prep_prioritizes_awaiting_prep_items_ahead_of_non_blocking_ready_items(self):
+        """[WI-1070114b] 0-repo items deferred with awaiting_prep jump ahead of non-blocking prep items,
+        and rule_match.priority orders them when top-level priority is unset."""
+        self.config(enabled=True, slots={"background": 1}, prep_max_concurrent=1)
+        repo = self.make_repo("app")
+        repro_items = [
+            {"id": "b-early", "alias": "WI-BE", "title": "0-repo bug early", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bbe"},
+            {"id": "b-late", "alias": "WI-BL", "title": "0-repo bug late", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bbl"},
+        ]
+        # prep_pending order puts older P1 ready item (which already has repos) first,
+        # then b-late (has priority=P2), then b-early (priority=None, P2 only in rule_match).
+        prep_items = [
+            {"id": "r-old", "alias": "WI-RO", "title": "Old P1 manual ready item", "type": "feature",
+             "summary": "s", "repos": ["app"], "status": "ready", "priority": "P1",
+             "prep_kind": "feature", "basis": "bro", "received_at": "2026-12-01T00:00:00Z"},
+            {"id": "b-late", "alias": "WI-BL", "title": "0-repo bug late", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bbl", "received_at": "2026-12-24T08:31:47Z"},
+            {"id": "b-early", "alias": "WI-BE", "title": "0-repo bug early", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": None,
+             "rule_match": {"rule": "trusted-requesters-any", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bbe", "received_at": "2026-12-24T08:12:37Z"},
+        ]
+        out = self.tick(
+            intake_ready=lambda: [],
+            intake_repro_pending=lambda: repro_items,
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        self.assertIn({"item": "b-early", "reason": "awaiting_prep"}, out["skipped"])
+        self.assertIn({"item": "b-late", "reason": "awaiting_prep"}, out["skipped"])
+        bg = self.store().list_runs(kind="background")
+        self.assertEqual(len(bg), 1)
+        self.assertEqual(bg[0]["task_type"], "research")
+        self.assertEqual(bg[0]["work_item_ref"], "b-early")
+
+    def test_new_prep_awaiting_prep_gives_rule_match_priority_precedence(self):
+        """[WI-1070114b] rule_match.priority takes precedence over raw item.priority in awaiting_prep ordering."""
+        self.config(enabled=True, slots={"background": 1}, prep_max_concurrent=1)
+        repo = self.make_repo("app")
+        repro_items = [
+            {"id": "b-p1", "alias": "WI-BP1", "title": "P1 bug", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bp1"},
+            {"id": "b-p0-rm", "alias": "WI-BP0", "title": "Raw P2 promoted to P0 by rule_match", "type": "bug",
+             "summary": "s", "repos": [], "prep_state": "none", "released": [], "basis": "bp0"},
+        ]
+        prep_items = [
+            {"id": "b-p1", "alias": "WI-BP1", "title": "P1 bug", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P1",
+             "rule_match": {"rule": "trusted-any", "priority": "P1", "auto_start": True},
+             "prep_kind": "bug", "basis": "bp1", "received_at": "2026-12-24T08:00:00Z"},
+            {"id": "b-p0-rm", "alias": "WI-BP0", "title": "Raw P2 promoted to P0 by rule_match", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "owner-bug", "priority": "P0", "auto_start": True},
+             "prep_kind": "bug", "basis": "bp0", "received_at": "2026-12-24T09:00:00Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: [],
+            intake_repro_pending=lambda: repro_items,
+            intake_prep_pending=lambda: prep_items,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        bg = self.store().list_runs(kind="background")
+        self.assertEqual(len(bg), 1)
+        self.assertEqual(bg[0]["task_type"], "research")
+        self.assertEqual(bg[0]["work_item_ref"], "b-p0-rm")
+
 
 class CowCloneAndQuotaPrecheckTests(Base):
     """[IT-50598696] APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""

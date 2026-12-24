@@ -2573,6 +2573,165 @@ class IntakeTrustedWhitelistTests(DeliveryTestCase):
         self.assertEqual(reproed["status"], "ready")
         self.assertEqual(reproed["rule"], "trusted-bug-p0")
 
+    def test_manual_owner_by_without_requester_matches_owner_rules_and_apply_rules(self):
+        """[WI-1070114b] Manual items recorded --by <owner> without --requester match $owner rules; agent/other do not."""
+        owner_rules = {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "rules": [
+                {"id": "owner-bug", "when": {"requester": ["$owner"], "kind": ["bug"]},
+                 "then": {"priority": "P1", "auto_start": True}},
+                {"id": "owner-any", "when": {"requester": ["$owner"]},
+                 "then": {"auto_start": True}},
+            ],
+        }
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", owner_rules)
+
+        # 1. New manual item with --by alice and no --requester defaults requester=alice and auto-accepts.
+        feat = self.add("m-owner-feat", "Owner manual feature", "manual", "--by", "alice", "--type", "feature")
+        self.assertEqual(feat["status"], "ready")
+        self.assertEqual(feat["rule"], "owner-any")
+        shown_feat = self.ok("work-item", "show", feat["alias"])
+        self.assertEqual(shown_feat["requester"], "alice")
+        self.assertTrue(shown_feat["auto_start"])
+
+        # 2. New manual bug with --by alice and no --requester gets requester=alice and rule_match (waiting for repro).
+        bug = self.add("m-owner-bug", "Owner manual bug", "manual", "--by", "alice", "--type", "bug")
+        self.assertEqual(bug["status"], "intake")
+        self.assertEqual(bug["rule_match"], {"rule": "owner-bug", "priority": "P1", "auto_start": True})
+        shown_bug = self.ok("work-item", "show", bug["alias"])
+        self.assertEqual(shown_bug["requester"], "alice")
+
+        # 3. Negative cases: --by agent, explicit --requester bob, and non-manual --by alice must NOT match owner-any.
+        agent_item = self.add("m-agent", "Agent follow-up", "manual", "--by", "agent", "--type", "chore")
+        self.assertEqual(agent_item["status"], "intake")
+        self.assertIsNone(agent_item["rule"])
+        self.assertNotIn("requester", self.ok("work-item", "show", agent_item["alias"]))
+
+        other_req = self.add("m-other-req", "Manual for bob", "manual", "--by", "alice", "--requester", "bob")
+        self.assertEqual(other_req["status"], "intake")
+        self.assertEqual(self.ok("work-item", "show", other_req["alias"])["requester"], "bob")
+
+        chat_item = self.add("c-owner-by", "Chat imported by owner", "chat", "--by", "alice")
+        self.assertEqual(chat_item["status"], "intake")
+        self.assertNotIn("requester", self.ok("work-item", "show", chat_item["alias"]))
+
+        # External channel_origin (e.g. promoted from an external chat input without actor_slug)
+        # must NEVER default requester=owner or match $owner rules even with source=manual --by owner.
+        ext_origin = json.dumps({"adapter": "chat_ext", "actor_id": "u-ext-1", "display_name": "External User"})
+        ext_promoted = self.add("m-ext-origin", "Promoted external input", "manual",
+                                "--by", "alice", "--channel-origin", ext_origin)
+        self.assertEqual(ext_promoted["status"], "intake")
+        self.assertIsNone(ext_promoted["rule"])
+        self.assertNotIn("requester", self.ok("work-item", "show", ext_promoted["alias"]))
+
+        # 4. Existing legacy manual item stored without `requester` (history[0].by == alice) matches on apply-rules.
+        raw_legacy = {
+            "title": "Legacy owner manual item", "summary": "", "project": "demo", "source": "manual",
+            "bucket": "work", "ref": "m-legacy-owner", "type": "improvement", "repos": ["loome"],
+            "links": [], "received_at": "2026-12-24T07:30:00Z", "created_at": "2026-12-24T07:30:00Z",
+            "updated_at": "2026-12-24T07:30:00Z", "status": "intake", "visibility": "private",
+            "auto_start": False,
+            "history": [{"at": "2026-12-24T07:30:00Z", "by": "alice", "state": "intake"}],
+        }
+        legacy_rec = self.data_cli("add", "work_item", "--data", "-", stdin=json.dumps(raw_legacy))["record"]
+        changed = self.ok("work-item", "apply-rules")
+        matched_ids = {c["id"]: c for c in changed}
+        self.assertIn(legacy_rec["id"], matched_ids)
+        self.assertEqual(matched_ids[legacy_rec["id"]]["status"], "ready")
+        self.assertEqual(matched_ids[legacy_rec["id"]]["rule"], "owner-any")
+        self.assertNotIn(agent_item["id"], matched_ids)
+        self.assertNotIn(other_req["id"], matched_ids)
+        self.assertNotIn(chat_item["id"], matched_ids)
+        self.assertNotIn(ext_promoted["id"], matched_ids)
+        shown_legacy = self.ok("work-item", "show", legacy_rec["alias"])
+        self.assertTrue(shown_legacy["auto_start"])
+
+    def test_auto_dedup_structural_loads_all_once_and_skips_unrelated_db_queries(self):
+        """[WI-1070114b] auto_dedup_structural loads items once, skips unrelated DB queries, and handles chains."""
+        wi_mod = self._intake_mod()
+        data_mod = sys.modules["data"]
+        for idx in range(3):
+            ip = self.add(f"ip-{idx}", f"In progress {idx}", "gitlab",
+                          "--link", f"https://code.example.com/app/proj/-/issues/{100 + idx}")
+            self.ok("work-item", "decide", ip["alias"], "--decision", "accept", "--priority", "P2", "--by", "alice")
+            self.ok("work-item", "start", ip["alias"], "--key", f"ip-key-{idx}", "--by", "alice")
+        for idx in range(3):
+            self.add(f"new-{idx}", f"Fresh intake {idx}", "gitlab",
+                     "--link", f"https://code.example.com/app/proj/-/issues/{200 + idx}")
+
+        db = data_mod.Data(self.env["LOOME_DATA_DB"])
+        q = wi_mod.WorkItems(db, "demo", RULES)
+        all_calls = 0
+        active_calls = 0
+        orig_all = q.all
+        orig_active = q._is_active_linked
+
+        def counted_all():
+            nonlocal all_calls
+            all_calls += 1
+            return orig_all()
+
+        def counted_active(item):
+            nonlocal active_calls
+            active_calls += 1
+            return orig_active(item)
+
+        q.all = counted_all
+        q._is_active_linked = counted_active
+        res = q.auto_dedup_structural()
+        self.assertEqual(res, [])
+        self.assertEqual(all_calls, 1)
+        self.assertEqual(active_calls, 0)
+
+        # Transitive 3-item chain (A:[U1], B:[U1,U2], C:[U2]) resolves in a single structural scan onto A.
+        a = self.add("chain-a", "Chain A", "gitlab", "--received-at", "2026-12-24T08:00:00Z",
+                     "--link", "https://code.example.com/app/proj/-/issues/901")
+        b = self.add("chain-b", "Chain B", "gitlab", "--received-at", "2026-12-24T08:01:00Z",
+                     "--link", "https://code.example.com/app/proj/-/issues/901",
+                     "--link", "https://code.example.com/app/proj/-/issues/902")
+        c = self.add("chain-c", "Chain C", "gitlab", "--received-at", "2026-12-24T08:02:00Z",
+                     "--link", "https://code.example.com/app/proj/-/issues/902")
+        all_calls = 0
+        res2 = q.auto_dedup_structural()
+        self.assertEqual(all_calls, 1)
+        self.assertEqual({r["id"]: r["target"] for r in res2}, {b["id"]: a["id"], c["id"]: a["id"]})
+
+    def test_apply_rules_and_add_drop_wake_for_bug_rule_match_and_ready(self):
+        """[WI-1070114b] work-item add and apply-rules drop wake files for ready items and auto_start rule_match bugs."""
+        sr = self.tmp / "state"
+        sr.mkdir()
+        self.env["LOOME_STATE_ROOT"] = str(sr)
+        wake_dir = sr / "autopilot" / "wake"
+
+        bug = self.add("wake-bug", "Trusted bug later", "gitlab", "--requester", "bob", "--type", "bug")
+        feat = self.add("wake-feat", "Trusted feat later", "gitlab", "--requester", "bob", "--type", "feature")
+        self.assertEqual(bug["status"], "intake")
+        self.assertEqual(feat["status"], "intake")
+        if wake_dir.exists():
+            for p in wake_dir.iterdir():
+                p.unlink()
+
+        updated_rules = {
+            "schema_version": 1, "owner": "alice", "default_priority": "P2",
+            "trusted_requesters": ["$owner", "bob"],
+            "rules": [
+                {"id": "trusted-any", "when": {"requester": ["$trusted_requesters"]},
+                 "then": {"auto_start": True}},
+            ],
+        }
+        write_json(self.repo / "project" / "delivery" / "intake-rules.json", updated_rules)
+        changed = self.ok("work-item", "apply-rules")
+        self.assertEqual({c["id"] for c in changed}, {bug["id"], feat["id"]})
+        wakes = {p.name for p in wake_dir.iterdir()} if wake_dir.exists() else set()
+        self.assertIn(f"intake-{feat['id']}", wakes)
+        self.assertIn(f"intake-{bug['id']}", wakes)
+
+        for p in wake_dir.iterdir():
+            p.unlink()
+        bug2 = self.add("wake-bug-2", "Direct trusted bug", "gitlab", "--requester", "bob", "--type", "bug")
+        wakes2 = {p.name for p in wake_dir.iterdir()} if wake_dir.exists() else set()
+        self.assertIn(f"intake-{bug2['id']}", wakes2)
+
 
 class CanonicalTrackerUrlAndStructuralDedupTests(unittest.TestCase):
     @staticmethod
@@ -2714,6 +2873,47 @@ class CanonicalTrackerUrlAndStructuralDedupTests(unittest.TestCase):
             ],
         }
         self.assertIsNone(find_dup(non_entity_b, [non_entity_a]))
+
+    def test_find_structural_duplicate_checks_urls_before_active_linked(self):
+        """[WI-1070114b] find_structural_duplicate must not call active_linked on non-matching in_progress items."""
+        wi_mod = self._work_items_mod()
+        checked_ids: list[str] = []
+
+        def spy_active_linked(candidate: dict) -> bool:
+            checked_ids.append(candidate["_id"])
+            return True
+
+        unrelated = [
+            {
+                "_id": f"wi-inprog-{idx}", "_alias": f"WI-IP{idx}",
+                "status": "in_progress", "bucket": "work",
+                "received_at": "2026-12-01T08:00:00Z",
+                "links": [f"https://code.example.com/group/repo/-/issues/{idx}"],
+                "ref": f"group/repo#{idx}",
+            }
+            for idx in range(1, 6)
+        ]
+        matching = {
+            "_id": "wi-inprog-match", "_alias": "WI-MATCH",
+            "status": "in_progress", "bucket": "work",
+            "received_at": "2026-12-01T08:00:00Z",
+            "links": ["https://code.example.com/group/repo/-/issues/264"],
+            "ref": "group/repo#264",
+        }
+        incoming = {
+            "_id": "wi-intake-264", "_alias": "WI-IN264",
+            "status": "intake", "bucket": "work",
+            "received_at": "2026-12-24T08:31:47Z",
+            "links": ["https://code.example.com/group/repo/-/issues/264"],
+            "ref": "group/repo#264",
+        }
+        self.assertIsNone(wi_mod.find_structural_duplicate(incoming, unrelated, active_linked=spy_active_linked))
+        self.assertEqual(checked_ids, [])
+
+        hit = wi_mod.find_structural_duplicate(incoming, [*unrelated, matching], active_linked=spy_active_linked)
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit["target"]["_id"], "wi-inprog-match")
+        self.assertEqual(checked_ids, ["wi-inprog-match"])
 
 
 if __name__ == "__main__":

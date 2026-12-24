@@ -570,6 +570,41 @@ def _expand_wanted(wanted: list[str], owner: str | None,
     return expanded
 
 
+def _has_external_origin(channel_origin) -> bool:
+    """True when `channel_origin` identifies an external channel or actor rather than direct owner entry."""
+    if not isinstance(channel_origin, dict):
+        return False
+    adapter = channel_origin.get("adapter")
+    if isinstance(adapter, str) and adapter.strip() and adapter.strip() != "manual":
+        return True
+    for key in ("actor_id", "display_name", "actor_slug"):
+        val = channel_origin.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
+
+
+def _effective_requester(item: dict, owner: str | None) -> str | None:
+    """Resolve `requester` for rule matching.
+
+    Explicit `requester` always wins. For `source == "manual"` items without `requester`
+    and without an external `channel_origin`, a creator `history[0]["by"] == owner`
+    identifies an owner-raised item (D-aa8ca6fc), while agent-recorded follow-ups
+    (`by == "agent"`, etc.) and promoted external channel inputs keep no requester.
+    """
+    requester = item.get("requester")
+    if isinstance(requester, str) and requester.strip():
+        return requester.strip()
+    clean_owner = owner.strip() if isinstance(owner, str) and owner.strip() else None
+    if clean_owner and item.get("source") == "manual" and not _has_external_origin(item.get("channel_origin")):
+        history = item.get("history")
+        if isinstance(history, list) and history and isinstance(history[0], dict):
+            creator_by = history[0].get("by")
+            if isinstance(creator_by, str) and creator_by.strip() == clean_owner:
+                return clean_owner
+    return None
+
+
 def rule_matches(rule: dict, item: dict, owner: str | None,
                  trusted_requesters: list[str] | tuple[str, ...] | None = None) -> bool:
     for key, wanted in rule["when"].items():
@@ -587,6 +622,8 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
             value = item.get("repos")
         elif key == "kind":
             value = item.get("type") or item.get("kind")
+        elif key == "requester":
+            value = _effective_requester(item, owner)
         else:
             value = item.get(key)
         values = value if isinstance(value, list) else [value]
@@ -1610,8 +1647,6 @@ def find_structural_duplicate(
         status = other.get("status")
         if status not in (*OPEN_STATES, "in_progress", "verifying"):
             continue
-        if status in ("in_progress", "verifying") and active_linked is not None and not active_linked(other):
-            continue
         other_key = _canonical_key(other)
         if not (other_key < item_key):
             continue
@@ -1621,8 +1656,12 @@ def find_structural_duplicate(
             if (u := canonical_tracker_url(raw))
         }
         shared = sorted(item_urls & other_urls)
-        if shared:
-            matches.append((other_key, other, shared[0]))
+        if not shared:
+            continue
+        # Check `active_linked` only after a URL match so non-matching in_progress items avoid DB lookups.
+        if status in ("in_progress", "verifying") and active_linked is not None and not active_linked(other):
+            continue
+        matches.append((other_key, other, shared[0]))
 
     if not matches:
         return None
@@ -1973,9 +2012,17 @@ class WorkItems:
         # Default to private on intake creation so rule auto-accept does not silently promote to shared.
         visibility = "private" if bucket == "suggestion" else (raw_visibility or "private")
         priority = a.priority or ("P3" if bucket == "suggestion" else None)
+        raw_owner = (self.rules or {}).get("owner")
+        owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+        raw_req = a.requester.strip() if isinstance(a.requester, str) and a.requester.strip() else None
+        eff_requester = raw_req
+        if (not eff_requester and a.source == "manual" and owner
+                and not _has_external_origin(channel_origin)
+                and isinstance(a.by, str) and a.by.strip() == owner):
+            eff_requester = owner
         item = {
             "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
-            "bucket": bucket, "ref": a.ref, "requester": a.requester, "assignee": a.assignee,
+            "bucket": bucket, "ref": a.ref, "requester": eff_requester, "assignee": a.assignee,
             "type": wtype, "repos": a.repo or [], "priority": priority, "links": a.link or [],
             "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
             "updated_at": ts, "status": initial_status, "visibility": visibility,
@@ -2073,7 +2120,7 @@ class WorkItems:
             get_or_create_feedback(self.data, rec["id"], a.title, initial={
                 **sidecar_data,
                 **({"source": a.source} if a.source else {}),
-                **({"requester": a.requester} if a.requester else {}),
+                **({"requester": eff_requester} if eff_requester else {}),
                 **({"project": self.project} if self.project else {}),
             })
         for t in derived_targets:
@@ -2893,6 +2940,7 @@ class WorkItems:
         attach_to: str | None = None,
         reason: str | None = None,
         by: str = "autopilot:dedup",
+        _candidates: list[dict] | None = None,
     ) -> dict | None:
         """Mark a non-ready/non-started work item duplicate if an explicit or structural match is valid."""
         item, _ = self.load(item_id)
@@ -2900,7 +2948,11 @@ class WorkItems:
                 or (item.get("bucket") or DEFAULT_BUCKET) != "work"):
             return None
         if target is None:
-            match = find_structural_duplicate(item, self.all(), active_linked=self._is_active_linked)
+            match = find_structural_duplicate(
+                item,
+                _candidates if _candidates is not None else self.all(),
+                active_linked=self._is_active_linked,
+            )
             if match is None:
                 return None
             target_item = match["target"]
@@ -2952,13 +3004,25 @@ class WorkItems:
     def auto_dedup_structural(self, *, by: str = "autopilot:dedup") -> list[dict]:
         """Scan `intake` work items and auto-dedup any deterministic cross-reference matches."""
         deduped: list[dict] = []
-        new_ids = [
-            i["_id"] for i in sorted(self.all(), key=sort_key)
+        all_items = self.all()
+        candidates = list(all_items)
+        by_id = {c["_id"]: c for c in candidates}
+        new_items = [
+            i for i in sorted(all_items, key=sort_key)
             if i["status"] == "intake" and (i.get("bucket") or DEFAULT_BUCKET) == "work"
         ]
-        for iid in new_ids:
-            res = self.auto_dedup_item(iid, by=by)
+        for item in new_items:
+            if find_structural_duplicate(item, candidates, active_linked=self._is_active_linked) is None:
+                continue
+            res = self.auto_dedup_item(item["_id"], by=by, _candidates=candidates)
             if res is not None:
+                item["status"] = "duplicate"
+                target_item = by_id.get(res.get("target"))
+                if target_item is not None:
+                    target_links = target_item.setdefault("links", [])
+                    for url in item.get("links") or []:
+                        if url not in target_links:
+                            target_links.append(url)
                 deduped.append(res)
         return deduped
 
@@ -3854,9 +3918,16 @@ class WorkItems:
                 continue
 
             def fn(cur):
-                before = json.dumps(stored(cur), sort_keys=True, ensure_ascii=False)
+                before = (
+                    json.dumps(stored(cur), sort_keys=True, ensure_ascii=False),
+                    _sidecar_snapshot(cur),
+                )
                 rid = apply_rules(cur, self.rules)
-                if json.dumps(stored(cur), sort_keys=True, ensure_ascii=False) == before:
+                after = (
+                    json.dumps(stored(cur), sort_keys=True, ensure_ascii=False),
+                    _sidecar_snapshot(cur),
+                )
+                if after == before:
                     return {"_unchanged": True}
                 res = {**ident(cur), "rule": rid, "priority": cur.get("priority"),
                        "status": cur["status"]}
