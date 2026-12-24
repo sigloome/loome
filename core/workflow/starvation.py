@@ -1,0 +1,167 @@
+"""Queue starvation monitor (standard library only).
+
+Detects sustained periods where auto-startable work is waiting, admission allows
+starts, no background run is active, and no maintenance task is running. Emits a
+deduplicated diagnostic event once sustained for at least `threshold_min`, with
+cooldown suppression. Persists minimal state atomically (`0o600`), refusing symlinks.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+STATE_NAME = "starvation-state.json"
+DEFAULT_THRESHOLD_MIN = 30.0
+DEFAULT_COOLDOWN_MIN = 60.0
+
+
+def state_path(state_root: Path | str) -> Path:
+    return Path(state_root) / "workflow" / STATE_NAME
+
+
+def _epoch(now: Any) -> float:
+    if now is None:
+        return time.time()
+    if isinstance(now, datetime):
+        return now.timestamp()
+    return float(now)
+
+
+def _valid_ts(value: Any) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    out = float(value)
+    return out if math.isfinite(out) else None
+
+
+def _is_symlinked(path: Path) -> bool:
+    return path.is_symlink() or path.parent.is_symlink()
+
+
+def _load_state(path: Path) -> dict[str, float | None]:
+    empty: dict[str, float | None] = {"since_t": None, "last_emitted_t": None}
+    if _is_symlinked(path):
+        return empty
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(raw, dict):
+        return empty
+    return {
+        "since_t": _valid_ts(raw.get("since_t")),
+        "last_emitted_t": _valid_ts(raw.get("last_emitted_t")),
+    }
+
+
+def _write_state(path: Path, state: dict[str, float | None]) -> None:
+    if _is_symlinked(path):
+        raise OSError(f"refusing to write through a symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".starvation-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def reset(state_root: Path | str) -> None:
+    """Clear persisted starvation tracking state if safe."""
+    path = state_path(state_root)
+    if _is_symlinked(path):
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def check(
+    state_root: Path | str,
+    *,
+    ready_auto_start: int,
+    admit: bool,
+    running: int,
+    active_maintenance: int = 0,
+    blocked_by_manual: int = 0,
+    skipped_reasons: dict[str, int] | list[str] | None = None,
+    threshold_min: float | None = DEFAULT_THRESHOLD_MIN,
+    cooldown_min: float | None = DEFAULT_COOLDOWN_MIN,
+    now: Any = None,
+    record: bool = True,
+) -> dict[str, Any] | None:
+    """Evaluate queue starvation and return a diagnostic event when sustained."""
+    if threshold_min is None or threshold_min <= 0:
+        return None
+    path = state_path(state_root)
+    if _is_symlinked(path):
+        return None
+
+    t_now = _epoch(now)
+    state = _load_state(path)
+    orig = dict(state)
+
+    starved = (
+        ready_auto_start > 0
+        and admit is True
+        and running == 0
+        and active_maintenance == 0
+    )
+    if not starved:
+        state["since_t"] = None
+        if running > 0 or ready_auto_start <= 0:
+            state["last_emitted_t"] = None
+        if record and state != orig:
+            try:
+                _write_state(path, state)
+            except OSError:
+                pass
+        return None
+
+    since_t = state["since_t"]
+    if since_t is None or t_now < since_t:
+        since_t = t_now
+        state["since_t"] = since_t
+
+    duration_min = (t_now - since_t) / 60.0
+    event: dict[str, Any] | None = None
+    if duration_min >= float(threshold_min):
+        last_emitted = state["last_emitted_t"]
+        cooldown_s = float(cooldown_min) * 60.0 if (cooldown_min is not None and cooldown_min > 0) else 0.0
+        in_cooldown = (
+            cooldown_s > 0
+            and last_emitted is not None
+            and 0 <= (t_now - last_emitted) < cooldown_s
+        )
+        if not in_cooldown:
+            state["last_emitted_t"] = t_now
+            event = {
+                "event": "queue_starvation",
+                "at": t_now,
+                "duration_min": round(duration_min, 2),
+                "threshold_min": float(threshold_min),
+                "ready_count": int(ready_auto_start),
+                "blocked_by_manual": int(blocked_by_manual),
+                "skipped_reasons": skipped_reasons if skipped_reasons is not None else {},
+            }
+
+    if record and state != orig:
+        try:
+            _write_state(path, state)
+        except OSError:
+            pass
+    return event

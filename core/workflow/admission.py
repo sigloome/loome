@@ -6,16 +6,25 @@ A reader (a plugin under `adapters/*/admission/reader.py`) supplies raw readings
                "ram": bytes, "swap_used": bytes,
                "pressure": "normal" | "warning" | "critical" | None,
                "load_1m": float | None, "cpu_count": int | None,
-               "uptime_s": float | None}
+               "uptime_s": float | None,
+               "cpu_ticks": [user, system, idle, nice] | None,
+               "cpu_pct": float | None,
+               "p_core_pct": float | None, "e_core_pct": float | None,
+               "p_core_count": int | None, "e_core_count": int | None,
+               "thermal_level": int | None,
+               "soc_temp_c": float | None, "package_watts": float | None}
 
 A reader may take an optional `state_root` keyword so the disk reading follows the
-state root's volume. Core only applies thresholds; it never reads system state itself.
+state root's volume, and an optional `top_processes(limit=5)` method to attribute
+pauses to the busiest processes. Core only applies thresholds; it never reads system
+state itself.
 
 Fail closed: a reading that is None for an enabled signal is itself a pause reason, and
-so is an unusable reader, a bad reading type or a bad config value (optional load/uptime
-keys omitted by older custom readers are skipped when absent, and fail closed if present
-as None). Only a disabled threshold (set to null in config, or 0 for boot_cooldown_sec)
-skips a signal. A run that is already running is never stopped by this module.
+so is an unusable reader, a bad reading type or a bad config value (optional load/uptime/
+CPU keys omitted by older custom readers are skipped when absent, and fail closed if
+present as None). Only a disabled threshold (set to null in config, or 0 for
+boot_cooldown_sec) skips a signal. A run that is already running is never stopped by
+this module.
 """
 
 from __future__ import annotations
@@ -37,8 +46,10 @@ from . import autopilot_config
 
 GIB = 1024 ** 3
 SAMPLES_NAME = "admission-samples.jsonl"
+STATE_NAME = "admission-state.json"
 READER_ENV = "LOOME_ADMISSION_READER"
 _PRESSURE_RANK = {"normal": 0, "warning": 1, "critical": 2}
+_PROCESS_CLASSES = {"loome_self_apply", "loome_run", "loome_test", "external"}
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -52,6 +63,7 @@ class Decision:
     reasons: list[str] = field(default_factory=list)
     readings: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)  # non-pausing remarks (e.g. samples not saved)
+    max_background_slots: int | None = None  # stepped concurrency cap when CPU is elevated
 
 
 def installed_readers(adapters_root: Path | None = None) -> list[Path]:
@@ -103,6 +115,10 @@ def _samples_path(state_root: Path) -> Path:
     return Path(state_root) / "workflow" / SAMPLES_NAME
 
 
+def _state_path(state_root: Path) -> Path:
+    return Path(state_root) / "workflow" / STATE_NAME
+
+
 def _load_samples(path: Path) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     try:
@@ -133,6 +149,132 @@ def _write_samples(path: Path, samples: list[dict[str, Any]]) -> None:
         except OSError:
             pass
         raise
+
+
+def _load_state(path: Path, notes: list[str]) -> tuple[dict[str, Any], bool]:
+    """Load admission hysteresis state; returns `(state, symlinked)`."""
+    empty: dict[str, Any] = {
+        "cpu_consecutive": 0,
+        "cpu_paused": False,
+        "cpu_last_ticks": None,
+        "cpu_last_t": None,
+    }
+    if path.is_symlink() or path.parent.is_symlink():
+        notes.append(f"admission state file is a symlink, ignored: {path}")
+        return empty, True
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty, False
+    if not isinstance(raw, dict):
+        return empty, False
+    consec = raw.get("cpu_consecutive")
+    if isinstance(consec, bool) or not isinstance(consec, int) or consec < 0:
+        consec = 0
+    paused = bool(raw.get("cpu_paused")) if isinstance(raw.get("cpu_paused"), bool) else False
+    ticks = raw.get("cpu_last_ticks")
+    if not _valid_ticks(ticks):
+        ticks = None
+    last_t = raw.get("cpu_last_t")
+    if isinstance(last_t, bool) or not isinstance(last_t, (int, float)) or not math.isfinite(float(last_t)):
+        last_t = None
+    return {
+        "cpu_consecutive": consec,
+        "cpu_paused": paused,
+        "cpu_last_ticks": [int(v) for v in ticks] if ticks is not None else None,
+        "cpu_last_t": float(last_t) if last_t is not None else None,
+    }, False
+
+
+def _write_state(path: Path, state: dict[str, Any]) -> None:
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError(f"refusing to write through a symlink: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(path.parent), prefix=".adm-state-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(state, sort_keys=True) + "\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _valid_ticks(value: Any) -> bool:
+    return (
+        isinstance(value, (list, tuple))
+        and len(value) == 4
+        and all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in value)
+    )
+
+
+def _cpu_pct_from_ticks(prev: list[int] | tuple[int, ...] | None, curr: list[int] | tuple[int, ...]) -> float | None:
+    if not prev or not _valid_ticks(prev) or not _valid_ticks(curr):
+        return None
+    deltas = [int(c) - int(p) for p, c in zip(prev, curr)]
+    if any(d < 0 for d in deltas):
+        return None
+    total = sum(deltas)
+    if total <= 0:
+        return None
+    busy = deltas[0] + deltas[1] + deltas[3]
+    return round(max(0.0, min(100.0, 100.0 * busy / total)), 2)
+
+
+def _sanitize_proc_name(raw: Any) -> str:
+    text = str(raw or "").split("?", 1)[0].strip()
+    text = text.replace("\\", "/").rsplit("/", 1)[-1]
+    text = "".join(ch for ch in text if 32 <= ord(ch) < 127).strip()
+    return (text or "unknown")[:48]
+
+
+def _sanitize_top_processes(raw: Any, limit: int = 5) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[:limit]:
+        if not isinstance(item, dict):
+            continue
+        cls = item.get("class")
+        if cls not in _PROCESS_CLASSES:
+            cls = "external"
+        try:
+            pid = int(item["pid"])
+            ppid = int(item.get("ppid", 0))
+            cpu_pct = round(max(0.0, float(item.get("cpu_pct", 0.0))), 1)
+            rss_mib = round(max(0.0, float(item.get("rss_mib", 0.0))), 1)
+        except (KeyError, TypeError, ValueError):
+            continue
+        out.append({
+            "pid": pid,
+            "ppid": ppid,
+            "cpu_pct": cpu_pct,
+            "rss_mib": rss_mib,
+            "name": _sanitize_proc_name(item.get("name")),
+            "class": cls,
+        })
+    return out
+
+
+def _attach_top_processes(reader: Any, out_readings: dict[str, Any], limit: int = 5) -> None:
+    fn = getattr(reader, "top_processes", None)
+    if not callable(fn):
+        return
+    try:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        raw = fn(limit=limit) if "limit" in params else fn()
+    except Exception:  # noqa: BLE001 - attribution never breaks admission
+        return
+    sanitized = _sanitize_top_processes(raw, limit=limit)
+    if sanitized:
+        out_readings["top_processes"] = sanitized
 
 
 def _fmt_gib(value: float) -> str:
@@ -169,12 +311,21 @@ def _num(value: Any, name: str) -> float:
     return out
 
 
+def _pct(value: Any, name: str) -> float:
+    out = _num(value, name)
+    if out < 0 or out > 100:
+        raise ValueError(f"{name} must be in [0, 100], got {value!r}")
+    return out
+
+
 def _evaluate(
     cfg: dict[str, Any], readings: dict[str, Any], state_root: Path, t_now: float,
-    record: bool, notes: list[str],
-) -> list[str]:
-    """Apply thresholds; returns pause reasons. May raise on bad types (caller fails closed)."""
+    record: bool, notes: list[str], out_readings: dict[str, Any] | None = None,
+) -> tuple[list[str], int | None]:
+    """Apply thresholds; returns `(reasons, max_background_slots)`. May raise on bad types."""
     reasons: list[str] = []
+    max_background_slots: int | None = None
+    target_readings = out_readings if out_readings is not None else readings
 
     # Disk: floor is the larger of the GiB minimum and the percentage of the volume.
     gib_min, pct_min = cfg.get("disk_free_min_gib"), cfg.get("disk_free_min_pct")
@@ -257,12 +408,114 @@ def _evaluate(
                     except OSError as exc:
                         notes.append(f"swap samples not saved: {exc}")
 
-    # 1-minute load average per CPU core (optional keys when omitted by older custom readers).
-    load_max = cfg.get("load_max_per_core")
+    # Real CPU% with hysteresis and stepped concurrency (optional keys when omitted by older readers).
+    has_cpu_keys = any(k in readings for k in ("cpu_pct", "p_core_pct", "cpu_ticks"))
+    state_p = _state_path(state_root)
+    state, state_symlinked = _load_state(state_p, notes) if has_cpu_keys else ({}, False)
+    state_dirty = False
+
+    cpu_pct_val: float | None = None
+    warming_up_ticks = False
+    if "cpu_ticks" in readings and readings.get("cpu_ticks") is not None:
+        curr_ticks = readings.get("cpu_ticks")
+        if not _valid_ticks(curr_ticks):
+            raise TypeError(f"cpu_ticks must be 4 non-negative ints, got {curr_ticks!r}")
+        curr_list = [int(v) for v in curr_ticks]
+        prev_ticks = state.get("cpu_last_ticks")
+        prev_t = state.get("cpu_last_t")
+        if prev_ticks is not None and (prev_t is None or t_now >= prev_t):
+            delta_pct = _cpu_pct_from_ticks(prev_ticks, curr_list)
+            if delta_pct is not None:
+                cpu_pct_val = delta_pct
+                target_readings["cpu_pct"] = delta_pct
+        elif prev_ticks is None:
+            warming_up_ticks = True
+        state["cpu_last_ticks"] = curr_list
+        state["cpu_last_t"] = t_now
+        state_dirty = True
+
+    if cpu_pct_val is None and readings.get("cpu_pct") is not None:
+        cpu_pct_val = _pct(readings.get("cpu_pct"), "cpu_pct")
+
+    p_core_pct_val: float | None = None
+    if readings.get("p_core_pct") is not None:
+        p_core_pct_val = _pct(readings.get("p_core_pct"), "p_core_pct")
+
+    signal_pct: float | None = p_core_pct_val if p_core_pct_val is not None else cpu_pct_val
+    signal_label = "P-core CPU" if p_core_pct_val is not None else "CPU"
+    cpu_signal_valid = signal_pct is not None
+
+    cpu_pause = cfg.get("cpu_pause_pct")
+    if cpu_pause is not None and has_cpu_keys and signal_pct is not None:
+        pause_pct = _pct(cpu_pause, "cpu_pause_pct")
+        resume_cfg = cfg.get("cpu_resume_pct")
+        resume_pct = pause_pct if resume_cfg is None else _pct(resume_cfg, "cpu_resume_pct")
+        if resume_pct > pause_pct:
+            raise ValueError(f"cpu_resume_pct ({resume_pct}) must be <= cpu_pause_pct ({pause_pct})")
+        consec_req_cfg = cfg.get("cpu_consecutive_samples", 2)
+        if isinstance(consec_req_cfg, bool) or not isinstance(consec_req_cfg, int) or consec_req_cfg < 1:
+            raise ValueError(f"cpu_consecutive_samples must be an integer >= 1, got {consec_req_cfg!r}")
+        step_down_cfg = cfg.get("cpu_step_down_pct")
+        step_down_pct = _pct(step_down_cfg, "cpu_step_down_pct") if step_down_cfg is not None else None
+
+        was_paused = bool(state.get("cpu_paused", False))
+        consec = int(state.get("cpu_consecutive", 0))
+        if was_paused:
+            if signal_pct <= resume_pct:
+                new_paused, new_consec = False, 0
+            else:
+                new_paused, new_consec = True, max(consec, consec_req_cfg)
+                reasons.append(
+                    f"{signal_label} {signal_pct:.1f}% is above resume threshold {resume_pct:.1f}% "
+                    f"(CPU hysteresis pause)"
+                )
+        else:
+            if signal_pct >= pause_pct:
+                new_consec = consec + 1
+                if new_consec >= consec_req_cfg:
+                    new_paused = True
+                    reasons.append(
+                        f"{signal_label} {signal_pct:.1f}% is at or above {pause_pct:.1f}% "
+                        f"({new_consec}/{consec_req_cfg} consecutive samples)"
+                    )
+                else:
+                    new_paused = False
+                    notes.append(
+                        f"{signal_label} {signal_pct:.1f}% at or above {pause_pct:.1f}% "
+                        f"({new_consec}/{consec_req_cfg} consecutive)"
+                    )
+            else:
+                new_paused, new_consec = False, 0
+
+        if new_paused != was_paused or new_consec != consec:
+            state["cpu_paused"] = new_paused
+            state["cpu_consecutive"] = new_consec
+            state_dirty = True
+
+        if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
+            max_background_slots = 1
+    elif cpu_pause is not None and has_cpu_keys and signal_pct is None and not warming_up_ticks and "load_1m" not in readings:
+        reasons.append("CPU utilization unreadable")
+
+    if record and has_cpu_keys and state_dirty and not state_symlinked:
+        try:
+            _write_state(state_p, state)
+        except OSError as exc:
+            notes.append(f"admission state not saved: {exc}")
+
+    # 1-minute load average per CPU core.
+    # Demoted to `load_extreme_per_core` when real CPU% is present and valid; otherwise keeps
+    # the legacy `load_max_per_core` threshold for older custom readers or unreadable CPU%.
+    if cpu_signal_valid:
+        load_key = "load_extreme_per_core"
+        load_max = cfg.get("load_extreme_per_core")
+    else:
+        load_key = "load_max_per_core"
+        load_max = cfg.get("load_max_per_core")
     if load_max is not None:
-        max_per_core = _num(load_max, "load_max_per_core")
+        max_per_core = _num(load_max, load_key)
         if max_per_core < 0:
-            raise ValueError(f"load_max_per_core must be >= 0, got {load_max!r}")
+            raise ValueError(f"{load_key} must be >= 0, got {load_max!r}")
         if "load_1m" in readings or "cpu_count" in readings:
             load_1m = readings.get("load_1m")
             cpu_count = readings.get("cpu_count")
@@ -316,7 +569,7 @@ def _evaluate(
                 reasons.append(f"memory pressure reading {pressure!r} not recognised")
             elif _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
                 reasons.append(f"memory pressure is {pressure} (pause at {level})")
-    return reasons
+    return reasons, max_background_slots
 
 
 def check(
@@ -355,11 +608,17 @@ def check(
         return Decision(False, [f"reader unavailable: {exc}"], {})
 
     notes: list[str] = []
+    out_readings = dict(readings)
     try:
-        reasons = _evaluate(cfg, readings, state_root, t_now, record, notes)
+        reasons, max_background_slots = _evaluate(
+            cfg, readings, state_root, t_now, record, notes, out_readings=out_readings,
+        )
     except Exception as exc:  # bad reading types or config values
-        return Decision(False, [f"admission check failed: {exc}"], dict(readings), notes)
-    return Decision(not reasons, reasons, dict(readings), notes)
+        _attach_top_processes(reader, out_readings)
+        return Decision(False, [f"admission check failed: {exc}"], out_readings, notes)
+    if reasons:
+        _attach_top_processes(reader, out_readings)
+    return Decision(not reasons, reasons, out_readings, notes, max_background_slots=max_background_slots)
 
 
 def read_readings(state_root: Path | str, reader: Any = None) -> dict[str, Any]:

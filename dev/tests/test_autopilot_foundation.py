@@ -440,13 +440,14 @@ class MacosReaderTests(unittest.TestCase):
     def test_ap1_ac8_smoke(self):
         """[AP1.AC8] a real read on macOS returns the contract keys."""
         out = self.mod.read(tempfile.gettempdir())
-        self.assertEqual(
-            set(out),
-            {
-                "disk_free", "disk_total", "compressed", "ram", "swap_used", "pressure",
-                "load_1m", "cpu_count", "uptime_s",
-            },
-        )
+        required = {
+            "disk_free", "disk_total", "compressed", "ram", "swap_used", "pressure",
+            "load_1m", "cpu_count", "uptime_s",
+            "cpu_ticks", "cpu_pct", "p_core_count", "e_core_count", "thermal_level",
+        }
+        optional = {"p_core_pct", "e_core_pct", "soc_temp_c", "package_watts"}
+        self.assertTrue(required.issubset(out))
+        self.assertTrue(set(out).issubset(required | optional))
         self.assertGreater(out["disk_total"], 0)
 
     def test_crash_protection_reader_parsers(self):
