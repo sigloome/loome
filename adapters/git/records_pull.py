@@ -133,7 +133,9 @@ def pull_if_stale(
     )
     if ctx is None:
         return False, ctx_warn
-    user, _env_name, cfg, repos, sync = ctx
+    user, env_name, cfg, repos, sync = ctx
+    if env_name == "bot":
+        return False, ctx_warn
     if not any(sync.upstream(r) for r in repos):
         return False, ctx_warn
     ttl = effective_ttl(cfg, env_vars=ttl_vars)
@@ -177,7 +179,9 @@ def pull_if_stale_async(
         )
         if ctx is None:
             return False
-        user, _env_name, cfg, repos, sync = ctx
+        user, env_name, cfg, repos, sync = ctx
+        if env_name == "bot":
+            return False
         if not any(sync.upstream(r) for r in repos):
             return False
         ttl = effective_ttl(cfg, env_vars=ttl_vars)
