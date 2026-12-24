@@ -1949,7 +1949,7 @@ def run(a):
     conf = cfg.load(a.config)
     if a.cmd == "ports":
         return ports_command(conf, a), warnings
-    db = data_mod.Data(a.db)
+    db = data_mod.Data(a.db, no_sync=(a.cmd in ("intake", "work-item") or getattr(a, "no_sync", False)))
     if a.cmd == "config":
         return {**conf.summary(), "data_cli": str(db.cli),
                 "sources": list(work_items.sources())}, warnings
@@ -3326,7 +3326,7 @@ def run_landscape(a):
                 port=a.port,
                 allow_non_loopback=a.allow_non_loopback,
                 token=a.token,
-                db=data_mod.Data(a.db),
+                db=data_mod.Data(a.db, no_sync=True),
                 project=project,
                 lease_dir=lease_dir(a, required=False),
                 config_path=a.config,
@@ -3347,14 +3347,15 @@ def run_landscape(a):
         return {"served": url}, warnings
     if a.cmd == "workbench":
         try:
-            records_pull = work_item_sync._load_records_pull()
+            records_pull = work_item_sync.load_records_pull()
             if records_pull is not None:
                 _pulled, pull_warnings = records_pull.pull_if_stale(a.db)
                 warnings.extend(pull_warnings)
         except Exception as exc:  # noqa: BLE001 - workbench render degrades gracefully offline
             warnings.append(f"records pull skipped: {type(exc).__name__}: {exc}")
     snap_repro_cannot = repro_cannot(conf_loaded, sr)
-    snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
+    no_sync_db = data_mod.Data(a.db, no_sync=True)
+    snap = landscape.snapshot(sr, db=no_sync_db, project=project, lease_dir=lease_dir(a, required=False),
                              full=getattr(a, "full", False), repro_cannot=snap_repro_cannot)
     warnings.extend(snap["warnings"])
     if a.cmd == "status":
@@ -3362,7 +3363,7 @@ def run_landscape(a):
             return dashboard.from_snapshot(snap, sr, warnings=warnings), warnings
         return snap, warnings
     try:  # only the page shows it: `status` is read often and this walks every repository
-        snap["branches"], more = branches_mod.overview(cfg.load(a.config), sr, data_mod.Data(a.db))
+        snap["branches"], more = branches_mod.overview(cfg.load(a.config), sr, no_sync_db)
         warnings.extend(more)
     except Exception as exc:  # noqa: BLE001 - one unreadable source must not hide the page
         snap["warnings"].append(f"branches: {type(exc).__name__}: {exc}")

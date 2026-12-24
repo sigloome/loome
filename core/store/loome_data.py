@@ -205,6 +205,7 @@ def query_records(db, args, warnings: list[str]):
 def build_parser() -> argparse.ArgumentParser:
     p = EnvelopeParser(prog="loome data", description="Query and write loome project data.")
     p.add_argument("--db", help="database path (default: <state root>/data/loome.db)")
+    p.add_argument("--no-sync", action="store_true", help="skip automatic records pull before read")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="create the local data store")
@@ -466,8 +467,9 @@ def run(args, adapter) -> tuple[object, list[str], int]:
         return {"db": str(db_path), "device": db.device_id()}, warnings, EXIT_OK
 
     readonly = args.cmd in ("get", "q", "history", "conflicts", "export", "projects")
+    auto_pull_cmd = args.cmd in ("get", "q", "history", "projects")
     export_file = db_path if db_path.is_file() and not adapter.is_store_file(db_path) else None
-    if readonly and export_file is None:
+    if auto_pull_cmd and export_file is None and not getattr(args, "no_sync", False):
         try:
             records_pull = load_records_pull()
             if records_pull is not None:

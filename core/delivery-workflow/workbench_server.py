@@ -8,7 +8,6 @@ strictly to `delivery.py` subcommands (CF-1). Python standard library only; no t
 from __future__ import annotations
 
 import hmac
-import importlib.util
 import json
 import os
 import subprocess
@@ -22,7 +21,9 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import dashboard
+import data as data_mod
 import telemetry
+import work_item_sync
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -696,23 +697,6 @@ refresh();
 """
 
 
-_RECORDS_PULL_MOD = None
-
-
-def _load_records_pull():
-    global _RECORDS_PULL_MOD
-    if _RECORDS_PULL_MOD is not None:
-        return _RECORDS_PULL_MOD
-    path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
-    if not path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("loome_git_records_pull_wb", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    _RECORDS_PULL_MOD = mod
-    return mod
-
-
 class WorkbenchHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -732,6 +716,8 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.bind_host = server_address[0]
         self.state_root = Path(state_root)
+        if isinstance(db, data_mod.Data):
+            db.no_sync = True
         self.db = db
         self.project = project
         self.lease_dir = lease_dir
@@ -876,7 +862,7 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
 
     def build_dashboard(self) -> dict:
         try:
-            records_pull = _load_records_pull()
+            records_pull = work_item_sync.load_records_pull()
             if records_pull is not None:
                 records_pull.pull_if_stale_async(self.db_path)
         except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads

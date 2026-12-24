@@ -1,15 +1,14 @@
 """Sociable tests for git adapter TTL auto-pull on read ([WI-b94f3c51]).
 
-Covers `adapters/git/records_pull.py`, `core/store/loome_data.py`, `work_item_sync.py`,
-`workbench_server.py`, and `delivery.py workbench render` using real SQLite stores,
-real bare git remotes, and isolated fake HOMEs.
+Covers `adapters/git/records_pull.py`, `core/store/loome_data.py`, `core/delivery-workflow/data.py`,
+`core/delivery-workflow/work_item_sync.py`, `core/delivery-workflow/workbench_server.py`, and
+`core/delivery-workflow/delivery.py` (`status`, `work-item`, `workbench render`) using real SQLite
+stores, real bare git remotes, and isolated fake HOMEs.
 """
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -25,21 +24,30 @@ from test_sync import SyncTestCase  # noqa: E402
 if str(REPO / "core" / "delivery-workflow") not in sys.path:
     sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 
+import data as data_mod  # noqa: E402
+import work_item_sync  # noqa: E402
 import workbench_server  # noqa: E402
-
-
-def _load_records_pull():
-    path = REPO / "adapters" / "git" / "records_pull.py"
-    spec = importlib.util.spec_from_file_location("loome_git_records_pull_test", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
 
 
 class RecordsPullTestCase(SyncTestCase):
     def setUp(self):
         super().setUp()
         self.first_machine()
+        rules_path = self.target / "project" / "delivery" / "intake-rules.json"
+        rules_path.parent.mkdir(parents=True, exist_ok=True)
+        rules_path.write_text(json.dumps({
+            "schema_version": 1,
+            "owner": "alice",
+            "default_priority": "P2",
+            "rules": [],
+        }, indent=2) + "\n", encoding="utf-8")
+        proj_cfg_path = self.target / ".loome" / "config" / "project.json"
+        proj_cfg = json.loads(proj_cfg_path.read_text(encoding="utf-8"))
+        proj_cfg.setdefault("paths", {})["intake_rules"] = "project/delivery/intake-rules.json"
+        proj_cfg_path.write_text(json.dumps(proj_cfg, indent=2) + "\n", encoding="utf-8")
+        self.g(self.target, "add", "project/delivery/intake-rules.json", ".loome/config/project.json")
+        self.g(self.target, "commit", "-qm", "add intake rules")
+        self.g(self.target, "push", "-q")
 
     def setup_machine(self, name: str, env_profile: str = "local") -> tuple[Path, dict, Path, Path]:
         home, env = self.home_env(name)
@@ -60,6 +68,15 @@ class RecordsPullTestCase(SyncTestCase):
 
     def data_cli(self, cwd: Path, env: dict, *args: str, expect: int = 0) -> dict:
         script = Path(env["HOME"]) / ".loome" / "core" / "store" / "loome_data.py"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), *args],
+            cwd=cwd, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, expect, f"{args}: {proc.stdout}\n{proc.stderr}")
+        return json.loads(proc.stdout.strip().splitlines()[-1])
+
+    def delivery(self, cwd: Path, env: dict, *args: str, expect: int = 0) -> dict:
+        script = Path(env["HOME"]) / ".loome" / "core" / "delivery-workflow" / "delivery.py"
         proc = subprocess.run(
             [sys.executable, "-B", str(script), *args],
             cwd=cwd, env=env, capture_output=True, text=True,
@@ -95,6 +112,13 @@ class RecordsPullTestCase(SyncTestCase):
             "q", "--kind", "note",
         )
         self.assertNotIn(note2["id"], {r["id"] for r in res_off["data"]})
+
+        # --no-sync disables auto-pull even with TTL=0.
+        res_flag = self.data_cli(
+            target_b, dict(env_b, LOOME_RECORDS_PULL_TTL="0"),
+            "--no-sync", "q", "--kind", "note",
+        )
+        self.assertNotIn(note2["id"], {r["id"] for r in res_flag["data"]})
 
         # LOOME_SYNC_ACTIVE=1 prevents recursive pull inside `loome sync`.
         res_active = self.data_cli(
@@ -148,7 +172,7 @@ class RecordsPullTestCase(SyncTestCase):
 
     def test_pull_if_stale_async_is_non_blocking_and_deduplicated(self):
         """[WI-b94f3c51] `pull_if_stale_async` launches at most one background thread and does not block callers."""
-        mod = _load_records_pull()
+        mod = work_item_sync.load_records_pull()
         started = threading.Event()
         release = threading.Event()
         calls: list[bool] = []
@@ -188,18 +212,209 @@ class RecordsPullTestCase(SyncTestCase):
                 time.sleep(0.02)
         self.assertEqual(calls, [True])
 
-    def test_workbench_server_triggers_non_blocking_refresh(self):
-        """[WI-b94f3c51] `WorkbenchHTTPServer.build_dashboard()` triggers async pull and returns snapshot."""
-        srv = workbench_server.create_server(state_root=self.tmp / "sr", port=0, db=None, db_path="/tmp/x.db")
+    def test_effective_ttl_rejects_non_finite_and_async_start_error_resets_flag(self):
+        """[WI-b94f3c51] `effective_ttl` ignores `inf`/`nan`, and `thread.start()` failure resets `_async_in_flight`."""
+        mod = work_item_sync.load_records_pull()
+        with mock.patch.dict("os.environ", {"LOOME_RECORDS_PULL_TTL": "inf"}):
+            self.assertEqual(mod.effective_ttl({"pull_ttl_seconds": 42}), 42.0)
+
+        class FakeSync:
+            @staticmethod
+            def upstream(_repo):
+                return "origin/main"
+
+            @staticmethod
+            def read_records_sync_state(_user):
+                return {}
+
+        fake_ctx = (object(), "local", {"pull_ttl_seconds": 60.0}, [Path("/tmp/fake")], FakeSync())
+        with mock.patch.object(mod, "resolve_context", return_value=(fake_ctx, [])), \
+                mock.patch.object(mod.threading.Thread, "start", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                mod.pull_if_stale_async()
+            with mod._async_lock:
+                self.assertFalse(mod._async_in_flight)
+
+    def test_workbench_server_build_dashboard_uses_no_sync_real_store(self):
+        """[WI-b94f3c51] `WorkbenchHTTPServer.build_dashboard()` reads local SQLite via `no_sync` without blocking on git pull."""
+        home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-wb")
+        self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
+
+        # Machine A adds a shared work_item and syncs to project_remote / env_remote.
+        wi = self.data_cli(
+            self.target, self.env, "add", "work_item",
+            "--project", "loome", "--type", "feature", "--visibility", "shared",
+            "--status", "ready", "--title", "Remote dashboard item",
+        )["data"]["record"]
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        db_path = home_b / ".loome" / "local" / "data" / "loome.db"
+        state_root = home_b / ".loome" / "local"
+        real_db = data_mod.Data(str(db_path))
+        srv = workbench_server.create_server(
+            state_root=state_root, port=0, db=real_db, project="loome", db_path=str(db_path),
+        )
         try:
-            fake_mod = mock.Mock()
-            with mock.patch.object(workbench_server, "_load_records_pull", return_value=fake_mod), \
-                    mock.patch.object(workbench_server.dashboard, "build", return_value={"ok": True}):
-                out = srv.build_dashboard()
-            self.assertEqual(out, {"ok": True})
-            fake_mod.pull_if_stale_async.assert_called_once_with("/tmp/x.db")
+            self.assertTrue(srv.db.no_sync)
+            mod = work_item_sync.load_records_pull()
+            with mock.patch.object(mod, "pull_if_stale_async", return_value=True) as async_mock:
+                snap = srv.build_dashboard()
+            async_mock.assert_called_once_with(str(db_path))
+            # Because `srv.db.no_sync` is True, `dashboard.build()` did NOT synchronously pull `wi`.
+            wi_ids = {item.get("id") for item in snap.get("work_items", [])}
+            self.assertNotIn(wi["id"], wi_ids)
         finally:
             srv.server_close()
+
+    def test_data_home_disables_records_auto_pull(self):
+        """[WI-b94f3c51] `Data(home=...)` sets `LOOME_RECORDS_SYNC=0` so owner evidence reads stay isolated."""
+        home_b, _env_b, _target_b, _env_repo_b = self.setup_machine("home-rp-isolated")
+        self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
+        note = self.data_cli(self.target, self.env, "add", "note", "--title", "Remote isolated note")["data"]["record"]
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        isolated = data_mod.Data(home=home_b)
+        self.assertEqual(isolated.where["env"]["LOOME_RECORDS_SYNC"], "0")
+        notes = isolated.q(kind="note")
+        self.assertNotIn(note["id"], {r["id"] for r in notes})
+
+    def test_delivery_status_no_sync_and_intake_auto_false(self):
+        """[WI-b94f3c51] `delivery.py status`, `work-item --no-sync`, and `intake_auto: false` do not pull."""
+        home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-optout")
+        self.set_sync_cfg(home_b, {"auto": True, "intake_auto": False, "push": True, "pull_ttl_seconds": 0})
+        wi = self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "add",
+            "--source", "manual", "--ref", "optout-1", "--title", "Remote gated item",
+        )["data"]
+        self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "decide", wi["alias"],
+            "--decision", "accept", "--priority", "P1", "--by", "alice",
+        )
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        # `delivery.py status` never pulls even when sync.auto is True and TTL=0.
+        status_out = self.delivery(target_b, env_b, "status")
+        self.assertTrue(status_out["ok"])
+        self.assertNotIn(wi["id"], {r["id"] for r in self.data_cli(target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "work_item")["data"]})
+
+        # `delivery.py work-item list` respects `intake_auto: false` even when `sync.auto: true`.
+        wi_list = self.delivery(target_b, env_b, "work-item", "list")
+        self.assertNotIn(wi["id"], {r["id"] for r in wi_list["data"]})
+
+        # Even with `intake_auto: true`, `--no-sync` skips pulling.
+        self.set_sync_cfg(home_b, {"auto": True, "intake_auto": True, "push": True, "pull_ttl_seconds": 0})
+        wi_list_nosync = self.delivery(target_b, env_b, "work-item", "list", "--no-sync")
+        self.assertNotIn(wi["id"], {r["id"] for r in wi_list_nosync["data"]})
+
+        # Without `--no-sync` and with `intake_auto: true`, it DOES pull.
+        wi_list_sync = self.delivery(target_b, env_b, "work-item", "list")
+        self.assertIn(wi["id"], {r["id"] for r in wi_list_sync["data"]})
+
+    def test_claim_start_detects_remote_claim_when_ttl_stale(self):
+        """[WI-b94f3c51] `work-item start` detects remote `in_progress` claim even when TTL is expired."""
+        self.ok(self.loome("sync", "--central-from", str(self.target), "--no-push", env=self.env))
+        self.ok(self.loome("sync", env=self.env))
+        home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-claim")
+        self.ok(self.loome("sync", "--central-from", str(target_b), "--no-push", env=env_b))
+        self.set_sync_cfg(home_b, {"auto": True, "intake_auto": True, "push": True, "pull_ttl_seconds": 0})
+        wi = self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "add",
+            "--source", "manual", "--ref", "claim-race-1", "--title", "Race item",
+        )["data"]
+        self.delivery(
+            self.target, self.env, "work-item", "--no-sync", "decide", wi["alias"],
+            "--decision", "accept", "--priority", "P1", "--by", "alice",
+        )
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        # Machine B pulls while item is still `ready`, then its TTL stays 0 (stale).
+        listed = self.delivery(target_b, env_b, "work-item", "list")["data"]
+        self.assertIn(wi["id"], {r["id"] for r in listed})
+        # Machine A claims the item (`in_progress`) and syncs.
+        won_a = self.delivery(self.target, self.env, "work-item", "start", wi["id"], "--by", "alice")["data"]
+        self.assertTrue(won_a["claim"]["pushed"])
+
+        # Machine B attempts `work-item start` with stale TTL=0: pre-pull read must stay local (`ready`)
+        # so post-pull `in_progress` is detected as `claimed` (exit 3) instead of double-claiming.
+        proc = subprocess.run(
+            [sys.executable, "-B", str(home_b / ".loome" / "core" / "delivery-workflow" / "delivery.py"),
+             "work-item", "start", wi["id"], "--by", "bob"],
+            cwd=target_b, env=env_b, capture_output=True, text=True,
+        )
+        self.assertEqual(proc.returncode, 3, proc.stdout + proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["error"]["code"], "claimed")
+
+    def test_work_item_sync_honors_loome_records_env_vars(self):
+        """[WI-b94f3c51] `work_item_sync` honors `LOOME_RECORDS_SYNC=0` and `LOOME_RECORDS_PULL_TTL`."""
+        self.assertIn("LOOME_RECORDS_SYNC", work_item_sync._WI_ENV_VARS)
+        self.assertIn("LOOME_RECORDS_PULL_TTL", work_item_sync._WI_TTL_VARS)
+        with mock.patch.dict("os.environ", {"LOOME_RECORDS_SYNC": "0"}):
+            ctx, warns = work_item_sync.resolve_context(None)
+            self.assertIsNone(ctx)
+            self.assertEqual(warns, [])
+        with mock.patch.dict("os.environ", {"LOOME_RECORDS_PULL_TTL": "15"}):
+            self.assertEqual(work_item_sync._effective_ttl({"pull_ttl_seconds": 300}), 15.0)
+
+    def test_bot_env_skip_policy_for_pull_if_stale_and_async(self):
+        """[WI-b94f3c51] `bot` env skips `pull_if_stale`/`pull_if_stale_async` by default (`skip_bot=True`), but allows `skip_bot=False`."""
+        mod = work_item_sync.load_records_pull()
+        calls: list[bool] = []
+
+        class FakeSync:
+            @staticmethod
+            def upstream(_repo):
+                return "origin/main"
+
+            @staticmethod
+            def read_records_sync_state(_user):
+                return {}
+
+            @staticmethod
+            def records_sync(_user, pull_only=True):
+                calls.append(pull_only)
+                return {"pulled": True, "problems": [], "needs": []}
+
+        fake_ctx = (object(), "bot", {"pull_ttl_seconds": 0}, [Path("/tmp/fake")], FakeSync())
+        with mock.patch.object(mod, "resolve_context", return_value=(fake_ctx, [])):
+            pulled_default, warns_default = mod.pull_if_stale()
+            self.assertFalse(pulled_default)
+            self.assertEqual(warns_default, [])
+            self.assertFalse(mod.pull_if_stale_async())
+            self.assertEqual(calls, [])
+
+            pulled_wi, warns_wi = mod.pull_if_stale(skip_bot=False)
+            self.assertTrue(pulled_wi)
+            self.assertEqual(warns_wi, [])
+            self.assertTrue(mod.pull_if_stale_async(skip_bot=False))
+            for _ in range(50):
+                with mod._async_lock:
+                    if not mod._async_in_flight:
+                        break
+                time.sleep(0.02)
+            self.assertEqual(calls, [True, True])
+
+    def test_delivery_workbench_render_stale_and_offline(self):
+        """[WI-b94f3c51] `delivery.py workbench render` pulls once when stale and degrades gracefully offline."""
+        home_b, env_b, target_b, env_repo_b = self.setup_machine("home-rp-render")
+        self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
+        note = self.data_cli(self.target, self.env, "add", "note", "--title", "Render remote note")["data"]["record"]
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        out_html = self.tmp / "workbench.html"
+        render_ok = self.delivery(target_b, env_b, "workbench", "render", "--out", str(out_html))
+        self.assertTrue(render_ok["ok"])
+        self.assertTrue(out_html.is_file())
+        # Verify the pull actually happened during `workbench render`.
+        local_notes = self.data_cli(target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "note")["data"]
+        self.assertIn(note["id"], {r["id"] for r in local_notes})
+
+        # Offline: broken remote URL still renders HTML with a single pull warning.
+        self.g(env_repo_b, "remote", "set-url", "origin", str(self.tmp / "missing.git"), env=env_b)
+        render_offline = self.delivery(target_b, env_b, "workbench", "render", "--out", str(out_html))
+        self.assertTrue(render_offline["ok"])
+        self.assertTrue(render_offline["warnings"])
 
 
 if __name__ == "__main__":

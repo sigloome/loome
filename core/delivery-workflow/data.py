@@ -38,15 +38,22 @@ def cli_path() -> Path:
 
 
 class Data:
-    def __init__(self, db: str | None = None, home: Path | None = None):
+    def __init__(self, db: str | None = None, home: Path | None = None, *, no_sync: bool = False):
         self.db = db
+        self.no_sync = no_sync
         self.cli = cli_path() if home is None else LOOME_ROOT / "core" / "store" / "loome_data.py"
-        self.where = {} if home is None else {"cwd": str(home), "env": {"HOME": str(home), "PATH": os.defpath}, "timeout": 120}
+        self.where = (
+            {}
+            if home is None
+            else {"cwd": str(home), "env": {"HOME": str(home), "PATH": os.defpath, "LOOME_RECORDS_SYNC": "0"}, "timeout": 120}
+        )
 
     def run(self, *args: str, stdin: str | None = None):
         cmd = [sys.executable, "-B", str(self.cli)]
         if self.db:
             cmd += ["--db", self.db]
+        if self.no_sync:
+            cmd += ["--no-sync"]
         cmd += list(args)
         proc = subprocess.run(cmd, input=stdin, capture_output=True, text=True, **self.where)
         try:

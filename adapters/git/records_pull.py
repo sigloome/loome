@@ -8,6 +8,7 @@ git logic in core. Python standard library only.
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -23,6 +24,7 @@ _TRUE_VALUES = ("1", "true", "on", "yes")
 
 _async_lock = threading.Lock()
 _async_in_flight = False
+_async_last_error: str | None = None
 
 
 def _load_install(loome_root: Path | None = None):
@@ -107,7 +109,7 @@ def effective_ttl(cfg: dict, env_vars: tuple[str, ...] = DEFAULT_TTL_VARS) -> fl
     if raw is not None:
         try:
             value = float(raw)
-            if value >= 0:
+            if math.isfinite(value) and value >= 0:
                 return value
         except ValueError:
             pass
@@ -122,6 +124,7 @@ def pull_if_stale(
     warn_prefix: str = "records pull skipped",
     env_vars: tuple[str, ...] = DEFAULT_DISABLED_VARS,
     ttl_vars: tuple[str, ...] = DEFAULT_TTL_VARS,
+    skip_bot: bool = True,
 ) -> tuple[bool, list[str]]:
     """Pull remote user/central records into local DB when stale. Returns (pulled, warnings)."""
     ctx, ctx_warn = resolve_context(
@@ -134,7 +137,7 @@ def pull_if_stale(
     if ctx is None:
         return False, ctx_warn
     user, env_name, cfg, repos, sync = ctx
-    if env_name == "bot":
+    if skip_bot and env_name == "bot":
         return False, ctx_warn
     if not any(sync.upstream(r) for r in repos):
         return False, ctx_warn
@@ -160,6 +163,7 @@ def pull_if_stale_async(
     warn_prefix: str = "records pull skipped",
     env_vars: tuple[str, ...] = DEFAULT_DISABLED_VARS,
     ttl_vars: tuple[str, ...] = DEFAULT_TTL_VARS,
+    skip_bot: bool = True,
 ) -> bool:
     """Start a non-blocking TTL-throttled pull in a daemon thread.
 
@@ -180,7 +184,7 @@ def pull_if_stale_async(
         if ctx is None:
             return False
         user, env_name, cfg, repos, sync = ctx
-        if env_name == "bot":
+        if skip_bot and env_name == "bot":
             return False
         if not any(sync.upstream(r) for r in repos):
             return False
@@ -193,15 +197,24 @@ def pull_if_stale_async(
         _async_in_flight = True
 
     def _run() -> None:
-        global _async_in_flight
+        global _async_in_flight, _async_last_error
         try:
-            sync.records_sync(user, pull_only=True)
-        except Exception:  # noqa: BLE001 - background refresh must never crash the server
-            pass
+            res = sync.records_sync(user, pull_only=True)
+            err_parts = list(res.get("problems") or []) + list(res.get("needs") or [])
+            with _async_lock:
+                _async_last_error = "; ".join(err_parts) if err_parts else None
+        except Exception as exc:  # noqa: BLE001 - background refresh must never crash the server
+            with _async_lock:
+                _async_last_error = f"{type(exc).__name__}: {exc}"
         finally:
             with _async_lock:
                 _async_in_flight = False
 
     thread = threading.Thread(target=_run, name="loome-records-pull", daemon=True)
-    thread.start()
+    try:
+        thread.start()
+    except Exception:
+        with _async_lock:
+            _async_in_flight = False
+        raise
     return True

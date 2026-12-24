@@ -8,29 +8,39 @@ Python standard library only.
 from __future__ import annotations
 
 import importlib.util
-import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
 
-from data import DataError, label  # noqa: E402
+from data import Data, DataError, label  # noqa: E402
 import work_items as work_items_mod  # noqa: E402
 
-_WI_ENV_VARS = ("LOOME_WORK_ITEM_SYNC", "LOOME_INTAKE_SYNC")
-_WI_TTL_VARS = ("LOOME_WORK_ITEM_PULL_TTL", "LOOME_INTAKE_PULL_TTL")
+_WI_ENV_VARS = ("LOOME_RECORDS_SYNC", "LOOME_WORK_ITEM_SYNC", "LOOME_INTAKE_SYNC")
+_WI_TTL_VARS = ("LOOME_RECORDS_PULL_TTL", "LOOME_WORK_ITEM_PULL_TTL", "LOOME_INTAKE_PULL_TTL")
+_RECORDS_PULL_LOCK = threading.Lock()
+_RECORDS_PULL_MOD = None
 
 
-def _load_records_pull():
-    path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
-    if not path.is_file():
-        return None
-    spec = importlib.util.spec_from_file_location("loome_git_records_pull_wi", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+def load_records_pull():
+    """Load and cache `adapters/git/records_pull.py` in a thread-safe manner."""
+    global _RECORDS_PULL_MOD
+    if _RECORDS_PULL_MOD is not None:
+        return _RECORDS_PULL_MOD
+    with _RECORDS_PULL_LOCK:
+        if _RECORDS_PULL_MOD is not None:
+            return _RECORDS_PULL_MOD
+        path = LOOME_ROOT / "adapters" / "git" / "records_pull.py"
+        if not path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("loome_git_records_pull", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _RECORDS_PULL_MOD = mod
+        return mod
 
 
 def resolve_context(db_arg: str | None) -> tuple[tuple | None, list[str]]:
@@ -39,7 +49,7 @@ def resolve_context(db_arg: str | None) -> tuple[tuple | None, list[str]]:
     Delegates to `adapters/git/records_pull.py` while keeping the historical 5-tuple shape
     and `work-item sync skipped` warning prefix for callers and tests.
     """
-    mod = _load_records_pull()
+    mod = load_records_pull()
     if mod is None:
         return None, []
     ctx, warnings = mod.resolve_context(
@@ -57,7 +67,7 @@ def resolve_context(db_arg: str | None) -> tuple[tuple | None, list[str]]:
 
 
 def _effective_ttl(cfg: dict) -> float:
-    mod = _load_records_pull()
+    mod = load_records_pull()
     if mod is None:
         return float(cfg["pull_ttl_seconds"])
     return mod.effective_ttl(cfg, env_vars=_WI_TTL_VARS)
@@ -65,7 +75,7 @@ def _effective_ttl(cfg: dict) -> float:
 
 def pull_if_stale(db_arg: str | None) -> tuple[bool, list[str]]:
     """Pull remote user/central records into local DB when stale. Returns (pulled, warnings)."""
-    mod = _load_records_pull()
+    mod = load_records_pull()
     if mod is None:
         return False, []
     return mod.pull_if_stale(
@@ -75,6 +85,7 @@ def pull_if_stale(db_arg: str | None) -> tuple[bool, list[str]]:
         warn_prefix="work-item sync skipped",
         env_vars=_WI_ENV_VARS,
         ttl_vars=_WI_TTL_VARS,
+        skip_bot=False,
     )
 
 
@@ -162,8 +173,11 @@ def claim_start(q: work_items_mod.WorkItems, a, workdir_root: Path | None, root:
 
     warnings: list[str] = list(ctx_warn)
     pre_status = None
+    pre_q = work_items_mod.WorkItems(
+        Data(q.data.db, no_sync=True), q.project, q.rules, delivery_cfg=q.delivery_cfg,
+    ) if isinstance(q.data, Data) else q
     try:
-        pre_item, _ = q.load(a.id)
+        pre_item, _ = pre_q.load(a.id)
         pre_status = pre_item["status"]
     except (work_items_mod.WorkItemError, DataError):
         pre_status = None
