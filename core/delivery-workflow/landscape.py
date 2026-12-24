@@ -22,6 +22,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+import acceptance
 import autopilot
 import branch_sync
 import callbacks as callbacks_mod
@@ -81,6 +82,15 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     # Items a run or a decision points at are always listed, so the page can draw them.
     keep = {r.get("work_item_ref") for rows in runs.values() for r in rows}
     keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
+    wi_data = (section("work_items", lambda: _work_items(db, project, full, keep, sr=sr, repro_cannot=repro_cannot), empty_work_items)
+               if db else empty_work_items)
+    runs_by_id = {str(r["run_id"]): r for rows in runs.values() for r in rows if r.get("run_id")}
+    wi_all_briefs = [*(wi_data.get("open") or ()), *(wi_data.get("referenced") or ())]
+    h4_groups = section(
+        "h4_groups",
+        lambda: acceptance.group_h4_items(hitl_items, runs_by_id, wi_all_briefs, db=db),
+        [],
+    )
     return {
         "generated_at": _iso(now),
         "enabled": ap.get("enabled"),
@@ -90,9 +100,9 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "last_tick": ap.get("last_tick"),
         "runs": runs,
         "hitl": hitl_items,
+        "h4_groups": h4_groups,
         "notices": notices,
-        "work_items": (section("work_items", lambda: _work_items(db, project, full, keep, sr=sr, repro_cannot=repro_cannot), empty_work_items)
-                       if db else empty_work_items),
+        "work_items": wi_data,
         "session_work_items": section("session_work_items", lambda: stops.work_rows(sr, project=project), []),
         "worktrees": section("worktrees", lambda: worktree_bind.list_bindings(sr), []),
         "branch_sync": section("branch_sync", lambda: branch_sync.read_status(sr), None),

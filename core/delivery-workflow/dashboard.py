@@ -477,6 +477,7 @@ def from_snapshot(
             },
         },
         "needs_me": needs_me,
+        "h4_groups": list(linked.get("h4_groups") or []),
         "notices": notices,
         "issues": issues,
         "ready_branches": ready_branches,

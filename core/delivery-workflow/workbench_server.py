@@ -97,6 +97,16 @@ def build_action_command(body: dict[str, Any]) -> list[str]:
         if body.get("confirm"):
             cmd.append("--confirm")
         return cmd
+    if action == "hitl_answer_group":
+        group_key = _safe_arg(body.get("group_key"), "group_key")
+        choice = _safe_arg(body.get("choice"), "choice")
+        by = _safe_arg(body.get("by") if body.get("by") is not None else "workbench-ui", "by")
+        cmd = ["hitl", "answer", group_key, choice, "--group", f"--by={by}"]
+        if body.get("text"):
+            cmd.append(f"--text={body['text']}")
+        if body.get("confirm"):
+            cmd.append("--confirm")
+        return cmd
     if action == "run_retry":
         return ["run", "retry", _safe_arg(body.get("run_id"), "run_id")]
     if action == "run_stop":
@@ -320,9 +330,43 @@ function renderFleet(d) {
 }
 function renderNeeds(d) {
   const el = document.getElementById('view-needs');
-  const items = d.needs_me || [];
-  if (!items.length) { el.innerHTML = '<div class="card muted">Nothing is waiting on you.</div>'; return; }
-  el.innerHTML = items.map(item => {
+  const h4Groups = d.h4_groups || [];
+  const groupedH4Ids = new Set();
+  for (const g of h4Groups) for (const id of (g.all_item_ids || g.item_ids || [])) groupedH4Ids.add(id);
+  const items = (d.needs_me || []).filter(item => !(item.kind === 'hitl' && groupedH4Ids.has(item.id)));
+  if (!h4Groups.length && !items.length) { el.innerHTML = '<div class="card muted">Nothing is waiting on you.</div>'; return; }
+  const h4Html = h4Groups.map(g => {
+    const root = g.root_work_item || {};
+    const sum = g.summary || {};
+    const title = root.title || g.group_key;
+    const ref = root.ref || g.group_key;
+    const testsBadge = sum.tests && sum.tests !== 'unknown'
+      ? `<span class="badge ${sum.tests === 'pass' ? 'ok' : sum.tests === 'fail' ? 'bad' : 'warn'}">tests: ${esc(sum.tests)}</span>` : '';
+    const revBadge = sum.review && sum.review !== 'unknown'
+      ? `<span class="badge ${sum.review === 'pass' ? 'ok' : sum.review === 'fail' ? 'bad' : 'warn'}">review: ${esc(sum.review)}</span>` : '';
+    const dupBadge = sum.total_superseded > 0
+      ? `<span class="badge">collapsed ${esc(sum.total_superseded)} stale</span>` : '';
+    const childrenHtml = (g.items || []).map(c => {
+      const repoBranch = [((c.repos || []).join(', ')), c.branch].filter(Boolean).join(' · ') || '-';
+      return `<div class="run-row" data-card-id="${esc(c.item_id)}">` +
+        `<div><strong>${esc(c.work_item_ref || c.item_id)}</strong> · ${esc(c.work_item_title || c.title)} ` +
+        `<span class="muted">${esc(repoBranch)}</span> ` +
+        `<span class="badge">${esc(c.item_id)}</span></div>` +
+        `<div class="row">` +
+        `<input data-note placeholder="Rework note..." style="width:180px;margin-top:0">` +
+        `<button data-hitl-id="${esc(c.item_id)}" data-choice="accept">Accept</button>` +
+        `<button class="danger" data-hitl-id="${esc(c.item_id)}" data-choice="rework">Rework</button>` +
+        `</div></div>`;
+    }).join('');
+    return `<div class="card" data-group-key="${esc(g.group_key)}">` +
+      `<div class="row between"><div class="card-title">${esc(ref)} · ${esc(title)}</div>` +
+      `<div class="row"><span class="badge warn">H4 · ${esc(sum.total_active || (g.items || []).length)} item(s)</span>${testsBadge}${revBadge}${dupBadge}</div></div>` +
+      `<div class="row" style="margin-top:8px">` +
+      `<button class="primary" data-h4-group="${esc(g.group_key)}" data-choice="accept">Accept All (${esc(sum.total_active || (g.items || []).length)})</button>` +
+      `</div>` +
+      `<details style="margin-top:8px"><summary class="muted">Child deliveries (${esc((g.items || []).length)})</summary>${childrenHtml}</details></div>`;
+  }).join('');
+  const restHtml = items.map(item => {
     if (item.kind === 'issue_gate') {
       return `<div class="card"><div class="row between"><div class="card-title">${esc(item.ref)} · ${esc(item.title)}</div>` +
         `<span class="badge warn">${esc(item.gate)}</span></div>` +
@@ -347,6 +391,7 @@ function renderNeeds(d) {
       `<div class="muted">${esc(item.hitl_type)}${item.recommended ? ' · recommended: ' + esc(item.recommended) : ''}</div>` +
       `${qHtml}<input data-note placeholder="Optional note (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
   }).join('');
+  el.innerHTML = h4Html + restHtml;
 }
 function renderOpenLinks(links) {
   return (links || []).map(l => {
@@ -589,6 +634,8 @@ document.addEventListener('click', async ev => {
   try {
     if (t.dataset.copy) {
       await navigator.clipboard.writeText(t.dataset.copy); toast('Copied: ' + t.dataset.copy);
+    } else if (t.dataset.h4Group) {
+      await postAction({ action: 'hitl_answer_group', group_key: t.dataset.h4Group, choice: t.dataset.choice });
     } else if (t.dataset.hitlId) {
       const card = t.closest('[data-card-id]');
       const choice = t.dataset.choice;

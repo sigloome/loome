@@ -250,6 +250,182 @@
     return wi ? Object.assign({ id: ref }, wi) : null;
   }
 
+  /* ---------------- H4 root-work-item aggregation & dedup (D-64f9fa9e) ---------------- */
+  function isH4Q(q) {
+    return !!(q && q.op && q.op.table === 'H4');
+  }
+  function buildWiIndex(d) {
+    const idx = new Map();
+    const L = (d && d.loome) || {};
+    const links = (d && d.links) || {};
+    const lists = [
+      Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []),
+      (L.work_items && L.work_items.referenced) || [],
+      Object.values(links.work_item_by_id || {}),
+    ];
+    for (const arr of lists) {
+      for (const raw of arr) {
+        if (!raw || typeof raw !== 'object') continue;
+        for (const k of [raw.id, raw.alias, raw.number, raw.full_number]) {
+          if (k) idx.set(String(k), raw);
+        }
+      }
+    }
+    return idx;
+  }
+  function resolveRootWi(ref, wiIdx) {
+    if (!ref) return { key: null, wi: null, root: null };
+    const start = wiIdx.get(String(ref)) || null;
+    if (!start) return { key: String(ref), wi: null, root: null };
+    let cur = start;
+    const seen = new Set();
+    for (let i = 0; i < 20; i++) {
+      const cid = String(cur.id || cur.alias || '');
+      if (cid && seen.has(cid)) break;
+      if (cid) seen.add(cid);
+      if (!cur.parent) break;
+      const p = wiIdx.get(String(cur.parent));
+      if (!p) break;
+      cur = p;
+    }
+    return { key: String(cur.id || cur.alias || cur.number || ref), wi: start, root: cur };
+  }
+  function statusFromObj(src, keys, okKeys) {
+    if (!src || typeof src !== 'object') return 'unknown';
+    for (const k of keys) {
+      const v = src[k];
+      if (typeof v === 'string' && v.trim()) return v.trim().toLowerCase();
+      if (v && typeof v === 'object') {
+        const st = v.status || v.result || v.verdict;
+        if (typeof st === 'string' && st.trim()) return st.trim().toLowerCase();
+        if (v.ok === true) return 'pass';
+        if (v.ok === false) return 'fail';
+      }
+    }
+    return 'unknown';
+  }
+  function aggStatus(values) {
+    const norm = values.filter(v => v && v !== 'unknown');
+    if (!norm.length) return 'unknown';
+    const fail = new Set(['fail', 'failed', 'error', 'blocked', 'changes_requested']);
+    const pending = new Set(['pending', 'running', 'in_progress', 'queued', 'waiting']);
+    const pass = new Set(['pass', 'passed', 'ok', 'clean', 'approved', 'accepted']);
+    if (norm.some(v => fail.has(v))) return 'fail';
+    if (norm.some(v => pending.has(v))) return 'pending';
+    if (norm.every(v => pass.has(v))) return 'pass';
+    return norm[0];
+  }
+  function h4SortKey(q) {
+    return [str(q.created_at), str(q.updated_at || q.created_at), str(q.id)];
+  }
+  function cmpH4Desc(a, b) {
+    const ka = h4SortKey(a), kb = h4SortKey(b);
+    for (let i = 0; i < 3; i++) {
+      if (ka[i] !== kb[i]) return kb[i] > ka[i] ? 1 : -1;
+    }
+    return 0;
+  }
+  function annotateAndDedupH4(out, d) {
+    const h4s = out.filter(isH4Q);
+    if (!h4s.length) return out;
+    const serverGroups = Array.isArray(d && d.h4_groups) ? d.h4_groups : null;
+    if (serverGroups && serverGroups.length) {
+      const superseded = new Set();
+      const childMeta = new Map();
+      for (const g of serverGroups) {
+        for (const sid of (g.superseded_ids || [])) superseded.add(sid);
+        for (const c of (g.items || [])) childMeta.set(c.item_id, { g, c });
+      }
+      const kept = [];
+      for (const q of out) {
+        if (isH4Q(q) && superseded.has(q.id)) continue;
+        if (isH4Q(q) && childMeta.has(q.id)) {
+          const { g, c } = childMeta.get(q.id);
+          q.h4_group_key = g.group_key;
+          q.root_work_item = g.root_work_item || null;
+          q.superseded_ids = Array.isArray(c.superseded_ids) ? c.superseded_ids.slice() : [];
+          q.h4_test_status = c.test_status || 'unknown';
+          q.h4_review_status = c.review_status || 'unknown';
+          if (c.branch && !(q.context.run && q.context.run.branch)) {
+            q.context.run = Object.assign({}, q.context.run || {}, { branch: c.branch, work_item_ref: c.work_item_ref });
+          }
+        }
+        kept.push(q);
+      }
+      return kept;
+    }
+    const wiIdx = buildWiIndex(d);
+    const byWi = new Map();
+    for (const q of h4s) {
+      const r = q.context.run || {};
+      const wiRef = r.work_item_ref || q.origin.ref || null;
+      const resolved = wiRef ? resolveRootWi(wiRef, wiIdx) : { key: q.run_id || q.id, wi: null, root: null };
+      const dedupKey = wiRef ? String((resolved.wi && (resolved.wi.id || resolved.wi.alias)) || wiRef) : String(q.run_id || q.id);
+      if (!byWi.has(dedupKey)) byWi.set(dedupKey, []);
+      byWi.get(dedupKey).push({ q, resolved, wiRef });
+    }
+    const dropIds = new Set();
+    for (const entries of byWi.values()) {
+      entries.sort((a, b) => cmpH4Desc(a.q, b.q));
+      const { q, resolved, wiRef } = entries[0];
+      const sup = entries.slice(1).map(e => e.q.id);
+      for (const sid of sup) dropIds.add(sid);
+      const root = resolved.root;
+      const r = q.context.run || {};
+      q.h4_group_key = resolved.key || q.run_id || q.id;
+      q.root_work_item = root ? {
+        id: root.id || null,
+        ref: root.number || root.alias || root.id || q.h4_group_key,
+        title: root.title || q.title,
+        status: root.status || null,
+        repos: Array.isArray(root.repos) ? root.repos.slice() : [],
+      } : {
+        id: null,
+        ref: wiRef || q.h4_group_key,
+        title: (resolved.wi && resolved.wi.title) || r.work_item_title || q.title,
+        status: null,
+        repos: resolved.wi && Array.isArray(resolved.wi.repos) ? resolved.wi.repos.slice() : [],
+      };
+      q.superseded_ids = sup;
+      q.h4_test_status = statusFromObj(q.outcome, ['test_status', 'tests', 'checks']);
+      if (q.h4_test_status === 'unknown') q.h4_test_status = statusFromObj(r, ['test_status', 'tests', 'checks']);
+      q.h4_review_status = statusFromObj(q.outcome, ['review_status', 'review', 'acceptance']);
+      if (q.h4_review_status === 'unknown') q.h4_review_status = statusFromObj(r, ['review_status', 'review', 'acceptance']);
+    }
+    return out.filter(q => !(isH4Q(q) && dropIds.has(q.id)));
+  }
+  function groupH4Questions(qs) {
+    const map = new Map();
+    for (const q of qs) {
+      if (!isH4Q(q)) continue;
+      const key = q.h4_group_key || q.run_id || q.id;
+      if (!map.has(key)) {
+        map.set(key, {
+          group_key: key,
+          root_work_item: q.root_work_item || { ref: refOf(q) || key, title: whatTitle(q), repos: [] },
+          items: [],
+          superseded_ids: [],
+          branches: [],
+        });
+      }
+      const g = map.get(key);
+      g.items.push(q);
+      for (const sid of (q.superseded_ids || [])) if (!g.superseded_ids.includes(sid)) g.superseded_ids.push(sid);
+      const r = q.context.run || {};
+      if (r.branch) g.branches.push(r.branch);
+    }
+    for (const g of map.values()) {
+      g.branches = [...new Set(g.branches)];
+      g.summary = {
+        total_active: g.items.length,
+        total_superseded: g.superseded_ids.length,
+        tests: aggStatus(g.items.map(q => q.h4_test_status || 'unknown')),
+        review: aggStatus(g.items.map(q => q.h4_review_status || 'unknown')),
+      };
+    }
+    return [...map.values()];
+  }
+
   let mockClosed = {};
   try { mockClosed = MOCK ? JSON.parse(sessionStorage.getItem(MOCK_KEY) || '{}') : {}; } catch (e) { mockClosed = {}; }
 
@@ -358,7 +534,7 @@
       q.t = ts(q.created_at);
       out.push(q);
     }
-    return out;
+    return annotateAndDedupH4(out, d);
   }
   function mockEnrich(q, nextWi) { // only with ?mock=1: give fallback items bodies so evidence renders
     const r = q.context.run || {};
@@ -1198,8 +1374,62 @@
         box.append(ans[0].op.table === 'H6' ? h('details', { class: 'wbq-batch' },
           h('summary', { text: '批量选择 · ' + ans.length + ' 项' }), controls) : controls);
       }
+      if (open && g.items.length && g.items.every(isH4Q)) {
+        for (const sg of groupH4Questions(g.items)) {
+          box.append(this.renderH4GroupCard(sg, g));
+        }
+        return box;
+      }
       if (open) for (const q of g.items) box.append(this.renderCard(q, g));
       return box;
+    }
+    renderH4GroupCard(sg, g) {
+      const root = sg.root_work_item || {};
+      const sum = sg.summary || {};
+      const card = h('article', { class: 'wbq-card wbq-h4-card', 'data-h4-group': sg.group_key });
+      const badgeCls = st => st === 'pass' ? 'ok' : st === 'fail' ? 'bad' : 'warn';
+      const head = h('div', { class: 'wbq-ctop wbq-h4-head' },
+        h('span', { class: 'wbq-kind k-H4', text: '交付验收' }),
+        h('span', { class: 'wbq-what', text: (root.ref ? root.ref + ' · ' : '') + (root.title || sg.group_key) }),
+        h('span', { class: 'wbq-chip', text: `${sum.total_active || sg.items.length} 个子交付` }),
+        sum.total_superseded > 0 ? h('span', { class: 'wbq-chip', title: '已自动收拢同一工作项的过期重复 H4', text: `已收拢 ${sum.total_superseded} 条过期` }) : null,
+        sum.tests && sum.tests !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.tests), text: '测试 ' + sum.tests }) : null,
+        sum.review && sum.review !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.review), text: '评审 ' + sum.review }) : null);
+      const branchText = sg.branches.length ? sg.branches.join(' · ') : '';
+      const meta = h('div', { class: 'wbq-meta' },
+        root.repos && root.repos.length ? h('span', { class: 'mono', text: root.repos.join(', ') }) : null,
+        branchText ? h('span', { class: 'mono', text: branchText }) : null);
+      const actions = h('div', { class: 'wbq-h4-actions' },
+        h('button', {
+          class: 'wbq-primary',
+          text: `批量验收 (${sg.items.length})`,
+          onclick: ev => {
+            ev.stopPropagation();
+            const ids = [];
+            for (const q of sg.items) {
+              if (choicesOf(q).includes('accept')) {
+                setSel(q, 'accept', 'group');
+                ids.push(q.id);
+              }
+            }
+            this.render();
+            if (ids.length) this.openSheet(ids);
+          },
+        }),
+        h('button', {
+          class: 'wbq-link',
+          text: '清空选择',
+          onclick: ev => {
+            ev.stopPropagation();
+            for (const q of sg.items) setSel(q, null, 'own');
+            this.render();
+          },
+        }));
+      const children = h('details', { class: 'wbq-h4-children', open: sg.items.length === 1 || sg.items.some(q => sel(q) && sel(q).choice === 'rework') },
+        h('summary', { text: `展开子工作项与分支 (${sg.items.length}) · 可单项返工` }),
+        ...sg.items.map(q => this.renderCard(q, g)));
+      card.append(head, meta, actions, children);
+      return card;
     }
     groupActions(g, ans) {
       const union = []; for (const q of ans) for (const c of choicesOf(q)) if (c !== '*text' && c !== CONT && !union.includes(c)) union.push(c);
@@ -1802,6 +2032,7 @@
     mount(container, data, opts) { return new Inst(container, data, opts); },
     update(data) { ingest(data); for (const i of instances) i.render(); },
     normalize, isAutoHandledWorkItem, panel, closePanel,
+    groupH4(data) { return groupH4Questions(normalize(data)); },
     pending(data) {
       return normalize(data).filter(q => q.answerable && !q.managed).map(q => ({
         ...q, title:q.triage ? [q.triage.task,q.triage.decision || '背景待核实'].join(' · ') : q.title

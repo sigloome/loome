@@ -384,13 +384,17 @@ def build_parser() -> argparse.ArgumentParser:
     s = hitlsub.add_parser("list", help="list the open HITL items; read-only (use `hitl flush` to send queued ones)")
     s.add_argument("--all", action="store_true", help="include closed items")
     s.add_argument("--include-notices", action="store_true", help="include informational notices in items")
+    s.add_argument("--grouped", action="store_true",
+                   help="collapse superseded duplicate H4 items in `items` alongside `h4_groups`")
     s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     hitlsub.add_parser("flush", help="send queued HITL items to the configured outlets")
     s = hitlsub.add_parser("show", help="show one HITL item")
     s.add_argument("item_id")
     s = hitlsub.add_parser("answer", help="answer a HITL item by id; dispatches to its origin")
-    s.add_argument("item_id")
+    s.add_argument("item_id", help="HITL item id, or with --group a root/child work item ref or H4 item id")
     s.add_argument("choice", help="one of the item's choices, or free text when it has none")
+    s.add_argument("--group", action="store_true",
+                   help="answer all active H4 items under the matching root work item (and close superseded duplicates on accept)")
     s.add_argument("--text", help="extra text delivered with the answer")
     s.add_argument("--answer", action="append", metavar="QUESTION=ANSWER",
                    help="a stopped run's question, with the choice `answer and continue`: the answer to one of "
@@ -2600,6 +2604,41 @@ def _hitl_ctx(a) -> dict:
     return {"loome_root": LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
 
 
+def _load_h4_groups(sr: Path, db_arg: str | None, items: list[dict]) -> list[dict]:
+    """Compute root-grouped, deduplicated H4 acceptance groups without failing if stores are absent."""
+    h4_open = [i for i in items if i.get("status", "open") == "open" and acceptance.is_h4_item(i)]
+    if not h4_open:
+        return []
+    runs_by_id: dict[str, dict] = {}
+    db_path = autopilot_mod.default_db_path(sr)
+    if db_path.is_file():
+        try:
+            store = autopilot_mod.RunStore(db_path, read_only=True)
+            for row in store.list_runs(limit=autopilot_mod.BIG):
+                runs_by_id[str(row["run_id"])] = row
+        except Exception:  # noqa: BLE001 - fall back to origin-only grouping
+            pass
+    wi_list: list[dict] = []
+    db_client = None
+    try:
+        db_client = data_mod.Data(db_arg)
+        wi_list = db_client.q(kind="work_item") or []
+    except Exception:  # noqa: BLE001 - fall back gracefully when no store is initialized
+        db_client = None
+    return acceptance.group_h4_items(h4_open, runs_by_id, wi_list, db=db_client)
+
+
+def _close_superseded_h4(sr: Path, superseded_ids: list[str], by: str) -> list[str]:
+    closed: list[str] = []
+    for sid in superseded_ids:
+        try:
+            hitl_items.close_item(sr, sid, reason="superseded", answer=None, by=by)
+            closed.append(sid)
+        except hitl_items.HitlError:
+            pass
+    return closed
+
+
 def run_hitl(a):
     """`hitl list|flush|show|answer|sweep`: the private HITL item store (core/handoff/hitl.py)."""
     sr = cfg.state_root()
@@ -2609,6 +2648,34 @@ def run_hitl(a):
     if a.hitlcmd == "show":
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
+        if getattr(a, "group", False):
+            open_items = hitl_items.list_items(sr, status="open")
+            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items)
+            grp = acceptance.find_h4_group(groups, a.item_id)
+            if grp is None:
+                raise hitl_items.HitlError(f"no open H4 acceptance group found for {a.item_id!r}", "not_found")
+            answered: list[dict] = []
+            errors: list[dict] = []
+            for child in grp["items"]:
+                cid = child["item_id"]
+                try:
+                    res = hitl_items.answer(
+                        sr, cid, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx
+                    )
+                    answered.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "result": res})
+                except hitl_items.HitlError as exc:
+                    errors.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "error": str(exc)})
+            superseded_closed: list[str] = []
+            if a.choice == "accept" and not errors:
+                superseded_closed = _close_superseded_h4(sr, grp.get("superseded_ids") or [], a.by)
+            return {
+                "group_key": grp["group_key"],
+                "root_work_item": grp["root_work_item"],
+                "choice": a.choice,
+                "answered": answered,
+                "superseded_closed": superseded_closed,
+                "errors": errors,
+            }
         item = hitl_items.get(sr, a.item_id)
         origin = item.get("origin") or {}
         meta = run_outcome.check_answers(item, a.choice, a.answer, a.text)
@@ -2616,8 +2683,19 @@ def run_hitl(a):
             return hitl_answer_intake(a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx)
         if a.choice == run_outcome.ANSWER_AND_CONTINUE and item.get("gate") == "H6" and item.get("status") == "open":
             autopilot_mod.check_answerable(sr, item)
-        return hitl_items.answer(
+        superseded_for_child: list[str] = []
+        if a.choice == "accept" and acceptance.is_h4_item(item) and item.get("status") == "open":
+            open_items = hitl_items.list_items(sr, status="open")
+            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items)
+            for grp in groups:
+                for child in grp["items"]:
+                    if child["item_id"] == item["id"]:
+                        superseded_for_child = list(child.get("superseded_ids") or [])
+        result = hitl_items.answer(
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx)
+        if superseded_for_child:
+            result["superseded_closed"] = _close_superseded_h4(sr, superseded_for_child, a.by)
+        return result
     if a.hitlcmd == "flush":
         return {"flushed": hitl_items.flush(sr, **ctx)}
     if a.hitlcmd == "sweep":
@@ -2635,6 +2713,10 @@ def run_hitl(a):
     items = hitl_items.list_items(sr, status=None if a.all else "open")
     notices = [i for i in items if hitl_items.is_notice(i)]
     shown = items if getattr(a, "include_notices", False) else [i for i in items if not hitl_items.is_notice(i)]
+    h4_groups = _load_h4_groups(sr, getattr(a, "db", None), [i for i in items if i.get("status") == "open"])
+    if getattr(a, "grouped", False) and h4_groups:
+        superseded = {sid for g in h4_groups for sid in g.get("superseded_ids") or ()}
+        shown = [i for i in shown if i["id"] not in superseded]
     summarize = lambda i: {
         "id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
         "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
@@ -2643,6 +2725,7 @@ def run_hitl(a):
     return {
         "items": [summarize(i) for i in shown],
         "notices": [summarize(i) for i in notices],
+        "h4_groups": h4_groups,
     }
 
 
