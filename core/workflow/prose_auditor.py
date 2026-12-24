@@ -256,6 +256,13 @@ def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
     return None
 
 
+def _valid_turn_id(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    cand = raw.strip()
+    return cand if stops.safe_session(cand) else None
+
+
 def _quote_grounded(quote: str, reply_text: str) -> bool:
     """Structural verbatim-quote containment invariant (D-b2af464b)."""
     q = (quote or "").strip()
@@ -304,7 +311,8 @@ def parse_audit_result(
         if len(remaining) >= max_remaining or not isinstance(item, dict):
             continue
         summary = stops._redact_text(item.get("summary") or "", limit=MAX_SUMMARY_CHARS).strip()
-        quote = str(item.get("evidence_quote") or "")
+        raw_quote = item.get("evidence_quote")
+        quote = raw_quote if isinstance(raw_quote, str) else ""
         if not summary:
             continue
         if not _quote_grounded(quote, reply_text):
@@ -322,7 +330,8 @@ def parse_audit_result(
             continue
         title = stops._redact_text(item.get("title") or "", limit=MAX_TITLE_CHARS).strip()
         summary = stops._redact_text(item.get("summary") or "", limit=MAX_SUMMARY_CHARS).strip()
-        quote = str(item.get("evidence_quote") or "")
+        raw_quote = item.get("evidence_quote")
+        quote = raw_quote if isinstance(raw_quote, str) else ""
         if not title:
             continue
         if not _quote_grounded(quote, reply_text):
@@ -867,20 +876,27 @@ def run_audit_payload(
     enforce_error: str | None = None
     raw_ts_ns = payload.get("ts_ns")
     payload_ts_ns = int(raw_ts_ns) if isinstance(raw_ts_ns, (int, float)) else None
-    raw_tid = payload.get("turn_id")
-    payload_turn_id = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+    payload_turn_id = _valid_turn_id(payload.get("turn_id"))
     if has_remaining and mode == "enforce":
         cp_ref = issue_ref or f"session-{session}"
         if stops.safe_session(session) or issue_ref:
             try:
                 with stops._Lock(sr_path):
-                    if issue_ref:
+                    if issue_ref and subcause != "done":
                         bound_issue = stops.load_issues(sr_path).get(issue_ref)
                         if isinstance(bound_issue, dict) and stops.is_done(bound_issue):
                             enforce_skipped_reason = "work_done"
-                    if enforce_skipped_reason is None and payload_turn_id and stops.safe_session(session):
-                        cur_turn = (stops._turns(sr_path).get(session) or {}).get("turn_id")
-                        if cur_turn and cur_turn != payload_turn_id:
+                    if enforce_skipped_reason is None and stops.safe_session(session):
+                        turn_info = stops._turns(sr_path).get(session) or {}
+                        cur_turn = turn_info.get("turn_id")
+                        turn_started_ns = turn_info.get("turn_started_ns")
+                        if payload_turn_id and cur_turn and cur_turn != payload_turn_id:
+                            enforce_skipped_reason = "stale_turn"
+                        elif (
+                            payload_ts_ns is not None
+                            and isinstance(turn_started_ns, (int, float))
+                            and int(turn_started_ns) > payload_ts_ns
+                        ):
                             enforce_skipped_reason = "stale_turn"
                     existing = stops.read_checkpoint(sr_path, cp_ref, fail_open=True) or {}
                     if enforce_skipped_reason is None and existing:
@@ -894,12 +910,6 @@ def run_audit_payload(
                             enforce_skipped_reason = "checkpoint_updated"
                         elif ts and ex_at and ex_at > ts:
                             enforce_skipped_reason = "checkpoint_updated"
-                        elif (
-                            payload_turn_id
-                            and existing.get("turn_id")
-                            and existing.get("turn_id") != payload_turn_id
-                        ):
-                            enforce_skipped_reason = "stale_turn"
                     if enforce_skipped_reason is None:
                         if existing.get("state") == "resolved":
                             cp_path = stops.checkpoint_path(sr_path, cp_ref)
@@ -1108,8 +1118,7 @@ def enqueue_audit(
         session = str(event.get("session") or "unknown")
         ts = str(event.get("ts") or stops.now_iso())
         ts_ns = int(event["ts_ns"]) if event.get("ts_ns") is not None else time.time_ns()
-        raw_tid = event.get("turn_id")
-        turn_id = raw_tid.strip() if isinstance(raw_tid, str) and raw_tid.strip() else None
+        turn_id = _valid_turn_id(event.get("turn_id"))
         raw_aid = event.get("audit_id")
         audit_id = _validate_audit_id(str(raw_aid)) if raw_aid is not None else build_audit_id(
             session, subcause, ts, len(reply_text)
@@ -1136,9 +1145,9 @@ def enqueue_audit(
         stale_sec = max(int(cfg.get("timeout_sec", DEFAULT_TIMEOUT_SEC)) * 2, 120)
         with stops._Lock(sr_path):
             if payload["turn_id"] is None and stops.safe_session(session):
-                cur_tid = (stops._turns(sr_path).get(session) or {}).get("turn_id")
-                if isinstance(cur_tid, str) and cur_tid.strip():
-                    payload["turn_id"] = cur_tid.strip()
+                cur_tid = _valid_turn_id((stops._turns(sr_path).get(session) or {}).get("turn_id"))
+                if cur_tid:
+                    payload["turn_id"] = cur_tid
             pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
             if _prune_and_count_pending(pdir, stale_sec) >= max_concurrent:
                 return None

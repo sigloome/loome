@@ -551,7 +551,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
                         prose_auditor.enqueue_audit(sr, {
                             "host": host,
                             "session": session,
-                            "turn_id": payload.get("turn_id"),
+                            "turn_id": _turn_id(stops, payload),
                             "issue": issue["ref"] if issue else None,
                             "subcause": cls,
                             "rule": verdict["rule"],

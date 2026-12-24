@@ -1187,7 +1187,6 @@ def _audit_suggestion_router(
     """Build a WorkItems client in delivery-workflow and route optional prose suggestions."""
     import config as cfg_mod  # noqa: PLC0415
     import work_items as wi_mod  # noqa: PLC0415
-    from data import Data  # noqa: PLC0415
 
     loaded = cfg_mod.load(str(config_path) if config_path else None, cwd=Path(cwd) if cwd else None)
     data = Data(str(db_path) if db_path else None)

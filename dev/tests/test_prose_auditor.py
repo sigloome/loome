@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -1125,6 +1126,233 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
             cwd=self.repo, env=env, capture_output=True, text=True, check=True,
         )
         self.assertEqual(json.loads(lbl_res.stdout)["data"]["label"], "tp")
+
+    def test_enforce_done_subcause_writes_checkpoint_even_when_issue_done(self):
+        prose_auditor.save_auditor_config(
+            self.sr,
+            {"enabled": True, "modes": {"done": "enforce"}},
+        )
+        issues = stops.load_issues(self.sr)
+        iss = stops._issue(issues, "WI-88888888", create=True)
+        iss["status"] = "done"
+        stops._save_issues(self.sr, issues)
+        finding_runner = lambda _p, _c: json.dumps({
+            "verdict": "remaining_work",
+            "confidence": "high",
+            "remaining_work": [{
+                "summary": "Run final verification check",
+                "evidence_quote": "I still need to run the final verification check.",
+            }],
+        })
+        reply_text = (
+            "All done with the implementation. "
+            + ("Verified module behavior. " * 10)
+            + "I still need to run the final verification check."
+        )
+        rec = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-done-enforce",
+                "ts_ns": 2_000_000_000,
+                "session": "s-done-enforce",
+                "issue": "WI-88888888",
+                "subcause": "done",
+                "reply_text": reply_text,
+            },
+            runner=finding_runner,
+        )
+        self.assertTrue(rec["enforced"])
+        self.assertIsNone(rec["enforce_skipped_reason"])
+        self.assertEqual(rec["checkpoint_ref"], "WI-88888888")
+        cp = stops.read_checkpoint(self.sr, "WI-88888888")
+        self.assertIsNotNone(cp)
+        self.assertEqual(cp["state"], "active")
+        self.assertEqual([r["action"] for r in cp["remaining"]], ["Run final verification check"])
+
+    def test_enforce_multi_turn_updates_and_replaces_checkpoint_with_turn_id(self):
+        prose_auditor.save_auditor_config(
+            self.sr,
+            {"enabled": True, "modes": {"uncertain:unbound": "enforce"}},
+        )
+        cp_ref = "WI-99999991"
+        stops.begin_prompt(self.sr, "s-multi", "turn-1")
+        t1_ns = time.time_ns() + 1_000_000_000
+        t2_ns = time.time_ns() + 10_000_000_000
+        rec1 = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-turn-1",
+                "ts": "2025-01-01T00:00:00Z",
+                "ts_ns": t1_ns,
+                "turn_id": "turn-1",
+                "session": "s-multi",
+                "issue": cp_ref,
+                "subcause": "uncertain:unbound",
+                "reply_text": "Still need to add unit tests.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [{
+                    "summary": "Add unit tests",
+                    "evidence_quote": "Still need to add unit tests.",
+                }],
+            }),
+        )
+        self.assertTrue(rec1["enforced"])
+        cp1 = stops.read_checkpoint(self.sr, cp_ref)
+        self.assertEqual(cp1["turn_id"], "turn-1")
+
+        # Turn 2 updates Turn 1's active checkpoint carrying turn-1.
+        stops.begin_prompt(self.sr, "s-multi", "turn-2")
+        rec2 = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-turn-2",
+                "ts": "2099-01-01T00:00:00Z",
+                "ts_ns": t2_ns,
+                "turn_id": "turn-2",
+                "session": "s-multi",
+                "issue": cp_ref,
+                "subcause": "uncertain:unbound",
+                "reply_text": "Also need to update docs.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [{
+                    "summary": "Update docs",
+                    "evidence_quote": "Also need to update docs.",
+                }],
+            }),
+        )
+        self.assertTrue(rec2["enforced"])
+        self.assertIsNone(rec2["enforce_skipped_reason"])
+        cp2 = stops.read_checkpoint(self.sr, cp_ref)
+        self.assertEqual(cp2["turn_id"], "turn-2")
+        self.assertEqual([r["action"] for r in cp2["remaining"]], ["Add unit tests", "Update docs"])
+
+        # Resolved Turn 2 checkpoint is replaced by Turn 3.
+        stops.resolve_checkpoint(self.sr, cp_ref, note="resolved after turn 2")
+        t3_ns = time.time_ns() + 20_000_000_000
+        stops.begin_prompt(self.sr, "s-multi", "turn-3")
+        rec3 = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-turn-3",
+                "ts": "2099-01-01T00:01:00Z",
+                "ts_ns": t3_ns,
+                "turn_id": "turn-3",
+                "session": "s-multi",
+                "issue": cp_ref,
+                "subcause": "uncertain:unbound",
+                "reply_text": "Still need to run lint.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [{
+                    "summary": "Run lint",
+                    "evidence_quote": "Still need to run lint.",
+                }],
+            }),
+        )
+        self.assertTrue(rec3["enforced"])
+        cp3 = stops.read_checkpoint(self.sr, cp_ref)
+        self.assertEqual(cp3["state"], "active")
+        self.assertEqual(cp3["turn_id"], "turn-3")
+        self.assertEqual([r["action"] for r in cp3["remaining"]], ["Run lint"])
+
+        # Host without native turn_id: newer turn_started_ns marks older audit stale_turn.
+        stops.begin_prompt(self.sr, "s-notid", None)
+        rec_notid = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-stale-notid",
+                "ts_ns": 1_000_000_000,
+                "session": "s-notid",
+                "issue": "WI-99999992",
+                "subcause": "uncertain:unbound",
+                "reply_text": "Still need to run lint.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [{
+                    "summary": "Run lint",
+                    "evidence_quote": "Still need to run lint.",
+                }],
+            }),
+        )
+        self.assertFalse(rec_notid["enforced"])
+        self.assertEqual(rec_notid["enforce_skipped_reason"], "stale_turn")
+
+    def test_synthetic_turn_id_not_leaked_into_audit_payload_or_checkpoint(self):
+        prose_auditor.save_auditor_config(
+            self.sr,
+            {"enabled": True, "modes": {"uncertain:unbound": "enforce"}},
+        )
+        spawned: list[Path] = []
+        with mock.patch("core.workflow.prose_auditor._default_spawn", side_effect=lambda _sr, p: spawned.append(p)):
+            out = stop_judge.handle(
+                "stop",
+                {
+                    "session_id": "sess-syn",
+                    "turn_id": "exec-0",
+                    "synthetic_turn_id": True,
+                    "cwd": str(self.repo),
+                    "last_assistant_message": "I still need to verify this.",
+                },
+                state_root=self.sr,
+            )
+            self.assertIsNone(out)
+        self.assertEqual(len(spawned), 1)
+        payload = json.loads(spawned[0].read_text(encoding="utf-8"))
+        self.assertIsNone(payload["turn_id"])
+
+        # Unsafe/invalid turn_id is also rejected in enqueue_audit and run_audit_payload.
+        rec = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-bad-tid",
+                "ts_ns": 2_000_000_000,
+                "turn_id": "../bad-turn-id",
+                "session": "sess-syn",
+                "issue": "WI-99999993",
+                "subcause": "uncertain:unbound",
+                "reply_text": "I still need to verify this.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [{
+                    "summary": "Verify this",
+                    "evidence_quote": "I still need to verify this.",
+                }],
+            }),
+        )
+        self.assertTrue(rec["enforced"])
+        cp = stops.read_checkpoint(self.sr, "WI-99999993")
+        self.assertIsNone(cp.get("turn_id"))
+
+    def test_non_string_evidence_quote_is_dropped(self):
+        reply = "True 42 I still need to finish."
+        raw = json.dumps({
+            "verdict": "remaining_work",
+            "confidence": "high",
+            "remaining_work": [
+                {"summary": "Bool quote", "evidence_quote": True},
+                {"summary": "Num quote", "evidence_quote": 42},
+            ],
+            "suggestions": [
+                {"title": "Bool sug", "evidence_quote": True},
+            ],
+        })
+        parsed = prose_auditor.parse_audit_result(raw, reply)
+        self.assertEqual(parsed["remaining_work"], [])
+        self.assertEqual(parsed["suggestions"], [])
+        self.assertEqual(parsed["dropped_ungrounded"], 3)
+        self.assertEqual(parsed["verdict"], "clean")
 
 
 if __name__ == "__main__":
