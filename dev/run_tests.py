@@ -395,7 +395,7 @@ def default_jobs() -> int:
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))
-    return min(cpus, 8)
+    return max(1, min(cpus, 4))
 
 
 def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) -> list[dict]:
