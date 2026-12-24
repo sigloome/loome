@@ -512,5 +512,79 @@ class NoticeLabelTests(unittest.TestCase):
         self.assertNotIn("draft_harness_issues", body)
 
 
+class TriggerGcTests(FeedbackBase):
+    """Expired `trigger-<16hex>.{json,lock,status.json}` cleanup (WI-1aab3d20)."""
+
+    def _touch(self, path: Path, content: str, mtime: float) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+        return path
+
+    def test_prunes_expired_tags_and_skips_fresh_kept_locked_and_symlinks(self):
+        import fcntl
+        import signals as signals_mod
+
+        now_ts = 1_800_000_000.0
+        now_dt = signals_mod.dt.datetime.fromtimestamp(now_ts, tz=signals_mod.dt.timezone.utc)
+        old_ts = now_ts - 10 * 86400
+        fresh_ts = now_ts - 2 * 86400
+        fdir = self.state_root / "feedback"
+        fdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+        # 1. Fully expired tag -> removed completely.
+        stale = "1111111111111111"
+        self._touch(fdir / f"trigger-{stale}.json", "{}", old_ts)
+        self._touch(fdir / f"trigger-{stale}.lock", "", old_ts)
+        self._touch(fdir / f"trigger-{stale}.status.json", "{}", old_ts)
+
+        # 2. Mixed tag (old json/lock, fresh status) -> kept entirely.
+        mixed = "2222222222222222"
+        self._touch(fdir / f"trigger-{mixed}.json", "{}", old_ts)
+        self._touch(fdir / f"trigger-{mixed}.lock", "", old_ts)
+        self._touch(fdir / f"trigger-{mixed}.status.json", "{}", fresh_ts)
+
+        # 3. Protected keep_tag -> kept even though expired.
+        kept = "3333333333333333"
+        self._touch(fdir / f"trigger-{kept}.json", "{}", old_ts)
+        self._touch(fdir / f"trigger-{kept}.lock", "", old_ts)
+
+        # 4. Locked expired tag -> skipped.
+        locked = "4444444444444444"
+        self._touch(fdir / f"trigger-{locked}.json", "{}", old_ts)
+        lock_file = self._touch(fdir / f"trigger-{locked}.lock", "", old_ts)
+        fd = os.open(str(lock_file), os.O_RDWR)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # 5. Symlink and unrelated metadata file -> untouched.
+        target = self._touch(self.tmp / "outside.json", "{}", old_ts)
+        sym = fdir / "trigger-5555555555555555.json"
+        sym.symlink_to(target)
+        meta = self._touch(fdir / "last-reconcile.json", "{}", old_ts)
+
+        res = signals_mod.prune_trigger_files(
+            self.state_root, max_age_days=7, now_dt=now_dt, keep_tags={kept}
+        )
+        self.assertEqual(res, {"removed_files": 3, "removed_tags": 1, "skipped_locked": 1})
+        self.assertFalse((fdir / f"trigger-{stale}.json").exists())
+        self.assertFalse((fdir / f"trigger-{stale}.lock").exists())
+        self.assertFalse((fdir / f"trigger-{stale}.status.json").exists())
+        self.assertTrue((fdir / f"trigger-{mixed}.json").exists())
+        self.assertTrue((fdir / f"trigger-{mixed}.lock").exists())
+        self.assertTrue((fdir / f"trigger-{kept}.json").exists())
+        self.assertTrue((fdir / f"trigger-{locked}.json").exists())
+        self.assertTrue(sym.is_symlink())
+        self.assertTrue(target.exists())
+        self.assertTrue(meta.exists())
+
+    def test_invalid_max_age_days_raises(self):
+        import signals as signals_mod
+
+        for bad in (0, -3, True):
+            with self.assertRaises(signals_mod.SignalError):
+                signals_mod.prune_trigger_files(self.state_root, max_age_days=bad)
+
+
 if __name__ == "__main__":
     unittest.main()

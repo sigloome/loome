@@ -41,6 +41,10 @@ import signals as signals_mod
 LAST_RECONCILE_NAME = "last-reconcile.json"
 REPORTS_INDEX_NAME = "reports.json"
 DRAFTS_DIR_NAME = "drafts"
+DEFAULT_DIGEST_BATCH_SIZE = 10
+HIGH_CONFIDENCE_HARNESS_COUNT = 5
+HIGH_CONFIDENCE_HARNESS_SESSIONS = 3
+DIGEST_REF_PREFIX = "digest:"
 _URL_RE = re.compile(r"https?://[^\s<>)\"']+")
 _FIELD_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.-]{0,47}$")
 _SAFE_FP_RE = re.compile(r"^[A-Za-z0-9_.-]{4,64}$")
@@ -546,6 +550,7 @@ def reconcile(
     retention_days: int = signals_mod.RETENTION_DAYS,
     now_dt: dt.datetime | None = None,
     since_days: int | None = None,
+    prune_triggers: bool = True,
 ) -> dict:
     """Run the deterministic half of feedback reconciliation and persist last-reconcile.json."""
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
@@ -559,6 +564,12 @@ def reconcile(
     ts = (now_dt or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     # 1. Signals stage (PV-1..PV-6, PS-1, PS-5).
+    proj_key = _project_key(conf)
+    trigger_tag = hashlib.sha256(proj_key.encode("utf-8")).hexdigest()[:16]
+    trigger_pruned = (
+        signals_mod.prune_trigger_files(sr, now_dt=now_dt, keep_tags={trigger_tag})
+        if prune_triggers else {"removed_files": 0, "removed_tags": 0, "skipped_locked": 0}
+    )
     signals_summary = {"mode": stages["signals"]["mode"], "provider": stages["signals"]["provider"],
                        "collected": 0, "appended": 0, "pruned": 0}
     reusable_findings: list[dict] = []
@@ -765,6 +776,7 @@ def reconcile(
                         **numbers(ck), "id": ck["id"], "alias": ck["alias"],
                         "kind": ck["data"].get("kind"), "title": ck["data"].get("title"),
                         "needs_person_approval": bool(ck["data"].get("needs_person_approval")),
+                        "has_oracle_evidence": bool(ck["data"].get("oracle_evidence")),
                     })
         except DataError as exc:
             if exc.code != "uninitialized":
@@ -929,6 +941,7 @@ def reconcile(
         "enabled_stages": enabled_stages,
         "signals": signals_summary,
         "grouping": grouping_summary,
+        "trigger_files_pruned": trigger_pruned,
         "intake": {
             "mode": stages["intake"]["mode"],
             "created": intake_created,
@@ -952,14 +965,15 @@ def reconcile(
         "pending_review_count": pending_review_count,
         "warnings": warnings,
     }
+    result["backlog_digest"] = plan_backlog_digest(result)
 
     # Persist `<state-root>/feedback/last-reconcile.json` scoped per project (preserving top-level `at` for doctor).
-    proj_key = _project_key(conf)
     proj_entry = {
         "at": ts,
         "preset": pipe["preset"]["id"],
         "enabled_stages": enabled_stages,
         "pending_review_count": pending_review_count,
+        "trigger_files_pruned": trigger_pruned,
         "next_actions_summary": [
             {"action": a["action"], "stage": a["stage"], "count": a["count"]} for a in next_actions
         ],
@@ -989,6 +1003,258 @@ def reconcile(
         )
 
     return result
+
+
+# -- Idle low-priority (P3) backlog digestion (no HITL noise) ---------------
+
+
+def _digest_item_key(item: dict) -> str:
+    return str(item.get("alias") or item.get("fingerprint") or item.get("id") or "")
+
+
+def _batch_items(items: list[dict], batch_size: int) -> list[list[dict]]:
+    ordered = sorted(items, key=_digest_item_key)
+    return [ordered[i:i + batch_size] for i in range(0, len(ordered), batch_size)]
+
+
+def plan_backlog_digest(reconcile_result: dict, *, batch_size: int = DEFAULT_DIGEST_BATCH_SIZE) -> dict:
+    """Classify auto-convergeable feedback backlog items into P3 batches without side effects.
+
+    Only uses structural fields (`needs_person_approval`, `has_oracle_evidence`, `cleared`, orphan
+    membership, and numeric crossing counts) — never free-text keyword lists.
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise FeedbackError("batch_size must be a positive integer", "usage")
+
+    actions_by_name = {
+        a.get("action"): (a.get("items") or [])
+        for a in (reconcile_result.get("next_actions") or [])
+        if isinstance(a, dict)
+    }
+    orphan_ids = {
+        str(o.get("id") or o.get("alias"))
+        for o in ((reconcile_result.get("checks") or {}).get("orphans") or [])
+        if isinstance(o, dict) and (o.get("id") or o.get("alias"))
+    }
+    orphan_aliases = {
+        str(o.get("alias"))
+        for o in ((reconcile_result.get("checks") or {}).get("orphans") or [])
+        if isinstance(o, dict) and o.get("alias")
+    }
+
+    draft_auto: list[dict] = []
+    draft_needs_pa: list[dict] = []
+    draft_missing_oracle: list[dict] = []
+    for item in actions_by_name.get("review_draft_checks") or []:
+        if not isinstance(item, dict):
+            continue
+        if item.get("needs_person_approval"):
+            draft_needs_pa.append(item)
+        elif item.get("has_oracle_evidence"):
+            draft_auto.append(item)
+        else:
+            draft_missing_oracle.append(item)
+
+    suspect_cleared: list[dict] = []
+    suspect_orphaned: list[dict] = []
+    suspect_review: list[dict] = []
+    for item in actions_by_name.get("resolve_suspect_checks") or []:
+        if not isinstance(item, dict):
+            continue
+        is_orphan = (str(item.get("id") or "") in orphan_ids) or (str(item.get("alias") or "") in orphan_aliases)
+        if is_orphan:
+            suspect_orphaned.append(item)
+        elif item.get("cleared") is True:
+            suspect_cleared.append(item)
+        else:
+            suspect_review.append(item)
+
+    harness_high: list[dict] = []
+    harness_low: list[dict] = []
+    for item in actions_by_name.get("draft_harness_issues") or []:
+        if not isinstance(item, dict):
+            continue
+        if (item.get("action") == "new_issue"
+                and int(item.get("window_count") or 0) >= HIGH_CONFIDENCE_HARNESS_COUNT
+                and int(item.get("window_sessions") or 0) >= HIGH_CONFIDENCE_HARNESS_SESSIONS):
+            harness_high.append(item)
+        else:
+            harness_low.append(item)
+
+    return {
+        "batch_size": batch_size,
+        "draft_checks": {
+            "auto_reviewable": draft_auto,
+            "needs_person_approval": draft_needs_pa,
+            "missing_oracle": draft_missing_oracle,
+            "batches": len(_batch_items(draft_auto, batch_size)),
+        },
+        "suspect_checks": {
+            "cleared": suspect_cleared,
+            "orphaned": suspect_orphaned,
+            "needs_review": suspect_review,
+            "batches": len(_batch_items(suspect_orphaned + suspect_review, batch_size)),
+        },
+        "harness_signals": {
+            "high_confidence": harness_high,
+            "below_threshold": harness_low,
+            "batches": len(_batch_items(harness_high, batch_size)),
+        },
+    }
+
+
+def _digest_work_item_args(track: str, ref: str, title: str, summary: str, *, by: str = "reconcile"):
+    return SimpleNamespace(
+        source="other",
+        ref=ref,
+        title=title[:120],
+        summary=summary,
+        requester="reconcile",
+        assignee=None,
+        type="chore",
+        bucket="work",
+        visibility="private",
+        status="ready",
+        repo=[],
+        priority="P3",
+        link=[],
+        received_at=None,
+        due=None,
+        trigger=None,
+        derived_from=[],
+        depends_on=[],
+        subject_version=None,
+        by=by,
+    )
+
+
+def digest_backlog(
+    conf,
+    db,
+    state_root: Path,
+    *,
+    batch_size: int = DEFAULT_DIGEST_BATCH_SIZE,
+    max_batches: int = 1,
+    apply: bool = False,
+    prune_triggers: bool = True,
+    now_dt: dt.datetime | None = None,
+) -> dict:
+    """Run reconcile, plan P3 backlog batches, and (when `apply=True`) close cleared suspects and enqueue work.
+
+    Never opens HITL notices; enqueued work items use `bucket="work"`, `priority="P3"`, `source="other"`,
+    and deterministic `ref="digest:<track>:<hash>"` so reruns never flood the queue.
+    """
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size <= 0:
+        raise FeedbackError("batch_size must be a positive integer", "usage")
+    if isinstance(max_batches, bool) or not isinstance(max_batches, int) or max_batches <= 0:
+        raise FeedbackError("max_batches must be a positive integer", "usage")
+
+    sr = Path(state_root)
+    rec = reconcile(conf, db, sr, now_dt=now_dt, prune_triggers=prune_triggers)
+    plan = plan_backlog_digest(rec, batch_size=batch_size)
+    out: dict = {
+        "at": rec["at"],
+        "apply": bool(apply),
+        "trigger_files_pruned": rec["trigger_files_pruned"],
+        "plan_summary": {
+            "draft_auto_reviewable": len(plan["draft_checks"]["auto_reviewable"]),
+            "draft_needs_person_approval": len(plan["draft_checks"]["needs_person_approval"]),
+            "draft_missing_oracle": len(plan["draft_checks"]["missing_oracle"]),
+            "suspect_cleared": len(plan["suspect_checks"]["cleared"]),
+            "suspect_orphaned": len(plan["suspect_checks"]["orphaned"]),
+            "suspect_needs_review": len(plan["suspect_checks"]["needs_review"]),
+            "harness_high_confidence": len(plan["harness_signals"]["high_confidence"]),
+            "harness_below_threshold": len(plan["harness_signals"]["below_threshold"]),
+        },
+        "auto_reconfirmed": [],
+        "enqueued": [],
+        "skipped_existing_open": [],
+        "errors": [],
+        "warnings": list(rec.get("warnings") or []),
+    }
+    if not apply:
+        return out
+
+    # 1. Deterministically re-confirm suspect checks whose upstream reasons have already cleared.
+    for item in plan["suspect_checks"]["cleared"]:
+        ref = item.get("id") or item.get("alias")
+        if not ref:
+            continue
+        try:
+            ck_rec = db.get(ref)
+        except DataError as exc:
+            out["errors"].append({"item": ref, "error": str(exc)})
+            continue
+        if ck_rec["data"].get("needs_person_approval"):
+            continue
+        try:
+            checks_mod.transition(conf, db, ck_rec["id"], "active", approved_by="reconcile:auto-cleared")
+            out["auto_reconfirmed"].append(item.get("alias") or ck_rec["alias"])
+        except checks_mod.ChecksError as exc:
+            out["errors"].append({"item": item.get("alias") or ref, "error": str(exc)})
+
+    # 2. Enqueue at most `max_batches` open P3 work items per track (idempotent by open digest ref).
+    rules = work_items_mod.load_rules(conf.rules_path) if getattr(conf, "rules_path", None) else None
+    wi_q = work_items_mod.WorkItems(db, getattr(conf, "project", None), rules,
+                                    delivery_cfg=getattr(conf, "delivery", None))
+    existing = wi_q.all()
+    open_tracks: set[str] = set()
+    existing_refs: set[str] = set()
+    for it in existing:
+        iref = it.get("ref")
+        if not isinstance(iref, str) or not iref.startswith(DIGEST_REF_PREFIX):
+            continue
+        existing_refs.add(iref)
+        if it.get("status") in work_items_mod.OPEN_STATES:
+            parts = iref.split(":", 2)
+            if len(parts) >= 2:
+                open_tracks.add(parts[1])
+
+    tracks = (
+        ("draft_checks", "Review auto-eligible draft checks (P3 batch)",
+         plan["draft_checks"]["auto_reviewable"]),
+        ("suspect_checks", "Resolve orphaned/changed suspect checks (P3 batch)",
+         plan["suspect_checks"]["orphaned"] + plan["suspect_checks"]["needs_review"]),
+        ("harness_signals", "Prepare local drafts for high-confidence harness signals (P3 batch)",
+         plan["harness_signals"]["high_confidence"]),
+    )
+    for track, heading, candidates in tracks:
+        if not candidates:
+            continue
+        if track in open_tracks:
+            out["skipped_existing_open"].append(track)
+            continue
+        batches = _batch_items(candidates, batch_size)[:max_batches]
+        for batch in batches:
+            keys = [_digest_item_key(c) for c in batch]
+            digest_hash = hashlib.sha256("|".join(keys).encode("utf-8")).hexdigest()[:12]
+            ref = f"{DIGEST_REF_PREFIX}{track}:{digest_hash}"
+            if ref in existing_refs:
+                out["skipped_existing_open"].append(track)
+                continue
+            bullet_lines = []
+            for c in batch:
+                ident = _digest_item_key(c)
+                label = str(c.get("title") or c.get("sample_detail") or ident)[:80]
+                bullet_lines.append(f"- {ident}: {signals_mod.redact(label, 80)}")
+            summary = (
+                f"{heading} ({len(batch)} item(s)).\n"
+                "Process with `reconciling-feedback` during idle capacity; do not send externally "
+                "or open HITL notices unless human approval is strictly required.\n\n"
+                + "\n".join(bullet_lines)
+            )
+            title = f"[feedback-digest] {track} ({len(batch)})"
+            created = wi_q.add(_digest_work_item_args(track, ref, title, summary))
+            if not created.get("duplicate_ref"):
+                out["enqueued"].append({
+                    "track": track,
+                    "ref": ref,
+                    "alias": created.get("alias"),
+                    "count": len(batch),
+                    "items": keys,
+                })
+                existing_refs.add(ref)
+    return out
 
 
 # -- Notify: which actionable items the owner has not been told about yet -------

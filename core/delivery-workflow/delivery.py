@@ -1067,6 +1067,17 @@ def build_parser() -> argparse.ArgumentParser:
                    help="one-off backfill: read session transcripts this many days back (default: window_days; more than the retention adds nothing)")
     s.add_argument("--notify", action="store_true",
                    help="after reconciling, tell the owner (one HITL notice) about actionable items not notified before")
+    s.add_argument("--no-trigger-gc", action="store_true",
+                   help="skip pruning expired trigger-*.{json,lock,status.json} files")
+    s = fsub.add_parser("digest", help="plan or apply idle low-priority (P3) backlog digestion without HITL notices")
+    s.add_argument("--batch-size", type=int, default=feedback_mod.DEFAULT_DIGEST_BATCH_SIZE,
+                   help="max items per P3 batch work item")
+    s.add_argument("--max-batches", type=int, default=1,
+                   help="max P3 batch work items to enqueue per track when applying")
+    s.add_argument("--apply", action="store_true",
+                   help="auto-reconfirm cleared suspect checks and enqueue P3 batch work items (dry-run by default)")
+    s.add_argument("--no-trigger-gc", action="store_true",
+                   help="skip pruning expired trigger-*.{json,lock,status.json} files")
     s = fsub.add_parser("notify", help="open one owner notice with a given body (a digest) through the HITL outlets")
     s.add_argument("--body-file", required=True, help="Markdown/text file holding the notice body")
     s.add_argument("--title", help="notice title (default: feedback digest)")
@@ -2355,10 +2366,21 @@ def run(a):
             raise feedback_mod.FeedbackError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
         if a.fcmd == "reconcile":
             out = feedback_mod.reconcile(conf, db, sr, retention_days=a.retention_days,
-                                         since_days=a.since_days)
+                                         since_days=a.since_days,
+                                         prune_triggers=not a.no_trigger_gc)
             warnings.extend(out.pop("warnings", []) or [])
             if a.notify:
                 out["notify"] = feedback_notify_new(conf, sr, out, warnings=warnings)
+            return out, warnings
+        if a.fcmd == "digest":
+            out = feedback_mod.digest_backlog(
+                conf, db, sr,
+                batch_size=a.batch_size,
+                max_batches=a.max_batches,
+                apply=a.apply,
+                prune_triggers=not a.no_trigger_gc,
+            )
+            warnings.extend(out.pop("warnings", []) or [])
             return out, warnings
         if a.fcmd == "notify":
             body_path = Path(a.body_file)

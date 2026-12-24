@@ -40,6 +40,7 @@ KINDS = (
 AUDIT_ROUTED_KINDS = ("permission",)
 
 RETENTION_DAYS = 90
+TRIGGER_RETENTION_DAYS = 7
 MAX_DETAIL = 200
 DEFAULT_THRESHOLDS = {"group_count": 3, "group_sessions": 2, "window_days": 14}
 FINGERPRINT_KEYS = ("tool", "error_class", "command_head", "rule_id", "check_id", "mech", "code")
@@ -91,6 +92,7 @@ _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
 _PHONE_RE = re.compile(r"(?<!\d)(?:\+?\d{1,3}[-.\s]?)?(?:1[3-9]\d{9}|\d{3}[-.\s]\d{3}[-.\s]\d{4})(?!\d)")
 _HOME_UNIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
 _MONTH_FILE_RE = re.compile(r"^(\d{4})-(\d{2})\.jsonl$")
+_TRIGGER_FILE_RE = re.compile(r"^trigger-([0-9a-f]{16})\.(json|lock|status\.json)$")
 # A repo is a name, not a "<repo>:<branch>" pair (the store parses ":" as one), an escaped
 # string or multi-line text.
 _REPO_NAME_RE = re.compile(r"[^:\\\x00-\x1f\x7f]+")
@@ -567,6 +569,112 @@ def prune_events(state_root: Path, *, retention_days: int = RETENTION_DAYS,
         return {"removed_files": 0, "removed_events": 0}
     with _feedback_lock(state_root):
         return _prune_unlocked(state_root, retention_days=retention_days, now_dt=now_dt)
+
+
+def prune_trigger_files(
+    state_root: Path,
+    *,
+    max_age_days: int = TRIGGER_RETENTION_DAYS,
+    now_dt: dt.datetime | None = None,
+    keep_tags: set[str] | None = None,
+) -> dict:
+    """Delete expired `trigger-<16hex>.{json,lock,status.json}` files in `<state-root>/feedback/`.
+
+    Groups files by tag so a `.lock` or `.status.json` is never removed while another file of the
+    same tag is still fresh. Symlinks, tags in `keep_tags`, and tags whose `.lock` is currently
+    held are skipped.
+    """
+    if isinstance(max_age_days, bool) or not isinstance(max_age_days, int) or max_age_days <= 0:
+        raise SignalError("max_age_days must be a positive integer", "usage")
+    fdir = feedback_dir(state_root)
+    _reject_symlink(fdir)
+    if not fdir.is_dir():
+        return {"removed_files": 0, "removed_tags": 0, "skipped_locked": 0}
+
+    ref_ts = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc).timestamp()
+    cutoff = ref_ts - max_age_days * 86400
+    protected = set(keep_tags or ())
+
+    by_tag: dict[str, dict[str, Path]] = {}
+    for entry in sorted(fdir.iterdir()):
+        m = _TRIGGER_FILE_RE.match(entry.name)
+        if not m:
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        tag, suffix = m.group(1), m.group(2)
+        by_tag.setdefault(tag, {})[suffix] = entry
+
+    def _newest_mtime(files: dict[str, Path]) -> float | None:
+        mtimes: list[float] = []
+        for p in files.values():
+            try:
+                mtimes.append(p.stat().st_mtime)
+            except OSError:
+                continue
+        return max(mtimes) if mtimes else None
+
+    def _unlink_tag(files: dict[str, Path]) -> int:
+        removed = 0
+        for suffix in ("status.json", "json", "lock"):
+            p = files.get(suffix)
+            if p is None or p.is_symlink():
+                continue
+            try:
+                p.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError:
+                continue
+        return removed
+
+    removed_files = 0
+    removed_tags = 0
+    skipped_locked = 0
+    for tag, files in sorted(by_tag.items()):
+        if tag in protected:
+            continue
+        newest = _newest_mtime(files)
+        if newest is None or newest > cutoff:
+            continue
+        lock_path = files.get("lock")
+        if lock_path is not None:
+            flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+            try:
+                fd = os.open(str(lock_path), flags)
+            except FileNotFoundError:
+                fd = -1
+            except OSError:
+                skipped_locked += 1
+                continue
+            if fd >= 0:
+                try:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except OSError:
+                        skipped_locked += 1
+                        continue
+                    recheck = _newest_mtime(files)
+                    if recheck is None or recheck > cutoff:
+                        continue
+                    count = _unlink_tag(files)
+                    if count:
+                        removed_files += count
+                        removed_tags += 1
+                finally:
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                    os.close(fd)
+                continue
+        count = _unlink_tag(files)
+        if count:
+            removed_files += count
+            removed_tags += 1
+
+    return {"removed_files": removed_files, "removed_tags": removed_tags, "skipped_locked": skipped_locked}
 
 
 def load_events(state_root: Path, *, window_days: int | None = None,

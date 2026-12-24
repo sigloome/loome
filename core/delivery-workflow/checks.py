@@ -747,10 +747,11 @@ def sync(conf, db, *, dry_run: bool = False, now_dt: dt.datetime | None = None) 
                 if not dry_run and s_reasons != d.get("suspect_reasons"):
                     db.update(rec["id"], {"suspect_reasons": s_reasons}, expect_rev=rec["rev"])
                 already_suspect.append({**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-                                        "title": d.get("title"), "reasons": s_reasons})
+                                        "title": d.get("title"), "reasons": s_reasons, "cleared": False})
         elif st == "suspect":
             already_suspect.append({**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-                                    "title": d.get("title"), "reasons": d.get("suspect_reasons") or []})
+                                    "title": d.get("title"), "reasons": d.get("suspect_reasons") or [],
+                                    "cleared": True})
         if st == "active" and not s_reasons:
             prop = evaluate_probation(rec, now_dt=now_dt)
             if prop:

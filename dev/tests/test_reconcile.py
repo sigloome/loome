@@ -497,5 +497,143 @@ class ReconcileTests(TestsTestCase):
         self.assertIn("pipeline status", router)
 
 
+class BacklogDigestTests(TestsTestCase):
+    """Low-priority (P3) backlog digestion and trigger GC wiring (WI-1aab3d20)."""
+
+    def setUp(self):
+        super().setUp()
+        self.state_root = self.tmp / "state-root"
+        self.state_root.mkdir()
+        self.env["LOOME_STATE_ROOT"] = str(self.state_root)
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["pipeline"] = {
+            "preset": "full@1",
+            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
+        }
+        write_json(path, conf)
+
+    def _add_stale_trigger(self, tag: str) -> Path:
+        import os
+
+        fdir = self.state_root / "feedback"
+        fdir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        p = fdir / f"trigger-{tag}.json"
+        p.write_text("{}", encoding="utf-8")
+        old_ts = time.time() - 10 * 86400
+        os.utime(p, (old_ts, old_ts))
+        return p
+
+    def test_reconcile_prunes_stale_triggers_unless_disabled(self):
+        stale = self._add_stale_trigger("aaaaaaaaaaaaaaaa")
+        r_skip = self.ok("feedback", "reconcile", "--no-trigger-gc")
+        self.assertTrue(stale.exists())
+        self.assertEqual(r_skip["trigger_files_pruned"]["removed_files"], 0)
+
+        r_gc = self.ok("feedback", "reconcile")
+        self.assertFalse(stale.exists())
+        self.assertEqual(r_gc["trigger_files_pruned"]["removed_files"], 1)
+        self.assertIn("backlog_digest", r_gc)
+
+    def test_digest_classifies_reconfirms_cleared_suspects_and_enqueues_p3_idempotently(self):
+        # 1. Auto-reviewable draft check (narrow scope, has oracle_evidence).
+        dec1 = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Validate inputs", "status": "decided", "scope": "project",
+            "scopes": ["app:src/a.py"], "project": "demo",
+        }))["record"]
+        ck_draft_auto = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Draft auto check",
+            "--statement", "passes when validated", "--derived-from", dec1["alias"],
+            "--oracle-evidence", "examples",
+        )
+        # 2. Draft check needing person approval (wider scope).
+        ck_draft_pa = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Draft wide check",
+            "--statement", "passes when clean", "--derived-from", dec1["alias"],
+            "--scope", "app:**/*.py", "--oracle-evidence", "examples",
+        )
+        # 3. Cleared suspect check (upstream reasons no longer apply).
+        ck_cleared = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Cleared suspect check",
+            "--statement", "passes when ok", "--derived-from", dec1["alias"],
+            "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck_cleared["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.ok("checks", "transition", ck_cleared["alias"], "--status", "suspect", "--reason", "transient")
+        # Clear suspect_reasons via data update so upstream head matches source_rev with zero live reasons.
+        self.data_cli("update", ck_cleared["id"], "--set", "suspect_reasons=[]")
+
+        # 4. Suspect check whose upstream revision changed (stays needs_review).
+        dec2 = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Timeout policy", "status": "decided", "scope": "project",
+            "scopes": ["app:src/b.py"], "project": "demo",
+        }))["record"]
+        ck_changed = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Changed upstream check",
+            "--statement", "passes when timeout set", "--derived-from", dec2["alias"],
+            "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck_changed["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.data_cli("update", dec2["id"], "--set", 'decision="timeout=10s"')
+
+        # 5. High-confidence harness signal (>=5 events across >=3 sessions).
+        now = dt.datetime.now(dt.timezone.utc)
+        bot_dir = self.state_root / "bot"
+        bot_dir.mkdir(exist_ok=True)
+        lines = [
+            json.dumps({
+                "at": (now - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "run_id": f"run-{h}", "thumb": "down",
+                "repo": "loome", "detail": "loome delivery.py timeout",
+            })
+            for h in range(1, 6)
+        ]
+        (bot_dir / "feedback.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Dry-run digest: classifies correctly, mutates nothing.
+        dry = self.ok("feedback", "digest", "--batch-size", "5")
+        self.assertFalse(dry["apply"])
+        self.assertEqual(dry["plan_summary"]["draft_auto_reviewable"], 1)
+        self.assertEqual(dry["plan_summary"]["draft_needs_person_approval"], 1)
+        self.assertEqual(dry["plan_summary"]["suspect_cleared"], 1)
+        self.assertEqual(dry["plan_summary"]["suspect_needs_review"], 1)
+        self.assertEqual(dry["plan_summary"]["harness_high_confidence"], 1)
+        self.assertEqual(dry["auto_reconfirmed"], [])
+        self.assertEqual(dry["enqueued"], [])
+
+        # Apply digest: reconfirms cleared suspect, enqueues P3 batches, creates no HITL notice.
+        applied = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
+        self.assertTrue(applied["apply"])
+        self.assertEqual(applied["auto_reconfirmed"], [ck_cleared["alias"]])
+        self.assertEqual(self.data_cli("get", ck_cleared["id"])["data"]["status"], "active")
+        self.assertEqual(self.data_cli("get", ck_draft_auto["id"])["data"]["status"], "draft")
+        self.assertEqual(self.data_cli("get", ck_draft_pa["id"])["data"]["status"], "draft")
+        self.assertEqual(self.data_cli("get", ck_changed["id"])["data"]["status"], "suspect")
+
+        tracks = {e["track"] for e in applied["enqueued"]}
+        self.assertEqual(tracks, {"draft_checks", "suspect_checks", "harness_signals"})
+        for entry in applied["enqueued"]:
+            wi = self.ok("work-item", "show", entry["alias"])
+            self.assertEqual(wi["priority"], "P3")
+            self.assertEqual(wi["bucket"], "work")
+            self.assertEqual(wi["status"], "ready")
+            self.assertEqual(wi["source"], "other")
+            self.assertTrue(wi["ref"].startswith(f"digest:{entry['track']}:"))
+
+        # Verify zero HITL notices were created.
+        sys.path.insert(0, str(REPO))
+        from core.handoff import hitl as hitl_mod
+
+        notices = [i for i in hitl_mod.list_items(self.state_root, status=None)
+                   if (i.get("origin") or {}).get("kind") == "notice"]
+        self.assertEqual(notices, [])
+
+        # Repeat digest --apply is idempotent: skips tracks with open P3 batches.
+        again = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
+        self.assertEqual(again["enqueued"], [])
+        self.assertEqual(sorted(again["skipped_existing_open"]),
+                         ["draft_checks", "harness_signals", "suspect_checks"])
+
+
 if __name__ == "__main__":
     unittest.main()
