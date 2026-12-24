@@ -3271,6 +3271,10 @@ def _answered_external_waits(sr: Path, store: RunStore, out: dict, run_ids: list
         for w in ready_waits:
             ev_id = w.get("resolved_event_id")
             if ev_id:
+                ev = store.get_external_event(ev_id)
+                if ev is not None:
+                    events_by_id[ev_id] = ev
+                    continue
                 for ev in store.list_external_events(matched_wait_id=w["wait_id"], limit=10):
                     if ev.get("event_id") == ev_id:
                         events_by_id[ev_id] = ev

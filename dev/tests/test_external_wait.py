@@ -524,6 +524,89 @@ class TestReviewMustFixes(unittest.TestCase):
             self.assertEqual(seen["cmd"], ["qllm-bin", "--no-tools"])
             self.assertIn("EXTERNAL_DATA", seen["input"])
 
+    def test_sanitize_preserves_long_json_tokens_and_strips_pem(self):
+        pem = "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAtestsecret\n-----END RSA PRIVATE KEY-----"
+        cleaned_pem = external_wait.sanitize_external_payload(f"header\n{pem}\nfooter")
+        self.assertNotIn("MIIEowIBAAKCAQEAtestsecret", cleaned_pem)
+        self.assertIn("<private_key>", cleaned_pem)
+        self.assertIn("\n", cleaned_pem)
+
+        long_prefix = "x" * 260
+        long_text = f"{long_prefix}\nEW-LONG1234"
+        cleaned_long = external_wait.sanitize_external_payload(long_text)
+        self.assertGreater(len(cleaned_long), 260)
+        self.assertIn("EW-LONG1234", cleaned_long)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            wj = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-longj", channel="webhook",
+                target_ref="ci/long", match_spec={"json_equals": {"status": "passed"}}, suspend_run=False,
+            )
+            res = external_wait.ingest_event(
+                store, channel="webhook", source_ref="ci/long",
+                payload={"pad": "a" * 320, "status": "passed"}, idempotency_key="long-j-1", state_root=sr,
+            )
+            self.assertEqual(res["resolved_waits"], [wj["wait_id"]])
+
+    def test_stage_b_cannot_bypass_strict_stage_a_guards(self):
+        called = {"count": 0}
+
+        def always_resolve(_prompt, _ctx):
+            called["count"] += 1
+            return {"verdict": "resolved", "reason": "should not run", "confidence": "high"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w_actor = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-ga", channel="dingtalk",
+                target_ref="cid-g", match_spec={"actors": ["alice"], "event_types": ["message"]}, suspend_run=False,
+            )
+            w_tok = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-gt", channel="dingtalk",
+                target_ref="cid-g", correlation_token="EW-REQ99999", match_spec={"require_token": True}, suspend_run=False,
+            )
+            w_json = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-gj", channel="dingtalk",
+                target_ref="cid-g", match_spec={"json_equals": {"ok": True}}, suspend_run=False,
+            )
+            res = external_wait.ingest_event(
+                store, channel="dingtalk", source_ref="cid-g", actor="mallory",
+                event_type="comment", payload='{"ok": false}', idempotency_key="guard-1",
+                state_root=sr, llm_judge=always_resolve,
+            )
+            self.assertEqual(res["resolved_waits"], [])
+            self.assertEqual(called["count"], 0)
+            for wid in (w_actor["wait_id"], w_tok["wait_id"], w_json["wait_id"]):
+                self.assertEqual(store.get_external_wait(wid)["status"], "pending")
+
+    def test_ingest_preserves_resolved_verdict_over_later_non_resolved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            store = RunStore(default_db_path(sr))
+            w1 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-p1", channel="dingtalk",
+                target_ref="cid-same", correlation_token="EW-WIN12345", suspend_run=False,
+            )
+            w2 = external_wait.register_wait(
+                store, owner_kind="work_item", owner_id="WI-p2", channel="dingtalk",
+                target_ref="cid-same", correlation_token="EW-OTH67890", suspend_run=False,
+            )
+            res = external_wait.ingest_event(
+                store, channel="dingtalk", source_ref="cid-same", actor="alice",
+                payload="done EW-WIN12345", idempotency_key="pres-1", state_root=sr,
+                llm_judge=lambda _p, _c: {"verdict": "irrelevant", "reason": "other wait", "confidence": "high"},
+            )
+            self.assertEqual(res["resolved_waits"], [w1["wait_id"]])
+            self.assertEqual(store.get_external_wait(w2["wait_id"])["status"], "pending")
+            self.assertEqual(res["event"]["matched_wait_id"], w1["wait_id"])
+            self.assertEqual(res["event"]["match_verdict"], "resolved")
+            stored_ev = store.get_external_event(res["event"]["event_id"])
+            self.assertEqual(stored_ev["matched_wait_id"], w1["wait_id"])
+            self.assertEqual(stored_ev["match_verdict"], "resolved")
+
 
 if __name__ == "__main__":
     unittest.main()

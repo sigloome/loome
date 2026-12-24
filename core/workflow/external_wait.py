@@ -106,7 +106,12 @@ def extract_correlation_token(text: str | None) -> str | None:
 
 
 def sanitize_external_payload(payload: Any, max_len: int = MAX_PAYLOAD_CHARS) -> str:
-    """G1-redact and truncate untrusted external payload text."""
+    """G1-redact and truncate untrusted external payload text without clamping to 200 chars.
+
+    Preserves newlines/JSON structure so downstream Stage A structural matchers (e.g. `json_equals`)
+    and correlation tokens past character 200 remain intact, while stripping PEM private keys,
+    credentials, known tokens, emails, phones/long IDs, and home paths.
+    """
     if payload is None:
         return ""
     if isinstance(payload, (dict, list)):
@@ -116,12 +121,24 @@ def sanitize_external_payload(payload: Any, max_len: int = MAX_PAYLOAD_CHARS) ->
             text = str(payload)
     else:
         text = str(payload)
-    text = text.strip()
+    s = text.strip()
+    if not s:
+        return ""
     if signals_mod is not None:
-        text = signals_mod.redact(text, max_len=max_len)
-    elif len(text) > max_len:
-        text = text[: max_len - 1] + "…"
-    return text
+        # Strip PEM private key blocks first (including truncated blocks missing END line).
+        s = signals_mod._PEM_BLOCK_RE.sub("<private_key>", s)
+        homes = {str(Path.home()), str(Path.home().resolve())}
+        for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
+            s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+        s = signals_mod.redact_credentials(s)
+        s = signals_mod._HOME_UNIX_RE.sub("~", s)
+        s = signals_mod._KNOWN_TOKEN_RE.sub("<token>", s)
+        s = signals_mod._EMAIL_RE.sub("<email>", s)
+        s = signals_mod.redact_phones_and_ids(s, preserve_git_sha=True)
+    limit = max(0, int(max_len))
+    if len(s) > limit:
+        s = s[: max(0, limit - 1)] + "…" if limit > 0 else ""
+    return s
 
 
 def payload_sha256(text: str) -> str:
@@ -158,28 +175,56 @@ def _token_in_text(token: str, text: str) -> bool:
     return bool(pattern.search(text))
 
 
-def match_stage_a(wait: dict[str, Any], event: dict[str, Any]) -> dict[str, Any] | None:
-    """Stage A: pure structural/identity/token match. Zero natural-language phrase lists."""
+def _passes_prefilters(wait: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Check strict structural identity/channel/actor/event_type guards shared by Stage A & B."""
     w_channel = str(wait.get("channel") or "").strip().lower()
     e_channel = str(event.get("channel") or "").strip().lower()
     if w_channel and e_channel and w_channel != e_channel:
-        return None
+        return False
 
     spec = wait.get("match_spec") if isinstance(wait.get("match_spec"), dict) else {}
 
-    # Optional strict event_type filter.
     allowed_types = spec.get("event_types")
     if isinstance(allowed_types, list) and allowed_types:
         norm_types = {str(t).strip().lower() for t in allowed_types if str(t).strip()}
         if str(event.get("event_type") or "").strip().lower() not in norm_types:
-            return None
+            return False
 
-    # Optional strict actor allowlist (identity match only).
     allowed_actors = spec.get("actors")
     if isinstance(allowed_actors, list) and allowed_actors:
         norm_actors = {str(a).strip().lower() for a in allowed_actors if str(a).strip()}
         if str(event.get("actor") or "").strip().lower() not in norm_actors:
-            return None
+            return False
+
+    return True
+
+
+def passes_stage_b_guards(wait: dict[str, Any], event: dict[str, Any]) -> bool:
+    """Return True only when Stage B Q-LLM fallback is permitted without bypassing strict guards."""
+    spec = wait.get("match_spec") if isinstance(wait.get("match_spec"), dict) else {}
+    if not spec.get("allow_q_llm", True):
+        return False
+    if not _passes_prefilters(wait, event):
+        return False
+    # Strict Stage A structural guards must never fall through to Q-LLM when unmet.
+    if spec.get("require_token") is True:
+        return False
+    if isinstance(spec.get("json_equals"), dict) and spec["json_equals"]:
+        return False
+    w_target = str(wait.get("target_ref") or "").strip()
+    e_source = str(event.get("source_ref") or "").strip()
+    if w_target and w_target != e_source:
+        return False
+    return True
+
+
+def match_stage_a(wait: dict[str, Any], event: dict[str, Any]) -> dict[str, Any] | None:
+    """Stage A: pure structural/identity/token match. Zero natural-language phrase lists."""
+    if not _passes_prefilters(wait, event):
+        return None
+
+    spec = wait.get("match_spec") if isinstance(wait.get("match_spec"), dict) else {}
+    allowed_types = spec.get("event_types")
 
     w_target = str(wait.get("target_ref") or "").strip()
     e_source = str(event.get("source_ref") or "").strip()
@@ -676,29 +721,30 @@ def ingest_event(
     matched_waits: list[dict[str, Any]] = []
     resolved_waits: list[dict[str, Any]] = []
     late_waits: list[dict[str, Any]] = []
-    last_stage: str | None = None
-    last_verdict: str | None = None
-    last_reason: str | None = None
-    last_wait_id: str | None = None
+    _verdict_rank = {"resolved": 4, "late": 3, "ack_defer": 2, "ambiguous": 1, "irrelevant": 0}
+    best_match: dict[str, Any] | None = None
+
+    def _record_best(stage: str, verdict: str, reason: str, wid: str) -> None:
+        nonlocal best_match
+        rank = _verdict_rank.get(verdict, 0)
+        if best_match is None or rank > best_match["rank"]:
+            best_match = {
+                "rank": rank,
+                "stage": stage,
+                "verdict": verdict,
+                "reason": reason,
+                "wait_id": wid,
+            }
 
     sr_path = Path(state_root) if state_root is not None else None
 
     for w in candidates:
-        spec = w.get("match_spec") if isinstance(w.get("match_spec"), dict) else {}
         res = match_stage_a(w, event)
-        if res is None and llm_judge is not None and spec.get("allow_q_llm", True):
-            # Only invoke Stage B when target matches (if target_ref is set) or token was absent.
-            w_target = str(w.get("target_ref") or "").strip()
-            e_source = str(event.get("source_ref") or "").strip()
-            if not w_target or w_target == e_source:
-                res = match_stage_b(w, event, llm_judge=llm_judge)
+        if res is None and llm_judge is not None and passes_stage_b_guards(w, event):
+            res = match_stage_b(w, event, llm_judge=llm_judge)
         if res is None:
             continue
 
-        last_stage = res["stage"]
-        last_verdict = res["verdict"]
-        last_reason = res["reason"]
-        last_wait_id = w["wait_id"]
         matched_waits.append({"wait_id": w["wait_id"], **res})
 
         if res["verdict"] == "resolved":
@@ -712,6 +758,7 @@ def ingest_event(
             )
             if ok:
                 resolved_waits.append(w["wait_id"])
+                _record_best(res["stage"], "resolved", res["reason"], w["wait_id"])
                 if sr_path is not None:
                     wake_mod.drop(sr_path, f"ew-{w['wait_id']}")
                     if w.get("run_id"):
@@ -720,32 +767,37 @@ def ingest_event(
                 # Lost CAS race: treat as late reply on the now-settled wait.
                 fresh = store.get_external_wait(w["wait_id"])
                 if fresh and fresh["status"] != "pending":
-                    last_verdict = "late"
                     notice_id = _emit_late_reply_notice(fresh, event, sr_path)
                     late_waits.append({"wait_id": fresh["wait_id"], "notice_id": notice_id})
+                    _record_best(res["stage"], "late", res["reason"], fresh["wait_id"])
+        else:
+            _record_best(res["stage"], res["verdict"], res["reason"], w["wait_id"])
 
     if not matched_waits and late_candidates:
         for lw in late_candidates:
-            last_stage = "stage_a"
-            last_verdict = "late"
-            last_reason = f"late reply for {lw['status']} wait {lw['wait_id']}"
-            last_wait_id = lw["wait_id"]
+            reason = f"late reply for {lw['status']} wait {lw['wait_id']}"
             notice_id = _emit_late_reply_notice(lw, event, sr_path)
             late_waits.append({"wait_id": lw["wait_id"], "notice_id": notice_id})
+            _record_best("stage_a", "late", reason, lw["wait_id"])
+
+    final_stage = best_match["stage"] if best_match else "none"
+    final_verdict = best_match["verdict"] if best_match else "irrelevant"
+    final_reason = best_match["reason"] if best_match else "no matching pending wait"
+    final_wait_id = best_match["wait_id"] if best_match else None
 
     store.update_external_event_match(
         event["event_id"],
-        match_stage=last_stage or "none",
-        match_verdict=last_verdict or "irrelevant",
-        match_reason=last_reason or "no matching pending wait",
-        matched_wait_id=last_wait_id,
+        match_stage=final_stage,
+        match_verdict=final_verdict,
+        match_reason=final_reason,
+        matched_wait_id=final_wait_id,
     )
     event = {
         **event,
-        "match_stage": last_stage or "none",
-        "match_verdict": last_verdict or "irrelevant",
-        "match_reason": last_reason or "no matching pending wait",
-        "matched_wait_id": last_wait_id,
+        "match_stage": final_stage,
+        "match_verdict": final_verdict,
+        "match_reason": final_reason,
+        "matched_wait_id": final_wait_id,
     }
     return {
         "duplicate": False,

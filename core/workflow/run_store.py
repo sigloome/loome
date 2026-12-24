@@ -1411,6 +1411,16 @@ class RunStore:
             )
             return cur.rowcount == 1
 
+    def get_external_event(self, event_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            try:
+                row = conn.execute("SELECT * FROM external_events WHERE event_id = ?", (event_id,)).fetchone()
+            except sqlite3.OperationalError:
+                if self.read_only:
+                    return None
+                raise
+        return dict(row) if row is not None else None
+
     def list_external_events(
         self,
         *,
