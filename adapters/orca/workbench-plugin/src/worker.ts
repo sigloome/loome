@@ -197,9 +197,15 @@ export async function ensureServeRunning(): Promise<boolean> {
   return ensureServeInFlight
 }
 
+export interface ProxyWbFetchOptions {
+  now?: number
+  maxChunkCount?: number
+  maxJsonBytes?: number
+}
+
 export async function proxyWbFetch(
   req: WbFetchRequest,
-  now: number = Date.now()
+  opts?: ProxyWbFetchOptions
 ): Promise<WbFetchResponse> {
   if (!isAllowedWbPath(req.url)) {
     return {
@@ -244,10 +250,11 @@ export async function proxyWbFetch(
     outHeaders[k] = v
   })
   const body = await res.text()
+  const safeLimit = opts?.maxJsonBytes ?? IPC_SAFE_LIMIT
   const directResponse: WbFetchResponse = { status: res.status, headers: outHeaders, body }
   if (
-    Buffer.byteLength(body, 'utf8') <= IPC_SAFE_LIMIT &&
-    Buffer.byteLength(JSON.stringify(directResponse), 'utf8') <= IPC_SAFE_LIMIT
+    Buffer.byteLength(body, 'utf8') <= safeLimit &&
+    Buffer.byteLength(JSON.stringify(directResponse), 'utf8') <= safeLimit
   ) {
     return directResponse
   }
@@ -262,12 +269,13 @@ export async function proxyWbFetch(
     }),
     'utf8'
   )
-  const chunkBudget = Math.max(64 * 1024, IPC_SAFE_LIMIT - envelopeOverhead)
+  const chunkBudget = opts?.maxJsonBytes ?? Math.max(64 * 1024, IPC_SAFE_LIMIT - envelopeOverhead)
   const chunks = splitStringByJsonBytes(body, chunkBudget)
   if (chunks.length <= 1) {
     return directResponse
   }
-  if (chunks.length > MAX_CHUNK_COUNT) {
+  const maxChunks = opts?.maxChunkCount ?? MAX_CHUNK_COUNT
+  if (chunks.length > maxChunks) {
     return {
       status: 502,
       headers: { 'content-type': 'application/json' },
@@ -275,7 +283,8 @@ export async function proxyWbFetch(
     }
   }
 
-  pruneExpiredChunks(now)
+  const storedAt = opts?.now ?? Date.now()
+  pruneExpiredChunks(storedAt)
   while (pendingChunks.size >= MAX_PENDING_CHUNKS) {
     const oldestKey = pendingChunks.keys().next().value
     if (oldestKey === undefined) break
@@ -288,7 +297,7 @@ export async function proxyWbFetch(
     tailChunks.set(i, chunks[i])
   }
   pendingChunks.set(chunkId, {
-    expiresAt: now + CHUNK_TTL_MS,
+    expiresAt: storedAt + CHUNK_TTL_MS,
     total: chunks.length,
     chunks: tailChunks
   })

@@ -232,14 +232,19 @@ test('WI-86cbb216: large >1.3 MiB wb.fetch response chunks under 1 MiB IPC cap, 
 test('WI-86cbb216: duplicate chunk request, TTL expiry, FIFO eviction, MAX_CHUNK_COUNT, and deactivate cleanup', async () => {
   const largePayload = JSON.stringify({ data: '中文😀"x"'.repeat(100_000) })
   let currentPayload = largePayload
+  let delayMs = 0
   await withMockWbServer(
     (_req, res) => {
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(currentPayload)
+      const send = () => {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(currentPayload)
+      }
+      if (delayMs > 0) setTimeout(send, delayMs)
+      else send()
     },
     async () => {
       // 1. Out-of-range and duplicate chunk errors
-      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 1_000)
+      const res = await proxyWbFetch({ url: '/data.json', method: 'GET' }, { now: 1_000 })
       assert.ok(res.chunkId && res.chunkCount && res.chunkCount >= 2)
       assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 0 }, 1_000), /out of range/)
       assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: res.chunkCount! }, 1_000), /out of range/)
@@ -251,33 +256,70 @@ test('WI-86cbb216: duplicate chunk request, TTL expiry, FIFO eviction, MAX_CHUNK
         assert.throws(() => getWbFetchChunk({ chunkId: res.chunkId!, index: 1 }, 1_000), /not found|expired/)
       }
 
-      // 2. TTL expiration (CHUNK_TTL_MS = 60_000)
-      const ttlRes = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 10_000)
+      // 2. TTL exact boundary: succeeds at expiresAt - 1 ms, fails at expiresAt ms
+      const ttlRes = await proxyWbFetch({ url: '/data.json', method: 'GET' }, { now: 10_000 })
       assert.ok(ttlRes.chunkId)
-      assert.throws(() => getWbFetchChunk({ chunkId: ttlRes.chunkId!, index: 1 }, 70_000), /not found|expired/)
+      const okBeforeExpiry = getWbFetchChunk({ chunkId: ttlRes.chunkId!, index: 1 }, 10_000 + 59_999)
+      assert.ok(typeof okBeforeExpiry.chunk === 'string')
+      const ttlRes2 = await proxyWbFetch({ url: '/data.json', method: 'GET' }, { now: 10_000 })
+      assert.ok(ttlRes2.chunkId)
+      assert.throws(() => getWbFetchChunk({ chunkId: ttlRes2.chunkId!, index: 1 }, 10_000 + 60_000), /not found|expired/)
 
-      // 3. MAX_PENDING_CHUNKS = 32 FIFO eviction (33rd large response evicts 1st)
+      // 3. Delayed upstream response anchors TTL to completion time (storedAt), not entry time
+      const origNow = Date.now
+      let fakeNow = 200_000
+      Date.now = () => fakeNow
+      delayMs = 25
+      try {
+        const fetchP = proxyWbFetch({ url: '/data.json', method: 'GET' })
+        // Advance clock while upstream response is in flight
+        fakeNow = 250_000
+        const delayedRes = await fetchP
+        assert.ok(delayedRes.chunkId)
+        // At 200_000 + 70_000 = 270_000 (70s after entry, 20s after completion), chunk must still be alive
+        const delayedChunk = getWbFetchChunk({ chunkId: delayedRes.chunkId!, index: 1 }, 270_000)
+        assert.ok(typeof delayedChunk.chunk === 'string')
+      } finally {
+        Date.now = origNow
+        delayMs = 0
+      }
+
+      // 4. Body with raw UTF-8 <= 512 KiB whose JSON-escaped payload > 512 KiB still triggers chunking
+      currentPayload = '"'.repeat(300 * 1024) // 300 KiB raw, 600 KiB JSON-escaped
+      const escapedRes = await proxyWbFetch({ url: '/data.json', method: 'GET' }, { now: 300_000 })
+      assert.ok(escapedRes.chunkId && escapedRes.chunkCount && escapedRes.chunkCount >= 2)
+      currentPayload = largePayload
+
+      // 5. MAX_PENDING_CHUNKS = 32 FIFO eviction (33rd large response evicts 1st)
       clearWbFetchChunks()
       const ids: string[] = []
       for (let i = 0; i < 33; i++) {
-        const r = await proxyWbFetch({ url: '/data.json', method: 'GET' }, 100_000 + i)
+        const r = await proxyWbFetch({ url: '/data.json', method: 'GET' }, { now: 400_000 + i })
         assert.ok(r.chunkId)
         ids.push(r.chunkId!)
       }
-      assert.throws(() => getWbFetchChunk({ chunkId: ids[0], index: 1 }, 100_100), /not found|expired/)
-      assert.ok(typeof getWbFetchChunk({ chunkId: ids[32], index: 1 }, 100_100).chunk === 'string')
+      assert.throws(() => getWbFetchChunk({ chunkId: ids[0], index: 1 }, 400_100), /not found|expired/)
+      assert.ok(typeof getWbFetchChunk({ chunkId: ids[32], index: 1 }, 400_100).chunk === 'string')
 
-      // 4. deactivate() clears stored chunks
+      // 6. deactivate() clears stored chunks (always cleaned up via try/finally)
       const host = mockHost()
       const worker = await mountWorker(main, { host })
-      const wRes = await worker.request('wb.fetch', { url: '/data.json', method: 'GET' })
-      assert.ok(wRes.chunkId)
-      await worker.deactivate()
-      assert.throws(() => getWbFetchChunk({ chunkId: wRes.chunkId!, index: 1 }), /not found|expired/)
+      let wResId = ''
+      try {
+        const wRes = await worker.request('wb.fetch', { url: '/data.json', method: 'GET' })
+        assert.ok(wRes.chunkId)
+        wResId = wRes.chunkId!
+      } finally {
+        await worker.deactivate()
+      }
+      assert.throws(() => getWbFetchChunk({ chunkId: wResId, index: 1 }), /not found|expired/)
 
-      // 5. MAX_CHUNK_COUNT = 1024 cap returns 502 (90M * \x00 => 540 MB JSON-escaped => >1024 chunks)
-      currentPayload = '\x00'.repeat(90_000_000)
-      const capRes = await proxyWbFetch({ url: '/data.json', method: 'GET' })
+      // 7. maxChunkCount cap returns 502 quickly with a tiny payload
+      currentPayload = 'x'.repeat(20 * 1024)
+      const capRes = await proxyWbFetch(
+        { url: '/data.json', method: 'GET' },
+        { maxJsonBytes: 1024, maxChunkCount: 3 }
+      )
       assert.equal(capRes.status, 502)
       assert.ok(capRes.body.includes('maximum chunk count'))
     }

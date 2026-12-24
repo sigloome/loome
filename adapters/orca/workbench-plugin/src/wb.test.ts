@@ -333,8 +333,8 @@ test('WI-86cbb216: wb-bridge.js rejects malformed chunk metadata and mid-stream 
     return bridgedFetch('data.json?t=1')
   }
 
-  // Empty or non-string chunkId
-  for (const badId of ['', 123]) {
+  // Empty, missing, or non-string chunkId (including chunkCount without chunkId)
+  for (const badId of [undefined, '', 123]) {
     await assert.rejects(
       () => runWithMock(async () => ({ status: 200, headers: {}, body: 'a', chunkId: badId, chunkCount: 2 })),
       /invalid chunkId/

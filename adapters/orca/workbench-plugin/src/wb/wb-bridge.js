@@ -101,7 +101,7 @@
       }
       const isNullBody = status === 204 || status === 205 || status === 304;
       let resBody = isNullBody ? null : (res.body != null ? String(res.body) : '');
-      if (!isNullBody && res.chunkId != null) {
+      if (!isNullBody && (res.chunkId != null || res.chunkCount != null)) {
         if (typeof res.chunkId !== 'string' || !res.chunkId) {
           throw new Error('wb.fetch returned invalid chunkId');
         }
