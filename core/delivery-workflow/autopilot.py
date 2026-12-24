@@ -4788,11 +4788,12 @@ def _run_fair_pass(
     prep_cap: int,
     prep_reserve_ref: list[int],
     skip_repro_quota: list[bool],
+    ready_unreadable: list[bool],
 ) -> None:
     """Schedule ready `implement` items and `rule_match.auto_start` `repro` bugs fairly by unified
     priority + due + received_at (D-be0a6300). 0-repo unprepped candidates launch their lightweight
     `prep` run directly in their priority turn (respecting `prep_max_concurrent`)."""
-    ready = c.intake_ready
+    ready = c.intake_ready if not ready_unreadable[0] else None
     repro_pending = c.intake_repro_pending if repro_attempts is not None else None
     while c.limit("background") - c.store.count("background") > 0:
         busy_rows = _busy_rows(c.store)
@@ -4808,12 +4809,16 @@ def _run_fair_pass(
                 except Exception as exc:  # noqa: BLE001
                     c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
                     ready = None
+                    ready_unreadable[0] = True
                     ready_candidates = []
-            if c.observed_background_startable is None and ready is not None:
-                skip = busy | blocked
-                c.observed_background_startable = sum(
-                    1 for i in ready_candidates if i["id"] not in skip and not _unstartable(c.resolve_repo, i)
-                )
+            if ready is not None:
+                if c.observed_ready_items is None:
+                    c.observed_ready_items = list(ready_candidates)
+                if c.observed_background_startable is None:
+                    skip = busy | blocked
+                    c.observed_background_startable = sum(
+                        1 for i in ready_candidates if i["id"] not in skip and not _unstartable(c.resolve_repo, i)
+                    )
 
         auto_repro: list[dict] = []
         if repro_pending is not None and repro_attempts is not None and not skip_repro_quota[0]:
@@ -4930,6 +4935,8 @@ def _new_fair_work(c: _Ctx) -> None:
         repro_warned = True
 
     raw_bg_limit = c.limit("background")
+    if raw_bg_limit - c.store.count("background") <= 0:
+        return
     prep_reserve = (
         1
         if (
@@ -4949,9 +4956,14 @@ def _new_fair_work(c: _Ctx) -> None:
     tried_repro: set[str] = set()
     tried_prep: set[str] = set()
     skip_repro_quota = [False]
+    ready_unreadable = [False]
     had_reserve_for_new_prep = False
     try:
-        if c.observed_background_startable is None and c.intake_ready is not None:
+        if (
+            c.observed_background_startable is None
+            and c.intake_ready is not None
+            and c.limit("background") - c.store.count("background") <= 0
+        ):
             busy_init = _busy(c.store)
             if c.ready_items_once is None:
                 try:
@@ -4959,7 +4971,10 @@ def _new_fair_work(c: _Ctx) -> None:
                 except Exception as exc:  # noqa: BLE001
                     c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
                     c.ready_items_once = None
+                    ready_unreadable[0] = True
             if c.ready_items_once is not None:
+                if c.observed_ready_items is None:
+                    c.observed_ready_items = list(c.ready_items_once)
                 skip_init = busy_init | blocked
                 c.observed_background_startable = sum(
                     1 for i in c.ready_items_once if i["id"] not in skip_init and not _unstartable(c.resolve_repo, i)
@@ -4975,6 +4990,7 @@ def _new_fair_work(c: _Ctx) -> None:
             prep_cap=prep_cap,
             prep_reserve_ref=prep_reserve_ref,
             skip_repro_quota=skip_repro_quota,
+            ready_unreadable=ready_unreadable,
         )
         if not repro_warned and not skip_repro_quota[0]:
             _new_repro(c, tried=tried_repro, attempts=repro_attempts)
@@ -5004,6 +5020,7 @@ def _new_fair_work(c: _Ctx) -> None:
             prep_cap=0,
             prep_reserve_ref=[0],
             skip_repro_quota=skip_repro_quota,
+            ready_unreadable=ready_unreadable,
         )
         if not repro_warned and not skip_repro_quota[0]:
             _new_repro(c, tried=tried_repro, attempts=repro_attempts)

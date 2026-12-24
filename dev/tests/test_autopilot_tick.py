@@ -3345,7 +3345,7 @@ class MultiAndZeroRepoTests(Base):
         _run_fair_pass and _new_prep; (3) slots.background==1 does not reserve prep over higher-priority ready."""
         repo = self.make_repo("app")
 
-        # (1) slots=2, 0 ready, 2 repro (b-nonrule taken in _new_repro, b-auto waiting for fallback),
+        # (1) slots=2, 0 ready, 2 repro (b-nonrule taken in _new_repro, b-nonrule-2 waiting for fallback),
         #     1 prep that raises fetch_failed -> had_reserve_for_new_prep=True triggers fallback pass,
         #     launches second repro, and repro-attempts.json retains BOTH attempts!
         self.config(enabled=True, slots={"background": 2}, prep_max_concurrent=1)
@@ -3362,8 +3362,6 @@ class MultiAndZeroRepoTests(Base):
              "summary": "s", "repos": ["app"], "status": "intake", "priority": "P2",
              "prep_kind": "feature", "basis": "bpf", "received_at": "2026-12-24T06:00:00Z"},
         ]
-        orig_prepare_prep = autopilot._prepare_prep_row
-
         def fail_prep_fetch(c, row, sa):
             raise autopilot.AutopilotError("simulated fetch failure", "fetch_failed")
 

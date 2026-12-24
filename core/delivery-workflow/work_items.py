@@ -912,7 +912,11 @@ def is_agent_auto_handled(
             and not decided_after_prep(item) and not _has_queued_repro_after_prep(item)):
         return False
     if escalated_ids:
-        keys = {item.get("_id"), item.get("id"), item.get("_alias"), item.get("alias")} - {None, ""}
+        nums = item.get("_numbers") if isinstance(item.get("_numbers"), dict) else {}
+        keys = {
+            item.get("_id"), item.get("id"), item.get("_alias"), item.get("alias"),
+            item.get("number"), item.get("full_number"), nums.get("number"), nums.get("full_number"),
+        } - {None, ""}
         if keys & escalated_ids:
             return False
     if repro_cannot is not None and repro_cannot(item):
