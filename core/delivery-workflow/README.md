@@ -62,7 +62,7 @@ The settings live in the project's `.loome/config/project.json` (see `core/route
 | `delivery.entrypoints.spec_review` | | `{"method"}` |
 | `delivery.reporting_timezone`, `daily_budget`, `precision` | | timesheet settings |
 | `delivery.policies` | | `worktree`, `spec_before_mr`, `review_gate` (who accepts: a person or loome, per iteration; [docs/stages.md](docs/stages.md#review-gate-who-accepts)), `automatic_estimates`, `background_settlement` |
-| `delivery.repositories` | | per logical repo: `rules`, `spec_style`, `locations`, `indexes`, `notes` |
+| `delivery.repositories` | | per logical repo: `rules`, `auto_accept` (bool or retry/resume policy object, default disabled; [docs/stages.md](docs/stages.md#per-repo-auto-accept-d-332f350e)), `spec_style`, `locations`, `indexes`, `notes` |
 | `delivery.profile_rule` | | how to turn the repository catalog into a task profile |
 | `delivery.ports` | none | per service: `ports` it may use, `singleton`, `lease`, `command`, `env`, `repo`, `note` ([docs/ports.md](docs/ports.md)) |
 | `delivery.tests` | none | per logical repo: test file globs, commands, count pattern, map rules, full-suite policy ([docs/tests.md](docs/tests.md)); runner recipes in `adapters/test-runners/` |

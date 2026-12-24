@@ -97,6 +97,17 @@
         "rules": [
           "AGENTS.md"
         ],
+        "auto_accept": {
+          "enabled": false,
+          "max_retries": 3,
+          "rebase_retries": 2,
+          "fetch_retries": 3,
+          "retry_backoff_seconds": 60,
+          "max_backoff_seconds": 1800,
+          "continue_on": ["check_failed", "review_must_fix"],
+          "rebase_on": ["main_moved"],
+          "backoff_on": ["fetch_failed"]
+        },
         "spec_style": "<the repo's spec style, e.g. existing-markdown>",
         "locations": [
           "<spec locations>"

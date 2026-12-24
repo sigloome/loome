@@ -1764,7 +1764,8 @@ class HooksTests(DeliveryTestCase):
         import inspect
         import self_apply
         hook, seen = self.hooks()["self_apply"], []
-        with mock.patch.object(self_apply, "is_loome_checkout", lambda _p: True), \
+        with mock.patch.object(self_apply, "auto_accept_policy", lambda *_a, **_k: {"enabled": True}), \
+                mock.patch.object(self_apply, "is_loome_checkout", lambda _p: True), \
                 mock.patch.object(self_apply, "apply", lambda *a, **k: seen.append((a, k))):
             hook("/x", "autopilot/x")
         self.assertEqual(seen, [(("/x", "autopilot/x"), {})])

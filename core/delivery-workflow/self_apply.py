@@ -420,9 +420,19 @@ def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | Non
             "rollback_ref": full_ref, "pushed": bool(push), **done}
 
 
-def for_tick(repo: str, branch: str, *, origin: str = "accepted") -> dict | None:
-    """The tick's hook: None when `repo` is not loome's own checkout (the owner accepts it, H4)."""
-    if not is_loome_checkout(repo):
+def auto_accept_policy(repo: str | Path, *, name: str | None = None, conf=None) -> dict:
+    """Resolve the per-repo `auto_accept` policy for `repo` (default: disabled)."""
+    import config as cfg_mod
+    return cfg_mod.resolve_repo_auto_accept(repo, conf=conf, name=name)
+
+
+def for_tick(repo: str, branch: str, *, origin: str = "accepted",
+             name: str | None = None, conf=None) -> dict | None:
+    """The tick's hook: None unless `repo` has `auto_accept` enabled in its repository config
+    (and is a loome checkout for the loome self-reinstall path). Non-loome repos with `auto_accept`
+    enabled proceed through `acceptance.for_tick` and autopilot's auto-accept recovery loop."""
+    policy = auto_accept_policy(repo, name=name, conf=conf)
+    if not policy.get("enabled") or not is_loome_checkout(repo):
         return None
     return apply(repo, branch) if origin == "accepted" else apply(repo, branch, origin=origin)
 

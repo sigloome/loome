@@ -57,6 +57,31 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 - **`agent_acceptance`** is the verdict of an agent that did not implement the work: it goes through every acceptance criterion on the matching test version (runs the app, browser or device, or compares screenshots, as the criterion needs) and keeps the evidence. A criterion it cannot verify, or a failed one, is not a pass: fix it, or ask the person for that criterion. `human_acceptance` is also enough under `auto`.
 - A ready autopilot branch under `auto` is accepted by an independent read-only review against the intake item (`acceptance.py`). This replaces only the branch-ready question (H4): it reads the code and runs nothing, so it is not `agent_acceptance` evidence for the `accepted` phase, which still needs the verification above on the test version. The verdict stays on the run, with what could not be judged listed in its record, and nothing is merged; a verdict that is not clean opens H4.
 
+### Per-repo auto-accept (`D-332f350e`)
+
+AI auto-accept is configured per repository under `delivery.repositories.<repo>.auto_accept` (default: disabled). It accepts a boolean (`true` / `false`) or a policy object:
+
+```json
+"auto_accept": {
+  "enabled": true,
+  "max_retries": 3,
+  "rebase_retries": 2,
+  "fetch_retries": 3,
+  "retry_backoff_seconds": 60,
+  "max_backoff_seconds": 1800,
+  "continue_on": ["check_failed", "review_must_fix"],
+  "rebase_on": ["main_moved"],
+  "backoff_on": ["fetch_failed"]
+}
+```
+
+- When disabled (default), `self_apply.for_tick` returns `None` and finished branches open H4 for human acceptance.
+- When enabled (for example, `loome` in `dev/loome-project.json`), recoverable failures are handled automatically before opening H4:
+  - `continue_on` (`check_failed`, `review_must_fix`): resumes the run with failure details and review record path, up to `max_retries`.
+  - `rebase_on` (`main_moved`): retries rebase, check and review on the next tick, up to `rebase_retries`.
+  - `backoff_on` (`fetch_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
+- Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, `rebase_conflict`, dirty/unsynced `main`) and exhausted retry budgets escalate immediately to H4.
+
 ## Checking and advancing
 
 Before advancing a phase, and before reporting "reached phase X", run the check and include its output:

@@ -4,6 +4,22 @@
     "pipeline": {
       "preset": "standard@1"
     },
+    "repositories": {
+      "loome": {
+        "rules": ["AGENTS.md"],
+        "auto_accept": {
+          "enabled": true,
+          "max_retries": 3,
+          "rebase_retries": 2,
+          "fetch_retries": 3,
+          "retry_backoff_seconds": 60,
+          "max_backoff_seconds": 1800,
+          "continue_on": ["check_failed", "review_must_fix"],
+          "rebase_on": ["main_moved"],
+          "backoff_on": ["fetch_failed"]
+        }
+      }
+    },
     "tests": {
       "loome": {
         "files": ["dev/tests/test_*.py"],
@@ -154,6 +170,8 @@
           {"from": "core/(workflow/(plugins|registry)|runner/port)\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "dev/tests/plugin_harness\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "core/delivery-workflow/(autopilot|quota_runs|delivery|self_apply|apply_review)\\.py", "to": "dev/tests/test_autopilot_tick.py"},
+          {"from": "core/delivery-workflow/(config|autopilot|self_apply)\\.py", "to": "dev/tests/test_auto_accept.py"},
+          {"from": "dev/tests/test_auto_accept\\.py", "to": "dev/tests/test_auto_accept.py"},
           {"from": "core/delivery-workflow/autopilot\\.py", "to": "dev/tests/test_autopilot_save.py"},
           {"from": "core/delivery-workflow/(run_outcome|autopilot|quota_runs)\\.py", "to": "dev/tests/test_run_outcome.py"},
           {"from": "core/handoff/hitl\\.py", "to": "dev/tests/test_run_outcome.py"},
