@@ -219,7 +219,7 @@ const ctx = {
     createElementNS(ns, tag) { return new FakeEl(tag, ns); },
   },
   WBData: { watch(fn) { watcher = fn; } },
-  Math, Number, Array, Object, Set, Map, String, JSON,
+  Math, Number, Array, Object, Set, Map, String, JSON, URLSearchParams,
 };
 vm.runInNewContext(process.env.OV_SCRIPT, ctx);
 assert.equal(typeof watcher, 'function');
