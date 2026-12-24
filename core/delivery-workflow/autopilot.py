@@ -69,6 +69,7 @@ for _path in (str(HERE), str(LOOME_ROOT)):
 import branch_sync  # noqa: E402
 import config as delivery_config  # noqa: E402
 import env_health  # noqa: E402
+import evolve as evolve_mod  # noqa: E402
 import media as media_mod  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
@@ -9628,6 +9629,38 @@ def _batched_full_suite_phase(
     out["batched_full_suite"] = summary
 
 
+def _evolve_phase(
+    sr: Path,
+    store: RunStore,
+    cfg: dict,
+    decision: Any,
+    now: dt.datetime,
+    out: dict,
+    db: Any = None,
+) -> None:
+    """Run low-priority evolve evidence collection and proposer brief when due (idle-only by default)."""
+    enabled, interval_s = _periodic_cfg(cfg, "evolve", evolve_mod.DEFAULT_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "evolve", interval_s, now):
+        return
+    section = cfg.get("evolve") if isinstance(cfg.get("evolve"), dict) else {}
+    idle_only = bool(section.get("idle_only", True))
+    if idle_only:
+        if decision is None or not decision.admit:
+            return
+        if out.get("started") or _rows(store, "running") or _rows(store, "queued"):
+            return
+    res = evolve_mod.propose(sr, db=db, now=now)
+    summary = {
+        "priority": str(section.get("priority") or "P3"),
+        "generated_at": res.get("generated_at"),
+        "bundle_dir": res.get("bundle_dir"),
+        "candidates": len(res.get("candidates") or []),
+        "suppressed_filtered": int(res.get("suppressed_filtered") or 0),
+    }
+    _record_periodic(sr, "evolve", now, summary)
+    out["evolve"] = summary
+
+
 def _escalate_tick_error(sr: Path, phase: str, exc: Exception, *, out: dict | None = None,
                          now: dt.datetime | None = None) -> None:
     """SQLite-independent direct JSONL HITL escalation when the tick itself (e.g. RunStore) fails."""
@@ -11271,7 +11304,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
-        "worktree_gc": None, "active_maintenance": None, "active_self_applies": [],
+        "worktree_gc": None, "evolve": None, "active_maintenance": None, "active_self_applies": [],
         "starvation": None, "telemetry_triage": None, "batched_full_suite": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
@@ -11409,6 +11442,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     runner=batched_full_suite_runner,
                 ),
             )
+        if not intake_only:
+            _phase(out, sr, "evolve", _evolve_phase, sr, store, cfg, decision, now, out, ready_reconcile_db)
         _phase(out, sr, "sysmon", lambda: _sysmon_phase(sr, store, out["admission"], now, out, reader=reader, cfg=cfg))
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         cached_ready = (

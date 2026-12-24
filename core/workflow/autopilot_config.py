@@ -85,6 +85,12 @@ DEFAULTS: dict[str, Any] = {
         "min_cluster_items": 1,
         "max_active_clusters": 1,
     },
+    "evolve": {
+        "enabled": True,
+        "interval_s": 86400,
+        "idle_only": True,
+        "priority": "P3",
+    },
 }
 
 
@@ -101,8 +107,7 @@ _SECTION_TYPES = {
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
-    "worktree_gc": dict, "telemetry_triage": dict,
-}
+    "worktree_gc": dict, "telemetry_triage": dict, "evolve": dict,
 
 
 SLOT_AUTO_KEYS = {
@@ -259,6 +264,20 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'worktree_gc.{day_key}' must be a positive finite number"
                     )
+    if "evolve" in data:
+        ev = data["evolve"]
+        if "enabled" in ev and not isinstance(ev["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'evolve.enabled' must be bool")
+        if "idle_only" in ev and not isinstance(ev["idle_only"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'evolve.idle_only' must be bool")
+        if "interval_s" in ev:
+            iv = ev["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'evolve.interval_s' must be a finite non-negative number"
+                )
+        if "priority" in ev and (not isinstance(ev["priority"], str) or not ev["priority"].strip()):
+            raise AutopilotConfigError(f"autopilot config {path}: 'evolve.priority' must be a non-empty string")
     if "auto_continue" in data:
         ac = data["auto_continue"]
         if "enabled" in ac and not isinstance(ac["enabled"], bool):

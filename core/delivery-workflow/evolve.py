@@ -39,6 +39,17 @@ LOCK_FILE = ".lock"
 
 BRIEF_CAP = 5
 DEFAULT_SUPPRESS_DAYS = 30
+DEFAULT_INTERVAL_S = 86400  # 24 hours (daily idle-only low-priority cycle)
+
+# Normal run outcomes and explicit user cancellations that are not harness faults.
+NON_FAULT_CODES = frozenset({
+    "needs_decision",
+    "nothing_to_do",
+    "blocked",
+    "done",
+    "stopped",
+    "abandoned",
+})
 
 RISK_TIERS = ("tier0_discard", "tier1_auto", "tier2_review", "tier3_safety")
 LENSES = ("failure_miner", "friction_miner", "dreaming_simplifier", "capability_scout")
@@ -244,7 +255,11 @@ def _collect_runs(sr: Path, limit: int) -> list[dict[str, Any]]:
     interesting = []
     for row in rows:
         status = row.get("status")
-        if status in ("manual", "failed", "stopped") or row.get("error_code"):
+        error_code = str(row.get("error_code") or "").strip()
+        effective_code = error_code or str(status or "").strip()
+        if status != "failed" and effective_code in NON_FAULT_CODES:
+            continue
+        if status in ("manual", "failed", "stopped") or error_code:
             interesting.append({
                 "run_id": row.get("run_id"),
                 "kind": row.get("kind"),
@@ -338,9 +353,11 @@ def _extract_candidates(
 
     err_counts: dict[str, int] = {}
     for row in runs:
-        code = str(row.get("error_code") or row.get("status") or "").strip()
-        if code:
-            err_counts[code] = err_counts.get(code, 0) + 1
+        status = str(row.get("status") or "").strip()
+        code = str(row.get("error_code") or status).strip()
+        if not code or (status != "failed" and code in NON_FAULT_CODES):
+            continue
+        err_counts[code] = err_counts.get(code, 0) + 1
     for code, count in sorted(err_counts.items(), key=lambda kv: (-kv[1], kv[0])):
         candidates.append({
             "fingerprint": _fingerprint("failure_miner", code),

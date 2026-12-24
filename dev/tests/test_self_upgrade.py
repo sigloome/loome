@@ -24,12 +24,14 @@ sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import apply_review  # noqa: E402
+import autopilot  # noqa: E402
 import delivery  # noqa: E402
 import evolve  # noqa: E402
 import quota_runs  # noqa: E402
 import self_apply  # noqa: E402
 import signals as signals_mod  # noqa: E402
 from core.handoff import hitl as hitl_mod  # noqa: E402
+from core.workflow import autopilot_config  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 from review_stub import CONFIG, ReviewStub  # noqa: E402
 
@@ -369,6 +371,140 @@ class EvolveEngineTests(unittest.TestCase):
         err_out = json.loads(buf_err.getvalue())
         self.assertFalse(err_out["ok"])
         self.assertEqual(err_out["error"]["code"], "usage")
+
+    def test_failure_miner_filters_non_fault_codes(self):
+        """[WI-7036057e] failure_miner excludes normal outcomes and user stops from fault candidates."""
+        db_path = default_db_path(self.sr)
+        store = RunStore(db_path)
+        entries = [
+            *(("manual", "needs_decision") for _ in range(5)),
+            *(("manual", "nothing_to_do") for _ in range(5)),
+            *(("manual", "blocked") for _ in range(2)),
+            *(("manual", "stopped") for _ in range(2)),
+            ("manual", "abandoned"),
+            ("stopped", None),
+            ("manual", None),
+            *(("failed", "model_not_found") for _ in range(2)),
+            ("failed", "timeout"),
+            ("failed", "blocked"),
+        ]
+        for idx, (st, code) in enumerate(entries):
+            run_id = f"run-filter-{idx}"
+            store.create_run(run_id, kind="background", status=st, task_type="code")
+            if code is not None:
+                store.set_fields(run_id, error_code=code)
+
+        res = evolve.collect(self.sr, limit=20)
+        bundle = Path(res["bundle_dir"])
+        runs_summary = json.loads((bundle / "runs_summary.json").read_text(encoding="utf-8"))
+        summary_codes = [(r["status"], r["error_code"]) for r in runs_summary]
+        self.assertNotIn(("manual", "needs_decision"), summary_codes)
+        self.assertNotIn(("manual", "nothing_to_do"), summary_codes)
+        self.assertNotIn(("manual", "blocked"), summary_codes)
+        self.assertNotIn(("manual", "stopped"), summary_codes)
+        self.assertNotIn(("manual", "abandoned"), summary_codes)
+        self.assertNotIn(("stopped", None), summary_codes)
+        self.assertIn(("manual", None), summary_codes)
+        self.assertIn(("failed", "blocked"), summary_codes)
+
+        failure_cands = [c for c in res["candidates"] if c["lens"] == "failure_miner"]
+        titles = [c["title"] for c in failure_cands]
+        self.assertTrue(titles)
+        self.assertIn("model_not_found", titles[0])
+        self.assertTrue(all("needs_decision" not in t and "nothing_to_do" not in t for t in titles))
+        self.assertTrue(any("blocked" in t for t in titles))
+        self.assertTrue(any("manual" in t for t in titles))
+        self.assertTrue(any("timeout" in t for t in titles))
+
+        direct = evolve._extract_candidates(
+            [
+                {"status": "manual", "error_code": "needs_decision"},
+                {"status": "manual", "error_code": "nothing_to_do"},
+                {"status": "done", "error_code": None},
+                {"status": "failed", "error_code": "timeout"},
+            ],
+            [],
+            {},
+            {},
+        )
+        self.assertEqual([c["title"] for c in direct], ["Investigate recurring run error_code=timeout (1x)"])
+
+    def test_autopilot_config_validates_evolve_section(self):
+        """[WI-7036057e] autopilot_config defines P3 idle-only evolve defaults and rejects invalid values."""
+        defaults = autopilot_config.load(self.sr)
+        self.assertEqual(
+            defaults["evolve"],
+            {"enabled": True, "interval_s": 86400, "idle_only": True, "priority": "P3"},
+        )
+        cfg_path = autopilot_config.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        for bad in (
+            {"evolve": "bad"},
+            {"evolve": {"enabled": "yes"}},
+            {"evolve": {"idle_only": 1}},
+            {"evolve": {"interval_s": -1}},
+            {"evolve": {"priority": ""}},
+        ):
+            cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError):
+                autopilot_config.load(self.sr)
+
+    def test_autopilot_evolve_phase_idle_only_and_periodic(self):
+        """[WI-7036057e] autopilot._evolve_phase runs only when admitted, idle, and due, updating last_run."""
+        store = RunStore(default_db_path(self.sr))
+        t0 = dt.datetime(2026, 12, 24, 16, 0, tzinfo=dt.timezone.utc)
+        cfg = {
+            **autopilot_config.DEFAULTS,
+            "evolve": {"enabled": True, "interval_s": 3600, "idle_only": True, "priority": "P3"},
+        }
+        admitted = mock.Mock(admit=True)
+        denied = mock.Mock(admit=False)
+
+        # Disabled config skips.
+        out_disabled: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(
+            self.sr, store, {**cfg, "evolve": {**cfg["evolve"], "enabled": False}}, admitted, t0, out_disabled
+        )
+        self.assertIsNone(out_disabled["evolve"])
+
+        # Closed admission skips.
+        out_denied: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, denied, t0, out_denied)
+        self.assertIsNone(out_denied["evolve"])
+
+        # Tick that just started work skips.
+        out_started: dict = {"started": [{"run_id": "r-start"}], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out_started)
+        self.assertIsNone(out_started["evolve"])
+
+        # Active running row skips.
+        store.create_run("r-active", kind="background", status="running", task_type="code")
+        out_busy: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out_busy)
+        self.assertIsNone(out_busy["evolve"])
+
+        # Idle + admitted + due executes evolve.propose and sets last_run.
+        store.transition("r-active", ["running"], "done")
+        out1: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, admitted, t0, out1)
+        self.assertIsNotNone(out1["evolve"])
+        self.assertEqual(out1["evolve"]["priority"], "P3")
+        bundle1 = Path(out1["evolve"]["bundle_dir"])
+        self.assertTrue((bundle1 / "proposer_brief.json").is_file())
+        self.assertEqual(evolve.status(self.sr, now=t0)["last_run"], "2026-12-24T16:00:00Z")
+
+        # Within interval_s, subsequent tick skips.
+        t1 = t0 + dt.timedelta(seconds=600)
+        out2: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, admitted, t1, out2)
+        self.assertIsNone(out2["evolve"])
+
+        # After interval_s elapses, next idle tick runs again.
+        t2 = t0 + dt.timedelta(seconds=3601)
+        out3: dict = {"started": [], "evolve": None}
+        autopilot._evolve_phase(self.sr, store, cfg, admitted, t2, out3)
+        self.assertIsNotNone(out3["evolve"])
+        self.assertEqual(evolve.status(self.sr, now=t2)["last_run"], "2026-12-24T17:00:01Z")
 
 
 if __name__ == "__main__":
