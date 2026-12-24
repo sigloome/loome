@@ -545,8 +545,9 @@ def run_checker(checker, evidence, root=None):
     them, so its result is what it was.
     """
     def call(*extra):
+        env = {**os.environ, 'LOOME_RECORDS_SYNC': '0'}
         return subprocess.run([sys.executable, str(checker), '--evidence', str(evidence), *extra],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, env=env)
     proc = call('--commit-time', *(('--root', str(root)) if root else ()))
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and 'BLOCK' not in proc.stdout + proc.stderr):
         proc = call()

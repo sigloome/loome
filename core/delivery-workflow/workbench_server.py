@@ -860,12 +860,15 @@ class WorkbenchHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
     def build_dashboard(self) -> dict:
-        try:
-            records_pull = work_item_sync.load_records_pull()
-            if records_pull is not None:
-                records_pull.pull_if_stale_async(self.db_path)
-        except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads
-            pass
+        if self.db is not None or self.db_path is not None:
+            target_db = self.db_path or (self.db.db if isinstance(self.db, data_mod.Data) else None)
+            if target_db is not None or self.db is not None:
+                try:
+                    records_pull = work_item_sync.load_records_pull()
+                    if records_pull is not None:
+                        records_pull.pull_if_stale_async(target_db)
+                except Exception:  # noqa: BLE001 - background refresh must never block or fail dashboard reads
+                    pass
         return dashboard.build(
             self.state_root,
             db=self.db,

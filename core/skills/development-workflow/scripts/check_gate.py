@@ -38,7 +38,7 @@ def main(argv=None):
                                          fresh="ancestor" if args.commit_time else "strict", here=args.root)
         if ok and phase in gates.PRE_RELEASE_PHASES:
             _, pre_warns = gates.evaluate_pre_release_gate(
-                data_mod.Data(), args.evidence, phase, work_item=args.work_item,
+                data_mod.Data(no_sync=True), args.evidence, phase, work_item=args.work_item,
             )
     except gates.GateError as exc:
         msg = str(exc)

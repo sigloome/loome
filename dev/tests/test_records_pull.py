@@ -24,8 +24,10 @@ from test_sync import SyncTestCase  # noqa: E402
 if str(REPO / "core" / "delivery-workflow") not in sys.path:
     sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
 
+import acceptance  # noqa: E402
 import data as data_mod  # noqa: E402
 import delivery as delivery_mod  # noqa: E402
+import stops as stops_mod  # noqa: E402
 import work_item_sync  # noqa: E402
 import workbench_server  # noqa: E402
 
@@ -352,6 +354,10 @@ class RecordsPullTestCase(SyncTestCase):
                 mock.patch.object(mod, "resolve_context", return_value=(fake_ctx, [])):
             self.assertFalse(mod.pull_if_stale_async())
             self.assertEqual(upstream_calls, [])
+            pulled, warns = mod.pull_if_stale()
+            self.assertFalse(pulled)
+            self.assertEqual(warns, [])
+            self.assertEqual(upstream_calls, [])
 
         class FailingSync(FreshSync):
             @staticmethod
@@ -522,6 +528,99 @@ class RecordsPullTestCase(SyncTestCase):
         render_offline = self.delivery(target_b, env_b, "workbench", "render", "--out", str(out_html))
         self.assertTrue(render_offline["ok"])
         self.assertTrue(render_offline["warnings"])
+
+    def test_no_network_callers_skip_pull_when_ttl_stale(self):
+        """[WI-b94f3c51] `stops.precheck()`, `branches overview`, `acceptance.resolver()`, and `check_gate` never pull when TTL=0."""
+        home_b, env_b, target_b, _env_repo_b = self.setup_machine("home-rp-nonet")
+        self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
+        note = self.data_cli(self.target, self.env, "add", "note", "--title", "Remote nonet note")["data"]["record"]
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        sr_b = home_b / ".loome" / "local"
+        db_b = sr_b / "data" / "loome.db"
+        cfg_b = target_b / ".loome" / "config" / "project.json"
+
+        # 1. `stops.precheck()` passes `no_sync=True` when refreshing stale index.
+        with mock.patch.dict("os.environ", env_b, clear=True):
+            pre = stops_mod.precheck(sr_b, db=str(db_b))
+        self.assertIn("blocked", pre)
+
+        # 2. `delivery.py branches overview` passes `no_sync=True`.
+        overview = self.delivery(target_b, env_b, "branches", "overview")
+        self.assertTrue(overview["ok"])
+
+        # 3. `acceptance.resolver()` passes `no_sync=True`.
+        with mock.patch.dict("os.environ", env_b, clear=True):
+            verdict = acceptance.resolver(explicit=str(cfg_b), db=str(db_b))("WI-missing")
+        self.assertEqual(verdict, "required")
+
+        # 4. `check_gate.py` uses `no_sync=True` and `commit_gate.run_checker()` sets `LOOME_RECORDS_SYNC=0`.
+        check_gate_script = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
+        ev_path = self.tmp / "gate-evidence.json"
+        ev_path.write_text(json.dumps({"schema_version": 1, "requirement_id": "WI-missing"}), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-B", str(check_gate_script), "--evidence", str(ev_path), "--phase", "dev"],
+            cwd=target_b, env=env_b, capture_output=True, text=True,
+        )
+        self.assertIn(proc.returncode, (0, 1))
+
+        hooks_dir = str(REPO / "core" / "hooks")
+        if hooks_dir not in sys.path:
+            sys.path.insert(0, hooks_dir)
+        import commit_gate  # noqa: PLC0415
+
+        dummy_checker = self.tmp / "dummy_checker.py"
+        dummy_checker.write_text(
+            "import os, sys\nprint('PASS' if os.environ.get('LOOME_RECORDS_SYNC') == '0' else 'BLOCK')\n"
+            "sys.exit(0 if os.environ.get('LOOME_RECORDS_SYNC') == '0' else 1)\n",
+            encoding="utf-8",
+        )
+        ok, msg = commit_gate.run_checker(dummy_checker, ev_path)
+        self.assertTrue(ok, msg)
+
+        local_notes = self.data_cli(target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "note")["data"]
+        self.assertNotIn(note["id"], {r["id"] for r in local_notes})
+
+    def test_workbench_server_skips_pull_for_none_or_custom_db_without_db_path(self):
+        """[WI-b94f3c51] `WorkbenchHTTPServer.build_dashboard()` skips pull for `db=None` and passes `db.db` for custom `Data`."""
+        home_b, env_b, _target_b, _env_repo_b = self.setup_machine("home-rp-wb-db")
+        self.set_sync_cfg(home_b, {"auto": True, "push": True, "pull_ttl_seconds": 0})
+        note = self.data_cli(self.target, self.env, "add", "note", "--title", "Remote wb note")["data"]["record"]
+        self.ok(self.loome("sync", "--records-only", env=self.env))
+
+        sr_b = home_b / ".loome" / "local"
+        mod = work_item_sync.load_records_pull()
+
+        # 1. `db=None`, `db_path=None`: never invokes `pull_if_stale_async`.
+        srv_none = workbench_server.create_server(state_root=sr_b, port=0, db=None)
+        try:
+            with mock.patch.object(mod, "pull_if_stale_async", side_effect=AssertionError("should not pull")) as _m:
+                snap = srv_none.build_dashboard()
+            self.assertIn("generated_at", snap)
+        finally:
+            srv_none.server_close()
+
+        # 2. `db=Data('/custom/other.db')` without `db_path`: passes `self.db.db` so `resolve_context` skips default user repos.
+        custom_db = data_mod.Data(str(self.tmp / "custom-other.db"))
+        seen_args: list[str | None] = []
+        orig_pull_async = mod.pull_if_stale_async
+
+        def spy_pull_async(db_arg=None, **kwargs):
+            seen_args.append(db_arg)
+            return orig_pull_async(db_arg, **kwargs)
+
+        srv_custom = workbench_server.create_server(state_root=sr_b, port=0, db=custom_db)
+        try:
+            with mock.patch.dict("os.environ", env_b, clear=True), \
+                    mock.patch.object(mod, "pull_if_stale_async", side_effect=spy_pull_async):
+                snap = srv_custom.build_dashboard()
+            self.assertIn("generated_at", snap)
+            self.assertEqual(seen_args, [custom_db.db])
+        finally:
+            srv_custom.server_close()
+
+        local_notes = self.data_cli(_target_b, dict(env_b, LOOME_RECORDS_SYNC="0"), "q", "--kind", "note")["data"]
+        self.assertNotIn(note["id"], {r["id"] for r in local_notes})
 
 
 if __name__ == "__main__":

@@ -505,7 +505,7 @@ def precheck(sr: Path, *, db: str | None = None, adapters_root: Path | None = No
     state the host's session list reports, so every bound session the list can report counts as
     resumable (`listed_id_prefix`: how its ids begin; without it, any id). Records no resume. Raises when that cannot be told; the caller then lets the run start."""
     if store.index_stale(sr):  # the run being skipped would refresh it, which can give an issue its criteria
-        refresh_index(sr, index_records(Data(db)))
+        refresh_index(sr, index_records(Data(db, no_sync=True)))
     state = sorted(resumable_states(adapters_root))[0]
     prefix = _watchdog_config(adapters_root).get("listed_id_prefix", "")
     if not isinstance(prefix, str):

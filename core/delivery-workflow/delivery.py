@@ -3391,7 +3391,7 @@ def run_branches(a):
     if a.brcmd == "push":
         return branch_push.push(sr, testing.RunLookup(data_mod.Data(a.db)), repo_arg=a.repo, branch=a.branch,
                                 remote=a.remote, run_refs=a.run, dry_run=a.dry_run)
-    conf, db = cfg.load(a.config), data_mod.Data(a.db)
+    conf, db = cfg.load(a.config), data_mod.Data(a.db, no_sync=True)
     if a.brcmd == "overview":
         return branches_mod.overview(conf, sr, db, roots=a.root, limit=a.limit)
     if a.brcmd == "clean":

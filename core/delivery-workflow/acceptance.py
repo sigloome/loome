@@ -28,7 +28,7 @@ def resolver(explicit: str | None = None, db: str | None = None):
             policies = cfg.load(explicit).delivery.get("policies") or {}
         except cfg.ConfigError as exc:
             raise gates.GateError("invalid", str(exc)) from exc
-        store = data_mod.Data(db)
+        store = data_mod.Data(db, no_sync=True)
         try:
             rec = store.get(requirement_id) if requirement_id else None
         except data_mod.DataError:
