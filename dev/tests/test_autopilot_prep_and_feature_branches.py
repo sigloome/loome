@@ -1145,6 +1145,23 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         self.assertTrue(by_name["service_beta"]["available"])
         self.assertFalse(by_name["missing_repo"]["available"])
 
+    def test_project_repos_delivery_cfg_fallback_and_clone_opt_out(self):
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("service_beta", "feature/beta-feature")
+        delivery_cfg = {"repositories": {repo_a.name: {}, repo_b.name: {}, "missing_repo": {}}}
+
+        # Without project/repositories.md, delivery.repositories acts as fallback for locally resolvable repos.
+        fallback = delivery.project_repos(self.repo, delivery_cfg)
+        self.assertEqual([e["name"] for e in fallback], ["service_alpha", "service_beta"])
+        self.assertTrue(all(e["available"] for e in fallback))
+
+        # When project/repositories.md exists and opts out all entries with loome-clone: off,
+        # delivery.repositories must NOT resurrect opted-out repos or fall back.
+        self._register_repos([
+            ("service_alpha", f"../{repo_a.name}", "loome-clone: off"),
+        ])
+        self.assertEqual(delivery.project_repos(self.repo, delivery_cfg), [])
+
     def test_prep_auto_mounts_registered_repos_when_item_repos_empty_no_name_match(self):
         self._init_project_git()
         repo_a, _oa, _ma, feat_a = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
@@ -1316,6 +1333,51 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         self.assertIn("service_alpha", prompt)
         self.assertIn("service_beta", prompt)
 
+    def test_repro_pending_matches_repo_names_from_ref_and_links_end_to_end(self):
+        self._init_project_git()
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("service_beta", "feature/beta-feature")
+        repo_c, _oc, _mc, _fc = self.make_repo_with_feature_branch("service_gamma", "feature/gamma-feature")
+        self._register_repos([
+            ("service_alpha", f"../{repo_a.name}", ""),
+            ("service_beta", f"../{repo_b.name}", ""),
+            ("service_gamma", f"../{repo_c.name}", ""),
+        ])
+        bug = self.ok(
+            "work-item", "add", "--source", "gitlab",
+            "--ref", "team/service_alpha#42",
+            "--link", "https://gitlab.example.test/team/service_beta/-/issues/99",
+            "--title", "Unexpected empty state",
+            "--requester", "alice", "--type", "bug",
+        )
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        out = autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_repro_pending=hooks["intake_repro_pending"],
+            resolve_repo=hooks["resolve_repo"],
+            project_root=hooks["project_root"],
+            repo_branches=hooks["repo_branches"],
+            available_repos=hooks["available_repos"],
+        )
+        self.assertEqual(out["errors"], [])
+        row = self.store().list_runs(kind="background")[0]
+        self.assertEqual(row["work_item_ref"], bug["id"])
+        self.assertEqual(row["task_type"], "repro")
+        ap = row["start_args"]["autopilot"]
+        self.assertEqual(set(ap["context_repos"]), {"service_alpha", "service_beta"})
+        wt = Path(row["worktree"])
+        self.assertTrue((wt / self.repo.name / "PRD.md").is_file())
+        self.assertTrue((wt / "service_alpha").is_dir())
+        self.assertTrue((wt / "service_beta").is_dir())
+        self.assertFalse((wt / "service_gamma").exists())
+        prompt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("matched by name in item", prompt)
+        self.assertIn("Not mounted (unavailable or over context cap): service_gamma", prompt)
+
     def test_prep_single_optional_context_repo_no_remote_branch_falls_back_to_plain_workspace(self):
         # project_root has no .git, and the single registered context repo has no remote branch.
         broken = self.tmp / "broken_single"
@@ -1433,6 +1495,52 @@ class AutoContextRepoMountingTests(PrepAndBranchBase):
         self.assertNotIn(item["id"], attempts)
         wi = self.ok("work-item", "show", item["id"])
         self.assertNotEqual(wi.get("prep_state"), "done")
+
+    def test_context_workspace_propagates_fetch_failed_with_project_git_and_refunds_attempt(self):
+        self._init_project_git()
+        repo_a, _oa, _ma, _fa = self.make_repo_with_feature_branch("service_alpha", "feature/alpha-fix")
+        repo_b, _ob, _mb, _fb = self.make_repo_with_feature_branch("service_beta", "feature/beta-feature")
+        self._register_repos([
+            ("service_alpha", f"../{repo_a.name}", ""),
+            ("service_beta", f"../{repo_b.name}", ""),
+        ])
+        item = self.ok(
+            "work-item", "add", "--source", "bot", "--ref", "fetch-fail-proj-git-1",
+            "--title", "Transient fetch failure with project git", "--requester", "alice", "--type", "bug",
+        )
+        self.set_ap_config(enabled=True, slots={"background": 2}, prep_max_context_repos=4)
+        hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(self.config_path), db=self.env["LOOME_DATA_DB"]))
+        real_clone = autopilot._clone_checked
+        root_resolved = self.repo.resolve()
+
+        def clone_root_only(c, real_repo, path, branch, **kwargs):
+            if Path(real_repo).resolve() == root_resolved:
+                return real_clone(c, real_repo, path, branch, **kwargs)
+            raise autopilot.AutopilotError("network down", "fetch_failed")
+
+        with mock.patch.object(autopilot, "_clone_checked", side_effect=clone_root_only):
+            out = autopilot.tick(
+                self.sr,
+                reader=self.reader,
+                launcher=self.launcher,
+                sched_cfg=SCHED,
+                intake_prep_pending=hooks["intake_prep_pending"],
+                intake_prep_record=hooks["intake_prep_record"],
+                resolve_repo=hooks["resolve_repo"],
+                project_root=hooks["project_root"],
+                repo_branches=hooks["repo_branches"],
+                available_repos=hooks["available_repos"],
+            )
+        self.assertTrue(any(s.get("item") == item["id"] and s.get("reason") == "fetch_failed" for s in out["skipped"]))
+        self.assertEqual(self.store().list_runs(kind="background"), [])
+        attempts_file = autopilot._prep_attempts_path(self.sr)
+        attempts = json.loads(attempts_file.read_text(encoding="utf-8")) if attempts_file.is_file() else {}
+        self.assertNotIn(item["id"], attempts)
+        wi = self.ok("work-item", "show", item["id"])
+        self.assertNotEqual(wi.get("prep_state"), "done")
+        wt_root = autopilot.ap_dir(self.sr) / "worktrees"
+        leftovers = [p for p in wt_root.iterdir() if p.name != ".metadata_never_index"] if wt_root.exists() else []
+        self.assertEqual(leftovers, [])
 
     def test_prep_max_context_repos_config_validation_and_cap(self):
         self.assertEqual(autopilot_config.DEFAULTS["prep_max_context_repos"], 8)

@@ -1499,9 +1499,11 @@ def project_repos(root: Path, delivery_cfg: dict | None = None) -> list[dict]:
     root_resolved = root.resolve()
     out: list[dict] = []
     for url, rel, _rules_off, clone_off in entries:
-        if clone_off:
-            continue
         name = Path(rel).name
+        if clone_off:
+            if name:
+                seen.add(name)
+            continue
         if not name or name in seen:
             continue
         local = resolve_repo(root, name)
@@ -1509,7 +1511,7 @@ def project_repos(root: Path, delivery_cfg: dict | None = None) -> list[dict]:
             continue
         seen.add(name)
         out.append({"name": name, "rel": rel, "url": url, "available": local is not None})
-    if not out and isinstance(delivery_cfg, dict):
+    if not entries and isinstance(delivery_cfg, dict):
         repo_cfg = delivery_cfg.get("repositories")
         if isinstance(repo_cfg, dict):
             for name in repo_cfg:

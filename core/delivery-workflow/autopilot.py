@@ -2792,6 +2792,8 @@ def _match_item_repos(
     item: dict | None,
     available: list[dict],
     resolve_repo: Callable[[str], Path | None] | None,
+    *,
+    project_root: Path | None = None,
 ) -> list[str]:
     """Structurally match exact registered repo names verbatim in title/summary/ref/links."""
     if not isinstance(item, dict) or not available:
@@ -2803,13 +2805,20 @@ def _match_item_repos(
     text = "\n".join(parts)
     if not text:
         return []
+    root_resolved = project_root.resolve() if project_root is not None else None
     matched: list[str] = []
     for entry in available:
+        if not entry.get("available", True):
+            continue
         name = entry["name"]
         if not re.search(rf"(?<![A-Za-z0-9._-]){re.escape(name)}(?![A-Za-z0-9._-])", text, re.IGNORECASE):
             continue
-        if resolve_repo is not None and resolve_repo(name) is None:
-            continue
+        if resolve_repo is not None:
+            p = resolve_repo(name)
+            if p is None:
+                continue
+            if root_resolved is not None and p.resolve() == root_resolved:
+                continue
         if name not in matched:
             matched.append(name)
     return matched
@@ -2823,14 +2832,15 @@ def _resolve_context_repos(c: _Ctx, item: dict, *, max_repos: int) -> tuple[list
     """
     try:
         available = _get_available_repos(c)
-    except Exception:  # noqa: BLE001 - registry lookup never blocks prep/repro
+    except Exception as exc:  # noqa: BLE001 - registry lookup never blocks prep/repro
+        c.out["warnings"].append(f"available_repos lookup failed: {type(exc).__name__}: {exc}")
         return [], [], []
     if not available or max_repos <= 0:
         return [], [], available
-    matched = _match_item_repos(item, available, c.resolve_repo)
+    root = c.get_project_root()
+    matched = _match_item_repos(item, available, c.resolve_repo, project_root=root)
     if matched:
         return matched, matched[:max_repos], available
-    root = c.get_project_root()
     root_resolved = root.resolve() if root is not None else None
     resolvable: list[str] = []
     for entry in available:
@@ -2868,10 +2878,11 @@ def _prepare_context_workspace(
     target_pairs: list[tuple[str, Path]] = []
     seen_paths: set[Path] = set()
     root = c.get_project_root() if include_project_root else None
-    if root is not None and (root / ".git").exists():
-        rp = root.resolve()
-        seen_paths.add(rp)
+    root_resolved = root.resolve() if root is not None and (root / ".git").exists() else None
+    if root_resolved is not None:
+        seen_paths.add(root_resolved)
         target_pairs.append((root.name or "workspace", root))
+    business_names: set[str] = set()
     for name in dict.fromkeys(context_repos):
         p = c.resolve_repo(name) if c.resolve_repo else None
         if p is None:
@@ -2880,13 +2891,27 @@ def _prepare_context_workspace(
         if rp in seen_paths:
             continue
         seen_paths.add(rp)
+        business_names.add(name)
         target_pairs.append((name, p))
 
-    return _prepare_workspace(
+    prep = _prepare_workspace(
         c, row, sa, [], key, repro=repro, item=item,
         allow_project_root=False, project_connectors=project_connectors,
         resolved_pairs=target_pairs, isolate_clone_errors=True,
     )
+    if context_repos:
+        mounted_business = [
+            e for e in (prep.get("entries") or [])
+            if root_resolved is None or Path(e["repo"]).resolve() != root_resolved
+        ]
+        skipped = prep.get("skipped_repos") or []
+        if not mounted_business and any(
+            code == "fetch_failed" and name in business_names for name, code in skipped
+        ):
+            if prep.get("cwd"):
+                shutil.rmtree(prep["cwd"], ignore_errors=True)
+            raise AutopilotError("git fetch failed for all context repositories", "fetch_failed")
+    return prep
 
 
 def _context_repos_prompt_block(
@@ -2894,12 +2919,19 @@ def _context_repos_prompt_block(
     matched: list[str],
     skipped_repos: list[tuple[str, str]],
     available: list[dict],
+    *,
+    project_root: Path | None = None,
 ) -> str:
     """Summarize auto-mounted business repositories and unmounted registry entries."""
-    mounted_names = {e["name"] for e in entries}
+    root_resolved = project_root.resolve() if project_root is not None else None
+    biz_entries = [
+        e for e in entries
+        if root_resolved is None or Path(e["repo"]).resolve() != root_resolved
+    ]
+    mounted_names = {e["name"] for e in biz_entries}
     reason_label = "matched by name in item" if matched else "auto-mounted from project registry (item repos was empty)"
     lines = [f"Business repositories {reason_label}:"]
-    for e in entries:
+    for e in biz_entries:
         lines.append(f"- {e['name']}: {e['clone']}")
     skipped_names = {n for n, _code in skipped_repos}
     for name, code in skipped_repos:
@@ -2938,8 +2970,11 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     if auto_context:
         root = c.get_project_root()
-        root_name = root.name if root is not None else None
-        ap["context_repos"] = [e["name"] for e in entries if e["name"] != root_name]
+        root_resolved = root.resolve() if root is not None else None
+        ap["context_repos"] = [
+            e["name"] for e in entries
+            if root_resolved is None or Path(e["repo"]).resolve() != root_resolved
+        ]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     guidance = _pop_repro_guidance(c.sr, item["id"])
@@ -2950,7 +2985,10 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     elif _is_multi_container(prep):
         summary += _multi_repo_prompt_block(entries, REPRO_RESULT)
     if auto_context:
-        summary += _context_repos_prompt_block(entries, auto_matched, skipped_repos, available_repos)
+        summary += _context_repos_prompt_block(
+            entries, auto_matched, skipped_repos, available_repos,
+            project_root=c.get_project_root(),
+        )
     summary += _branch_prompt_block(entries)
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
@@ -3019,8 +3057,11 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     path, branch, entries = prep["cwd"], prep["branch"], prep["entries"]
     if auto_context:
         root = c.get_project_root()
-        root_name = root.name if root is not None else None
-        ap["context_repos"] = [e["name"] for e in entries if e["name"] != root_name]
+        root_resolved = root.resolve() if root is not None else None
+        ap["context_repos"] = [
+            e["name"] for e in entries
+            if root_resolved is None or Path(e["repo"]).resolve() != root_resolved
+        ]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     commits: dict[str, str] = {}
     for entry in entries:
@@ -3036,7 +3077,10 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
             f"- {e['name']}: {e['clone']}" for e in entries
         ) + "\n"
     if auto_context:
-        summary += _context_repos_prompt_block(entries, auto_matched, skipped_repos, available_repos)
+        summary += _context_repos_prompt_block(
+            entries, auto_matched, skipped_repos, available_repos,
+            project_root=c.get_project_root(),
+        )
     summary += _branch_prompt_block(entries)
     ctx_data = item.get("context")
     ctx_lines: list[str] = []
