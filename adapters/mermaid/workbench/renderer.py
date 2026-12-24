@@ -407,6 +407,14 @@ def _capacity(snap: dict) -> list[str]:
     slots = ", ".join(f"{k} {v['used']}/{v['limit']}" for k, v in (snap.get("slots") or {}).items())
     out = [f"- Autopilot: {'enabled' if snap.get('enabled') else 'disabled'}; admission: "
            f"{'admit' if adm.get('admit') else 'PAUSE ' + cell('; '.join(adm.get('reasons') or []))}; slots: {cell(slots)}"]
+    am = snap.get("active_maintenance")
+    if isinstance(am, dict):
+        elapsed = am.get("elapsed_s")
+        age = f", {elapsed}s" if isinstance(elapsed, (int, float)) else ""
+        out.append(
+            f"- Maintenance: {cell(am.get('kind') or 'self-apply')} {cell(am.get('run_id') or '-')} "
+            f"{cell(am.get('branch') or '-')} (pid {cell(am.get('pid') or '-')}{age})"
+        )
     lt = snap.get("last_tick")
     out.append(f"- Last tick: {cell(lt['at']) if lt else 'never'}")
     for name, p in ((snap.get("quota") or {}).get("pools") or {}).items():
