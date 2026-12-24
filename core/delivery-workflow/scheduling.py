@@ -164,9 +164,18 @@ def validate_config(cfg: dict) -> list[str]:
                         errors.append(f"pool {name!r}: task_tiers.{tk} must be a string")
                     elif spec.strip():
                         try:
-                            _model_tiers.parse_tier_spec(spec)
+                            tier_name, _ = _model_tiers.parse_tier_spec(spec)
                         except _model_tiers.ModelTierError as exc:
                             errors.append(f"pool {name!r}: task_tiers.{tk} invalid ({exc})")
+                        else:
+                            host_name = p.get("host")
+                            if isinstance(host_name, str) and host_name:
+                                manifest = _model_tiers.load_adapter_manifest(host_name)
+                                if manifest is not None and isinstance(manifest.get("tiers"), dict):
+                                    if tier_name not in manifest["tiers"]:
+                                        errors.append(
+                                            f"pool {name!r}: task_tiers.{tk} tier {tier_name!r} is not mapped for host {host_name!r}"
+                                        )
         if not isinstance(p.get("probe", True), bool):
             errors.append(f"pool {name!r}: probe must be true or false")
         if not isinstance(p.get("probe_model", ""), str):
@@ -248,7 +257,8 @@ def task_type_for(kind: str | None = None, explicit: str | None = None,
 
 def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None,
                    *, state_root: Path | None = None, user_root: Path | None = None,
-                   adapters: Path | None = None) -> str:
+                   adapters: Path | None = None,
+                   include_auto: bool = True, include_user: bool = True) -> str:
     """Configured model for `pool` and `task_type`.
 
     Precedence: explicit `task_models[task_type]` > resolved `task_tiers[task_type]` > `model`.
@@ -268,15 +278,14 @@ def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None,
     if task_type and isinstance(ttm, dict) and isinstance(host, str) and host:
         spec = ttm.get(task_type)
         if isinstance(spec, str) and spec.strip():
-            try:
-                return _model_tiers.resolve(
-                    host, spec,
-                    state_root=state_root,
-                    user_root=user_root,
-                    adapters_root=adapters,
-                )["model"]
-            except _model_tiers.ModelTierError:
-                pass
+            return _model_tiers.resolve(
+                host, spec,
+                state_root=state_root,
+                user_root=user_root,
+                adapters_root=adapters,
+                include_auto=include_auto,
+                include_user=include_user,
+            )["model"]
     model = pcfg.get("model")
     return model if isinstance(model, str) else ""
 

@@ -130,13 +130,17 @@ class TestModelTiers(unittest.TestCase):
         self.assertEqual(r1["source"], "auto")
 
         # User pin overrides auto-refresh and is skipped on subsequent refresh.
-        model_tiers.pin_tier("demo-host", "m", "demo-mid-pinned", reason="stick to v1", user_root=self.user)
+        model_tiers.pin_tier(
+            "demo-host", "m", "demo-mid-pinned",
+            reason="stick to v1", user_root=self.user, adapters_root=self.adapters,
+        )
         r2 = model_tiers.resolve(
             "demo-host", "m:high",
             state_root=self.state, user_root=self.user, adapters_root=self.adapters,
         )
         self.assertEqual(r2["source"], "pinned")
         self.assertTrue(r2["pinned"])
+        self.assertEqual(r2["model"], "demo-mid-pinned")
         self.assertEqual(r2["base_model"], "demo-mid-pinned")
 
         res2 = model_tiers.apply_refresh(
@@ -320,6 +324,14 @@ class TestModelTiers(unittest.TestCase):
         call("model-tiers", "pin", "--host", "antigravity", "--tier", "l", "--model", "gemini-4-neon-pinned")
         pinned = call("model-tiers", "resolve", "--host", "antigravity", "--spec", "l:high")
         self.assertTrue(pinned["data"]["pinned"])
+        self.assertEqual(pinned["data"]["model"], "gemini-4-neon-pinned")
+
+        # Refresh without --available or --preflight fails closed.
+        unverified = subprocess.run(
+            cli + ["model-tiers", "refresh", "--host", "antigravity", "--payload", json.dumps({"m": {"model": "bogus"}})],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(unverified.returncode, 2, unverified.stdout + unverified.stderr)
 
         ref = call(
             "model-tiers", "refresh", "--host", "antigravity",
@@ -341,6 +353,130 @@ class TestModelTiers(unittest.TestCase):
             call("model-tiers", "resolve", "--host", "antigravity", "--spec", "m:medium")["data"]["model"],
             "gemini-4-hydrogen-medium",
         )
+
+    def test_pin_and_refresh_drop_stale_efforts(self) -> None:
+        """[WI-10fa98aa] Overriding model without full efforts drops stale effort mappings."""
+        model_tiers.apply_refresh(
+            self.state,
+            "demo-host",
+            {"s": {"model": "demo-small-v2", "efforts": {"low": "demo-small-v2-low"}}},
+            user_root=self.user,
+            adapters_root=self.adapters,
+        )
+        r_low = model_tiers.resolve(
+            "demo-host", "s:low",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        r_high = model_tiers.resolve(
+            "demo-host", "s:high",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r_low["model"], "demo-small-v2-low")
+        self.assertEqual(r_high["model"], "demo-small-v2")
+
+    def test_explicit_user_root_overrides_env(self) -> None:
+        """[WI-10fa98aa] Explicit user_root takes precedence over LOOME_MODEL_TIERS_USER."""
+        env_file = self.tmp / "env-user" / "model-tiers.json"
+        env_file.parent.mkdir(parents=True, exist_ok=True)
+        env_file.write_text(json.dumps({
+            "schema": 1,
+            "hosts": {"demo-host": {"pinned": {"l": {"model": "from-env"}}}},
+        }))
+        prev = os.environ.get("LOOME_MODEL_TIERS_USER")
+        os.environ["LOOME_MODEL_TIERS_USER"] = str(env_file)
+        try:
+            model_tiers.pin_tier(
+                "demo-host", "l", "from-explicit-root",
+                user_root=self.user, adapters_root=self.adapters,
+            )
+            r = model_tiers.resolve(
+                "demo-host", "l:high",
+                state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+            )
+            self.assertEqual(r["model"], "from-explicit-root")
+            self.assertTrue((self.user / "model-tiers.json").is_file())
+        finally:
+            if prev is None:
+                os.environ.pop("LOOME_MODEL_TIERS_USER", None)
+            else:
+                os.environ["LOOME_MODEL_TIERS_USER"] = prev
+
+    def test_apply_refresh_validates_efforts_and_registry_skips_malformed(self) -> None:
+        """[WI-10fa98aa] Invalid effort keys fail before write; malformed persisted entries are skipped."""
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.apply_refresh(
+                self.state, "demo-host",
+                {"s": {"model": "demo-small-v2", "default_effort": "ultra"}},
+                user_root=self.user, adapters_root=self.adapters,
+            )
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.apply_refresh(
+                self.state, "demo-host",
+                {"s": {"model": "demo-small-v2", "efforts": {"turbo": "x"}}},
+                user_root=self.user, adapters_root=self.adapters,
+            )
+        self.assertFalse((self.state / "model-tiers" / "auto.json").exists())
+
+        # Malformed entries in auto.json and user/model-tiers.json are ignored cleanly.
+        (self.state / "model-tiers").mkdir(parents=True, exist_ok=True)
+        (self.state / "model-tiers" / "auto.json").write_text(json.dumps({
+            "schema": 1,
+            "hosts": {"demo-host": {"tiers": {"s": 123, "m": {"model": "ok-m", "default_effort": "ultra"}}}},
+        }))
+        (self.user / "model-tiers.json").write_text(json.dumps({
+            "schema": 1,
+            "hosts": {"demo-host": {"pinned": {"l": ["not-an-object"]}}},
+        }))
+        r_s = model_tiers.resolve(
+            "demo-host", "s:low",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r_s["model"], "demo-small-low")
+
+    def test_scheduling_unmapped_tier_and_apply_review_isolation(self) -> None:
+        """[WI-10fa98aa] Unmapped tiers raise ModelTierError; strict manifest mode ignores env/auto/user."""
+        bad_cfg = {
+            "pools": {"p1": {"host": "demo-host", "model": "fallback", "task_tiers": {"review": "xl:high"}}},
+            "task_types": {"review": ["p1"]},
+        }
+        with self.assertRaises(model_tiers.ModelTierError):
+            sched_mod.model_for_pool(
+                bad_cfg, "p1", "review",
+                state_root=self.state, user_root=self.user, adapters=self.adapters,
+            )
+
+        # Even with auto-refresh, user pin, and env overrides, include_auto=False/include_user=False isolates.
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"l": {"model": "auto-hijack"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        model_tiers.pin_tier(
+            "demo-host", "l", "user-hijack",
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        cfg = {
+            "pools": {"p1": {"host": "demo-host", "task_tiers": {"review": "l:high"}}},
+            "task_types": {"review": ["p1"]},
+        }
+        isolated = sched_mod.model_for_pool(
+            cfg, "p1", "review",
+            state_root=self.state, user_root=self.user, adapters=self.adapters,
+            include_auto=False, include_user=False,
+        )
+        self.assertEqual(isolated, "demo-large")
+
+    def test_hygiene_symlink_limit_and_unknown_host(self) -> None:
+        """[WI-10fa98aa] Reject symlinked parent dirs, limit <= 0, and unknown hosts in pin_tier."""
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.list_history(self.state, limit=0)
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.pin_tier("claude", "l", "opus", user_root=self.user, adapters_root=self.adapters)
+        real_dir = self.tmp / "real-user"
+        real_dir.mkdir()
+        link_dir = self.tmp / "link-user"
+        link_dir.symlink_to(real_dir)
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.pin_tier("demo-host", "l", "x", user_root=link_dir, adapters_root=self.adapters)
 
 
 if __name__ == "__main__":

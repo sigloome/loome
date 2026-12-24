@@ -1210,6 +1210,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--host", required=True, help="host adapter name")
     s.add_argument("--payload", required=True, help="JSON object of tier updates, '-' for stdin, or @file")
     s.add_argument("--available", action="append", default=None, help="available model ID from local CLI probe (repeatable)")
+    s.add_argument("--preflight", action="store_true", help="run runner smoke preflight on each candidate model")
     s.add_argument("--source", action="append", default=[], help="evidence source (repeatable)")
     s.add_argument("--reason", default="", help="summary of why this refresh ran")
     s = mtsub.add_parser("rollback", help="roll back the auto-refresh layer for a host")
@@ -3770,10 +3771,35 @@ def run_model_tiers(a):
     if sr is None:
         raise model_tiers_mod.ModelTierError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     if a.mtcmd == "refresh":
+        if not a.available and not a.preflight:
+            raise model_tiers_mod.ModelTierError(
+                "refresh requires verification: pass --available <model_id> (from local CLI probe) and/or --preflight",
+                "usage",
+            )
+        preflight_fn = None
+        if a.preflight:
+            from core.runner.port import RunnerRequest  # noqa: PLC0415
+            from core.runner.registry import discover_runners  # noqa: PLC0415
+            runners = discover_runners(model_tiers_mod._default_adapters_root())
+            runner = runners.get(a.host)
+            if runner is None or not hasattr(runner, "preflight"):
+                raise model_tiers_mod.ModelTierError(
+                    f"host {a.host!r} has no runner preflight implementation",
+                    "preflight_failed",
+                )
+
+            def preflight_fn(_host: str, _tier: str, model_id: str) -> dict:
+                res = runner.preflight(RunnerRequest(
+                    prompt="ping", cwd=str(Path.cwd()), model=model_id,
+                    write_access=False, restricted=True,
+                ))
+                return {"ok": bool(getattr(res, "ok", False)), "cause": getattr(res, "cause", "")}
+
         updates = read_payload(a.payload)
         return model_tiers_mod.apply_refresh(
             sr, a.host, updates,
             available_models=a.available,
+            preflight_fn=preflight_fn,
             sources=a.source,
             reason=a.reason,
         )

@@ -371,9 +371,9 @@ class RegistrationTests(LoomeTestCase):
         self.assertEqual(setting(), ["Parallelism setting: `max` (from loome's default)."])
         project_cfg.parent.unlink()
         project_cfg.parent.mkdir()
-        # A ~215-estimated-token English project rules.md still fits in full alongside parallelism.
+        # A ~300-estimated-token English project rules.md still fits in full alongside parallelism.
         (self.repo / ".loome/config/rules.md").write_text(
-            "- Team rule: keep index files current and link designs before merging.\n" * 9)
+            "- Team rule: keep index files current and link designs before merging.\n" * 13)
         write(user_cfg, "conservative")
         r = self.run_hook(cmd, {"hook_event_name": "SessionStart", "cwd": str(self.repo)}, self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -382,6 +382,49 @@ class RegistrationTests(LoomeTestCase):
         self.assertIn("Project rules (from", full)
         self.assertIn("Team rule: keep index files current", full)
         self.assertNotIn("too long to include here", full)
+
+    def test_session_rules_model_tiers_reads_state_root_and_user_pins(self):
+        self.ok(self.install_user())
+        cmd = self.commands(self.claude_hooks()["SessionStart"])[0]
+        custom_state = self.tmp / "custom-state"
+        (custom_state / "model-tiers").mkdir(parents=True, exist_ok=True)
+        (custom_state / "model-tiers" / "auto.json").write_text(json.dumps({
+            "schema": 1,
+            "hosts": {
+                "claude-code": {
+                    "updated_at": "2026-12-24T00:00:00Z",
+                    "tiers": {
+                        "m": {"model": "claude-sonnet-refreshed"},
+                    },
+                },
+            },
+        }))
+        loome_cfg = self.home / ".loome" / "config" / "loome.json"
+        loome_cfg.parent.mkdir(parents=True, exist_ok=True)
+        loome_cfg.write_text(json.dumps({"state_root": str(custom_state)}))
+        user_pins = self.tmp / "user-pins.json"
+        user_pins.write_text(json.dumps({
+            "schema": 1,
+            "hosts": {
+                "claude-code": {
+                    "pinned": {
+                        "l": {"model": "claude-opus-pinned"},
+                    },
+                },
+            },
+        }))
+        env = dict(self.env, LOOME_MODEL_TIERS_USER=str(user_pins))
+        env.pop("LOOME_STATE_ROOT", None)
+        r = subprocess.run(
+            ["sh", "-c", cmd],
+            input=json.dumps({"hook_event_name": "SessionStart", "cwd": str(self.repo)}),
+            text=True, capture_output=True, cwd=self.repo, env=env,
+        )
+        self.assertEqual(r.returncode, 0, r.stderr)
+        ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("m->claude-sonnet-refreshed", ctx)
+        self.assertIn("l->claude-opus-pinned", ctx)
+        self.assertIn("[pinned]", ctx)
 
     def test_session_rules_with_user_and_repo_installs(self):
         self.ok(self.install_user())

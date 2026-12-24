@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 TIERS: tuple[str, ...] = ("s", "m", "l", "xl")
-DEFAULT_TIER_ORDER: tuple[str, ...] = ("s", "m", "l")
 EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh")
 DEFAULT_EFFORT_BY_TIER: dict[str, str] = {
     "s": "low",
@@ -61,11 +60,12 @@ def _default_adapters_root() -> Path:
 
 
 def _default_user_path(user_root: Path | None = None) -> Path:
+    if user_root is not None:
+        return Path(user_root) / "model-tiers.json"
     env = os.environ.get("LOOME_MODEL_TIERS_USER")
     if env:
         return Path(env)
-    base = user_root if user_root is not None else (Path.home() / ".loome" / "user")
-    return base / "model-tiers.json"
+    return Path.home() / ".loome" / "user" / "model-tiers.json"
 
 
 def _default_state_dir(state_root: Path | None = None) -> Path | None:
@@ -96,7 +96,12 @@ def _read_json_safe(path: Path, *, limit: int = CONFIG_LIMIT) -> dict[str, Any] 
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
+    for ancestor in (path, path.parent, path.parent.parent):
+        if ancestor.is_symlink():
+            raise ModelTierError(f"refusing to write through symlinked path: {ancestor}", "usage")
     path.parent.mkdir(parents=True, exist_ok=True)
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ModelTierError(f"refusing to write through symlinked path: {path}", "usage")
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     try:
@@ -236,8 +241,43 @@ def _normalize_tier_entry(entry: Any) -> dict[str, Any]:
     raise ModelTierError(f"tier entry must be an object or string, got {type(entry).__name__}", "usage")
 
 
+def _validate_tier_entry(entry: dict[str, Any], *, context: str = "tier entry") -> dict[str, Any]:
+    """Validate `default_effort` and `efforts` keys against `EFFORTS`."""
+    out = copy.deepcopy(entry)
+    if "default_effort" in out and out["default_effort"] is not None:
+        de = out["default_effort"]
+        if not isinstance(de, str) or de.strip().lower() not in EFFORTS:
+            raise ModelTierError(
+                f"invalid default_effort {de!r} in {context}; expected one of: {', '.join(EFFORTS)}",
+                "usage",
+            )
+        out["default_effort"] = de.strip().lower()
+    if "efforts" in out and out["efforts"] is not None:
+        raw_eff = out["efforts"]
+        if not isinstance(raw_eff, dict):
+            raise ModelTierError(f"invalid efforts map in {context}; expected object", "usage")
+        clean_eff: dict[str, str] = {}
+        for k, v in raw_eff.items():
+            if not isinstance(k, str) or k.strip().lower() not in EFFORTS:
+                raise ModelTierError(
+                    f"invalid effort key {k!r} in {context}; expected one of: {', '.join(EFFORTS)}",
+                    "usage",
+                )
+            if not isinstance(v, str) or not v.strip():
+                raise ModelTierError(f"invalid model for effort {k!r} in {context}", "usage")
+            clean_eff[k.strip().lower()] = v.strip()
+        out["efforts"] = clean_eff
+    return out
+
+
 def _merge_tier_entry(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
     out = copy.deepcopy(base)
+    over_model = over.get("model")
+    base_model = base.get("model")
+    if isinstance(over_model, str) and over_model and over_model != base_model:
+        # Override sets a new model: drop stale effort->model mappings from the lower layer;
+        # if the override supplies its own efforts, they are set below.
+        out.pop("efforts", None)
     for k, v in over.items():
         if k == "efforts" and isinstance(v, dict):
             merged_eff = dict(out.get("efforts") or {}) if isinstance(out.get("efforts"), dict) else {}
@@ -254,6 +294,8 @@ def get_effective_registry(
     state_root: Path | None = None,
     user_root: Path | None = None,
     adapters_root: Path | None = None,
+    include_auto: bool = True,
+    include_user: bool = True,
 ) -> dict[str, Any] | None:
     """Merge adapter default < auto-refresh < user pinned overrides for `host`."""
     manifest = load_adapter_manifest(host, adapters_root=adapters_root)
@@ -282,37 +324,45 @@ def get_effective_registry(
         entry["pinned"] = False
         tiers[tk] = entry
 
-    auto_data = load_auto_layer(state_root=state_root)
-    auto_host = (auto_data.get("hosts") or {}).get(host) if isinstance(auto_data.get("hosts"), dict) else None
     auto_updated_at = None
-    if isinstance(auto_host, dict):
-        auto_updated_at = auto_host.get("updated_at")
-        auto_tiers = auto_host.get("tiers")
-        if isinstance(auto_tiers, dict):
-            for tk, tv in auto_tiers.items():
-                if tk not in TIERS:
-                    continue
-                over = _normalize_tier_entry(tv)
-                merged = _merge_tier_entry(tiers.get(tk, {}), over)
-                merged["source"] = "auto"
-                merged["pinned"] = False
-                tiers[tk] = merged
+    if include_auto:
+        auto_data = load_auto_layer(state_root=state_root)
+        auto_host = (auto_data.get("hosts") or {}).get(host) if isinstance(auto_data.get("hosts"), dict) else None
+        if isinstance(auto_host, dict):
+            auto_updated_at = auto_host.get("updated_at")
+            auto_tiers = auto_host.get("tiers")
+            if isinstance(auto_tiers, dict):
+                for tk, tv in auto_tiers.items():
+                    if tk not in TIERS:
+                        continue
+                    try:
+                        over = _validate_tier_entry(_normalize_tier_entry(tv), context=f"auto[{host}:{tk}]")
+                    except ModelTierError:
+                        continue
+                    merged = _merge_tier_entry(tiers.get(tk, {}), over)
+                    merged["source"] = "auto"
+                    merged["pinned"] = False
+                    tiers[tk] = merged
 
-    user_data = load_user_layer(user_root=user_root)
-    user_host = (user_data.get("hosts") or {}).get(host) if isinstance(user_data.get("hosts"), dict) else None
     pinned_tiers: list[str] = []
-    if isinstance(user_host, dict):
-        pinned = user_host.get("pinned")
-        if isinstance(pinned, dict):
-            for tk, tv in pinned.items():
-                if tk not in TIERS:
-                    continue
-                over = _normalize_tier_entry(tv)
-                merged = _merge_tier_entry(tiers.get(tk, {}), over)
-                merged["source"] = "pinned"
-                merged["pinned"] = True
-                tiers[tk] = merged
-                pinned_tiers.append(tk)
+    if include_user:
+        user_data = load_user_layer(user_root=user_root)
+        user_host = (user_data.get("hosts") or {}).get(host) if isinstance(user_data.get("hosts"), dict) else None
+        if isinstance(user_host, dict):
+            pinned = user_host.get("pinned")
+            if isinstance(pinned, dict):
+                for tk, tv in pinned.items():
+                    if tk not in TIERS:
+                        continue
+                    try:
+                        over = _validate_tier_entry(_normalize_tier_entry(tv), context=f"pinned[{host}:{tk}]")
+                    except ModelTierError:
+                        continue
+                    merged = _merge_tier_entry(tiers.get(tk, {}), over)
+                    merged["source"] = "pinned"
+                    merged["pinned"] = True
+                    tiers[tk] = merged
+                    pinned_tiers.append(tk)
 
     task_tiers = manifest.get("task_tiers") if isinstance(manifest.get("task_tiers"), dict) else {}
     return {
@@ -335,6 +385,8 @@ def resolve(
     state_root: Path | None = None,
     user_root: Path | None = None,
     adapters_root: Path | None = None,
+    include_auto: bool = True,
+    include_user: bool = True,
 ) -> dict[str, Any]:
     """Resolve `<tier>[:<effort>]` for `host` to a concrete model entry."""
     tier, explicit_effort = parse_tier_spec(spec)
@@ -343,6 +395,8 @@ def resolve(
         state_root=state_root,
         user_root=user_root,
         adapters_root=adapters_root,
+        include_auto=include_auto,
+        include_user=include_user,
     )
     if reg is None or not reg.get("tiers"):
         raise ModelTierError(f"no structured model-tiers registry for host {host!r}", "not_found")
@@ -439,8 +493,7 @@ def format_hint(
         hint = reg.get("hint")
         return hint.strip() if isinstance(hint, str) and hint.strip() else None
 
-    prefix = reg.get("vendor_policy") or f"Host {host} model tiers"
-    return f"{prefix}: {', '.join(parts)}; syntax <tier>:<effort> (low/medium/high/xhigh)."
+    return f"{', '.join(parts)} (<tier>:<effort>)"
 
 
 def pin_tier(
@@ -452,10 +505,13 @@ def pin_tier(
     efforts: dict[str, str] | None = None,
     reason: str = "",
     user_root: Path | None = None,
+    adapters_root: Path | None = None,
 ) -> dict[str, Any]:
     """Pin a host tier in the user layer so auto-refresh never overwrites it."""
     if not _safe_host(host):
         raise ModelTierError(f"invalid host {host!r}", "usage")
+    if load_adapter_manifest(host, adapters_root=adapters_root) is None:
+        raise ModelTierError(f"unknown host {host!r} (missing adapters/{host}/model-tiers.json)", "not_found")
     t, spec_eff = parse_tier_spec(tier)
     if not isinstance(model, str) or not model.strip():
         raise ModelTierError("model must be a non-empty string", "usage")
@@ -554,7 +610,18 @@ def apply_refresh(
         if tier in pinned_set:
             skipped_pinned.append(tier)
             continue
-        candidates[tier] = _normalize_tier_entry(raw_entry)
+        if isinstance(raw_entry, dict) and "efforts" in raw_entry and not isinstance(raw_entry["efforts"], dict):
+            raise ModelTierError(f"invalid efforts map for {host}:{tier}; expected object", "usage")
+        if isinstance(raw_entry, dict) and isinstance(raw_entry.get("efforts"), dict):
+            for ek, ev in raw_entry["efforts"].items():
+                if not isinstance(ek, str) or ek.strip().lower() not in EFFORTS:
+                    raise ModelTierError(
+                        f"invalid effort key {ek!r} for {host}:{tier}; expected one of: {', '.join(EFFORTS)}",
+                        "usage",
+                    )
+                if not isinstance(ev, str) or not ev.strip():
+                    raise ModelTierError(f"invalid model for effort {ek!r} in {host}:{tier}", "usage")
+        candidates[tier] = _validate_tier_entry(_normalize_tier_entry(raw_entry), context=f"{host}:{tier}")
 
     if not candidates:
         return {
@@ -705,14 +772,15 @@ def list_history(
     host: str | None = None,
     limit: int = 20,
 ) -> list[dict[str, Any]]:
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ModelTierError(f"limit must be >= 1, got {limit!r}", "usage")
     sdir = _default_state_dir(state_root)
     if sdir is None:
         return []
     rows = _read_jsonl(sdir / "history.jsonl")
     if host:
         rows = [r for r in rows if r.get("host") == host]
-    if limit > 0:
-        rows = rows[-limit:]
+    rows = rows[-limit:]
     return list(reversed(rows))
 
 

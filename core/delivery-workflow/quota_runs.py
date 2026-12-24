@@ -790,7 +790,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
                                      errors=(snap or {}).get("errors"))
         if sel["pool"] is None and not sel.get("rejected"):
             raise QuotaRunsError(sel["reason"], "invalid")
-    model = scheduling.model_for_pool(cfg, sel["pool"], tt)
+    model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=root)
     plan = {"task_type": tt, "pool": sel["pool"], "host": sel["host"], "model": model,
             "reason": sel["reason"], "rejected": sel.get("rejected", []),
             "would_wait": sel["pool"] is None, "earliest_reset": sel.get("earliest_reset")}
@@ -963,7 +963,8 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         if out:  # never let an old file pass for this run's output
             Path(out).expanduser().unlink(missing_ok=True)
         result = _launch_first(store, state_root, cfg, run_id, common["start_args"], runners, sel, plan,
-                               pfile.read_text(encoding="utf-8"), snap, now, rng, nonce, out, direct_commit=direct_commit)
+                               pfile.read_text(encoding="utf-8"), snap, now, rng, nonce, out,
+                               direct_commit=direct_commit, adapters=root)
     except ExecFailure as exc:
         result = {"started": False, **plan, "error": exc.code, "run": _manual(store, run_id, exc.code, nonce, exc.detail)}
     except Exception as exc:  # noqa: BLE001 - never leave a claimed row `running`
@@ -976,7 +977,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
 
 
 def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prompt, snap, now, rng, nonce,
-                  out=None, *, direct_commit=None) -> dict:
+                  out=None, *, direct_commit=None, adapters=None) -> dict:
     """Run the original prompt once a pool is selected, including after a no-pool wait."""
     tt, impl_host = args["task_type"], args.get("impl_host")
     runner = runners.get(sel["host"])
@@ -1035,7 +1036,7 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
         failures.append({"pool": sel["pool"], "error": code})
         sel = choice
         runner = runners.get(sel["host"])
-        model = scheduling.model_for_pool(cfg, sel["pool"], tt)
+        model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=adapters)
         args = {**args, "pool": sel["pool"], "host": sel["host"],
                 "model": model, "startup_failures": failures}
         _fresh_session(runner, args)
@@ -1423,7 +1424,8 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
                    resume_after=_wait_without_pool(sel, cfg, now, rng))
             return {"started": False, "run": _summary(store.get_run(run_id))}
         host = sel["host"]
-        model = scheduling.model_for_pool(cfg, sel["pool"], row.get("task_type"))
+        model = scheduling.model_for_pool(cfg, sel["pool"], row.get("task_type"),
+                                          state_root=state_root, adapters=root)
         args.update(pool=sel["pool"], host=host, model=model)
         if _quota_gate(args):
             return {"started": False, "run": _manual(store, run_id, "quota_gate", nonce)}
@@ -1432,7 +1434,7 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
                                  session_id=args["session_id"], start_args=args):
             return {"started": False, "error": "superseded", "run": _summary(store.get_run(run_id))}
         return _launch_first(store, state_root, cfg, run_id, args, runners, sel, {"resume_session_id": None},
-                             prompt_text, snap, now, rng, nonce)
+                             prompt_text, snap, now, rng, nonce, adapters=root)
     runner = runners.get(host)
     if runner is None:
         return {"started": False, "error": "no_runner", "run": _manual(store, run_id, "no_runner", nonce)}
@@ -1440,7 +1442,9 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
     session = None
     if switch:
         args["quota_tried"] = [*(args.get("quota_tried") or []), row["pool"]]
-        args.update(pool=switch, host=host, model=scheduling.model_for_pool(cfg, switch, row.get("task_type")))
+        args.update(pool=switch, host=host,
+                    model=scheduling.model_for_pool(cfg, switch, row.get("task_type"),
+                                                    state_root=state_root, adapters=root))
         _fresh_session(runner, args)
         progress = args.pop("quota_progress", "")
         progress = run_outcome.last_result(progress)["text"] if isinstance(progress, str) else ""

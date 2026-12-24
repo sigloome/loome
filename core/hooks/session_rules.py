@@ -261,32 +261,23 @@ def host_model_tiers_hint(host: str | None, core: Path = CORE) -> str | None:
     """One-line host-specific model-tier mapping from adapters/<host>/model-tiers.json + layers, if present."""
     if not host or not _HOST_RE.match(host):
         return None
-    path = core.parent / "adapters" / host / "model-tiers.json"
+    root = str(core.parent)
+    added = False
     try:
-        if any(p.is_symlink() for p in (core.parent / "adapters", path.parent, path)) or not path.is_file():
-            return None
-        with path.open("rb") as fh:
-            raw = fh.read(CONFIG_LIMIT + 1)
-        if len(raw) > CONFIG_LIMIT:
-            return None
-        data = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(data, dict):
-        return None
-    if isinstance(data.get("tiers"), dict):
-        try:
-            root = str(core.parent)
-            if root not in sys.path:
-                sys.path.insert(0, root)
-            from core.runner import model_tiers as _mt
-            hint = _mt.format_hint(host, adapters_root=core.parent / "adapters")
-            if hint:
-                return hint
-        except Exception:  # noqa: BLE001 - fall back to static hint line in JSON
-            pass
-    hint = data.get("hint")
-    return hint.strip() if isinstance(hint, str) and hint.strip() else None
+        if root not in sys.path:
+            sys.path.insert(0, root)
+            added = True
+        from core.runner import model_tiers as _mt  # noqa: PLC0415
+        state_root = _resolve_state_root(core.parent)
+        hint = _mt.format_hint(host, state_root=state_root, adapters_root=core.parent / "adapters")
+        if hint:
+            return hint
+    except Exception:  # noqa: BLE001 - fall back to static hint line in JSON
+        return _adapter_hint("model-tiers.json", "hint", host, core)
+    finally:
+        if added and sys.path and sys.path[0] == root:
+            sys.path.pop(0)
+    return None
 
 
 def parallelism_text(cwd: str | None, host: str | None = None, core: Path = CORE) -> str:
@@ -610,10 +601,10 @@ def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, obj
 
 
 def combined(rules: str | None, project: str | None, personal: str | None,
-             project_ptr, personal_ptr, notice: str | None = None) -> str | None:
+             project_ptr, personal_ptr, notice: str | tuple[str | None, ...] | list[str | None] | None = None) -> str | None:
     """loome's rules whole, then project and personal rules in full if they fit
     (fits()), else as pointers (project rules keep priority over personal ones),
-    then any pending decision-review notice if it fits."""
+    then any trailing notices that fit."""
     text = rules or ""
     for part, pointer in ((project, project_ptr), (personal, personal_ptr)):
         if not part:
@@ -623,8 +614,10 @@ def combined(rules: str | None, project: str | None, personal: str | None,
             if not part or not fits(f"{text}\n{part}"):
                 continue  # not even the pointer fits: loome's rules keep the room
         text = f"{text}\n{part}" if text else part
-    if notice and fits(f"{text}\n{notice}"):
-        text = f"{text}\n{notice}" if text else notice
+    items = notice if isinstance(notice, (tuple, list)) else (notice,)
+    for n in items:
+        if n and fits(f"{text}\n{n}"):
+            text = f"{text}\n{n}" if text else n
     return text or None
 
 
@@ -655,9 +648,14 @@ def main(argv: list[str] | None = None) -> int:
             or (payload.get("host") if isinstance(payload.get("host"), str) else None))
     rules = rules_text()
     if rules:
-        rules = f"{rules}\n{parallelism_text(cwd, host=host)}{model_tiers_text(host=host)}"
+        rules = f"{rules}\n{parallelism_text(cwd, host=host)}"
     fb_text, commit_ps4 = feedback_notice(cwd)
-    notices = "".join(n for n in (pending_decision_notice(), deferred_sync_notice(), fb_text) if n) or None
+    notices = (
+        (model_tiers_text(host=host) or None) if rules else None,
+        pending_decision_notice(),
+        deferred_sync_notice(),
+        fb_text,
+    )
     text = combined(rules, project_rules(cwd), personal_rules(cwd, host=host),
                     lambda: project_pointer(cwd), lambda: personal_pointer(cwd, host=host),
                     notice=notices)
