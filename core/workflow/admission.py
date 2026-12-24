@@ -426,44 +426,10 @@ def _evaluate(
                         notes.append(f"swap samples not saved: {exc}")
 
     # Real CPU% with hysteresis and stepped concurrency (optional keys when omitted by older readers).
-    has_cpu_keys = any(k in readings for k in ("cpu_pct", "p_core_pct", "cpu_ticks"))
-    state_p = _state_path(state_root)
-    state, state_symlinked = _load_state(state_p, notes) if has_cpu_keys else ({}, False)
-    state_dirty = False
-
-    cpu_pct_val: float | None = None
-    warming_up_ticks = False
-    if "cpu_ticks" in readings and readings.get("cpu_ticks") is not None:
-        curr_ticks = readings.get("cpu_ticks")
-        if not _valid_ticks(curr_ticks):
-            raise TypeError(f"cpu_ticks must be 4 non-negative ints, got {curr_ticks!r}")
-        curr_list = [int(v) for v in curr_ticks]
-        prev_ticks = state.get("cpu_last_ticks")
-        prev_t = state.get("cpu_last_t")
-        if prev_ticks is not None and (prev_t is None or t_now >= prev_t):
-            delta_pct = _cpu_pct_from_ticks(prev_ticks, curr_list)
-            if delta_pct is not None:
-                cpu_pct_val = delta_pct
-                target_readings["cpu_pct"] = delta_pct
-        elif prev_ticks is None:
-            warming_up_ticks = True
-        state["cpu_last_ticks"] = curr_list
-        state["cpu_last_t"] = t_now
-        state_dirty = True
-
-    if cpu_pct_val is None and readings.get("cpu_pct") is not None:
-        cpu_pct_val = _pct(readings.get("cpu_pct"), "cpu_pct")
-
-    p_core_pct_val: float | None = None
-    if readings.get("p_core_pct") is not None:
-        p_core_pct_val = _pct(readings.get("p_core_pct"), "p_core_pct")
-
-    signal_pct: float | None = p_core_pct_val if p_core_pct_val is not None else cpu_pct_val
-    signal_label = "P-core CPU" if p_core_pct_val is not None else "CPU"
-    cpu_signal_valid = signal_pct is not None
-
     cpu_pause = cfg.get("cpu_pause_pct")
-    if cpu_pause is not None and has_cpu_keys and signal_pct is not None:
+    cpu_signal_valid = False
+    if cpu_pause is not None:
+        # Validate all CPU config thresholds unconditionally when CPU gating is active.
         pause_pct = _pct(cpu_pause, "cpu_pause_pct")
         resume_cfg = cfg.get("cpu_resume_pct")
         resume_pct = pause_pct if resume_cfg is None else _pct(resume_cfg, "cpu_resume_pct")
@@ -475,56 +441,93 @@ def _evaluate(
         step_down_cfg = cfg.get("cpu_step_down_pct")
         step_down_pct = _pct(step_down_cfg, "cpu_step_down_pct") if step_down_cfg is not None else None
 
-        was_paused = bool(state.get("cpu_paused", False))
-        consec = int(state.get("cpu_consecutive", 0))
-        if was_paused:
-            if signal_pct <= resume_pct:
-                new_paused, new_consec = False, 0
-            else:
-                new_paused, new_consec = True, max(consec, consec_req_cfg)
-                reasons.append(
-                    f"{signal_label} {signal_pct:.1f}% is above resume threshold {resume_pct:.1f}% "
-                    f"(CPU hysteresis pause)"
-                )
-        else:
-            if signal_pct >= pause_pct:
-                new_consec = consec + 1
-                if new_consec >= consec_req_cfg:
-                    new_paused = True
-                    reasons.append(
-                        f"{signal_label} {signal_pct:.1f}% is at or above {pause_pct:.1f}% "
-                        f"({new_consec}/{consec_req_cfg} consecutive samples)"
-                    )
-                else:
-                    new_paused = False
-                    notes.append(
-                        f"{signal_label} {signal_pct:.1f}% at or above {pause_pct:.1f}% "
-                        f"({new_consec}/{consec_req_cfg} consecutive)"
-                    )
-            else:
-                new_paused, new_consec = False, 0
+        has_cpu_keys = any(k in readings for k in ("cpu_pct", "p_core_pct", "cpu_ticks"))
+        state_p = _state_path(state_root)
+        state, state_symlinked = _load_state(state_p, notes) if has_cpu_keys else ({}, False)
+        state_dirty = False
 
-        if new_paused != was_paused or new_consec != consec:
-            state["cpu_paused"] = new_paused
-            state["cpu_consecutive"] = new_consec
+        cpu_pct_val: float | None = None
+        warming_up_ticks = False
+        if "cpu_ticks" in readings and readings.get("cpu_ticks") is not None:
+            curr_ticks = readings.get("cpu_ticks")
+            if not _valid_ticks(curr_ticks):
+                raise TypeError(f"cpu_ticks must be 4 non-negative ints, got {curr_ticks!r}")
+            curr_list = [int(v) for v in curr_ticks]
+            prev_ticks = state.get("cpu_last_ticks")
+            prev_t = state.get("cpu_last_t")
+            if prev_ticks is not None and (prev_t is None or t_now >= prev_t):
+                delta_pct = _cpu_pct_from_ticks(prev_ticks, curr_list)
+                if delta_pct is not None:
+                    cpu_pct_val = delta_pct
+                    target_readings["cpu_pct"] = delta_pct
+            elif prev_ticks is None:
+                warming_up_ticks = True
+            state["cpu_last_ticks"] = curr_list
+            state["cpu_last_t"] = t_now
             state_dirty = True
 
-        if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
-            max_background_slots = 1
-    elif cpu_pause is not None and has_cpu_keys and signal_pct is None:
-        if state.get("cpu_paused"):
-            reasons.append("CPU utilization unreadable while CPU hysteresis pause is active")
-        elif (
-            not warming_up_ticks
-            and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
-        ):
-            reasons.append("CPU utilization unreadable")
+        if cpu_pct_val is None and readings.get("cpu_pct") is not None:
+            cpu_pct_val = _pct(readings.get("cpu_pct"), "cpu_pct")
 
-    if record and has_cpu_keys and state_dirty and not state_symlinked:
-        try:
-            _write_state(state_p, state)
-        except OSError as exc:
-            notes.append(f"admission state not saved: {exc}")
+        p_core_pct_val: float | None = None
+        if readings.get("p_core_pct") is not None:
+            p_core_pct_val = _pct(readings.get("p_core_pct"), "p_core_pct")
+
+        signal_pct: float | None = p_core_pct_val if p_core_pct_val is not None else cpu_pct_val
+        signal_label = "P-core CPU" if p_core_pct_val is not None else "CPU"
+        cpu_signal_valid = signal_pct is not None
+
+        if has_cpu_keys and signal_pct is not None:
+            was_paused = bool(state.get("cpu_paused", False))
+            consec = int(state.get("cpu_consecutive", 0))
+            if was_paused:
+                if signal_pct <= resume_pct:
+                    new_paused, new_consec = False, 0
+                else:
+                    new_paused, new_consec = True, max(consec, consec_req_cfg)
+                    reasons.append(
+                        f"{signal_label} {signal_pct:.1f}% is above resume threshold {resume_pct:.1f}% "
+                        f"(CPU hysteresis pause)"
+                    )
+            else:
+                if signal_pct >= pause_pct:
+                    new_consec = consec + 1
+                    if new_consec >= consec_req_cfg:
+                        new_paused = True
+                        reasons.append(
+                            f"{signal_label} {signal_pct:.1f}% is at or above {pause_pct:.1f}% "
+                            f"({new_consec}/{consec_req_cfg} consecutive samples)"
+                        )
+                    else:
+                        new_paused = False
+                        notes.append(
+                            f"{signal_label} {signal_pct:.1f}% at or above {pause_pct:.1f}% "
+                            f"({new_consec}/{consec_req_cfg} consecutive)"
+                        )
+                else:
+                    new_paused, new_consec = False, 0
+
+            if new_paused != was_paused or new_consec != consec:
+                state["cpu_paused"] = new_paused
+                state["cpu_consecutive"] = new_consec
+                state_dirty = True
+
+            if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
+                max_background_slots = 1
+        elif has_cpu_keys and signal_pct is None:
+            if state.get("cpu_paused"):
+                reasons.append("CPU utilization unreadable while CPU hysteresis pause is active")
+            elif (
+                not warming_up_ticks
+                and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
+            ):
+                reasons.append("CPU utilization unreadable")
+
+        if record and has_cpu_keys and state_dirty and not state_symlinked:
+            try:
+                _write_state(state_p, state)
+            except OSError as exc:
+                notes.append(f"admission state not saved: {exc}")
 
     # 1-minute load average per CPU core.
     # Demoted to `load_extreme_per_core` only when CPU% gating is active and valid; otherwise
@@ -693,9 +696,10 @@ def early_pressure(
                 if growth >= 0.5 * _num(growth_gib, "swap_growth_gib") * GIB:
                     signs.append(f"swap grew {_fmt_gib(growth)}, at 50% of its limit")
         if cfg.get("cpu_pause_pct") is not None:
-            st, _symlinked = _load_state(_state_path(Path(state_root)), [])
-            if st.get("cpu_paused"):
-                signs.append("CPU hysteresis pause is active")
+            if cfg.get("enabled", True) is not False:
+                st, _symlinked = _load_state(_state_path(Path(state_root)), [])
+                if st.get("cpu_paused"):
+                    signs.append("CPU hysteresis pause is active")
             p_raw = readings.get("p_core_pct")
             c_raw = readings.get("cpu_pct")
             sig_label, sig_raw = ("P-core CPU", p_raw) if p_raw is not None else ("CPU", c_raw)

@@ -3960,6 +3960,50 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
         self.assertIsNone(out_run["starvation"])
         self.assertEqual(len(self.started_items), 1)
 
+    def test_starvation_disabled_slots_and_single_intake_ready_call(self):
+        """[WI-55bbcdff] disabled background slots (fixed 0 and auto max 0) skip starvation; normal tick calls intake_ready once."""
+        t0 = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
+        stuck = [self._ready_item("i-stuck", "WI-STUCK", repos=("missing-repo",))]
+        resolve_none = lambda _n: None  # noqa: E731
+
+        for slot_cfg in (0, {"mode": "auto", "min": 0, "max": 0}):
+            with self.subTest(slots=slot_cfg):
+                calls = []
+
+                def ready_spy():
+                    calls.append(1)
+                    return stuck
+
+                self.config(
+                    enabled=True,
+                    slots={"background": slot_cfg},
+                    admission={"starvation_threshold_min": 1, "starvation_cooldown_min": 60},
+                )
+                self.tick(now=t0, intake_ready=ready_spy, resolve_repo=resolve_none)
+                out = self.tick(now=t0 + dt.timedelta(minutes=5), intake_ready=ready_spy, resolve_repo=resolve_none)
+                self.assertIsNone(out["starvation"])
+                self.assertEqual(calls, [])
+                starv = [
+                    n for n in hitl.list_items(self.sr, status=None)
+                    if (n.get("origin") or {}).get("source") == "autopilot:queue_starvation"
+                ]
+                self.assertEqual(starv, [])
+
+        # Normal tick with ready items calls intake_ready only once (reused for starvation).
+        calls = []
+
+        def ready_once():
+            calls.append(1)
+            return stuck
+
+        self.config(
+            enabled=True,
+            slots={"background": 1},
+            admission={"starvation_threshold_min": 30, "starvation_cooldown_min": 60},
+        )
+        self.tick(now=t0 + dt.timedelta(minutes=10), intake_ready=ready_once, resolve_repo=resolve_none)
+        self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

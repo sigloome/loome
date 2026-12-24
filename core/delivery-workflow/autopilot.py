@@ -7370,7 +7370,13 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
     queued = Counter(_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG))
     startable = 0
     ready_items: list[dict] | None = None
-    if admitted and intake_ready is not None and any_auto and slot_sizing.spec("background", cfg)["mode"] == "auto":
+    if (
+        admitted
+        and intake_ready is not None
+        and any_auto
+        and slot_sizing.spec("background", cfg)["mode"] == "auto"
+        and slot_sizing.is_enabled("background", cfg)
+    ):
         try:  # items the tick could start (the same checks as `_pick`) are demand for background slots
             ready_items = list(intake_ready())
             skip = _busy(store) | _blocked_items(sr)
@@ -7562,11 +7568,10 @@ def _check_starvation(
     if decision is None or intake_only:
         return
     try:
-        bg_spec = slot_sizing.spec("background", cfg)
+        if not slot_sizing.is_enabled("background", cfg):
+            return
     except Exception:  # noqa: BLE001 - malformed slot config handled by slot_sizing phase
-        bg_spec = None
-    if isinstance(bg_spec, dict) and bg_spec.get("mode") == "fixed" and int(bg_spec.get("n") or 0) <= 0:
-        return
+        pass
     running = store.count("background")
     ready_items: list[dict[str, Any]] = []
     if cached_ready is not None:

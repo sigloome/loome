@@ -753,8 +753,14 @@ class MacosCpuAndMacmonTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("LOOME_NO_MACMON", None)
             os.environ.pop("LOOME_MACMON_BIN", None)
-            with mock.patch.object(self.mod.shutil, "which", return_value=None):
+            with mock.patch.object(self.mod.shutil, "which", return_value=None), \
+                    mock.patch.object(self.mod.os.path, "isfile", return_value=False):
                 self.assertEqual(self.mod._read_macmon(), {})
+            # Falls back to Homebrew path under minimal launchd PATH.
+            with mock.patch.object(self.mod.shutil, "which", return_value=None), \
+                    mock.patch.object(self.mod.os.path, "isfile", side_effect=lambda p: p == "/opt/homebrew/bin/macmon"), \
+                    mock.patch.object(self.mod.os, "access", return_value=True):
+                self.assertEqual(self.mod._macmon_bin(), "/opt/homebrew/bin/macmon")
 
         with mock.patch.dict(os.environ, {"LOOME_MACMON_BIN": "/nonexistent/macmon"}):
             os.environ.pop("LOOME_NO_MACMON", None)
@@ -941,17 +947,39 @@ class AdmissionCpuHysteresisTests(TmpCase):
     def test_cpu_invalid_config_and_readings_fail_closed(self):
         """[WI-55bbcdff] invalid CPU config and reading values fail closed."""
         for bad_cfg in (
+            {"cpu_pause_pct": -1},
+            {"cpu_pause_pct": False},
             {"cpu_pause_pct": 60.0, "cpu_resume_pct": 65.0},
             {"cpu_consecutive_samples": 0},
             {"cpu_consecutive_samples": -1},
             {"cpu_consecutive_samples": True},
+            {"cpu_step_down_pct": 120.0},
         ):
-            with self.subTest(bad_cfg=bad_cfg):
-                cfg = autopilot_config.load(self.root)
-                cfg["admission"].update(bad_cfg)
-                d = self.check(reading(cpu_pct=50.0), config=cfg, record=False, now=1000.0)
-                self.assertFalse(d.admit)
-                self.assertIn("admission check failed", d.reasons[0])
+            for sample_read in (
+                reading(cpu_pct=50.0),
+                reading(load_1m=0.5, cpu_count=8),
+                reading(cpu_ticks=[1000, 500, 8500, 0]),
+                reading(cpu_pct=None, load_1m=0.5, cpu_count=8),
+            ):
+                with self.subTest(bad_cfg=bad_cfg, sample_read=sample_read):
+                    cfg = autopilot_config.load(self.root)
+                    cfg["admission"].update(bad_cfg)
+                    d = self.check(sample_read, config=cfg, record=False, now=1000.0)
+                    self.assertFalse(d.admit)
+                    self.assertIn("admission check failed", d.reasons[0])
+
+        # When cpu_pause_pct is None, bad CPU readings are ignored and admission-state.json is not created.
+        disabled_sr = Path(tempfile.mkdtemp(dir=self.root))
+        disabled_cfg = autopilot_config.load(disabled_sr)
+        disabled_cfg["admission"]["cpu_pause_pct"] = None
+        for bad_disabled in (reading(cpu_pct="bad"), reading(cpu_ticks="bad")):
+            with self.subTest(disabled_bad=bad_disabled):
+                d_dis = admission.check(
+                    "background", state_root=disabled_sr, config=disabled_cfg,
+                    reader=FakeReader(bad_disabled), record=True, now=1000.0,
+                )
+                self.assertTrue(d_dis.admit)
+        self.assertFalse((disabled_sr / "workflow" / admission.STATE_NAME).exists())
 
         cfg = autopilot_config.load(self.root)
         for bad_read in (
@@ -1093,11 +1121,16 @@ class AdmissionCpuHysteresisTests(TmpCase):
             [],
         )
         self.assertEqual(admission.early_pressure(adm, reading(cpu_pct="hot"), self.root, 1000.0), [])
-        # Active CPU hysteresis pause triggers early_pressure even when cpu_pct is absent.
+        # Active CPU hysteresis pause triggers early_pressure even when cpu_pct is absent,
+        # but is ignored when admission is disabled.
         self.check(reading(cpu_pct=90.0), now=1000.0)
         self.check(reading(cpu_pct=90.0), now=1060.0)
         paused_signs = admission.early_pressure(adm, reading(cpu_pct=20.0), self.root, 1120.0)
         self.assertTrue(any("hysteresis pause is active" in s for s in paused_signs))
+        self.assertEqual(
+            admission.early_pressure({**adm, "enabled": False}, reading(cpu_pct=20.0), self.root, 1120.0),
+            [],
+        )
 
     def test_p_core_pct_used_as_primary_signal_when_present(self):
         """[WI-55bbcdff] p_core_pct overrides aggregate cpu_pct as primary CPU signal when available."""

@@ -225,7 +225,13 @@ def _macmon_bin() -> str | None:
     override = os.environ.get(_MACMON_ENV)
     if override:
         return override
-    return shutil.which("macmon")
+    found = shutil.which("macmon")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/macmon", "/usr/local/bin/macmon"):
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def _read_macmon() -> dict[str, float]:
