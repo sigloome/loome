@@ -2246,6 +2246,7 @@ class _Ctx:
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
         self.ready_items_once: list[dict] | None = None  # reused once from `_record_slot_sizing`
+        self.observed_background_startable: int | None = None  # counted once by `_new_background`
         self._prep_pending_cache: list[dict] | None = None
         self._prep_pending_loaded: bool = False
         self.repo_skip_checked: set[str] = set()
@@ -3697,6 +3698,11 @@ def _new_background(c: _Ctx) -> None:
             except Exception as exc:  # noqa: BLE001
                 c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
                 return
+        if c.observed_background_startable is None:
+            skip = busy | tried
+            c.observed_background_startable = sum(
+                1 for i in candidates if i["id"] not in skip and not _unstartable(c.resolve_repo, i)
+            )
         if c.intake_only:
             candidates = [i for i in candidates if c.intake_only in (i["id"], i.get("alias"))]
             if not candidates:
@@ -6511,7 +6517,7 @@ def _record_slot_sizing(sr: Path, store: RunStore, cfg: dict, decision: Any, now
     queued = Counter(_slot_kind(r) for r in store.list_runs(status="queued", limit=BIG))
     startable = 0
     ready_items: list[dict] | None = None
-    if admitted and intake_ready is not None:
+    if admitted and intake_ready is not None and any_auto and slot_sizing.spec("background", cfg)["mode"] == "auto":
         try:  # items the tick could start (the same checks as `_pick`) are demand for background slots
             ready_items = list(intake_ready())
             skip = _busy(store) | _blocked_items(sr)
@@ -6767,10 +6773,12 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         )
         sizing_snap = _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader,
                              intake_ready, resolve_repo, quota_cap, sizing_readings)
+        launch_ctx: _Ctx | None = None
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
                      intake_prep_pending, repo_branches, available_repos)
+            launch_ctx = c
             c.readings = sizing_readings
             c.quota_cap = quota_cap
             c.ready_items_once = (sizing_snap or {}).get("ready_items")
@@ -6812,6 +6820,17 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         out["items_opened"] = items.opened
         if decision is not None:
             def _record_scheduling_history() -> None:
+                slot_info = dict((sizing_snap or {}).get("slot_sizing") or {})
+                bg_detail = slot_info.get("background")
+                if (
+                    isinstance(bg_detail, dict)
+                    and bg_detail.get("mode") == "fixed"
+                    and launch_ctx is not None
+                    and launch_ctx.observed_background_startable is not None
+                ):
+                    bg_detail = dict(bg_detail)
+                    bg_detail["waiting"] = int(bg_detail.get("waiting") or 0) + launch_ctx.observed_background_startable
+                    slot_info["background"] = bg_detail
                 hist_rec = scheduling_history.build_record(
                     now=now,
                     readings=sizing_readings,
@@ -6819,7 +6838,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     admit=decision.admit,
                     reasons=decision.reasons,
                     early_pressure=(sizing_snap or {}).get("early_pressure") or [],
-                    slot_sizing_info=(sizing_snap or {}).get("slot_sizing") or {},
+                    slot_sizing_info=slot_info,
                     started=len(out["started"]),
                     skipped=len(out["skipped"]),
                     quota_cap=quota_cap,

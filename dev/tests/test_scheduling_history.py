@@ -366,12 +366,19 @@ class SchedulingHistoryTickAndCliTests(unittest.TestCase):
         self._write_cfg(enabled=True, slots={"background": 1, "chat": 2, "scheduled": 1})
         now = dt.datetime(2026, 12, 24, 0, 0, 0, tzinfo=dt.timezone.utc)
         ready = [{"id": "WI-ready-1"}, {"id": "WI-ready-2"}]
-        with mock.patch.object(autopilot, "_new_background", lambda c: None):
+        calls = []
+
+        def intake_ready():
+            calls.append(1)
+            return ready
+
+        with mock.patch.object(autopilot, "_pick", return_value=None):
             out = autopilot.tick(
                 self.sr, now=now, reader=_StubReader(),
-                hitl_ctx={"outlets": []}, intake_ready=lambda: ready,
+                hitl_ctx={"outlets": []}, intake_ready=intake_ready,
             )
         self.assertEqual(out["errors"], [])
+        self.assertEqual(len(calls), 1)
         self.assertFalse(slot_sizing.state_path(self.sr).exists())
         rows = scheduling_history.load_records(self.sr)
         self.assertEqual(len(rows), 1)
