@@ -711,10 +711,39 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
     + '\n'
     + html.slice(html.indexOf('function wiGatingReasons(wi)'), end)
 
-  const ctx: Record<string, unknown> = { Date, Set, Array, Object, Boolean }
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const storage = new Map<string, string>()
+  const qWin: Record<string, unknown> = {
+    location: { search: '' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) },
+    },
+    sessionStorage: {
+      getItem: () => null,
+      setItem: () => {},
+    },
+    document: {
+      createElement: () => ({}),
+      createTextNode: () => ({}),
+      body: {},
+    },
+    Node: function Node() {},
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
+    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+  }
+  qWin.window = qWin
+  qWin.globalThis = qWin
+  vm.runInNewContext(qJs, qWin)
+
+  const ctx: Record<string, unknown> = { Date, Set, Array, Object, Boolean, window: { WBQuestions: qWin.WBQuestions } }
   vm.runInNewContext(helperBlock, ctx)
   const isTriage = ctx.isWorkItemTriage as (wi: Record<string, unknown>) => boolean
   const isFuture = ctx.isWorkItemFuture as (wi: Record<string, unknown>) => boolean
+  const isAuto = ctx.isWorkItemAutoHandled as (wi: Record<string, unknown>) => boolean
   const reason = ctx.wiFutureReason as (wi: Record<string, unknown>) => string
 
   // Plain actionable intake -> triage, not future
@@ -798,34 +827,17 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
   }
   assert.equal(isTriage(autoBackendFalse), true, 'explicit agent_auto_handled=false (e.g. autopilot_off) must surface in triage')
 
-  // WBQuestions.normalize / WBQuestions.count also filter agent_auto_handled items out of 待决策
-  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
-  const storage = new Map<string, string>()
-  const qWin: Record<string, unknown> = {
-    location: { search: '' },
-    localStorage: {
-      getItem: (k: string) => storage.get(k) ?? null,
-      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
-      removeItem: (k: string) => { storage.delete(k) },
-    },
-    sessionStorage: {
-      getItem: () => null,
-      setItem: () => {},
-    },
-    document: {
-      createElement: () => ({}),
-      createTextNode: () => ({}),
-      body: {},
-    },
-    Node: function Node() {},
-    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
-    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
-    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
-    addEventListener: () => {}, removeEventListener: () => {},
+  // Gated auto-start bug must be future, NOT auto-handled
+  const autoGated = {
+    id: 'wi-auto-gated', status: 'intake', bucket: 'work', type: 'bug',
+    rule_match: { rule: 'trusted-requesters-any', priority: 'P2', auto_start: true },
+    trigger: 'after deploy'
   }
-  qWin.window = qWin
-  qWin.globalThis = qWin
-  vm.runInNewContext(qJs, qWin)
+  assert.equal(isFuture(autoGated), true)
+  assert.equal(isAuto(autoGated), false)
+  assert.equal(isTriage(autoGated), false)
+
+  // WBQuestions.normalize / WBQuestions.count also filter agent_auto_handled items out of 待决策
   const WBQ = qWin.WBQuestions as {
     normalize: (d: unknown) => Array<{ id: string }>
     count: (d: unknown) => number

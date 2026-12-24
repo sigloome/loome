@@ -795,16 +795,8 @@ function isWorkItemFuture(wi) {
   return wiGatingReasons(wi).length > 0;
 }
 function isWorkItemAutoHandled(wi) {
-  if (!wi || typeof wi !== 'object') return false;
-  if (wi.agent_auto_handled === true) return true;
-  if (wi.agent_auto_handled === false) return false;
-  if (wi.status !== 'intake' || (wi.bucket && wi.bucket !== 'work')) return false;
-  const rm = wi.rule_match;
-  if (!rm || typeof rm !== 'object' || !(rm.auto_start === true || Boolean(rm.by))) return false;
-  const kind = wi.type || wi.kind;
-  if (kind !== 'bug' || wi.repro || wi.repro_attempt) return false;
-  if (wi.prep_state === 'fresh' && wi.prep && Array.isArray(wi.prep.questions) && wi.prep.questions.length > 0) return false;
-  return true;
+  if (!wi || typeof wi !== 'object' || isWorkItemFuture(wi)) return false;
+  return Boolean(window.WBQuestions && typeof window.WBQuestions.isAutoHandledWorkItem === 'function' && window.WBQuestions.isAutoHandledWorkItem(wi));
 }
 function isWorkItemTriage(wi) {
   if (!wi || wi.bucket === 'telemetry' || isWorkItemFuture(wi) || isWorkItemAutoHandled(wi)) return false;
@@ -924,7 +916,7 @@ function wiRow(wi) {
   const ref = wi.number || wi.alias || wi.id;
   const future = isWorkItemFuture(wi);
   const autoHandled = isWorkItemAutoHandled(wi);
-  const st = autoHandled ? 'queued' : (!future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' && !future ? 'queued' : 'idle'))));
+  const st = future ? 'idle' : (autoHandled ? 'queued' : (wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : (wi.status === 'ready' ? 'queued' : 'idle')))));
   const badge = (wi.type || wi.kind || 'F')[0].toUpperCase();
   const futureTag = future ? (FUTURE_WHY_ZH[wiFutureReason(wi)] || '未来/挂起') : (autoHandled ? 'AI 自动处理中' : '');
   const trigDisplay = (typeof wi.trigger === 'string' && wi.trigger.trim())
@@ -1088,7 +1080,7 @@ function renderWorkItemDetail(box, wi) {
   const future = isWorkItemFuture(wi);
   const autoHandled = isWorkItemAutoHandled(wi);
   const reasons = wiGatingReasons(wi);
-  const st = autoHandled ? 'queued' : (!future && wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle')));
+  const st = future ? 'idle' : (autoHandled ? 'queued' : (wi.status === 'intake' ? 'needs' : (['in_progress', 'verifying'].includes(wi.status) ? 'running' : (['done', 'released'].includes(wi.status) ? 'done' : 'idle'))));
   w.append(h('div', { class: 'dhead' },
     h('span', { class: 'spill ' + st }, glyph(st), future ? '未来/挂起' : (autoHandled ? 'AI 自动处理中' : (WI_STATUS_ZH[wi.status] || wi.status || 'intake'))),
     reasons.map(r => h('span', { class: 'tag', text: FUTURE_WHY_ZH[r] || r })),

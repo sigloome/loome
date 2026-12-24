@@ -1551,9 +1551,10 @@ def repro_cannot(conf, sr):
     def why(item: dict) -> str | None:
         if off:
             return off
-        repos = item.get("repos") or []
-        if any(not r or resolve_repo(conf.root, r) is None for r in repos):
-            return "repo_not_resolvable"
+        if conf is not None:
+            repos = item.get("repos") or []
+            if any(not r or resolve_repo(conf.root, r) is None for r in repos):
+                return "repo_not_resolvable"
         return None
     return why
 
@@ -2396,7 +2397,7 @@ def run(a):
         if do_sync:
             _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
             warnings.extend(sync_warn)
-        need_auto_check = a.view in (None, "decide", "triage")
+        need_auto_check = a.view in (None, "decide", "triage", "prep", "future", "snoozed")
         out = q.list(
             a.status, a.assignee, ready=a.ready, auto_start=a.auto_start, repos=a.repo,
             bucket=a.bucket, view=a.view, sources_filter=a.source,
@@ -3164,8 +3165,10 @@ def run_landscape(a):
     if sr is None:
         raise autopilot_mod.AutopilotError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     warnings: list[str] = []
+    conf_loaded = None
     try:
-        project = cfg.load(a.config).project
+        conf_loaded = cfg.load(a.config)
+        project = conf_loaded.project
     except cfg.ConfigError as exc:
         project = None
         warnings.append(f"no project config, intake is not project-filtered: {exc}")
@@ -3196,11 +3199,7 @@ def run_landscape(a):
             srv.stop_event.set()
             srv.server_close()
         return {"served": url}, warnings
-    snap_repro_cannot = None
-    try:
-        snap_repro_cannot = repro_cannot(cfg.load(a.config), sr)
-    except Exception:  # noqa: BLE001 - config may be absent for standalone status
-        pass
+    snap_repro_cannot = repro_cannot(conf_loaded, sr)
     snap = landscape.snapshot(sr, db=data_mod.Data(a.db), project=project, lease_dir=lease_dir(a, required=False),
                              full=getattr(a, "full", False), repro_cannot=snap_repro_cannot)
     warnings.extend(snap["warnings"])

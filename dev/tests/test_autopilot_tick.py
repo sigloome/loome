@@ -3339,6 +3339,96 @@ class MultiAndZeroRepoTests(Base):
         rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
         self.assertEqual(set(rows), {"r-ok"})
 
+    def test_had_reserve_fallback_preserves_repro_attempts_and_due_ordering_and_single_slot_boundary(self):
+        """[WI-4ebe1669] Covers: (1) had_reserve_for_new_prep fallback when _new_prep fails with fetch_failed
+        fills the unused slot without overwriting _new_repro's repro-attempts.json; (2) `due` ordering in both
+        _run_fair_pass and _new_prep; (3) slots.background==1 does not reserve prep over higher-priority ready."""
+        repo = self.make_repo("app")
+
+        # (1) slots=2, 0 ready, 2 repro (b-nonrule taken in _new_repro, b-auto waiting for fallback),
+        #     1 prep that raises fetch_failed -> had_reserve_for_new_prep=True triggers fallback pass,
+        #     launches second repro, and repro-attempts.json retains BOTH attempts!
+        self.config(enabled=True, slots={"background": 2}, prep_max_concurrent=1)
+        repro_items = [
+            {"id": "b-nonrule", "alias": "WI-BNR", "title": "non-rule bug", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bnr",
+             "priority": "P2", "received_at": "2026-12-24T07:00:00Z"},
+            {"id": "b-nonrule-2", "alias": "WI-BNR2", "title": "second non-rule bug", "type": "bug",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh", "released": [], "basis": "bnr2",
+             "priority": "P2", "received_at": "2026-12-24T07:05:00Z"},
+        ]
+        prep_items = [
+            {"id": "p-fail", "alias": "WI-PF", "title": "prep fetch fail", "type": "feature",
+             "summary": "s", "repos": ["app"], "status": "intake", "priority": "P2",
+             "prep_kind": "feature", "basis": "bpf", "received_at": "2026-12-24T06:00:00Z"},
+        ]
+        orig_prepare_prep = autopilot._prepare_prep_row
+
+        def fail_prep_fetch(c, row, sa):
+            raise autopilot.AutopilotError("simulated fetch failure", "fetch_failed")
+
+        with mock.patch.object(autopilot, "_prepare_prep_row", side_effect=fail_prep_fetch):
+            self.tick(
+                intake_ready=lambda: [],
+                intake_repro_pending=lambda: repro_items,
+                intake_prep_pending=lambda: prep_items,
+                resolve_repo=lambda n: repo if n == "app" else None,
+            )
+        rows = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows), {"b-nonrule", "b-nonrule-2"})
+        saved_attempts = json.loads((self.sr / "autopilot" / "repro-attempts.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(saved_attempts), {"b-nonrule", "b-nonrule-2"})
+
+        # (2) `due` ordering in `_new_prep` (same priority, later received_at but earlier `due` wins).
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        (self.sr / "autopilot" / "repro-attempts.json").unlink(missing_ok=True)
+        (self.sr / "autopilot" / "prep-attempts.json").unlink(missing_ok=True)
+        self.config(enabled=True, slots={"background": 1}, prep_max_concurrent=1)
+        prep_due = [
+            {"id": "b-nodue", "alias": "WI-ND", "title": "earlier received no due", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "r", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bnd", "received_at": "2026-12-24T07:00:00Z"},
+            {"id": "b-due", "alias": "WI-DD", "title": "later received earlier due", "type": "bug",
+             "summary": "s", "repos": [], "status": "intake", "priority": "P2",
+             "rule_match": {"rule": "r", "priority": "P2", "auto_start": True},
+             "prep_kind": "bug", "basis": "bdd", "received_at": "2026-12-24T09:00:00Z",
+             "due": "2026-12-25T00:00:00Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: [],
+            intake_prep_pending=lambda: prep_due,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows_due = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows_due), {"b-due"})
+
+        # (3) Boundary: slots.background==1 does NOT reserve prep over higher-priority ready work,
+        #     and `due` breaks ties fairly in `_run_fair_pass` too.
+        for r in self.store().list_runs(kind="background"):
+            self.store().delete_run(r["run_id"], ("running", "queued"))
+        (self.sr / "autopilot" / "prep-attempts.json").unlink(missing_ok=True)
+        ready_p1 = [
+            {"id": "r-p1-nodue", "alias": "WI-RP1A", "title": "P1 no due", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P1", "received_at": "2026-12-24T07:00:00Z"},
+            {"id": "r-p1-due", "alias": "WI-RP1B", "title": "P1 with due", "type": "feature",
+             "summary": "s", "repos": ["app"], "prep_state": "fresh",
+             "priority": "P1", "received_at": "2026-12-24T09:00:00Z", "due": "2026-12-25T00:00:00Z"},
+        ]
+        self.tick(
+            intake_ready=lambda: ready_p1,
+            intake_start=lambda iid, key: self.started_items.append((iid, key)),
+            intake_prep_pending=lambda: prep_due,
+            resolve_repo=lambda n: repo if n == "app" else None,
+            project_root=self.tmp / "non-git-root",
+        )
+        rows_b1 = {r["work_item_ref"]: r for r in self.store().list_runs(kind="background")}
+        self.assertEqual(set(rows_b1), {"r-p1-due"})
+        self.assertEqual(rows_b1["r-p1-due"]["task_type"], "implement")
+
 
 class CowCloneAndQuotaPrecheckTests(Base):
     """[IT-50598696] APFS CoW object unsharing in `_clone_run_dir` and pre-clone quota pool eligibility checks."""

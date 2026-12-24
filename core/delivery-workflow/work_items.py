@@ -870,19 +870,30 @@ def awaiting_repro(item: dict) -> bool:
             and needs_repro(item) and not item.get("repro_attempt"))
 
 
+def _has_queued_repro_after_prep(item: dict) -> bool:
+    """True when the owner ran `--queue-repro` after the latest `prep_recorded` history entry."""
+    last_prep = _last_prep(item)
+    if last_prep < 0:
+        return False
+    later = (item.get("history") or [])[last_prep + 1:]
+    return any(isinstance(h, dict) and h.get("event") == "queued_for_repro" for h in later)
+
+
 def is_agent_auto_handled(
     item: dict,
     *,
     repro_cannot: Callable[[dict], str | None] | None = None,
     escalated_ids: set[str] | None = None,
+    gated: bool | None = None,
 ) -> bool:
     """True when an `intake` work item is currently owned by the automatic agent pipeline
     (rule_match.auto_start or owner --queue-repro bug awaiting agent prep/repro) and does not
     require an owner decision right now (D-be0a6300).
 
     Returns False — surfacing the item back into owner triage/decision views — whenever:
+    - the item has active gating conditions (`trigger`, `depends_on`, `pre_release`, future `revisit_at`);
     - repro already completed or failed/blocked (`repro_attempt` or `repro` present);
-    - fresh `prep` produced open owner `questions` not yet answered by a person;
+    - fresh `prep` produced open owner `questions` not yet answered or queued-for-repro by a person;
     - an unresolved escalated failure exists for this item (`escalated_ids`); or
     - `repro_cannot(item)` reports the autopilot cannot proceed (`autopilot_off`, `repo_not_resolvable`, etc.).
     """
@@ -890,12 +901,15 @@ def is_agent_auto_handled(
         return False
     if (item.get("bucket") or DEFAULT_BUCKET) != DEFAULT_BUCKET:
         return False
+    if gated is True or (gated is None and bool(gating_reasons(item))):
+        return False
     rm = item.get("rule_match")
     if not isinstance(rm, dict) or not (rm.get("auto_start") is True or bool(rm.get("by"))):
         return False
     if not awaiting_repro(item):
         return False
-    if prep_state(item) == "fresh" and bool((item.get("prep") or {}).get("questions")) and not decided_after_prep(item):
+    if (prep_state(item) == "fresh" and bool((item.get("prep") or {}).get("questions"))
+            and not decided_after_prep(item) and not _has_queued_repro_after_prep(item)):
         return False
     if escalated_ids:
         keys = {item.get("_id"), item.get("id"), item.get("_alias"), item.get("alias")} - {None, ""}
@@ -1302,7 +1316,7 @@ def brief(item: dict) -> dict:
     if "_agent_auto_handled" in item:
         auto_handled = bool(item["_agent_auto_handled"])
     else:
-        auto_handled = is_agent_auto_handled(item)
+        auto_handled = is_agent_auto_handled(item, gated=bool(reasons))
     if auto_handled or (item.get("status") == "intake" and isinstance(item.get("rule_match"), dict)):
         out["agent_auto_handled"] = auto_handled
     return out
@@ -2483,7 +2497,7 @@ class WorkItems:
                     continue
                 if reasons:
                     continue
-                if is_agent_auto_handled(item, repro_cannot=repro_cannot, escalated_ids=escalated_ids):
+                if is_agent_auto_handled(item, repro_cannot=repro_cannot, escalated_ids=escalated_ids, gated=bool(reasons)):
                     continue
             elif view == "prep":
                 if reasons or item.get("status") not in PREP_STATES:
@@ -2529,7 +2543,7 @@ class WorkItems:
             view_item["_gating_reasons"] = reasons
             if repro_cannot is not None or escalated_ids is not None:
                 view_item["_agent_auto_handled"] = is_agent_auto_handled(
-                    item, repro_cannot=repro_cannot, escalated_ids=escalated_ids
+                    item, repro_cannot=repro_cannot, escalated_ids=escalated_ids, gated=bool(reasons)
                 )
             row = brief(view_item)
             if pre_map is not None:
@@ -2712,7 +2726,9 @@ class WorkItems:
         res["gated"] = bool(reasons)
         if reasons:
             res["gating_reasons"] = reasons
-        auto_handled = is_agent_auto_handled(item, repro_cannot=repro_cannot, escalated_ids=escalated_ids)
+        auto_handled = is_agent_auto_handled(
+            item, repro_cannot=repro_cannot, escalated_ids=escalated_ids, gated=bool(reasons)
+        )
         if auto_handled or (item.get("status") == "intake" and isinstance(item.get("rule_match"), dict)):
             res["agent_auto_handled"] = auto_handled
         if item["status"] == "ready":

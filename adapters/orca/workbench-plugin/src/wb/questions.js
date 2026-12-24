@@ -253,6 +253,23 @@
   let mockClosed = {};
   try { mockClosed = MOCK ? JSON.parse(sessionStorage.getItem(MOCK_KEY) || '{}') : {}; } catch (e) { mockClosed = {}; }
 
+  function isAutoHandledWorkItem(item) {
+    if (!item || typeof item !== 'object') return false;
+    if (item.agent_auto_handled === true) return true;
+    if (item.agent_auto_handled === false) return false;
+    if (item.gated === true) return false;
+    if (item.status !== 'intake' || (item.bucket && item.bucket !== 'work')) return false;
+    const rm = item.rule_match;
+    if (!rm || typeof rm !== 'object' || !(rm.auto_start === true || Boolean(rm.by))) return false;
+    const prep = item.prep && typeof item.prep === 'object' ? item.prep : null;
+    const freshDigest = item.prep_state === 'fresh' && prep && prep.digest && typeof prep.digest === 'object' ? prep.digest : null;
+    const kind = item.type || item.kind;
+    const digKind = freshDigest && (freshDigest.type || freshDigest.kind);
+    if ((kind !== 'bug' && digKind !== 'bug') || item.repro || item.repro_attempt) return false;
+    if (item.prep_state === 'fresh' && prep && Array.isArray(prep.questions) && prep.questions.length > 0) return false;
+    return true;
+  }
+
   function normalize(d) {
     if (!d) return [];
     const L = d.loome || {}; const links = d.links || {};
@@ -299,18 +316,6 @@
     const coveredWorkItem = new Set();
     for (const q of out) {
       if (q.origin && q.origin.record_kind === 'work_item' && q.origin.ref) coveredWorkItem.add(q.origin.ref);
-    }
-    function isAutoHandledWorkItem(item) {
-      if (!item || typeof item !== 'object') return false;
-      if (item.agent_auto_handled === true) return true;
-      if (item.agent_auto_handled === false) return false;
-      if (item.status !== 'intake' || (item.bucket && item.bucket !== 'work')) return false;
-      const rm = item.rule_match;
-      if (!rm || typeof rm !== 'object' || !(rm.auto_start === true || Boolean(rm.by))) return false;
-      const kind = item.type || item.kind;
-      if (kind !== 'bug' || item.repro || item.repro_attempt) return false;
-      if (item.prep_state === 'fresh' && item.prep && Array.isArray(item.prep.questions) && item.prep.questions.length > 0) return false;
-      return true;
     }
     for (const rawItem of (Array.isArray(d.work_item_triage) ? d.work_item_triage : [])) {
       if (!rawItem || !rawItem.id) continue;
@@ -1796,7 +1801,7 @@
   window.WBQuestions = {
     mount(container, data, opts) { return new Inst(container, data, opts); },
     update(data) { ingest(data); for (const i of instances) i.render(); },
-    normalize, panel, closePanel,
+    normalize, isAutoHandledWorkItem, panel, closePanel,
     pending(data) {
       return normalize(data).filter(q => q.answerable && !q.managed).map(q => ({
         ...q, title:q.triage ? [q.triage.task,q.triage.decision || '背景待核实'].join(' · ') : q.title

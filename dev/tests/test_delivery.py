@@ -1704,7 +1704,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
             "schema_version": 1,
             "owner": "alice",
             "default_priority": "P2",
-            "trusted_requesters": ["xiaomeidan"],
+            "trusted_requesters": ["carol"],
             "rules": [
                 {"id": "trusted-requesters-any", "when": {"requester": ["$trusted_requesters"]},
                  "then": {"decision": "accept", "priority": "P2", "auto_start": True}},
@@ -1720,37 +1720,51 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         plain = self.add("tri-plain", "Untrusted requester feature", "gitlab", "--requester", "stranger")
         auto_bug = self.add("tri-auto-bug", "Trusted requester 0-repo bug", "gitlab",
-                            "--requester", "xiaomeidan", "--type", "bug")
+                            "--requester", "carol", "--type", "bug")
+        gated_auto_bug = self.add("tri-gated-auto", "Gated auto-start bug", "gitlab",
+                                  "--requester", "carol", "--type", "bug", "--trigger", "after deploy")
         # 1. Auto-handled bug is NOT in --view triage or actionable_intake, IS in auto_processing & default list.
+        #    Gated auto-start bug is gated (waiting_conditions), NOT agent_auto_handled.
         triage_ids = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
         self.assertIn(plain["id"], triage_ids)
         self.assertNotIn(auto_bug["id"], triage_ids)
+        self.assertNotIn(gated_auto_bug["id"], triage_ids)
         all_ids = {r["id"] for r in self.ok("work-item", "list")}
         self.assertIn(auto_bug["id"], all_ids)
         shown = self.ok("work-item", "show", auto_bug["alias"])
         self.assertIs(shown.get("agent_auto_handled"), True)
+        shown_gated = self.ok("work-item", "show", gated_auto_bug["alias"])
+        self.assertIs(shown_gated.get("gated"), True)
+        self.assertIs(shown_gated.get("agent_auto_handled"), False)
         land = self.ok("status", "--full")
         self.assertEqual(land["work_items"]["queue_counts"]["actionable_intake"], 1)
         self.assertEqual(land["work_items"]["queue_counts"]["auto_processing"], 1)
+        self.assertEqual(land["work_items"]["queue_counts"]["waiting_conditions"], 1)
         land_by_id = {r["id"]: r for r in land["work_items"]["open"]}
         self.assertIs(land_by_id[auto_bug["id"]].get("agent_auto_handled"), True)
+        self.assertIs(land_by_id[gated_auto_bug["id"]].get("agent_auto_handled"), False)
 
-        # 2. If fresh prep produces open owner questions -> surfaces back into triage & actionable_intake!
+        # 2. If fresh prep produces open owner questions -> surfaces back into triage & actionable_intake;
+        #    owner running `--queue-repro` clears the open questions and returns it to agent_auto_handled=True!
         q_bug = self.add("tri-q-bug", "Auto bug with owner question", "gitlab",
-                         "--requester", "xiaomeidan", "--type", "bug")
+                         "--requester", "carol", "--type", "bug")
         prep_json = json.dumps({
             "type": "bug",
             "summary": "Needs clarification on expected label copy",
-            "questions": ["Should both views show 退校时间?"],
+            "questions": ["Should both views use the same date label?"],
         })
         self.ok("work-item", "prep-record", q_bug["alias"], "--data", prep_json, "--by", "autopilot:prep")
         triage_q = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
         self.assertIn(q_bug["id"], triage_q)
         self.assertIs(self.ok("work-item", "show", q_bug["alias"]).get("agent_auto_handled"), False)
+        self.ok("work-item", "decide", q_bug["alias"], "--decision", "accept", "--priority", "P2",
+                "--queue-repro", "--auto-start", "--reason", "Use unified label", "--by", "alice")
+        self.assertNotIn(q_bug["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "triage")})
+        self.assertIs(self.ok("work-item", "show", q_bug["alias"]).get("agent_auto_handled"), True)
 
         # 3. If repro fails/blocks (repro_attempt recorded) -> surfaces back into triage!
         blk_bug = self.add("tri-blk-bug", "Auto bug blocked in repro", "gitlab",
-                           "--requester", "xiaomeidan", "--type", "bug")
+                           "--requester", "carol", "--type", "bug")
         if str(DELIVERY.parent) not in sys.path:
             sys.path.insert(0, str(DELIVERY.parent))
         import delivery
@@ -1766,7 +1780,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
 
         # 4. If repo is unresolvable -> surfaces back into triage & default list emits agent_auto_handled=False!
         bad_repo_bug = self.add("tri-bad-repo", "Auto bug with missing repo", "gitlab",
-                                "--requester", "xiaomeidan", "--type", "bug", "--repo", "no-such-repo-xyz")
+                                "--requester", "carol", "--type", "bug", "--repo", "no-such-repo-xyz")
         triage_bad = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
         self.assertIn(bad_repo_bug["id"], triage_bad)
         self.assertIs(self.ok("work-item", "show", bad_repo_bug["alias"]).get("agent_auto_handled"), False)
@@ -1788,20 +1802,28 @@ class PreReleaseGatesTests(DeliveryTestCase):
         failure_triage.update_failure(sr, rec["failure_key"], state="resolved")
         self.assertNotIn(auto_bug["id"], {r["id"] for r in self.ok("work-item", "list", "--view", "triage")})
 
-        # 6. If autopilot is turned off (autopilot_off) -> auto_bug surfaces back into triage & default list!
+        # 6. If autopilot is turned off (autopilot_off) -> auto_bug surfaces back into triage, default list,
+        #    and standalone `status` (even without project config)!
         (sr / "config" / "autopilot.json").write_text(json.dumps({"enabled": False}), encoding="utf-8")
         triage_off = {r["id"] for r in self.ok("work-item", "list", "--view", "triage")}
         self.assertIn(auto_bug["id"], triage_off)
         self.assertIs(self.ok("work-item", "show", auto_bug["alias"]).get("agent_auto_handled"), False)
         list_off = {r["id"]: r for r in self.ok("work-item", "list")}
         self.assertIs(list_off[auto_bug["id"]].get("agent_auto_handled"), False)
+        standalone_dir = self.tmp / "standalone-no-config"
+        standalone_dir.mkdir()
+        standalone_land = self.ok("status", "--full", cwd=standalone_dir)
+        standalone_by_id = {r["id"]: r for r in standalone_land["work_items"]["open"]}
+        self.assertIs(standalone_by_id[auto_bug["id"]].get("agent_auto_handled"), False)
+        self.assertEqual(standalone_land["work_items"]["queue_counts"]["auto_processing"], 0)
 
-        # Verify prep_pending() emits auto_start for ready items so _is_blocking_prep works against real store data.
+        # Verify prep_pending() emits auto_start and due for ready items so _is_blocking_prep works against real store data.
         r0 = self.add("tri-r0", "0-repo ready auto_start", "manual")
         self.ok("work-item", "decide", r0["alias"], "--decision", "accept", "--priority", "P1",
-                "--auto-start", "--by", "alice")
+                "--auto-start", "--due", "2026-12-30", "--by", "alice")
         prep_by_id = {p["id"]: p for p in hooks["intake_prep_pending"]()}
         self.assertIs(prep_by_id[r0["id"]].get("auto_start"), True)
+        self.assertTrue(prep_by_id[r0["id"]].get("due"))
 
     def test_add_auto_mode_classification_and_confirmation(self):
         """[IN-4ad0a35f] --pre-release auto classifies structurally, emits pre_release_confirm + warning, and confirms via link."""

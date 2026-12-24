@@ -4577,16 +4577,22 @@ def _launch_repro_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
     return result
 
 
-def _new_repro(c: _Ctx, *, tried: set[str] | None = None) -> None:
+def _new_repro(
+    c: _Ctx,
+    *,
+    tried: set[str] | None = None,
+    attempts: dict | None = None,
+) -> None:
     """Every bug that waits for its reproduction gets one repro run, in the free background slots after
     fair work. The attempt is recorded before launch: a second one needs new information on the item."""
     pending = c.intake_repro_pending
     if pending is None:
         return
-    attempts = _load_attempts(c.sr)
-    if attempts is None:  # never overwrite the record of what was tried
-        c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
-        return
+    if attempts is None:
+        attempts = _load_attempts(c.sr)
+        if attempts is None:  # never overwrite the record of what was tried
+            c.out["warnings"].append(f"{_attempts_path(c.sr)} is unreadable; no repro run is started")
+            return
     tried_set: set[str] = tried if tried is not None else set()
     while c.limit("background") - c.store.count("background") > 0:
         busy_rows = _busy_rows(c.store)
@@ -4725,11 +4731,12 @@ def _new_prep(c: _Ctx, *, tried: set[str] | None = None) -> None:
             isinstance(rm, dict) and (rm.get("auto_start") is True or bool(rm.get("by")))
         )
 
-    def _awaiting_sort_key(it: dict) -> tuple[str, float, str]:
+    def _awaiting_sort_key(it: dict) -> tuple[str, float, float, str]:
         rm = it.get("rule_match") if isinstance(it.get("rule_match"), dict) else {}
         prio = rm.get("priority") or it.get("priority") or "P9"
+        due = _parse_iso_epoch(it.get("due"), float("inf"))
         epoch = _parse_iso_epoch(it.get("received_at"), float("inf"))
-        return (str(prio), epoch, str(it.get("id") or ""))
+        return (str(prio), due, epoch, str(it.get("id") or ""))
 
     tried_set: set[str] = tried if tried is not None else set()
     while (c.limit("background") - c.store.count("background") > 0
@@ -4944,6 +4951,19 @@ def _new_fair_work(c: _Ctx) -> None:
     skip_repro_quota = [False]
     had_reserve_for_new_prep = False
     try:
+        if c.observed_background_startable is None and c.intake_ready is not None:
+            busy_init = _busy(c.store)
+            if c.ready_items_once is None:
+                try:
+                    c.ready_items_once = c.intake_ready()
+                except Exception as exc:  # noqa: BLE001
+                    c.out["warnings"].append(f"intake not readable: {type(exc).__name__}: {exc}")
+                    c.ready_items_once = None
+            if c.ready_items_once is not None:
+                skip_init = busy_init | blocked
+                c.observed_background_startable = sum(
+                    1 for i in c.ready_items_once if i["id"] not in skip_init and not _unstartable(c.resolve_repo, i)
+                )
         _run_fair_pass(
             c,
             blocked=blocked,
@@ -4957,7 +4977,7 @@ def _new_fair_work(c: _Ctx) -> None:
             skip_repro_quota=skip_repro_quota,
         )
         if not repro_warned and not skip_repro_quota[0]:
-            _new_repro(c, tried=tried_repro)
+            _new_repro(c, tried=tried_repro, attempts=repro_attempts)
     finally:
         if prep_reserve_ref[0]:
             had_reserve_for_new_prep = True
@@ -4986,7 +5006,7 @@ def _new_fair_work(c: _Ctx) -> None:
             skip_repro_quota=skip_repro_quota,
         )
         if not repro_warned and not skip_repro_quota[0]:
-            _new_repro(c, tried=tried_repro)
+            _new_repro(c, tried=tried_repro, attempts=repro_attempts)
 
 
 def _parse_prep_payload(text: str) -> dict | None:

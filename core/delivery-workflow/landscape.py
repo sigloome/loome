@@ -256,7 +256,7 @@ def _work_items(
         reasons_by_id[i["_id"]] = reasons
         is_overdue = work_items.is_overdue_revisit(i, now_iso)
         auto_handled = work_items.is_agent_auto_handled(
-            i, repro_cannot=repro_cannot, escalated_ids=escalated_ids
+            i, repro_cannot=repro_cannot, escalated_ids=escalated_ids, gated=bool(reasons)
         )
         auto_handled_by_id[i["_id"]] = auto_handled
         if reasons:
@@ -287,7 +287,10 @@ def _work_items(
         view_item["_agent_auto_handled"] = (
             cached_auto
             if cached_auto is not None
-            else work_items.is_agent_auto_handled(i, repro_cannot=repro_cannot, escalated_ids=escalated_ids)
+            else work_items.is_agent_auto_handled(
+                i, repro_cannot=repro_cannot, escalated_ids=escalated_ids,
+                gated=bool(view_item["_gating_reasons"]),
+            )
         )
         return _work_item_brief(view_item)
 
