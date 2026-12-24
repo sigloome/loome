@@ -250,7 +250,7 @@ class HostParallelismMatrixTests(ParallelismTestCase):
         agy_mt = session_rules.host_model_tiers_hint("antigravity", core)
         self.assertIsNotNone(agy_mt)
         self.assertIn("gemini-4-neon", agy_mt)
-        self.assertIn("gemini-helium", agy_mt)
+        self.assertIn("gemini-4-hydrogen", agy_mt)
         # Boundary cases: whitespace-only hint and oversized model-tiers.json both return None.
         mt_file = self.root / "adapters" / "antigravity" / "model-tiers.json"
         saved_mt = mt_file.read_text(encoding="utf-8")

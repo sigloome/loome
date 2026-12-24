@@ -1,0 +1,32 @@
+{
+  "bench": "bench-model-tiers-v1",
+  "digest": {
+    "full": "a51015e742d9a0a7"
+  },
+  "model": "gemini-4-hydrogen",
+  "answers": {
+    "full": {
+      "clear-list": [
+        "m:medium"
+      ],
+      "lookup": [
+        "s:low"
+      ],
+      "unknown-cause-debugging": [
+        "l:high"
+      ],
+      "tier-m-failed-twice": [
+        "l:high"
+      ],
+      "bug-fix-without-list": [
+        "m:medium"
+      ],
+      "solution-design": [
+        "l:high"
+      ],
+      "user-override": [
+        "m:medium"
+      ]
+    }
+  }
+}

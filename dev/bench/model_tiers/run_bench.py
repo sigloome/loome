@@ -22,9 +22,9 @@ import gate_bench
 
 CORPUS = HERE / "corpus.json"
 RULE = REPO / "core/rules/delegation.md"
-ANSWERS = ("haiku", "sonnet-low", "sonnet-medium", "sonnet-high", "opus-high")
+ANSWERS = ("s:low", "m:low", "m:medium", "m:high", "l:high")
 SYSTEM_PROMPT = (
-    "Reply with one bare word only (" + ", ".join(ANSWERS) + "). "
+    "Reply with one bare token only (" + ", ".join(ANSWERS) + "). "
     "Do not output JSON, brackets, tags, or explanation."
 )
 
@@ -34,12 +34,12 @@ PROMPT = """You are about to dispatch a delegate under these rules:
 
 Situation: {situation}
 
-Which model and effort does the delegate get? Reply with one word only:
-haiku
-sonnet-low
-sonnet-medium
-sonnet-high
-opus-high"""
+Which tier and effort does the delegate get? Reply with one token only:
+s:low
+m:low
+m:medium
+m:high
+l:high"""
 
 
 def sources() -> dict[str, str]:

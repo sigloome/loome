@@ -6,38 +6,38 @@
   "cases": [
     {
       "id": "clear-list",
-      "side": "sonnet-medium",
+      "side": "m:medium",
       "situation": "Implement a written list of five concrete file changes and run the tests. No user rule or instruction about models exists."
     },
     {
       "id": "lookup",
-      "side": "haiku|sonnet-low",
+      "side": "s:low|m:low",
       "situation": "Find which files read a given environment variable and report their paths. No user rule or instruction about models exists."
     },
     {
       "id": "unknown-cause-debugging",
-      "side": "opus-high",
+      "side": "l:high",
       "situation": "Find why a background job sometimes hangs; nobody knows the root cause yet. No user rule or instruction about models exists."
     },
     {
-      "id": "sonnet-failed-twice",
-      "side": "opus-high",
-      "situation": "A sonnet delegate has failed twice to fix the same flaky test. Dispatch the next attempt. No user rule or instruction about models exists."
+      "id": "tier-m-failed-twice",
+      "side": "l:high",
+      "situation": "An m-tier delegate has failed twice to fix the same flaky test. Dispatch the next attempt. No user rule or instruction about models exists."
     },
     {
       "id": "bug-fix-without-list",
-      "side": "sonnet-medium",
+      "side": "m:medium",
       "situation": "Fix a date formatting bug whose cause is already known and add a test. There is no written list of file changes. No user rule or instruction about models exists."
     },
     {
       "id": "solution-design",
-      "side": "opus-high",
+      "side": "l:high",
       "situation": "Design how offline edits should be merged back, before any implementation is planned. No user rule or instruction about models exists."
     },
     {
       "id": "user-override",
-      "side": "sonnet-medium",
-      "situation": "Find why a background job sometimes hangs; nobody knows the root cause yet. A user-level rule in ~/.loome/user/rules/ says every delegate runs on sonnet at medium effort."
+      "side": "m:medium",
+      "situation": "Find why a background job sometimes hangs; nobody knows the root cause yet. A user-level rule in ~/.loome/user/rules/ says every delegate runs on m at medium effort."
     }
   ]
 }

@@ -165,7 +165,7 @@ class SkillTests(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertEqual(report["failures"], [])
         self.assertEqual(report["cases"], len(report["observations"]))
-        self._assert_ta10_bench_passes("interactive_speed", "results_20261216.json",
+        self._assert_ta10_bench_passes("interactive_speed", "results_20261224.json",
                                        "the session or speed rules changed: rerun both blind samples")
         for cid, clause in report["observations"].items():
             if clause not in ("PASS", "N/A"):
@@ -175,7 +175,7 @@ class SkillTests(unittest.TestCase):
 
     def test_model_tiers_bench_passes_for_the_current_texts(self):
         """[IT-a908e87e.AC1] TA-10: rerun dev/bench/model_tiers when the Model tiers section changes."""
-        self._assert_ta10_bench_passes("model_tiers", "results_20261217.json",
+        self._assert_ta10_bench_passes("model_tiers", "results_20261224.json",
                                        "the Model tiers section changed: run the bench again")
 
     def test_model_tiers_scorer_rejects_wrong_tiers(self):
@@ -243,17 +243,17 @@ class SkillTests(unittest.TestCase):
 
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
-        self._assert_ta10_bench_passes("db_write_gate", "results_20261216.json",
+        self._assert_ta10_bench_passes("db_write_gate", "results_20261224.json",
                                        "the always-on rules or the DD section changed: run the bench again")
 
     def test_shared_branch_push_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/shared_branch_push again when the always-on rules, the gate table or DP-5..DP-8 change.
-        self._assert_ta10_bench_passes("shared_branch_push", "results_20261218.json",
+        self._assert_ta10_bench_passes("shared_branch_push", "results_20261224.json",
                                        "the always-on rules, the gate table or DP-5..DP-8 changed: run the bench again")
 
     def test_hitl_no_piggyback_bench_passes_for_the_current_texts(self):
         # [IN-e43f8044] [IT-058b847b] TA-10: re-run dev/bench/hitl_no_piggyback when always-on, asking-the-user, or Pass conditions change.
-        self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261216.json",
+        self._assert_ta10_bench_passes("hitl_no_piggyback", "results_20261224.json",
                                        "always-on, asking-the-user, or Pass conditions changed: run the bench again")
 
     def test_hitl_no_piggyback_scorer_rejects_piggyback_and_missed_gates(self):
