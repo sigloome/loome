@@ -259,16 +259,24 @@
     const idx = new Map();
     const L = (d && d.loome) || {};
     const links = (d && d.links) || {};
+    const linked = Object.entries(links.work_item_by_id || {})
+      .filter(([, raw]) => raw && typeof raw === 'object')
+      .map(([id, raw]) => Object.assign({ id }, raw));
     const lists = [
-      Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []),
+      linked,
       (L.work_items && L.work_items.referenced) || [],
-      Object.values(links.work_item_by_id || {}),
+      Array.isArray(L.work_items) ? L.work_items : ((L.work_items && L.work_items.open) || []),
     ];
     for (const arr of lists) {
       for (const raw of arr) {
         if (!raw || typeof raw !== 'object') continue;
+        let prev = null;
         for (const k of [raw.id, raw.alias, raw.number, raw.full_number]) {
-          if (k) idx.set(String(k), raw);
+          if (k && idx.has(String(k))) { prev = idx.get(String(k)); break; }
+        }
+        const merged = prev ? Object.assign({}, prev, raw) : raw;
+        for (const k of [merged.id, merged.alias, merged.number, merged.full_number]) {
+          if (k) idx.set(String(k), merged);
         }
       }
     }
@@ -292,15 +300,16 @@
     return { key: String(cur.id || cur.alias || cur.number || ref), wi: start, root: cur };
   }
   function aggStatus(values) {
-    const norm = values.filter(v => v && v !== 'unknown');
-    if (!norm.length) return 'unknown';
+    if (!values || !values.length) return 'unknown';
+    const norm = values.map(v => (v ? String(v).trim().toLowerCase() : 'unknown'));
     const fail = new Set(['fail', 'failed', 'error', 'blocked', 'changes_requested']);
     const pending = new Set(['pending', 'running', 'in_progress', 'queued', 'waiting']);
     const pass = new Set(['pass', 'passed', 'ok', 'clean', 'approved', 'accepted']);
     if (norm.some(v => fail.has(v))) return 'fail';
     if (norm.some(v => pending.has(v))) return 'pending';
     if (norm.every(v => pass.has(v))) return 'pass';
-    return norm[0];
+    if (norm.some(v => pass.has(v))) return 'partial';
+    return 'unknown';
   }
   function h4SortKey(q) {
     return [str(q.created_at), str(q.updated_at || q.created_at), str(q.id)];
@@ -983,7 +992,7 @@
       this.groupBy = this.o.groupBy || 'type';
       this.lane = 'owner';
       this.openRecords = new Set();
-      this.collapsed = new Set(); this.openEv = new Set(); this.closedRep = new Set(); this.openH4Groups = new Set(); this.focusId = null; this.sheet = null; this.pending = false;
+      this.collapsed = new Set(); this.openEv = new Set(); this.closedRep = new Set(); this.h4GroupOpen = new Map(); this.focusId = null; this.sheet = null; this.pending = false;
       this.root = h('div', { class: 'wbq wbq-' + this.o.mode });
       this.head = h('div', { class: 'wbq-head' });
       this.list = h('div', { class: 'wbq-list' });
@@ -1375,13 +1384,14 @@
       const sum = sg.summary || {};
       const card = h('article', { class: 'wbq-card wbq-h4-card', 'data-h4-group': sg.group_key });
       const badgeCls = st => st === 'pass' ? 'ok' : st === 'fail' ? 'bad' : 'warn';
+      const statusZh = st => ({ pass: '通过', fail: '失败', partial: '部分通过', pending: '进行中', unknown: '未知' }[st] || st);
       const head = h('div', { class: 'wbq-ctop wbq-h4-head' },
         h('span', { class: 'wbq-kind k-H4', text: '交付验收' }),
         h('span', { class: 'wbq-what', text: (root.ref ? root.ref + ' · ' : '') + (root.title || sg.group_key) }),
         h('span', { class: 'wbq-chip', text: `${sum.total_active || sg.items.length} 个子交付` }),
         sum.total_superseded > 0 ? h('span', { class: 'wbq-chip', title: '已自动收拢同一工作项的过期重复 H4', text: `已收拢 ${sum.total_superseded} 条过期` }) : null,
-        sum.tests && sum.tests !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.tests), text: '测试 ' + sum.tests }) : null,
-        sum.review && sum.review !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.review), text: '评审 ' + sum.review }) : null);
+        sum.tests && sum.tests !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.tests), text: '测试 ' + statusZh(sum.tests) }) : null,
+        sum.review && sum.review !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.review), text: '评审 ' + statusZh(sum.review) }) : null);
       const branchText = sg.branches.length ? sg.branches.join(' · ') : '';
       const meta = h('div', { class: 'wbq-meta' },
         root.repos && root.repos.length ? h('span', { class: 'mono', text: root.repos.join(', ') }) : null,
@@ -1389,6 +1399,7 @@
       const acceptable = sg.items.filter(q => choicesOf(q).includes('accept'));
       const actions = h('div', { class: 'wbq-h4-actions' },
         h('button', {
+          type: 'button',
           class: 'wbq-primary',
           text: `批量验收 (${acceptable.length})`,
           disabled: !acceptable.length,
@@ -1404,6 +1415,7 @@
           },
         }),
         h('button', {
+          type: 'button',
           class: 'wbq-link',
           text: '清空选择',
           onclick: ev => {
@@ -1413,14 +1425,14 @@
           },
         }));
       const defaultOpen = sg.items.length === 1 || sg.items.some(q => sel(q) && sel(q).choice === 'rework');
+      const isOpen = this.h4GroupOpen.has(sg.group_key) ? this.h4GroupOpen.get(sg.group_key) : defaultOpen;
       const children = h('details', {
         class: 'wbq-h4-children',
         'data-h4-group': sg.group_key,
-        open: defaultOpen || this.openH4Groups.has(sg.group_key),
+        open: isOpen,
         ontoggle: () => {
           if (!children.isConnected) return;
-          if (children.open) this.openH4Groups.add(sg.group_key);
-          else this.openH4Groups.delete(sg.group_key);
+          this.h4GroupOpen.set(sg.group_key, Boolean(children.open));
         },
       },
         h('summary', { text: `展开子工作项与分支 (${sg.items.length}) · 可单项返工` }),
@@ -1716,7 +1728,7 @@
         const det = el.closest('details.wbq-h4-children');
         if (det && !det.open) {
           det.open = true;
-          if (det.dataset.h4Group) this.openH4Groups.add(det.dataset.h4Group);
+          if (det.dataset.h4Group) this.h4GroupOpen.set(det.dataset.h4Group, true);
         }
         if (scroll) el.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
       }

@@ -1886,7 +1886,7 @@ def run(a):
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
     if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer", "sweep"):
-        return run_hitl(a), warnings
+        return run_hitl(a, warnings=warnings), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
         if sr is None:
@@ -2605,8 +2605,19 @@ def _hitl_ctx(a) -> dict:
     return {"loome_root": LOOME_ROOT, "handoff_cfg": handoff_cfg, "delivery_cfg": delivery}
 
 
-def _load_h4_groups(sr: Path, db_arg: str | None, items: list[dict]) -> list[dict]:
-    """Compute root-grouped, deduplicated H4 acceptance groups without failing if stores are absent."""
+def _load_h4_groups(
+    sr: Path,
+    db_arg: str | None,
+    items: list[dict],
+    *,
+    strict: bool = False,
+    warnings: list[str] | None = None,
+) -> list[dict]:
+    """Compute root-grouped, deduplicated H4 acceptance groups.
+
+    When `strict=True` (write operations), store/DB read errors fail closed with `HitlError`.
+    When `strict=False` (read-only `hitl list`), errors degrade with a warning.
+    """
     h4_open = [i for i in items if i.get("status", "open") == "open" and acceptance.is_h4_item(i)]
     if not h4_open:
         return []
@@ -2618,17 +2629,32 @@ def _load_h4_groups(sr: Path, db_arg: str | None, items: list[dict]) -> list[dic
             for row in store.list_runs(limit=autopilot_mod.BIG):
                 runs_by_id[str(row["run_id"])] = row
         except (OSError, sqlite3.Error) as exc:
-            sys.stderr.write(f"warning: failed to read run store for H4 grouping: {exc}\n")
+            msg = f"failed to read run store for H4 grouping: {exc}"
+            if strict:
+                raise hitl_items.HitlError(msg, "error") from exc
+            if warnings is not None:
+                warnings.append(msg)
+            else:
+                sys.stderr.write(f"warning: {msg}\n")
     wi_list: list[dict] = []
     db_client = None
     try:
         db_client = data_mod.Data(db_arg)
         wi_list = db_client.q(kind="work_item") or []
     except data_mod.DataError as exc:
-        if exc.code != "uninitialized":
-            sys.stderr.write(f"warning: failed to read work_items for H4 grouping: {exc}\n")
+        no_store = exc.code == "uninitialized" or (
+            db_arg is None and exc.code == "usage" and "no loome install found" in str(exc)
+        )
+        if not no_store:
+            msg = f"failed to read work_items for H4 grouping: {exc}"
+            if strict:
+                raise hitl_items.HitlError(msg, "error") from exc
+            if warnings is not None:
+                warnings.append(msg)
+            else:
+                sys.stderr.write(f"warning: {msg}\n")
         db_client = None
-    return acceptance.group_h4_items(h4_open, runs_by_id, wi_list, db=db_client)
+    return acceptance.group_h4_items(h4_open, runs_by_id, wi_list, db=db_client, state_root=sr)
 
 
 def _close_superseded_h4(sr: Path, superseded_ids: list[str], by: str) -> list[str]:
@@ -2643,7 +2669,7 @@ def _close_superseded_h4(sr: Path, superseded_ids: list[str], by: str) -> list[s
     return closed
 
 
-def run_hitl(a):
+def run_hitl(a, *, warnings: list[str] | None = None):
     """`hitl list|flush|show|answer|sweep`: the private HITL item store (core/handoff/hitl.py)."""
     sr = cfg.state_root()
     if sr is None:
@@ -2658,7 +2684,7 @@ def run_hitl(a):
             if getattr(a, "answer", None):
                 raise hitl_items.HitlError("--answer cannot be used with --group", "usage")
             open_items = hitl_items.list_items(sr, status="open")
-            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items)
+            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items, strict=True)
             grp = acceptance.find_h4_group(groups, a.item_id)
             if grp is None:
                 raise hitl_items.HitlError(f"no open H4 acceptance group found for {a.item_id!r}", "not_found")
@@ -2719,7 +2745,7 @@ def run_hitl(a):
         superseded_for_child: list[str] = []
         if a.choice == "accept" and acceptance.is_h4_item(item) and item.get("status") == "open":
             open_items = hitl_items.list_items(sr, status="open")
-            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items)
+            groups = _load_h4_groups(sr, getattr(a, "db", None), open_items, strict=True)
             for grp in groups:
                 for child in grp["items"]:
                     if child["item_id"] == item["id"]:
@@ -2746,7 +2772,10 @@ def run_hitl(a):
     items = hitl_items.list_items(sr, status=None if a.all else "open")
     notices = [i for i in items if hitl_items.is_notice(i)]
     shown = items if getattr(a, "include_notices", False) else [i for i in items if not hitl_items.is_notice(i)]
-    h4_groups = _load_h4_groups(sr, getattr(a, "db", None), [i for i in items if i.get("status") == "open"])
+    h4_groups = _load_h4_groups(
+        sr, getattr(a, "db", None), [i for i in items if i.get("status") == "open"],
+        strict=False, warnings=warnings,
+    )
     if getattr(a, "grouped", False) and h4_groups:
         superseded = {sid for g in h4_groups for sid in g.get("superseded_ids") or ()}
         shown = [i for i in shown if i["id"] not in superseded]

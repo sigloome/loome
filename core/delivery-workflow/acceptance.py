@@ -10,7 +10,10 @@ Standard library only.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import subprocess
+from pathlib import Path
 
 import apply_review
 import config as cfg
@@ -268,8 +271,48 @@ def _extract_test_status(wi: dict | None, wi_ref: str | None, testruns_by_target
     return "unknown"
 
 
-def _extract_review_status(run: dict | None) -> str:
-    """Return structural review/acceptance verdict from real `start_args.autopilot` fields if present."""
+def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
+    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
+    if state_root is None or not isinstance(rel_path, str) or not rel_path.strip():
+        return None
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        return None
+    try:
+        base = Path(state_root).resolve()
+        cur = base
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                return None
+        target = (base / rel).resolve()
+        if base not in target.parents:
+            return None
+        fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                os.close(fd)
+                return None
+            fh = os.fdopen(fd, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
+            raw = fh.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    code = data.get("code")
+    return str(code).strip().lower() if isinstance(code, str) and code.strip() else None
+
+
+def _extract_review_status(run: dict | None, state_root: Path | str | None = None) -> str:
+    """Return structural review/acceptance verdict from persisted review verdict or `start_args.autopilot`."""
     if not isinstance(run, dict):
         return "unknown"
     sa = run.get("start_args")
@@ -281,26 +324,34 @@ def _extract_review_status(run: dict | None) -> str:
     ap = sa.get("autopilot") if isinstance(sa, dict) else None
     if not isinstance(ap, dict):
         return "unknown"
+    code = _read_review_verdict_code(state_root, ap.get("review"))
+    if code == "clean":
+        return "pass"
+    if code in ("must_fix", "malformed", "error", "failed", "fail"):
+        return "fail"
     if ap.get("accepted") == "agent":
         return "pass"
-    if ap.get("review_must_fix") or ap.get("auto_continue_stopped") in ("max_attempts", "loop_detected"):
+    if ap.get("auto_continue_stopped"):
         return "fail"
     return "unknown"
 
 
 def _aggregate_status(values: list[str]) -> str:
-    norm = [v for v in values if v and v != "unknown"]
-    if not norm:
+    if not values:
         return "unknown"
+    norm = [str(v).strip().lower() if v else "unknown" for v in values]
     fail_set = {"fail", "failed", "error", "blocked", "changes_requested"}
     pending_set = {"pending", "running", "in_progress", "queued", "waiting"}
+    pass_set = {"pass", "passed", "ok", "clean", "approved", "accepted"}
     if any(v in fail_set for v in norm):
         return "fail"
     if any(v in pending_set for v in norm):
         return "pending"
-    if all(v in {"pass", "passed", "ok", "clean", "approved", "accepted"} for v in norm):
+    if all(v in pass_set for v in norm):
         return "pass"
-    return norm[0]
+    if any(v in pass_set for v in norm):
+        return "partial"
+    return "unknown"
 
 
 def _item_sort_key(item: dict) -> tuple[str, str, str]:
@@ -317,6 +368,8 @@ def _child_entry(
     wi: dict | None,
     superseded_ids: list[str],
     testruns_by_target: dict[str, dict],
+    *,
+    state_root: Path | str | None = None,
 ) -> dict:
     origin = item.get("origin") or {}
     outcome = item.get("outcome") if isinstance(item.get("outcome"), dict) else None
@@ -341,7 +394,7 @@ def _child_entry(
         "branch": branch,
         "repos": repos,
         "test_status": _extract_test_status(wi, wi_ref, testruns_by_target),
-        "review_status": _extract_review_status(run),
+        "review_status": _extract_review_status(run, state_root=state_root),
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at") or item.get("created_at"),
         "superseded_ids": list(superseded_ids),
@@ -355,6 +408,7 @@ def group_h4_items(
     work_items_list: list[dict] | None = None,
     *,
     db=None,
+    state_root: Path | str | None = None,
 ) -> list[dict]:
     """Deduplicate open H4 items per work item and aggregate them by root (parent) work item.
 
@@ -362,16 +416,21 @@ def group_h4_items(
     older ones are recorded in `superseded_ids`. Active H4 items sharing the same root work item
     are returned as one group with child items, branch summary, and test/review rollup.
     """
+    open_h4 = [
+        item for item in (hitl_items or ())
+        if isinstance(item, dict)
+        and item.get("id")
+        and item.get("status", "open") == "open"
+        and is_h4_item(item)
+    ]
+    if not open_h4:
+        return []
     runs = runs_by_id or {}
     wi_index = build_work_item_index(work_items_list)
     testruns_by_target = _index_testruns_by_target(db)
 
     by_work_item: dict[str, list[tuple[dict, dict | None, dict | None, str, dict | None]]] = {}
-    for item in hitl_items or ():
-        if not isinstance(item, dict) or not item.get("id"):
-            continue
-        if item.get("status", "open") != "open" or not is_h4_item(item):
-            continue
+    for item in open_h4:
         origin = item.get("origin") or {}
         run_id = origin.get("run_id")
         run = runs.get(str(run_id)) if run_id else None
@@ -404,7 +463,7 @@ def group_h4_items(
         candidates.sort(key=lambda t: _item_sort_key(t[0]), reverse=True)
         latest_item, latest_run, latest_wi, group_key, root_wi = candidates[0]
         superseded_ids = [t[0]["id"] for t in candidates[1:]]
-        child = _child_entry(latest_item, latest_run, latest_wi, superseded_ids, testruns_by_target)
+        child = _child_entry(latest_item, latest_run, latest_wi, superseded_ids, testruns_by_target, state_root=state_root)
 
         grp = grouped.get(group_key)
         if grp is None:

@@ -76,7 +76,8 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     }
     ap = section("autopilot", lambda: autopilot.status(sr, reader=reader, now=now), {})
     warnings.extend(ap.get("warnings") or [])
-    runs = section("runs", lambda: _runs(sr), {})
+    raw_runs = section("runs", lambda: _runs_raw(sr), [])
+    runs = _project_runs(raw_runs)
     hitl_items = section("hitl", lambda: _hitl(sr), [])
     notices = section("notices", lambda: _notices(sr), [])
     # Items a run or a decision points at are always listed, so the page can draw them.
@@ -84,11 +85,11 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
     wi_data = (section("work_items", lambda: _work_items(db, project, full, keep, sr=sr, repro_cannot=repro_cannot), empty_work_items)
                if db else empty_work_items)
-    runs_by_id = {str(r["run_id"]): r for rows in runs.values() for r in rows if r.get("run_id")}
+    runs_by_id = {str(r["run_id"]): r for r in raw_runs if r.get("run_id")}
     wi_all_briefs = [*(wi_data.get("open") or ()), *(wi_data.get("referenced") or ())]
     h4_groups = section(
         "h4_groups",
-        lambda: acceptance.group_h4_items(hitl_items, runs_by_id, wi_all_briefs, db=db),
+        lambda: acceptance.group_h4_items(hitl_items, runs_by_id, wi_all_briefs, db=db, state_root=sr),
         [],
     )
     return {
@@ -153,14 +154,22 @@ def _callbacks_pending(sr: Path) -> dict[str, list[dict]]:
     return {"drafts": drafts_out, "relay": relay_out}
 
 
-def _runs(sr: Path) -> dict[str, list[dict]]:
+def _runs_raw(sr: Path) -> list[dict]:
     path = default_db_path(sr)
     if not path.is_file():
-        return {}
+        return []
+    return list(RunStore(path, read_only=True).list_runs(limit=autopilot.BIG))
+
+
+def _project_runs(rows: list[dict]) -> dict[str, list[dict]]:
     out: dict[str, list[dict]] = {}
-    for row in RunStore(path, read_only=True).list_runs(limit=autopilot.BIG):
+    for row in rows:
         out.setdefault(row["status"], []).append({k: row.get(k) for k in RUN_KEYS})
     return out
+
+
+def _runs(sr: Path) -> dict[str, list[dict]]:
+    return _project_runs(_runs_raw(sr))
 
 
 def _hitl(sr: Path) -> list[dict]:

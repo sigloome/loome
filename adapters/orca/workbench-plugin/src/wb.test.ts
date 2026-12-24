@@ -1422,7 +1422,7 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
     mount: (c: QEl, d: unknown, o: unknown) => {
       list: QEl
       focusId: string | null
-      openH4Groups: Set<string>
+      h4GroupOpen: Map<string, boolean>
       render: () => void
     }
     groupH4: (d: unknown) => Array<Record<string, unknown>>
@@ -1450,6 +1450,9 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
   const groups = WBQ.groupH4(data)
   assert.equal(groups.length, 1)
   assert.equal(groups[0].group_key, 'wi-root')
+  const summary = groups[0].summary as Record<string, unknown>
+  assert.equal(summary.tests, 'pass', 'all children pass -> tests=pass')
+  assert.equal(summary.review, 'partial', 'mixed pass+unknown -> review=partial (never pass)')
 
   const container = makeEl('div')
   const inst = WBQ.mount(container, data, { mode: 'inline', outline: false, keyboard: true })
@@ -1468,7 +1471,7 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
   // User expands <details>, triggers toggle, and re-render preserves open state.
   det1.open = true
   det1.dispatch('toggle')
-  assert.ok(inst.openH4Groups.has('wi-root'), 'openH4Groups must record expanded group')
+  assert.equal(inst.h4GroupOpen.get('wi-root'), true, 'h4GroupOpen must record expanded group')
   inst.render()
   const det2 = findDetails(inst.list)
   assert.ok(det2 && det2.open === true, 'expanded H4 details must stay open across render()')
@@ -1480,4 +1483,61 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
   keyHandler({ key: 'j', target: container, preventDefault() {}, stopImmediatePropagation() {} })
   assert.equal(inst.focusId, 'H-a')
   assert.equal(det2.open, true, 'focusing a child H4 card must open its enclosing details')
+
+  // Regression: collapsing a 1-child group (defaultOpen=true) persists as closed across render().
+  const singleData = {
+    questions: [
+      { id: 'H-one', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'Single', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r-one' }, created_at: '2026-12-24T01:00:00Z' },
+    ],
+    loome: {
+      h4_groups: [{
+        group_key: 'wi-one',
+        root_work_item: { id: 'wi-one', ref: 'WI-ONE', title: 'Single Root', repos: ['loome'] },
+        superseded_ids: [],
+        items: [{ item_id: 'H-one', work_item_ref: 'WI-ONE', branch: 'feat/one', test_status: 'pass', review_status: 'pass', superseded_ids: [] }],
+      }],
+    },
+  }
+  const singleContainer = makeEl('div')
+  const singleInst = WBQ.mount(singleContainer, singleData, { mode: 'inline', outline: false, keyboard: false })
+  const sDet1 = findDetails(singleInst.list)
+  assert.ok(sDet1 && sDet1.open === true, '1-child group starts open')
+  sDet1.open = false
+  sDet1.dispatch('toggle')
+  assert.equal(singleInst.h4GroupOpen.get('wi-one'), false)
+  singleInst.render()
+  const sDet2 = findDetails(singleInst.list)
+  assert.ok(sDet2 && Boolean(sDet2.open) === false, 'collapsed 1-child group must stay closed across render()')
+
+  // Regression: links.work_item_by_id must not clobber parent/repos from loome.work_items.open.
+  const clientFallbackData = {
+    questions: [
+      { id: 'H-fb1', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'FB 1', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r-fb1' }, created_at: '2026-12-24T01:00:00Z' },
+      { id: 'H-fb2', status: 'open', hitl_type: 'acceptance_release', gate: 'H4', title: 'FB 2', choices: ['accept', 'rework'], origin: { kind: 'run', mode: 'question', run_id: 'r-fb2' }, created_at: '2026-12-24T02:00:00Z' },
+    ],
+    loome: {
+      runs: {
+        ready: [
+          { run_id: 'r-fb1', work_item_ref: 'wi-c1', branch: 'feat/fb1' },
+          { run_id: 'r-fb2', work_item_ref: 'wi-c2', branch: 'feat/fb2' },
+        ],
+      },
+      work_items: {
+        open: [
+          { id: 'wi-epic', alias: 'WI-EPIC', title: 'Epic', repos: ['repo-a', 'repo-b'] },
+          { id: 'wi-c1', alias: 'WI-C1', parent: 'wi-epic', title: 'C1', repos: ['repo-a'] },
+          { id: 'wi-c2', alias: 'WI-C2', parent: 'wi-epic', title: 'C2', repos: ['repo-b'] },
+        ],
+      },
+    },
+    links: {
+      work_item_by_id: {
+        'wi-c1': { title: 'C1', status: 'verifying' },
+        'wi-c2': { title: 'C2', status: 'verifying' },
+      },
+    },
+  }
+  const fbGroups = WBQ.groupH4(clientFallbackData)
+  assert.equal(fbGroups.length, 1, 'client fallback must resolve parent through open work_items even when links.work_item_by_id omits parent')
+  assert.equal((fbGroups[0].root_work_item as Record<string, unknown>).id, 'wi-epic')
 })

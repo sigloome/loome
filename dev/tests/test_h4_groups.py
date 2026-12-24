@@ -170,6 +170,62 @@ class H4GroupingUnitTests(unittest.TestCase):
         self.assertEqual(len(groups), 1)
         self.assertEqual(groups[0]["item_ids"], ["H-aaaa"])
 
+    def test_aggregate_status_never_drops_unknown_before_pass(self):
+        self.assertEqual(acceptance._aggregate_status(["pass", "pass"]), "pass")
+        self.assertEqual(acceptance._aggregate_status(["pass", "unknown"]), "partial")
+        self.assertEqual(acceptance._aggregate_status(["unknown", "unknown"]), "unknown")
+        self.assertEqual(acceptance._aggregate_status(["pass", "pending"]), "pending")
+        self.assertEqual(acceptance._aggregate_status(["pass", "fail"]), "fail")
+        self.assertEqual(acceptance._aggregate_status([]), "unknown")
+
+    def test_group_h4_items_skips_db_when_no_open_h4_items(self):
+        class SpyDb:
+            def __init__(self):
+                self.calls = 0
+
+            def q(self, **kwargs):
+                self.calls += 1
+                return []
+
+        spy = SpyDb()
+        non_h4 = [
+            {
+                "id": "H-h6", "hitl_type": "run_stopped", "gate": "H6", "status": "open",
+                "choices": ["continue"], "origin": {"kind": "run", "run_id": "r1"},
+            },
+            {
+                "id": "H-closed", "hitl_type": "acceptance_release", "gate": "H4", "status": "closed",
+                "choices": ["accept", "rework"], "origin": {"kind": "run", "run_id": "r2"},
+            },
+        ]
+        self.assertEqual(acceptance.group_h4_items(non_h4, {}, [], db=spy), [])
+        self.assertEqual(spy.calls, 0)
+
+    def test_extract_review_status_reads_persisted_verdict_and_rejects_traversal(self):
+        with tempfile.TemporaryDirectory() as td:
+            sr = Path(td) / "state"
+            rev_dir = sr / "local" / "autopilot" / "reviews"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / "clean.json").write_text(json.dumps({"code": "clean"}), encoding="utf-8")
+            (rev_dir / "must_fix.json").write_text(json.dumps({"code": "must_fix"}), encoding="utf-8")
+            (rev_dir / "malformed.json").write_text(json.dumps({"code": "malformed"}), encoding="utf-8")
+            outside = Path(td) / "outside.json"
+            outside.write_text(json.dumps({"code": "clean"}), encoding="utf-8")
+
+            r_clean = {"start_args": json.dumps({"autopilot": {"review": "local/autopilot/reviews/clean.json"}})}
+            r_mf = {"start_args": json.dumps({"autopilot": {"review": "local/autopilot/reviews/must_fix.json"}})}
+            r_mal = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/malformed.json"}}}
+            r_trav = {"start_args": {"autopilot": {"review": "../../outside.json"}}}
+            r_stopped = {"start_args": {"autopilot": {"auto_continue_stopped": "max_attempts"}}}
+            r_agent = {"start_args": {"autopilot": {"accepted": "agent"}}}
+
+            self.assertEqual(acceptance._extract_review_status(r_clean, state_root=sr), "pass")
+            self.assertEqual(acceptance._extract_review_status(r_mf, state_root=sr), "fail")
+            self.assertEqual(acceptance._extract_review_status(r_mal, state_root=sr), "fail")
+            self.assertEqual(acceptance._extract_review_status(r_trav, state_root=sr), "unknown")
+            self.assertEqual(acceptance._extract_review_status(r_stopped, state_root=sr), "fail")
+            self.assertEqual(acceptance._extract_review_status(r_agent, state_root=sr), "pass")
+
 
 class H4CliAndDashboardTests(unittest.TestCase):
     def setUp(self):
@@ -339,13 +395,30 @@ class H4CliAndDashboardTests(unittest.TestCase):
         root_id, root_ref, h1_old, h1_new, h2 = self._seed_store_and_runs()
         db = data_mod.Data(self.db_path)
 
-        # End-to-end landscape.snapshot() -> dashboard.from_snapshot()
+        # End-to-end landscape.snapshot() -> dashboard.from_snapshot() with real persisted review verdicts
+        rev_dir = self.sr / "local" / "autopilot" / "reviews"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        (rev_dir / "sub1.json").write_text(json.dumps({"code": "clean"}), encoding="utf-8")
+        (rev_dir / "sub2.json").write_text(json.dumps({"code": "clean"}), encoding="utf-8")
+        store = RunStore(default_db_path(self.sr))
+        store.set_fields("run-sub1-v2", start_args=json.dumps({
+            "autopilot": {"review": "local/autopilot/reviews/sub1.json"},
+        }))
+        store.set_fields("run-sub2", start_args=json.dumps({
+            "autopilot": {"review": "local/autopilot/reviews/sub2.json"},
+        }))
+
         snap = landscape.snapshot(self.sr, db=db)
         self.assertEqual(len(snap["h4_groups"]), 1)
         self.assertEqual(snap["h4_groups"][0]["root_work_item"]["id"], root_id)
+        self.assertEqual(snap["h4_groups"][0]["summary"]["review"], "pass")
+        for rows in snap["runs"].values():
+            for row in rows:
+                self.assertNotIn("start_args", row)
         vm = dashboard.from_snapshot(snap, self.sr)
         self.assertEqual(len(vm["h4_groups"]), 1)
         self.assertEqual(vm["h4_groups"][0]["superseded_ids"], [h1_old["id"]])
+        self.assertEqual(vm["h4_groups"][0]["summary"]["review"], "pass")
         self.assertIn("ungroupedNeeds", workbench_server.INDEX_HTML)
 
         # Real HTTP POST /api/actions on WorkbenchHTTPServer
@@ -385,6 +458,72 @@ class H4CliAndDashboardTests(unittest.TestCase):
         self.assertEqual(hitl.get(self.sr, h1_old["id"])["close_reason"], "superseded")
         self.assertEqual(hitl.get(self.sr, h1_new["id"])["answer"], "accept")
         self.assertEqual(hitl.get(self.sr, h2["id"])["answer"], "accept")
+
+    def test_cli_group_answer_partial_failure_reports_answered_and_errors(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import delivery as delivery_mod
+
+        _root_id, root_ref, _h1_old, h1_new, h2 = self._seed_store_and_runs()
+        orig_answer = hitl.answer
+
+        def flaky_answer(sr, item_id, choice, **kwargs):
+            if item_id == h2["id"]:
+                raise hitl.HitlError("already closed with 'rework'", "conflict")
+            return orig_answer(sr, item_id, choice, **kwargs)
+
+        args = SimpleNamespace(
+            hitlcmd="answer", item_id=root_ref, choice="accept", group=True,
+            by="owner", text=None, answer=None, confirm=False, db=str(self.db_path), config=None,
+        )
+        old_sr = os.environ.get("LOOME_STATE_ROOT")
+        os.environ["LOOME_STATE_ROOT"] = str(self.sr)
+        try:
+            with patch.object(delivery_mod.hitl_items, "answer", side_effect=flaky_answer):
+                with self.assertRaises(hitl.HitlError) as ctx:
+                    delivery_mod.run_hitl(args)
+        finally:
+            if old_sr is None:
+                os.environ.pop("LOOME_STATE_ROOT", None)
+            else:
+                os.environ["LOOME_STATE_ROOT"] = old_sr
+
+        err = ctx.exception.extra
+        self.assertEqual(ctx.exception.code, "conflict")
+        self.assertEqual([a["id"] for a in err["answered"]], [h1_new["id"]])
+        self.assertEqual([e["id"] for e in err["errors"]], [h2["id"]])
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "closed")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["status"], "open")
+
+    def test_cli_group_answer_fails_closed_on_corrupt_store_while_list_warns(self):
+        _root_id, root_ref, _h1_old, h1_new, h2 = self._seed_store_and_runs()
+        runs_db = default_db_path(self.sr)
+        runs_db.write_bytes(b"not a sqlite database")
+
+        # Read-only hitl list degrades with a warning in the envelope
+        code, list_out = self.run_cli("--db", str(self.db_path), "hitl", "list")
+        self.assertEqual(code, 0)
+        self.assertTrue(list_out["ok"])
+        self.assertTrue(any("run store" in w for w in list_out.get("warnings", [])))
+
+        # Write hitl answer --group fails closed instead of degrading
+        code, ans_out = self.run_cli(
+            "--db", str(self.db_path), "hitl", "answer", root_ref, "accept", "--group", "--by", "owner"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(ans_out["ok"])
+        self.assertEqual(ans_out["error"]["code"], "error")
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h2["id"])["status"], "open")
+
+        # Single-item H4 accept also fails closed on corrupt run store
+        code, single_out = self.run_cli(
+            "--db", str(self.db_path), "hitl", "answer", h1_new["id"], "accept", "--by", "owner"
+        )
+        self.assertNotEqual(code, 0)
+        self.assertFalse(single_out["ok"])
+        self.assertEqual(single_out["error"]["code"], "error")
+        self.assertEqual(hitl.get(self.sr, h1_new["id"])["status"], "open")
 
 
 class H4QuestionsJsParityTests(unittest.TestCase):
