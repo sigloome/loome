@@ -1080,6 +1080,25 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertTrue(d_low.admit)
         self.assertIsNone(d_low.max_background_slots)
 
+    def test_early_pressure_reacts_to_elevated_cpu(self):
+        """[WI-55bbcdff] early_pressure treats cpu_pct/p_core_pct >= step_down_pct or active cpu_paused as signs."""
+        adm = autopilot_config.load(self.root)["admission"]
+        self.assertEqual(admission.early_pressure(adm, reading(cpu_pct=59.9), self.root, 1000.0), [])
+        signs = admission.early_pressure(adm, reading(cpu_pct=60.0), self.root, 1000.0)
+        self.assertTrue(any("CPU 60.0%" in s for s in signs))
+        p_signs = admission.early_pressure(adm, reading(cpu_pct=20.0, p_core_pct=75.0), self.root, 1000.0)
+        self.assertTrue(any("P-core CPU 75.0%" in s for s in p_signs))
+        self.assertEqual(
+            admission.early_pressure({**adm, "cpu_pause_pct": None}, reading(cpu_pct=90.0), self.root, 1000.0),
+            [],
+        )
+        self.assertEqual(admission.early_pressure(adm, reading(cpu_pct="hot"), self.root, 1000.0), [])
+        # Active CPU hysteresis pause triggers early_pressure even when cpu_pct is absent.
+        self.check(reading(cpu_pct=90.0), now=1000.0)
+        self.check(reading(cpu_pct=90.0), now=1060.0)
+        paused_signs = admission.early_pressure(adm, reading(cpu_pct=20.0), self.root, 1120.0)
+        self.assertTrue(any("hysteresis pause is active" in s for s in paused_signs))
+
     def test_p_core_pct_used_as_primary_signal_when_present(self):
         """[WI-55bbcdff] p_core_pct overrides aggregate cpu_pct as primary CPU signal when available."""
         cfg = autopilot_config.load(self.root)

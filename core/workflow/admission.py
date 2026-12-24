@@ -663,9 +663,10 @@ def early_pressure(
     Pressure "critical" (when `pause_on_pressure` is active); compressed memory at 75% of the
     admission threshold (when configured); swap used at 75% of `swap_used_max_gib` (when
     configured); swap growth at 50% of the admission swap threshold (over the same sample
-    window). `cfg` is the `admission` config section. Reads the samples file, never writes it.
-    A disabled threshold, a missing reading or a bad value contributes no sign (admission itself
-    fails closed on those).
+    window); active CPU hysteresis pause or CPU% at or above `cpu_step_down_pct` (when
+    `cpu_pause_pct` is active). `cfg` is the `admission` config section. Reads the samples
+    and state files, never writes them. A disabled threshold, a missing reading or a bad value
+    contributes no sign (admission itself fails closed on those).
     """
     signs: list[str] = []
     try:
@@ -691,6 +692,19 @@ def early_pressure(
                 growth = int(_num(swap, "swap_used")) - min(s["swap_used"] for s in kept)
                 if growth >= 0.5 * _num(growth_gib, "swap_growth_gib") * GIB:
                     signs.append(f"swap grew {_fmt_gib(growth)}, at 50% of its limit")
+        if cfg.get("cpu_pause_pct") is not None:
+            st, _symlinked = _load_state(_state_path(Path(state_root)), [])
+            if st.get("cpu_paused"):
+                signs.append("CPU hysteresis pause is active")
+            p_raw = readings.get("p_core_pct")
+            c_raw = readings.get("cpu_pct")
+            sig_label, sig_raw = ("P-core CPU", p_raw) if p_raw is not None else ("CPU", c_raw)
+            step_cfg = cfg.get("cpu_step_down_pct")
+            if sig_raw is not None and step_cfg is not None:
+                sig_pct = _pct(sig_raw, "p_core_pct" if p_raw is not None else "cpu_pct")
+                step_pct = _pct(step_cfg, "cpu_step_down_pct")
+                if sig_pct >= step_pct:
+                    signs.append(f"{sig_label} {sig_pct:.1f}% is at or above step-down threshold {step_pct:.1f}%")
     except (TypeError, ValueError):
         pass
     return signs

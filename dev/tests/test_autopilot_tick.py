@@ -3828,5 +3828,138 @@ class QueueStallFixTests(Base):
         self.assertIn("WI-999", ns[0]["title"])
 
 
+class CpuAdmissionAndStarvationIntegrationTests(Base):
+    """[WI-55bbcdff] End-to-end reader -> admission -> autopilot integration tests."""
+
+    def _ready_item(self, item_id: str, alias: str, *, repos=("repo",), auto_start: bool = True) -> dict:
+        return {
+            "id": item_id,
+            "alias": alias,
+            "title": f"Task {alias}",
+            "type": "feature",
+            "repos": list(repos),
+            "auto_start": auto_start,
+        }
+
+    def start_hook(self, item_id: str, run_id: str) -> None:
+        self.started_items.append((item_id, run_id))
+
+    def test_stepped_concurrency_caps_background_launches(self):
+        """[WI-55bbcdff] cpu_pct in [step_down, pause) caps autopilot.tick() background launches to 1."""
+        self.config(enabled=True, slots={"background": 3})
+        repo = self.make_repo()
+
+        class CpuReader(Reader):
+            def read(self):
+                return {**super().read(), "cpu_pct": 70.0, "load_1m": 10.0, "cpu_count": 18}
+
+        items = [self._ready_item("i1", "WI-1"), self._ready_item("i2", "WI-2")]
+        out = self.tick(
+            reader=CpuReader(),
+            intake_ready=lambda: items,
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertTrue(out["admission"]["admit"])
+        self.assertEqual(out["admission"]["max_background_slots"], 1)
+        self.assertEqual(len(self.started_items), 1)
+        self.assertEqual(RunStore(default_db_path(self.sr)).count("background"), 1)
+
+        st = autopilot.status(self.sr, reader=CpuReader())
+        self.assertEqual(st["admission"]["max_background_slots"], 1)
+        self.assertIn("background cap 1", st["text"])
+
+    def test_throttled_tick_and_status_expose_top_processes(self):
+        """[WI-55bbcdff] throttled tick and status surface bounded sanitized top_processes."""
+        self.config(enabled=True, slots={"background": 2})
+
+        class HotReader(Reader):
+            def read(self):
+                return {**super().read(), "disk_free": 1 * GIB, "cpu_pct": 92.0}
+
+            def top_processes(self, limit=5):
+                return [
+                    {"pid": 101, "ppid": 1, "cpu_pct": 88.5, "rss_mib": 512.0,
+                     "name": "/opt/secret/bin/python3?token=abc", "class": "loome_self_apply"},
+                ]
+
+        out = self.tick(reader=HotReader(), intake_ready=lambda: [])
+        self.assertFalse(out["admission"]["admit"])
+        procs = out["admission"]["top_processes"]
+        self.assertEqual(len(procs), 1)
+        self.assertEqual(procs[0]["name"], "python3")
+        self.assertEqual(procs[0]["class"], "loome_self_apply")
+
+        st = autopilot.status(self.sr, reader=HotReader())
+        self.assertFalse(st["admission"]["admit"])
+        self.assertEqual(st["admission"]["top_processes"][0]["name"], "python3")
+        self.assertIn("top: python3(88.5%/loome_self_apply)", st["text"])
+
+    def test_starvation_fires_deduped_notice_and_respects_maintenance_and_launch(self):
+        """[WI-55bbcdff] starvation alerts after threshold, pauses during maintenance, respects cooldown, resets on run."""
+        self.config(
+            enabled=True,
+            slots={"background": 2},
+            admission={"starvation_threshold_min": 30, "starvation_cooldown_min": 60},
+        )
+        t0 = dt.datetime(2026, 12, 24, 1, 0, 0, tzinfo=dt.timezone.utc)
+        stuck = [self._ready_item("i-stuck", "WI-STUCK", repos=("missing-repo",))]
+        resolve_none = lambda _n: None  # noqa: E731
+
+        def starv_notices():
+            return [
+                n for n in hitl.list_items(self.sr, status=None)
+                if (n.get("origin") or {}).get("source") == "autopilot:queue_starvation"
+            ]
+
+        # Active maintenance suppresses starvation even past threshold.
+        maint_path = autopilot.ap_dir(self.sr) / autopilot.ACTIVE_SELF_APPLY_FILE
+        maint_path.parent.mkdir(parents=True, exist_ok=True)
+        maint_path.write_text(json.dumps({
+            "kind": "self-apply",
+            "run_id": "sa-1",
+            "branch": "feat/x",
+            "pid": os.getpid(),
+            "started_at": t0.isoformat(),
+            "boot_time": self.reader.boot,
+        }), encoding="utf-8")
+        self.tick(now=t0, intake_ready=lambda: stuck, resolve_repo=resolve_none)
+        out_m = self.tick(now=t0 + dt.timedelta(minutes=35), intake_ready=lambda: stuck, resolve_repo=resolve_none)
+        self.assertIsNone(out_m["starvation"])
+        self.assertEqual(starv_notices(), [])
+        maint_path.unlink()
+
+        # Without maintenance: T=0 starts timer, T=29m silent, T=30m alerts once.
+        self.assertIsNone(self.tick(now=t0 + dt.timedelta(minutes=40), intake_ready=lambda: stuck, resolve_repo=resolve_none)["starvation"])
+        self.assertIsNone(self.tick(now=t0 + dt.timedelta(minutes=69), intake_ready=lambda: stuck, resolve_repo=resolve_none)["starvation"])
+        out_alert = self.tick(now=t0 + dt.timedelta(minutes=70), intake_ready=lambda: stuck, resolve_repo=resolve_none)
+        self.assertIsNotNone(out_alert["starvation"])
+        self.assertEqual(out_alert["starvation"]["event"], "queue_starvation")
+        self.assertEqual(out_alert["starvation"]["ready_count"], 1)
+        self.assertEqual(len(starv_notices()), 1)
+
+        # Within 60m cooldown -> suppressed.
+        out_cd = self.tick(now=t0 + dt.timedelta(minutes=90), intake_ready=lambda: stuck, resolve_repo=resolve_none)
+        self.assertIsNone(out_cd["starvation"])
+        self.assertEqual(len(starv_notices()), 1)
+
+        # After cooldown (60m past T+70m = T+130m) -> emits second notice.
+        out_again = self.tick(now=t0 + dt.timedelta(minutes=130), intake_ready=lambda: stuck, resolve_repo=resolve_none)
+        self.assertIsNotNone(out_again["starvation"])
+        self.assertEqual(len(starv_notices()), 2)
+
+        # Starting a run resets starvation tracking immediately.
+        repo = self.make_repo()
+        runnable = [self._ready_item("i-go", "WI-GO", repos=("repo",))]
+        out_run = self.tick(
+            now=t0 + dt.timedelta(minutes=131),
+            intake_ready=lambda: runnable,
+            intake_start=self.start_hook,
+            resolve_repo=lambda n: repo if n == "repo" else None,
+        )
+        self.assertIsNone(out_run["starvation"])
+        self.assertEqual(len(self.started_items), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

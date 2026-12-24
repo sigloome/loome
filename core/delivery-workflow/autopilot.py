@@ -71,7 +71,7 @@ import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
-from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduling_history, slot_sizing, slots, stops, wake, worktree_state  # noqa: E402
+from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
@@ -2966,6 +2966,7 @@ class _Ctx:
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
         self.ready_items_once: list[dict] | None = None  # reused once from `_record_slot_sizing`
         self.observed_background_startable: int | None = None  # counted once by `_new_background`
+        self.max_background_slots: int | None = None  # stepped concurrency cap from admission
         self._prep_pending_cache: list[dict] | None = None
         self._prep_pending_loaded: bool = False
         self.repo_skip_checked: set[str] = set()
@@ -2989,8 +2990,11 @@ class _Ctx:
         return self._prep_pending_cache
 
     def limit(self, kind: str) -> int:
-        return slot_sizing.limit(kind, state_root=self.sr, config=self.cfg, readings=self.readings,
-                                 quota_cap=self.quota_cap) - self.reserved[kind]
+        base = slot_sizing.limit(kind, state_root=self.sr, config=self.cfg, readings=self.readings,
+                                 quota_cap=self.quota_cap)
+        if kind == "background" and self.max_background_slots is not None and self.max_background_slots >= 0:
+            base = min(base, self.max_background_slots)
+        return base - self.reserved[kind]
 
     def get_project_root(self) -> Path | None:
         raw = self.project_root() if callable(self.project_root) else self.project_root
@@ -7532,6 +7536,87 @@ def _consume_handled_wakes(sr: Path, store: RunStore, keyed_runs: list[dict[str,
         )
 
 
+def _admission_payload(adm_enabled: bool, decision: admission.Decision) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "enabled": adm_enabled,
+        "admit": decision.admit,
+        "reasons": decision.reasons,
+    }
+    if decision.max_background_slots is not None:
+        payload["max_background_slots"] = decision.max_background_slots
+    top = decision.readings.get("top_processes") if isinstance(decision.readings, dict) else None
+    if top:
+        payload["top_processes"] = top
+    return payload
+
+
+def _check_starvation(
+    sr: Path, store: RunStore, items: _Items | None, cfg: dict[str, Any],
+    decision: admission.Decision | None, intake_ready: Any, intake_only: str | None,
+    reader: Any, now: dt.datetime, out: dict[str, Any],
+) -> None:
+    if decision is None or intake_only:
+        return
+    ready_items: list[dict[str, Any]] = []
+    if intake_ready is not None:
+        try:
+            raw_ready = intake_ready()
+            if isinstance(raw_ready, list):
+                ready_items = [i for i in raw_ready if isinstance(i, dict)]
+        except Exception as exc:  # noqa: BLE001 - starvation check never breaks the tick
+            _log(sr, "starvation_ready_failed", error=f"{type(exc).__name__}: {exc}")
+            return
+    ready_auto_start = sum(1 for i in ready_items if i.get("auto_start", True) is not False)
+    active_maint = out.get("active_maintenance") or _read_active_maintenance(sr, now=now, reader=reader)
+    blocked_by_manual = sum(
+        1 for s in out.get("skipped") or []
+        if isinstance(s, dict) and s.get("reason") == "blocked_by_manual_run"
+    )
+    skipped_reasons: dict[str, int] = {}
+    for s in out.get("skipped") or []:
+        if isinstance(s, dict) and s.get("reason"):
+            reason = str(s["reason"])
+            skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+    adm_cfg = cfg.get("admission") or {}
+    evt = starvation.check(
+        sr,
+        ready_auto_start=ready_auto_start,
+        admit=bool(decision.admit),
+        running=store.count("background"),
+        active_maintenance=1 if active_maint else 0,
+        blocked_by_manual=blocked_by_manual,
+        skipped_reasons=skipped_reasons,
+        threshold_min=adm_cfg.get("starvation_threshold_min", starvation.DEFAULT_THRESHOLD_MIN),
+        cooldown_min=adm_cfg.get("starvation_cooldown_min", starvation.DEFAULT_COOLDOWN_MIN),
+        now=now,
+        record=True,
+    )
+    if evt is None:
+        return
+    out["starvation"] = evt
+    if items is not None:
+        skipped_text = (
+            ", ".join(f"{k}={v}" for k, v in sorted(evt["skipped_reasons"].items()))
+            if isinstance(evt.get("skipped_reasons"), dict) and evt["skipped_reasons"]
+            else "none"
+        )
+        items.open(
+            hitl_type="triage_decision",
+            title=f"Queue starvation: {evt['ready_count']} ready item(s) idle for {evt['duration_min']:.0f} min",
+            body=(
+                f"Autopilot observed {evt['ready_count']} ready auto-start item(s) with admission open, "
+                f"0 running background runs, and no active maintenance for {evt['duration_min']:.1f} min "
+                f"(threshold {evt['threshold_min']:.0f} min).\n"
+                f"Blocked by manual: {evt['blocked_by_manual']}.\n"
+                f"Skipped reasons: {skipped_text}."
+            ),
+            origin={
+                "kind": "notice",
+                "source": "autopilot:queue_starvation",
+            },
+        )
+
+
 def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_repo, sched_cfg,
           intake_repro_pending=None, intake_repro=None, intake_only=None, intake_label=None,
           self_apply=None, accept=None, on_completed=None, ready_reconcile_db=None,
@@ -7546,7 +7631,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
-        "worktree_gc": None, "active_maintenance": None,
+        "worktree_gc": None, "active_maintenance": None, "starvation": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -7601,7 +7686,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         decision = _phase(out, sr, "admission", lambda: admission.check(
             "background", state_root=sr, config=cfg, reader=reader, record=True, now=now))
         if decision is not None:
-            out["admission"] = {"enabled": adm_enabled, "admit": decision.admit, "reasons": decision.reasons}
+            out["admission"] = _admission_payload(adm_enabled, decision)
         if decision is not None and decision.admit and sched_cfg is None:
             try:
                 import quota_runs
@@ -7628,6 +7713,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.readings = sizing_readings
             c.quota_cap = quota_cap
             c.ready_items_once = (sizing_snap or {}).get("ready_items")
+            c.max_background_slots = decision.max_background_slots
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             _phase(out, sr, "new_work", _new_background, c)
@@ -7663,6 +7749,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
         _phase(out, sr, "prune", _prune, sr, store, now, out)
+        _phase(out, sr, "starvation", _check_starvation, sr, store, items, cfg, decision,
+               intake_ready, intake_only, reader, now, out)
         out["items_opened"] = items.opened
         if decision is not None:
             def _record_scheduling_history() -> None:
@@ -8433,7 +8521,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     out = {
         "enabled": bool(cfg.get("enabled")),
         "orchestration": {"backend": orch_backend},
-        "admission": {"enabled": adm_enabled, "admit": decision.admit, "reasons": decision.reasons},
+        "admission": _admission_payload(adm_enabled, decision),
         "slots": {k: {"used": used[k], "limit": sizing[k]["effective"],
                       **({"mode": "auto", "bound": sizing[k]["bound"], "label": slot_sizing.label(sizing[k])}
                          if sizing[k]["mode"] == "auto" else {})} for k in used},
@@ -8457,10 +8545,20 @@ def render_status(s: dict) -> str:
         if not adm_enabled and s["admission"]["admit"]
         else "admission: " + ("admit" if s["admission"]["admit"] else "PAUSE")
     )
+    if s["admission"].get("max_background_slots") is not None:
+        adm_line += f" (background cap {s['admission']['max_background_slots']})"
     lines = [f"autopilot: {'enabled' if s['enabled'] else 'disabled'}",
              f"orchestration: {orch}",
              adm_line
-             + "".join(f"\n  - {r}" for r in s["admission"]["reasons"]),
+             + "".join(f"\n  - {r}" for r in s["admission"]["reasons"])
+             + (
+                 "\n  top: " + ", ".join(
+                     f"{p.get('name')}({p.get('cpu_pct')}%/{p.get('class')})"
+                     for p in (s["admission"].get("top_processes") or [])[:5]
+                 )
+                 if s["admission"].get("top_processes")
+                 else ""
+             ),
              "slots: " + ", ".join(
                  f"{k} {v['used']}/{v['limit']}" + (f" ({v['label']})" if v.get("mode") == "auto" else "")
                  for k, v in s["slots"].items())]
