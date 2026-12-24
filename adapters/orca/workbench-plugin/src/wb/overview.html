@@ -1689,10 +1689,27 @@
     document.title = '大盘 ' + bk.doing + '/' + workTotal + ' · loome';
   }
 
+  let renderPending = false;
+  function isEditingQuickInput() {
+    const active = document.activeElement;
+    return !!(active && active.isConnected !== false && active.classList && active.classList.contains('ov-qinput'));
+  }
+  document.addEventListener('focusout', function () {
+    setTimeout(function () {
+      if (renderPending && !isEditingQuickInput()) {
+        renderPending = false;
+        render();
+      }
+    }, 0);
+  });
+
   WBData.watch(function (snapshot) {
     state.snapshot = snapshot;
-    const active = document.activeElement;
-    if (active && active.classList && active.classList.contains('ov-qinput')) return;
+    if (isEditingQuickInput()) {
+      renderPending = true;
+      return;
+    }
+    renderPending = false;
     render();
   });
 })();

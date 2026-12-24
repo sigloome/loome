@@ -142,6 +142,13 @@
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
   }
+  function updateCounts(d) {
+    const nq = countQuestions(d);
+    if (nums.questions) { nums.questions.textContent = nq ? String(nq) : ''; nums.questions.classList.toggle('hot', nq > 0); }
+    const running = (d.sessions || []).filter(s => /busy|running|working/.test(String(s.status || s.state || ''))).length;
+    if (nums.running) { nums.running.textContent = running ? String(running) : ''; nums.running.title = '运行中'; }
+    renderFleet(d);
+  }
   async function fetchSnapshot(version) {
     try {
       const r = await fetch('data.json?t=' + Date.now(), { cache: 'no-store' });
@@ -152,11 +159,7 @@
       latest = d;
       if (consume) consume(d);
       err = null;
-      const nq = countQuestions(d);
-      if (nums.questions) { nums.questions.textContent = nq ? String(nq) : ''; nums.questions.classList.toggle('hot', nq > 0); }
-      const running = (d.sessions || []).filter(s => /busy|running|working/.test(String(s.status || s.state || ''))).length;
-      if (nums.running) { nums.running.textContent = running ? String(running) : ''; nums.running.title = '运行中'; }
-      renderFleet(d);
+      updateCounts(d);
       return d;
     } catch (e) {
       if (version === revision) err = '状态未更新，保留上次结果。点击重试';
@@ -180,10 +183,7 @@
     consume = fn;
     if (latest) {
       consume(latest);
-      const n = countQuestions(latest);
-      nums.questions.textContent = n ? String(n) : '';
-      nums.questions.classList.toggle('hot', n > 0);
-      renderFleet(latest);
+      updateCounts(latest);
     } else poll();
   }};
   if (channel) channel.onmessage = e => { if (e.data === 'changed') changed(false); };

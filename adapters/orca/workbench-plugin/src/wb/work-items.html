@@ -1596,6 +1596,20 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- polling ---------- */
+let listPending = false, detailPending = false;
+function isEditingInline(active) {
+  return !!(active && active.isConnected !== false && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel')));
+}
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    const active = document.activeElement;
+    const editingInline = isEditingInline(active);
+    if (listPending && !editingInline) { listPending = false; renderContent(); }
+    if (detailPending && !editingInline && !(active && active.isConnected !== false && QHOST.contains(active))) {
+      detailPending = false; renderDetail(false);
+    }
+  }, 0);
+});
 function poll(snapshot) {
   try {
     DATA = snapshot;
@@ -1605,9 +1619,13 @@ function poll(snapshot) {
     lastOk = Date.now(); fetchErr = null;
     WBQuestions.update(DATA);
     const active = document.activeElement;
-    const editingInline = active && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel'));
-    renderTop(); renderBar(); if (!editingInline) renderContent();
-    if (!QHOST.contains(active) && !editingInline) renderDetail(false);
+    const editingInline = isEditingInline(active);
+    const inQHost = !!(active && active.isConnected !== false && QHOST.contains(active));
+    renderTop(); renderBar();
+    if (editingInline) listPending = true;
+    else { listPending = false; renderContent(); }
+    if (inQHost || editingInline) detailPending = true;
+    else { detailPending = false; renderDetail(false); }
   } catch (e) {
     fetchErr = String(e.message || e);
     if (DATA) renderTop(); else document.getElementById('updated').textContent = '加载失败：' + fetchErr;

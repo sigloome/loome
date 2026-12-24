@@ -2873,3 +2873,195 @@ test('WI-5b8b1c2d: graph.html ?embed=1 handles wb-graph-ready handshake, wb-grap
   assert.equal((hCtx.opts as { live: boolean }).live, false)
   assert.deepEqual(Array.from((hCtx.embedFilter as { wiIds: Set<string> }).wiIds), ['w-1'])
 })
+
+test('submit closes inline form before WBData.changed() and pages flush deferred renders on focusout (WI-032a4910)', async () => {
+  const actionsJs = await readFile(path.join('src', 'wb', 'actions.js'), 'utf8')
+  const ovHtml = await readFile(path.join('src', 'wb', 'overview.html'), 'utf8')
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const graphHtml = await readFile(path.join('src', 'wb', 'graph.html'), 'utf8')
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+
+  class El {
+    tagName: string
+    className = ''
+    textContent = ''
+    children: El[] = []
+    style: Record<string, string> = {}
+    dataset: Record<string, string> = {}
+    listeners: Record<string, Array<(e: unknown) => void>> = {}
+    isConnected = true
+    disabled = false
+    value = ''
+    type = ''
+    href = ''
+    title = ''
+    placeholder = ''
+    rows = 0
+    maxLength = 0
+    classList = {
+      add: (c: string) => { if (!this.className.split(/\s+/).includes(c)) this.className = (this.className + ' ' + c).trim() },
+      contains: (c: string) => this.className.split(/\s+/).includes(c),
+    }
+    constructor(tag: string) { this.tagName = tag.toUpperCase() }
+    append(...nodes: Array<El | string>) {
+      for (const n of nodes) if (n != null && n !== '') this.children.push(typeof n === 'string' ? new TextEl(n) : n)
+    }
+    replaceChildren(...nodes: Array<El | string>) {
+      for (const c of this.children) for (const d of c.all) d.isConnected = false
+      this.children = []
+      this.append(...nodes)
+    }
+    setAttribute() {}
+    addEventListener(ev: string, fn: (e: unknown) => void) { (this.listeners[ev] ||= []).push(fn) }
+    click() {
+      const ev = { stopPropagation() {}, preventDefault() {} }
+      for (const fn of this.listeners.click || []) fn(ev)
+    }
+    focus() { doc.activeElement = this }
+    querySelector(sel: string): El | null {
+      const tag = sel.toUpperCase()
+      return this.all.find(e => e !== this && e.tagName === tag) || null
+    }
+    get all(): El[] {
+      const out: El[] = [this]
+      for (const c of this.children) out.push(...c.all)
+      return out
+    }
+  }
+  class TextEl extends El {
+    constructor(t: string) { super('#text'); this.textContent = t }
+  }
+  const doc = {
+    activeElement: null as El | null,
+    createElement: (tag: string) => new El(tag),
+    createTextNode: (t: string) => new TextEl(t),
+  }
+  let formOpenAtChanged: boolean | null = null
+  let inputConnectedAtChanged: boolean | null = null
+  let btnOpenAtChanged: boolean | null = null
+  let lastInput: El | null = null
+  let lastFormHost: El | null = null
+  let lastBtnRoot: El | null = null
+  const fetchMock = async (url: string) => {
+    if (url === '/api/token') return { ok: true, status: 200, clone() { return this }, json: async () => ({ token: 'tok' }) }
+    return { ok: true, status: 200, clone() { return this }, json: async () => ({ ok: true, message: 'ok' }) }
+  }
+  const win: Record<string, unknown> = {
+    WBData: {
+      changed() {
+        if (lastFormHost) {
+          formOpenAtChanged = lastFormHost.querySelector('input') !== null
+          inputConnectedAtChanged = !!(lastInput && lastInput.isConnected)
+        }
+        if (lastBtnRoot) {
+          btnOpenAtChanged = lastBtnRoot.querySelector('textarea') !== null
+        }
+      },
+    },
+  }
+  const vmSetTimeout = (fn: (...a: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+    const t = setTimeout(fn, ms, ...args)
+    if (typeof (t as { unref?: () => void }).unref === 'function') (t as { unref: () => void }).unref()
+    return t
+  }
+  const ctx: Record<string, unknown> = {
+    window: win, document: doc, fetch: fetchMock, AbortController,
+    setTimeout: vmSetTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+  }
+  vm.runInNewContext(actionsJs, ctx)
+  const WBA = win.WBActions as {
+    workItemQuickActions: (wi: Record<string, unknown>, opts?: Record<string, unknown>) => { wrap: El; formHost: El }
+    buttons: (target: El | null, opts: Record<string, unknown>) => El
+  }
+
+  // 1. Quick-triage inline form closes and detaches input BEFORE WBData.changed() fires
+  const q = WBA.workItemQuickActions({ alias: 'WI-100', type: 'feature', status: 'intake' })
+  lastFormHost = q.formHost
+  q.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟')!.click()
+  const inp = q.formHost.querySelector('input')!
+  lastInput = inp
+  inp.focus()
+  inp.value = 'next sprint'
+  for (const fn of inp.listeners.input || []) fn({})
+  for (const fn of inp.listeners.keydown || []) fn({ key: 'Enter', stopPropagation() {} })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(formOpenAtChanged, false, 'inline form must be closed before WBData.changed() runs')
+  assert.equal(inputConnectedAtChanged, false, 'inline input must be detached before WBData.changed() runs')
+
+  // 2. WBActions.buttons run_send closes textarea BEFORE WBData.changed() fires
+  lastFormHost = null
+  const btnRoot = WBA.buttons(null, { run: { run_id: 'run-1', status: 'running' } })
+  lastBtnRoot = btnRoot
+  btnRoot.all.find(e => e.tagName === 'BUTTON' && e.textContent === '发消息')!.click()
+  const ta = btnRoot.querySelector('textarea')!
+  ta.focus()
+  ta.value = 'status?'
+  for (const fn of ta.listeners.input || []) fn({})
+  btnRoot.all.find(e => e.tagName === 'BUTTON' && e.textContent === '发送')!.click()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(btnOpenAtChanged, false, 'run_send compose textarea must close before WBData.changed() runs')
+
+  // 3. overview.html defers render while editing ov-qinput and flushes on focusout
+  const ovStart = ovHtml.indexOf('let renderPending = false;')
+  const ovEnd = ovHtml.indexOf('})();', ovStart)
+  assert.ok(ovStart > 0 && ovEnd > ovStart, 'overview.html missing deferred render block')
+  let ovRenders = 0
+  let ovWatchFn: ((s: unknown) => void) | null = null
+  const ovListeners: Record<string, Array<() => void>> = {}
+  const ovDoc = {
+    activeElement: { isConnected: true, classList: { contains: (c: string) => c === 'ov-qinput' } } as unknown,
+    addEventListener: (ev: string, fn: () => void) => { (ovListeners[ev] ||= []).push(fn) },
+  }
+  vm.runInNewContext(ovHtml.slice(ovStart, ovEnd), {
+    document: ovDoc,
+    state: { snapshot: null },
+    render: () => { ovRenders++ },
+    WBData: { watch: (fn: (s: unknown) => void) => { ovWatchFn = fn } },
+    setTimeout: vmSetTimeout,
+  })
+  ovWatchFn!({ ok: 1 })
+  assert.equal(ovRenders, 0, 'overview.html must defer render while ov-qinput is focused')
+  ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
+  for (const fn of ovListeners.focusout || []) fn()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(ovRenders, 1, 'overview.html must flush deferred render on focusout')
+
+  // 4. work-items.html defers list/detail renders while editing inline or QHOST focused, and flushes on focusout
+  const wiStart = wiHtml.indexOf('let listPending = false, detailPending = false;')
+  const wiEnd = wiHtml.indexOf('setInterval(tickUpdated', wiStart)
+  assert.ok(wiStart > 0 && wiEnd > wiStart, 'work-items.html missing deferred poll block')
+  let wiListRenders = 0
+  let wiDetailRenders = 0
+  const wiListeners: Record<string, Array<() => void>> = {}
+  const qhostChild = { isConnected: true, classList: { contains: () => false } }
+  const wiDoc = {
+    activeElement: { isConnected: true, classList: { contains: (c: string) => c === 'wi-qinput' } } as unknown,
+    addEventListener: (ev: string, fn: () => void) => { (wiListeners[ev] ||= []).push(fn) },
+    getElementById: () => ({ textContent: '' }),
+  }
+  const wiCtx: Record<string, unknown> = {
+    document: wiDoc,
+    Date,
+    DATA: null, WORK_ITEMS: [], AGENTS: [], lastOk: 0, fetchErr: null, DECIDE: null,
+    ui: { mode: 'triage' },
+    QHOST: { contains: (el: unknown) => el === qhostChild },
+    buildWorkItems: () => [], build: () => [], WBQuestions: { update() {} }, setMode() {},
+    renderTop() {}, renderBar() {},
+    renderList: () => { wiListRenders++ },
+    renderDetail: () => { wiDetailRenders++ },
+    setTimeout: vmSetTimeout,
+  }
+  vm.runInNewContext(wiHtml.slice(wiStart, wiEnd), wiCtx)
+  ;(wiCtx.poll as (s: unknown) => void)({ ok: 1 })
+  assert.equal(wiListRenders, 0, 'work-items.html must defer list render while editing wi-qinput')
+  assert.equal(wiDetailRenders, 0, 'work-items.html must defer detail render while editing wi-qinput')
+  wiDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
+  for (const fn of wiListeners.focusout || []) fn()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(wiListRenders, 1, 'work-items.html must flush deferred list render on focusout')
+  assert.equal(wiDetailRenders, 1, 'work-items.html must flush deferred detail render on focusout')
+
+  // 5. graph.html and nav.js structural guards
+  assert.ok(graphHtml.includes('panelPending') && graphHtml.includes('isPanelQHostFocused'), 'graph.html must track and flush deferred panel renders')
+  assert.ok(navJs.includes('function updateCounts(d)') && navJs.includes('if (nums.questions)'), 'nav.js must guard nums.questions and share updateCounts(d)')
+})

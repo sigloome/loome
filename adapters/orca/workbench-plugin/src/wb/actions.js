@@ -83,7 +83,7 @@
     }
   }
   window.WBRequest = request;
-  async function post(action, ref, text) {
+  async function sendAction(action, ref, text) {
     const body = { action, ref }; if (text != null) body.text = text;
     let res;
     try {
@@ -96,14 +96,18 @@
     const j = await res.json().catch(() => null);
     if (!j) return { ok: false, status: 'error', message: 'HTTP ' + res.status };
     if (j.error && j.ok == null) return { ok: false, status: 'error', message: String(j.error) };
+    return j;
+  }
+  async function post(action, ref, text) {
+    const j = await sendAction(action, ref, text);
     if (j.ok) afterSuccess();
     return j;
   }
 
   let refreshFn = null;
   function afterSuccess() {
-    if (window.WBData) window.WBData.changed();
-    else if (typeof refreshFn === 'function') refreshFn();
+    if (window.WBData) return window.WBData.changed();
+    if (typeof refreshFn === 'function') return refreshFn();
   }
 
   /* ---------------- per-target state (survives the page re-rendering a tile) ---------------- */
@@ -224,7 +228,7 @@
       const text = a.input ? (s.draft[a.action] || '').trim() : null;
       if (a.input && !text) return;
       s.busy = a.action; s.chip = null; render();
-      const res = await post(a.action, a.ref, text);
+      const res = await sendAction(a.action, a.ref, text);
       s.busy = null;
       if (res.ok) {
         if (a.input) { s.draft[a.action] = ''; if (a.action === 'run_send') s.open = null; }
@@ -232,7 +236,10 @@
         s.chip = { ok: true, text: (res.message || '完成') };
       } else s.chip = { ok: false, text: LABEL[a.action] + '失败：' + (res.message || res.status || '未知错误') };
       render();
-      if (res.ok) setTimeout(() => { if (s.chip && s.chip.ok) { s.chip = null; render(); } }, 8000);
+      if (res.ok) {
+        afterSuccess();
+        setTimeout(() => { if (s.chip && s.chip.ok) { s.chip = null; render(); } }, 8000);
+      }
     }
 
     render();
@@ -254,7 +261,7 @@
     const kind = String((wi && (wi.type || wi.kind)) || '').toLowerCase();
     return kind === 'bug' && !(wi && wi.repro);
   }
-  async function decideWorkItem(wi, decision, extra) {
+  async function sendWorkItemDecide(wi, decision, extra) {
     const ref = wi && (wi.alias || wi.number || wi.id || wi.ref);
     if (!ref) return { ok: false, status: 'error', message: 'missing work item ref' };
     const payload = Object.assign({ action: 'work_item_decide', work_item: ref, decision }, extra || {});
@@ -275,8 +282,12 @@
     if (!res.ok || !j || j.ok !== true) {
       return { ok: false, status: 'error', message: (j && (j.error || j.message)) || ('HTTP ' + res.status) };
     }
-    afterSuccess();
     return { ok: true, status: 'ok', data: j };
+  }
+  async function decideWorkItem(wi, decision, extra) {
+    const r = await sendWorkItemDecide(wi, decision, extra);
+    if (r.ok) afterSuccess();
+    return r;
   }
   function workItemQuickActions(wi, opts) {
     opts = opts || {};
@@ -309,7 +320,7 @@
       s.busy = true;
       s.msg = { text: '提交中…', err: false };
       notifyAll();
-      const res = await decideWorkItem(wi, decision, extra);
+      const res = await sendWorkItemDecide(wi, decision, extra);
       s.busy = false;
       if (res.ok) {
         s.open = null; s.field = null; s.draft = ''; s.priority = null;
@@ -322,7 +333,9 @@
         s.msg = { text: '失败：' + res.message, err: true };
         if (typeof opts.onNotify === 'function') opts.onNotify('操作失败：' + res.message, true);
       }
+      // Close inline form and sync sibling panes before requesting snapshot refresh.
       notifyAll();
+      if (res.ok) afterSuccess();
     }
 
     function renderQuick() {

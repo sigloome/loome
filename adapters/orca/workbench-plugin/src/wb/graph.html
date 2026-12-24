@@ -970,6 +970,19 @@ function toEls(v) {
   return out;
 }
 
+let panelPending = false;
+function isPanelQHostFocused() {
+  const active = document.activeElement;
+  return !!(active && active.isConnected !== false && QHOST.contains(active));
+}
+document.addEventListener('focusout', () => {
+  setTimeout(() => {
+    if (panelPending && selected && !isPanelQHostFocused()) {
+      panelPending = false;
+      renderPanel(selected, true);
+    }
+  }, 0);
+});
 function render(fresh) {
   if (fresh) { hideTip(); hovered = null; }
   V = view();
@@ -1000,7 +1013,12 @@ function render(fresh) {
   $('#btnCollapse').textContent = V.bands.some((b) => !isCollapsed(b, b.stats)) ? '全部折叠' : '全部展开';
   $('#btnCollapse').disabled = opts.group === 'none';
   $('#btnCollapse').style.opacity = opts.group === 'none' ? .45 : 1;
-  if (selected && !QHOST.contains(document.activeElement)) renderPanel(selected, true);
+  if (selected) {
+    if (isPanelQHostFocused()) panelPending = true;
+    else { panelPending = false; renderPanel(selected, true); }
+  } else {
+    panelPending = false;
+  }
   if (searchState.q || searchState.pred) runSearch(false);
   buildRail();
   lastHdrZ = 0; semanticHeaders();
