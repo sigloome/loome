@@ -537,12 +537,18 @@ class EvolveEngineTests(unittest.TestCase):
 
     def test_collect_ignores_deeply_nested_corrupt_denial_and_bench_json(self):
         """[WI-7036057e] evolve.collect tolerates RecursionError on deeply nested corrupt JSON."""
+        denial_payload = "[" * 10000
+        bench_payload = '{"a":' * 10000
+        with self.assertRaises(RecursionError):
+            json.loads(denial_payload)
+        with self.assertRaises(RecursionError):
+            json.loads(bench_payload)
         ap_dir = self.sr / "autopilot"
         ap_dir.mkdir(parents=True, exist_ok=True)
-        (ap_dir / "denial-summary.json").write_text("[" * 10000, encoding="utf-8")
+        (ap_dir / "denial-summary.json").write_text(denial_payload, encoding="utf-8")
         bench_run = self.sr / "bench" / "runs" / "corrupt-1"
         bench_run.mkdir(parents=True, exist_ok=True)
-        (bench_run / "run.json").write_text("{" * 10000, encoding="utf-8")
+        (bench_run / "run.json").write_text(bench_payload, encoding="utf-8")
         res = evolve.collect(self.sr)
         self.assertEqual(res["counts"]["denials"], 0)
         self.assertEqual(res["counts"]["bench_runs"], 0)
