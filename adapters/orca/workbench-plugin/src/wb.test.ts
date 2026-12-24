@@ -1093,4 +1093,22 @@ test('WBActions.workItemQuickActions and overview/work-items modeHref behave cor
   assert.ok(ovHtml.includes("classList.contains('ov-qinput')"), 'overview.html must skip poll render while editing ov-qinput')
   assert.ok(wiHtml.includes('WBActions.workItemQuickActions('), 'work-items.html must use WBActions.workItemQuickActions')
   assert.ok(wiHtml.includes("classList.contains('wi-qinput')"), 'work-items.html must skip poll render while editing wi-qinput')
+
+  // Decision link button uses qlink modifier (not bare 'link' which collides with .link grid in work-items.html)
+  const qLinkHref = WBActions.workItemQuickActions({ alias: 'IN-19', type: 'feature', status: 'intake' }, {
+    classPrefix: 'ov-q',
+    decideHref: 'work-items.html?mode=decide',
+  })
+  const linkAnchor = qLinkHref.wrap.all.find(e => e.tagName === 'A' && e.textContent === '待决策')!
+  assert.ok(linkAnchor.classList.contains('qlink'), 'decideHref anchor must have qlink class')
+  assert.equal(linkAnchor.classList.contains('link'), false, 'decideHref anchor must not have bare link class')
+
+  const qLinkNav = WBActions.workItemQuickActions({ alias: 'IN-20', type: 'feature', status: 'intake' }, {
+    classPrefix: 'wi-q',
+    decideLabel: '在待决策中处理 →',
+    onNavigateDecide: () => {},
+  })
+  const linkBtn = qLinkNav.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '在待决策中处理 →')!
+  assert.ok(linkBtn.classList.contains('qlink'), 'onNavigateDecide button must have qlink class')
+  assert.equal(linkBtn.classList.contains('link'), false, 'onNavigateDecide button must not have bare link class')
 })

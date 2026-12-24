@@ -374,11 +374,11 @@
         wrap.append(mkBtn('待补充', '', () => openInline('needs_info', 'waiting_on', '等待谁回复…')));
       }
       if (opts.decideHref) {
-        const a = node('a', opts.decideLabel || '待决策', pfx + 'btn link');
+        const a = node('a', opts.decideLabel || '待决策', pfx + 'btn qlink');
         a.href = opts.decideHref;
         wrap.append(a);
       } else if (typeof opts.onNavigateDecide === 'function') {
-        wrap.append(mkBtn(opts.decideLabel || '待决策', 'link', () => opts.onNavigateDecide()));
+        wrap.append(mkBtn(opts.decideLabel || '待决策', 'qlink', () => opts.onNavigateDecide()));
       }
       const msgEl = node('span', s.msg ? s.msg.text : '', pfx + 'msg' + (s.msg && s.msg.err ? ' err' : ''));
       wrap.append(msgEl);
@@ -397,7 +397,7 @@
         inp.addEventListener('input', () => { s.draft = inp.value; });
         const submit = () => {
           if (s.busy || !activeOpen) return;
-          const val = (inp.value || s.draft || '').trim();
+          const val = (s.draft || inp.value || '').trim();
           if (!val) {
             const what = activeField === 'waiting_on' ? '等待对象' : (activeField === 'repro' ? '复现证据' : '原因');
             s.msg = { text: '请填写' + what, err: true };
