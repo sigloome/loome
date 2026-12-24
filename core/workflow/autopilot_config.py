@@ -72,7 +72,7 @@ DEFAULTS: dict[str, Any] = {
         "stale_days": 30,
         "disabled_hosts": [],
         "auto_promote_repos": ["loome"],
-        "proposal_kinds": ["permission_denial", "permission_prompt", "policy_boundary"],
+        "proposal_kinds": ["permission", "nudge", "decision_conflict"],
         "min_cluster_items": 1,
         "max_active_clusters": 1,
     },

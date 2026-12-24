@@ -21,6 +21,8 @@ for _p in (str(ROOT), str(DW)):
 
 import autopilot  # noqa: E402
 import data as data_mod  # noqa: E402
+import delivery  # noqa: E402
+import signals  # noqa: E402
 import telemetry_triage  # noqa: E402
 import work_items  # noqa: E402
 from core.handoff import hitl  # noqa: E402
@@ -113,6 +115,25 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(plain["component"], "general")
         self.assertEqual(plain["event_count"], 1)
 
+        single_tok = telemetry_triage.parse_signal_header({"title": "[tool_error] Bash", "summary": ""})
+        self.assertEqual(single_tok["kind"], "tool_error")
+        self.assertEqual(single_tok["component"], "bash")
+
+    def test_effective_config_single_source_of_truth_and_isolation(self) -> None:
+        self.assertEqual(
+            set(telemetry_triage.DEFAULT_CONFIG["proposal_kinds"]),
+            {"permission", "nudge", "decision_conflict"},
+        )
+        for kind in telemetry_triage.DEFAULT_CONFIG["proposal_kinds"]:
+            self.assertIn(kind, signals.KINDS)
+
+        eff = telemetry_triage.effective_config({"enabled": False, "slots": {"max": 2}})
+        # Must NOT misread top-level autopilot `enabled` as `telemetry_triage.enabled`.
+        self.assertTrue(eff["enabled"])
+        eff["disabled_hosts"].append("mutated-host")
+        self.assertEqual(autopilot_config.DEFAULTS["telemetry_triage"]["disabled_hosts"], [])
+        self.assertEqual(telemetry_triage.DEFAULT_CONFIG["disabled_hosts"], [])
+
     def test_auto_archive_fixed_disabled_host_and_stale(self) -> None:
         stale = _add_item(
             self.q,
@@ -167,6 +188,8 @@ class TelemetryTriageTests(unittest.TestCase):
             now_dt=NOW,
         )
         self.assertFalse(live["dry_run"])
+        stale_entry = [a for a in live["archived"] if a["id"] == stale["id"]][0]
+        self.assertEqual(stale_entry["ref"], "fp:stale1")
         self.assertEqual(self.q.load(stale["id"])[0]["status"], "archived")
         self.assertEqual(self.q.load(disabled["id"])[0]["status"], "archived")
         self.assertEqual(self.q.load(fixed["id"])[0]["status"], "archived")
@@ -265,18 +288,25 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(reasons["tool_error:bash:workspace"], "non_auto_repo")
 
     def test_proposal_kind_opens_single_deduplicated_hitl_item(self) -> None:
-        _add_item(
+        p1 = _add_item(
             self.q,
             ref="fp:p1",
-            title="[permission_denial] Bash: denied git push",
+            title="[permission] Bash: denied git push",
             summary="Signal group fp:p1: 2 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
         )
         _add_item(
             self.q,
             ref="fp:p2",
-            title="[permission_denial] Bash: denied chmod",
+            title="[permission] Bash: denied chmod",
             summary="Signal group fp:p2: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        _add_item(
+            self.q,
+            ref="fp:n1",
+            title="[nudge] Bash: rule reminder",
+            summary="Signal group fp:n1: 1 events across 1 session(s) (hosts: claude).",
             repos=["loome"],
         )
 
@@ -285,16 +315,134 @@ class TelemetryTriageTests(unittest.TestCase):
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
         )
         self.assertEqual(res1["counts"]["promoted"], 0)
-        self.assertEqual(res1["counts"]["proposals"], 1)
-        self.assertFalse(res1["proposals"][0]["already_open"])
-        self.assertIsNotNone(res1["proposals"][0]["hitl_id"])
+        self.assertEqual(res1["counts"]["proposals"], 2)
+        for p in res1["proposals"]:
+            self.assertFalse(p["already_open"])
+            self.assertFalse(p["suppressed"])
+            self.assertIsNotNone(p["hitl_id"])
 
+        open_hitl = hitl.list_items(self.sr, status="open")
+        self.assertEqual(len(open_hitl), 2)
+        for hitem in open_hitl:
+            self.assertFalse(hitl.is_notice(hitem))
+            self.assertEqual(hitem["choices"], ["accept", "decline"])
+
+        # Re-running while open deduplicates.
         res2 = telemetry_triage.triage(
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
         )
-        self.assertEqual(res2["counts"]["proposals"], 1)
-        self.assertTrue(res2["proposals"][0]["already_open"])
-        self.assertEqual(len(hitl.list_items(self.sr, status="open")), 1)
+        self.assertTrue(all(p["already_open"] for p in res2["proposals"]))
+        self.assertEqual(len(hitl.list_items(self.sr, status="open")), 2)
+
+        # Closing a proposal suppresses re-opening when no newer signal arrived.
+        perm_hitl = [h for h in open_hitl if (h.get("origin") or {}).get("cluster_key") == "permission:bash:loome"][0]
+        hitl.answer(self.sr, perm_hitl["id"], "decline", by="owner")
+        res3 = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
+        )
+        perm_prop3 = [p for p in res3["proposals"] if p["cluster_key"] == "permission:bash:loome"][0]
+        self.assertFalse(perm_prop3["already_open"])
+        self.assertTrue(perm_prop3["suppressed"])
+        self.assertIsNone(perm_prop3["hitl_id"])
+
+        # A newer signal arriving AFTER the closed proposal's created_at re-opens a fresh proposal.
+        future_ts = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=60)).isoformat()
+        self.q.mutate(p1["id"], lambda it: it.__setitem__("updated_at", future_ts) or {})
+        res4 = telemetry_triage.triage(
+            self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
+        )
+        perm_prop4 = [p for p in res4["proposals"] if p["cluster_key"] == "permission:bash:loome"][0]
+        self.assertFalse(perm_prop4["suppressed"])
+        self.assertIsNotNone(perm_prop4["hitl_id"])
+
+    def test_proposal_state_propagates_hitl_security_errors(self) -> None:
+        items_file = hitl.items_path(self.sr)
+        items_file.parent.mkdir(parents=True, exist_ok=True)
+        real_file = self.tmp / "outside.jsonl"
+        real_file.write_text("", encoding="utf-8")
+        items_file.symlink_to(real_file)
+        with self.assertRaises(hitl.HitlError):
+            telemetry_triage.triage(self.q, sr=self.sr, apply=False, now_dt=NOW)
+
+    def test_decision_branches_owner_held_and_wave_repromotion(self) -> None:
+        # 1. invalid priority raises WorkItemError
+        with self.assertRaises(work_items.WorkItemError):
+            telemetry_triage.triage(self.q, sr=self.sr, config={"priority": "P9"}, apply=False, now_dt=NOW)
+
+        # 2. unscoped + below_threshold
+        _add_item(
+            self.q,
+            ref="fp:unscoped1",
+            title="[tool_error] Bash: no repo",
+            summary="Signal group fp:unscoped1: 1 events across 1 session(s) (hosts: claude).",
+            repos=[],
+        )
+        below1 = _add_item(
+            self.q,
+            ref="fp:below1",
+            title="[tool_error] Edit: single item",
+            summary="Signal group fp:below1: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        res_branch = telemetry_triage.triage(
+            self.q, sr=self.sr, config={"min_cluster_items": 2}, apply=False, now_dt=NOW,
+        )
+        branch_reasons = {d["cluster_key"]: d["reason"] for d in res_branch["deferred"]}
+        self.assertEqual(branch_reasons["tool_error:bash:unscoped"], "unscoped")
+        self.assertEqual(branch_reasons["tool_error:edit:loome"], "below_threshold")
+        self.q.archive(below1["id"], by="test", reason="cleanup before owner_held check")
+
+        # 3. active cluster present -> cluster_active; owner-held deferred/needs_info -> owner_held (never overwritten!)
+        _add_item(
+            self.q,
+            ref="fp:bash1",
+            title="[tool_error] Bash: wave 1",
+            summary="Signal group fp:bash1: 2 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        wave1 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(wave1["counts"]["promoted"], 1)
+        w1_id = wave1["promoted"][0]["id"]
+        w1_ref = wave1["promoted"][0]["cluster_ref"]
+
+        # Add another Bash signal while wave 1 is still ready -> cluster_active.
+        bash2 = _add_item(
+            self.q,
+            ref="fp:bash2",
+            title="[tool_error] Bash: while active",
+            summary="Signal group fp:bash2: 1 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+        while_active = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(while_active["counts"]["promoted"], 0)
+        self.assertEqual(while_active["deferred"][0]["reason"], "cluster_active")
+        self.assertEqual(self.q.load(bash2["id"])[0]["status"], "intake")
+
+        # Owner defers wave 1 -> owner_held; triage must NOT overwrite owner decision or archive bash2!
+        self.q.decide(SimpleNamespace(
+            id=w1_id, decision="defer", by="owner", priority=None, reason="hold for later",
+            duplicate_of=None, auto_start=False, due=None, revisit_at=None, trigger=None,
+            clear_trigger=False, waiting_on=None, repro=None, fixed_in=None, queue_repro=False,
+        ))
+        while_deferred = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(while_deferred["counts"]["promoted"], 0)
+        self.assertEqual(while_deferred["deferred"][0]["reason"], "owner_held")
+        self.assertEqual(self.q.load(w1_id)[0]["status"], "deferred")
+        self.assertEqual(self.q.load(bash2["id"])[0]["status"], "intake")
+
+        # Owner declines wave 1 (closed) -> recurrence mints :w2 and promotes cleanly!
+        self.q.decide(SimpleNamespace(
+            id=w1_id, decision="decline", by="owner", priority=None, reason="superseded",
+            duplicate_of=None, auto_start=False, due=None, revisit_at=None, trigger=None,
+            clear_trigger=False, waiting_on=None, repro=None, fixed_in=None, queue_repro=False,
+        ))
+        wave2 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW)
+        self.assertEqual(wave2["counts"]["promoted"], 1)
+        w2_promo = wave2["promoted"][0]
+        self.assertEqual(w2_promo["cluster_ref"], f"{w1_ref}:w2")
+        self.assertNotEqual(w2_promo["id"], w1_id)
+        self.assertEqual(self.q.load(w2_promo["id"])[0]["status"], "ready")
+        self.assertEqual(self.q.load(bash2["id"])[0]["status"], "archived")
 
     def test_autopilot_config_validates_telemetry_triage(self) -> None:
         cfg_dir = self.sr / "config"
@@ -305,17 +453,24 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(defaults["telemetry_triage"]["priority"], "P3")
         self.assertTrue(defaults["telemetry_triage"]["enabled"])
 
-        cfg_path.write_text(json.dumps({"telemetry_triage": {"priority": "P9"}}), encoding="utf-8")
-        with self.assertRaises(autopilot_config.AutopilotConfigError):
-            autopilot_config.load(self.sr)
-
-        cfg_path.write_text(json.dumps({"telemetry_triage": {"stale_days": 0}}), encoding="utf-8")
-        with self.assertRaises(autopilot_config.AutopilotConfigError):
-            autopilot_config.load(self.sr)
-
-        cfg_path.write_text(json.dumps({"telemetry_triage": {"disabled_hosts": "old"}}), encoding="utf-8")
-        with self.assertRaises(autopilot_config.AutopilotConfigError):
-            autopilot_config.load(self.sr)
+        bad_cases = [
+            {"enabled": "yes"},
+            {"interval_s": -1},
+            {"interval_s": True},
+            {"priority": "P9"},
+            {"stale_days": 0},
+            {"stale_days": False},
+            {"min_cluster_items": 0},
+            {"max_active_clusters": -1},
+            {"disabled_hosts": "old"},
+            {"disabled_hosts": [""]},
+            {"auto_promote_repos": [123]},
+            {"proposal_kinds": "permission"},
+        ]
+        for bad in bad_cases:
+            cfg_path.write_text(json.dumps({"telemetry_triage": bad}), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError, msg=f"expected error for {bad}"):
+                autopilot_config.load(self.sr)
 
     def test_autopilot_tick_runs_telemetry_triage_periodically(self) -> None:
         cfg_dir = self.sr / "config"
@@ -368,8 +523,74 @@ class TelemetryTriageTests(unittest.TestCase):
         )
         self.assertEqual(len(calls), 2)
 
-    def test_cli_triage_telemetry_dry_run_and_apply(self) -> None:
+    def test_sociable_chain_autopilot_tick_delivery_hooks_and_recurrence(self) -> None:
+        cfg_dir = self.sr / "config"
+        cfg_dir.mkdir(parents=True)
+        (cfg_dir / "autopilot.json").write_text(
+            json.dumps({
+                "enabled": True,
+                "admission": {"enabled": False},
+                "ready_reconcile": {"enabled": False},
+                "branch_sync": {"enabled": False},
+                "worktree_gc": {"enabled": False},
+                "telemetry_triage": {"enabled": True, "interval_s": 3600},
+            }),
+            encoding="utf-8",
+        )
+        proj_cfg = self.tmp / "project.json"
+        proj_cfg.write_text(json.dumps({"delivery": {"project": "loome"}}), encoding="utf-8")
+
+        sig1 = _add_item(
+            self.q,
+            ref="fp:chain1",
+            title="[tool_error] Bash: chain test",
+            summary="Signal group fp:chain1: 4 events across 2 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
         _add_item(
+            self.q,
+            ref="fp:chain_perm",
+            title="[permission] Bash: prompt on rm",
+            summary="Signal group fp:chain_perm: 2 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+
+        hooks = delivery.autopilot_hooks(SimpleNamespace(db=str(self.db_path), config=str(proj_cfg)))
+        fake_reader = SimpleNamespace(read=lambda: {}, boot_time=lambda: "boot-1")
+        fake_launcher = lambda _args, _name: os.getpid()  # noqa: E731
+
+        tick1 = autopilot.tick(
+            self.sr, now=NOW, reader=fake_reader, launcher=fake_launcher, sched_cfg={},
+            intake_telemetry_triage=hooks["intake_telemetry_triage"],
+        )
+        self.assertEqual(len(tick1["telemetry_triage"]["promoted"]), 1)
+        w1_ref = tick1["telemetry_triage"]["promoted"][0]
+        self.assertEqual(tick1["telemetry_triage"]["proposals"], ["permission:bash:loome"])
+        self.assertEqual(self.q.load(sig1["id"])[0]["status"], "archived")
+        self.assertEqual(len(hitl.list_items(self.sr, status="open")), 1)
+
+        # Complete wave 1 cluster as `done`, add a recurrence signal, and advance past interval_s.
+        w1_item = [it for it in self.q.all() if it.get("ref") == w1_ref][0]
+        self.q.start(SimpleNamespace(id=w1_item["_id"], by="autopilot", force=False), self.tmp, self.tmp)
+        self.q.complete(SimpleNamespace(id=w1_item["_id"], by="autopilot", result="fixed"))
+        sig2 = _add_item(
+            self.q,
+            ref="fp:chain2",
+            title="[tool_error] Bash: recurrence",
+            summary="Signal group fp:chain2: 3 events across 1 session(s) (hosts: claude).",
+            repos=["loome"],
+        )
+
+        tick2 = autopilot.tick(
+            self.sr, now=NOW + dt.timedelta(seconds=3601), reader=fake_reader, launcher=fake_launcher,
+            sched_cfg={}, intake_telemetry_triage=hooks["intake_telemetry_triage"],
+        )
+        self.assertEqual(tick2["telemetry_triage"]["promoted"], [f"{w1_ref}:w2"])
+        self.assertEqual(self.q.load(sig2["id"])[0]["status"], "archived")
+        self.assertEqual(len(hitl.list_items(self.sr, status="open")), 1)
+
+    def test_cli_triage_telemetry_dry_run_apply_and_fail_closed(self) -> None:
+        sig = _add_item(
             self.q,
             ref="fp:cli1",
             title="[tool_error] Bash: cli test",
@@ -380,14 +601,41 @@ class TelemetryTriageTests(unittest.TestCase):
         proj_cfg.write_text(json.dumps({"delivery": {"project": "loome"}}), encoding="utf-8")
         env = {**os.environ, "HOME": str(self.tmp), "LOOME_STATE_ROOT": str(self.sr)}
 
-        def run_cli(*args: str) -> dict:
+        def run_cli(*args: str, expect_ok: bool = True) -> dict:
             proc = subprocess.run(
                 [sys.executable, "-B", str(DW / "delivery.py"), "--db", str(self.db_path),
                  "--config", str(proj_cfg), "work-item", *args],
                 capture_output=True, text=True, env=env, timeout=30,
             )
-            self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            if expect_ok:
+                self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr}\nstdout={proc.stdout}")
+            else:
+                self.assertNotEqual(proc.returncode, 0, f"expected non-zero exit: stdout={proc.stdout}")
             return json.loads(proc.stdout)
+
+        # --stale-days 0 fails closed with usage error.
+        bad_days = run_cli("triage-telemetry", "--stale-days", "0", "--no-sync", expect_ok=False)
+        self.assertFalse(bad_days["ok"])
+        self.assertEqual(bad_days["error"]["code"], "usage")
+
+        # Malformed autopilot.json fails closed without mutating the queue.
+        cfg_dir = self.sr / "config"
+        cfg_dir.mkdir(parents=True)
+        ap_cfg = cfg_dir / "autopilot.json"
+        ap_cfg.write_text("{bad json", encoding="utf-8")
+        bad_cfg = run_cli("triage-telemetry", "--no-sync", expect_ok=False)
+        self.assertFalse(bad_cfg["ok"])
+        self.assertEqual(self.q.load(sig["id"])[0]["status"], "intake")
+
+        # Symlinked autopilot.json fails closed without mutating the queue.
+        ap_cfg.unlink()
+        outside = self.tmp / "outside.json"
+        outside.write_text("{}", encoding="utf-8")
+        ap_cfg.symlink_to(outside)
+        sym_cfg = run_cli("triage-telemetry", "--no-sync", expect_ok=False)
+        self.assertFalse(sym_cfg["ok"])
+        self.assertEqual(self.q.load(sig["id"])[0]["status"], "intake")
+        ap_cfg.unlink()
 
         dry = run_cli("triage-telemetry", "--dry-run", "--no-sync")
         self.assertTrue(dry["data"]["dry_run"])

@@ -15,47 +15,54 @@ Standard library only; no natural-language keyword lists.
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hashlib
 import re
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from core.handoff import hitl
+from core.workflow import autopilot_config
 from data import label
 import work_items as work_items_mod
 
-DEFAULT_INTERVAL_S = 3600
-DEFAULT_CONFIG: dict[str, Any] = {
-    "enabled": True,
-    "interval_s": DEFAULT_INTERVAL_S,
-    "priority": "P3",
-    "stale_days": 30,
-    "disabled_hosts": [],
-    "auto_promote_repos": ["loome"],
-    "proposal_kinds": ["permission_denial", "permission_prompt", "policy_boundary"],
-    "min_cluster_items": 1,
-    "max_active_clusters": 1,
-}
+DEFAULT_CONFIG: dict[str, Any] = copy.deepcopy(autopilot_config.DEFAULTS["telemetry_triage"])
+DEFAULT_INTERVAL_S = int(DEFAULT_CONFIG["interval_s"])
 
 CLUSTER_REF_PREFIX = "telemetry-cluster:"
 ACTIVE_CLUSTER_STATES = frozenset({"ready", "in_progress", "verifying"})
+OWNER_HELD_CLUSTER_STATES = frozenset({"intake", "needs_info", "deferred"})
+OPEN_CLUSTER_STATES = ACTIVE_CLUSTER_STATES | OWNER_HELD_CLUSTER_STATES
+_WAVE_SUFFIX_RE = re.compile(r":w(\d+)$")
+_AUTOPILOT_TOP_KEYS = frozenset(autopilot_config.DEFAULTS.keys()) - {"telemetry_triage"}
 
 # Canonical protocol-syntax headers emitted by `feedback.py` (never free-text intent matching).
 _TITLE_KIND_RE = re.compile(r"^\[([A-Za-z0-9_.:-]+)\]\s*(.*)$")
-_COMPONENT_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\s*:|\s+took\b|\s+)")
+_COMPONENT_RE = re.compile(r"^([A-Za-z0-9_.-]+)(?:\s*:|\s+took\b|\s+|$)")
 _HOSTS_RE = re.compile(r"\(hosts:\s*([^)]*)\)")
 _EVENTS_RE = re.compile(r":\s*(\d+)\s+events?\b")
 
 
 def effective_config(raw: dict[str, Any] | None = None) -> dict[str, Any]:
     """Merge user/autopilot `telemetry_triage` settings with defaults."""
-    cfg = dict(DEFAULT_CONFIG)
+    cfg = copy.deepcopy(autopilot_config.DEFAULTS["telemetry_triage"])
     if isinstance(raw, dict):
-        src = raw.get("telemetry_triage") if isinstance(raw.get("telemetry_triage"), dict) else raw
-        for key in DEFAULT_CONFIG:
+        if "telemetry_triage" in raw:
+            src = raw["telemetry_triage"] if isinstance(raw["telemetry_triage"], dict) else {}
+        elif any(k in _AUTOPILOT_TOP_KEYS for k in raw):
+            src = {}
+        else:
+            src = raw
+        for key in cfg:
             if key in src and src[key] is not None:
-                cfg[key] = src[key]
+                cfg[key] = copy.deepcopy(src[key])
     return cfg
 
 
@@ -161,19 +168,61 @@ def _format_cluster_summary(
     return "\n".join(lines)
 
 
-def _open_proposal_keys(sr: Path | None) -> set[str]:
-    if sr is None:
-        return set()
+def _base_cluster_ref(iref: str) -> str:
+    if not iref.startswith(CLUSTER_REF_PREFIX):
+        return iref
+    return _WAVE_SUFFIX_RE.sub("", iref)
+
+
+def _next_wave_ref(base_ref: str, existing_refs: set[str]) -> str:
+    if base_ref not in existing_refs:
+        return base_ref
+    wave = 2
+    while f"{base_ref}:w{wave}" in existing_refs:
+        wave += 1
+    return f"{base_ref}:w{wave}"
+
+
+def _parse_iso_dt(value: Any) -> dt.datetime | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
     try:
-        from core.handoff import hitl
-        keys: set[str] = set()
-        for entry in hitl.list_items(sr, status="open"):
-            origin = entry.get("origin") or {}
-            if origin.get("source") == "autopilot:telemetry_proposal" and origin.get("cluster_key"):
-                keys.add(str(origin["cluster_key"]))
-        return keys
-    except Exception:  # noqa: BLE001
-        return set()
+        parsed = dt.datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def _member_arrival_dt(item: dict[str, Any]) -> dt.datetime | None:
+    candidates = [item.get("updated_at"), item.get("received_at"), item.get("created_at")]
+    for entry in item.get("seen") or []:
+        if isinstance(entry, dict) and entry.get("at"):
+            candidates.append(entry["at"])
+    parsed = [t for t in (_parse_iso_dt(c) for c in candidates) if t is not None]
+    return max(parsed) if parsed else None
+
+
+def _proposal_state(sr: Path | None) -> tuple[set[str], dict[str, dt.datetime]]:
+    if sr is None:
+        return set(), {}
+    open_keys: set[str] = set()
+    latest_closed_at: dict[str, dt.datetime] = {}
+    for entry in hitl.list_items(sr, status=None):
+        origin = entry.get("origin") or {}
+        if origin.get("source") != "autopilot:telemetry_proposal" or not origin.get("cluster_key"):
+            continue
+        ck = str(origin["cluster_key"])
+        if entry.get("status") == "open":
+            open_keys.add(ck)
+        else:
+            created_dt = _parse_iso_dt(entry.get("created_at"))
+            if created_dt is not None:
+                prev = latest_closed_at.get(ck)
+                if prev is None or created_dt > prev:
+                    latest_closed_at[ck] = created_dt
+    return open_keys, latest_closed_at
 
 
 def triage(
@@ -206,6 +255,7 @@ def triage(
     clusters_out: list[dict[str, Any]] = []
 
     # 1. Stale idle telemetry archival (reuses existing `WorkItems.archive_stale`).
+    ref_by_id = {it["_id"]: it.get("ref") for it in q.all()}
     stale_res = q.archive_stale(
         bucket="telemetry",
         days=stale_days,
@@ -215,20 +265,29 @@ def triage(
     )
     stale_ids = {a.get("id") for a in (stale_res.get("archived") or []) if a.get("id")}
     for entry in stale_res.get("archived") or []:
+        eid = entry.get("id")
         archived.append({
-            "id": entry.get("id"),
-            "ref": entry.get("ref"),
+            "id": eid,
+            "ref": entry.get("ref") or ref_by_id.get(eid),
             "reason": f"idle telemetry item for >{stale_days}d",
         })
 
-    # 2. Load remaining open telemetry intake items and active clusters.
+    # 2. Load remaining open telemetry intake items and existing cluster items.
     all_items = q.all()
-    active_cluster_refs: set[str] = set()
+    active_cluster_bases: set[str] = set()
+    owner_held_cluster_bases: set[str] = set()
+    existing_cluster_refs_by_base: dict[str, set[str]] = {}
     candidates: list[dict[str, Any]] = []
     for item in all_items:
         iref = str(item.get("ref") or "")
-        if iref.startswith(CLUSTER_REF_PREFIX) and item.get("status") in ACTIVE_CLUSTER_STATES:
-            active_cluster_refs.add(iref)
+        if iref.startswith(CLUSTER_REF_PREFIX):
+            base_ref = _base_cluster_ref(iref)
+            existing_cluster_refs_by_base.setdefault(base_ref, set()).add(iref)
+            st = item.get("status")
+            if st in ACTIVE_CLUSTER_STATES:
+                active_cluster_bases.add(base_ref)
+            elif st in OWNER_HELD_CLUSTER_STATES:
+                owner_held_cluster_bases.add(base_ref)
         if item.get("status") != "intake":
             continue
         if (item.get("bucket") or work_items_mod.DEFAULT_BUCKET) != "telemetry":
@@ -269,8 +328,8 @@ def triage(
         bucket["items"].append(item)
         bucket["total_events"] += meta["event_count"]
 
-    active_count = len(active_cluster_refs)
-    existing_proposal_keys = _open_proposal_keys(sr)
+    active_count = len(active_cluster_bases)
+    existing_proposal_keys, closed_proposal_at = _proposal_state(sr)
 
     # Deterministic order: larger clusters first, then total events, then key.
     ordered = sorted(
@@ -282,7 +341,8 @@ def triage(
         members = grp["items"]
         total_events = grp["total_events"]
         target_repo = grp["target_repo"]
-        cref = cluster_ref(key)
+        base_cref = cluster_ref(key)
+        cref = base_cref
         is_proposal = grp["kind"] in proposal_kinds
         action = "deferred"
 
@@ -291,31 +351,47 @@ def triage(
             summary = _format_cluster_summary(key, members, total_events, is_proposal=True)
             opened_hitl = None
             already_open = key in existing_proposal_keys
-            if apply and not already_open and hitl_open is not None:
+            suppressed = False
+            if not already_open and key in closed_proposal_at:
+                prior_at = closed_proposal_at[key]
+                has_newer = any(
+                    (adt is not None and adt > prior_at)
+                    for adt in (_member_arrival_dt(m) for m in members)
+                )
+                if not has_newer:
+                    suppressed = True
+            if apply and not already_open and not suppressed and hitl_open is not None:
                 opened_hitl = hitl_open(
                     hitl_type="triage_decision",
                     title=f"Telemetry proposal: {key} ({len(members)} signal(s))",
                     body=summary,
+                    choices=["accept", "decline"],
                     origin={
-                        "kind": "notice",
+                        "kind": "record",
+                        "record_kind": "telemetry_cluster",
+                        "ref": base_cref,
                         "source": "autopilot:telemetry_proposal",
                         "cluster_key": key,
-                        "cluster_ref": cref,
+                        "cluster_ref": base_cref,
                     },
                 )
                 existing_proposal_keys.add(key)
             proposals.append({
                 "cluster_key": key,
-                "cluster_ref": cref,
+                "cluster_ref": base_cref,
                 "item_count": len(members),
                 "total_events": total_events,
                 "already_open": already_open,
+                "suppressed": suppressed,
                 "hitl_id": opened_hitl.get("id") if isinstance(opened_hitl, dict) else None,
             })
         elif target_repo in auto_promote_set:
-            if cref in active_cluster_refs:
+            if base_cref in active_cluster_bases:
                 action = "cluster_active"
                 deferred.append({"cluster_key": key, "reason": "cluster_active", "item_count": len(members)})
+            elif base_cref in owner_held_cluster_bases:
+                action = "owner_held"
+                deferred.append({"cluster_key": key, "reason": "owner_held", "item_count": len(members)})
             elif len(members) < min_cluster_items:
                 action = "below_threshold"
                 deferred.append({"cluster_key": key, "reason": "below_threshold", "item_count": len(members)})
@@ -323,10 +399,12 @@ def triage(
                 action = "cap_reached"
                 deferred.append({"cluster_key": key, "reason": "cap_reached", "item_count": len(members)})
             else:
+                cref = _next_wave_ref(base_cref, existing_cluster_refs_by_base.get(base_cref, set()))
                 action = "promote"
                 summary = _format_cluster_summary(key, members, total_events, is_proposal=False)
                 title = f"[telemetry-cluster] {key} ({len(members)} signal(s), {total_events} event(s))"[:120]
                 promoted_id = None
+                promoted_ok = not apply
                 if apply:
                     add_res = q.add(SimpleNamespace(
                         source="telemetry",
@@ -360,8 +438,9 @@ def triage(
                         pre_release_mode=None,
                     ))
                     promoted_id = add_res["id"]
-                    if add_res.get("status") in work_items_mod.DECIDABLE:
-                        q.decide(SimpleNamespace(
+                    current_status = add_res.get("status")
+                    if current_status in work_items_mod.DECIDABLE:
+                        dec_res = q.decide(SimpleNamespace(
                             id=promoted_id,
                             decision="accept",
                             by=by,
@@ -378,28 +457,40 @@ def triage(
                             fixed_in=None,
                             queue_repro=False,
                         ))
-                    for m in members:
-                        if m["_id"] == promoted_id:
-                            continue
-                        q.archive(
-                            m["_id"],
-                            by=by,
-                            reason=f"clustered into {cref}",
-                            now_dt=now_dt,
-                        )
-                active_count += 1
-                active_cluster_refs.add(cref)
-                promoted.append({
-                    "id": promoted_id,
-                    "cluster_key": key,
-                    "cluster_ref": cref,
-                    "repo": target_repo,
-                    "priority": priority,
-                    "auto_start": True,
-                    "item_count": len(members),
-                    "total_events": total_events,
-                    "member_ids": [m["_id"] for m in members],
-                })
+                        current_status = dec_res.get("status", current_status)
+                    if current_status in ACTIVE_CLUSTER_STATES:
+                        promoted_ok = True
+                        for m in members:
+                            if m["_id"] == promoted_id:
+                                continue
+                            q.archive(
+                                m["_id"],
+                                by=by,
+                                reason=f"clustered into {cref}",
+                                now_dt=now_dt,
+                            )
+                    else:
+                        action = "deferred"
+                        deferred.append({
+                            "cluster_key": key,
+                            "reason": f"unexpected_status:{current_status}",
+                            "item_count": len(members),
+                        })
+                if promoted_ok:
+                    active_count += 1
+                    active_cluster_bases.add(base_cref)
+                    existing_cluster_refs_by_base.setdefault(base_cref, set()).add(cref)
+                    promoted.append({
+                        "id": promoted_id,
+                        "cluster_key": key,
+                        "cluster_ref": cref,
+                        "repo": target_repo,
+                        "priority": priority,
+                        "auto_start": True,
+                        "item_count": len(members),
+                        "total_events": total_events,
+                        "member_ids": [m["_id"] for m in members],
+                    })
         else:
             deferred.append({
                 "cluster_key": key,

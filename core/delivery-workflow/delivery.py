@@ -2536,25 +2536,26 @@ def run(a):
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "triage-telemetry":
-        sr_tt = cfg.state_root()
-        tt_cfg = dict(telemetry_triage_mod.DEFAULT_CONFIG)
-        if sr_tt is not None:
-            try:
-                loaded_ap = autopilot_config.load(sr_tt)
-                tt_cfg = telemetry_triage_mod.effective_config(loaded_ap)
-            except autopilot_config.AutopilotConfigError as exc:
-                warnings.append(str(exc))
+        if a.stale_days is not None and a.stale_days < 1:
+            raise work_items.WorkItemError("--stale-days must be an integer >= 1", "usage")
+        tt_cfg = telemetry_triage_mod.effective_config(
+            autopilot_config.load(sr) if sr is not None else None
+        )
         if a.stale_days is not None:
             tt_cfg["stale_days"] = a.stale_days
         if a.priority is not None:
             tt_cfg["priority"] = a.priority
         hitl_open_fn = None
-        if sr_tt is not None and not a.dry_run:
+        if sr is not None and not a.dry_run:
             def hitl_open_fn(**kw):
-                return hitl_items.open_item(sr_tt, **kw)
+                return hitl_items.open_item(sr, **kw)
         res = telemetry_triage_mod.triage(
-            q, sr=sr_tt, config=tt_cfg, apply=not a.dry_run, by=a.by, hitl_open=hitl_open_fn,
+            q, sr=sr, config=tt_cfg, apply=not a.dry_run, by=a.by, hitl_open=hitl_open_fn,
         )
+        if sr is not None and not a.dry_run:
+            for p in res.get("promoted") or []:
+                if p.get("id"):
+                    wake_files.drop(sr, f"intake-{p['id']}")
         if do_sync and not a.dry_run and (res.get("archived") or res.get("promoted")):
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
