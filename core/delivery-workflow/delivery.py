@@ -769,17 +769,21 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--status", action="store_true", help="summarize failure-triage status")
     s = stsub.add_parser("resume-prompt", help="print a redacted resume prompt from checkpoint and diagnosis")
     s.add_argument("ref", help="work item ref, checkpoint ref, failure key, or session-<id>")
-    s = stsub.add_parser("audit", help="Phase 2 prose-leak auditor: run payload, view precision, label, or set mode")
-    s.add_argument("--run", dest="run_file", help="execute an ephemeral async audit payload file and remove it")
-    s.add_argument("--status", action="store_true", help="show precision and per-subcause stats")
-    s.add_argument("--days", type=int, help="only the last N days")
-    s.add_argument("--work-item", help="filter stats to this work item")
-    s.add_argument("--mode", dest="mode_pair", nargs=2, metavar=("SUBCAUSE", "MODE"),
-                   help="set sub-cause mode (observe|enforce); enforce requires >=95% labelled precision")
-    s.add_argument("--force", action="store_true", help="override precision gate when setting mode")
-    s.add_argument("--label", dest="label_pair", nargs=2, metavar=("AUDIT_ID", "LABEL"),
-                   help="record ground-truth label (tp|fp) for an audit_id")
-    s.add_argument("--note", default="", help="optional note for --label")
+    s = stsub.add_parser("audit", help="Phase 2 prose-leak auditor: status, run payload, label, or set mode")
+    asub = s.add_subparsers(dest="acmd", required=True)
+    as_st = asub.add_parser("status", help="show precision and per-subcause stats (read-only)")
+    as_st.add_argument("--days", type=int, help="only the last N days")
+    as_st.add_argument("--work-item", help="filter stats to this work item")
+    as_run = asub.add_parser("run", help="execute an ephemeral async audit payload file and remove it")
+    as_run.add_argument("run_file", help="path to pending audit payload JSON inside auditor-pending/")
+    as_lbl = asub.add_parser("label", help="record ground-truth label (tp|fp) for an audit_id")
+    as_lbl.add_argument("label_id", help="audit_id to label")
+    as_lbl.add_argument("label_val", choices=["tp", "fp"], help="ground-truth label")
+    as_lbl.add_argument("--note", default="", help="optional note for label")
+    as_mode = asub.add_parser("mode", help="set sub-cause mode (observe|enforce); enforce requires >=95% precision")
+    as_mode.add_argument("subcause", help="sub-cause name")
+    as_mode.add_argument("mode_val", choices=["observe", "enforce"], help="target mode")
+    as_mode.add_argument("--force", action="store_true", help="override precision gate when setting mode")
 
     tp = sub.add_parser("test", help="a work item's tests: select, run, record, status (docs/tests.md)")
     tsub = tp.add_subparsers(dest="tcmd", required=True)
@@ -3529,10 +3533,6 @@ def run_stops(a):
     if a.stcmd == "resume-prompt":
         return stops_mod.resume_prompt_cmd(sr, a, db=data_mod.Data(a.db))
     if a.stcmd == "audit":
-        if a.mode_pair:
-            a.subcause, a.mode_val = a.mode_pair
-        if a.label_pair:
-            a.label_id, a.label_val = a.label_pair
         return stops_mod.audit_cmd(sr, a)
     return stops_mod.task_prompt(a.task_name)
 

@@ -522,6 +522,94 @@ class ProseAuditorUnitTests(unittest.TestCase):
         )
         self.assertNotIn(secret, parsed["reason"])
 
+    def test_symlinked_auditor_pending_dir_rejected_without_unlinking(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+        outside_dir = self.root / "outside_dir"
+        outside_dir.mkdir(parents=True)
+        outside_file = outside_dir / "pa-external-1.json"
+        outside_file.write_text('{"reply_text": "secret"}', encoding="utf-8")
+        stops_dir = stops._private_dir(stops.stops_dir(self.sr), stop_at=self.sr)
+        pending_link = stops_dir / prose_auditor.AUDITOR_PENDING_DIR
+        pending_link.symlink_to(outside_dir)
+        with self.assertRaises(stops.StopsError):
+            prose_auditor.run_audit_file(self.sr, pending_link / "pa-external-1.json")
+        self.assertTrue(outside_file.exists())
+
+    def test_enforce_does_not_resurrect_resolved_checkpoint(self):
+        prose_auditor.save_auditor_config(
+            self.sr, {"enabled": True, "modes": {"uncertain:unbound": "enforce"}}
+        )
+        stops.write_checkpoint(
+            self.sr,
+            "WI-dddddddd",
+            session="sess-old",
+            state="active",
+            incomplete=True,
+            summary="Old resolved summary.",
+            done_so_far=["Old completed step"],
+            remaining=[{"id": "PA-1", "action": "Old resolved remaining"}],
+            follow_ups=["Old resolved follow-up"],
+            failure_trace=["old failure"],
+            next_command_or_prompt="old next cmd",
+        )
+        stops.resolve_checkpoint(self.sr, "WI-dddddddd")
+        rec = prose_auditor.run_audit_payload(
+            self.sr,
+            {
+                "audit_id": "pa-fresh-after-resolve",
+                "host": "claude-code",
+                "session": "sess-new",
+                "issue": "WI-dddddddd",
+                "subcause": "uncertain:unbound",
+                "reply_text": "I still need to run smoke tests.",
+            },
+            runner=lambda _p, _c: json.dumps({
+                "verdict": "remaining_work",
+                "confidence": "high",
+                "remaining_work": [
+                    {"summary": "Run smoke tests", "evidence_quote": "still need to run smoke tests."}
+                ],
+                "suggestions": [],
+            }),
+        )
+        self.assertTrue(rec["enforced"])
+        cp = stops.read_checkpoint(self.sr, "WI-dddddddd")
+        self.assertEqual(cp["state"], "active")
+        self.assertNotIn("Old resolved", cp["summary"])
+        self.assertEqual(cp["done_so_far"], [])
+        self.assertEqual(cp["failure_trace"], [])
+        self.assertEqual(cp["next_command_or_prompt"], "")
+        self.assertEqual([r["action"] for r in cp["remaining"]], ["Run smoke tests"])
+        self.assertEqual(cp["follow_ups"], [])
+
+    def test_suppressed_stop_callback_does_not_enqueue_audit(self):
+        prose_auditor.save_auditor_config(self.sr, {"enabled": True})
+
+        def fake_record(_sr, _rec, _tid, *, persistent_cfg=None, decision_detail=None, issue_ref=None):
+            if isinstance(decision_detail, dict):
+                decision_detail["suppressed"] = True
+            return False
+
+        with mock.patch("core.workflow.stops.record_judgement", side_effect=fake_record):
+            with mock.patch("core.workflow.prose_auditor.enqueue_audit") as mocked:
+                out = stop_judge.handle(
+                    "stop",
+                    {
+                        "session_id": "sess-suppressed",
+                        "cwd": str(self.root),
+                        "last_assistant_message": "Late suppressed reply.",
+                    },
+                    state_root=self.sr,
+                )
+                self.assertIsNone(out)
+                mocked.assert_not_called()
+
+    def test_prose_auditor_has_no_delivery_workflow_import(self):
+        src = (REPO / "core" / "workflow" / "prose_auditor.py").read_text(encoding="utf-8")
+        self.assertNotIn("import work_items", src)
+        self.assertNotIn("import config", src)
+        self.assertFalse(hasattr(prose_auditor, "_default_work_items_client"))
+
 
 class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
     def setUp(self):
@@ -577,7 +665,7 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
     def test_cli_stops_audit_status_and_mode_gate(self):
         env = dict(self.env, LOOME_STATE_ROOT=str(self.sr))
         res = subprocess.run(
-            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "--status"],
+            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "status"],
             cwd=self.repo, env=env, capture_output=True, text=True, check=True,
         )
         data = json.loads(res.stdout)["data"]
@@ -586,16 +674,23 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
         self.assertIn("uncertain:unbound", data["by_subcause"])
 
         blocked = subprocess.run(
-            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "--mode", "uncertain:question", "enforce"],
+            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "mode", "uncertain:question", "enforce"],
             cwd=self.repo, env=env, capture_output=True, text=True, check=False,
         )
         self.assertNotEqual(blocked.returncode, 0)
         self.assertIn("precision", blocked.stdout + blocked.stderr)
 
+        # Incompatible flags across subcommands are rejected with exit code 2.
+        bad_mix = subprocess.run(
+            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "status", "--force"],
+            cwd=self.repo, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad_mix.returncode, 2)
+
     def test_real_chain_enqueue_cli_run_and_default_work_items_client(self):
         # Omit intake_rules from project.json so loaded.rules_path is None (no intake-rules.json).
         self.data_cli("init")
-        cfg_file = self.repo / ".loome" / "config" / "project.json"
+        cfg_file = self.tmp / "custom-project.json"
         write_json(cfg_file, {
             "paths": {"intake_guide": "project/delivery/intake.md", "requirements": "local/requirements"},
             "delivery": {"project": "demo",
@@ -627,7 +722,7 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
         env = dict(
             self.env,
             LOOME_STATE_ROOT=str(self.sr),
-            LOOME_CONFIG=str(cfg_file),
+            LOOME_PROJECT_CONFIG=str(cfg_file),
             LOOME_DATA_DB=str(self.env["LOOME_DATA_DB"]),
         )
         with mock.patch.dict(os.environ, env):
@@ -646,12 +741,11 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
             )
         self.assertIsNotNone(aid)
         self.assertEqual(len(spawned_paths), 1)
+        # Run WITHOUT --config on CLI: LOOME_PROJECT_CONFIG propagated via enqueue_audit payload must be used.
         run_res = subprocess.run(
             [
                 sys.executable, "-B", DELIVERY_CLI,
-                "--config", str(cfg_file),
-                "--db", str(self.env["LOOME_DATA_DB"]),
-                "stops", "audit", "--run", str(spawned_paths[0]),
+                "stops", "audit", "run", str(spawned_paths[0]),
             ],
             cwd=self.repo, env=env, capture_output=True, text=True, check=True,
         )
@@ -668,9 +762,8 @@ class ProseAuditorSuggestionRoutingTests(DeliveryTestCase):
         self.assertEqual(item["status"], "intake")
         self.assertIs(item["auto_start"], False)
 
-        # CLI --label rejects clean/error? clean is allowed to label (ignored in precision), error is rejected.
         lbl_res = subprocess.run(
-            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "--label", aid, "tp", "--note", "valid"],
+            [sys.executable, "-B", DELIVERY_CLI, "stops", "audit", "label", aid, "tp", "--note", "valid"],
             cwd=self.repo, env=env, capture_output=True, text=True, check=True,
         )
         self.assertEqual(json.loads(lbl_res.stdout)["data"]["label"], "tp")

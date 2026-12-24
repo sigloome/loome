@@ -34,7 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
-from . import stops
+from . import stops, wake
 
 AUDIT_SUBCAUSES: tuple[str, ...] = (
     "uncertain:unbound",
@@ -390,24 +390,6 @@ def _suggestion_ref(title: str, issue_ref: str | None) -> str:
     return "sug-" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def _default_work_items_client(
-    db_path: Path | None = None,
-    config_path: Path | None = None,
-    cwd: Path | None = None,
-):
-    dw_dir = Path(__file__).resolve().parents[1] / "delivery-workflow"
-    if str(dw_dir) not in sys.path:
-        sys.path.insert(0, str(dw_dir))
-    import config as cfg_mod  # noqa: PLC0415
-    import work_items as wi_mod  # noqa: PLC0415
-    from data import Data  # noqa: PLC0415
-
-    loaded = cfg_mod.load(str(config_path) if config_path else None, cwd=Path(cwd) if cwd else None)
-    data = Data(Path(db_path) if db_path else None)
-    rules = wi_mod.load_rules(loaded.rules_path) if loaded.rules_path else None
-    return wi_mod.WorkItems(data, loaded.project, rules, delivery_cfg=loaded.delivery)
-
-
 def route_suggestions(
     sr: Path | str,
     suggestions: list[dict[str, str]],
@@ -420,16 +402,9 @@ def route_suggestions(
     cwd: Path | None = None,
 ) -> list[str]:
     """Route optional prose follow-ups into `bucket='suggestion'` (private, P3, intake, auto_start=False)."""
-    if not suggestions:
+    if not suggestions or work_items_client is None:
         return []
     client = work_items_client
-    if client is None:
-        try:
-            client = _default_work_items_client(db_path=db_path, config_path=config_path, cwd=cwd)
-        except Exception:  # noqa: BLE001 - best-effort routing
-            return []
-    if client is None:
-        return []
 
     routed: list[str] = []
     for item in suggestions:
@@ -807,6 +782,11 @@ def run_audit_payload(
             try:
                 with stops._Lock(sr_path):
                     existing = stops.read_checkpoint(sr_path, cp_ref, fail_open=True) or {}
+                    if existing.get("state") == "resolved":
+                        cp_path = stops.checkpoint_path(sr_path, cp_ref)
+                        if cp_path.is_file() and not cp_path.is_symlink():
+                            cp_path.unlink()
+                        existing = {}
                     cur_state = existing.get("state")
                     preserved_state = (
                         cur_state
@@ -902,17 +882,29 @@ def run_audit_file(
     """Read an ephemeral pending audit payload, run it, and delete the payload file."""
     p = Path(payload_path)
     sr_path = Path(sr)
-    if p.is_symlink():
-        raise stops.StopsError("refusing symlink audit payload", "usage")
-    pending_dir = auditor_pending_dir(sr_path).resolve()
+    raw_pending = auditor_pending_dir(sr_path)
+    try:
+        wake.check_no_symlinks_under(sr_path, raw_pending)
+        wake.check_no_symlinks_under(sr_path, p)
+    except OSError as exc:
+        raise stops.StopsError(f"refusing symlinked audit path: {exc}", "usage") from exc
+    stops._reject_symlink_chain(raw_pending, stop_at=sr_path)
+    stops._reject_symlink_chain(p, stop_at=sr_path)
+    sr_resolved = sr_path.resolve()
+    pending_dir = raw_pending.resolve()
     try:
         resolved = p.resolve()
     except OSError as exc:
         raise stops.StopsError(f"invalid audit payload path: {exc}", "usage") from exc
-    if resolved.parent != pending_dir or resolved.suffix != ".json" or not _validate_audit_id(resolved.stem):
+    if (
+        not resolved.is_relative_to(sr_resolved)
+        or resolved.parent != pending_dir
+        or resolved.suffix != ".json"
+        or not _validate_audit_id(resolved.stem)
+    ):
         raise stops.StopsError("audit payload must reside inside auditor-pending/", "usage")
     try:
-        payload = stops._read_private_json(resolved, {}, stop_at=sr_path)
+        payload = stops._read_private_json(resolved, {}, stop_at=sr_resolved)
         if not payload:
             return {"skipped": True, "reason": "empty_payload"}
         if config_path and not payload.get("config_path"):
@@ -932,7 +924,7 @@ def _default_spawn(sr_path: Path, payload_path: Path) -> None:
     delivery_py = Path(__file__).resolve().parents[1] / "delivery-workflow" / "delivery.py"
     env = dict(os.environ, LOOME_STATE_ROOT=str(sr_path), **{AUDITOR_ACTIVE_ENV: "1"})
     subprocess.Popen(
-        [sys.executable, "-B", str(delivery_py), "stops", "audit", "--run", str(payload_path)],
+        [sys.executable, "-B", str(delivery_py), "stops", "audit", "run", str(payload_path)],
         env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
@@ -967,7 +959,7 @@ def enqueue_audit(
         )
         pdir = stops._private_dir(auditor_pending_dir(sr_path), stop_at=sr_path)
         payload_path = pdir / f"{audit_id}.json"
-        cfg_path = event.get("config_path") or os.environ.get("LOOME_CONFIG") or None
+        cfg_path = event.get("config_path") or os.environ.get("LOOME_PROJECT_CONFIG") or None
         db_path = event.get("db_path") or os.environ.get("LOOME_DATA_DB") or None
         payload = {
             "audit_id": audit_id,

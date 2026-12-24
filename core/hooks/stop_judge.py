@@ -542,7 +542,7 @@ def handle(mode: str, payload: dict, *, state_root: Path | None = None) -> dict 
         )
 
     if not bounce:
-        if is_stop and not payload.get("audit_disabled"):
+        if is_stop and not d.get("suppressed") and not payload.get("audit_disabled"):
             try:
                 from core.workflow import prose_auditor  # noqa: PLC0415
                 if not os.environ.get(prose_auditor.AUDITOR_ACTIVE_ENV):

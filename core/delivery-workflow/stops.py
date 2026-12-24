@@ -1174,30 +1174,55 @@ def resume_prompt_cmd(sr: Path, a, *, db=None) -> dict:
 # -- Phase 2 prose-leak auditor ---------------------------------------------------------------------
 
 
+def _audit_suggestion_router(
+    sr: Path | str,
+    suggestions: list[dict[str, str]],
+    *,
+    issue_ref: str | None = None,
+    audit_id: str | None = None,
+    db_path: Path | None = None,
+    config_path: Path | None = None,
+    cwd: Path | None = None,
+) -> list[str]:
+    """Build a WorkItems client in delivery-workflow and route optional prose suggestions."""
+    import config as cfg_mod  # noqa: PLC0415
+    import work_items as wi_mod  # noqa: PLC0415
+    from data import Data  # noqa: PLC0415
+
+    loaded = cfg_mod.load(str(config_path) if config_path else None, cwd=Path(cwd) if cwd else None)
+    data = Data(Path(db_path) if db_path else None)
+    rules = wi_mod.load_rules(loaded.rules_path) if loaded.rules_path else None
+    client = wi_mod.WorkItems(data, loaded.project, rules, delivery_cfg=loaded.delivery)
+    return prose_auditor.route_suggestions(
+        sr,
+        suggestions,
+        issue_ref=issue_ref,
+        audit_id=audit_id,
+        work_items_client=client,
+    )
+
+
 def audit_cmd(sr: Path, a) -> dict:
     """Run an async prose-audit payload, report precision stats, label records, or toggle modes."""
-    run_file = getattr(a, "run_file", None)
-    if run_file:
+    acmd = getattr(a, "acmd", None)
+    if acmd == "run":
         return prose_auditor.run_audit_file(
             sr,
-            Path(run_file),
+            Path(a.run_file),
+            suggestion_router=_audit_suggestion_router,
             config_path=getattr(a, "config", None),
             db_path=getattr(a, "db", None),
         )
-    label_id = getattr(a, "label_id", None)
-    label_val = getattr(a, "label_val", None)
-    if label_id or label_val:
-        if not (label_id and label_val):
-            raise StopsError("--label requires AUDIT_ID and tp|fp", "usage")
+    if acmd == "label":
         return prose_auditor.record_audit_label(
-            sr, label_id, label_val, note=str(getattr(a, "note", None) or "")
+            sr, a.label_id, a.label_val, note=str(getattr(a, "note", None) or "")
         )
-    subcause = getattr(a, "subcause", None)
-    mode = getattr(a, "mode_val", None)
-    if subcause or mode:
-        if not (subcause and mode):
-            raise StopsError("--mode requires SUBCAUSE and observe|enforce", "usage")
-        return prose_auditor.set_auditor_mode(sr, subcause, mode, force=bool(getattr(a, "force", False)))
-    return prose_auditor.compute_precision_stats(
-        sr, days=getattr(a, "days", None), issue=getattr(a, "work_item", None)
-    )
+    if acmd == "mode":
+        return prose_auditor.set_auditor_mode(
+            sr, a.subcause, a.mode_val, force=bool(getattr(a, "force", False))
+        )
+    if acmd == "status":
+        return prose_auditor.compute_precision_stats(
+            sr, days=getattr(a, "days", None), issue=getattr(a, "work_item", None)
+        )
+    raise StopsError(f"unknown audit subcommand {acmd!r}", "usage")
