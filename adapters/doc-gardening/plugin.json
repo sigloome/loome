@@ -1,0 +1,15 @@
+{
+  "name": "doc-gardening",
+  "version": "0.1.0",
+  "description": "Maintenance plugin for document link, anchor drift and size health checks",
+  "extensions": {
+    "loome": {
+      "id": "doc-gardening",
+      "requires_core": ">=1,<2",
+      "provides": [
+        {"provider": "scheduled_task", "impl": "plugin:PROVIDER"}
+      ],
+      "config_schema": "config.schema.json"
+    }
+  }
+}

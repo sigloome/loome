@@ -110,15 +110,17 @@ DEFAULTS: dict[str, Any] = {
         "enabled": None,
         "enabled_hosts": [],
     },
-    # Unified weight budget override across BG (1), self_apply (1), batched_full_suite (2).
-    # None defaults to max(effective_bg_slot_limit, self_apply.max_parallel, 1).
-    "weight_budget": None,
-    # Lower OS scheduling priority for deferrable maintenance subprocesses where supported.
-    # Main-path background runs and self-apply keep their normal scheduling priority.
-    "maintenance_qos": True,
     # Soft per-tick time budget (seconds) for non-critical synchronous sync/maintenance phases.
     # None or 0 disables yielding.
     "tick_sync_budget_sec": 45,
+    "maintenance": {
+        "enabled": True,
+        "interval_s": 3600,
+        "digest_cap": 5,
+        "suppress_days": 30,
+        "max_per_tick": 1,
+        "yield_when_busy": True,
+    },
 }
 
 
@@ -135,7 +137,7 @@ _SECTION_TYPES = {
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
-    "worktree_gc": dict, "reconcile_merged": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict, "maintenance_qos": bool,
+    "worktree_gc": dict, "reconcile_merged": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict, "maintenance_qos": bool, "maintenance": dict,
 }
 
 

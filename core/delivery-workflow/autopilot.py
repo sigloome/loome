@@ -81,7 +81,7 @@ import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
 from core.handoff import hitl, structured_hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
-from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
+from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduled_task, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
 from core.workflow.run_store import TIMED_WAITS, RunStore, default_db_path  # noqa: E402
 
@@ -15861,7 +15861,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [], "ops_recovery_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "reconcile_merged": None, "branch_sync": None,
         "worktree_gc": None, "evolve": None, "active_maintenance": None, "active_self_applies": [],
-        "starvation": None, "telemetry_triage": None, "batched_full_suite": None,
+        "starvation": None, "telemetry_triage": None, "batched_full_suite": None, "maintenance": None,
         "quota_resume": None, "admission": None, "budget": None,
         "phase_timings_ms": {}, "budget_skipped": [], "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
@@ -16094,6 +16094,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         )
         _phase(out, sr, "starvation", _check_starvation, sr, store, items, cfg, decision,
                intake_ready, intake_only, reader, now, out, cached_ready)
+        if not intake_only:
+            _phase(out, sr, "maintenance", _maintenance_phase, sr, store, cfg, decision, quota_cap, now, out, project_root)
         out["items_opened"] = items.opened
         if decision is not None:
             def _record_scheduling_history() -> None:
@@ -16828,6 +16830,65 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     return layers, warnings
 
 
+def _plugin_roots_and_layers(sr: Path) -> tuple[list[tuple[str, Path]], list[plugins.Layer], list[str]]:
+    adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
+    plugin_layers, warnings = _read_plugin_layers(sr)
+    plugin_roots: list[tuple[str, Path]] = [("adapters", adapters_dir)]
+    for label, pdir in (
+        ("user", Path.home() / ".loome" / "user" / "plugins"),
+        ("external", Path.home() / ".loome" / "local" / "external"),
+    ):
+        if not pdir.is_symlink() and pdir.is_dir():
+            plugin_roots.append((label, pdir))
+    return plugin_roots, plugin_layers, warnings
+
+
+def _maintenance_phase(
+    sr: Path,
+    store: RunStore,
+    cfg: dict[str, Any],
+    decision: admission.Decision | None,
+    quota_cap: int | None,
+    now: dt.datetime | None,
+    out: dict[str, Any],
+    project_root: Path | None = None,
+) -> None:
+    from types import SimpleNamespace
+
+    mcfg = cfg.get("maintenance") if isinstance(cfg.get("maintenance"), dict) else {}
+    if mcfg.get("enabled", True) is False:
+        out["maintenance"] = {"enabled": False, "skipped": True, "reason": "disabled"}
+        return
+    plugin_roots, plugin_layers, _ = _plugin_roots_and_layers(sr)
+    res = plugins.load(plugin_roots, plugin_layers)
+    providers = res.providers.get("scheduled_task") or []
+    if not providers:
+        out["maintenance"] = {"enabled": True, "providers": 0, "ran": [], "skipped": []}
+        return
+    ctx = SimpleNamespace(
+        state_root=sr,
+        project_root=project_root,
+        config=cfg,
+        extra={"state_root": sr, "project_root": project_root},
+    )
+    admitted = bool(decision.admit) if decision is not None else False
+    adm_reasons = list(decision.reasons) if decision is not None else ["admission_unavailable"]
+    bg_running = store.count("background", "running") if store is not None else 0
+    out["maintenance"] = scheduled_task.run_maintenance_cycle(
+        sr,
+        providers,
+        ctx=ctx,
+        now=now,
+        admitted=admitted,
+        admission_reasons=adm_reasons,
+        quota_cap=quota_cap,
+        background_running=bg_running,
+        yield_when_busy=bool(mcfg.get("yield_when_busy", True)),
+        digest_cap=int(mcfg.get("digest_cap", scheduled_task.DEFAULT_DIGEST_CAP)),
+        max_per_tick=int(mcfg.get("max_per_tick", scheduled_task.DEFAULT_MAX_PER_TICK)),
+    )
+
+
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
     """One-screen view. Writes nothing: no migration, no lock file, `record=False`, read-only DB."""
     sr = Path(state_root)
@@ -16865,16 +16926,9 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     open_notices = [i for i in hitl.list_items(sr, status="open") if hitl.is_notice(i)]
     open_ops_recovery = hitl.list_ops_recovery(sr, status="open")
     adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
-    plugin_layers, warnings = _read_plugin_layers(sr)
+    plugin_roots, plugin_layers, warnings = _plugin_roots_and_layers(sr)
     if cfg.get("models"):
         warnings.append("`models` is set but background runs do not apply it yet")
-    plugin_roots: list[tuple[str, Path]] = [("adapters", adapters_dir)]
-    for label, pdir in (
-        ("user", Path.home() / ".loome" / "user" / "plugins"),
-        ("external", Path.home() / ".loome" / "local" / "external"),
-    ):
-        if not pdir.is_symlink() and pdir.is_dir():
-            plugin_roots.append((label, pdir))
     plugin_res = plugins.resolve(plugin_roots, plugin_layers)
     try:
         orch_backend = resolve_backend_id(plugin_res, plugin_layers=plugin_layers)
