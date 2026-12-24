@@ -211,12 +211,13 @@ class SaveContentTests(SaveBase):
         (path / "ignored.log").write_text("never saved")
         git("add", "a.txt", cwd=path)  # a staged change must not matter
         (path / "a.txt").write_bytes(b"changed\r\n\x00tail")
-        index = (path / ".git" / "index").read_bytes()
+        # Compare index entries instead of raw .git/index bytes so racy-git stat-cache refreshes do not flake.
+        index_entries = out("ls-files", "--stage", "-z", cwd=path)
         porcelain = out("status", "--porcelain", "-uall", cwd=path)
         self.answer(SAVE)
         with mock.patch.object(autopilot.shutil, "rmtree"):  # look at the clone after the save
             self.tick()
-        self.assertEqual((path / ".git" / "index").read_bytes(), index)
+        self.assertEqual(out("ls-files", "--stage", "-z", cwd=path), index_entries)
         self.assertEqual(out("status", "--porcelain", "-uall", cwd=path), porcelain)
         repo = self.real()
         ref = self.ref()
