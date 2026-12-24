@@ -345,6 +345,57 @@ const bktRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review'
 assert.ok(bktRevStage.text.includes('5'));
 const bktFutureKpi = root.all.find(e => e.dataset && e.dataset.kpi === 'future');
 assert.ok(bktFutureKpi.text.includes('未来/挂起2'));
+
+// 4. WI-ab464b48: Legacy snapshot (only `doing`) WITH `runs` showing running=0, waiting=0, queued=1, ready=29
+watcher({ overview: {
+  captured_at: '2026-12-25 03:00',
+  buckets: { todo: 10, doing: 190, done: 20, future: 5, excluded: 0, work_total: 225, all_total: 225 },
+  funnel: { triage: 4, accepted: 6, doing: 190, done: 20, future: 5, excluded: 0 },
+  runs: { running: 0, waiting: 0, queued: 1, ready: 29 },
+  repos: [],
+  items: [
+    { ref: 'WI-ORPHAN', pri: 'P2', title: 'Orphan in_progress item', stage: 'doing', repo: 'loome' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const legRunKpi = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(legRunKpi.text.includes('AI 执行中0'));
+assert.ok(legRunKpi.text.includes('待验收/待收尾 190 · ready 分支 29'));
+assert.ok(legRunKpi.text.includes('旧快照未拆段'));
+assert.ok(legRunKpi.text.includes('1 queued'));
+const legRunExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(legRunExec.text.includes('在跑 0 · 排队 1 · 等额度 0'));
+const legRunRev = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(legRunRev.text.includes('190'));
+assert.ok(legRunRev.text.includes('旧快照未拆段'));
+legRunKpi.onclick();
+assert.ok(root.byTestId('funnel-preview').text.includes('WI-ORPHAN'));
+
+// 5. WI-ab464b48: Split-stage snapshot with review_split.no_run and per-project isolation
+watcher({ overview: {
+  captured_at: '2026-12-25 03:05',
+  buckets: { todo: 0, executing: 1, review: 4, done: 1, future: 0, excluded: 0, work_total: 6, all_total: 6 },
+  funnel: { triage: 0, accepted: 0, executing: 1, review: 4, done: 1, future: 0, excluded: 0 },
+  review_split: { pending_h4: 1, accepted_unmerged: 1, stalled: 1, no_run: 1 },
+  runs: { running: 1, waiting: 0, queued: 2, ready: 1 },
+  projects: [{ project: 'projA' }, { project: 'projB' }],
+  repos: [],
+  items: [
+    { ref: 'WI-RUN1', pri: 'P1', project: 'projA', title: 'Active run', stage: 'executing', sub_status: 'running' },
+    { ref: 'WI-NORUN', pri: 'P2', project: 'projA', title: 'Stale no run', stage: 'review', sub_status: 'no_run' },
+    { ref: 'WI-H4', pri: 'P2', project: 'projB', title: 'H4 item', stage: 'review', sub_status: 'pending_h4' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const nrRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(nrRevStage.text.includes('存量无 Run 1'));
+nrRevStage.onclick();
+assert.ok(root.byTestId('funnel-preview').text.includes('存量无 Run'));
+// Switch project filter to projA: must NOT leak global review_split (pending_h4: 1) from projB
+const projABtn = root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projA');
+projABtn.onclick();
+const projARev = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(projARev.text.includes('待验收 0 · 待合码 0 · 卡住 0 · 存量无 Run 1'));
 console.log('OK');
 """
         proc = subprocess.run(

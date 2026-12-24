@@ -696,6 +696,7 @@
     pending_h4: { text: '待首次验收', cls: 'warn' },
     accepted_unmerged: { text: '已接受待合码', cls: 'info' },
     stalled: { text: '已卡住', cls: 'bad' },
+    no_run: { text: '存量无 Run', cls: '' },
   };
   const FUTURE_WHY_TAGS = {
     pre_release: { text: '发版前门控', cls: 'violet' },
@@ -751,7 +752,7 @@
     const st = item && typeof item.stage === 'string' ? item.stage : '';
     if (st === 'doing') {
       const sub = itemSubStatus(item);
-      if (sub === 'pending_h4' || sub === 'accepted_unmerged' || sub === 'stalled') return 'review';
+      if (sub === 'pending_h4' || sub === 'accepted_unmerged' || sub === 'stalled' || sub === 'no_run') return 'review';
       if (sub === 'running' || sub === 'waiting') return 'executing';
       return hasSplitStages ? 'review' : 'executing';
     }
@@ -797,7 +798,7 @@
   function computeSplitsFromItems(list, hasSplitStages) {
     const counts = { triage: 0, accepted: 0, executing: 0, review: 0, done: 0, future: 0, excluded: 0 };
     const accSplit = { queued: 0, manual: 0 };
-    const revSplit = { pending_h4: 0, accepted_unmerged: 0, stalled: 0 };
+    const revSplit = { pending_h4: 0, accepted_unmerged: 0, stalled: 0, no_run: 0 };
     for (const item of list) {
       if (!item) continue;
       const st = normStage(item, hasSplitStages);
@@ -1181,16 +1182,28 @@
     const workTotal = Number(bucketsRaw.work_total) || 0;
     const allTotal = Number(bucketsRaw.all_total) || workTotal;
     const hasSplitStages = funnel.executing != null || funnel.review != null || bucketsRaw.executing != null || bucketsRaw.review != null;
+    const hasRunCounts = Boolean(runs && typeof runs === 'object' && (runs.running != null || runs.waiting != null));
+    const runRunningCnt = Number(runs.running) || 0;
+    const runWaitingCnt = Number(runs.waiting) || 0;
+    const runQueuedCnt = Number(runs.queued) || 0;
+    const runActiveCnt = runRunningCnt + runWaitingCnt;
+    const legacyDoingCnt = Number(funnel.doing) || 0;
+    const fallbackDoingToReview = !hasSplitStages && hasRunCounts && legacyDoingCnt > runActiveCnt;
+    const effectiveSplitStages = hasSplitStages || fallbackDoingToReview;
     const availLabels = normalizeLabels(ov.labels, items);
     const activeLabel = state.label && availLabels.some(l => l.name === state.label) ? state.label : '';
     if (state.label && !activeLabel) state.label = '';
     const scopedItems = activeLabel
       ? items.filter(x => x && itemLabels(x).includes(activeLabel))
       : items;
-    const scoped = computeSplitsFromItems(scopedItems, hasSplitStages);
+    const scoped = computeSplitsFromItems(scopedItems, effectiveSplitStages);
 
-    const srvAccSplit = ov.accepted_split && typeof ov.accepted_split === 'object' ? ov.accepted_split : null;
-    const srvRevSplit = ov.review_split && typeof ov.review_split === 'object' ? ov.review_split : null;
+    const srvAccSplit = isProjFiltered
+      ? (projEntry && projEntry.accepted_split && typeof projEntry.accepted_split === 'object' ? projEntry.accepted_split : null)
+      : (ov.accepted_split && typeof ov.accepted_split === 'object' ? ov.accepted_split : null);
+    const srvRevSplit = isProjFiltered
+      ? (projEntry && projEntry.review_split && typeof projEntry.review_split === 'object' ? projEntry.review_split : null)
+      : (ov.review_split && typeof ov.review_split === 'object' ? ov.review_split : null);
     const accSplit = activeLabel
       ? scoped.accSplit
       : {
@@ -1203,13 +1216,17 @@
           pending_h4: srvRevSplit ? (Number(srvRevSplit.pending_h4) || 0) : scoped.revSplit.pending_h4,
           accepted_unmerged: srvRevSplit ? (Number(srvRevSplit.accepted_unmerged) || 0) : scoped.revSplit.accepted_unmerged,
           stalled: srvRevSplit ? (Number(srvRevSplit.stalled) || 0) : scoped.revSplit.stalled,
+          no_run: srvRevSplit ? (Number(srvRevSplit.no_run) || 0) : scoped.revSplit.no_run,
         };
 
-    const legacyDoingCnt = Number(funnel.doing) || 0;
     const globalTriageCnt = (Number(funnel.triage) || 0) + (state.includeTel ? telNew : 0);
     const globalAcceptedCnt = Number(funnel.accepted) || 0;
-    const globalExecutingCnt = hasSplitStages ? (Number(funnel.executing ?? bucketsRaw.executing) || 0) : legacyDoingCnt;
-    const globalReviewCnt = hasSplitStages ? (Number(funnel.review ?? bucketsRaw.review) || 0) : 0;
+    const globalExecutingCnt = hasSplitStages
+      ? (Number(funnel.executing ?? bucketsRaw.executing) || 0)
+      : (fallbackDoingToReview ? Math.min(legacyDoingCnt, runActiveCnt) : legacyDoingCnt);
+    const globalReviewCnt = hasSplitStages
+      ? (Number(funnel.review ?? bucketsRaw.review) || 0)
+      : (fallbackDoingToReview ? (legacyDoingCnt - globalExecutingCnt) : 0);
     const globalDoneCnt = Number(funnel.done) || 0;
     const globalFutureCnt = Number(funnel.future) || 0;
     const globalExcludedCnt = (Number(funnel.excluded) || 0) + (state.includeTel ? telArch : 0);
@@ -1324,7 +1341,9 @@
       {
         key: 'doing', label: 'AI 执行中', val: globalExecutingCnt,
         delta: '待验收/待收尾 ' + globalReviewCnt + ' · ready 分支 ' + (runs.ready || 0),
-        foot: isProjFiltered ? ('项目 ' + state.project) : (activeWiCount + ' 活跃工作项 · ' + (runs.waiting || 0) + ' waiting'),
+        foot: isProjFiltered
+          ? ('项目 ' + state.project + (fallbackDoingToReview ? '（旧快照未拆段）' : ''))
+          : (activeWiCount + (fallbackDoingToReview ? ' 活跃（旧快照未拆段）' : ' 活跃工作项') + ' · ' + runWaitingCnt + ' waiting' + (runQueuedCnt > 0 ? ' · ' + runQueuedCnt + ' queued' : '')),
         dot: 'doing', stage: (globalExecutingCnt === 0 && globalReviewCnt > 0) ? 'review' : 'executing',
       },
       {
@@ -1405,14 +1424,17 @@
     const accDesc = hasAccSplit
       ? ('AI 排队 ' + accSplit.queued + ' · 手动 ' + accSplit.manual)
       : 'accepted / draft';
-    const hasRevSplit = srvRevSplit != null || activeLabel || (revSplit.pending_h4 + revSplit.accepted_unmerged + revSplit.stalled) > 0;
+    const hasRevSplit = srvRevSplit != null || activeLabel || (revSplit.pending_h4 + revSplit.accepted_unmerged + revSplit.stalled + revSplit.no_run) > 0;
     const revDesc = hasRevSplit
-      ? ('待验收 ' + revSplit.pending_h4 + ' · 待合码 ' + revSplit.accepted_unmerged + ' · 卡住 ' + revSplit.stalled)
-      : '待验收 / 待合码';
+      ? ('待验收 ' + revSplit.pending_h4 + ' · 待合码 ' + revSplit.accepted_unmerged + ' · 卡住 ' + revSplit.stalled + (revSplit.no_run > 0 ? ' · 存量无 Run ' + revSplit.no_run : ''))
+      : (fallbackDoingToReview ? '旧快照未拆段（含存量/待收尾）' : '待验收 / 待合码');
+    const execDesc = hasRunCounts
+      ? ('在跑 ' + runRunningCnt + (runQueuedCnt > 0 ? ' · 排队 ' + runQueuedCnt : '') + ' · 等额度 ' + runWaitingCnt)
+      : '真正在跑 / 等额度';
     const stages = [
       { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: (!activeLabel && state.includeTel) ? '含遥测 intake' : '需人工决策 · 与待决策同口径' },
       { id: 'accepted', label: '2. 已接受/待开工', count: acceptedCnt, color: 'var(--lin-info)', desc: accDesc },
-      { id: 'executing', label: '3. AI 执行中', count: executingCnt, color: 'var(--lin-accent)', desc: '真正在跑 / 等额度' },
+      { id: 'executing', label: '3. AI 执行中', count: executingCnt, color: 'var(--lin-accent)', desc: execDesc },
       { id: 'review', label: '4. 待验收/待收尾', count: reviewCnt, color: 'var(--lin-violet, var(--lin-warn))', desc: revDesc },
       { id: 'done', label: '5. 已完成', count: doneCnt, color: 'var(--lin-ok)', desc: '已交付闭环' },
     ];
@@ -1455,7 +1477,7 @@
     fbd.append(ffoot);
 
     // Filtered items preview
-    const matched = scopedItems.filter(x => x && normStage(x, hasSplitStages) === activeStage);
+    const matched = scopedItems.filter(x => x && normStage(x, effectiveSplitStages) === activeStage);
     const prev = el('div', 'preview-list');
     prev.dataset.testid = 'funnel-preview';
     const phd = el('div', 'preview-hd');
@@ -1499,7 +1521,7 @@
           item.project ? el('span', 'tag proj', item.project) : '',
           el('span', 'item-title', item.title || '')
         );
-        const itemSt = normStage(item, hasSplitStages);
+        const itemSt = normStage(item, effectiveSplitStages);
         let formHost = null;
         if (itemSt === 'review') {
           const sub = itemSubStatus(item);
