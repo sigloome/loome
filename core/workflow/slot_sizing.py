@@ -15,8 +15,8 @@ needed:
   demand (its running plus startable waiting count exceeds the level) and at least
   `admission.swap_window_min` passed since the last counted healthy tick; idle ticks and wake bursts
   neither count nor reset. `grow_after_ticks` healthy ticks in a row raise the level by one (up to
-  `max`). An early sign (`admission.early_pressure`) or a denied admission halves it (down to `min`)
-  and resets the count.
+  `max`). An early sign (`admission.early_pressure`) halves it immediately (down to `min`); a denied
+  admission without early pressure halves it after 2 consecutive denied ticks, resetting the count.
 - quota: the caller's cap (core must not know the scheduler); any value at or below `min` means "stay
   at `min`". Background only. `None` means no cap.
 
@@ -203,8 +203,13 @@ def _entry(state: dict[str, Any], kind: str, s: dict[str, Any]) -> dict[str, Any
     """The kind's feedback entry, its level clamped to the configured range (a new kind starts at min)."""
     raw = state["levels"].get(kind) or {"level": int(s["min"]), "healthy": 0}
     last = raw.get("last_healthy")
-    return {"level": max(int(s["min"]), min(int(s["max"]), raw["level"])), "healthy": max(0, raw["healthy"]),
-            "last_healthy": last if isinstance(last, (int, float)) and not isinstance(last, bool) else None}
+    unhealthy = raw.get("unhealthy")
+    return {
+        "level": max(int(s["min"]), min(int(s["max"]), raw["level"])),
+        "healthy": max(0, raw["healthy"]),
+        "unhealthy": max(0, unhealthy) if _is_int(unhealthy) else 0,
+        "last_healthy": last if isinstance(last, (int, float)) and not isinstance(last, bool) else None,
+    }
 
 
 def _level(state: dict[str, Any], kind: str, s: dict[str, Any]) -> tuple[int, int]:
@@ -213,18 +218,25 @@ def _level(state: dict[str, Any], kind: str, s: dict[str, Any]) -> tuple[int, in
 
 
 def _feedback_step(entry: dict[str, Any], s: dict[str, Any], *, good: bool, demand: bool, t_now: float,
-                   window_s: float) -> dict[str, Any]:
-    """One tick of the AIMD level. A bad tick halves; a good tick counts only with demand and not
-    within `window_s` of the last counted one."""
+                   window_s: float, immediate_pressure: bool = False) -> dict[str, Any]:
+    """One tick of the AIMD level. Early pressure halves immediately; a denied admission without
+    early pressure halves only after 2 consecutive denied ticks. A good tick resets `unhealthy` and
+    counts toward growth only with demand and not within `window_s` of the last counted one."""
     level, healthy, last = entry["level"], entry["healthy"], entry.get("last_healthy")
+    unhealthy = max(0, int(entry.get("unhealthy") or 0))
+    if immediate_pressure:
+        return {"level": max(int(s["min"]), level // 2), "healthy": 0, "unhealthy": 0, "last_healthy": last}
     if not good:
-        return {"level": max(int(s["min"]), level // 2), "healthy": 0, "last_healthy": last}
+        unhealthy += 1
+        if unhealthy >= 2:
+            return {"level": max(int(s["min"]), level // 2), "healthy": 0, "unhealthy": 0, "last_healthy": last}
+        return {"level": level, "healthy": healthy, "unhealthy": unhealthy, "last_healthy": last}
     if not demand or (last is not None and 0 <= t_now - last < window_s):
-        return entry
+        return {**entry, "unhealthy": 0} if unhealthy else entry
     healthy += 1
     if healthy >= int(s["grow_after_ticks"]):
         level, healthy = min(int(s["max"]), level + 1), 0
-    return {"level": level, "healthy": healthy, "last_healthy": t_now}
+    return {"level": level, "healthy": healthy, "unhealthy": 0, "last_healthy": t_now}
 
 
 # -- the limit --------------------------------------------------------------------------------
@@ -295,8 +307,10 @@ def limit(kind: str, *, state_root: Path | str, config: dict[str, Any] | None = 
         others = [v for v in (_device(kind, s, readings, state_root)["limit"],
                               quota_cap if kind == "background" else None) if v is not None]
         demand = demand and (not others or min(others) > entry["level"])
-        state["levels"][kind] = _feedback_step(entry, s, good=admitted is not False and not signs, demand=demand,
-                                               t_now=admission.epoch(now), window_s=window_s)
+        state["levels"][kind] = _feedback_step(
+            entry, s, good=admitted is not False and not signs, demand=demand,
+            t_now=admission.epoch(now), window_s=window_s, immediate_pressure=bool(signs),
+        )
         try:
             _save_state(state_root, state)
         except OSError:

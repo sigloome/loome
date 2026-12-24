@@ -247,7 +247,7 @@ class HostParallelismMatrixTests(ParallelismTestCase):
         agy_mt = session_rules.host_model_tiers_hint("antigravity", core)
         self.assertIsNotNone(agy_mt)
         self.assertIn("gemini-4-neon", agy_mt)
-        self.assertIn("gemini-4-hydrogen", agy_mt)
+        self.assertIn("gemini-helium", agy_mt)
         # Boundary cases: whitespace-only hint and oversized model-tiers.json both return None.
         mt_file = self.root / "adapters" / "antigravity" / "model-tiers.json"
         saved_mt = mt_file.read_text(encoding="utf-8")
@@ -347,7 +347,7 @@ class HostParallelismMatrixTests(ParallelismTestCase):
             ("codex", "max"): ("spawn_agent", "6 threads"),
             ("codex", "conservative"): ("spawn_agent", "2 threads"),
             ("codex", "off"): ("sequentially", "at most 1 subagent"),
-            ("antigravity", "max"): ("agy-auto-swarm", "invoke_subagent", "run_workflow"),
+            ("antigravity", "max"): ("agy-auto-swarm", "invoke_subagent", "run_workflow", "same turn"),
             ("antigravity", "conservative"): ("invoke_subagent", "do not start swarm"),
             ("antigravity", "off"): ("strictly sequentially", "do not start swarm"),
         }
@@ -371,7 +371,7 @@ class HostParallelismMatrixTests(ParallelismTestCase):
                     if is_agy:
                         self.assertIn("Host model tiers:", text)
                         self.assertIn("gemini-4-neon", text)
-                        self.assertIn("gemini-4-hydrogen", text)
+                        self.assertIn("gemini-helium", text)
                     else:
                         self.assertNotIn("Host model tiers:", text)
                     for needle in expected_snippets[(host, tier)]:

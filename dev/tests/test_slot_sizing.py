@@ -204,14 +204,69 @@ class FeedbackTests(Case):
         self.assertEqual(self.level(), 4)
 
     def test_slot_ac6_denied_admission_halves(self):
-        """[SLOT.AC6] a denied admission halves; the level never drops below min."""
+        """[SLOT.AC6] [WI-8958909f] denied admission without early pressure debounces 2 ticks before halving; floor min."""
         c = cfg(background=auto(min=2, max=8))
         self.tick_n(3 * 6, c)
         self.assertEqual(self.level(), 8)
+        # Single transient denial (no early pressure signs) does not collapse level.
         self.tick_n(1, c, admitted=False)
-        self.assertEqual(self.level(), 4)
-        self.tick_n(5, c, admitted=False, readings={})
+        self.assertEqual(self.level(), 8)
+        state = json.loads(slot_sizing.state_path(self.sr).read_text())["levels"]["background"]
+        self.assertEqual(state["unhealthy"], 1)
+        # A subsequent healthy tick resets the unhealthy counter.
+        self.tick_n(1, c, admitted=True)
+        state = json.loads(slot_sizing.state_path(self.sr).read_text())["levels"]["background"]
+        self.assertEqual((state["level"], state["unhealthy"]), (8, 0))
+        # Two consecutive denied ticks halve level to 4 and reset healthy/unhealthy.
+        self.tick_n(1, c, admitted=False)
+        self.assertEqual(self.level(), 8)
+        self.tick_n(1, c, admitted=False)
+        state = json.loads(slot_sizing.state_path(self.sr).read_text())["levels"]["background"]
+        self.assertEqual((state["level"], state["healthy"], state["unhealthy"]), (4, 0, 0))
+        # Repeated denials still clamp at min.
+        self.tick_n(6, c, admitted=False, readings={})
         self.assertEqual(self.level(), 2)
+
+    def test_wi_8958909f_immediate_pressure_still_halves_on_first_tick(self):
+        """[WI-8958909f] [D-dd216e3c] early pressure signs still halve immediately on the 1st tick."""
+        c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
+        self.tick_n(3 * 7, c)
+        self.assertEqual(self.level(), 8)
+        self.tick_n(1, c, admitted=False, readings={**HEALTHY, "pressure": "critical"})
+        state = json.loads(slot_sizing.state_path(self.sr).read_text())["levels"]["background"]
+        self.assertEqual((state["level"], state["healthy"], state["unhealthy"]), (4, 0, 0))
+
+    def test_wi_8958909f_unhealthy_edge_cases(self):
+        """[WI-8958909f] unhealthy resets on no-demand/window ticks; bad or missing values normalize to 0."""
+        c = cfg(background=auto(min=1, max=8, reserve_gib=0, default_run_gib=1))
+        path = slot_sizing.state_path(self.sr)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Healthy tick with no demand still resets unhealthy from 1 to 0.
+        self.tick_n(1, c, admitted=True, running=1, waiting=2)
+        self.tick_n(1, c, admitted=False, running=1, waiting=2)
+        self.assertEqual(json.loads(path.read_text())["levels"]["background"]["unhealthy"], 1)
+        self.tick_n(1, c, admitted=True, running=0, waiting=0)
+        self.assertEqual(json.loads(path.read_text())["levels"]["background"]["unhealthy"], 0)
+        # Healthy tick inside swap_window_min resets unhealthy from 1 to 0 without advancing healthy.
+        self.tick_n(1, c, admitted=True, running=1, waiting=2)
+        before_healthy = json.loads(path.read_text())["levels"]["background"]["healthy"]
+        self.tick_n(1, c, step=60, admitted=False, running=1, waiting=2)
+        self.assertEqual(json.loads(path.read_text())["levels"]["background"]["unhealthy"], 1)
+        self.tick_n(1, c, step=60, admitted=True, running=1, waiting=2)
+        state = json.loads(path.read_text())["levels"]["background"]
+        self.assertEqual((state["healthy"], state["unhealthy"]), (before_healthy, 0))
+        # Corrupted non-int or negative unhealthy values normalize to 0 (no immediate collapse).
+        for bad in ("bad", True, -2):
+            with self.subTest(unhealthy=bad):
+                path.write_text(json.dumps({"levels": {"background": {"level": 6, "healthy": 1, "unhealthy": bad}}}))
+                self.tick_n(1, c, admitted=False)
+                state = json.loads(path.read_text())["levels"]["background"]
+                self.assertEqual((state["level"], state["unhealthy"]), (6, 1))
+        # Legacy entry missing "unhealthy" debounces properly on the first transient denial.
+        path.write_text(json.dumps({"levels": {"background": {"level": 6, "healthy": 1}}}))
+        self.tick_n(1, c, admitted=False)
+        state = json.loads(path.read_text())["levels"]["background"]
+        self.assertEqual((state["level"], state["unhealthy"]), (6, 1))
 
     def test_slot_ac7_record_false_writes_nothing(self):
         """[SLOT.AC7] limit/explain without record never write, even for auto."""
@@ -449,7 +504,7 @@ class ReviewFixTests(Case):
         self.assertEqual(self.lim(config=c), 2)
         self.tick_n(1, c, step=15 * 60, **busy)
         self.assertEqual(self.lim(config=c), 3)
-        self.tick_n(1, c, step=60, admitted=False)
+        self.tick_n(1, c, step=60, readings={**HEALTHY, "pressure": "critical"})
         self.assertEqual(self.level(), 1)
 
     def test_slot_ac28_malformed_state_entries_are_dropped(self):
