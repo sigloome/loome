@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -32,6 +33,8 @@ from apply_review import review as review_gate
 
 CHECK_TIMEOUT = 1800
 STEP_TIMEOUT = 600
+NET_RETRIES = 3
+NET_BACKOFF_S = (2.0, 4.0)
 PASS_LINE = "dev/check.sh: PASS"
 BLOCKED = "install blocked; nothing was changed"  # the installer's word that a conflict stopped it unwritten
 KEPT = "non-hook conflict left unchanged: "  # the installer's note for a host setting it does not own
@@ -107,6 +110,39 @@ def self_proposed_blocked_paths(paths: list[str]) -> list[str]:
     return [p for p in paths if any(fnmatch.fnmatchcase(p, pat) for pat in patterns)]
 
 
+_NON_TRANSIENT_GIT_ERRORS = (
+    "non-fast-forward",
+    "fetch first",
+    "rejected",
+    "authentication failed",
+    "permission denied",
+)
+_TRANSIENT_GIT_ERRORS = (
+    "connection closed",
+    "connection reset",
+    "connection refused",
+    "timed out",
+    "timeout",
+    "could not read from remote",
+    "temporary failure",
+    "eof",
+    "broken pipe",
+    "ssl",
+    "tls",
+    "502",
+    "503",
+    "504",
+)
+
+
+def _is_transient_git_error(proc: subprocess.CompletedProcess) -> bool:
+    """Return True when git failed due to a transient transport or network error."""
+    text = f"{proc.stdout or ''}\n{proc.stderr or ''}".lower()
+    if any(tok in text for tok in _NON_TRANSIENT_GIT_ERRORS):
+        return False
+    return any(tok in text for tok in _TRANSIENT_GIT_ERRORS)
+
+
 def _tail(proc: subprocess.CompletedProcess, n: int = 5) -> str:
     lines = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
     return " | ".join(lines[-n:])
@@ -169,7 +205,8 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
 
 
 def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
-          run: Runner = _run, home: Path | None = None) -> dict:
+          run: Runner = _run, home: Path | None = None,
+          sleep: Callable[[float], None] = time.sleep) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
     (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
     `safety_paths`, the safety-relevant files it changes, from a clean review on;
@@ -188,9 +225,18 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
         # Replace refs are ignored: the branch's tests could have made one in the shared repository.
         return run(["git", "--no-replace-objects", "-C", str(cwd), *args], timeout)
 
+    def git_retry(*args: str, timeout: int = STEP_TIMEOUT, retries: int = NET_RETRIES) -> subprocess.CompletedProcess:
+        attempts = max(1, retries)
+        for attempt in range(attempts):
+            proc = git(*args, timeout=timeout)
+            if proc.returncode == 0 or attempt == attempts - 1 or not _is_transient_git_error(proc):
+                return proc
+            sleep(NET_BACKOFF_S[min(attempt, len(NET_BACKOFF_S) - 1)])
+        return proc
+
     def moved(base: str) -> dict | None:
         """A failure unless `main` and `origin/main` are still `base` and the checkout is clean."""
-        fetched = git("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+        fetched = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
         if fetched.returncode != 0:
             return _fail("fetch_failed", _tail(fetched))
         if {git("rev-parse", ref).stdout.strip() for ref in ("main", "FETCH_HEAD")} != {base}:
@@ -200,7 +246,7 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
     problem = _checkout_problem(git)
     if problem:
         return problem
-    fetched = git("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+    fetched = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
     if fetched.returncode != 0:
         return _fail("fetch_failed", _tail(fetched))
     base = git("rev-parse", "main").stdout.strip()
@@ -264,7 +310,7 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
     # Git also keeps a branch that is checked out in a worktree.
     gone = git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip and git("branch", "-D", branch).returncode == 0
     kept["branch_kept"] = not gone
-    pushed = git("push", "origin", f"{sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
+    pushed = git_retry("push", "origin", f"{sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
     if pushed.returncode != 0:
         return _fail("push_failed", _tail(pushed), sha=sha, **kept)
     installed = home / ".loome" / "install" / "loome.py"

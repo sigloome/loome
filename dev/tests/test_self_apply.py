@@ -346,6 +346,125 @@ class ApplyTests(Base):
         self.assertTrue(out["ok"], out)
         self.assertEqual(self.origin_main(), out["sha"])
 
+    def test_wi_84fdebc1_transient_fetch_errors_retry_with_backoff(self):
+        """[WI-84fdebc1, D-5468c4ec] transient git fetch errors retry on initial fetch and moved() fetches."""
+        self.branch(name="autopilot/fetch-init")
+        sleeps: list[float] = []
+        fetch_calls = 0
+
+        def run_init(argv, timeout):
+            nonlocal fetch_calls
+            if argv[0] == "git" and "fetch" in argv:
+                fetch_calls += 1
+                if fetch_calls <= 2:
+                    return subprocess.CompletedProcess(argv, 128, "", "Connection closed by UNKNOWN port 65535")
+            return self.run_cmd(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/fetch-init", run=run_init, home=self.home, sleep=sleeps.append)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(fetch_calls, 5)  # 3 attempts on initial fetch + 1 each on post-check and post-review
+        self.assertEqual(sleeps, [2.0, 4.0])
+
+        self.branch(name="autopilot/fetch-moved", files=(("moved.txt", "m\n"),))
+        sleeps_moved: list[float] = []
+        moved_calls = 0
+        fail_on = {2, 4, 5}  # 1 failure on post-check moved() fetch, 2 failures on post-review moved() fetch
+
+        def run_moved(argv, timeout):
+            nonlocal moved_calls
+            if argv[0] == "git" and "fetch" in argv:
+                moved_calls += 1
+                if moved_calls in fail_on:
+                    return subprocess.CompletedProcess(argv, 128, "", "Connection closed by UNKNOWN port 65535")
+            return self.run_cmd(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/fetch-moved", run=run_moved, home=self.home, sleep=sleeps_moved.append)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(moved_calls, 6)
+        self.assertEqual(sleeps_moved, [2.0, 2.0, 4.0])
+
+    def test_wi_84fdebc1_transient_push_error_retries_and_succeeds(self):
+        """[WI-84fdebc1, D-5468c4ec] transient git push error retries with backoff and succeeds."""
+        self.branch(name="autopilot/push-retry")
+        sleeps: list[float] = []
+        push_calls = 0
+
+        def run(argv, timeout):
+            nonlocal push_calls
+            if argv[0] == "git" and "push" in argv:
+                push_calls += 1
+                if push_calls <= 2:
+                    return subprocess.CompletedProcess(argv, 128, "", "fatal: unable to access: Connection reset by peer")
+            return self.run_cmd(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/push-retry", run=run, home=self.home, sleep=sleeps.append)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(push_calls, 3)
+        self.assertEqual(sleeps, [2.0, 4.0])
+        self.assertEqual(self.origin_main(), out["sha"])
+
+    def test_wi_84fdebc1_non_transient_push_rejection_does_not_retry(self):
+        """[WI-84fdebc1, D-5468c4ec] non-fast-forward / rejected / auth push errors never retry."""
+        before = git(self.repo, "rev-parse", "main")
+        for idx, stderr in enumerate((
+            "! [rejected] main -> main (non-fast-forward)",
+            "! [rejected] main -> main (fetch first)",
+            "fatal: Authentication failed for 'https://example.test/repo.git/'",
+        )):
+            with self.subTest(stderr=stderr):
+                git(self.repo, "reset", "-q", "--hard", before)
+                bname = f"autopilot/no-retry-{idx}"
+                self.branch(name=bname, files=((f"nr{idx}.txt", "x\n"),))
+                sleeps: list[float] = []
+                push_calls = 0
+
+                def run(argv, timeout, err=stderr):
+                    nonlocal push_calls
+                    if argv[0] == "git" and "push" in argv:
+                        push_calls += 1
+                        return subprocess.CompletedProcess(argv, 1, "", err)
+                    return self.run_cmd(argv, timeout)
+
+                out = self_apply.apply(self.repo, bname, run=run, home=self.home, sleep=sleeps.append)
+                self.assertEqual(out["code"], "push_failed", out)
+                self.assertEqual(push_calls, 1)
+                self.assertEqual(sleeps, [])
+
+    def test_wi_84fdebc1_persistent_transient_failure_returns_fetch_or_push_failed(self):
+        """[WI-84fdebc1, D-5468c4ec] persistent transient error exceeding NET_RETRIES fails cleanly."""
+        self.branch(name="autopilot/fetch-fail")
+        sleeps: list[float] = []
+        fetch_calls = 0
+
+        def run_fetch_fail(argv, timeout):
+            nonlocal fetch_calls
+            if argv[0] == "git" and "fetch" in argv:
+                fetch_calls += 1
+                return subprocess.CompletedProcess(argv, 128, "", "Connection closed by UNKNOWN port 65535")
+            return self.run_cmd(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/fetch-fail", run=run_fetch_fail, home=self.home, sleep=sleeps.append)
+        self.assertEqual(out["code"], "fetch_failed", out)
+        self.assertEqual(fetch_calls, self_apply.NET_RETRIES)
+        self.assertEqual(sleeps, [2.0, 4.0])
+
+        self.branch(name="autopilot/push-fail", files=(("pf.txt", "p\n"),))
+        sleeps_push: list[float] = []
+        push_calls = 0
+
+        def run_push_fail(argv, timeout):
+            nonlocal push_calls
+            if argv[0] == "git" and "push" in argv:
+                push_calls += 1
+                return subprocess.CompletedProcess(argv, 128, "", "Connection timed out")
+            return self.run_cmd(argv, timeout)
+
+        out = self_apply.apply(self.repo, "autopilot/push-fail", run=run_push_fail, home=self.home, sleep=sleeps_push.append)
+        self.assertEqual((out["code"], out["sha"]), ("push_failed", git(self.repo, "rev-parse", "main")), out)
+        self.assertEqual(push_calls, self_apply.NET_RETRIES)
+        self.assertEqual(sleeps_push, [2.0, 4.0])
+        self.assertEqual(self.reinstall_calls(), [])
+
 
 class CommandTests(Base):
     """`delivery.py self-apply <branch>`: the same guarded path, started by a person's agent."""
