@@ -391,6 +391,10 @@
           {"from": "adapters/review-desk/.*", "to": "dev/tests/test_review_desk_plugin.py"},
           {"from": "adapters/review-desk/.*", "to": "dev/tests/test_plugins.py"},
           {"from": "dev/tests/test_review_desk_plugin\\.py", "to": "dev/tests/test_review_desk_plugin.py"},
+          {"from": "adapters/(doc-gardening|decision-manager|observation-router|skill-manager)/.*", "to": "dev/tests/test_scheduled_task_WI9e400d89.py"},
+          {"from": "adapters/(doc-gardening|decision-manager|observation-router|skill-manager)/.*", "to": "dev/tests/test_plugins.py"},
+          {"from": "core/workflow/scheduled_task\\.py", "to": "dev/tests/test_scheduled_task_WI9e400d89.py"},
+          {"from": "dev/tests/test_scheduled_task_WI9e400d89\\.py", "to": "dev/tests/test_scheduled_task_WI9e400d89.py"},
           {"from": "dev/tests/test_issue_callbacks\\.py", "to": "dev/tests/test_issue_callbacks.py"},
           {"from": "adapters/README\\.md", "to": "dev/tests/test_install.py"},
 
