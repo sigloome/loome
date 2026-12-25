@@ -1681,12 +1681,15 @@ def _handle_manual_timeout_or_runner(
         return False
     if ap.get("hold_messages") and not ignore_hold_messages:
         return False
-    report = _work_report(row, ap)
-    if report is None:
+    wt = row.get("worktree")
+    wt_missing = not wt or not Path(wt).exists()
+    report = None if wt_missing else _work_report(row, ap)
+    if not wt_missing and report is None:
         return False
-    commits, files = int(report.get("commits") or 0), int(report.get("files") or 0)
+    commits = 0 if wt_missing else int(report.get("commits") or 0)
+    files = 0 if wt_missing else int(report.get("files") or 0)
     if commits == 0 and files == 0:
-        old_wt = row.get("worktree")
+        old_wt = wt
         retries = int(ap.get("auto_empty_retries") or 0)
         if retries < 2 and ap.get("item") and sa.get("prompt_file"):
             next_sa = copy.deepcopy(sa)
@@ -1706,7 +1709,7 @@ def _handle_manual_timeout_or_runner(
                 worktree=None, session_id=None, start_args=next_sa,
                 exclude_custody=("abandoned", "releasing", "released", "stopped"),
             ):
-                if _inside(sr, old_wt):
+                if not wt_missing and _inside(sr, old_wt):
                     shutil.rmtree(old_wt, ignore_errors=True)
                 sa.clear()
                 sa.update(next_sa)
@@ -1728,7 +1731,7 @@ def _handle_manual_timeout_or_runner(
             error_detail=f"empty_worktree_cleaned:{code}", start_args=next_sa,
             exclude_custody=("abandoned", "releasing", "released", "stopped"),
         ):
-            if _inside(sr, old_wt):
+            if not wt_missing and _inside(sr, old_wt):
                 shutil.rmtree(old_wt, ignore_errors=True)
             sa.clear()
             sa.update(next_sa)
@@ -2779,33 +2782,42 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                     store.set_fields(row["run_id"], start_args=sa)
                 # Empty timeout/runner card with no questions: auto-clean and close.
                 err_code = row.get("error_code") or ""
-                outcome = item.get("outcome") or {}
                 if (err_code in ("timeout", "runner")
                         and not item.get("hard_gate")
+                        and not item.get("questions")
+                        and item.get("admission_class") != "human_reply"
                         and _effective_liveness(row) == "exited"
-                        and outcome.get("outcome") not in run_outcome.ASKING
-                        and not outcome.get("needs")
                         and not ap.get("hold_messages")
                         and not _has_undelivered_answer(sr, row)
                         and not _queued_messages(sr, row["run_id"])
                         and not ap.get("repro") and not ap.get("prep") and not ap.get("diagnose")
                         and row.get("kind") != "scheduled"
                         and not _is_plain_workspace(row, ap)):
-                    wt = row.get("worktree")
-                    wt_missing = not wt or not Path(wt).exists()
-                    report = None if wt_missing else _work_report(row, ap)
-                    if wt_missing or (report is not None and report["commits"] == 0 and report["files"] == 0):
-                        ap["cleaned"] = True
-                        ap["processed"] = "done"
-                        if store.transition(
-                            row["run_id"], ["manual"], "done", error_code=err_code,
-                            error_detail=f"empty_worktree_cleaned:{err_code}", start_args=sa,
-                            exclude_custody=("abandoned", "releasing", "released", "stopped"),
-                        ):
-                            if not wt_missing and _inside(sr, wt):
-                                shutil.rmtree(wt, ignore_errors=True)
-                            out["cleaned"].append(row["run_id"])
-                            reason = "empty_worktree_cleaned"
+                    has_asking_outcome = any(
+                        isinstance(oc, dict) and (oc.get("outcome") in run_outcome.ASKING or bool(oc.get("needs")))
+                        for oc in (item.get("outcome"), ap.get("outcome"))
+                    )
+                    if not has_asking_outcome:
+                        disk_oc = _outcome(sr, row)
+                        has_asking_outcome = isinstance(disk_oc, dict) and (
+                            disk_oc.get("outcome") in run_outcome.ASKING or bool(disk_oc.get("needs"))
+                        )
+                    if not has_asking_outcome:
+                        wt = row.get("worktree")
+                        wt_missing = not wt or not Path(wt).exists()
+                        report = None if wt_missing else _work_report(row, ap)
+                        if wt_missing or (report is not None and report["commits"] == 0 and report["files"] == 0):
+                            ap["cleaned"] = True
+                            ap["processed"] = "done"
+                            if store.transition(
+                                row["run_id"], ["manual"], "done", error_code=err_code,
+                                error_detail=f"empty_worktree_cleaned:{err_code}", start_args=sa,
+                                exclude_custody=("abandoned", "releasing", "released", "stopped"),
+                            ):
+                                if not wt_missing and _inside(sr, wt):
+                                    shutil.rmtree(wt, ignore_errors=True)
+                                out["cleaned"].append(row["run_id"])
+                                reason = "empty_worktree_cleaned"
         if reason is None:
             continue
         try:
@@ -7243,12 +7255,12 @@ def _auto_accept_policy_many(changed: list[dict]) -> dict:
     When multiple repos changed, auto-accept is enabled only if every repo enables it,
     using the most conservative retry budgets."""
     if not changed:
-        return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
+        return copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
     policies = [_auto_accept_policy(t) for t in changed]
     if len(policies) == 1:
         return policies[0]
     if not all(p.get("enabled") for p in policies):
-        return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
+        return copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
     return {
         "enabled": True,
         "max_retries": min(int(p.get("max_retries") or 0) for p in policies),
@@ -7648,9 +7660,19 @@ def _settle_self_apply_result(
             outcome=ap.get("outcome"), hard_gate=is_hard_gate,
         )
         if not allow:
-            _record_pre_hitl_guard_block(
-                sr, gate="H4", row=row, code=failure_code or None, reason=block_reason or "blocked", now=cur_now,
-            )
+            if block_reason == "already_merged":
+                _resolve_ops_recovery_for_run(
+                    sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
+                    reason="already_merged", now=cur_now,
+                )
+                _log(
+                    sr, "pre_hitl_guard_blocked", gate="H4", run_id=row["run_id"],
+                    work_item=row.get("work_item_ref"), code=failure_code or None, reason=block_reason,
+                )
+            else:
+                _record_pre_hitl_guard_block(
+                    sr, gate="H4", row=row, code=failure_code or None, reason=block_reason or "blocked", now=cur_now,
+                )
             return False
         human_review_required = not is_hard_gate
         h4_item = items.h4(
@@ -8184,7 +8206,12 @@ def _prune(sr: Path, store: RunStore, now: dt.datetime, out: dict | None = None)
     for status in OPEN_STATUSES:
         for row in _rows(store, status):
             sa = _sa(row)
-            keep.update(str(x) for x in (sa.get("prompt_file"), (_ap(sa).get("resume") or {}).get("prompt_file")) if x)
+            ap = _ap(sa)
+            keep.update(
+                str(x)
+                for x in (sa.get("prompt_file"), ap.get("orig_prompt_file"), (ap.get("resume") or {}).get("prompt_file"))
+                if x
+            )
             keep.update(sa.get("continuation_prompts") or ())
     cutoff = now.timestamp() - KEEP_DAYS * 86400
     for sub in ("prompts", "answers", "logs", *(f"inbox/{d.name}" for d in _dirs(ap_dir(sr) / "inbox"))):

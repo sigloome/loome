@@ -246,6 +246,12 @@ def resolve_ops_recovery(
     now: dt.datetime | None = None,
 ) -> dict[str, Any] | None:
     """Resolve an open `ops_recovery` record by id or dedupe_key."""
+    if not isinstance(reason, str) or not reason.strip():
+        raise HitlError("ops_recovery resolve requires a non-empty reason", "usage")
+    if not isinstance(by, str) or not by.strip():
+        raise HitlError("ops_recovery resolve requires a non-empty by", "usage")
+    clean_reason = redact(reason.strip(), 200)
+    clean_by = redact(by.strip(), 100)
     ts = _now_iso(now)
     sanitized_ref = sanitize_dedupe_key(str(ref).strip(), 300) if isinstance(ref, str) else ""
     redacted_ref = redact(str(ref).strip(), 300) if isinstance(ref, str) else ""
@@ -260,7 +266,7 @@ def resolve_ops_recovery(
             return None
         if target.get("status") == "resolved":
             return target
-        changes = {"status": "resolved", "close_reason": reason, "resolved_by": by, "updated_at": ts}
+        changes = {"status": "resolved", "close_reason": clean_reason, "resolved_by": clean_by, "updated_at": ts}
         _append_ops_event(state_root, {"ev": "resolve", "id": target["id"], "at": ts, "set": changes})
         return {**target, **changes}
 

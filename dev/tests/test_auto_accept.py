@@ -824,7 +824,13 @@ class FinishedLoopTests(unittest.TestCase):
         self.assertEqual(out_b["auto_continued"][0]["reason"], "left")
         self.assertEqual(row_b["start_args"]["autopilot"]["auto_continue_attempts"], 1)
 
-    def test_wi_d69febf5_non_loome_accept_failure_does_not_enter_auto_accept_recovery(self):
+    def test_wi_a61cc431_non_loome_disabled_auto_accept_does_not_enter_auto_accept_recovery(self):
+        """Non-loome repos with `auto_accept: false` bypass `_auto_accept_recovery` for `review_must_fix`.
+
+        Per-repo `auto_accept: true` on non-loome repos now routes through `_auto_accept_recovery`
+        (verified separately by `test_wi_a61cc431_non_loome_auto_accept_review_must_fix_uses_auto_accept_recovery`),
+        while disabled `auto_accept` continues to escalate `review_must_fix` directly to H4.
+        """
         self._make_row("r_non_loome")
         out = {
             "applied": [], "accepted": [], "manual": [], "cleaned": [],

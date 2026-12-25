@@ -890,6 +890,11 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         out: dict = {"applied": [], "accepted": [], "manual": [], "cleaned": [], "warnings": []}
         items = autopilot._Items(self.sr, None, NOW, None)
         opened: list[str] = []
+        pre_ops = hitl.record_ops_recovery(
+            self.sr, code="review_malformed", title="Prior transient failure",
+            detail="earlier attempt", source="self_apply", action="retry_backoff",
+            work_item_id="WI-wired-h4", run_id="run-wired-h4", now=NOW,
+        )
         autopilot._settle_self_apply_result(
             self.sr, self.store, items, row, sa, ap, None, out, NOW, None,
             {"repo": str(repo), "branch": "autopilot/already-in-main", "base": base_sha},
@@ -898,8 +903,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         )
         self.assertEqual(opened, [])
         self.assertEqual(hitl.list_items(self.sr, status="open"), [])
-        ops = hitl.list_ops_recovery(self.sr, status="open")
-        self.assertTrue(any(o.get("source") == "pre_hitl_guard" and o.get("detail") == "already_merged" for o in ops))
+        self.assertEqual(hitl.list_ops_recovery(self.sr, status="open"), [])
+        resolved_ops = hitl.list_ops_recovery(self.sr, status="resolved")
+        self.assertTrue(any(o["id"] == pre_ops["id"] and o.get("close_reason") == "already_merged" for o in resolved_ops))
 
         # Progressed work item blocks failure_triage escalation via _open_or_suppress_escalation.
         self.store.create_run("run-ft-src", kind="background", status="manual", work_item_ref="WI-wired-ft")
@@ -2638,6 +2644,237 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         with mock.patch.object(autopilot, "_auto_accept_policy_many", return_value=aa_enabled):
             autopilot._close_obsolete(self.sr, self.store, obs_out2)
         self.assertEqual(hitl.get(self.sr, h_unproc["id"])["close_reason"], "work_item_progressed")
+
+    def test_missing_worktree_timeout_and_runner_retries_twice_before_closing_done(self) -> None:
+        """WI-a61cc431: missing-worktree timeout/runner failures get retries 1 & 2 before closing as done."""
+        repo = _init_repo(self.root / "repo-missing-wt")
+        prompt_file = self.sr / "missing-wt-prompt.md"
+        prompt_file.write_text("do task\n", encoding="utf-8")
+
+        for code in ("timeout", "runner"):
+            rid = f"run-missing-{code}"
+            wi = f"WI-missing-{code}"
+            missing_wt = self.sr / "autopilot" / "worktrees" / f"gone-{code}"
+            self.assertFalse(missing_wt.exists())
+
+            sa = {
+                "prompt_file": str(prompt_file),
+                "autopilot": {
+                    "item": {"id": wi, "title": f"missing {code}"},
+                    "repo": str(repo),
+                    "branch": f"autopilot/{wi}",
+                    "base": "main",
+                },
+            }
+            self.store.create_run(
+                rid, kind="background", status="manual",
+                work_item_ref=wi, worktree=str(missing_wt),
+                branch=f"autopilot/{wi}", error_code=code,
+                start_args=sa,
+            )
+
+            # Attempts 1 and 2 must requeue via `_handle_manual_timeout_or_runner`, not skip straight to done.
+            for attempt in (1, 2):
+                row = self.store.get_run(rid)
+                cur_sa = autopilot._sa(row)
+                cur_ap = autopilot._ap(cur_sa)
+                out: dict = {"cleaned": [], "requeued": []}
+                handled = autopilot._handle_manual_timeout_or_runner(
+                    self.sr, self.store, row, cur_sa, cur_ap, code, out, NOW,
+                )
+                self.assertTrue(handled)
+                updated = self.store.get_run(rid)
+                self.assertEqual(updated["status"], "queued")
+                self.assertEqual(autopilot._ap(autopilot._sa(updated))["auto_empty_retries"], attempt)
+                self.assertEqual(out["requeued"], [{"run_id": rid, "reason": f"empty_{code}_retry", "attempt": attempt}])
+                # Simulate the retry failing again with a missing worktree (None on attempt 2 to cover both cases).
+                next_wt = None if attempt == 2 else str(missing_wt)
+                self.assertTrue(self.store.transition(
+                    rid, ["queued"], "manual", error_code=code, worktree=next_wt,
+                ))
+
+            # Attempt 3 (retries == 2 exhausted) closes the run as done and records ops_recovery (no H6).
+            row3 = self.store.get_run(rid)
+            sa3 = autopilot._sa(row3)
+            ap3 = autopilot._ap(sa3)
+            out3: dict = {"cleaned": [], "requeued": []}
+            self.assertTrue(autopilot._handle_manual_timeout_or_runner(
+                self.sr, self.store, row3, sa3, ap3, code, out3, NOW,
+            ))
+            done_row = self.store.get_run(rid)
+            self.assertEqual(done_row["status"], "done")
+            self.assertEqual(done_row["error_detail"], f"empty_worktree_cleaned:{code}")
+            self.assertEqual(out3["requeued"], [])
+            self.assertEqual(out3["cleaned"], [rid])
+            ops = hitl.list_ops_recovery(self.sr, status="open")
+            self.assertTrue(any(
+                o.get("code") == f"empty_worktree_{code}"
+                and o.get("action") == "retries_exhausted"
+                and (o.get("binding") or {}).get("run_id") == rid
+                for o in ops
+            ))
+            self.assertEqual(hitl.list_items(self.sr, status="open"), [])
+
+    def test_close_obsolete_preserves_empty_h6_with_questions_human_reply_or_run_outcome(self) -> None:
+        """WI-a61cc431: _close_obsolete preserves empty timeout/runner H6 when questions, human_reply, or ap/disk outcome asks."""
+        repo = _init_repo(self.root / "repo-h6-preserve")
+
+        def _make_empty_wt(name: str) -> Path:
+            wt = self.sr / "autopilot" / "worktrees" / name
+            _git(repo, "clone", str(repo), str(wt))
+            return wt
+
+        # (a) H6 card carries `questions[]` without `item["outcome"]`.
+        wt_q = _make_empty_wt("empty-h6-questions")
+        self.store.create_run(
+            "run-h6-q", kind="background", status="manual", work_item_ref="WI-h6-q",
+            worktree=str(wt_q), branch="autopilot/WI-h6-q", error_code="timeout",
+            start_args={"autopilot": {"item": {"id": "WI-h6-q"}, "repo": str(repo), "base": "main"}},
+        )
+        h_q = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run WI-h6-q needs answer",
+            body="timeout", choices=["answer and continue", "keep folder"], gate="H6",
+            questions=[{"id": "q1", "question": "Which target should we pick?"}],
+            origin={"kind": "run", "mode": "question", "run_id": "run-h6-q", "purpose": autopilot.NOTICE},
+            now=NOW,
+        )
+
+        # (b) H6 card has `admission_class == "human_reply"`.
+        wt_hr = _make_empty_wt("empty-h6-human-reply")
+        self.store.create_run(
+            "run-h6-hr", kind="background", status="manual", work_item_ref="WI-h6-hr",
+            worktree=str(wt_hr), branch="autopilot/WI-h6-hr", error_code="runner",
+            start_args={"autopilot": {"item": {"id": "WI-h6-hr"}, "repo": str(repo), "base": "main"}},
+        )
+        h_hr = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run WI-h6-hr needs human reply",
+            body="runner", choices=["answer and continue", "keep folder"], gate="H6",
+            admission_class="human_reply",
+            questions=[{"id": "q1", "question": "Approve scope?"}],
+            origin={"kind": "run", "mode": "question", "run_id": "run-h6-hr", "purpose": autopilot.NOTICE},
+            now=NOW,
+        )
+        # Strip questions on disk to isolate the `admission_class == "human_reply"` guard itself.
+        items_path = hitl.items_path(self.sr)
+        rewritten = []
+        for line in items_path.read_text(encoding="utf-8").splitlines():
+            ev = json.loads(line)
+            if ev.get("id") == h_hr["id"] and isinstance(ev.get("set"), dict):
+                ev["set"]["questions"] = []
+            rewritten.append(json.dumps(ev))
+        items_path.write_text("\n".join(rewritten) + "\n", encoding="utf-8")
+
+        # (c) H6 card has empty `item["outcome"] = {"needs": []}` while `ap["outcome"]` carries `needs`.
+        wt_ap = _make_empty_wt("empty-h6-ap-outcome")
+        self.store.create_run(
+            "run-h6-ap", kind="background", status="manual", work_item_ref="WI-h6-ap",
+            worktree=str(wt_ap), branch="autopilot/WI-h6-ap", error_code="timeout",
+            start_args={"autopilot": {
+                "item": {"id": "WI-h6-ap"}, "repo": str(repo), "base": "main",
+                "outcome": {"outcome": "needs_decision", "needs": [{"id": "q1", "question": "Keep legacy API?"}]},
+            }},
+        )
+        h_ap = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run WI-h6-ap needs decision",
+            body="timeout", choices=["answer and continue", "keep folder"], gate="H6",
+            outcome={"needs": []},
+            origin={"kind": "run", "mode": "question", "run_id": "run-h6-ap", "purpose": autopilot.NOTICE},
+            now=NOW,
+        )
+
+        # (d) Neither `item["outcome"]` nor `ap["outcome"]` is set, while `.loome-result.json` on disk asks.
+        wt_disk = _make_empty_wt("empty-h6-disk-outcome")
+        (wt_disk / autopilot.run_outcome.RESULT_FILE).write_text(json.dumps({
+            "outcome": "blocked",
+            "summary": "Need clarification before editing",
+            "needs": [{"kind": "decision", "question": "Use v1 or v2 schema?"}],
+        }), encoding="utf-8")
+        self.store.create_run(
+            "run-h6-disk", kind="background", status="manual", work_item_ref="WI-h6-disk",
+            worktree=str(wt_disk), branch="autopilot/WI-h6-disk", error_code="runner",
+            start_args={"autopilot": {"item": {"id": "WI-h6-disk"}, "repo": str(repo), "base": "main"}},
+        )
+        h_disk = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Run WI-h6-disk blocked",
+            body="runner", choices=["answer and continue", "keep folder"], gate="H6",
+            origin={"kind": "run", "mode": "question", "run_id": "run-h6-disk", "purpose": autopilot.NOTICE},
+            now=NOW,
+        )
+
+        out: dict = {"closed_questions": [], "cleaned": [], "requeued": []}
+        autopilot._close_obsolete(self.sr, self.store, out)
+
+        for item_id, rid, wt in (
+            (h_q["id"], "run-h6-q", wt_q),
+            (h_hr["id"], "run-h6-hr", wt_hr),
+            (h_ap["id"], "run-h6-ap", wt_ap),
+            (h_disk["id"], "run-h6-disk", wt_disk),
+        ):
+            self.assertEqual(hitl.get(self.sr, item_id)["status"], "open", f"expected {item_id} to stay open")
+            self.assertEqual(self.store.get_run(rid)["status"], "manual", f"expected {rid} to stay manual")
+            self.assertTrue(wt.exists(), f"expected worktree {wt} to be preserved")
+        self.assertEqual(out["cleaned"], [])
+        self.assertEqual(out["closed_questions"], [])
+
+    def test_review7_defensive_cleanups(self) -> None:
+        """WI-a61cc431: deep-copy auto_accept defaults, resolve_ops_recovery validation/redaction, and _prune orig_prompt_file."""
+        # 1. _auto_accept_policy_many returns deep copies of AUTO_ACCEPT_DEFAULTS.
+        orig_backoff = list(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"])
+        p_empty = autopilot._auto_accept_policy_many([])
+        p_empty["backoff_on"].append("mutated_empty")
+        self.assertEqual(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"], orig_backoff)
+
+        with mock.patch.object(autopilot, "_auto_accept_policy", side_effect=[
+            {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True},
+            {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": False},
+        ]):
+            p_mixed = autopilot._auto_accept_policy_many([{"repo": "/a"}, {"repo": "/b"}])
+        p_mixed["backoff_on"].append("mutated_mixed")
+        self.assertEqual(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"], orig_backoff)
+
+        # 2. resolve_ops_recovery validates non-empty reason/by and redacts secrets/emails.
+        rec = hitl.record_ops_recovery(
+            self.sr, code="review_timeout", title="Timeout", detail="d",
+            source="self_apply", work_item_id="WI-red", run_id="run-red", now=NOW,
+        )
+        with self.assertRaises(hitl.HitlError) as ctx_r:
+            hitl.resolve_ops_recovery(self.sr, rec["id"], reason="   ", by="autopilot", now=NOW)
+        self.assertEqual(ctx_r.exception.code, "usage")
+        with self.assertRaises(hitl.HitlError) as ctx_b:
+            hitl.resolve_ops_recovery(self.sr, rec["id"], reason="ok", by="", now=NOW)
+        self.assertEqual(ctx_b.exception.code, "usage")
+        resolved = hitl.resolve_ops_recovery(
+            self.sr, rec["id"],
+            reason="fixed by alice@example.com with sk-1234567890123456789012345",
+            by="alice@example.com",
+            now=NOW,
+        )
+        self.assertIsNotNone(resolved)
+        self.assertNotIn("alice@example.com", resolved["close_reason"])
+        self.assertNotIn("sk-1234567890123456789012345", resolved["close_reason"])
+        self.assertNotIn("alice@example.com", resolved["resolved_by"])
+
+        # 3. _prune protects ap["orig_prompt_file"] for open runs older than KEEP_DAYS.
+        prompts_dir = autopilot.ap_dir(self.sr) / "prompts"
+        prompts_dir.mkdir(parents=True, exist_ok=True)
+        orig_pf = prompts_dir / "orig-sessionless.md"
+        cur_pf = prompts_dir / "attempt-1.md"
+        stale_pf = prompts_dir / "orphan-old.md"
+        for pf in (orig_pf, cur_pf, stale_pf):
+            pf.write_text("prompt\n", encoding="utf-8")
+            old_ts = (NOW - dt.timedelta(days=autopilot.KEEP_DAYS + 5)).timestamp()
+            os.utime(pf, (old_ts, old_ts))
+        self.store.create_run(
+            "run-prune-orig", kind="background", status="manual", work_item_ref="WI-prune",
+            start_args={
+                "prompt_file": str(cur_pf),
+                "autopilot": {"orig_prompt_file": str(orig_pf)},
+            },
+        )
+        autopilot._prune(self.sr, self.store, NOW)
+        self.assertTrue(orig_pf.exists())
+        self.assertTrue(cur_pf.exists())
+        self.assertFalse(stale_pf.exists())
 
 
 if __name__ == "__main__":
