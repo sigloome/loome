@@ -115,6 +115,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--repo", action="append", help="logical repo or sub-project it touches (repeatable)")
     s.add_argument("--priority", choices=work_items.PRIORITIES, help="suggested priority")
     s.add_argument("--link", action="append")
+    s.add_argument("--attachment", action="append", help="local image or video file path to attach (repeatable)")
     s.add_argument("--received-at", help="ISO time the request was made in its channel")
     s.add_argument("--due", help="ISO date/time the requester or platform expects it done")
     s.add_argument("--trigger", help="non-date condition that must hold before automatic pickup")
@@ -198,6 +199,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--trigger", help="set or replace the non-date trigger condition")
     s.add_argument("--clear-trigger", action="store_true", help="clear an existing trigger condition")
     s.add_argument("--note", help="appended to the summary with a time and source stamp")
+    s.add_argument("--link", action="append", help="add URL link(s) to the work item (repeatable)")
+    s.add_argument("--attachment", action="append", help="attach local image or video file path (repeatable)")
     s.add_argument("--fixed-in", help="subject version (commit or loome fingerprint) that closed this item")
     s.add_argument("--source-ref", help="where the edit came from, e.g. run:<id>")
     s.add_argument("--review", action="store_true",
@@ -244,6 +247,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--channel-origin", help="JSON (or @file) structured channel origin envelope")
     s.add_argument("--received-at", help="ISO time the report was made")
     s.add_argument("--note")
+    s.add_argument("--link", action="append", help="add URL link(s) to the work item (repeatable)")
+    s.add_argument("--attachment", action="append", help="attach local image or video file path (repeatable)")
     s.add_argument("--by", default="agent")
 
     s = _wi_sub("archive", help="archive an open work item (reversible on recurrence)")
@@ -291,6 +296,19 @@ def build_parser() -> argparse.ArgumentParser:
     s = _wi_sub("collect", help="collect open items from registered adapter intake collectors")
     s.add_argument("--source", action="append", help="only collect from this source (repeatable)")
     s.add_argument("--dry-run", action="store_true", help="fetch and preview candidates without writing records")
+
+    mp = isub.add_parser("media", help="inspect or materialize attached images and videos")
+    mp.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                    help="skip automatic cross-machine records sync")
+    msub = mp.add_subparsers(dest="mcmd", required=True)
+    for mcmd, mhelp in (
+        ("list", "list stored attachments (with exists_locally) and links for a work item"),
+        ("fetch", "materialize local and remote attachments into <state-root>/attachments/<ref>/"),
+    ):
+        ms = msub.add_parser(mcmd, help=mhelp)
+        ms.add_argument("id")
+        ms.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                        help="skip automatic cross-machine records sync")
 
     inpp = sub.add_parser("inputs", help="Tier-1 private input ledger: add, q, promote, prune")
     inpsub = inpp.add_subparsers(dest="inpcmd", required=True)
@@ -2603,9 +2621,22 @@ def run(a):
             a.id, source=a.source, report_ref=a.ref, input_id=a.input_id,
             requester=a.requester, display_name=a.display_name,
             channel_origin=a.channel_origin, received_at=a.received_at,
-            note=a.note, by=a.by,
+            note=a.note, attachments=getattr(a, "attachment", None),
+            links=getattr(a, "link", None), by=a.by,
         )
         if do_sync:
+            warnings.extend(work_item_sync.after_write(a.db))
+        return res, warnings
+    if a.icmd == "media":
+        if do_sync:
+            _pulled, sync_warn = work_item_sync.pull_if_stale(a.db)
+            warnings.extend(sync_warn)
+        if a.mcmd == "list":
+            return q.media_list(a.id), warnings
+        res = q.media_fetch(a.id)
+        persisted = bool(res.pop("_persisted", False))
+        warnings.extend(res.get("warnings") or ())
+        if do_sync and persisted:
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "archive":
@@ -3075,6 +3106,8 @@ def autopilot_hooks(a) -> dict:
                         **({"priority": b["priority"]} if b.get("priority") else {}),
                         **({"due": b["due"]} if b.get("due") else {}),
                         **({"received_at": b["received_at"]} if b.get("received_at") else {}),
+                        **({"links": list(item["links"])} if item.get("links") else {}),
+                        **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "answers": work_items.owner_answers(item)})
@@ -3118,6 +3151,7 @@ def autopilot_hooks(a) -> dict:
                         **({"rule_match": dict(match)} if rule and isinstance(match, dict) and match else {}),
                         **({"ref": item["ref"]} if item.get("ref") else {}),
                         **({"links": list(item["links"])} if item.get("links") else {}),
+                        **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
                         **({"branch": item["branch"]} if item.get("branch") else {}),
                         **({"requirement_branches": req_branches} if req_branches else {}),
                         "released": list(item.get("repro_released") or []), "basis": work_items.repro_basis(item),
@@ -3396,6 +3430,8 @@ def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
             "status": item["status"],
             "summary": item.get("summary"),
             "repos": repos,
+            **({"links": list(item["links"])} if item.get("links") else {}),
+            **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
             **({"branch": item["branch"]} if item.get("branch") else {}),
             **({"requirement_branches": req_branches} if req_branches else {}),
             "answers": work_items.owner_answers(item),

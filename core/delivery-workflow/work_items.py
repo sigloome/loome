@@ -37,6 +37,7 @@ from urllib.parse import parse_qs, urlsplit, urlunsplit
 from data import Data, DataError, label, numbers
 import callbacks as callbacks_mod
 import inputs as inputs_mod
+import media as media_mod
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -75,6 +76,7 @@ PRIVATE_ONLY_FIELDS = (
     "callbacks",
     "rule_match",
     "repro_attempt",
+    "attachments",
 )
 PRIVATE_ONLY_SET = frozenset(PRIVATE_ONLY_FIELDS)
 SIDECAR_PROVENANCE_FALLBACK_FIELDS = ("summary", "requester", "links", "ref", "source", "history")
@@ -234,7 +236,7 @@ def _feedback_sidecar_payload(data: dict) -> dict:
     out: dict = {}
     for k in PRIVATE_ONLY_FIELDS:
         if k in data and data[k] is not None:
-            if k in ("reports", "callbacks") and data[k] == []:
+            if k in ("reports", "callbacks", "attachments") and data[k] == []:
                 continue
             out[k] = data[k]
     return out
@@ -732,6 +734,7 @@ def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
                     fb_filled[k] = list(val) if isinstance(val, list) else val
     item.setdefault("reports", [])
     item.setdefault("callbacks", [])
+    item.setdefault("attachments", [])
     item["_id"], item["_alias"] = rec["id"], rec["alias"]
     item["_numbers"] = numbers(rec)
     item["_fb_orig"] = _sidecar_snapshot(item)
@@ -786,6 +789,16 @@ def fingerprint(item: dict) -> str:
         "reports": len(item.get("reports") or []), "seen": len(item.get("seen") or []),
         "regressed_from": item.get("regressed_from"), "regressions": regressions,
     }
+    att_keys = sorted(
+        (a.get("source_url")
+         or (f"{a.get('project_path')}/{a.get('secret')}/{a.get('name')}" if a.get("secret") else "")
+         or a.get("sha256")
+         or a.get("name")
+         or "")
+        for a in (item.get("attachments") or []) if isinstance(a, dict)
+    )
+    if att_keys:
+        basis["attachments"] = att_keys
     text = json.dumps(basis, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -1742,11 +1755,60 @@ def sort_key(item: dict):
 
 
 class WorkItems:
-    def __init__(self, data: Data, project: str | None, rules: dict | None, delivery_cfg: dict | None = None):
+    def __init__(self, data: Data, project: str | None, rules: dict | None,
+                 delivery_cfg: dict | None = None, state_root: Path | None = None):
         self.data, self.project, self.rules = data, project, rules
         self.delivery_cfg = delivery_cfg if isinstance(delivery_cfg, dict) else None
+        self.state_root = Path(state_root) if state_root is not None else None
         self.notes: list[str] = []  # warnings for the caller to show next to the result
         self.held: list[dict] = []  # bugs the last decide view left out until the autopilot has reproduced them
+
+    def _state_root(self) -> Path | None:
+        if self.state_root is not None:
+            return self.state_root
+        try:
+            import config as cfg_mod  # noqa: PLC0415
+            return cfg_mod.state_root()
+        except Exception:  # noqa: BLE001
+            return None
+
+    @staticmethod
+    def _validate_attachments_input(raw_attachments: list[Any]) -> tuple[list[Path], list[dict]]:
+        local_paths: list[Path] = []
+        dict_entries: list[dict] = []
+        for entry in raw_attachments:
+            if isinstance(entry, dict):
+                try:
+                    dict_entries.append(media_mod.normalize_attachment_entry(entry))
+                except media_mod.MediaError as exc:
+                    raise WorkItemError(str(exc), exc.code) from exc
+            elif isinstance(entry, (str, Path)):
+                try:
+                    local_paths.append(media_mod.validate_local_attachment(entry))
+                except media_mod.MediaError as exc:
+                    raise WorkItemError(str(exc), exc.code) from exc
+            else:
+                raise WorkItemError("attachment must be a file path or attachment object", "usage")
+        return local_paths, dict_entries
+
+    def _ingest_attachments(
+        self,
+        item_ref: str,
+        local_paths: list[Path],
+        dict_entries: list[dict],
+        *,
+        origin: str = "local",
+    ) -> list[dict]:
+        ingested: list[dict] = []
+        if local_paths:
+            sr = self._state_root()
+            if sr is None:
+                raise WorkItemError("cannot store local attachments without state_root", "usage")
+            try:
+                ingested = media_mod.ingest_local_attachments(sr, item_ref, local_paths, origin=origin)
+            except media_mod.MediaError as exc:
+                raise WorkItemError(str(exc), exc.code) from exc
+        return media_mod.merge_attachments(dict_entries, ingested)
 
     # -- sidecar helpers
     def _feedback_map(self) -> dict[str, dict]:
@@ -1811,7 +1873,7 @@ class WorkItems:
         if new_snap != old_snap:
             sidecar_patch = {k: (item[k] if k in item else None) for k in PRIVATE_ONLY_FIELDS}
             # Preserve None removals while dropping empty default lists unless already stored.
-            for list_key in ("reports", "callbacks"):
+            for list_key in ("reports", "callbacks", "attachments"):
                 if sidecar_patch.get(list_key) == []:
                     sidecar_patch[list_key] = None
             has_any = any(v is not None for v in sidecar_patch.values())
@@ -2011,6 +2073,10 @@ class WorkItems:
         if input_id is not None and (not isinstance(input_id, str) or not input_id.strip()):
             raise WorkItemError("--input-id must be non-empty", "usage")
         input_id = input_id.strip() if isinstance(input_id, str) else None
+        raw_attachments = list(getattr(a, "attachment", None) or getattr(a, "attachments", None) or [])
+        local_att_paths, dict_att_entries = self._validate_attachments_input(raw_attachments)
+        if local_att_paths and self._state_root() is None:
+            raise WorkItemError("cannot store local attachments without state_root", "usage")
 
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
@@ -2109,6 +2175,8 @@ class WorkItems:
                 explicit_cb_ids.add(acb["id"])
         if callbacks_list:
             item["callbacks"] = callbacks_list
+        if dict_att_entries:
+            item["attachments"] = media_mod.merge_attachments([], dict_att_entries)
         matched = apply_rules(item, self.rules, at=received)
         if bucket == "suggestion":
             item["auto_start"] = False
@@ -2144,8 +2212,22 @@ class WorkItems:
                     target_map[tid] = target
         for existing in self.all():
             if existing.get("source") == a.source and existing.get("ref") == a.ref:
-                return self._seen(existing["_id"], a.summary, subject_version=subject_version,
-                                  event_at=received, by=a.by)
+                seen_res = self._seen(existing["_id"], a.summary, subject_version=subject_version,
+                                      event_at=received, by=a.by)
+                if raw_attachments:
+                    merged_atts = self._ingest_attachments(
+                        existing.get("_alias") or existing["_id"], local_att_paths, dict_att_entries, origin="local",
+                    )
+                    if merged_atts:
+                        def _merge_att_fn(cur):
+                            updated = media_mod.merge_attachments(cur.get("attachments") or [], merged_atts)
+                            if updated == (cur.get("attachments") or []):
+                                return {"_unchanged": True}
+                            cur["attachments"] = updated
+                            cur["updated_at"] = now()
+                            return {"attachments": updated}
+                        self.mutate(existing["_id"], _merge_att_fn)
+                return seen_res
         hard_targets = list(hard_map.values())
         soft_targets = list(soft_map.values())
         auto_ids = {t["id"] for t in auto_targets}
@@ -2176,6 +2258,12 @@ class WorkItems:
         if out.get("replayed"):
             return self._seen(rec["id"], a.summary, subject_version=subject_version,
                               event_at=received, by=a.by)
+        if local_att_paths:
+            ingested_atts = self._ingest_attachments(
+                rec.get("alias") or rec["id"], local_att_paths, dict_att_entries, origin="local",
+            )
+            if ingested_atts:
+                sidecar_data["attachments"] = ingested_atts
         if sidecar_data:
             get_or_create_feedback(self.data, rec["id"], a.title, initial={
                 **sidecar_data,
@@ -2614,6 +2702,7 @@ class WorkItems:
                 "due": item.get("due"),
                 "branch": item.get("branch"),
                 "links": list(item.get("links") or []),
+                **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
                 "rule_match": item.get("rule_match"),
                 "prep_kind": prep_kind(item),
                 "prep_state": prep_state(item),
@@ -2932,13 +3021,18 @@ class WorkItems:
             if not is_safe_branch_name(b):
                 raise WorkItemError("--branch must be a safe non-empty git branch name", "usage")
             branch = b
-        if not any((a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None)):
+        raw_links = [x.strip() for x in (getattr(a, "link", None) or []) if isinstance(x, str) and x.strip()]
+        raw_attachments = list(getattr(a, "attachment", None) or getattr(a, "attachments", None) or [])
+        local_att_paths, dict_att_entries = self._validate_attachments_input(raw_attachments)
+        if local_att_paths and self._state_root() is None:
+            raise WorkItemError("cannot store local attachments without state_root", "usage")
+        if not any((a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None, raw_links, raw_attachments)):
             raise WorkItemError("edit needs at least one of --title, --type, --repo, --branch, --due, --assignee, --note, "
-                                "--trigger, --clear-trigger, --parent or --fixed-in", "usage")
+                                "--link, --attachment, --trigger, --clear-trigger, --parent or --fixed-in", "usage")
 
         def fn(item):
             only_fixed_in = bool(fixed_in) and not any(
-                (a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None)
+                (a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None, raw_links, raw_attachments)
             )
             in_flight = item["status"] in ("in_progress", "verifying")
             linked_metadata_only = in_flight and not any((
@@ -2952,7 +3046,7 @@ class WorkItems:
                          and (item["status"] in EDITABLE or auto_declined(item)))
             if in_flight and not linked_metadata_only:
                 raise WorkItemError(
-                    f"{label(ident(item))} is {item['status']}; only --repo, --branch, --note or --fixed-in can be edited on {item['status']} items",
+                    f"{label(ident(item))} is {item['status']}; only --repo, --branch, --note, --link, --attachment or --fixed-in can be edited on {item['status']} items",
                     "state",
                 )
             if item["status"] not in EDITABLE and not only_fixed_in and not linked_metadata_only and not retry:
@@ -2968,6 +3062,26 @@ class WorkItems:
                     if field == "fixed_in":
                         item["fixed_in_at"] = now()
                     changed.append(field)
+            if raw_links:
+                cur_links = list(item.get("links") or [])
+                added_link = False
+                for url in raw_links:
+                    if url not in cur_links:
+                        cur_links.append(url)
+                        added_link = True
+                if added_link:
+                    item["links"] = cur_links
+                    changed.append("links")
+            if raw_attachments:
+                ingested_atts = self._ingest_attachments(
+                    item.get("_alias") or item["_id"], local_att_paths, dict_att_entries, origin="local",
+                )
+                if ingested_atts:
+                    cur_atts = list(item.get("attachments") or [])
+                    merged_atts = media_mod.merge_attachments(cur_atts, ingested_atts)
+                    if merged_atts != cur_atts:
+                        item["attachments"] = merged_atts
+                        changed.append("attachments")
             if parent_val == "":
                 if item.pop("parent", None) is not None:
                     changed.append("parent")
@@ -3529,6 +3643,7 @@ class WorkItems:
                       input_id: str | None = None, requester: str | None = None,
                       display_name: str | None = None, channel_origin=None,
                       received_at: str | None = None, note: str | None = None,
+                      attachments: list[Any] | None = None, links: list[str] | None = None,
                       by: str = "agent") -> dict:
         """Attach an N:1 user report onto the item's private `feedback` sidecar (idempotent)."""
         if source not in sources():
@@ -3542,6 +3657,11 @@ class WorkItems:
         except inputs_mod.InputLedgerError as exc:
             raise WorkItemError(str(exc), "usage") from exc
         recv = iso_time(received_at, "--received-at") if received_at else None
+        raw_links = [x.strip() for x in (links or []) if isinstance(x, str) and x.strip()]
+        raw_attachments = list(attachments or [])
+        local_att_paths, dict_att_entries = self._validate_attachments_input(raw_attachments)
+        if local_att_paths and self._state_root() is None:
+            raise WorkItemError("cannot store local attachments without state_root", "usage")
 
         def fn(item):
             if item["status"] not in (*OPEN_STATES, "in_progress", "verifying"):
@@ -3549,17 +3669,41 @@ class WorkItems:
                     f"{label(ident(item))} is {item['status']}; cannot attach report to closed item",
                     "state",
                 )
+            extra_changed = False
+            if raw_links:
+                cur_links = list(item.get("links") or [])
+                for url in raw_links:
+                    if url not in cur_links:
+                        cur_links.append(url)
+                        extra_changed = True
+                item["links"] = cur_links
+            if raw_attachments:
+                ingested_atts = self._ingest_attachments(
+                    item.get("_alias") or item["_id"],
+                    local_att_paths,
+                    dict_att_entries,
+                    origin=f"report:{source}:{report_ref}",
+                )
+                if ingested_atts:
+                    cur_atts = list(item.get("attachments") or [])
+                    merged_atts = media_mod.merge_attachments(cur_atts, ingested_atts)
+                    if merged_atts != cur_atts:
+                        item["attachments"] = merged_atts
+                        extra_changed = True
+
             reports = item.setdefault("reports", [])
             for existing in reports:
                 if (existing.get("source") == source and existing.get("ref") == report_ref) or (
                     input_id and existing.get("input_id") == input_id
                 ):
+                    if extra_changed:
+                        item["updated_at"] = now()
                     return {
                         **ident(item),
                         "report_id": existing.get("report_id"),
                         "report_count": len(reports),
                         "duplicate_report": True,
-                        "_unchanged": True,
+                        **({"_unchanged": True} if not extra_changed else {}),
                     }
             ts = now()
             rid = "rep-" + hashlib.sha256(f"{item['_id']}\0{source}\0{report_ref}".encode()).hexdigest()[:10]
@@ -3591,6 +3735,60 @@ class WorkItems:
         out = self.mutate(ref, fn)
         out.pop("_unchanged", None)
         return out
+
+    def media_list(self, ref: str) -> dict:
+        """Return all stored attachments (with `exists_locally`) and `links` for `ref`."""
+        item, _ = self.load(ref)
+        item_ref = item.get("_alias") or item["_id"]
+        sr = self._state_root()
+        att_dir = str(media_mod.attachments_dir_for(sr, item_ref)) if sr is not None else None
+        out_atts: list[dict] = []
+        for entry in item.get("attachments") or []:
+            if not isinstance(entry, dict):
+                continue
+            lp = entry.get("local_path")
+            exists = bool(lp and not Path(str(lp)).is_symlink() and Path(str(lp)).is_file())
+            out_atts.append({**entry, "exists_locally": exists})
+        return {
+            **ident(item),
+            "links": list(item.get("links") or []),
+            "attachments_dir": att_dir,
+            "attachments": out_atts,
+        }
+
+    def media_fetch(self, ref: str, *, timeout: int = 30) -> dict:
+        """Materialize all local & remote attachments for `ref` into `<state-root>/attachments/<ref>/`."""
+        sr = self._state_root()
+        if sr is None:
+            raise WorkItemError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        item, _ = self.load(ref)
+        item_ref = item.get("_alias") or item["_id"]
+        att_dir = media_mod.ensure_attachments_dir(sr, item_ref)
+        fetched, warnings = media_mod.materialize_for_item(sr, item_ref, item, timeout=timeout)
+        changed = False
+        if fetched != list(item.get("attachments") or []):
+            def _save_att(cur):
+                merged = media_mod.merge_attachments(cur.get("attachments") or [], fetched)
+                if merged == list(cur.get("attachments") or []):
+                    return {"_unchanged": True}
+                cur["attachments"] = merged
+                cur["updated_at"] = now()
+                return {"changed": True}
+            res = self.mutate(ref, _save_att)
+            changed = bool(isinstance(res, dict) and res.get("changed"))
+        out_atts = []
+        for entry in fetched:
+            lp = entry.get("local_path")
+            exists = bool(lp and not Path(str(lp)).is_symlink() and Path(str(lp)).is_file())
+            out_atts.append({**entry, "exists_locally": exists})
+        return {
+            **ident(item),
+            "links": list(item.get("links") or []),
+            "attachments_dir": str(att_dir),
+            "attachments": out_atts,
+            "warnings": warnings,
+            "_persisted": changed,
+        }
 
     # -- prep (the intake processor's stored result)
     @staticmethod
@@ -4181,6 +4379,7 @@ class WorkItems:
                     repo=cand.get("repos") or [],
                     priority=cand.get("priority"),
                     link=cand.get("links") or [],
+                    attachment=cand.get("attachments") or [],
                     received_at=cand.get("received_at"),
                     due=cand.get("due"),
                     trigger=None,

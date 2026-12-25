@@ -39,7 +39,11 @@
           {"from": "core/store/.*", "to": "dev/tests/test_importer_scopes.py"},
           {"from": "core/store/.*", "to": "dev/tests/test_decision_governance.py"},
 
-          {"from": "core/delivery-workflow/(delivery|config|data|gates|work_items|work_item_sync|leases)\\.py", "to": "dev/tests/test_delivery.py"},
+          {"from": "core/delivery-workflow/(delivery|config|data|gates|work_items|work_item_sync|leases|media)\\.py", "to": "dev/tests/test_delivery.py"},
+          {"from": "core/delivery-workflow/(delivery|work_items|autopilot|quota_runs|media)\\.py", "to": "dev/tests/test_media_attachments.py"},
+          {"from": "(core/runner/port\\.py|core/workflow/registry\\.py|adapters/(antigravity|claude-code|codex)/runner/.*)", "to": "dev/tests/test_media_attachments.py"},
+          {"from": "adapters/gitlab/.*", "to": "dev/tests/test_media_attachments.py"},
+          {"from": "dev/tests/test_media_attachments\\.py", "to": "dev/tests/test_media_attachments.py"},
           {"from": "core/delivery-workflow/(delivery|data|work_items|work_item_sync)\\.py", "to": "dev/tests/test_intake_sync.py"},
           {"from": "core/delivery-workflow/(quota_runs|scheduling|env_health)\\.py", "to": "dev/tests/test_quota_runs.py"},
           {"from": "core/delivery-workflow/(quota_runs|scheduling)\\.py", "to": "dev/tests/test_scheduling_select.py"},

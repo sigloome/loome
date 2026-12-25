@@ -436,9 +436,12 @@ def _start_request(args: dict, prompt: str, resume_id: str | None) -> RunnerRequ
         # callers without `"sandbox"`) stay sandboxed so in-flight sessions never silently downgrade.
         sandbox = True
     mcp_config = args.get("mcp_config") if (write is True and not sandbox) else None
+    add_dirs = tuple(Path(d) for d in (args.get("add_dirs") or ()) if isinstance(d, str) and d.strip())
+    read_only_dirs = tuple(Path(d) for d in (args.get("read_only_dirs") or ()) if isinstance(d, str) and d.strip())
     return RunnerRequest(
         prompt=prompt, cwd=Path(args["cwd"]), model=args.get("model") or "",
-        tools=tuple(args.get("tools") or ()), mcp_config=mcp_config, sandbox=sandbox,
+        tools=tuple(args.get("tools") or ()), add_dirs=add_dirs, read_only_dirs=read_only_dirs,
+        mcp_config=mcp_config, sandbox=sandbox,
         timeout=int(args.get("timeout") or DEFAULT_TIMEOUT),
         write_access=write,
         session_id=None if resume_id else args.get("session_id"), resume_session_id=resume_id)

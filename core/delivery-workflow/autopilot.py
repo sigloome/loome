@@ -68,6 +68,7 @@ for _path in (str(HERE), str(LOOME_ROOT)):
 import branch_sync  # noqa: E402
 import config as delivery_config  # noqa: E402
 import env_health  # noqa: E402
+import media as media_mod  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
 import telemetry_triage  # noqa: E402
@@ -112,6 +113,7 @@ Title: {title}
 Rules for this run:
 - Steps: read the item and the code it touches; implement it in this directory, on the branch you are
   on; run the repository's tests; commit locally.
+- When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with your file-read tool before coding.
 - Do not push, merge, deploy, or send anything outside this worktree. A request that needs one of
   those is a decision for the owner: stop and say so in your final report.
 - Edit files with file-edit/write tools and read or search them with file-read/search tools, not with a shell
@@ -142,6 +144,7 @@ Rules for this run:
   report and reproduce the problem with a script or a failing test in this directory, on the branch
   you are on. This directory is removed after the run, so the evidence must hold the script or test
   itself (short), not only its path.
+- When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with your file-read tool before reproducing.
 - If the real database, service, account or device is not available here, reproduce the fault with a unit
   test or a stub that creates the reported condition; that is the preferred way, not a fallback.
 - End by writing the file `{result}` in this directory's root (do not commit it), one JSON object with
@@ -188,6 +191,7 @@ Title: {title}
 Rules for this run:
 - Inspect only the files in this workspace using read/search tools. Do NOT write files, commit, push,
   or invoke shell commands.
+- When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with `read_file` / `Read` before digesting or proposing a decision.
 - Keep all output concise. Your ENTIRE final response must end with a single fenced JSON block
   (```json ... ```) matching this schema, with nothing after it:
   {{"type": "{prep_kind}",
@@ -4718,6 +4722,38 @@ def _multi_repo_prompt_block(entries: list[dict], result_file: str) -> str:
     )
 
 
+def _materialize_item_media(c: _Ctx, item: dict) -> tuple[str, list[str]]:
+    """Materialize item attachments into `<state-root>/attachments/` and return `(prompt_block, read_only_dirs)`."""
+    links = [str(u).strip() for u in (item.get("links") or ()) if isinstance(u, str) and str(u).strip()]
+    links_block = f"Links: {', '.join(links)}\n" if links else ""
+    item_ref = str(item.get("alias") or item.get("id") or "item")
+    media_warnings: list[str] = []
+    try:
+        attachments, media_warnings = media_mod.materialize_for_item(c.sr, item_ref, item)
+    except Exception as exc:  # noqa: BLE001 - best-effort materialization never blocks a run
+        attachments = list(item.get("attachments") or [])
+        media_warnings = [f"media materialization failed ({type(exc).__name__}: {exc})"]
+    for w in media_warnings:
+        c.out["warnings"].append(f"{item_ref}: {w}")
+    media_block = media_mod.format_media_prompt(attachments, media_warnings)
+    extra_dirs: list[str] = []
+    has_local = any(
+        isinstance(a, dict) and (
+            (a.get("local_path") and Path(str(a["local_path"])).is_file())
+            or (a.get("preview_path") and Path(str(a["preview_path"])).is_file())
+        )
+        for a in attachments
+    )
+    if has_local:
+        try:
+            att_dir = media_mod.attachments_dir_for(c.sr, item_ref).resolve()
+            if att_dir.is_dir():
+                extra_dirs.append(str(att_dir))
+        except Exception:  # noqa: BLE001
+            pass
+    return f"{links_block}{media_block}", extra_dirs
+
+
 def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     """Re-check the item, clone and branch (or workspace), `work-item start` (the T2 exception), prompt file.
 
@@ -4765,6 +4801,11 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
             _ignore_result(path)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
     summary += f"{item['answers']}\n" if item.get("answers") else ""
+    media_text, extra_dirs = _materialize_item_media(c, item)
+    if media_text:
+        summary += media_text
+    if extra_dirs:
+        sa["read_only_dirs"] = extra_dirs
     if prep["plain"]:
         summary += (f"Workspace note: this directory is not a git repository; "
                     f"write {run_outcome.RESULT_FILE} in this directory.\n")
@@ -5008,6 +5049,11 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
         ]
     c.store.set_fields(row["run_id"], worktree=str(path), branch=branch)
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    media_text, extra_dirs = _materialize_item_media(c, item)
+    if media_text:
+        summary += media_text
+    if extra_dirs:
+        sa["read_only_dirs"] = extra_dirs
     guidance = _pop_repro_guidance(c.sr, item["id"])
     if guidance:
         summary += f"Replan guidance: {guidance}\n"
@@ -5101,6 +5147,11 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
             commits[entry["name"]] = head.stdout.strip()[:12]
     ap["commits"] = commits
     summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    media_text, extra_dirs = _materialize_item_media(c, item)
+    if media_text:
+        summary += media_text
+    if extra_dirs:
+        sa["read_only_dirs"] = extra_dirs
     if unresolvable:
         summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
     if _is_multi_container(prep):
@@ -5756,7 +5807,7 @@ def _launch_implement_candidate(c: _Ctx, picked: dict) -> str:
     run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
     item_meta = {
         k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                   "branch", "requirement_branches", "answers")
+                                   "branch", "requirement_branches", "answers", "links", "attachments")
         if picked.get(k) is not None
     }
     if "type" not in item_meta and _item_type(picked):
@@ -5872,7 +5923,7 @@ def _launch_repro_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
     c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
                        task_type="repro", start_args={"autopilot": {"repro": {
                            k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                                      "branch", "ref", "links", "requirement_branches", "basis")
+                                                      "branch", "ref", "links", "attachments", "requirement_branches", "basis")
                            if picked.get(k) is not None}}})
     result = _launch_row(c, c.store.get_run(run_id))
     if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt
@@ -5967,7 +6018,7 @@ def _launch_prep_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
     prep_meta = {
         k: picked.get(k) for k in (
             "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
-            "summary", "repos", "branch", "requester", "source", "ref", "links", "prep_kind", "basis",
+            "summary", "repos", "branch", "requester", "source", "ref", "links", "attachments", "prep_kind", "basis",
             "requirement_branches", "context",
         ) if picked.get(k) is not None
     }

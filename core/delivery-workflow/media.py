@@ -1,0 +1,811 @@
+"""Tool-agnostic media attachment validation, local storage, extraction, and prompt formatting.
+
+Stores private attachment files strictly under `<state-root>/attachments/<safe-item-ref>/`
+(0700 dirs, 0600 files, O_NOFOLLOW, atomic writes), never inside shared project repositories.
+Remote platform media fetchers live under `adapters/<source>/intake/media.py`.
+
+Python standard library only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Iterable
+from urllib.parse import quote, unquote, urlparse, urlunparse
+
+HERE = Path(__file__).resolve().parent
+LOOME_ROOT = HERE.parents[1]
+
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+MAX_VIDEO_BYTES = 100 * 1024 * 1024
+FFMPEG_TIMEOUT_S = 15
+
+IMAGE_EXT_MIME: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".bmp": "image/bmp",
+}
+VIDEO_EXT_MIME: dict[str, str] = {
+    ".mp4": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".mkv": "video/x-matroska",
+    ".avi": "video/x-msvideo",
+    ".m4v": "video/x-m4v",
+}
+IMAGE_EXTS = frozenset(IMAGE_EXT_MIME)
+VIDEO_EXTS = frozenset(VIDEO_EXT_MIME)
+SUPPORTED_EXTS = IMAGE_EXTS | VIDEO_EXTS
+
+_SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+_SAFE_REF_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_MD_LINK_RE = re.compile(
+    r"(!)?\[([^\]]*)\]\(\s*(?:<([^>\s]+)>|([^\s)]+))(?:\s+(?:\"[^\"]*\"|'[^']*'))?\s*\)"
+)
+_HTML_MEDIA_TAG_RE = re.compile(
+    r"<(?:img|video|source)\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'<>`]+))",
+    re.IGNORECASE,
+)
+_UPLOAD_PATH_RE = re.compile(
+    r"^(?:/(?P<project>.+?))?/-/project/(?P<project_id>\d+)/uploads/(?P<secret>[A-Za-z0-9_-]+)/(?P<name>[^/?#]+)$"
+    r"|^(?:(?P<proj_prefix>/.+?))?/uploads/(?P<secret2>[A-Za-z0-9_-]+)/(?P<name2>[^/?#]+)$"
+)
+_ISSUE_PROJECT_RE = re.compile(r"^/(.+?)(?:/-)?/issues/\d+(?:/|$)")
+
+
+class MediaError(ValueError):
+    def __init__(self, message: str, code: str = "invalid"):
+        super().__init__(message)
+        self.code = code
+
+
+def sniff_image_bytes(data: bytes) -> str | None:
+    """Return image MIME type if `data` starts with known magic bytes, else None."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 2:
+        return None
+    buf = bytes(data[:16])
+    if buf.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if buf.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if buf[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if len(buf) >= 12 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP":
+        return "image/webp"
+    if buf[:2] == b"BM":
+        return "image/bmp"
+    return None
+
+
+def sniff_video_bytes(data: bytes) -> str | None:
+    """Return video MIME type if `data` matches supported video container magic bytes, else None."""
+    if not isinstance(data, (bytes, bytearray)) or len(data) < 8:
+        return None
+    head = bytes(data[:64])
+    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free"):
+        brand = head[8:12] if len(head) >= 12 else b""
+        if brand == b"qt  ":
+            return "video/quicktime"
+        if brand in (b"M4V ", b"M4VH", b"M4VP"):
+            return "video/x-m4v"
+        return "video/mp4"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        if b"webm" in head.lower():
+            return "video/webm"
+        return "video/x-matroska"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"AVI ":
+        return "video/x-msvideo"
+    return None
+
+
+def validate_media_bytes(data: bytes, ext: str) -> tuple[str, str]:
+    """Validate `data` against extension `ext` and magic bytes; return `(kind, mime)`."""
+    norm_ext = (ext or "").strip().lower()
+    if norm_ext in IMAGE_EXTS:
+        if not data:
+            raise MediaError("image attachment is empty", "invalid")
+        if len(data) > MAX_IMAGE_BYTES:
+            raise MediaError(
+                f"image attachment exceeds max size ({len(data)} > {MAX_IMAGE_BYTES} bytes)",
+                "usage",
+            )
+        mime = sniff_image_bytes(data)
+        if mime is None:
+            raise MediaError(f"file with extension {norm_ext!r} failed image magic-byte validation", "invalid")
+        return "image", mime
+    if norm_ext in VIDEO_EXTS:
+        if not data:
+            raise MediaError("video attachment is empty", "invalid")
+        if len(data) > MAX_VIDEO_BYTES:
+            raise MediaError(
+                f"video attachment exceeds max size ({len(data)} > {MAX_VIDEO_BYTES} bytes)",
+                "usage",
+            )
+        mime = sniff_video_bytes(data)
+        if mime is None:
+            raise MediaError(f"file with extension {norm_ext!r} failed video magic-byte validation", "invalid")
+        return "video", mime
+    raise MediaError(f"unsupported attachment extension {norm_ext!r}", "usage")
+
+
+def safe_item_ref(item_ref: str) -> str:
+    """Sanitize `item_ref` to a single safe directory component (no traversal or separators)."""
+    cleaned = _SAFE_REF_RE.sub("-", str(item_ref or "").strip()).strip("-.")
+    if not cleaned or cleaned in (".", ".."):
+        raise MediaError(f"invalid work item ref for attachments directory: {item_ref!r}", "usage")
+    return cleaned[:96]
+
+
+def _ensure_private_dir(path: Path) -> Path:
+    if path.is_symlink():
+        raise MediaError(f"{path}: refusing symlinked attachments directory", "security")
+    path.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise MediaError(f"{path}: refusing symlinked attachments directory", "security")
+    try:
+        os.chmod(path, 0o700)
+    except OSError:
+        pass
+    return path
+
+
+def attachments_dir_for(state_root: str | Path, item_ref: str) -> Path:
+    """Return `<state-root>/attachments/<safe-item-ref>/` without creating it."""
+    sr = Path(state_root).expanduser()
+    if sr.is_symlink():
+        raise MediaError(f"{sr}: refusing symlinked state_root", "security")
+    base = sr.resolve() / "attachments"
+    safe_ref = safe_item_ref(item_ref)
+    target = base / safe_ref
+    return target
+
+
+def ensure_attachments_dir(state_root: str | Path, item_ref: str) -> Path:
+    """Create and return `<state-root>/attachments/<safe-item-ref>/` with mode 0700."""
+    target = attachments_dir_for(state_root, item_ref)
+    _ensure_private_dir(target.parent)
+    _ensure_private_dir(target)
+    resolved_base = target.parent.resolve()
+    resolved_target = target.resolve()
+    if resolved_target.parent != resolved_base:
+        raise MediaError(f"attachments directory escapes {resolved_base}", "security")
+    return resolved_target
+
+
+def sanitize_filename(name: str, *, fallback_ext: str = "") -> str:
+    """Return a safe single basename preserving supported extension."""
+    base = Path(str(name or "").replace("\\", "/")).name
+    if not base or base in (".", ".."):
+        base = "attachment"
+    stem, ext = os.path.splitext(base)
+    ext_lower = ext.lower()
+    if ext_lower not in SUPPORTED_EXTS and fallback_ext.lower() in SUPPORTED_EXTS:
+        ext_lower = fallback_ext.lower()
+        stem = base
+    safe_stem = _SAFE_FILENAME_RE.sub("_", stem).strip("._-") or "attachment"
+    safe_stem = safe_stem[:80]
+    return f"{safe_stem}{ext_lower}"
+
+
+def _write_atomic_bytes(dest: Path, data: bytes) -> Path:
+    parent = dest.parent
+    _ensure_private_dir(parent)
+    if dest.is_symlink():
+        raise MediaError(f"{dest}: refusing to overwrite symlink", "security")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", dir=str(parent))
+    try:
+        os.chmod(tmp_name, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        if dest.is_symlink():
+            raise MediaError(f"{dest}: refusing to overwrite symlink", "security")
+        os.replace(tmp_name, dest)
+        os.chmod(dest, 0o600)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return dest
+
+
+def generate_video_preview(video_path: Path, *, timeout: int = FFMPEG_TIMEOUT_S) -> Path | None:
+    """Best-effort contact-sheet storyboard `<stem>.frames.jpg` using `ffmpeg`; never raises."""
+    if not isinstance(video_path, Path) or video_path.is_symlink() or not video_path.is_file():
+        return None
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return None
+    preview = video_path.with_name(f"{video_path.stem}.frames.jpg")
+    if preview.is_symlink():
+        return None
+    if preview.is_file() and preview.stat().st_size > 0:
+        return preview
+
+    duration: float | None = None
+    ffprobe_bin = shutil.which("ffprobe")
+    if ffprobe_bin:
+        try:
+            probe = subprocess.run(
+                [ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+                 "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
+                capture_output=True, text=True, check=False, timeout=min(5, timeout),
+            )
+            if probe.returncode == 0 and probe.stdout.strip():
+                val = float(probe.stdout.strip())
+                if val > 0:
+                    duration = val
+        except (OSError, ValueError, subprocess.SubprocessError):
+            duration = None
+
+    fps = min(2.0, 9.0 / max(duration, 0.5)) if duration else 1.0
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{preview.name}.", suffix=".jpg", dir=str(video_path.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        attempts = (
+            [ffmpeg_bin, "-y", "-v", "error", "-i", str(video_path),
+             "-vf", f"fps={fps:.4f},scale=320:-1,tile=3x3", "-frames:v", "1", "-q:v", "3", str(tmp_path)],
+            [ffmpeg_bin, "-y", "-v", "error", "-i", str(video_path),
+             "-frames:v", "1", "-vf", "scale=480:-1", "-q:v", "3", str(tmp_path)],
+        )
+        for cmd in attempts:
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
+                if preview.is_symlink():
+                    return None
+                os.replace(tmp_path, preview)
+                os.chmod(preview, 0o600)
+                return preview
+    finally:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+def store_attachment_bytes(
+    state_root: str | Path,
+    item_ref: str,
+    name: str,
+    data: bytes,
+    *,
+    origin: str = "local",
+    source_url: str | None = None,
+    project_path: str | None = None,
+    secret: str | None = None,
+) -> dict[str, Any]:
+    """Validate and store `data` atomically in `<state-root>/attachments/<safe-item-ref>/`."""
+    safe_name = sanitize_filename(name)
+    ext = os.path.splitext(safe_name)[1].lower()
+    kind, mime = validate_media_bytes(data, ext)
+    digest = hashlib.sha256(data).hexdigest()
+    target_dir = ensure_attachments_dir(state_root, item_ref)
+    dest = target_dir / safe_name
+
+    # Avoid overwriting a distinct file that shares the same filename.
+    if dest.exists():
+        if dest.is_symlink():
+            raise MediaError(f"{dest}: refusing symlink target", "security")
+        existing_hash = None
+        try:
+            existing_hash = hashlib.sha256(dest.read_bytes()).hexdigest()
+        except OSError:
+            existing_hash = None
+        if existing_hash != digest:
+            stem, ext_part = os.path.splitext(safe_name)
+            dest = target_dir / f"{stem[:64]}-{digest[:8]}{ext_part}"
+
+    if not dest.exists():
+        _write_atomic_bytes(dest, data)
+    else:
+        try:
+            os.chmod(dest, 0o600)
+        except OSError:
+            pass
+
+    preview_path: str | None = None
+    if kind == "video":
+        preview = generate_video_preview(dest)
+        if preview is not None:
+            preview_path = str(preview)
+
+    record: dict[str, Any] = {
+        "name": dest.name,
+        "kind": kind,
+        "mime": mime,
+        "sha256": digest,
+        "bytes": len(data),
+        "local_path": str(dest),
+        "preview_path": preview_path,
+        "source_url": source_url,
+        "project_path": project_path,
+        "secret": secret,
+        "origin": origin or "local",
+    }
+    return {k: v for k, v in record.items() if v is not None}
+
+
+def _read_regular_file_limited(path: Path) -> bytes:
+    """Read a regular non-symlink file with O_NOFOLLOW and pre-read size cap."""
+    if not isinstance(path, Path):
+        path = Path(path)
+    if path.is_symlink():
+        raise MediaError(f"{path}: refusing symlink attachment", "security")
+    ext = path.suffix.lower()
+    if ext not in SUPPORTED_EXTS:
+        raise MediaError(f"{path.name}: unsupported attachment extension {ext!r}", "usage")
+    limit = MAX_IMAGE_BYTES if ext in IMAGE_EXTS else MAX_VIDEO_BYTES
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise MediaError(f"{path}: cannot open attachment ({exc})", "usage") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise MediaError(f"{path}: attachment is not a regular file", "usage")
+        if st.st_size <= 0:
+            raise MediaError(f"{path}: attachment is empty", "invalid")
+        if st.st_size > limit:
+            raise MediaError(
+                f"{path.name}: attachment exceeds max size ({st.st_size} > {limit} bytes)",
+                "usage",
+            )
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(data) > limit:
+        raise MediaError(
+            f"{path.name}: attachment exceeds max size ({len(data)} > {limit} bytes)",
+            "usage",
+        )
+    validate_media_bytes(data, ext)
+    return data
+
+
+def validate_local_attachment(raw_path: str | Path) -> Path:
+    """Validate a local attachment path before creating/mutating records."""
+    if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+        raise MediaError("attachment path must be non-empty", "usage")
+    path = Path(str(raw_path).strip()).expanduser()
+    _read_regular_file_limited(path)
+    return path
+
+
+def ingest_local_attachments(
+    state_root: str | Path,
+    item_ref: str,
+    paths: Iterable[str | Path],
+    *,
+    origin: str = "local",
+) -> list[dict[str, Any]]:
+    """Validate local image/video files (`O_NOFOLLOW`, size, magic bytes) and copy atomically to state root."""
+    out: list[dict[str, Any]] = []
+    for raw in paths:
+        path = Path(str(raw).strip()).expanduser() if isinstance(raw, (str, Path)) else None
+        if path is None or not str(path).strip():
+            raise MediaError("attachment path must be non-empty", "usage")
+        data = _read_regular_file_limited(path)
+        rec = store_attachment_bytes(state_root, item_ref, path.name, data, origin=origin)
+        out.append(rec)
+    return merge_attachments([], out)
+
+
+def normalize_attachment_entry(entry: Any) -> dict[str, Any]:
+    """Validate and normalize a structured attachment dict, omitting null fields."""
+    if not isinstance(entry, dict):
+        raise MediaError("attachment entry must be an object", "usage")
+    name = entry.get("name")
+    kind = entry.get("kind")
+    if not isinstance(name, str) or not name.strip():
+        raise MediaError("attachment entry requires a non-empty 'name'", "usage")
+    if kind not in ("image", "video"):
+        raise MediaError(f"attachment kind must be 'image' or 'video', got {kind!r}", "usage")
+    allowed = (
+        "name", "kind", "mime", "sha256", "bytes", "local_path",
+        "preview_path", "source_url", "project_path", "secret", "origin",
+    )
+    out: dict[str, Any] = {}
+    for k in allowed:
+        val = entry.get(k)
+        if val is None or val == "":
+            continue
+        if k == "bytes":
+            if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+                raise MediaError("attachment 'bytes' must be a non-negative integer", "usage")
+        elif not isinstance(val, str):
+            raise MediaError(f"attachment {k!r} must be a string", "usage")
+        out[k] = val
+    return out
+
+
+def _attachment_keys(entry: dict[str, Any]) -> list[tuple[Any, ...]]:
+    keys: list[tuple[Any, ...]] = []
+    if entry.get("sha256"):
+        keys.append(("sha256", entry["sha256"]))
+    if entry.get("source_url"):
+        keys.append(("source_url", entry["source_url"]))
+    if entry.get("project_path") and entry.get("secret") and entry.get("name"):
+        keys.append(("upload", entry["project_path"], entry["secret"], entry["name"]))
+    if entry.get("local_path"):
+        keys.append(("local_path", entry["local_path"]))
+    if not keys and entry.get("name"):
+        keys.append(("name", entry.get("origin") or "", entry["name"]))
+    return keys
+
+
+def _merge_two_records(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(cur)
+    # Prefer materialized file attributes and richer remote metadata.
+    for k in ("mime", "sha256", "bytes", "local_path", "preview_path",
+              "source_url", "project_path", "secret", "origin", "name", "kind"):
+        inc_val = inc.get(k)
+        cur_val = merged.get(k)
+        if inc_val in (None, ""):
+            continue
+        if k in ("local_path", "preview_path", "sha256", "bytes", "mime"):
+            # Newer materialized values overwrite empty or stale local paths.
+            if cur_val in (None, "") or (k == "local_path" and not Path(str(cur_val)).is_file()):
+                merged[k] = inc_val
+        elif cur_val in (None, ""):
+            merged[k] = inc_val
+    return {k: v for k, v in merged.items() if v is not None}
+
+
+def merge_attachments(existing: Iterable[dict[str, Any]], incoming: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplicate and merge attachment records by sha256, source_url, or (project_path, secret, name)."""
+    result: list[dict[str, Any]] = []
+    key_index: dict[tuple[Any, ...], int] = {}
+
+    def _add(raw: dict[str, Any]) -> None:
+        item = normalize_attachment_entry(raw)
+        keys = _attachment_keys(item)
+        match_idx: int | None = None
+        for k in keys:
+            if k in key_index:
+                match_idx = key_index[k]
+                break
+        if match_idx is None:
+            idx = len(result)
+            result.append(item)
+            for k in keys:
+                key_index[k] = idx
+        else:
+            merged = _merge_two_records(result[match_idx], item)
+            result[match_idx] = merged
+            for k in _attachment_keys(merged):
+                key_index[k] = match_idx
+
+    for e in existing or ():
+        if isinstance(e, dict):
+            _add(e)
+    for e in incoming or ():
+        if isinstance(e, dict):
+            _add(e)
+    return result
+
+
+def _infer_project_from_web_url(web_url: str | None) -> tuple[str | None, str | None]:
+    """Return `(origin, project_path)` from an issue web URL when available."""
+    if not isinstance(web_url, str) or not web_url.strip():
+        return None, None
+    parsed = urlparse(web_url.strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return None, None
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    m = _ISSUE_PROJECT_RE.match(parsed.path)
+    proj = m.group(1).strip("/") if m else None
+    return origin, proj
+
+
+def _classify_url_media(
+    raw_url: str,
+    *,
+    web_origin: str | None,
+    project_path: str | None,
+    origin: str,
+    require_media_hint: bool,
+) -> dict[str, Any] | None:
+    if not isinstance(raw_url, str):
+        return None
+    cleaned = raw_url.strip()
+    if not cleaned or cleaned.startswith(("data:", "javascript:", "mailto:", "#")):
+        return None
+
+    parsed = urlparse(cleaned)
+    if parsed.scheme and parsed.scheme not in ("http", "https"):
+        return None
+    if parsed.scheme in ("http", "https") and not parsed.netloc:
+        return None
+
+    path = parsed.path or ""
+    upload_match = _UPLOAD_PATH_RE.match(path)
+    extracted_proj = project_path
+    secret: str | None = None
+    filename: str | None = None
+
+    if upload_match:
+        if upload_match.group("secret"):
+            secret = upload_match.group("secret")
+            filename = unquote(upload_match.group("name"))
+            if upload_match.group("project"):
+                extracted_proj = upload_match.group("project").strip("/")
+        else:
+            secret = upload_match.group("secret2")
+            filename = unquote(upload_match.group("name2"))
+            if upload_match.group("proj_prefix"):
+                extracted_proj = upload_match.group("proj_prefix").strip("/")
+    else:
+        filename = unquote(Path(path).name) if path else ""
+
+    if not filename:
+        return None
+    ext = os.path.splitext(filename)[1].lower()
+    if ext in IMAGE_EXTS:
+        kind = "image"
+        mime = IMAGE_EXT_MIME[ext]
+    elif ext in VIDEO_EXTS:
+        kind = "video"
+        mime = VIDEO_EXT_MIME[ext]
+    else:
+        return None
+
+    if require_media_hint and not upload_match and ext not in SUPPORTED_EXTS:
+        return None
+
+    # Resolve canonical source_url
+    source_url: str | None = None
+    if parsed.scheme in ("http", "https"):
+        source_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
+    elif web_origin:
+        if upload_match and not upload_match.group("project_id") and not upload_match.group("proj_prefix") and extracted_proj:
+            encoded_name = quote(filename, safe="")
+            source_url = f"{web_origin}/{extracted_proj}/uploads/{secret}/{encoded_name}"
+        else:
+            norm_path = path if path.startswith("/") else f"/{path}"
+            source_url = f"{web_origin}{norm_path}"
+
+    rec: dict[str, Any] = {
+        "name": filename,
+        "kind": kind,
+        "mime": mime,
+        "source_url": source_url,
+        "project_path": extracted_proj,
+        "secret": secret,
+        "origin": origin or "markdown",
+    }
+    return {k: v for k, v in rec.items() if v is not None}
+
+
+def extract_markdown_media(
+    text: str | None,
+    *,
+    web_url: str | None = None,
+    project_path: str | None = None,
+    origin: str = "",
+) -> list[dict[str, Any]]:
+    """Extract all image and video references from Markdown and HTML fragments."""
+    if not isinstance(text, str) or not text.strip():
+        return []
+    web_origin, inferred_proj = _infer_project_from_web_url(web_url)
+    eff_proj = (project_path.strip("/") if isinstance(project_path, str) and project_path.strip() else None) or inferred_proj
+
+    found: list[dict[str, Any]] = []
+    for m in _MD_LINK_RE.finditer(text):
+        is_image_syntax = bool(m.group(1))
+        url = (m.group(3) or m.group(4) or "").strip()
+        entry = _classify_url_media(
+            url,
+            web_origin=web_origin,
+            project_path=eff_proj,
+            origin=origin,
+            require_media_hint=not is_image_syntax,
+        )
+        if entry is not None:
+            found.append(entry)
+
+    for m in _HTML_MEDIA_TAG_RE.finditer(text):
+        url = (m.group(1) or m.group(2) or m.group(3) or "").strip()
+        entry = _classify_url_media(
+            url,
+            web_origin=web_origin,
+            project_path=eff_proj,
+            origin=origin,
+            require_media_hint=False,
+        )
+        if entry is not None:
+            found.append(entry)
+
+    return merge_attachments([], found)
+
+
+def _load_adapter_media_module(adapter: str, loome_root: Path | None = None):
+    if not isinstance(adapter, str) or not _SAFE_ADAPTER_RE.fullmatch(adapter.strip()):
+        return None
+    base = Path(loome_root or LOOME_ROOT)
+    adapters_dir = base / "adapters"
+    adapter_dir = adapters_dir / adapter.strip()
+    intake_dir = adapter_dir / "intake"
+    media_file = intake_dir / "media.py"
+    for p in (adapters_dir, adapter_dir, intake_dir, media_file):
+        if p.is_symlink():
+            return None
+    if not media_file.is_file():
+        return None
+    try:
+        if not media_file.resolve(strict=True).is_relative_to(intake_dir.resolve(strict=True)):
+            return None
+    except OSError:
+        return None
+    spec = importlib.util.spec_from_file_location(f"loome_adapter_media_{adapter.strip()}", media_file)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def discover_media_fetchers(loome_root: Path | None = None) -> list[Any]:
+    """Discover adapter media fetcher modules under `adapters/*/intake/media.py`."""
+    base = Path(loome_root or LOOME_ROOT)
+    adapters_dir = base / "adapters"
+    if adapters_dir.is_symlink() or not adapters_dir.is_dir():
+        return []
+    modules: list[Any] = []
+    for path in sorted(adapters_dir.glob("*/intake/media.py")):
+        adapter = path.parents[1].name
+        mod = _load_adapter_media_module(adapter, loome_root=base)
+        if mod is not None and callable(getattr(mod, "fetch_item_media", None)):
+            modules.append(mod)
+    return modules
+
+
+def fetch_gitlab_issue_media(
+    state_root: str | Path,
+    item_ref: str,
+    issue_urls_or_refs: Any,
+    *,
+    existing: Iterable[dict[str, Any]] = (),
+    timeout: int = 30,
+    api_runner: Callable[..., Any] | None = None,
+    http_opener: Any = None,
+    loome_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Fetch issue & note media from the GitLab adapter (delegating tool specifics to `adapters/gitlab/`)."""
+    mod = _load_adapter_media_module("gitlab", loome_root=loome_root)
+    if mod is None or not callable(getattr(mod, "fetch_issue_media", None)):
+        return merge_attachments(existing, []), ["gitlab media fetcher adapter is not available"]
+    return mod.fetch_issue_media(
+        state_root,
+        item_ref,
+        issue_urls_or_refs,
+        existing=existing,
+        timeout=timeout,
+        api_runner=api_runner,
+        http_opener=http_opener,
+    )
+
+
+def materialize_for_item(
+    state_root: str | Path,
+    item_ref: str,
+    item: dict[str, Any],
+    *,
+    timeout: int = 30,
+    loome_root: Path | None = None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Materialize local, summary-referenced, and adapter-fetched media for `item` into `<state-root>/attachments/`."""
+    existing = list(item.get("attachments") or [])
+    summary_refs = extract_markdown_media(
+        item.get("summary") or "",
+        web_url=next((u for u in (item.get("links") or ()) if isinstance(u, str) and u.strip()), None),
+        origin="summary",
+    )
+    merged = merge_attachments(existing, summary_refs)
+    warnings: list[str] = []
+
+    # Refresh preview_path on existing local video files if ffmpeg is available.
+    refreshed: list[dict[str, Any]] = []
+    for entry in merged:
+        cur = dict(entry)
+        lp = cur.get("local_path")
+        if lp:
+            p = Path(lp)
+            if p.is_symlink() or not p.is_file():
+                cur.pop("local_path", None)
+                cur.pop("preview_path", None)
+            elif cur.get("kind") == "video" and not cur.get("preview_path"):
+                prev = generate_video_preview(p)
+                if prev is not None:
+                    cur["preview_path"] = str(prev)
+        refreshed.append(cur)
+    merged = refreshed
+
+    for mod in discover_media_fetchers(loome_root=loome_root):
+        can_handle = getattr(mod, "can_handle", None)
+        if callable(can_handle):
+            try:
+                if not can_handle(item, merged):
+                    continue
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"media adapter check failed ({type(exc).__name__}: {exc})")
+                continue
+        try:
+            fetched, adapter_warnings = mod.fetch_item_media(
+                state_root,
+                item_ref,
+                item,
+                existing=merged,
+                timeout=timeout,
+            )
+            merged = merge_attachments(merged, fetched)
+            warnings.extend(adapter_warnings or ())
+        except Exception as exc:  # noqa: BLE001 - best-effort materialization never blocks runs
+            warnings.append(f"media fetch failed ({type(exc).__name__}: {exc})")
+
+    return merged, warnings
+
+
+def format_media_prompt(
+    attachments: Iterable[dict[str, Any]],
+    warnings: Iterable[str] = (),
+    *,
+    max_items: int = 30,
+) -> str:
+    """Format a bounded Markdown block listing materialized attachments and fetch warnings."""
+    items = [a for a in (attachments or ()) if isinstance(a, dict)]
+    warn_list = [str(w).strip() for w in (warnings or ()) if isinstance(w, str) and str(w).strip()]
+    if not items and not warn_list:
+        return ""
+    lines: list[str] = []
+    if items:
+        lines.append(
+            "Attached media (inspect EVERY image and video/storyboard below using `read_file` / `Read` "
+            "before deciding, reproducing, or coding):"
+        )
+        for entry in items[:max_items]:
+            kind = entry.get("kind") or "media"
+            name = entry.get("name") or "attachment"
+            origin = entry.get("origin") or "unknown"
+            lines.append(f"- [{kind}] {name} (origin: {origin})")
+            if entry.get("local_path"):
+                lines.append(f"  local_path: {entry['local_path']}")
+            else:
+                lines.append("  local_path: (not downloaded locally)")
+            if entry.get("preview_path"):
+                lines.append(f"  preview_path: {entry['preview_path']}")
+            if entry.get("source_url"):
+                lines.append(f"  source_url: {entry['source_url']}")
+        if len(items) > max_items:
+            lines.append(f"- ... ({len(items) - max_items} more attachment(s) omitted)")
+    if warn_list:
+        lines.append("Media fetch warnings:")
+        for w in warn_list[:5]:
+            lines.append(f"- {w[:300]}")
+        if len(warn_list) > 5:
+            lines.append(f"- ... ({len(warn_list) - 5} more warning(s))")
+    return "\n".join(lines) + "\n"

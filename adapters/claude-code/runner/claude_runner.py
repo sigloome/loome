@@ -111,8 +111,12 @@ class ClaudeRunner:
             argv.extend(["--plugin-dir", str(plugin)])
         if request.disable_slash_commands and not request.plugin_dirs and not request.slash_command:
             argv.append("--disable-slash-commands")
-        for directory in request.add_dirs:
-            argv.extend(["--add-dir", str(directory)])
+        seen_dirs: set[str] = set()
+        for directory in (*request.add_dirs, *request.read_only_dirs):
+            d_str = str(directory)
+            if d_str not in seen_dirs:
+                seen_dirs.add(d_str)
+                argv.extend(["--add-dir", d_str])
         if request.mcp_config:
             argv.extend(["--mcp-config", json.dumps(request.mcp_config)])
         settings = dict(request.settings or {})

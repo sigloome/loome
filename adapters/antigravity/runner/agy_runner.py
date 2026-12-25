@@ -263,8 +263,12 @@ class AgyRunner:
             argv.extend(["--model", model])
         if request.resume_session_id:
             argv.extend(["--conversation", request.resume_session_id])
-        for directory in request.add_dirs:
-            argv.extend(["--add-dir", str(directory)])
+        seen_dirs: set[str] = set()
+        for directory in (*request.add_dirs, *request.read_only_dirs):
+            d_str = str(directory)
+            if d_str not in seen_dirs:
+                seen_dirs.add(d_str)
+                argv.extend(["--add-dir", d_str])
         settings = dict(request.settings or {})
         explicit_sandbox = settings.get("enableTerminalSandbox") is True
         if read_only:
@@ -298,16 +302,20 @@ class AgyRunner:
                     deny.append(rule)
             perms["deny"] = deny
             if request.restricted:
-                perms["allow"] = []
+                allow: list[str] = []
             else:
                 raw_allow = perms.get("allow")
                 req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
-                allow: list[str] = []
+                allow = []
                 for rule in (*req_allow, *user_perms["allow"]):
                     safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home, denied_targets)
                     if safe and safe not in allow:
                         allow.append(safe)
-                perms["allow"] = allow
+            for ro_dir in request.read_only_dirs:
+                safe = _safe_read_only_allow_rule(f"read_file({ro_dir})", raw_home, resolved_home, denied_targets)
+                if safe and safe not in allow:
+                    allow.append(safe)
+            perms["allow"] = allow
             settings["permissions"] = perms
         else:
             if request.disable_slash_commands and not request.slash_command:

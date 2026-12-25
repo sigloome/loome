@@ -24,6 +24,7 @@ class RunnerRequest:
     allowed_tools: tuple[str, ...] = ()
     plugin_dirs: tuple[Path, ...] = ()
     add_dirs: tuple[Path, ...] = ()
+    read_only_dirs: tuple[Path, ...] = ()
     mcp_config: dict[str, Any] | None = None
     settings: dict[str, Any] | None = None
     setting_sources: tuple[str, ...] = ()

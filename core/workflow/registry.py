@@ -51,7 +51,7 @@ COLLECT_PORTS = ("intake_source", "transcripts", "quota_reader")
 PORTS = EXCLUSIVE_PORTS + COLLECT_PORTS
 
 # What `runner_request` may extend. Every other field of the request must come back unchanged.
-_ADD_SEQUENCES = ("tools", "allowed_tools", "plugin_dirs", "add_dirs", "setting_sources")
+_ADD_SEQUENCES = ("tools", "allowed_tools", "plugin_dirs", "add_dirs", "read_only_dirs", "setting_sources")
 _ADD_MAPPINGS = ("settings", "mcp_config", "extra_env")
 
 

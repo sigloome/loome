@@ -73,6 +73,12 @@ class CallbacksArchiveRelayTestBase(unittest.TestCase):
         self.addCleanup(home_patch.stop)
         self.state_root = self.root / "state"
         self.state_root.mkdir()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "LOOME_HOME": str(self.home / ".loome")},
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
         self.db_path = self.root / "loome.db"
         self.cfg_path = self.root / "project.json"
         self.workdir = self.root / "requirements"
