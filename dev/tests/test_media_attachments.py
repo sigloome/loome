@@ -62,6 +62,7 @@ def _load(rel: str, name: str):
 agy_runner = _load("adapters/antigravity/runner/agy_runner.py", "loome_test_media_agy_runner")
 claude_runner = _load("adapters/claude-code/runner/claude_runner.py", "loome_test_media_claude_runner")
 codex_runner = _load("adapters/codex/runner/codex_runner.py", "loome_test_media_codex_runner")
+gitlab_media = _load("adapters/gitlab/intake/media.py", "loome_test_media_gitlab_media")
 
 
 class FakeAdmissionReader:
@@ -71,7 +72,7 @@ class FakeAdmissionReader:
             "disk_free": 500 * gib,
             "disk_total": 1000 * gib,
             "compressed": 0,
-            "ram": 32 * GIB if hasattr(self, "x") else 32 * gib,
+            "ram": 32 * gib,
             "swap_used": 0,
             "pressure": "normal",
         }
@@ -100,6 +101,12 @@ class MediaModuleTests(unittest.TestCase):
         self.assertEqual(media_mod.sniff_video_bytes(WEBM_BYTES), "video/webm")
         self.assertEqual(media_mod.sniff_video_bytes(AVI_BYTES), "video/x-msvideo")
         self.assertIsNone(media_mod.sniff_video_bytes(b"plain text"))
+
+        # Regression MF-5: non-video ftyp brands & bogus moov/box sizes must be rejected.
+        for bad_brand in (b"M4A ", b"heic", b"avif", b"mif1"):
+            self.assertIsNone(media_mod.sniff_video_bytes(b"\x00\x00\x00\x14ftyp" + bad_brand + b"\x00" * 8))
+        self.assertIsNone(media_mod.sniff_video_bytes(b"textmoov12345678"))
+        self.assertIsNone(media_mod.sniff_video_bytes(b"\x00\x00\x00\x04moov1234"))
 
         with self.assertRaises(media_mod.MediaError):
             media_mod.validate_media_bytes(b"not an image", ".png")
@@ -152,8 +159,11 @@ class MediaModuleTests(unittest.TestCase):
             self.assertTrue(lp.is_file())
             self.assertEqual(stat.S_IMODE(lp.stat().st_mode), 0o600)
 
-        # With mocked ffmpeg: storyboard preview <stem>.frames.jpg is generated.
+        # With mocked ffmpeg: storyboard preview <filename>.frames.jpg + hardening flags verified.
+        seen_cmds: list[tuple[list[str], Any]] = []
+
         def fake_run(cmd, **kwargs):
+            seen_cmds.append((list(cmd), kwargs.get("stdin")))
             if os.path.basename(cmd[0]) == "ffmpeg":
                 Path(cmd[-1]).write_bytes(JPG_BYTES)
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -164,8 +174,19 @@ class MediaModuleTests(unittest.TestCase):
             vid_atts = media_mod.ingest_local_attachments(self.sr, "WI-vid", [vid], origin="bot:run:1")
         self.assertEqual(len(vid_atts), 1)
         prev = Path(vid_atts[0]["preview_path"])
-        self.assertTrue(prev.name.endswith(".frames.jpg"))
+        self.assertEqual(prev.name, "clip.mp4.frames.jpg")
         self.assertTrue(prev.is_file())
+        # Regression MF-4: ffprobe and ffmpeg harden protocol whitelist & stdin.
+        ffprobe_cmd, ffprobe_stdin = seen_cmds[0]
+        ffmpeg_cmd, ffmpeg_stdin = seen_cmds[1]
+        self.assertEqual(ffprobe_stdin, subprocess.DEVNULL)
+        self.assertEqual(ffmpeg_stdin, subprocess.DEVNULL)
+        self.assertIn("-protocol_whitelist", ffprobe_cmd)
+        self.assertEqual(ffprobe_cmd[ffprobe_cmd.index("-protocol_whitelist") + 1], "file")
+        self.assertIn("-nostdin", ffmpeg_cmd)
+        self.assertIn("-protocol_whitelist", ffmpeg_cmd)
+        self.assertEqual(ffmpeg_cmd[ffmpeg_cmd.index("-protocol_whitelist") + 1], "file")
+        self.assertLess(ffmpeg_cmd.index("-protocol_whitelist"), ffmpeg_cmd.index("-i"))
 
     def test_extract_markdown_and_html_media(self) -> None:
         text = """
@@ -182,7 +203,7 @@ class MediaModuleTests(unittest.TestCase):
         [spec](https://gitlab.example.com/group/proj/-/issues/99)
         [archive](/uploads/sec666/logs.zip)
         """
-        found = media_mod.extract_markdown_media(
+        found = gitlab_media.extract_gitlab_media(
             text,
             web_url="https://gitlab.example.com/group/proj/-/issues/12",
             project_path="group/proj",
@@ -250,7 +271,7 @@ class MediaModuleTests(unittest.TestCase):
             "GITLAB_URL": "https://gitlab.example.com",
             "GITLAB_TOKEN": "super-secret-tok",
         }, clear=True):
-            atts, warnings = media_mod.fetch_gitlab_issue_media(
+            atts, warnings = gitlab_media.fetch_issue_media(
                 self.sr,
                 "WI-55",
                 ["https://gitlab.example.com/group/proj/-/issues/55"],
@@ -274,7 +295,7 @@ class MediaModuleTests(unittest.TestCase):
             "GITLAB_URL": "https://gitlab.example.com",
             "GITLAB_TOKEN": "super-secret-tok",
         }, clear=True):
-            atts2, warnings2 = media_mod.fetch_gitlab_issue_media(
+            atts2, warnings2 = gitlab_media.fetch_issue_media(
                 self.sr,
                 "WI-56",
                 ["https://gitlab.example.com/group/proj/-/issues/55"],
@@ -284,6 +305,70 @@ class MediaModuleTests(unittest.TestCase):
         self.assertTrue(warnings2)
         self.assertFalse(any("super-secret-tok" in w for w in warnings2))
         self.assertFalse(any("local_path" in a for a in atts2))
+
+        # Regression MF-1: cfg_origin is None + env token set must NEVER leak PRIVATE-TOKEN
+        # or download third-party / unconfigured loopback URLs.
+        leaked_calls: list[tuple[str, str | None]] = []
+
+        def spy_opener(req, timeout=30):
+            leaked_calls.append((req.full_url, req.get_header("Private-token")))
+            return FakeResp(PNG_BYTES, req.full_url)
+
+        with mock.patch.dict(os.environ, {
+            "GITLAB_PERSONAL_ACCESS_TOKEN": "never-leak-tok",
+        }, clear=True), mock.patch.object(gitlab_media, "_glab_host_token", return_value=None):
+            atts3, warnings3 = gitlab_media.fetch_issue_media(
+                self.sr,
+                "WI-57",
+                ["https://thirdparty.example.com/group/proj/-/issues/1"],
+                existing=[
+                    {"name": "ext.png", "kind": "image", "source_url": "https://evil.example.net/uploads/s/ext.png"},
+                    {"name": "loop.png", "kind": "image", "source_url": "http://127.0.0.1:9999/uploads/s/loop.png"},
+                ],
+                api_runner=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "{}", ""),
+                http_opener=spy_opener,
+            )
+        self.assertEqual(leaked_calls, [])
+        self.assertTrue(any("untrusted" in w or "unconfigured" in w for w in warnings3), warnings3)
+        self.assertFalse(any("local_path" in a for a in atts3))
+
+        # can_handle must NOT claim generic external /uploads/ URLs.
+        with mock.patch.dict(os.environ, {"GITLAB_URL": "https://gitlab.example.com"}, clear=True):
+            self.assertFalse(gitlab_media.can_handle({
+                "source": "bot",
+                "links": ["https://cdn.example.com/uploads/abc/shot.png"],
+            }))
+            self.assertFalse(gitlab_media.can_handle({
+                "source": "bot",
+                "links": ["https://github.com/org/repo/issues/1"],
+            }))
+            self.assertTrue(gitlab_media.can_handle({
+                "source": "bot",
+                "links": ["https://gitlab.example.com/group/proj/-/issues/1"],
+            }))
+
+        # Regression MF-2: uncontained local_path/preview_path is stripped by materialize_for_item & fetch_issue_media.
+        etc_passwd = "/etc/passwd"
+        outside_file = self.tmp / "outside.png"
+        outside_file.write_bytes(PNG_BYTES)
+        stripped_mat, _ = media_mod.materialize_for_item(
+            self.sr,
+            "WI-58",
+            {"source": "bot", "attachments": [
+                {"name": "bad.png", "kind": "image", "local_path": etc_passwd, "preview_path": str(outside_file)},
+            ]},
+        )
+        self.assertEqual(len(stripped_mat), 1)
+        self.assertNotIn("local_path", stripped_mat[0])
+        self.assertNotIn("preview_path", stripped_mat[0])
+        stripped_gl, _ = gitlab_media.fetch_issue_media(
+            self.sr,
+            "WI-59",
+            [],
+            existing=[{"name": "bad.png", "kind": "image", "local_path": str(outside_file)}],
+        )
+        self.assertEqual(len(stripped_gl), 1)
+        self.assertNotIn("local_path", stripped_gl[0])
 
         prompt_block = media_mod.format_media_prompt(atts, warnings=["test warn"])
         self.assertIn("a.png", prompt_block)
@@ -642,17 +727,50 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         self.assertIn("https://example.com/issue/1", impl_prompt)
         self.assertIn("shot.png", impl_prompt)
 
-        # AgyRunner must still refuse sensitive paths even if passed in read_only_dirs.
+        # Regression MF-2: WorkItems._validate_attachments_input strips caller local_path/preview_path,
+        # and media_list strips uncontained paths.
+        _, cleaned_dicts = q._validate_attachments_input([{
+            "name": "x.png", "kind": "image", "local_path": "/etc/passwd", "preview_path": "/etc/hosts",
+        }])
+        self.assertNotIn("local_path", cleaned_dicts[0])
+        self.assertNotIn("preview_path", cleaned_dicts[0])
+
+        spoof = q.add(SimpleNamespace(
+            source="bot", ref="m-spoof", title="Spoofed local_path", summary="",
+            requester="alice", assignee="alice", type="bug", kind=None, repo=[],
+            priority="P2", link=[], attachments=[{
+                "name": "spoof.png", "kind": "image", "local_path": "/etc/passwd",
+            }],
+            received_at=None, due=None, trigger=None, derived_from=[], depends_on=[],
+            subject_version=None, bucket=None, channel_origin=None, callback=[], input_id=None, by="alice",
+        ))
+        ml = q.media_list(spoof["id"])
+        self.assertFalse(ml["attachments"][0]["exists_locally"])
+        self.assertNotIn("local_path", ml["attachments"][0])
+
+        # Regression MF-3: AgyRunner and ClaudeRunner must omit rejected/sensitive/ancestor/symlink/non-dir
+        # read_only_dirs from BOTH permissions.allow AND --add-dir.
         secrets_file = self.home / ".loome" / "secrets.env"
         secrets_file.parent.mkdir(parents=True, exist_ok=True)
         secrets_file.write_text("SECRET=1\n", encoding="utf-8")
+        ssh_dir = self.home / ".ssh"
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        loome_dir = self.home / ".loome"
+        real_ok = self.tmp / "real-ok-dir"
+        real_ok.mkdir()
+        sym_dir = self.tmp / "sym-dir"
+        sym_dir.symlink_to(real_ok)
         bad_ro_req = RunnerRequest(
             prompt="p", cwd=self.repo, write_access=False, restricted=True,
-            read_only_dirs=(secrets_file,),
+            read_only_dirs=(secrets_file, ssh_dir, loome_dir, sym_dir, self.home, Path("/")),
         )
         bad_agy_argv = agy_runner.AgyRunner().build_argv(bad_ro_req, binary="/bin/agy")
+        self.assertNotIn("--add-dir", bad_agy_argv)
         bad_settings = json.loads(bad_agy_argv[bad_agy_argv.index("--settings") + 1])
         self.assertEqual(bad_settings["permissions"]["allow"], [])
+
+        bad_claude_argv = claude_runner.ClaudeRunner().build_argv(bad_ro_req, binary="/bin/claude")
+        self.assertNotIn("--add-dir", bad_claude_argv)
 
 
 if __name__ == "__main__":

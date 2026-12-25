@@ -4722,6 +4722,17 @@ def _multi_repo_prompt_block(entries: list[dict], result_file: str) -> str:
     )
 
 
+def _merge_read_only_dirs(sa: dict, extra_dirs: list[str]) -> None:
+    if not extra_dirs:
+        return
+    merged: list[str] = []
+    for d in (*(sa.get("read_only_dirs") or ()), *extra_dirs):
+        if isinstance(d, str) and d.strip() and d not in merged:
+            merged.append(d)
+    if merged:
+        sa["read_only_dirs"] = merged
+
+
 def _materialize_item_media(c: _Ctx, item: dict) -> tuple[str, list[str]]:
     """Materialize item attachments into `<state-root>/attachments/` and return `(prompt_block, read_only_dirs)`."""
     links = [str(u).strip() for u in (item.get("links") or ()) if isinstance(u, str) and str(u).strip()]
@@ -4731,23 +4742,24 @@ def _materialize_item_media(c: _Ctx, item: dict) -> tuple[str, list[str]]:
     try:
         attachments, media_warnings = media_mod.materialize_for_item(c.sr, item_ref, item)
     except Exception as exc:  # noqa: BLE001 - best-effort materialization never blocks a run
-        attachments = list(item.get("attachments") or [])
+        attachments = media_mod.strip_uncontained_paths(c.sr, item_ref, item.get("attachments") or [])
         media_warnings = [f"media materialization failed ({type(exc).__name__}: {exc})"]
+    attachments = media_mod.strip_uncontained_paths(c.sr, item_ref, attachments)
     for w in media_warnings:
         c.out["warnings"].append(f"{item_ref}: {w}")
     media_block = media_mod.format_media_prompt(attachments, media_warnings)
     extra_dirs: list[str] = []
     has_local = any(
         isinstance(a, dict) and (
-            (a.get("local_path") and Path(str(a["local_path"])).is_file())
-            or (a.get("preview_path") and Path(str(a["preview_path"])).is_file())
+            media_mod.is_contained_attachment_path(c.sr, item_ref, a.get("local_path"))
+            or media_mod.is_contained_attachment_path(c.sr, item_ref, a.get("preview_path"))
         )
         for a in attachments
     )
     if has_local:
         try:
             att_dir = media_mod.attachments_dir_for(c.sr, item_ref).resolve()
-            if att_dir.is_dir():
+            if not media_mod.attachments_dir_for(c.sr, item_ref).is_symlink() and att_dir.is_dir():
                 extra_dirs.append(str(att_dir))
         except Exception:  # noqa: BLE001
             pass
@@ -4804,8 +4816,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    if extra_dirs:
-        sa["read_only_dirs"] = extra_dirs
+    _merge_read_only_dirs(sa, extra_dirs)
     if prep["plain"]:
         summary += (f"Workspace note: this directory is not a git repository; "
                     f"write {run_outcome.RESULT_FILE} in this directory.\n")
@@ -5052,8 +5063,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    if extra_dirs:
-        sa["read_only_dirs"] = extra_dirs
+    _merge_read_only_dirs(sa, extra_dirs)
     guidance = _pop_repro_guidance(c.sr, item["id"])
     if guidance:
         summary += f"Replan guidance: {guidance}\n"
@@ -5150,8 +5160,7 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    if extra_dirs:
-        sa["read_only_dirs"] = extra_dirs
+    _merge_read_only_dirs(sa, extra_dirs)
     if unresolvable:
         summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
     if _is_multi_container(prep):

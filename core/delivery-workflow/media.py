@@ -16,11 +16,10 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Iterable
-from urllib.parse import quote, unquote, urlparse, urlunparse
+from typing import Any, Iterable
+from urllib.parse import unquote, urljoin, urlparse, urlunparse
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
@@ -49,6 +48,32 @@ IMAGE_EXTS = frozenset(IMAGE_EXT_MIME)
 VIDEO_EXTS = frozenset(VIDEO_EXT_MIME)
 SUPPORTED_EXTS = IMAGE_EXTS | VIDEO_EXTS
 
+_VIDEO_FTYP_BRANDS: dict[bytes, str] = {
+    b"isom": "video/mp4",
+    b"iso2": "video/mp4",
+    b"iso3": "video/mp4",
+    b"iso4": "video/mp4",
+    b"iso5": "video/mp4",
+    b"iso6": "video/mp4",
+    b"mp41": "video/mp4",
+    b"mp42": "video/mp4",
+    b"avc1": "video/mp4",
+    b"qt  ": "video/quicktime",
+    b"m4v ": "video/x-m4v",
+    b"m4vh": "video/x-m4v",
+    b"m4vp": "video/x-m4v",
+    b"3gp4": "video/mp4",
+    b"3gp5": "video/mp4",
+    b"3gp6": "video/mp4",
+    b"3g2a": "video/mp4",
+    b"dash": "video/mp4",
+    b"f4v ": "video/mp4",
+}
+_REJECTED_FTYP_BRANDS = frozenset({
+    b"m4a ", b"m4b ", b"m4p ", b"heic", b"heix", b"hevc", b"hevx",
+    b"mif1", b"msf1", b"avif", b"avis", b"jp2 ",
+})
+
 _SAFE_ADAPTER_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 _SAFE_REF_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -60,11 +85,6 @@ _HTML_MEDIA_TAG_RE = re.compile(
     r"<(?:img|video|source)\b[^>]*?\bsrc\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s\"'<>`]+))",
     re.IGNORECASE,
 )
-_UPLOAD_PATH_RE = re.compile(
-    r"^(?:/(?P<project>.+?))?/-/project/(?P<project_id>\d+)/uploads/(?P<secret>[A-Za-z0-9_-]+)/(?P<name>[^/?#]+)$"
-    r"|^(?:(?P<proj_prefix>/.+?))?/uploads/(?P<secret2>[A-Za-z0-9_-]+)/(?P<name2>[^/?#]+)$"
-)
-_ISSUE_PROJECT_RE = re.compile(r"^/(.+?)(?:/-)?/issues/\d+(?:/|$)")
 
 
 class MediaError(ValueError):
@@ -96,12 +116,18 @@ def sniff_video_bytes(data: bytes) -> str | None:
     if not isinstance(data, (bytes, bytearray)) or len(data) < 8:
         return None
     head = bytes(data[:64])
-    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free"):
-        brand = head[8:12] if len(head) >= 12 else b""
-        if brand == b"qt  ":
-            return "video/quicktime"
-        if brand in (b"M4V ", b"M4VH", b"M4VP"):
-            return "video/x-m4v"
+    box_size = int.from_bytes(head[:4], "big")
+    box_type = head[4:8]
+    if box_type == b"ftyp":
+        if len(head) < 12 or not (12 <= box_size <= 4096):
+            return None
+        brand = head[8:12].lower()
+        if brand in _REJECTED_FTYP_BRANDS:
+            return None
+        return _VIDEO_FTYP_BRANDS.get(brand)
+    if box_type in (b"moov", b"mdat", b"wide", b"free"):
+        if box_size not in (0, 1) and not (8 <= box_size <= MAX_VIDEO_BYTES):
+            return None
         return "video/mp4"
     if head[:4] == b"\x1a\x45\xdf\xa3":
         if b"webm" in head.lower():
@@ -170,8 +196,69 @@ def attachments_dir_for(state_root: str | Path, item_ref: str) -> Path:
         raise MediaError(f"{sr}: refusing symlinked state_root", "security")
     base = sr.resolve() / "attachments"
     safe_ref = safe_item_ref(item_ref)
-    target = base / safe_ref
-    return target
+    return base / safe_ref
+
+
+def is_contained_attachment_path(
+    state_root: str | Path | None,
+    item_ref: str,
+    path: str | Path | None,
+) -> bool:
+    """True when `path` is a non-symlink regular file strictly inside `<state-root>/attachments/<safe-ref>/`."""
+    if state_root is None or not path or not isinstance(path, (str, Path)) or not str(path).strip():
+        return False
+    try:
+        item_dir = attachments_dir_for(state_root, item_ref)
+    except MediaError:
+        return False
+    att_root = item_dir.parent
+    if att_root.is_symlink() or item_dir.is_symlink() or not item_dir.is_dir():
+        return False
+    cand = Path(str(path))
+    if not cand.is_absolute():
+        return False
+    # Reject symlinked file or symlinked intermediate segments inside item_dir.
+    try:
+        resolved_dir = item_dir.resolve(strict=True)
+        resolved_cand = cand.resolve(strict=True)
+    except OSError:
+        return False
+    if resolved_cand == resolved_dir or not resolved_cand.is_relative_to(resolved_dir):
+        return False
+    rel_parts = resolved_cand.relative_to(resolved_dir).parts
+    cur = item_dir
+    for part in rel_parts:
+        cur = cur / part
+        if cur.is_symlink():
+            return False
+    try:
+        st = os.lstat(cand)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    return True
+
+
+def strip_uncontained_paths(
+    state_root: str | Path | None,
+    item_ref: str,
+    entries: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Strip any missing, symlinked, or out-of-containment `local_path`/`preview_path` from attachment dicts."""
+    out: list[dict[str, Any]] = []
+    for raw in entries or ():
+        if not isinstance(raw, dict):
+            continue
+        cur = dict(raw)
+        lp = cur.get("local_path")
+        if lp is not None and not is_contained_attachment_path(state_root, item_ref, lp):
+            cur.pop("local_path", None)
+        pp = cur.get("preview_path")
+        if pp is not None and not is_contained_attachment_path(state_root, item_ref, pp):
+            cur.pop("preview_path", None)
+        out.append(cur)
+    return out
 
 
 def ensure_attachments_dir(state_root: str | Path, item_ref: str) -> Path:
@@ -225,13 +312,13 @@ def _write_atomic_bytes(dest: Path, data: bytes) -> Path:
 
 
 def generate_video_preview(video_path: Path, *, timeout: int = FFMPEG_TIMEOUT_S) -> Path | None:
-    """Best-effort contact-sheet storyboard `<stem>.frames.jpg` using `ffmpeg`; never raises."""
+    """Best-effort contact-sheet storyboard `<filename>.frames.jpg` using `ffmpeg`; never raises."""
     if not isinstance(video_path, Path) or video_path.is_symlink() or not video_path.is_file():
         return None
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
         return None
-    preview = video_path.with_name(f"{video_path.stem}.frames.jpg")
+    preview = video_path.with_name(f"{video_path.name}.frames.jpg")
     if preview.is_symlink():
         return None
     if preview.is_file() and preview.stat().st_size > 0:
@@ -242,9 +329,10 @@ def generate_video_preview(video_path: Path, *, timeout: int = FFMPEG_TIMEOUT_S)
     if ffprobe_bin:
         try:
             probe = subprocess.run(
-                [ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+                [ffprobe_bin, "-v", "error", "-protocol_whitelist", "file",
+                 "-show_entries", "format=duration",
                  "-of", "default=noprint_wrappers=1:nokey=1", str(video_path)],
-                capture_output=True, text=True, check=False, timeout=min(5, timeout),
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=min(5, timeout),
             )
             if probe.returncode == 0 and probe.stdout.strip():
                 val = float(probe.stdout.strip())
@@ -260,14 +348,18 @@ def generate_video_preview(video_path: Path, *, timeout: int = FFMPEG_TIMEOUT_S)
     try:
         os.chmod(tmp_path, 0o600)
         attempts = (
-            [ffmpeg_bin, "-y", "-v", "error", "-i", str(video_path),
-             "-vf", f"fps={fps:.4f},scale=320:-1,tile=3x3", "-frames:v", "1", "-q:v", "3", str(tmp_path)],
-            [ffmpeg_bin, "-y", "-v", "error", "-i", str(video_path),
-             "-frames:v", "1", "-vf", "scale=480:-1", "-q:v", "3", str(tmp_path)],
+            [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+             "-i", str(video_path), "-vf", f"fps={fps:.4f},scale=320:-1,tile=3x3",
+             "-frames:v", "1", "-q:v", "3", str(tmp_path)],
+            [ffmpeg_bin, "-nostdin", "-y", "-v", "error", "-protocol_whitelist", "file",
+             "-i", str(video_path), "-frames:v", "1", "-vf", "scale=480:-1",
+             "-q:v", "3", str(tmp_path)],
         )
         for cmd in attempts:
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+                proc = subprocess.run(
+                    cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, timeout=timeout,
+                )
             except (OSError, subprocess.SubprocessError):
                 continue
             if proc.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
@@ -460,7 +552,6 @@ def _attachment_keys(entry: dict[str, Any]) -> list[tuple[Any, ...]]:
 
 def _merge_two_records(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, Any]:
     merged = dict(cur)
-    # Prefer materialized file attributes and richer remote metadata.
     for k in ("mime", "sha256", "bytes", "local_path", "preview_path",
               "source_url", "project_path", "secret", "origin", "name", "kind"):
         inc_val = inc.get(k)
@@ -468,8 +559,7 @@ def _merge_two_records(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, An
         if inc_val in (None, ""):
             continue
         if k in ("local_path", "preview_path", "sha256", "bytes", "mime"):
-            # Newer materialized values overwrite empty or stale local paths.
-            if cur_val in (None, "") or (k == "local_path" and not Path(str(cur_val)).is_file()):
+            if cur_val in (None, "") or (k in ("local_path", "preview_path") and not Path(str(cur_val)).is_file()):
                 merged[k] = inc_val
         elif cur_val in (None, ""):
             merged[k] = inc_val
@@ -509,137 +599,66 @@ def merge_attachments(existing: Iterable[dict[str, Any]], incoming: Iterable[dic
     return result
 
 
-def _infer_project_from_web_url(web_url: str | None) -> tuple[str | None, str | None]:
-    """Return `(origin, project_path)` from an issue web URL when available."""
-    if not isinstance(web_url, str) or not web_url.strip():
-        return None, None
-    parsed = urlparse(web_url.strip())
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-        return None, None
-    origin = f"{parsed.scheme}://{parsed.netloc}"
-    m = _ISSUE_PROJECT_RE.match(parsed.path)
-    proj = m.group(1).strip("/") if m else None
-    return origin, proj
-
-
-def _classify_url_media(
-    raw_url: str,
-    *,
-    web_origin: str | None,
-    project_path: str | None,
-    origin: str,
-    require_media_hint: bool,
-) -> dict[str, Any] | None:
-    if not isinstance(raw_url, str):
-        return None
-    cleaned = raw_url.strip()
-    if not cleaned or cleaned.startswith(("data:", "javascript:", "mailto:", "#")):
-        return None
-
-    parsed = urlparse(cleaned)
-    if parsed.scheme and parsed.scheme not in ("http", "https"):
-        return None
-    if parsed.scheme in ("http", "https") and not parsed.netloc:
-        return None
-
-    path = parsed.path or ""
-    upload_match = _UPLOAD_PATH_RE.match(path)
-    extracted_proj = project_path
-    secret: str | None = None
-    filename: str | None = None
-
-    if upload_match:
-        if upload_match.group("secret"):
-            secret = upload_match.group("secret")
-            filename = unquote(upload_match.group("name"))
-            if upload_match.group("project"):
-                extracted_proj = upload_match.group("project").strip("/")
-        else:
-            secret = upload_match.group("secret2")
-            filename = unquote(upload_match.group("name2"))
-            if upload_match.group("proj_prefix"):
-                extracted_proj = upload_match.group("proj_prefix").strip("/")
-    else:
-        filename = unquote(Path(path).name) if path else ""
-
-    if not filename:
-        return None
-    ext = os.path.splitext(filename)[1].lower()
-    if ext in IMAGE_EXTS:
-        kind = "image"
-        mime = IMAGE_EXT_MIME[ext]
-    elif ext in VIDEO_EXTS:
-        kind = "video"
-        mime = VIDEO_EXT_MIME[ext]
-    else:
-        return None
-
-    if require_media_hint and not upload_match and ext not in SUPPORTED_EXTS:
-        return None
-
-    # Resolve canonical source_url
-    source_url: str | None = None
-    if parsed.scheme in ("http", "https"):
-        source_url = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
-    elif web_origin:
-        if upload_match and not upload_match.group("project_id") and not upload_match.group("proj_prefix") and extracted_proj:
-            encoded_name = quote(filename, safe="")
-            source_url = f"{web_origin}/{extracted_proj}/uploads/{secret}/{encoded_name}"
-        else:
-            norm_path = path if path.startswith("/") else f"/{path}"
-            source_url = f"{web_origin}{norm_path}"
-
-    rec: dict[str, Any] = {
-        "name": filename,
-        "kind": kind,
-        "mime": mime,
-        "source_url": source_url,
-        "project_path": extracted_proj,
-        "secret": secret,
-        "origin": origin or "markdown",
-    }
-    return {k: v for k, v in rec.items() if v is not None}
-
-
 def extract_markdown_media(
     text: str | None,
     *,
-    web_url: str | None = None,
-    project_path: str | None = None,
+    base_url: str | None = None,
     origin: str = "",
 ) -> list[dict[str, Any]]:
-    """Extract all image and video references from Markdown and HTML fragments."""
+    """Extract generic image and video references from Markdown and HTML fragments."""
     if not isinstance(text, str) or not text.strip():
         return []
-    web_origin, inferred_proj = _infer_project_from_web_url(web_url)
-    eff_proj = (project_path.strip("/") if isinstance(project_path, str) and project_path.strip() else None) or inferred_proj
+
+    parsed_base = urlparse(base_url.strip()) if isinstance(base_url, str) and base_url.strip() else None
+    has_base = bool(parsed_base and parsed_base.scheme in ("http", "https") and parsed_base.netloc)
+
+    def _parse_ref(raw_url: str) -> dict[str, Any] | None:
+        cleaned = raw_url.strip() if isinstance(raw_url, str) else ""
+        if not cleaned or cleaned.startswith(("data:", "javascript:", "mailto:", "#")):
+            return None
+        parsed = urlparse(cleaned)
+        if parsed.scheme and parsed.scheme not in ("http", "https"):
+            return None
+        if parsed.scheme in ("http", "https") and not parsed.netloc:
+            return None
+        path = parsed.path or ""
+        filename = unquote(Path(path).name) if path else ""
+        if not filename:
+            return None
+        ext = os.path.splitext(filename)[1].lower()
+        if ext in IMAGE_EXTS:
+            kind, mime = "image", IMAGE_EXT_MIME[ext]
+        elif ext in VIDEO_EXTS:
+            kind, mime = "video", VIDEO_EXT_MIME[ext]
+        else:
+            return None
+        if parsed.scheme in ("http", "https"):
+            source_url: str | None = urlunparse((parsed.scheme, parsed.netloc, parsed.path, "", parsed.query, ""))
+        elif has_base and parsed_base is not None:
+            resolved = urlparse(urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}/", cleaned.lstrip("/") if not cleaned.startswith("/") else cleaned))
+            source_url = urlunparse((resolved.scheme, resolved.netloc, resolved.path, "", resolved.query, ""))
+        else:
+            source_url = None
+        rec: dict[str, Any] = {
+            "name": filename,
+            "kind": kind,
+            "mime": mime,
+            "source_url": source_url,
+            "origin": origin or "markdown",
+        }
+        return {k: v for k, v in rec.items() if v is not None}
 
     found: list[dict[str, Any]] = []
     for m in _MD_LINK_RE.finditer(text):
-        is_image_syntax = bool(m.group(1))
         url = (m.group(3) or m.group(4) or "").strip()
-        entry = _classify_url_media(
-            url,
-            web_origin=web_origin,
-            project_path=eff_proj,
-            origin=origin,
-            require_media_hint=not is_image_syntax,
-        )
+        entry = _parse_ref(url)
         if entry is not None:
             found.append(entry)
-
     for m in _HTML_MEDIA_TAG_RE.finditer(text):
         url = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-        entry = _classify_url_media(
-            url,
-            web_origin=web_origin,
-            project_path=eff_proj,
-            origin=origin,
-            require_media_hint=False,
-        )
+        entry = _parse_ref(url)
         if entry is not None:
             found.append(entry)
-
     return merge_attachments([], found)
 
 
@@ -684,32 +703,6 @@ def discover_media_fetchers(loome_root: Path | None = None) -> list[Any]:
     return modules
 
 
-def fetch_gitlab_issue_media(
-    state_root: str | Path,
-    item_ref: str,
-    issue_urls_or_refs: Any,
-    *,
-    existing: Iterable[dict[str, Any]] = (),
-    timeout: int = 30,
-    api_runner: Callable[..., Any] | None = None,
-    http_opener: Any = None,
-    loome_root: Path | None = None,
-) -> tuple[list[dict[str, Any]], list[str]]:
-    """Fetch issue & note media from the GitLab adapter (delegating tool specifics to `adapters/gitlab/`)."""
-    mod = _load_adapter_media_module("gitlab", loome_root=loome_root)
-    if mod is None or not callable(getattr(mod, "fetch_issue_media", None)):
-        return merge_attachments(existing, []), ["gitlab media fetcher adapter is not available"]
-    return mod.fetch_issue_media(
-        state_root,
-        item_ref,
-        issue_urls_or_refs,
-        existing=existing,
-        timeout=timeout,
-        api_runner=api_runner,
-        http_opener=http_opener,
-    )
-
-
 def materialize_for_item(
     state_root: str | Path,
     item_ref: str,
@@ -719,29 +712,24 @@ def materialize_for_item(
     loome_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Materialize local, summary-referenced, and adapter-fetched media for `item` into `<state-root>/attachments/`."""
-    existing = list(item.get("attachments") or [])
+    existing = strip_uncontained_paths(state_root, item_ref, item.get("attachments") or [])
     summary_refs = extract_markdown_media(
         item.get("summary") or "",
-        web_url=next((u for u in (item.get("links") or ()) if isinstance(u, str) and u.strip()), None),
+        base_url=next((u for u in (item.get("links") or ()) if isinstance(u, str) and u.strip()), None),
         origin="summary",
     )
     merged = merge_attachments(existing, summary_refs)
     warnings: list[str] = []
 
-    # Refresh preview_path on existing local video files if ffmpeg is available.
+    # Refresh preview_path on contained local video files if ffmpeg is available.
     refreshed: list[dict[str, Any]] = []
-    for entry in merged:
+    for entry in strip_uncontained_paths(state_root, item_ref, merged):
         cur = dict(entry)
         lp = cur.get("local_path")
-        if lp:
-            p = Path(lp)
-            if p.is_symlink() or not p.is_file():
-                cur.pop("local_path", None)
-                cur.pop("preview_path", None)
-            elif cur.get("kind") == "video" and not cur.get("preview_path"):
-                prev = generate_video_preview(p)
-                if prev is not None:
-                    cur["preview_path"] = str(prev)
+        if lp and cur.get("kind") == "video" and not cur.get("preview_path"):
+            prev = generate_video_preview(Path(lp))
+            if prev is not None and is_contained_attachment_path(state_root, item_ref, prev):
+                cur["preview_path"] = str(prev)
         refreshed.append(cur)
     merged = refreshed
 
@@ -762,12 +750,13 @@ def materialize_for_item(
                 existing=merged,
                 timeout=timeout,
             )
-            merged = merge_attachments(merged, fetched)
+            cleaned_fetched = strip_uncontained_paths(state_root, item_ref, fetched or ())
+            merged = merge_attachments(merged, cleaned_fetched)
             warnings.extend(adapter_warnings or ())
         except Exception as exc:  # noqa: BLE001 - best-effort materialization never blocks runs
             warnings.append(f"media fetch failed ({type(exc).__name__}: {exc})")
 
-    return merged, warnings
+    return strip_uncontained_paths(state_root, item_ref, merged), warnings
 
 
 def format_media_prompt(

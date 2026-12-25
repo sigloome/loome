@@ -23,6 +23,54 @@ _DEV_GUARD_SPECS = (
     ("rm-guard", "Bash", "rm_guard.py"),
     ("secret-guard", "Read|Edit|Write|MultiEdit|NotebookEdit|Grep|Glob|Bash", "secret_guard.py"),
 )
+_SENSITIVE_HOME_PATHS = (
+    ".loome/secrets.env",
+    ".ssh",
+    ".aws",
+    ".gnupg",
+    ".kube",
+    ".config/gcloud",
+    ".netrc",
+    ".npmrc",
+    ".pypirc",
+    ".git-credentials",
+)
+_FORBIDDEN_DIR_CHARS = frozenset("*?[]()")
+
+
+def _safe_read_only_dir(directory: Path) -> Path | None:
+    """Validate `read_only_dirs` entry: existing non-symlink dir not overlapping `$HOME`, `/`, or sensitive paths."""
+    if not isinstance(directory, Path):
+        directory = Path(directory)
+    raw_str = str(directory)
+    if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+        return None
+    if any(ch in _FORBIDDEN_DIR_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+        return None
+    try:
+        resolved = directory.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    if any(ch in _FORBIDDEN_DIR_CHARS or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in str(resolved)):
+        return None
+    raw_home = Path.home()
+    resolved_home = raw_home.resolve()
+    if resolved in (Path("/"), raw_home, resolved_home):
+        return None
+    if resolved in raw_home.parents or resolved in resolved_home.parents:
+        return None
+    for rel in _SENSITIVE_HOME_PATHS:
+        for base in (raw_home, resolved_home):
+            for cand in (base / rel,):
+                targets = [cand]
+                try:
+                    targets.append(cand.resolve())
+                except (OSError, RuntimeError):
+                    pass
+                for target in targets:
+                    if resolved == target or target in resolved.parents or resolved in target.parents:
+                        return None
+    return resolved
 
 
 def _dev_guard_hooks(loome_root: Path = LOOME_ROOT) -> list[dict[str, Any]]:
@@ -112,7 +160,8 @@ class ClaudeRunner:
         if request.disable_slash_commands and not request.plugin_dirs and not request.slash_command:
             argv.append("--disable-slash-commands")
         seen_dirs: set[str] = set()
-        for directory in (*request.add_dirs, *request.read_only_dirs):
+        validated_ro = [p for d in request.read_only_dirs if (p := _safe_read_only_dir(d)) is not None]
+        for directory in (*request.add_dirs, *validated_ro):
             d_str = str(directory)
             if d_str not in seen_dirs:
                 seen_dirs.add(d_str)

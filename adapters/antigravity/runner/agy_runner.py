@@ -183,6 +183,27 @@ def _safe_read_only_allow_rule(
     return f"read_file({resolved})"
 
 
+def _safe_read_only_dir(
+    directory: Path,
+    raw_home: Path,
+    resolved_home: Path,
+    denied_targets: tuple[Path, ...] | list[Path],
+) -> Path | None:
+    """Validate an extra read-only directory (must be an existing non-symlink dir not overlapping denied/sensitive targets)."""
+    if not isinstance(directory, Path):
+        directory = Path(directory)
+    if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+        return None
+    safe = _safe_read_only_allow_rule(f"read_file({directory})", raw_home, resolved_home, denied_targets)
+    if safe is None:
+        return None
+    resolved = Path(safe[len("read_file("):-1])
+    for target in denied_targets:
+        if resolved == target or target in resolved.parents or resolved in target.parents:
+            return None
+    return resolved
+
+
 def _read_only_sensitive_deny_rules(sensitive_targets: list[Path] | None = None) -> list[str]:
     """Absolute `read_file(...)` prefix deny rules for sensitive paths under `$HOME`.
 
@@ -263,13 +284,38 @@ class AgyRunner:
             argv.extend(["--model", model])
         if request.resume_session_id:
             argv.extend(["--conversation", request.resume_session_id])
+        settings = dict(request.settings or {})
+        raw_home = Path.home()
+        resolved_home = raw_home.resolve()
+        sensitive_targets = _sensitive_home_targets(raw_home, resolved_home)
+        user_perms = _user_permissions()
+        perms_in = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
+        raw_deny = perms_in.get("deny")
+        req_deny = [r for r in raw_deny if isinstance(r, str)] if isinstance(raw_deny, list) else []
+        deny: list[str] = []
+        denied_targets: list[Path] = list(sensitive_targets)
+        for rule in (*req_deny, *user_perms["deny"]):
+            if rule not in deny:
+                deny.append(rule)
+            resolved_deny = _resolve_read_file_rule_path(rule)
+            if resolved_deny is not None:
+                if resolved_deny not in denied_targets:
+                    denied_targets.append(resolved_deny)
+                resolved_rule = f"read_file({resolved_deny})"
+                if resolved_rule not in deny:
+                    deny.append(resolved_rule)
+        validated_ro_dirs: list[Path] = []
+        for ro_dir in request.read_only_dirs:
+            safe_dir = _safe_read_only_dir(ro_dir, raw_home, resolved_home, denied_targets)
+            if safe_dir is not None and safe_dir not in validated_ro_dirs:
+                validated_ro_dirs.append(safe_dir)
+
         seen_dirs: set[str] = set()
-        for directory in (*request.add_dirs, *request.read_only_dirs):
+        for directory in (*request.add_dirs, *validated_ro_dirs):
             d_str = str(directory)
             if d_str not in seen_dirs:
                 seen_dirs.add(d_str)
                 argv.extend(["--add-dir", d_str])
-        settings = dict(request.settings or {})
         explicit_sandbox = settings.get("enableTerminalSandbox") is True
         if read_only:
             # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
@@ -278,25 +324,7 @@ class AgyRunner:
             argv.extend(["--mode", "plan"])
             settings["toolPermission"] = "request-review"
             settings["agentMode"] = "plan"
-            perms = dict(settings["permissions"]) if isinstance(settings.get("permissions"), dict) else {}
-            raw_home = Path.home()
-            resolved_home = raw_home.resolve()
-            sensitive_targets = _sensitive_home_targets(raw_home, resolved_home)
-            user_perms = _user_permissions()
-            raw_deny = perms.get("deny")
-            req_deny = [r for r in raw_deny if isinstance(r, str)] if isinstance(raw_deny, list) else []
-            deny: list[str] = []
-            denied_targets: list[Path] = list(sensitive_targets)
-            for rule in (*req_deny, *user_perms["deny"]):
-                if rule not in deny:
-                    deny.append(rule)
-                resolved_deny = _resolve_read_file_rule_path(rule)
-                if resolved_deny is not None:
-                    if resolved_deny not in denied_targets:
-                        denied_targets.append(resolved_deny)
-                    resolved_rule = f"read_file({resolved_deny})"
-                    if resolved_rule not in deny:
-                        deny.append(resolved_rule)
+            perms = dict(perms_in)
             for rule in (*READ_ONLY_DENY_RULES, *_read_only_sensitive_deny_rules(sensitive_targets)):
                 if rule not in deny:
                     deny.append(rule)
@@ -311,10 +339,10 @@ class AgyRunner:
                     safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home, denied_targets)
                     if safe and safe not in allow:
                         allow.append(safe)
-            for ro_dir in request.read_only_dirs:
-                safe = _safe_read_only_allow_rule(f"read_file({ro_dir})", raw_home, resolved_home, denied_targets)
-                if safe and safe not in allow:
-                    allow.append(safe)
+            for safe_dir in validated_ro_dirs:
+                rule = f"read_file({safe_dir})"
+                if rule not in allow:
+                    allow.append(rule)
             perms["allow"] = allow
             settings["permissions"] = perms
         else:

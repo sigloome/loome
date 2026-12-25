@@ -1778,8 +1778,9 @@ class WorkItems:
         dict_entries: list[dict] = []
         for entry in raw_attachments:
             if isinstance(entry, dict):
+                cleaned = {k: v for k, v in entry.items() if k not in ("local_path", "preview_path")}
                 try:
-                    dict_entries.append(media_mod.normalize_attachment_entry(entry))
+                    dict_entries.append(media_mod.normalize_attachment_entry(cleaned))
                 except media_mod.MediaError as exc:
                     raise WorkItemError(str(exc), exc.code) from exc
             elif isinstance(entry, (str, Path)):
@@ -2256,8 +2257,22 @@ class WorkItems:
                               event_at=received, by=a.by)
         rec = out["record"]
         if out.get("replayed"):
-            return self._seen(rec["id"], a.summary, subject_version=subject_version,
-                              event_at=received, by=a.by)
+            seen_res = self._seen(rec["id"], a.summary, subject_version=subject_version,
+                                  event_at=received, by=a.by)
+            if raw_attachments:
+                merged_atts = self._ingest_attachments(
+                    rec.get("alias") or rec["id"], local_att_paths, dict_att_entries, origin="local",
+                )
+                if merged_atts:
+                    def _merge_replayed_att(cur):
+                        updated = media_mod.merge_attachments(cur.get("attachments") or [], merged_atts)
+                        if updated == (cur.get("attachments") or []):
+                            return {"_unchanged": True}
+                        cur["attachments"] = updated
+                        cur["updated_at"] = now()
+                        return {"attachments": updated}
+                    self.mutate(rec["id"], _merge_replayed_att)
+            return seen_res
         if local_att_paths:
             ingested_atts = self._ingest_attachments(
                 rec.get("alias") or rec["id"], local_att_paths, dict_att_entries, origin="local",
@@ -3743,11 +3758,8 @@ class WorkItems:
         sr = self._state_root()
         att_dir = str(media_mod.attachments_dir_for(sr, item_ref)) if sr is not None else None
         out_atts: list[dict] = []
-        for entry in item.get("attachments") or []:
-            if not isinstance(entry, dict):
-                continue
-            lp = entry.get("local_path")
-            exists = bool(lp and not Path(str(lp)).is_symlink() and Path(str(lp)).is_file())
+        for entry in media_mod.strip_uncontained_paths(sr, item_ref, item.get("attachments") or []):
+            exists = media_mod.is_contained_attachment_path(sr, item_ref, entry.get("local_path"))
             out_atts.append({**entry, "exists_locally": exists})
         return {
             **ident(item),
@@ -3765,21 +3777,20 @@ class WorkItems:
         item_ref = item.get("_alias") or item["_id"]
         att_dir = media_mod.ensure_attachments_dir(sr, item_ref)
         fetched, warnings = media_mod.materialize_for_item(sr, item_ref, item, timeout=timeout)
+        fetched = media_mod.strip_uncontained_paths(sr, item_ref, fetched)
         changed = False
         if fetched != list(item.get("attachments") or []):
             def _save_att(cur):
-                merged = media_mod.merge_attachments(cur.get("attachments") or [], fetched)
-                if merged == list(cur.get("attachments") or []):
+                if fetched == list(cur.get("attachments") or []):
                     return {"_unchanged": True}
-                cur["attachments"] = merged
+                cur["attachments"] = fetched
                 cur["updated_at"] = now()
                 return {"changed": True}
             res = self.mutate(ref, _save_att)
             changed = bool(isinstance(res, dict) and res.get("changed"))
         out_atts = []
         for entry in fetched:
-            lp = entry.get("local_path")
-            exists = bool(lp and not Path(str(lp)).is_symlink() and Path(str(lp)).is_file())
+            exists = media_mod.is_contained_attachment_path(sr, item_ref, entry.get("local_path"))
             out_atts.append({**entry, "exists_locally": exists})
         return {
             **ident(item),

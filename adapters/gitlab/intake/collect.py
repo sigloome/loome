@@ -37,10 +37,10 @@ def _load_hooks():
 
 
 def _load_media():
-    media_path = Path(__file__).resolve().parents[3] / "core" / "delivery-workflow" / "media.py"
+    media_path = Path(__file__).resolve().with_name("media.py")
     if not media_path.is_file():
         return None
-    spec = importlib.util.spec_from_file_location("loome_core_media", media_path)
+    spec = importlib.util.spec_from_file_location("loome_gitlab_intake_media", media_path)
     if spec is None or spec.loader is None:
         return None
     mod = importlib.util.module_from_spec(spec)
@@ -156,7 +156,7 @@ def _fetch_note_attachments(
             note_id = note.get("id")
             origin = f"gitlab:note:{note_id}" if note_id is not None else "gitlab:note"
             found.extend(
-                _MEDIA.extract_markdown_media(
+                _MEDIA.extract_gitlab_media(
                     body,
                     web_url=web_url,
                     project_path=project_path,
@@ -165,7 +165,7 @@ def _fetch_note_attachments(
             )
         if len(payload) < DEFAULT_PER_PAGE:
             break
-    return _MEDIA.merge_attachments([], found)
+    return _MEDIA.media_mod.merge_attachments([], found)
 
 
 def _map_issue(
@@ -204,14 +204,14 @@ def _map_issue(
     raw_desc = issue.get("description")
     desc_attachments: list[dict[str, Any]] = []
     if _MEDIA is not None and isinstance(raw_desc, str) and raw_desc.strip():
-        desc_attachments = _MEDIA.extract_markdown_media(
+        desc_attachments = _MEDIA.extract_gitlab_media(
             raw_desc,
             web_url=web_url,
             project_path=parsed["project"],
             origin="gitlab:description",
         )
     all_attachments = (
-        _MEDIA.merge_attachments(desc_attachments, note_attachments or ())
+        _MEDIA.media_mod.merge_attachments(desc_attachments, note_attachments or ())
         if _MEDIA is not None
         else list(note_attachments or ())
     )
