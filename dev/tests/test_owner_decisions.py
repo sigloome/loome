@@ -509,17 +509,25 @@ class GateTests(DecisionBase):
         self.assertEqual((out["ok"], out["code"]), (False, "review_must_fix"))
 
     def test_the_rule_limits_what_a_decision_settles(self):
+        # [WI-fba72fc9] D-12a071f1 narrowed AR-8's permanently barred paths to the core safety and audit boundary.
         rule = next(ln for ln in apply_review.PROMPT.splitlines() if ln.startswith("| AR-8 |"))
         for part in ("`verified: true`", "`owner_said`", "`attached`", "agent", "never", "defect", "narrower",
-                     *("`" + f + "`" for f in ("apply_review.py", "owner_decisions.py", "self_apply.py", "data.py", "signals.py",
-                                               "quota_runs.py", "scheduling.py", "core/store/", "core/runner/",
-                                               "adapters/*/store/", "adapters/*/runner/", "adapters/*/transcripts/",
-                                               "reviewing-changes", "AGENTS.md", "core/delivery-workflow/docs/",
-                                               "dev/check.sh", "dev/run_tests.py", "dev/loome-project.json")),
-                     "the review gate itself", "any other file", "each time", "another tool's permissions or sandbox",
+                     "core review and audit boundary", "each time", "another tool's permissions or sandbox",
                      "names that very loosening", "a general approval", "Claude's own permission mode, permission rules, sandbox, "
-                     "security hooks or safety checks", "shares with other tools", "the owner does that themselves"):
+                     "security hooks or safety checks", "shares with other tools", "the owner does that themselves",
+                     "not permanently barred", "owner-authorized work item scope", "AR-6"):
             self.assertIn(part, rule)
+        never_start = rule.index("A decision never settles")
+        other_start = rule.index("Changes to other paths")
+        never_clause = rule[never_start:other_start]
+        other_clause = rule[other_start:rule.index("Nor does it settle anything that loosens Claude's")]
+        for core_path in ("apply_review.py", "owner_decisions.py", "dev/check.sh", "dev/run_tests.py"):
+            self.assertIn(f"`{core_path}`", never_clause)
+        for non_core in ("dev/loome-project.json", "self_apply.py", "data.py", "signals.py", "quota_runs.py",
+                         "scheduling.py", "core/store/", "core/runner/", "adapters/*/store/", "adapters/*/runner/",
+                         "adapters/*/transcripts/", "reviewing-changes", "AGENTS.md", "core/delivery-workflow/docs/"):
+            self.assertNotIn(non_core, never_clause)
+            self.assertIn(non_core, other_clause)
         data = next(ln for ln in apply_review.PROMPT.splitlines() if ln.startswith("| AR-2 |"))
         self.assertIn("`owner-decisions.json`", data)
         self.assertIn("is a must-fix item: the owner decides it", apply_review.PROMPT)
