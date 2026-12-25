@@ -672,6 +672,69 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         tp_deployed_sc = tapd_handler.evaluate_status_check(deployed_payload, entity_type="bug")
         self.assertEqual(tp_deployed_sc["proposed_updates"].get("status"), "resolved")
 
+    def test_tapd_render_comment_normalizes_home_paths_for_g1(self) -> None:
+        """[WI-1ebfffca] TAPD callback normalizes local home paths to ~ while keeping G1 secret/PII checks intact."""
+        home_str = str(self.home)
+        sibling_prefix = f"{home_str}_other/file.log"
+        payload = {
+            "event": "work_item.done",
+            "item": {"label": "WI-1ebfffca", "title": "Fix test path leak"},
+            "summary": f"Ran checks in {home_str}/work/repo/app and kept {sibling_prefix}",
+            "verification": [f"pytest log: {home_str}/logs/test.log (passed)"],
+            "context": {
+                "evidence": f"artifact at {home_str}/artifacts/out.txt",
+            },
+        }
+        meta = {"workspace_id": "123", "entity_type": "bug", "entity_id": "456"}
+        sc = tapd_handler.evaluate_status_check(payload, entity_type="bug")
+        title, body = tapd_handler.render_comment(payload, sc, meta)
+
+        self.assertIn("~/work/repo/app", body)
+        self.assertIn("~/logs/test.log", body)
+        self.assertIn("~/artifacts/out.txt", body)
+        # Do not rewrite a different directory that merely shares the home path prefix.
+        self.assertIn(sibling_prefix, body)
+        self.assertNotIn(f"{home_str}/", body)
+        # G1 scan passes after normalization.
+        scan = handoff_drafts.scan_trust_zone(
+            handoff_drafts.combined_g1_text(title, body),
+            "internal_git",
+        )
+        self.assertTrue(scan["clean"], msg=f"unexpected G1 findings: {scan['findings']}")
+
+        # Evidence deduplication works when both evidence and verification use raw/resolved home paths.
+        link_home = self.root / "home_link"
+        link_home.symlink_to(self.home)
+        with mock.patch.dict(os.environ, {"HOME": str(link_home)}):
+            _, dedup_body = tapd_handler.render_comment(
+                {
+                    **payload,
+                    "verification": [f"artifact at {home_str}/artifacts/out.txt"],
+                    "context": {"evidence": f"artifact at {link_home}/artifacts/out.txt"},
+                },
+                sc,
+                meta,
+            )
+        self.assertEqual(dedup_body.count("~/artifacts/out.txt"), 1)
+
+        # Secrets, tokens, and phone numbers remain unmasked so G1 still blocks them.
+        sensitive_cases = [
+            ("secret", f"see {home_str}/cfg token=ghp_1234567890abcdef1234567890abcdef1234", "secret assignment"),
+            ("token", f"see {home_str}/cfg ghp_1234567890abcdef1234567890abcdef1234", "token"),
+            ("phone", f"see {home_str}/cfg contact 13812345678", "phone number"),
+        ]
+        for label, text, expected in sensitive_cases:
+            with self.subTest(case=label):
+                _, s_body = tapd_handler.render_comment(
+                    {**payload, "summary": text, "verification": [], "context": {}},
+                    sc,
+                    meta,
+                )
+                self.assertIn("~/cfg", s_body)
+                s_scan = handoff_drafts.scan_trust_zone(s_body, "internal_git")
+                self.assertFalse(s_scan["clean"])
+                self.assertIn(expected, s_scan["findings"])
+
     def test_autopilot_hooks_on_completed_nothing_to_do_phase_gating(self) -> None:
         """[IN-dcc29917 / D-acbc2106] delivery.autopilot_hooks()['on_completed'] gates nothing_to_do callbacks by work_item phase/status."""
         gl_added = self.ok(

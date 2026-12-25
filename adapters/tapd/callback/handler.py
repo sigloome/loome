@@ -12,6 +12,7 @@ Python standard library only.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,17 @@ def evaluate_status_check(
     }
 
 
+def _normalize_home_paths(text: str) -> str:
+    """Replace local home directory paths with `~` to avoid false G1 home path blocks."""
+    s = str(text)
+    if not s:
+        return s
+    homes = {str(Path.home()), str(Path.home().resolve())}
+    for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
+        s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    return s
+
+
 def render_comment(
     payload: dict[str, Any],
     status_check: dict[str, Any],
@@ -191,7 +203,8 @@ def render_comment(
         payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
     )
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
-    verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
+    raw_verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
+    verification = [_normalize_home_paths(str(v)) for v in raw_verification]
 
     ctx = payload.get("context") if isinstance(payload.get("context"), dict) else {}
     etype = target_meta.get("entity_type") or "story"
@@ -200,15 +213,16 @@ def render_comment(
     ref_display = f"{ws}:{etype}:{eid}" if ws else f"{etype}:{eid}"
     title = f"[{event}] TAPD {ref_display}: {item.get('title') or ''}".strip()
 
+    summary = _normalize_home_paths(str(payload.get("summary") or "Completed."))
     lines = [
         f"### Completion Update (`{event}`)",
         "",
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
         f"- **TAPD Entity**: `{ref_display}`",
-        f"- **Summary**: {payload.get('summary') or 'Completed.'}",
+        f"- **Summary**: {summary}",
     ]
-    evidence = str(ctx.get("evidence") or "").strip()
-    if evidence and not any(evidence in str(v) for v in verification):
+    evidence = _normalize_home_paths(str(ctx.get("evidence") or "").strip())
+    if evidence and not any(evidence in v for v in verification):
         lines.append(f"- **Evidence**: {evidence}")
     if wi_info:
         lines.append(f"- **Work Item Ref**: {wi_info.get('label') or wi_info.get('id')} (phase: {wi_info.get('phase') or '-'})")
