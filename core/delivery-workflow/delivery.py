@@ -3778,6 +3778,7 @@ def run_model_tiers(a):
             )
         preflight_fn = None
         if a.preflight:
+            import signal  # noqa: PLC0415
             import subprocess  # noqa: PLC0415
             from core.runner.port import RunnerRequest, UnsupportedRequest  # noqa: PLC0415
             from core.runner.registry import discover_runners  # noqa: PLC0415
@@ -3803,23 +3804,33 @@ def run_model_tiers(a):
                     argv = runner.build_argv(req)
                 except UnsupportedRequest as exc:
                     return {"ok": False, "cause": str(exc)}
-                env = dict(os.environ)
+                scrub = set(getattr(runner, "scrub_env", ()) or ())
+                env = {k: v for k, v in os.environ.items() if k not in scrub}
                 if hasattr(runner, "job_env"):
                     env.update(runner.job_env() or {})
                 try:
-                    proc = subprocess.run(
-                        argv, capture_output=True, text=True, timeout=30, env=env, stdin=subprocess.DEVNULL,
+                    proc = subprocess.Popen(
+                        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        text=True, env=env, stdin=subprocess.DEVNULL,
+                        start_new_session=True,
                     )
-                except subprocess.TimeoutExpired:
-                    return {"ok": False, "cause": "timeout"}
                 except OSError as exc:
                     return {"ok": False, "cause": f"exec_failed: {exc}"}
-                parsed = runner.parse_output(proc.stdout or "", proc.returncode)
+                try:
+                    stdout_text, stderr_text = proc.communicate(timeout=30)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        proc.kill()
+                    proc.communicate()
+                    return {"ok": False, "cause": "timeout"}
+                parsed = runner.parse_output(stdout_text or "", proc.returncode)
                 if parsed.status == "done" and not parsed.is_error and proc.returncode == 0:
                     return {"ok": True, "cause": ""}
                 cause = (
                     parsed.error_code
-                    or (runner.parse_error_stream(proc.stderr or "") if hasattr(runner, "parse_error_stream") else "")
+                    or (runner.parse_error_stream(stderr_text or "") if hasattr(runner, "parse_error_stream") else "")
                     or parsed.error_message
                     or (parsed.status if parsed.status != "done" else f"exit_{proc.returncode}")
                 )

@@ -27,6 +27,7 @@ import leases
 import run_outcome
 import scheduling
 import worktree_bind
+from core.runner.model_tiers import ModelTierError
 from core.runner.port import RunnerRequest, RunnerResult, UnsupportedRequest
 from core.runner.quota import discover_readers_with_errors
 from core.runner.registry import discover_runners
@@ -790,7 +791,10 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
                                      errors=(snap or {}).get("errors"))
         if sel["pool"] is None and not sel.get("rejected"):
             raise QuotaRunsError(sel["reason"], "invalid")
-    model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=root)
+    try:
+        model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=root)
+    except ModelTierError as exc:
+        raise QuotaRunsError(str(exc), "invalid") from exc
     plan = {"task_type": tt, "pool": sel["pool"], "host": sel["host"], "model": model,
             "reason": sel["reason"], "rejected": sel.get("rejected", []),
             "would_wait": sel["pool"] is None, "earliest_reset": sel.get("earliest_reset")}

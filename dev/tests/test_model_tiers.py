@@ -651,6 +651,255 @@ class TestModelTiers(unittest.TestCase):
         errs_unmapped = sched_mod.validate_config(unmapped_cfg, adapters=self.adapters)
         self.assertTrue(any("tier 'xl' is not mapped for host 'demo-host'" in e for e in errs_unmapped), errs_unmapped)
 
+    def test_rollback_stack_replay_clears_later_entries_on_targeted_rollback(self) -> None:
+        """[WI-10fa98aa] Targeted rollback --id R1 pops R1 and R2; default rollback then raises not_found."""
+        r1 = model_tiers.apply_refresh(
+            self.state, "demo-host", {"l": {"model": "demo-large-v1"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"l": {"model": "demo-large-v2"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        rb = model_tiers.rollback(self.state, "demo-host", entry_id=r1["history_id"])
+        self.assertTrue(rb["ok"])
+        self.assertEqual(
+            model_tiers.resolve(
+                "demo-host", "l:high",
+                state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+            )["model"],
+            "demo-large",
+        )
+        with self.assertRaises(model_tiers.ModelTierError) as ctx:
+            model_tiers.rollback(self.state, "demo-host")
+        self.assertEqual(ctx.exception.code, "not_found")
+        self.assertEqual(
+            model_tiers.resolve(
+                "demo-host", "l:high",
+                state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+            )["model"],
+            "demo-large",
+        )
+
+    def test_validate_tier_entry_rejects_null_fields_and_unknown_keys(self) -> None:
+        """[WI-10fa98aa] Explicit None values and unknown keys are rejected without writing auto.json."""
+        bad_payloads = [
+            {"m": {"model": None, "efforts": {"low": "valid-model"}}},
+            {"m": {"role_alias": None}},
+            {"m": {"default_effort": None}},
+            {"m": {"efforts": None}},
+            {"m": {"model": "demo-mid-v2", "unknown_key": "oops"}},
+        ]
+        for payload in bad_payloads:
+            with self.assertRaises(model_tiers.ModelTierError):
+                model_tiers.apply_refresh(
+                    self.state, "demo-host", payload,
+                    user_root=self.user, adapters_root=self.adapters,
+                )
+        self.assertFalse((self.state / "model-tiers" / "auto.json").exists())
+
+    def test_apply_refresh_rechecks_concurrent_pin_inside_lock(self) -> None:
+        """[WI-10fa98aa] A tier pinned concurrently during preflight_fn is skipped under the lock."""
+        def _preflight_with_concurrent_pin(host: str, tier: str, _model_id: str) -> dict:
+            model_tiers.pin_tier(
+                host, tier, "demo-mid-pinned",
+                reason="concurrent pin", user_root=self.user, adapters_root=self.adapters,
+            )
+            return {"ok": True}
+
+        res = model_tiers.apply_refresh(
+            self.state,
+            "demo-host",
+            {"m": {"model": "demo-mid-v2"}},
+            preflight_fn=_preflight_with_concurrent_pin,
+            user_root=self.user,
+            adapters_root=self.adapters,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["applied"], {})
+        self.assertEqual(res["skipped_pinned"], ["m"])
+        self.assertFalse((self.state / "model-tiers" / "auto.json").exists())
+        resolved = model_tiers.resolve(
+            "demo-host", "m:medium",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(resolved["model"], "demo-mid-pinned")
+        self.assertTrue(resolved["pinned"])
+
+    def test_partial_refresh_preserves_prior_auto_fields(self) -> None:
+        """[WI-10fa98aa] Partial refresh without model preserves prior auto model and default_effort."""
+        model_tiers.apply_refresh(
+            self.state,
+            "demo-host",
+            {"m": {"model": "m1", "default_effort": "high", "efforts": {"low": "m1-low"}}},
+            user_root=self.user,
+            adapters_root=self.adapters,
+        )
+        res2 = model_tiers.apply_refresh(
+            self.state,
+            "demo-host",
+            {"m": {"efforts": {"low": "m1-low-v2"}}},
+            user_root=self.user,
+            adapters_root=self.adapters,
+        )
+        self.assertIn("m", res2["applied"])
+        self.assertEqual(res2["applied"]["m"]["from"], "m1")
+        self.assertEqual(res2["applied"]["m"]["to"], "m1")
+        r_def = model_tiers.resolve(
+            "demo-host", "m",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r_def["effort"], "high")
+        self.assertEqual(r_def["model"], "m1")
+        r_low = model_tiers.resolve(
+            "demo-host", "m:low",
+            state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(r_low["model"], "m1-low-v2")
+
+    def test_delivery_cli_preflight_scrubs_runner_env(self) -> None:
+        """[WI-10fa98aa] --preflight strips runner.scrub_env variables from subprocess env."""
+        fake_agy = self.tmp / "fake-agy"
+        fake_agy.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "leaked = [k for k in ('AGY_CLI_FORCE_FILE_TOKEN_STORAGE', 'GEMINI_HOME', 'ANTIGRAVITY_APP_DATA_DIR') if k in os.environ]\n"
+            "if leaked:\n"
+            "    print(json.dumps({'status': 'ERROR', 'error': {'message': 'leaked:' + ','.join(leaked)}}))\n"
+            "    sys.exit(1)\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': 'OK'}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        (self.tmp / "home").mkdir(exist_ok=True)
+        env = {
+            **os.environ,
+            "HOME": str(self.tmp / "home"),
+            "LOOME_STATE_ROOT": str(self.state),
+            "LOOME_MODEL_TIERS_USER": str(self.user / "model-tiers.json"),
+            "LOOME_AGY_BIN": str(fake_agy),
+            "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "1",
+            "GEMINI_HOME": "/tmp/fake-gemini",
+            "ANTIGRAVITY_APP_DATA_DIR": "/tmp/fake-agy-app",
+        }
+        cli = [sys.executable, "-B", str(REPO / "core" / "delivery-workflow" / "delivery.py")]
+        res = subprocess.run(
+            cli + ["model-tiers", "refresh", "--host", "antigravity",
+                   "--payload", json.dumps({"s": {"model": "gemini-3-flash"}}), "--preflight"],
+            capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        data = json.loads(res.stdout)["data"]
+        self.assertIn("s", data["applied"])
+
+    def test_sociable_apply_review_pick_ignores_auto_and_user_layers(self) -> None:
+        """[WI-10fa98aa] apply_review._pick() ignores auto.json and user.json overrides."""
+        import datetime as dt
+        from unittest import mock
+        import apply_review
+        import quota_runs
+
+        now = dt.datetime(2026, 12, 25, 0, 0, tzinfo=dt.timezone.utc)
+        model_tiers.apply_refresh(
+            self.state, "codex", {"l": {"model": "auto-hijack-codex"}},
+            user_root=self.user,
+        )
+        model_tiers.pin_tier(
+            "codex", "l", "user-hijack-codex",
+            user_root=self.user,
+        )
+        cfg = {
+            "pools": {
+                "codex-review": {
+                    "host": "codex",
+                    "enabled": True,
+                    "task_tiers": {"review": "l:high"},
+                },
+            },
+            "task_types": {"review": ["codex-review"]},
+            "quota_balancing": False,
+        }
+        expected_static = model_tiers.resolve(
+            "codex", "l:high", include_auto=False, include_user=False,
+        )["model"]
+        with mock.patch.object(quota_runs, "load_config", return_value=cfg), \
+             mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(self.state),
+                                          "LOOME_MODEL_TIERS_USER": str(self.user / "model-tiers.json")}):
+            _runner, pool, model = apply_review._pick(self.state, now)
+        self.assertEqual(pool, "codex-review")
+        self.assertEqual(model, expected_static)
+        self.assertNotIn("hijack", model)
+
+    def test_sociable_quota_runs_start_run_dry_run_resolves_layers_and_wraps_errors(self) -> None:
+        """[WI-10fa98aa] quota_runs.start_run(dry_run=True) resolves auto/user layers and wraps ModelTierError."""
+        import quota_runs
+
+        cwd_dir = self.tmp / "work"
+        cwd_dir.mkdir()
+        prompt_file = self.tmp / "prompt.md"
+        prompt_file.write_text("hello", encoding="utf-8")
+
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"m": {"model": "demo-mid-auto"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        cfg = {
+            "pools": {
+                "p1": {
+                    "host": "demo-host",
+                    "enabled": True,
+                    "task_tiers": {"implement": "m:medium"},
+                },
+            },
+            "task_types": {"implement": ["p1"]},
+            "quota_balancing": False,
+        }
+        with mock_env_user(self.user):
+            plan_auto = quota_runs.start_run(
+                self.state, cfg,
+                task_type="implement", cwd=str(cwd_dir), prompt_file=str(prompt_file),
+                pool="p1", dry_run=True, root=self.adapters,
+            )
+        self.assertTrue(plan_auto["dry_run"])
+        self.assertEqual(plan_auto["model"], "demo-mid-auto")
+
+        model_tiers.pin_tier(
+            "demo-host", "m", "demo-mid-pinned",
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        with mock_env_user(self.user):
+            plan_pin = quota_runs.start_run(
+                self.state, cfg,
+                task_type="implement", cwd=str(cwd_dir), prompt_file=str(prompt_file),
+                pool="p1", dry_run=True, root=self.adapters,
+            )
+        self.assertEqual(plan_pin["model"], "demo-mid-pinned")
+
+        bad_cfg = {
+            "pools": {
+                "p1": {
+                    "host": "demo-host",
+                    "enabled": True,
+                    "task_tiers": {"implement": "xl:high"},
+                },
+            },
+            "task_types": {"implement": ["p1"]},
+            "quota_balancing": False,
+        }
+        with self.assertRaises(quota_runs.QuotaRunsError) as ctx:
+            with mock_env_user(self.user):
+                quota_runs.start_run(
+                    self.state, bad_cfg,
+                    task_type="implement", cwd=str(cwd_dir), prompt_file=str(prompt_file),
+                    pool="p1", dry_run=True, root=self.adapters,
+                )
+        self.assertEqual(ctx.exception.code, "invalid")
+
+
+def mock_env_user(user_root: Path):
+    from unittest import mock
+    return mock.patch.dict(os.environ, {"LOOME_MODEL_TIERS_USER": str(user_root / "model-tiers.json")})
+
 
 if __name__ == "__main__":
     unittest.main()

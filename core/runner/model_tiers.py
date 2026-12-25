@@ -257,7 +257,12 @@ def load_user_layer(user_root: Path | None = None) -> dict[str, Any]:
     return data
 
 
-def _validate_tier_entry(entry: Any, *, context: str = "tier entry") -> dict[str, Any]:
+def _validate_tier_entry(
+    entry: Any,
+    *,
+    context: str = "tier entry",
+    allow_metadata: bool = False,
+) -> dict[str, Any]:
     """Validate and normalize a tier entry (`model`, `default_effort`, `role_alias`, `efforts`)."""
     if isinstance(entry, str):
         if not entry.strip():
@@ -265,18 +270,27 @@ def _validate_tier_entry(entry: Any, *, context: str = "tier entry") -> dict[str
         return {"model": entry.strip()}
     if not isinstance(entry, dict):
         raise ModelTierError(f"tier entry must be an object or string in {context}, got {type(entry).__name__}", "usage")
+    allowed = set(_SEMANTIC_FIELDS)
+    if allow_metadata:
+        allowed |= {"updated_at", "sources", "pinned_at", "reason"}
+    unknown = set(entry.keys()) - allowed
+    if unknown:
+        raise ModelTierError(
+            f"unknown key(s) {', '.join(sorted(unknown))} in {context}",
+            "usage",
+        )
     out = copy.deepcopy(entry)
-    if "model" in out and out["model"] is not None:
+    if "model" in out:
         m = out["model"]
         if not isinstance(m, str) or not m.strip():
             raise ModelTierError(f"invalid model {m!r} in {context}; expected non-empty string", "usage")
         out["model"] = m.strip()
-    if "role_alias" in out and out["role_alias"] is not None:
+    if "role_alias" in out:
         ra = out["role_alias"]
-        if not isinstance(ra, str):
-            raise ModelTierError(f"invalid role_alias {ra!r} in {context}; expected string", "usage")
+        if not isinstance(ra, str) or not ra.strip():
+            raise ModelTierError(f"invalid role_alias {ra!r} in {context}; expected non-empty string", "usage")
         out["role_alias"] = ra.strip()
-    if "default_effort" in out and out["default_effort"] is not None:
+    if "default_effort" in out:
         de = out["default_effort"]
         if not isinstance(de, str) or de.strip().lower() not in EFFORTS:
             raise ModelTierError(
@@ -284,7 +298,7 @@ def _validate_tier_entry(entry: Any, *, context: str = "tier entry") -> dict[str
                 "usage",
             )
         out["default_effort"] = de.strip().lower()
-    if "efforts" in out and out["efforts"] is not None:
+    if "efforts" in out:
         raw_eff = out["efforts"]
         if not isinstance(raw_eff, dict):
             raise ModelTierError(f"invalid efforts map in {context}; expected object", "usage")
@@ -385,7 +399,7 @@ def get_effective_registry(
                     if tk not in TIERS:
                         continue
                     try:
-                        over = _validate_tier_entry(tv, context=f"auto[{host}:{tk}]")
+                        over = _validate_tier_entry(tv, context=f"auto[{host}:{tk}]", allow_metadata=True)
                     except ModelTierError:
                         continue
                     merged = _merge_tier_entry(tiers.get(tk, {}), over)
@@ -404,7 +418,7 @@ def get_effective_registry(
                     if tk not in TIERS:
                         continue
                     try:
-                        over = _validate_tier_entry(tv, context=f"pinned[{host}:{tk}]")
+                        over = _validate_tier_entry(tv, context=f"pinned[{host}:{tk}]", allow_metadata=True)
                     except ModelTierError:
                         continue
                     merged = _merge_tier_entry(tiers.get(tk, {}), over)
@@ -712,6 +726,7 @@ def apply_refresh(
             user_root=user_root,
             adapters_root=adapters_root,
         ) or reg
+        pinned_set = set(reg.get("pinned_tiers") or ())
         auto_data = load_auto_layer(state_root=state_root)
         hosts = auto_data.setdefault("hosts", {})
         prev_host_obj = copy.deepcopy(hosts.get(host))
@@ -722,8 +737,23 @@ def apply_refresh(
         unchanged: list[str] = []
         now = _utc_now()
         for tier, entry in candidates.items():
+            if tier in pinned_set:
+                if tier not in skipped_pinned:
+                    skipped_pinned.append(tier)
+                continue
             cur = reg["tiers"].get(tier, {})
-            merged_cand = _merge_tier_entry(default_tiers.get(tier, {}), entry)
+            prev_auto_entry = new_tiers.get(tier)
+            prior_auto_semantic: dict[str, Any] = {}
+            if isinstance(prev_auto_entry, dict):
+                try:
+                    validated_prev = _validate_tier_entry(
+                        prev_auto_entry, context=f"auto[{host}:{tier}]", allow_metadata=True,
+                    )
+                    prior_auto_semantic = {k: v for k, v in validated_prev.items() if k in _SEMANTIC_FIELDS}
+                except ModelTierError:
+                    prior_auto_semantic = {}
+            prior_base = _merge_tier_entry(default_tiers.get(tier, {}), prior_auto_semantic)
+            merged_cand = _merge_tier_entry(prior_base, entry)
             cur_cmp = {k: (cur.get(k) or None) for k in _SEMANTIC_FIELDS}
             cand_cmp = {k: (merged_cand.get(k) or None) for k in _SEMANTIC_FIELDS}
             if cur_cmp == cand_cmp:
@@ -739,7 +769,7 @@ def apply_refresh(
                 "from_role_alias": cur.get("role_alias"),
                 "to_role_alias": merged_cand.get("role_alias"),
             }
-            stored = copy.deepcopy(entry)
+            stored = _merge_tier_entry(prior_auto_semantic, entry)
             stored["updated_at"] = now
             if sources:
                 stored["sources"] = list(sources)
@@ -835,23 +865,30 @@ def rollback(
         raise ModelTierError("no state root available for rollback", "usage")
     with _file_lock(sdir / ".lock"):
         all_rows = [r for r in _read_jsonl(sdir / "history.jsonl") if r.get("host") == host]
-        rows = [r for r in all_rows if r.get("actor") != "rollback"]
-        if not rows:
+        active_stack: list[dict[str, Any]] = []
+        has_refresh = False
+        for row in all_rows:
+            if row.get("actor") == "rollback" or row.get("kind") == "rollback":
+                tid = row.get("rolled_back_id")
+                idx = next((i for i, r in enumerate(active_stack) if r.get("id") == tid), None)
+                if idx is not None:
+                    del active_stack[idx:]
+            else:
+                has_refresh = True
+                active_stack.append(row)
+        if not has_refresh:
             raise ModelTierError(f"no refresh history found for host {host!r}", "not_found")
         if entry_id:
-            target = next((r for r in rows if r.get("id") == entry_id), None)
+            target = next((r for r in active_stack if r.get("id") == entry_id), None)
             if target is None:
-                raise ModelTierError(f"history entry {entry_id!r} not found for host {host!r}", "not_found")
+                raise ModelTierError(
+                    f"history entry {entry_id!r} not found or already rolled back for host {host!r}",
+                    "not_found",
+                )
         else:
-            rolled_back_ids = {
-                rb.get("rolled_back_id") or rb.get("rolled_back") or rb.get("target_id")
-                for rb in all_rows
-                if rb.get("actor") == "rollback"
-            }
-            active_rows = [r for r in rows if r.get("id") not in rolled_back_ids]
-            if not active_rows:
+            if not active_stack:
                 raise ModelTierError(f"no refresh history left to roll back for host {host!r}", "not_found")
-            target = active_rows[-1]
+            target = active_stack[-1]
 
         auto_data = load_auto_layer(state_root=state_root)
         hosts = auto_data.setdefault("hosts", {})
