@@ -209,6 +209,16 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         # feedback_trigger skips autopilot worktrees entirely.
         self.assertIsNone(feedback_trigger.decide(str(auto_wt), core=REPO / "core", user_root=self.user_root))
 
+        # Linked worktree trigger plan keys by the main repository root (no per-worktree trigger-* leak).
+        (self.linked_wt / ".loome" / "config").mkdir(parents=True, exist_ok=True)
+        (self.linked_wt / ".loome" / "config" / "project.json").write_text(
+            json.dumps({"delivery": {"project": "demo", "pipeline": {"preset": "full@1"}}}),
+            encoding="utf-8",
+        )
+        plan = feedback_trigger.decide(str(self.linked_wt), core=REPO / "core", user_root=self.user_root)
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["project"], str(self.main_repo.resolve()))
+
     def test_gc_trigger_files_removes_stale_unlocked_only(self) -> None:
         fdir = self.sr / "feedback"
         fdir.mkdir(parents=True, mode=0o700)

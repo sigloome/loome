@@ -54,10 +54,9 @@ def _project_config(cwd: str, core: Path) -> Path | None:
 
 def _project_root(cwd: str, cfg: Path) -> Path:
     import session_rules  # noqa: PLC0415
-    import signals as signals_mod  # noqa: PLC0415
 
     top = session_rules.project_root(cwd)[0]
-    return signals_mod.resolve_canonical_repo_root(top or cfg.parents[2])
+    return (top or cfg.parents[2]).resolve()
 
 
 def decide(cwd: str, *, core: Path = CORE, user_root: Path | None = None) -> dict | None:
@@ -85,7 +84,11 @@ def decide(cwd: str, *, core: Path = CORE, user_root: Path | None = None) -> dic
     if not any(st["mode"] in ("suggest", "enforce") for st in resolved["stages"].values()):
         return None
     minutes = (resolved.get("trigger") or {}).get("min_interval_minutes", DEFAULT_MIN_INTERVAL_MINUTES)
-    return {"config": cfg, "project": str(_project_root(cwd, cfg)), "min_interval_minutes": minutes}
+    return {
+        "config": cfg,
+        "project": str(signals_mod.resolve_canonical_repo_root(_project_root(cwd, cfg))),
+        "min_interval_minutes": minutes,
+    }
 
 
 def _state_root(install: Path) -> Path:
