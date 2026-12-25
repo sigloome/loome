@@ -603,79 +603,80 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
 
         fake_collect.project_key = "demo"
 
-        out1 = autopilot.tick(self.state_root, now=t0, reader=reader, intake_collect=fake_collect)
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(out1["errors"], [])
-        self.assertEqual(out1["intake_collect"]["added"], 1)
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            out1 = autopilot.tick(self.state_root, now=t0, reader=reader, intake_collect=fake_collect)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(out1["errors"], [])
+            self.assertEqual(out1["intake_collect"]["added"], 1)
 
-        state_file = self.state_root / "autopilot" / "intake-collect.json"
-        self.assertTrue(state_file.is_file())
-        saved = json.loads(state_file.read_text(encoding="utf-8"))
-        self.assertEqual(saved["projects"]["demo"]["last_run_at"], "2026-12-22T08:00:00Z")
-        self.assertEqual(saved["projects"]["demo"]["sources"]["gitlab"]["last_run_at"], "2026-12-22T08:00:00Z")
+            state_file = self.state_root / "autopilot" / "intake-collect.json"
+            self.assertTrue(state_file.is_file())
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["projects"]["demo"]["last_run_at"], "2026-12-22T08:00:00Z")
+            self.assertEqual(saved["projects"]["demo"]["sources"]["gitlab"]["last_run_at"], "2026-12-22T08:00:00Z")
 
-        # Within 600s cooldown: skipped without invoking collector.
-        out2 = autopilot.tick(
-            self.state_root, now=t0 + dt.timedelta(seconds=300), reader=reader, intake_collect=fake_collect,
-        )
-        self.assertEqual(len(calls), 1)
-        self.assertIsNone(out2["intake_collect"])
+            # Within 600s cooldown: skipped without invoking collector.
+            out2 = autopilot.tick(
+                self.state_root, now=t0 + dt.timedelta(seconds=300), reader=reader, intake_collect=fake_collect,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(out2["intake_collect"])
 
-        # After cooldown expires: runs again.
-        out3 = autopilot.tick(
-            self.state_root, now=t0 + dt.timedelta(seconds=601), reader=reader, intake_collect=fake_collect,
-        )
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(out3["intake_collect"]["collected"], 2)
+            # After cooldown expires: runs again.
+            out3 = autopilot.tick(
+                self.state_root, now=t0 + dt.timedelta(seconds=601), reader=reader, intake_collect=fake_collect,
+            )
+            self.assertEqual(len(calls), 2)
+            self.assertEqual(out3["intake_collect"]["collected"], 2)
 
-        # Interval 0 disables cooldown (runs every tick).
-        cfg_file.write_text(
-            json.dumps({"enabled": True, "intake_collect_interval_seconds": 0}),
-            encoding="utf-8",
-        )
-        autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=602), reader=reader, intake_collect=fake_collect)
-        autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=603), reader=reader, intake_collect=fake_collect)
-        self.assertEqual(len(calls), 4)
+            # Interval 0 disables cooldown (runs every tick).
+            cfg_file.write_text(
+                json.dumps({"enabled": True, "intake_collect_interval_seconds": 0}),
+                encoding="utf-8",
+            )
+            autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=602), reader=reader, intake_collect=fake_collect)
+            autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=603), reader=reader, intake_collect=fake_collect)
+            self.assertEqual(len(calls), 4)
 
-        # Disabled in config: skips even with interval 0.
-        cfg_file.write_text(
-            json.dumps({"enabled": True, "intake_collect_enabled": False, "intake_collect_interval_seconds": 0}),
-            encoding="utf-8",
-        )
-        autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=604), reader=reader, intake_collect=fake_collect)
-        self.assertEqual(len(calls), 4)
+            # Disabled in config: skips even with interval 0.
+            cfg_file.write_text(
+                json.dumps({"enabled": True, "intake_collect_enabled": False, "intake_collect_interval_seconds": 0}),
+                encoding="utf-8",
+            )
+            autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=604), reader=reader, intake_collect=fake_collect)
+            self.assertEqual(len(calls), 4)
 
-        # Exception isolation: failing collector records a warning and never fails the tick.
-        cfg_file.write_text(
-            json.dumps({"enabled": True, "intake_collect_interval_seconds": 0}),
-            encoding="utf-8",
-        )
+            # Exception isolation: failing collector records a warning and never fails the tick.
+            cfg_file.write_text(
+                json.dumps({"enabled": True, "intake_collect_interval_seconds": 0}),
+                encoding="utf-8",
+            )
 
-        def boom():
-            raise RuntimeError("network hiccup")
+            def boom():
+                raise RuntimeError("network hiccup")
 
-        boom.project_key = "demo"
-        out_err = autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=700), reader=reader, intake_collect=boom)
-        self.assertEqual(out_err["errors"], [])
-        self.assertTrue(any("network hiccup" in w for w in out_err["warnings"]), out_err["warnings"])
+            boom.project_key = "demo"
+            out_err = autopilot.tick(self.state_root, now=t0 + dt.timedelta(seconds=700), reader=reader, intake_collect=boom)
+            self.assertEqual(out_err["errors"], [])
+            self.assertTrue(any("network hiccup" in w for w in out_err["warnings"]), out_err["warnings"])
 
-        # Non-fatal skip warning is surfaced in out["warnings"].
-        def skipped_collect():
-            return {
-                "collected": 0,
-                "added": 0,
-                "deduped": 0,
-                "sources": [{"source": "gitlab", "collected": 0, "added": 0, "deduped": 0,
-                             "skipped": "glab_unauthenticated", "warning": "not logged in"}],
-                "warnings": ["gitlab: not logged in"],
-            }
+            # Non-fatal skip warning is surfaced in out["warnings"].
+            def skipped_collect():
+                return {
+                    "collected": 0,
+                    "added": 0,
+                    "deduped": 0,
+                    "sources": [{"source": "gitlab", "collected": 0, "added": 0, "deduped": 0,
+                                 "skipped": "glab_unauthenticated", "warning": "not logged in"}],
+                    "warnings": ["gitlab: not logged in"],
+                }
 
-        skipped_collect.project_key = "demo"
-        out_skip = autopilot.tick(
-            self.state_root, now=t0 + dt.timedelta(seconds=800), reader=reader, intake_collect=skipped_collect,
-        )
-        self.assertEqual(out_skip["errors"], [])
-        self.assertTrue(any("not logged in" in w for w in out_skip["warnings"]), out_skip["warnings"])
+            skipped_collect.project_key = "demo"
+            out_skip = autopilot.tick(
+                self.state_root, now=t0 + dt.timedelta(seconds=800), reader=reader, intake_collect=skipped_collect,
+            )
+            self.assertEqual(out_skip["errors"], [])
+            self.assertTrue(any("not logged in" in w for w in out_skip["warnings"]), out_skip["warnings"])
 
         # Invalid autopilot config values are rejected.
         for bad_cfg in (
@@ -820,12 +821,13 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             }
 
         warn_collect.project_key = "demo"
-        out = autopilot.tick(
-            self.state_root,
-            now=dt.datetime(2026, 12, 22, 9, 0, tzinfo=dt.timezone.utc),
-            reader=FakeAdmissionReader(),
-            intake_collect=warn_collect,
-        )
+        with mock.patch.dict(os.environ, self.env, clear=True):
+            out = autopilot.tick(
+                self.state_root,
+                now=dt.datetime(2026, 12, 22, 9, 0, tzinfo=dt.timezone.utc),
+                reader=FakeAdmissionReader(),
+                intake_collect=warn_collect,
+            )
         self.assertEqual(out["errors"], [])
         gitlab_warns = [w for w in out["warnings"] if "gitlab" in w]
         self.assertEqual(gitlab_warns, ["gitlab: glab missing"])

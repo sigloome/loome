@@ -111,6 +111,8 @@
           {"from": "core/delivery-workflow/(ready_reconcile|autopilot|delivery)\\.py", "to": "dev/tests/test_ready_reconcile.py"},
           {"from": "core/delivery-workflow/(worktree_bind|quota_runs|branches|dashboard|landscape|delivery)\\.py", "to": "dev/tests/test_worktree_bind.py"},
           {"from": "core/delivery-workflow/(worktree_gc|worktree_bind|autopilot|delivery)\\.py", "to": "dev/tests/test_worktree_gc.py"},
+          {"from": "core/delivery-workflow/(worktree_bootstrap|autopilot|delivery)\\.py", "to": "dev/tests/test_worktree_bootstrap.py"},
+          {"from": "dev/tests/test_worktree_bootstrap\\.py", "to": "dev/tests/test_worktree_bootstrap.py"},
           {"from": "core/workflow/(autopilot_config|stops)\\.py", "to": "dev/tests/test_worktree_gc.py"},
           {"from": "adapters/[^/]+/worktree/roots\\.py", "to": "dev/tests/test_worktree_gc.py"},
           {"from": "dev/tests/test_worktree_gc\\.py", "to": "dev/tests/test_worktree_gc.py"},
