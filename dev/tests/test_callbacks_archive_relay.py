@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
@@ -67,6 +68,9 @@ class CallbacksArchiveRelayTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
+        home_patch = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
+        home_patch.start()
+        self.addCleanup(home_patch.stop)
         self.state_root = self.root / "state"
         self.state_root.mkdir()
         self.db_path = self.root / "loome.db"
