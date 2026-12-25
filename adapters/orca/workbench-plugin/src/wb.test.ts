@@ -2003,4 +2003,125 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
   assert.equal(card2.querySelector('.wbq-qa-prog')!.textContent, '已答 1 / 1')
   assert.equal(card2.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
   assert.equal(card2.querySelector('.wbq-qa-go')!.disabled, false)
+
+  // 9. Narrow sidebar CSS hardening assertions in needs.css
+  for (const sel of ['.wbq-ctx', '.wbq-qa', '.wbq-qa-list', '.wbq-qa-opts', '.wbq-qa-note', '.wbq-sec']) {
+    const m = needsCss.match(new RegExp('(?:^|\\n)' + sel.replace('.', '\\.') + '\\s*\\{([^}]*)\\}'))
+    assert.ok(m, `needs.css missing rule for ${sel}`)
+    assert.match(m[1], /min-width:\s*0\b/, `${sel} must set min-width: 0`)
+    assert.match(m[1], /grid-template-columns:\s*minmax\(0,\s*1fr\)/, `${sel} must set grid-template-columns: minmax(0, 1fr)`)
+  }
+  for (const sel of ['.wbq-qa-item', '.wbq-sec-btn']) {
+    const m = needsCss.match(new RegExp('(?:^|\\n)' + sel.replace('.', '\\.') + '\\s*\\{([^}]*)\\}'))
+    assert.ok(m, `needs.css missing rule for ${sel}`)
+    assert.match(m[1], /min-width:\s*0\b/, `${sel} must set min-width: 0`)
+  }
+})
+
+test('WI-74b49af0: work-items.html agents view keeps real work_item.title and surfaces outcome.summary/needs over 背景资料核查中', async () => {
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+
+  const storage = new Map<string, string>()
+  const qWin: Record<string, unknown> = {
+    location: { search: '' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) }
+    },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    document: { createElement: () => ({}), createTextNode: () => ({}), body: {} },
+    Node: function Node() {},
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
+    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
+    addEventListener() {}, removeEventListener() {}
+  }
+  qWin.window = qWin
+  qWin.globalThis = qWin
+  vm.runInNewContext(qJs, qWin)
+
+  const buildStart = wiHtml.indexOf('function build(d)')
+  const buildEnd = wiHtml.indexOf('function kindOf(a)', buildStart)
+  assert.ok(buildStart > 0 && buildEnd > buildStart, 'unable to extract build(d) from work-items.html')
+
+  const ctx: Record<string, unknown> = {
+    WBQuestions: qWin.WBQuestions,
+    HITL_RANK: { acceptance_release: 1 },
+    ORDER: ['needs', 'running', 'queued', 'ready', 'failed', 'notice', 'done', 'idle'],
+    hostCode: (r: { host?: string } | null) => (r && r.host) || 'codex',
+    repoOf: () => 'loome',
+    ts: (v: string) => (v ? Date.parse(v) : 0),
+    clip: (s: string) => s,
+    kindOf: () => ({ cat: 'stuck', sub: 'stuck/needs_decision', label: 'run 卡住' }),
+    summarize: () => ({ text: 'fallback' }),
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp
+  }
+  vm.runInNewContext(wiHtml.slice(buildStart, buildEnd), ctx)
+  const build = ctx.build as (d: unknown) => Array<{ key: string; name: string; summary: { text: string } }>
+
+  const agents = build({
+    questions: [
+      {
+        id: 'H-wi-1',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-1 needs a person (needs_decision)',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-24T01:00:00Z',
+        updated_at: '2026-12-24T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-1' },
+        outcome: {
+          structured: true,
+          summary: '需要确认默认导出格式和缓存迁移策略',
+          needs: [{ id: 'q1', question: '导出格式？', options: ['CSV', 'XLSX'] }]
+        },
+        context: {
+          triage: { sufficient: false, task: '后台任务进度核查' }
+        }
+      },
+      {
+        id: 'H-wi-2',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-2 needs a person (needs_decision)',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-24T02:00:00Z',
+        updated_at: '2026-12-24T02:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-2' },
+        outcome: {
+          structured: true,
+          summary: '',
+          needs: [{ id: 'q1', question: 'Q1?' }, { id: 'q2', question: 'Q2?' }]
+        },
+        context: {
+          triage: { sufficient: false, task: '仅在无工作项标题时兜底' }
+        }
+      }
+    ],
+    loome: {
+      runs: {
+        manual: [
+          { run_id: 'r-1', work_item_ref: 'wi-real', host: 'codex', branch: 'feat/export' },
+          { run_id: 'r-2', host: 'codex', branch: 'feat/no-wi' }
+        ]
+      },
+      work_items: {
+        open: [{ id: 'wi-real', alias: 'WI-REAL', title: '优化导出格式与缓存兼容' }]
+      }
+    }
+  })
+
+  const a1 = agents.find((a) => a.key === 'run:r-1')!
+  assert.ok(a1, 'agent row for r-1 must exist')
+  assert.equal(a1.name, '优化导出格式与缓存兼容', 'work_item.title must not be overwritten by generic triage.task')
+  assert.equal(a1.summary.text, '需要确认默认导出格式和缓存迁移策略', 'must surface outcome.summary instead of 背景资料核查中')
+
+  const a2 = agents.find((a) => a.key === 'run:r-2')!
+  assert.ok(a2, 'agent row for r-2 must exist')
+  assert.equal(a2.name, '仅在无工作项标题时兜底', 'fallback triage.task still used when work_item.title is absent')
+  assert.equal(a2.summary.text, '待回答 2 个问题', 'empty outcome.summary with needs falls back to 待回答 N 个问题 instead of 背景资料核查中')
 })

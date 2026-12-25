@@ -576,7 +576,7 @@ function build(d) {
     const ask = a.ask = a.hitl.filter(q => !isNotice(q));
     const brief = (ask[0] || a.hitl.find(q => q.triage))?.triage;
     const closed = archived.get(r?.run_id);
-    if (brief || closed) a.name = (brief || closed).task;
+    if (!wiTitle && (brief || closed)?.task) a.name = (brief || closed).task;
     if (!ask.length && r?.status === 'manual' && (closed || brief)) st = 'notice';
     else if (!ask.length && r?.status === 'manual') st = 'idle';
     else if (ask.length || /wait|input|block|permission/i.test(sst) || (ac && /wait|input/i.test(ac.state || ''))) st = 'needs';
@@ -594,7 +594,12 @@ function build(d) {
     // time
     if ((st === 'needs' || st === 'notice') && a.hitl.length) a.t = Math.min(...a.hitl.map(q => ts(q.created_at)));
     else a.t = Math.max(ts(r && r.updated_at), lastEv, (s && !lastEv) ? ts(s.startedAt) : 0) || ts(r && r.created_at);
-    a.summary = brief ? {text:brief.note || brief.decision || '背景资料核查中'} :
+    const askNeeds = ask[0]?.outcome && Array.isArray(ask[0].outcome.needs) ? ask[0].outcome.needs : [];
+    const askSummary = askNeeds.length
+      ? (String(ask[0].outcome.summary || '').trim() || brief?.decision || ('待回答 ' + askNeeds.length + ' 个问题'))
+      : null;
+    a.summary = askSummary ? {text: askSummary} :
+      brief ? {text:brief.note || brief.decision || '背景资料核查中'} :
       closed && !ask.length ? {text:'旧提醒已归档，原目录保留'} :
       st === 'idle' && r?.status === 'manual' ? {text:'任务已暂停，暂无待答问题'} : summarize(a);
     a.search = [a.name, a.ref, a.work_item && a.work_item.alias, a.work_item && a.work_item.number, a.work_item && a.work_item.title, s && s.name, ac && ac.title,

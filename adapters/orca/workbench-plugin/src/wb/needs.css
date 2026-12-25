@@ -51,6 +51,8 @@
 
 .wbq-ctx {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 6px;
   padding: 9px 11px;
   margin: 0 0 10px;
@@ -82,6 +84,9 @@
 }
 
 .wbq-qa {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   border: 1px solid var(--q-line2);
   border-radius: 8px;
   background: var(--q-bg);
@@ -121,8 +126,8 @@
 .wbq-qa [hidden] { display: none; }
 .wbq-qa.dim .wbq-qa-list { opacity: .68; transition: opacity .12s; }
 .wbq-qa.dim:hover .wbq-qa-list { opacity: 1; }
-.wbq-qa-list { display: grid; }
-.wbq-qa-item { padding: 11px 12px; }
+.wbq-qa-list { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; }
+.wbq-qa-item { padding: 11px 12px; min-width: 0; }
 .wbq-qa-item + .wbq-qa-item { border-top: 1px solid var(--q-line); }
 .wbq-qa-q { display: flex; align-items: flex-start; gap: 9px; }
 .wbq-qa-item .wbq-step {
@@ -161,7 +166,7 @@
   line-height: 1.55;
   overflow-wrap: anywhere;
 }
-.wbq-qa-opts { display: grid; gap: 5px; }
+.wbq-qa-opts { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 5px; }
 .wbq-qa button.wbq-answer {
   display: flex;
   align-items: flex-start;
@@ -211,6 +216,8 @@
 .wbq-qa-custom-in:focus, .wbq-qa-note-in:focus { outline: none; border-color: var(--q-blue); }
 .wbq-qa-note {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 4px;
   padding: 8px 12px;
   border-top: 1px solid var(--q-line);
@@ -233,6 +240,8 @@
 /* Subordinate secondary folder actions strip */
 .wbq-sec {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: 7px;
   padding: 8px 10px;
   margin: 0 0 9px;
@@ -242,9 +251,10 @@
 }
 .wbq-sec [hidden] { display: none; }
 .wbq-sec-label { font-size: 11.5px; font-weight: 550; color: var(--q-ink3); }
-.wbq-sec-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.wbq-sec-list { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
 .wbq-sec-btn {
   flex: 1 1 180px;
+  min-width: 0;
   display: grid;
   gap: 2px;
   text-align: left;
