@@ -218,6 +218,65 @@ class BatchedStatePersistenceTests(unittest.TestCase):
             self.assertEqual(st_pass["duration_samples"][-1], 21.0)
             self.assertEqual(st_pass["effective_duration_s"], 16.5)
 
+    def test_record_full_result_preserves_mid_run_commits_and_skips_error_samples(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp) / "state"
+            sr.mkdir()
+            t0 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
+            full_suite_batch.record_change(sr, "app", "sha1", now=t0)
+            # Mid-run commit lands while full suite for sha1 is running
+            full_suite_batch.record_change(sr, "app", "sha2", now=t0 + dt.timedelta(seconds=30))
+
+            # "error" and "no_tests" must NOT pollute duration_samples
+            st_err = full_suite_batch.record_full_result(
+                sr, "app", "sha1", duration_s=999.0, outcome="error", now=t0 + dt.timedelta(seconds=40)
+            )
+            self.assertEqual(st_err["duration_samples"], [])
+            st_none = full_suite_batch.record_full_result(
+                sr, "app", "sha1", duration_s=888.0, outcome="no_tests", now=t0 + dt.timedelta(seconds=45)
+            )
+            self.assertEqual(st_none["duration_samples"], [])
+
+            # Passing sha1 preserves sha2 in pending_commits instead of wiping it
+            st_pass = full_suite_batch.record_full_result(
+                sr,
+                "app",
+                "sha1",
+                duration_s=25.0,
+                outcome="passed",
+                started_at=t0 + dt.timedelta(seconds=5),
+                now=t0 + dt.timedelta(seconds=50),
+            )
+            self.assertEqual(st_pass["last_full_sha"], "sha1")
+            self.assertEqual(st_pass["pending_commits"], ["sha2"])
+            self.assertIsNotNone(st_pass["pending_since"])
+            self.assertEqual(st_pass["duration_samples"], [25.0])
+
+    def test_failed_sha_cooldown_prevents_hot_loop_until_schedule(self):
+        rc = {"full_suite": "batched", "batched": {"quiet_window_s": 60, "max_wait_s": 300, "schedule": "daily"}}
+        t0 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
+        state = {
+            "last_full_sha": "good0",
+            "last_failed_sha": "bad1",
+            "last_failed_at": "2026-12-25T10:00:00Z",
+            "pending_since": "2026-12-25T09:00:00Z",
+            "last_change_at": "2026-12-25T09:50:00Z",
+            "pending_commits": ["bad1"],
+        }
+        # Same broken SHA within schedule -> failed_cooldown (no drain or max_wait hot-loop)
+        d_cool = full_suite_batch.should_run_full_suite(
+            rc, state, current_head="bad1", active_runs_for_repo=0, now=t0 + dt.timedelta(minutes=30)
+        )
+        self.assertFalse(d_cool["run"])
+        self.assertEqual(d_cool["reason"], "failed_cooldown")
+
+        # Once schedule interval elapses, allow re-run
+        d_sched = full_suite_batch.should_run_full_suite(
+            rc, state, current_head="bad1", active_runs_for_repo=0, now=t0 + dt.timedelta(hours=25)
+        )
+        self.assertTrue(d_sched["run"])
+        self.assertEqual(d_sched["reason"], "schedule")
+
     def test_symlink_rejected_on_state_file_and_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
@@ -393,9 +452,26 @@ class RunTestsRunnerBatchedTests(unittest.TestCase):
                 self.assertEqual(run_tests.default_jobs(), 6)
             with mock.patch("os.cpu_count", return_value=4):
                 self.assertEqual(run_tests.default_jobs(), 4)
+            with mock.patch("os.cpu_count", return_value=2):
+                self.assertEqual(run_tests.default_jobs(), 2)
+            with mock.patch("os.cpu_count", return_value=1):
+                self.assertEqual(run_tests.default_jobs(), 1)
         with mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": "3"}, clear=True):
             with mock.patch("os.cpu_count", return_value=16):
                 self.assertEqual(run_tests.default_jobs(), 3)
+
+    def test_short_stem_does_not_trigger_partial_heuristic_match(self):
+        test_set = {
+            "dev/tests/test_alpha_mod.py",
+            "dev/tests/test_batched_full_suite.py",
+            "dev/tests/test_io_helper.py",
+        }
+        self.assertEqual(run_tests._heuristic_test_matches("core/a.py", test_set), [])
+        self.assertEqual(run_tests._heuristic_test_matches("core/io.py", test_set), [])
+        self.assertEqual(
+            run_tests._heuristic_test_matches("core/a.py", test_set | {"dev/tests/test_a.py"}),
+            ["dev/tests/test_a.py"],
+        )
 
 
 class BatchedFullSuiteIntegrationTests(unittest.TestCase):
@@ -557,10 +633,10 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(len(q.all()), 1)
 
-            # 3) Passing run clears pending state and subsequent tick skips as up_to_date
+            # 3) Passing run (after daily failure cooldown) clears pending state and subsequent tick skips as up_to_date
             out3: dict = {"warnings": [], "errors": []}
             autopilot._batched_full_suite_phase(
-                sr, ap_cfg, store, t_drain + dt.timedelta(seconds=10), out3,
+                sr, ap_cfg, store, t_drain + dt.timedelta(hours=25), out3,
                 admit=True,
                 resolve_repo=lambda name: repo if name == "loome" else None,
                 project_root=repo,
@@ -575,7 +651,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
 
             out4: dict = {"warnings": [], "errors": []}
             autopilot._batched_full_suite_phase(
-                sr, ap_cfg, store, t_drain + dt.timedelta(seconds=20), out4,
+                sr, ap_cfg, store, t_drain + dt.timedelta(hours=25, seconds=10), out4,
                 admit=True,
                 resolve_repo=lambda name: repo if name == "loome" else None,
                 project_root=repo,
@@ -583,6 +659,95 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
                 runner=failing_runner,
             )
             self.assertEqual(out4["batched_full_suite"]["skipped"][0]["reason"], "up_to_date")
+
+    def test_non_loome_cold_start_auto_records_and_launches_async_worker(self):
+        import autopilot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sr = base / "state"
+            sr.mkdir()
+            proj = base / "app"
+            (proj / ".loome" / "config").mkdir(parents=True)
+            (proj / "tests").mkdir(parents=True)
+            (proj / "tests" / "test_ok.py").write_text("import unittest\n", encoding="utf-8")
+            write_json(
+                proj / ".loome" / "config" / "project.json",
+                {
+                    "delivery": {
+                        "project": "app",
+                        "tests": {
+                            "app": {
+                                "files": ["tests/test_*.py"],
+                                "commands": {
+                                    "files": "python3 -m unittest",
+                                    "full": "python3 -c \"print('Ran 2 tests\\n\\nOK')\"",
+                                },
+                                "count": r"Ran (?P<total>\d+) tests?",
+                                "full_suite": "batched",
+                                "batched": {"quiet_window_s": 60, "max_wait_s": 300, "schedule": "daily"},
+                            }
+                        },
+                    }
+                },
+            )
+            subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True)
+            subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(proj), "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+            head_sha = subprocess.run(
+                ["git", "-C", str(proj), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+
+            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}}
+            store = autopilot.RunStore(autopilot.default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+            # Cold start: first tick auto-records head_sha and waits for quiet_window_s
+            out1: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t0, out1,
+                admit=True,
+                resolve_repo=lambda name: proj if name == "app" else None,
+                project_root=proj,
+            )
+            self.assertEqual(out1["batched_full_suite"]["skipped"][0]["reason"], "waiting")
+            st1 = full_suite_batch.load_state(sr, "app")
+            self.assertEqual(st1["pending_commits"], [head_sha])
+
+            # After quiet_window_s: launches detached async worker without blocking tick
+            out2: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t0 + dt.timedelta(seconds=90), out2,
+                admit=True,
+                resolve_repo=lambda name: proj if name == "app" else None,
+                project_root=proj,
+            )
+            self.assertEqual(out2["batched_full_suite"]["repos"]["app"]["action"], "launched")
+            worker_state_path = sr / "autopilot" / "batched-full-suite" / "app.json"
+            self.assertTrue(worker_state_path.is_file())
+            worker_pid = json.loads(worker_state_path.read_text(encoding="utf-8"))["pid"]
+
+            # Wait for detached worker to finish and reap on next tick
+            import time
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if not autopilot.liveness.pid_exists(worker_pid):
+                    break
+                time.sleep(0.05)
+            out3: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t0 + dt.timedelta(seconds=95), out3,
+                admit=True,
+                resolve_repo=lambda name: proj if name == "app" else None,
+                project_root=proj,
+            )
+            self.assertEqual(len(out3["batched_full_suite"]["ran"]), 1)
+            self.assertEqual(out3["batched_full_suite"]["ran"][0]["head"], head_sha)
+            st_final = full_suite_batch.load_state(sr, "app")
+            self.assertEqual(st_final["last_full_sha"], head_sha)
 
 
 if __name__ == "__main__":

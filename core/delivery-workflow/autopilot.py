@@ -563,7 +563,11 @@ def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
         if isinstance(sp_str, str) and sp_str:
             sp = Path(sp_str)
             try:
-                if not sp.is_symlink() and sp.parent.resolve() in (ap_dir(sr).resolve(), active_self_apply_dir(sr).resolve()):
+                sp_resolved = sp.resolve()
+                if not sp.is_symlink() and (
+                    sp_resolved == legacy_path.resolve()
+                    or sp.parent.resolve() == active_self_apply_dir(sr).resolve()
+                ):
                     sp.unlink(missing_ok=True)
             except OSError:
                 pass
@@ -574,7 +578,7 @@ def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
                     legacy_path.unlink(missing_ok=True)
             except OSError:
                 pass
-        for key in ("result_path", "staging_path", "spec_path", "pre_head_path"):
+        for key in ("result_path", "staging_path", "spec_path", "pre_head_path", "merge_target_path"):
             p_str = raw.get(key)
             if isinstance(p_str, str) and p_str:
                 try:
@@ -611,6 +615,7 @@ def _maintenance_view(raw: dict | None, now: dt.datetime | None = None,
         "kind": str(raw.get("kind") or "self-apply"),
         "run_id": raw.get("run_id"),
         "repo": raw.get("repo"),
+        "repo_name": raw.get("repo_name"),
         "branch": raw.get("branch"),
         "pid": pid,
         "pgid": raw.get("pgid"),
@@ -688,30 +693,6 @@ def _self_apply_lock_path(sr: Path) -> Path:
     return ap_dir(sr) / "self-apply.lock"
 
 
-def _is_self_apply_lock_held(sr: Path) -> bool:
-    """Return True when another process currently holds `self-apply.lock`."""
-    lp = _self_apply_lock_path(sr)
-    if lp.is_symlink() or not lp.is_file():
-        return False
-    fd = None
-    try:
-        fd = os.open(str(lp), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        fcntl.flock(fd, fcntl.LOCK_UN)
-        return False
-    except OSError:
-        return False
-    finally:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-
 def _read_repo_main_head(repo: str | Path | None) -> str | None:
     """Return the commit SHA of `refs/heads/main` in `repo`, or None if unreadable."""
     if not repo:
@@ -731,9 +712,41 @@ def _read_repo_main_head(repo: str | Path | None) -> str | None:
     return sha if proc.returncode == 0 and sha else None
 
 
-def _attach_post_merge_sha(result: dict, repo: str | None, base_head: str | None) -> dict:
-    """Preserve `sha` on synthesized self-apply failures if `main` already moved."""
-    if result.get("ok") or result.get("sha") or not repo or not base_head:
+def _attach_post_merge_sha(
+    result: dict,
+    repo: str | None,
+    base_head: str | None,
+    *,
+    merge_target_path: str | Path | None = None,
+) -> dict:
+    """Preserve `sha` on synthesized self-apply failures if this slot's target merged."""
+    if result.get("ok") or result.get("sha") or not repo:
+        return result
+    if merge_target_path:
+        mp = Path(merge_target_path)
+        if mp.is_symlink() or not mp.is_file():
+            return result
+        try:
+            target_sha = mp.read_text(encoding="utf-8").strip()
+        except OSError:
+            return result
+        if not re.fullmatch(r"[0-9a-fA-F]{40}", target_sha):
+            return result
+        try:
+            proc = subprocess.run(
+                ["git", "--no-replace-objects", "-C", str(repo), "merge-base", "--is-ancestor", target_sha, "refs/heads/main"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return result
+        if proc.returncode == 0:
+            return {**result, "sha": target_sha}
+        return result
+    if not base_head:
         return result
     current = _read_repo_main_head(repo)
     if current and current != base_head:
@@ -842,6 +855,7 @@ def _poll_one_self_apply(
         {"ok": False, "code": "apply_error", "detail": err_detail},
         raw.get("repo"),
         pre_head,
+        merge_target_path=raw.get("merge_target_path"),
     )
     return None, {
         "run_id": raw.get("run_id"),
@@ -886,7 +900,12 @@ def _launch_self_apply_async(
     cfg: dict | None = None,
 ) -> dict:
     """Spawn a detached self-apply maintenance worker and record its slot file under `active-self-apply/`."""
-    slot_dir = _private_dir(active_self_apply_dir(sr))
+    if ap_dir(sr).is_symlink():
+        raise OSError(f"refusing symlinked autopilot dir: {ap_dir(sr)}")
+    raw_slot_dir = active_self_apply_dir(sr)
+    if raw_slot_dir.is_symlink():
+        raise OSError(f"refusing symlinked active self-apply dir: {raw_slot_dir}")
+    slot_dir = _private_dir(raw_slot_dir)
     if slot_dir.is_symlink():
         raise OSError(f"refusing symlinked active self-apply dir: {slot_dir}")
     state_path = active_self_apply_slot_path(sr, run_id)
@@ -908,14 +927,21 @@ def _launch_self_apply_async(
     started_at = _iso(now or _utcnow())
     base_head = _read_repo_main_head(repo)
     slug = _slug(run_id)
-    logs = _private_dir(ap_dir(sr) / "logs")
-    maint_dir = _private_dir(ap_dir(sr) / "maintenance")
+    raw_logs = ap_dir(sr) / "logs"
+    if raw_logs.is_symlink():
+        raise OSError(f"refusing symlinked logs dir: {raw_logs}")
+    logs = _private_dir(raw_logs)
+    raw_maint = ap_dir(sr) / "maintenance"
+    if raw_maint.is_symlink():
+        raise OSError(f"refusing symlinked maintenance dir: {raw_maint}")
+    maint_dir = _private_dir(raw_maint)
     log_path = logs / f"self-apply-{slug}.log"
     spec_path = maint_dir / f"self-apply-{slug}.spec.json"
     staging_path = maint_dir / f"self-apply-{slug}.staging.json"
     result_path = maint_dir / f"self-apply-{slug}.result.json"
     pre_head_path = maint_dir / f"self-apply-{slug}.pre-head"
-    for stale in (staging_path, result_path, pre_head_path):
+    merge_target_path = maint_dir / f"self-apply-{slug}.merge-target"
+    for stale in (staging_path, result_path, pre_head_path, merge_target_path):
         try:
             if stale.exists() and not stale.is_symlink():
                 stale.unlink(missing_ok=True)
@@ -930,6 +956,7 @@ def _launch_self_apply_async(
         "origin": origin,
         "base_head": base_head,
         "pre_head_path": str(pre_head_path),
+        "merge_target_path": str(merge_target_path),
         "state_root": str(sr),
         "log_path": str(log_path),
         "staging_path": str(staging_path),
@@ -967,6 +994,7 @@ def _launch_self_apply_async(
         "origin": origin,
         "base_head": base_head,
         "pre_head_path": str(pre_head_path),
+        "merge_target_path": str(merge_target_path),
         "pid": proc.pid,
         "pgid": proc.pid,
         "pid_started_at": pid_started_at,
@@ -1021,20 +1049,23 @@ def _run_self_apply_exec(spec_path: str) -> int:
                 "detail": f"auto_accept is disabled for {spec['repo']}",
             }
         else:
-            out = self_apply_mod.apply(
-                spec["repo"],
-                spec["branch"],
-                origin=spec.get("origin") or "accepted",
-                merge_lock_path=lock_path,
-                state_root=sr,
-                repo_name=spec.get("repo_name"),
-                work_item_ref=spec.get("work_item_ref"),
-            )
+            mt_str = spec.get("merge_target_path")
+            apply_kwargs: dict[str, Any] = {
+                "origin": spec.get("origin") or "accepted",
+                "merge_lock_path": lock_path,
+                "state_root": sr,
+                "repo_name": spec.get("repo_name"),
+                "work_item_ref": spec.get("work_item_ref"),
+            }
+            if isinstance(mt_str, str) and mt_str:
+                apply_kwargs["merge_target_path"] = Path(mt_str)
+            out = self_apply_mod.apply(spec["repo"], spec["branch"], **apply_kwargs)
     except Exception as exc:  # noqa: BLE001
         out = _attach_post_merge_sha(
             {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"},
             spec.get("repo"),
             pre_apply_head or spec.get("base_head"),
+            merge_target_path=spec.get("merge_target_path"),
         )
     else:
         if not isinstance(out, dict):
@@ -1042,6 +1073,7 @@ def _run_self_apply_exec(spec_path: str) -> int:
                 {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"},
                 spec.get("repo"),
                 pre_apply_head or spec.get("base_head"),
+                merge_target_path=spec.get("merge_target_path"),
             )
     _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
     return 0 if out.get("ok") else 1
@@ -1189,6 +1221,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
             },
             spec.get("repo"),
             _read_pre_apply_head(sr, spec),
+            merge_target_path=spec.get("merge_target_path"),
         )
         _write_private_nofollow(result_path, json.dumps(fallback, ensure_ascii=False))
     wake.drop(sr, f"self-apply-{_slug(str(spec.get('run_id') or 'job'))}")
@@ -8535,7 +8568,6 @@ def _telemetry_triage_phase(
 def _batched_full_suite_repos(
     resolve_repo: Callable[[str], Path | None] | None,
     project_root: Path | str | Callable[[], Path | str | None] | None,
-    available_repos: Callable[[], list[dict]] | None,
 ) -> list[tuple[str, Path, dict, Any]]:
     """Discover `(repo_name, repo_path, rc, conf)` entries configured for `full_suite: "batched"`."""
     import config as cfg_mod
@@ -8593,17 +8625,32 @@ def _batched_full_suite_repos(
     return targets
 
 
+def _path_matches(raw_path: Any, target_resolved: Path) -> bool:
+    if not isinstance(raw_path, str) or not raw_path:
+        return False
+    try:
+        return Path(raw_path).resolve() == target_resolved
+    except OSError:
+        return raw_path == str(target_resolved)
+
+
 def _row_touches_repo(row: dict, repo_name: str, repo_path: Path) -> bool:
-    if row.get("repo_name") == repo_name or row.get("repo") == str(repo_path):
+    try:
+        target_resolved = repo_path.resolve()
+    except OSError:
+        target_resolved = repo_path
+    if row.get("repo_name") == repo_name or _path_matches(row.get("repo"), target_resolved):
         return True
     ap = _ap(_sa(row))
+    if ap.get("repo_name") == repo_name or _path_matches(ap.get("repo"), target_resolved):
+        return True
     item_repos = (ap.get("item") or {}).get("repos") or []
     if repo_name in item_repos:
         return True
     for entry in ap.get("repos") or []:
         if entry == repo_name:
             return True
-        if isinstance(entry, dict) and (entry.get("name") == repo_name or entry.get("repo") == str(repo_path)):
+        if isinstance(entry, dict) and (entry.get("name") == repo_name or _path_matches(entry.get("repo"), target_resolved)):
             return True
     return False
 
@@ -8615,15 +8662,34 @@ def _active_runs_for_repo(
     repo_path: Path,
     now: dt.datetime,
 ) -> int:
+    try:
+        target_resolved = repo_path.resolve()
+    except OSError:
+        target_resolved = repo_path
     count = 0
     for status in ("running", "queued"):
         for row in _rows(store, status):
             if _row_touches_repo(row, repo_name, repo_path):
                 count += 1
-    repo_str = str(repo_path)
+    seen_self_apply_ids: set[str] = set()
     for view in _read_active_self_applies(sr, now=now):
         v_repo = view.get("repo") or ""
-        if view.get("repo_name") == repo_name or v_repo == repo_str or Path(v_repo).name == repo_name:
+        if (
+            view.get("repo_name") == repo_name
+            or _path_matches(v_repo, target_resolved)
+            or (v_repo and Path(v_repo).name == repo_name)
+        ):
+            count += 1
+            rid = view.get("run_id")
+            if rid:
+                seen_self_apply_ids.add(str(rid))
+    for row in _rows(store, "ready"):
+        if row["run_id"] in seen_self_apply_ids:
+            continue
+        ap = _ap(_sa(row))
+        if (ap.get("self_apply_pending") or ap.get("phase") == "self_apply_waiting") and _row_touches_repo(
+            row, repo_name, repo_path
+        ):
             count += 1
     return count
 
@@ -8654,43 +8720,74 @@ def _run_batched_full_suite_cmd(
     head_sha: str,
     full_cmd: str,
     timeout_s: int,
+    *,
+    count_pattern: str | None = None,
 ) -> tuple[str, float, str]:
     tmp = Path(tempfile.mkdtemp(prefix="loome-full-suite-"))
     wt = tmp / "wt"
     wt_created = False
-    run_cwd = repo_path
     try:
         added = subprocess.run(
             ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(wt), head_sha],
             capture_output=True, text=True, timeout=60,
         )
-        if added.returncode == 0 and wt.is_dir():
-            wt_created = True
-            run_cwd = wt
+        if added.returncode != 0 or not wt.is_dir():
+            detail = (added.stderr or added.stdout or "").strip()[-500:]
+            return "error", 0.001, f"worktree_failed: {detail}"
+        wt_created = True
         env = dict(os.environ)
         if not env.get("LOOME_TEST_JOBS", "").strip():
             env["LOOME_TEST_JOBS"] = str(max(2, min(8, os.cpu_count() or 4)))
         t0 = time.monotonic()
+        proc: subprocess.Popen | None = None
+        timed_out = False
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 full_cmd,
                 shell=True,
-                cwd=str(run_cwd),
-                timeout=max(1, int(timeout_s)),
-                capture_output=True,
+                cwd=str(wt),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
+                start_new_session=True,
                 env=env,
             )
+            try:
+                out_txt, err_txt = proc.communicate(timeout=max(1, int(timeout_s)))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_pgid(proc.pid, grace_s=2.0, pinned=True)
+                try:
+                    out_txt, err_txt = proc.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    out_txt, err_txt = proc.communicate()
             duration_s = max(0.001, time.monotonic() - t0)
-            outcome = "passed" if proc.returncode == 0 else "failed"
-            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
+            combined = (out_txt or "") + ("\n" + err_txt if err_txt else "")
+            if timed_out:
+                return "error", duration_s, f"timed out after {timeout_s}s\n{combined}".strip()[-1000:]
+            if count_pattern:
+                import testing as testing_mod
+                counts = testing_mod.parse_counts(count_pattern, combined)
+                outcome = testing_mod.outcome_of(proc.returncode or 0, counts, timed_out=False)
+            else:
+                outcome = "passed" if proc.returncode == 0 else "failed"
+            tail = combined.strip()[-1000:]
             return outcome, duration_s, tail
-        except subprocess.TimeoutExpired:
-            duration_s = max(0.001, time.monotonic() - t0)
-            return "error", duration_s, f"timed out after {timeout_s}s"
         except OSError as exc:
             duration_s = max(0.001, time.monotonic() - t0)
             return "error", duration_s, str(exc)
+        finally:
+            if proc is not None and proc.poll() is None and _is_valid_pid(proc.pid):
+                _terminate_pgid(proc.pid, grace_s=1.0, pinned=True)
+                try:
+                    proc.wait(timeout=1.0)
+                except (subprocess.TimeoutExpired, OSError):
+                    pass
     finally:
         if wt_created:
             subprocess.run(
@@ -8775,6 +8872,275 @@ def _open_batched_regression_item(
     return res.get("id")
 
 
+def _batched_full_suite_dir(sr: Path) -> Path:
+    return ap_dir(sr) / "batched-full-suite"
+
+
+def _batched_full_suite_state_path(sr: Path, safe_repo: str) -> Path:
+    return _batched_full_suite_dir(sr) / f"{safe_repo}.json"
+
+
+def _launch_batched_full_suite_async(
+    sr: Path,
+    repo_name: str,
+    repo_path: Path,
+    head_sha: str,
+    full_cmd: str,
+    timeout_s: int,
+    *,
+    count_pattern: str | None,
+    decision: dict[str, Any],
+    state: dict[str, Any],
+    now: dt.datetime,
+) -> dict[str, Any]:
+    """Spawn a detached batched full-suite worker without holding `tick.lock`."""
+    import full_suite_batch
+
+    safe_repo = full_suite_batch.safe_repo_id(repo_name)
+    if ap_dir(sr).is_symlink():
+        raise OSError(f"refusing symlinked autopilot dir: {ap_dir(sr)}")
+    raw_bfs_dir = _batched_full_suite_dir(sr)
+    if raw_bfs_dir.is_symlink():
+        raise OSError(f"refusing symlinked batched-full-suite dir: {raw_bfs_dir}")
+    bfs_dir = _private_dir(raw_bfs_dir)
+    if bfs_dir.is_symlink():
+        raise OSError(f"refusing symlinked batched-full-suite dir: {bfs_dir}")
+    state_path = _batched_full_suite_state_path(sr, safe_repo)
+    if state_path.is_symlink():
+        raise OSError(f"refusing symlinked batched-full-suite state file: {state_path}")
+    raw_logs = ap_dir(sr) / "logs"
+    if raw_logs.is_symlink():
+        raise OSError(f"refusing symlinked logs dir: {raw_logs}")
+    logs = _private_dir(raw_logs)
+    raw_maint = ap_dir(sr) / "maintenance"
+    if raw_maint.is_symlink():
+        raise OSError(f"refusing symlinked maintenance dir: {raw_maint}")
+    maint_dir = _private_dir(raw_maint)
+
+    spec_path = maint_dir / f"batched-full-suite-{safe_repo}.spec.json"
+    result_path = maint_dir / f"batched-full-suite-{safe_repo}.result.json"
+    log_path = logs / f"batched-full-suite-{safe_repo}.log"
+    for stale in (result_path,):
+        try:
+            if stale.exists() and not stale.is_symlink():
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    started_at = _iso(now)
+    spec = {
+        "repo_name": repo_name,
+        "safe_repo": safe_repo,
+        "repo_path": str(repo_path),
+        "head_sha": head_sha,
+        "full_cmd": full_cmd,
+        "timeout_s": int(timeout_s),
+        "count_pattern": count_pattern,
+        "reason": decision["reason"],
+        "started_at": started_at,
+        "state_root": str(sr),
+        "result_path": str(result_path),
+    }
+    _write_private_nofollow(spec_path, json.dumps(spec, ensure_ascii=False))
+    cmd = [sys.executable, "-B", str(HERE / "autopilot.py"), "--batched-full-suite-worker", str(spec_path)]
+    env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
+    log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(log_fd, "ab") as log_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=log_fh,
+            start_new_session=True,
+            env=env,
+        )
+    raw = {
+        "kind": "batched-full-suite",
+        "repo_name": repo_name,
+        "safe_repo": safe_repo,
+        "repo_path": str(repo_path),
+        "head_sha": head_sha,
+        "reason": decision["reason"],
+        "full_cmd": full_cmd,
+        "started_at": started_at,
+        "pid": proc.pid,
+        "pgid": proc.pid,
+        "pid_started_at": liveness.process_started_at(proc.pid),
+        "boot_time": liveness.boot_time(None),
+        "spec_path": str(spec_path),
+        "result_path": str(result_path),
+        "log_path": str(log_path),
+        "state_path": str(state_path),
+        "last_full_sha": state.get("last_full_sha"),
+        "pending_commits": list(decision.get("pending_commits") or []),
+        "pending_items": list(decision.get("pending_items") or []),
+    }
+    try:
+        _write_private_nofollow(state_path, json.dumps(raw, ensure_ascii=False))
+    except BaseException:
+        _terminate_pgid(proc.pid, grace_s=1.0, pinned=True)
+        try:
+            proc.wait(timeout=1.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        raise
+    _log(sr, "batched_full_suite_launched", repo=repo_name, head=head_sha, pid=proc.pid, reason=decision["reason"])
+    return raw
+
+
+def _run_batched_full_suite_worker(spec_path: str) -> int:
+    """Detached worker: run batched full-suite in isolated worktree, write result, wake autopilot."""
+    sp = Path(spec_path)
+    spec = json.loads(sp.read_text(encoding="utf-8"))
+    sr = Path(spec["state_root"])
+    safe_repo = str(spec["safe_repo"])
+    result_path = Path(spec["result_path"])
+    outcome = "error"
+    duration_s: float | None = 0.001
+    tail = ""
+    try:
+        outcome, duration_s, tail = _run_batched_full_suite_cmd(
+            Path(spec["repo_path"]),
+            spec["head_sha"],
+            spec["full_cmd"],
+            int(spec["timeout_s"]),
+            count_pattern=spec.get("count_pattern"),
+        )
+    except Exception as exc:  # noqa: BLE001
+        outcome = "error"
+        duration_s = 0.001
+        tail = f"{type(exc).__name__}: {exc}"
+    payload = {
+        "repo_name": spec["repo_name"],
+        "head_sha": spec["head_sha"],
+        "reason": spec["reason"],
+        "full_cmd": spec["full_cmd"],
+        "started_at": spec.get("started_at"),
+        "outcome": outcome,
+        "duration_s": duration_s,
+        "tail": tail,
+        "finished_at": _iso(_utcnow()),
+    }
+    try:
+        _write_private_nofollow(result_path, json.dumps(payload, ensure_ascii=False))
+    finally:
+        wake.drop(sr, f"batched-full-suite-{safe_repo}")
+    return 0 if outcome == "passed" else 1
+
+
+def _poll_batched_full_suite_workers(
+    sr: Path,
+    targets_by_name: dict[str, tuple[str, Path, dict, Any]],
+    ready_reconcile_db: Any,
+    now: dt.datetime,
+    summary: dict[str, Any],
+) -> set[str]:
+    """Poll active detached batched full-suite workers; reap finished ones and return live repo names."""
+    import full_suite_batch
+
+    bfs_dir = _batched_full_suite_dir(sr)
+    live_repos: set[str] = set()
+    if bfs_dir.is_symlink() or not bfs_dir.is_dir():
+        return live_repos
+    boot_now = liveness.boot_time(None)
+    for sp in sorted(bfs_dir.glob("*.json")):
+        if sp.is_symlink():
+            continue
+        raw = _read_json_nofollow_dict(sp)
+        if not raw:
+            continue
+        repo_name = str(raw.get("repo_name") or "")
+        pid = raw.get("pid")
+        valid_pid = pid if _is_valid_pid(pid) else None
+        recorded_boot = raw.get("boot_time")
+        same_boot = not (recorded_boot and boot_now and recorded_boot != boot_now)
+        if valid_pid is not None and same_boot:
+            liveness.try_reap_child(valid_pid)
+        proc_state = liveness.check_process(
+            valid_pid,
+            raw.get("pid_started_at"),
+            recorded_boot=recorded_boot,
+            current_boot=boot_now,
+        )
+        if proc_state != "exited":
+            if repo_name:
+                live_repos.add(repo_name)
+                summary["repos"][repo_name] = {"action": "running", "head": raw.get("head_sha"), "pid": pid}
+                summary["skipped"].append({"repo": repo_name, "reason": "worker_running"})
+            continue
+
+        result = _read_json_dict_maintenance(sr, raw.get("result_path"))
+        head_sha = str((result or {}).get("head_sha") or raw.get("head_sha") or "")
+        reason = str((result or {}).get("reason") or raw.get("reason") or "drain")
+        full_cmd = str((result or {}).get("full_cmd") or raw.get("full_cmd") or "")
+        started_dt = _parse_iso_utc((result or {}).get("started_at") or raw.get("started_at"))
+        if result is not None:
+            outcome = str(result.get("outcome") or "error")
+            duration_s = result.get("duration_s")
+            tail = str(result.get("tail") or "")
+        else:
+            outcome = "error"
+            duration_s = None
+            tail = f"batched full-suite worker exited without writing result (pid {pid}, log: {raw.get('log_path') or ''})"
+
+        for p_str in (str(sp), raw.get("result_path"), raw.get("spec_path")):
+            if isinstance(p_str, str) and p_str:
+                p = Path(p_str)
+                try:
+                    if not p.is_symlink() and (_inside_maintenance_dir(sr, p_str) or p.parent.resolve() == bfs_dir.resolve()):
+                        p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        if not repo_name:
+            continue
+        full_suite_batch.record_full_result(
+            sr,
+            repo_name,
+            head_sha or None,
+            duration_s=duration_s,
+            outcome=outcome,
+            started_at=started_dt,
+            now=now,
+        )
+        entry: dict[str, Any] = {
+            "action": "run",
+            "reason": reason,
+            "head": head_sha,
+            "outcome": outcome,
+            "duration_s": duration_s,
+        }
+        if outcome == "passed":
+            summary["ran"].append({"repo": repo_name, "head": head_sha, "reason": reason, "duration_s": duration_s})
+        else:
+            target_info = targets_by_name.get(repo_name)
+            repo_conf = target_info[3] if target_info is not None else None
+            wi_id = _open_batched_regression_item(
+                repo_conf,
+                ready_reconcile_db,
+                repo_name=repo_name,
+                head_sha=head_sha,
+                reason=reason,
+                outcome=outcome,
+                full_cmd=full_cmd,
+                tail=tail,
+                state={"last_full_sha": raw.get("last_full_sha")},
+                pending_commits=list(raw.get("pending_commits") or []),
+                pending_items=list(raw.get("pending_items") or []),
+            )
+            if wi_id:
+                entry["work_item"] = wi_id
+            summary["failed"].append({
+                "repo": repo_name,
+                "head": head_sha,
+                "reason": reason,
+                "outcome": outcome,
+                **({"work_item": wi_id} if wi_id else {}),
+            })
+        summary["repos"][repo_name] = entry
+    return live_repos
+
+
 def _batched_full_suite_phase(
     sr: Path,
     cfg: dict,
@@ -8789,43 +9155,46 @@ def _batched_full_suite_phase(
     ready_reconcile_db: Any = None,
     runner: Callable[..., dict | None] | None = None,
 ) -> None:
+    del available_repos  # kept in signature for caller compatibility
     if not admit:
         return
     enabled, interval_s = _periodic_cfg(cfg, "batched_full_suite", 300)
-    if not enabled or not _periodic_due(sr, "batched_full_suite", interval_s, now):
+    if not enabled:
         return
     import full_suite_batch
 
-    targets = _batched_full_suite_repos(resolve_repo, project_root, available_repos)
+    targets = _batched_full_suite_repos(resolve_repo, project_root)
+    targets_by_name = {entry[0]: entry for entry in targets}
     summary: dict[str, Any] = {"repos": {}, "ran": [], "skipped": [], "failed": []}
-    for repo_name, repo_path, rc, repo_conf in targets:
-        head_sha = _read_clean_repo_head(repo_path)
-        if not head_sha:
-            summary["repos"][repo_name] = {"action": "skip", "reason": "dirty_or_unreadable"}
-            summary["skipped"].append({"repo": repo_name, "reason": "dirty_or_unreadable"})
-            continue
-        state = full_suite_batch.load_state(sr, repo_name)
-        active_count = _active_runs_for_repo(sr, store, repo_name, repo_path, now)
-        decision = full_suite_batch.should_run_full_suite(
-            rc, state, current_head=head_sha, active_runs_for_repo=active_count, now=now,
-        )
-        if not decision["run"]:
-            summary["repos"][repo_name] = {"action": "skip", "reason": decision["reason"], "head": head_sha}
-            summary["skipped"].append({"repo": repo_name, "reason": decision["reason"]})
-            continue
+    live_repos = _poll_batched_full_suite_workers(sr, targets_by_name, ready_reconcile_db, now, summary)
+    due = _periodic_due(sr, "batched_full_suite", interval_s, now)
+    if not due and not summary["ran"] and not summary["failed"]:
+        return
 
-        lock_path = _private_dir(ap_dir(sr)) / f"full-suite-{full_suite_batch.safe_repo_id(repo_name)}.lock"
-        lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                summary["repos"][repo_name] = {"action": "skip", "reason": "locked", "head": head_sha}
-                summary["skipped"].append({"repo": repo_name, "reason": "locked"})
+    if due:
+        for repo_name, repo_path, rc, repo_conf in targets:
+            if repo_name in live_repos:
+                continue
+            head_sha = _read_clean_repo_head(repo_path)
+            if not head_sha:
+                summary["repos"][repo_name] = {"action": "skip", "reason": "dirty_or_unreadable"}
+                summary["skipped"].append({"repo": repo_name, "reason": "dirty_or_unreadable"})
+                continue
+            state = full_suite_batch.load_state(sr, repo_name)
+            if head_sha != state.get("last_full_sha") and head_sha not in (state.get("pending_commits") or []):
+                state = full_suite_batch.record_change(sr, repo_name, head_sha, now=now)
+            active_count = _active_runs_for_repo(sr, store, repo_name, repo_path, now)
+            decision = full_suite_batch.should_run_full_suite(
+                rc, state, current_head=head_sha, active_runs_for_repo=active_count, now=now,
+            )
+            if not decision["run"]:
+                summary["repos"][repo_name] = {"action": "skip", "reason": decision["reason"], "head": head_sha}
+                summary["skipped"].append({"repo": repo_name, "reason": decision["reason"]})
                 continue
 
             full_cmd = str((rc.get("commands") or {}).get("full") or "")
             timeout_s = int(decision["timings"]["full_timeout_s"])
+            count_pattern = rc.get("count") if isinstance(rc.get("count"), str) else None
             if runner is not None:
                 res = runner(
                     repo_name=repo_name,
@@ -8838,51 +9207,61 @@ def _batched_full_suite_phase(
                 outcome = str(res.get("outcome") or ("passed" if res.get("ok") else "failed"))
                 duration_s = res.get("duration_s")
                 tail = str(res.get("tail") or res.get("detail") or "")
-            else:
-                outcome, duration_s, tail = _run_batched_full_suite_cmd(repo_path, head_sha, full_cmd, timeout_s)
-
-            full_suite_batch.record_full_result(
-                sr, repo_name, head_sha, duration_s=duration_s, outcome=outcome, now=now,
-            )
-            entry: dict[str, Any] = {
-                "action": "run",
-                "reason": decision["reason"],
-                "head": head_sha,
-                "outcome": outcome,
-                "duration_s": duration_s,
-            }
-            if outcome == "passed":
-                summary["ran"].append({"repo": repo_name, "head": head_sha, "reason": decision["reason"], "duration_s": duration_s})
-            else:
-                wi_id = _open_batched_regression_item(
-                    repo_conf,
-                    ready_reconcile_db,
-                    repo_name=repo_name,
-                    head_sha=head_sha,
-                    reason=decision["reason"],
-                    outcome=outcome,
-                    full_cmd=full_cmd,
-                    tail=tail,
-                    state=state,
-                    pending_commits=decision["pending_commits"],
-                    pending_items=decision["pending_items"],
+                full_suite_batch.record_full_result(
+                    sr, repo_name, head_sha, duration_s=duration_s, outcome=outcome, started_at=now, now=now,
                 )
-                if wi_id:
-                    entry["work_item"] = wi_id
-                summary["failed"].append({
-                    "repo": repo_name,
-                    "head": head_sha,
+                entry: dict[str, Any] = {
+                    "action": "run",
                     "reason": decision["reason"],
+                    "head": head_sha,
                     "outcome": outcome,
-                    **({"work_item": wi_id} if wi_id else {}),
-                })
-            summary["repos"][repo_name] = entry
-        finally:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            os.close(lock_fd)
+                    "duration_s": duration_s,
+                }
+                if outcome == "passed":
+                    summary["ran"].append({"repo": repo_name, "head": head_sha, "reason": decision["reason"], "duration_s": duration_s})
+                else:
+                    wi_id = _open_batched_regression_item(
+                        repo_conf,
+                        ready_reconcile_db,
+                        repo_name=repo_name,
+                        head_sha=head_sha,
+                        reason=decision["reason"],
+                        outcome=outcome,
+                        full_cmd=full_cmd,
+                        tail=tail,
+                        state=state,
+                        pending_commits=decision["pending_commits"],
+                        pending_items=decision["pending_items"],
+                    )
+                    if wi_id:
+                        entry["work_item"] = wi_id
+                    summary["failed"].append({
+                        "repo": repo_name,
+                        "head": head_sha,
+                        "reason": decision["reason"],
+                        "outcome": outcome,
+                        **({"work_item": wi_id} if wi_id else {}),
+                    })
+                summary["repos"][repo_name] = entry
+            else:
+                launched = _launch_batched_full_suite_async(
+                    sr,
+                    repo_name,
+                    repo_path,
+                    head_sha,
+                    full_cmd,
+                    timeout_s,
+                    count_pattern=count_pattern,
+                    decision=decision,
+                    state=state,
+                    now=now,
+                )
+                summary["repos"][repo_name] = {
+                    "action": "launched",
+                    "reason": decision["reason"],
+                    "head": head_sha,
+                    "pid": launched["pid"],
+                }
 
     _record_periodic(sr, "batched_full_suite", now, summary)
     out["batched_full_suite"] = summary
@@ -11600,4 +11979,6 @@ if __name__ == "__main__":
         sys.exit(_run_self_apply_worker(sys.argv[2]))
     if len(sys.argv) == 3 and sys.argv[1] == "--self-apply-exec":
         sys.exit(_run_self_apply_exec(sys.argv[2]))
+    if len(sys.argv) == 3 and sys.argv[1] == "--batched-full-suite-worker":
+        sys.exit(_run_batched_full_suite_worker(sys.argv[2]))
     sys.exit(2)

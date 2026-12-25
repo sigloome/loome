@@ -12,6 +12,7 @@ named here. Python standard library only.
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 import shlex
@@ -122,7 +123,10 @@ def policy(conf, repo: str, trigger: str | None = None, *, state_root: Path | No
     batched_timings = None
     if p == "batched":
         sr = _resolve_state_root(state_root)
-        state = full_suite_batch.load_state(sr, repo) if sr is not None else {}
+        try:
+            state = full_suite_batch.load_state(sr, repo) if sr is not None else {}
+        except ValueError as exc:
+            raise TestsError(str(exc), "config") from exc
         batched_timings = full_suite_batch.effective_timings(rc.get("batched"), state)
         is_small = bool(batched_timings["is_small_suite"])
     required = {
@@ -726,6 +730,7 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
                     commit if not dirty else None,
                     duration_s=duration,
                     outcome=outcome,
+                    started_at=dt.datetime.fromtimestamp(started, tz=dt.timezone.utc),
                 )
             except Exception:
                 pass

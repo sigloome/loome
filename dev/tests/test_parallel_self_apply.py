@@ -350,6 +350,53 @@ class TestTwoStageSelfApply(unittest.TestCase):
         self.assertEqual(out["code"], "check_failed")
         self.assertFalse((self.repo / "b.txt").exists())
 
+    def test_disjoint_review_reuse_refused_when_review_rules_changed(self) -> None:
+        """[WI-7c878b9a.AC3] Intervening change to AGENTS.md or reviewing-changes skill refuses review reuse."""
+        for rule_path in ("AGENTS.md", "core/skills/reviewing-changes/SKILL.md"):
+            with self.subTest(rule_path=rule_path):
+                bname = f"autopilot/rule-{rule_path.replace('/', '-')}"
+                self._branch(bname, ((f"file-{rule_path.replace('/', '-')}.txt", "x\n"),))
+
+                def fake_review(repo, r_base, r_sha, _rp=rule_path):
+                    self._advance_and_push_main(((_rp, "UPDATED RULES\n"),))
+                    return {"ok": True, "review": "reviews/r.json"}
+
+                with mock.patch.object(self_apply, "review_gate", side_effect=fake_review):
+                    out = self_apply.apply(
+                        self.repo,
+                        bname,
+                        run=self._default_run,
+                        home=self.home,
+                        merge_lock_path=self.lock_path,
+                    )
+                self.assertFalse(out["ok"])
+                self.assertEqual(out["code"], "main_moved")
+
+    def test_attach_post_merge_sha_uses_merge_target_path_not_peer_sha(self) -> None:
+        """[WI-7c878b9a.AC3] Peer merge during Slot A Stage A never misattributes peer's SHA to Slot A."""
+        base_head = _git(self.repo, "rev-parse", "main")
+        peer_sha = self._advance_and_push_main((("peer.txt", "peer\n"),))
+        mt_path = self.tmp / "slot-a.merge-target"
+
+        # Slot A crashed before Stage B merge -> no merge_target_path file -> must NOT attach peer_sha!
+        res_no_file = autopilot._attach_post_merge_sha(
+            {"ok": False, "code": "apply_error", "detail": "crashed"},
+            str(self.repo),
+            base_head,
+            merge_target_path=mt_path,
+        )
+        self.assertNotIn("sha", res_no_file)
+
+        # Slot A wrote merge_target_path with peer_sha (which IS an ancestor of main) -> attaches peer_sha
+        mt_path.write_text(peer_sha + "\n", encoding="utf-8")
+        res_with_file = autopilot._attach_post_merge_sha(
+            {"ok": False, "code": "push_failed", "detail": "net"},
+            str(self.repo),
+            base_head,
+            merge_target_path=mt_path,
+        )
+        self.assertEqual(res_with_file.get("sha"), peer_sha)
+
 
 class TestMultiSlotAutopilot(unittest.TestCase):
     def setUp(self) -> None:
@@ -573,6 +620,33 @@ class TestMultiSlotAutopilot(unittest.TestCase):
             out_paused = self._tick(reader=_StubReader(pressure="critical"))
             self.assertEqual(len(procs), 0)  # no new spawn
             self.assertTrue(any(s.get("run_id") == "r4" and s.get("reason") == "admission_paused" for s in out_paused["skipped"]))
+
+    def test_active_runs_for_repo_counts_single_repo_and_self_apply_waiting(self) -> None:
+        """[WI-7c878b9a.AC1][WI-7c878b9a.AC3] _active_runs_for_repo counts ap['repo'] and self_apply_waiting."""
+        store = RunStore(default_db_path(self.sr))
+        store.create_run(
+            run_id="run-bg",
+            kind="background",
+            status="running",
+            work_item_ref="WI-bg",
+            start_args={"autopilot": {"repo": str(self.repo)}},
+        )
+        store.create_run(
+            run_id="run-wait",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-wait",
+            start_args={"autopilot": {"repo": str(self.repo), "phase": "self_apply_waiting"}},
+        )
+        # Note: store.create_run with status="ready" above
+        count = autopilot._active_runs_for_repo(
+            self.sr,
+            store,
+            "loome",
+            self.repo,
+            dt.datetime(2026, 12, 25, 9, 0, 0, tzinfo=dt.timezone.utc),
+        )
+        self.assertEqual(count, 2)
 
 
 if __name__ == "__main__":

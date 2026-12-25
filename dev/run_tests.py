@@ -167,7 +167,7 @@ def _heuristic_test_matches(path: str, test_set: set[str]) -> list[str]:
         name = Path(tf).name
         if name == exact_name:
             exact.append(tf)
-        elif name.startswith("test_") and name.endswith(".py") and stem in name[5:-3]:
+        elif len(stem) >= 3 and name.startswith("test_") and name.endswith(".py") and stem in name[5:-3]:
             partial.append(tf)
     return exact or partial
 
@@ -476,7 +476,7 @@ def default_jobs() -> int:
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))
-    return max(1, min(8, max(4, cpus // 2)))
+    return max(1, min(cpus, 8, max(4, cpus // 2)))
 
 
 def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) -> list[dict]:
@@ -489,13 +489,18 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
     results: list[dict] = []
     lock = threading.Lock()
     script = str(Path(__file__).resolve())
-    # Strip ambient loome/git/host-home overrides so workers never inherit real state roots;
+    # Strip ambient loome/git/host-home/external-platform overrides so workers never inherit real state roots or credentials;
     # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS and LOOME_TEST_DATA_CLI).
+    isolated_home_ctx = tempfile.TemporaryDirectory(prefix="loome-test-home-")
+    isolated_home = isolated_home_ctx.name
     worker_env = {
         k: v for k, v in os.environ.items()
-        if (not k.startswith(("LOOME_", "GIT_")) or k.startswith("LOOME_TEST_")) and k not in HOST_HOME_VARS
+        if (not k.startswith(("LOOME_", "GIT_", "GITLAB_", "TAPD_", "EXT_SUITE_")) or k.startswith("LOOME_TEST_"))
+        and k not in HOST_HOME_VARS
     }
     worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    worker_env["HOME"] = isolated_home
+    worker_env["LOOME_HOME"] = str(Path(isolated_home) / ".loome")
     num_workers = max(1, min(jobs, len(test_ids)))
 
     def spawn_worker():
@@ -619,10 +624,13 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                 close_worker(proc, stderr_file)
 
     threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(num_workers)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        isolated_home_ctx.cleanup()
 
     # Drain any leftover items if every worker died on startup.
     while not work.empty():

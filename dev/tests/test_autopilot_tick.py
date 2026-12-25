@@ -1773,7 +1773,7 @@ class HooksTests(DeliveryTestCase):
         self.assertEqual(
             list(inspect.signature(self_apply.apply).parameters),
             ["repo", "branch", "origin", "run", "home", "sleep",
-             "merge_lock_path", "state_root", "repo_name", "work_item_ref"],
+             "merge_lock_path", "merge_target_path", "state_root", "repo_name", "work_item_ref"],
         )
 
     def test_ap_tick_intake_label_closure_gives_the_number_else_alias_else_none(self):

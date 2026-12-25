@@ -10,7 +10,10 @@ Python standard library only.
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
+import errno
+import fcntl
 import json
 import math
 import os
@@ -69,6 +72,27 @@ def _ensure_safe_state_dir(state_root: Path) -> Path:
     return state_dir
 
 
+@contextlib.contextmanager
+def _repo_lock(state_root: Path, repo: str):
+    """Acquire an exclusive per-repo flock under `<state-root>/test-suite-state/<safe-repo-id>.lock`."""
+    state_dir = _ensure_safe_state_dir(state_root)
+    lock_path = state_dir / f"{safe_repo_id(repo)}.lock"
+    _reject_symlink(lock_path)
+    fd = os.open(
+        str(lock_path),
+        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def _empty_state(repo: str) -> dict[str, Any]:
     return {
         "repo": repo,
@@ -76,6 +100,8 @@ def _empty_state(repo: str) -> dict[str, Any]:
         "last_full_at": None,
         "last_full_outcome": None,
         "last_full_duration_s": None,
+        "last_failed_sha": None,
+        "last_failed_at": None,
         "effective_duration_s": None,
         "duration_samples": [],
         "pending_since": None,
@@ -92,9 +118,16 @@ def load_state(state_root: Path, repo: str) -> dict[str, Any]:
     _reject_symlink(state_dir)
     path = state_path(state_root, repo)
     _reject_symlink(path)
-    if not path.exists():
+    try:
+        fd = os.open(str(path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
         return _empty_state(repo)
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"refusing symlinked test-suite state path: {path}") from exc
+        raise
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        raw = json.loads(fh.read())
     if not isinstance(raw, dict):
         raise ValueError(f"invalid test-suite state in {path}: expected JSON object")
     return {**_empty_state(repo), **raw, "repo": repo}
@@ -113,7 +146,6 @@ def save_state(state_root: Path, repo: str, state: dict[str, Any]) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(payload)
         os.replace(tmp_path, path)
-        os.chmod(path, 0o600)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -285,17 +317,18 @@ def record_change(
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Record a landed/merged change so the batched full-suite scheduler tracks it."""
-    state = load_state(state_root, repo)
-    ts = _iso(_now_utc(now))
-    if not state.get("pending_since"):
-        state["pending_since"] = ts
-    state["last_change_at"] = ts
-    if sha:
-        state["pending_commits"] = _append_unique_capped(state.get("pending_commits") or [], sha, _MAX_PENDING)
-    if work_item_ref:
-        state["pending_items"] = _append_unique_capped(state.get("pending_items") or [], work_item_ref, _MAX_PENDING)
-    save_state(state_root, repo, state)
-    return state
+    with _repo_lock(state_root, repo):
+        state = load_state(state_root, repo)
+        ts = _iso(_now_utc(now))
+        if not state.get("pending_since"):
+            state["pending_since"] = ts
+        state["last_change_at"] = ts
+        if sha:
+            state["pending_commits"] = _append_unique_capped(state.get("pending_commits") or [], sha, _MAX_PENDING)
+        if work_item_ref:
+            state["pending_items"] = _append_unique_capped(state.get("pending_items") or [], work_item_ref, _MAX_PENDING)
+        save_state(state_root, repo, state)
+        return state
 
 
 def record_full_result(
@@ -305,34 +338,56 @@ def record_full_result(
     *,
     duration_s: float | None,
     outcome: str,
+    started_at: dt.datetime | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Record a full-suite run outcome and duration sample; clear pending state on pass."""
-    state = load_state(state_root, repo)
-    ts = _iso(_now_utc(now))
-    samples = _valid_samples(state)
-    if (
-        duration_s is not None
-        and not isinstance(duration_s, bool)
-        and isinstance(duration_s, (int, float))
-        and math.isfinite(duration_s)
-        and float(duration_s) > 0
-    ):
-        dur = float(duration_s)
-        samples = (samples + [dur])[-_MAX_SAMPLES:]
-        state["last_full_duration_s"] = dur
-    state["duration_samples"] = samples
-    state["effective_duration_s"] = float(statistics.median(samples)) if samples else None
-    state["last_full_at"] = ts
-    state["last_full_outcome"] = outcome
-    if outcome == "passed" and sha:
-        state["last_full_sha"] = sha
-        state["pending_since"] = None
-        state["last_change_at"] = None
-        state["pending_commits"] = []
-        state["pending_items"] = []
-    save_state(state_root, repo, state)
-    return state
+    """Record a full-suite run outcome and duration sample; prune pending state up through `sha` on pass."""
+    with _repo_lock(state_root, repo):
+        state = load_state(state_root, repo)
+        ts = _iso(_now_utc(now))
+        samples = _valid_samples(state)
+        if (
+            outcome in ("passed", "failed")
+            and duration_s is not None
+            and not isinstance(duration_s, bool)
+            and isinstance(duration_s, (int, float))
+            and math.isfinite(duration_s)
+            and float(duration_s) > 0
+        ):
+            dur = float(duration_s)
+            samples = (samples + [dur])[-_MAX_SAMPLES:]
+            state["last_full_duration_s"] = dur
+        state["duration_samples"] = samples
+        state["effective_duration_s"] = float(statistics.median(samples)) if samples else None
+        state["last_full_at"] = ts
+        state["last_full_outcome"] = outcome
+        if outcome == "passed" and sha:
+            state["last_full_sha"] = sha
+            state["last_failed_sha"] = None
+            state["last_failed_at"] = None
+            pending_commits = [c for c in (state.get("pending_commits") or []) if isinstance(c, str) and c]
+            if sha in pending_commits:
+                idx = pending_commits.index(sha)
+                remaining_commits = pending_commits[idx + 1:]
+            else:
+                last_change_dt = _parse_iso(state.get("last_change_at"))
+                started_dt = _now_utc(started_at) if started_at is not None else None
+                if started_dt is not None and last_change_dt is not None and last_change_dt > started_dt:
+                    remaining_commits = pending_commits
+                else:
+                    remaining_commits = []
+            if remaining_commits:
+                state["pending_commits"] = remaining_commits
+            else:
+                state["pending_since"] = None
+                state["last_change_at"] = None
+                state["pending_commits"] = []
+                state["pending_items"] = []
+        elif outcome in ("failed", "error"):
+            state["last_failed_sha"] = sha
+            state["last_failed_at"] = ts
+        save_state(state_root, repo, state)
+        return state
 
 
 def _schedule_interval_s(schedule: str) -> float:
@@ -366,6 +421,26 @@ def should_run_full_suite(
         }
 
     now_dt = _now_utc(now)
+    schedule_str = str(rc.get("schedule") or batched_cfg["schedule"] or "daily")
+    schedule_s = _schedule_interval_s(schedule_str)
+
+    if state.get("last_failed_sha") == current_head:
+        last_failed = _parse_iso(state.get("last_failed_at"))
+        if last_failed is not None and (now_dt - last_failed).total_seconds() >= schedule_s:
+            return {
+                "run": True,
+                "reason": "schedule",
+                "timings": timings,
+                "pending_commits": pending_commits,
+                "pending_items": pending_items,
+            }
+        return {
+            "run": False,
+            "reason": "failed_cooldown",
+            "timings": timings,
+            "pending_commits": pending_commits,
+            "pending_items": pending_items,
+        }
 
     last_change = _parse_iso(state.get("last_change_at"))
     if active_runs_for_repo == 0 and last_change is not None:
@@ -389,10 +464,9 @@ def should_run_full_suite(
                 "pending_items": pending_items,
             }
 
-    schedule_str = str(rc.get("schedule") or batched_cfg["schedule"] or "daily")
     last_full = _parse_iso(state.get("last_full_at"))
     if last_full is not None:
-        if (now_dt - last_full).total_seconds() >= _schedule_interval_s(schedule_str):
+        if (now_dt - last_full).total_seconds() >= schedule_s:
             return {
                 "run": True,
                 "reason": "schedule",

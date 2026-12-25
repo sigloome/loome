@@ -18,6 +18,7 @@ Standard library only. Every command goes through `run`, so tests can replace it
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import fcntl
 import fnmatch
@@ -226,10 +227,33 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
     return {"ok": True, **notes}
 
 
+@contextlib.contextmanager
+def _optional_lock(lock_path: Path | None):
+    """Acquire an exclusive flock on `lock_path` when provided."""
+    if lock_path is None:
+        yield
+        return
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(
+        str(lock_path),
+        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
 def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
           run: Runner = _run, home: Path | None = None,
           sleep: Callable[[float], None] = time.sleep,
           merge_lock_path: Path | None = None,
+          merge_target_path: Path | None = None,
           state_root: Path | None = None,
           repo_name: str | None = None,
           work_item_ref: str | None = None) -> dict:
@@ -279,25 +303,28 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
         intervening_paths = [p for p in intervening.stdout.split("\0") if p]
         if not intervening_paths or not changed_set or not changed_set.isdisjoint(set(intervening_paths)):
             return False, _fail("main_moved", "main moved with overlapping files; the branch needs a new check and review")
+        if any(p == "AGENTS.md" or p.startswith("core/skills/reviewing-changes/") for p in intervening_paths):
+            return False, _fail("main_moved", "main moved review rules; the branch needs a new check and review")
         return True, None
 
-    problem = _checkout_problem(git)
-    if problem:
-        return problem
-    fetched = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
-    if fetched.returncode != 0:
-        return _fail("fetch_failed", _tail(fetched))
-    base = git("rev-parse", "main").stdout.strip()
-    if base != git("rev-parse", "FETCH_HEAD").stdout.strip():
-        return _fail("main_not_synced", "main and origin/main differ; sync them first")
     tmp = Path(tempfile.mkdtemp(prefix="loome-self-apply-"))
     wt = tmp / "wt"
-    lock_fd: int | None = None
     try:
-        # Stage A (unlocked): isolated worktree, rebase onto `base`, check.sh, review_gate.
-        added = git("worktree", "add", "--detach", str(wt), f"refs/heads/{branch}")
-        if added.returncode != 0:
-            return _fail("worktree_failed", _tail(added))
+        # Stage A snapshot (briefly locked when `merge_lock_path` is provided so `main`/worktree creation
+        # never races another slot's Stage B; released before rebase, check.sh, and review_gate).
+        with _optional_lock(merge_lock_path):
+            problem = _checkout_problem(git)
+            if problem:
+                return problem
+            fetched = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+            if fetched.returncode != 0:
+                return _fail("fetch_failed", _tail(fetched))
+            base = git("rev-parse", "main").stdout.strip()
+            if base != git("rev-parse", "FETCH_HEAD").stdout.strip():
+                return _fail("main_not_synced", "main and origin/main differ; sync them first")
+            added = git("worktree", "add", "--detach", str(wt), f"refs/heads/{branch}")
+            if added.returncode != 0:
+                return _fail("worktree_failed", _tail(added))
         tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         rebased = git("rebase", base, cwd=wt, timeout=300)
         if rebased.returncode != 0:
@@ -324,21 +351,22 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
         check_line = next(ln for ln in check.stdout.splitlines() if PASS_LINE in ln)
 
         # Before spending review tokens, verify `main` hasn't moved with overlapping files.
-        fetched_mid = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
-        if fetched_mid.returncode != 0:
-            return _fail("fetch_failed", _tail(fetched_mid))
-        problem = _checkout_problem(git)
-        if problem:
-            return problem
-        cur_main_mid = git("rev-parse", "main").stdout.strip()
-        fetch_head_mid = git("rev-parse", "FETCH_HEAD").stdout.strip()
-        if cur_main_mid != base or fetch_head_mid != base:
-            if merge_lock_path is None:
-                return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review")
-            ok_disjoint, err = _disjoint_moved_check(base, cur_main_mid, fetch_head_mid, changed_set)
-            if not ok_disjoint:
-                assert err is not None
-                return err
+        with _optional_lock(merge_lock_path):
+            fetched_mid = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+            if fetched_mid.returncode != 0:
+                return _fail("fetch_failed", _tail(fetched_mid))
+            problem = _checkout_problem(git)
+            if problem:
+                return problem
+            cur_main_mid = git("rev-parse", "main").stdout.strip()
+            fetch_head_mid = git("rev-parse", "FETCH_HEAD").stdout.strip()
+            if cur_main_mid != base or fetch_head_mid != base:
+                if merge_lock_path is None:
+                    return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review")
+                ok_disjoint, err = _disjoint_moved_check(base, cur_main_mid, fetch_head_mid, changed_set)
+                if not ok_disjoint:
+                    assert err is not None
+                    return err
 
         reviewed = review_gate(repo, base, sha)
         if reviewed.get("ok") is not True:
@@ -346,131 +374,141 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
         kept: dict = {"review": reviewed["review"], "check": check_line, "safety_paths": safety}
 
         # Stage B (serialized under `merge_lock_path` when provided): reconcile `main`, merge, push, reinstall, sync.
-        if merge_lock_path is not None:
-            merge_lock_path.parent.mkdir(parents=True, exist_ok=True)
-            lock_fd = os.open(
-                str(merge_lock_path),
-                os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
-            )
-            fcntl.flock(lock_fd, fcntl.LOCK_EX)
-
-        problem = _checkout_problem(git)
-        if problem:
-            return {**problem, **kept}
-        fetched_b = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
-        if fetched_b.returncode != 0:
-            return _fail("fetch_failed", _tail(fetched_b), **kept)
-        cur_main = git("rev-parse", "main").stdout.strip()
-        fetch_head = git("rev-parse", "FETCH_HEAD").stdout.strip()
-        if cur_main != fetch_head:
-            if merge_lock_path is not None and git("merge-base", "--is-ancestor", cur_main, fetch_head).returncode == 0:
-                ff = git("merge", "--ff-only", fetch_head)
-                if ff.returncode != 0:
+        with _optional_lock(merge_lock_path):
+            problem = _checkout_problem(git)
+            if problem:
+                return {**problem, **kept}
+            fetched_b = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+            if fetched_b.returncode != 0:
+                return _fail("fetch_failed", _tail(fetched_b), **kept)
+            cur_main = git("rev-parse", "main").stdout.strip()
+            fetch_head = git("rev-parse", "FETCH_HEAD").stdout.strip()
+            if cur_main != fetch_head:
+                if merge_lock_path is not None and git("merge-base", "--is-ancestor", cur_main, fetch_head).returncode == 0:
+                    ff = git("merge", "--ff-only", fetch_head)
+                    if ff.returncode != 0:
+                        return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
+                    cur_main = git("rev-parse", "main").stdout.strip()
+                else:
                     return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
-                cur_main = git("rev-parse", "main").stdout.strip()
-            else:
-                return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
 
-        target_sha = sha
-        target_base = base
-        if cur_main != base:
-            if merge_lock_path is None:
-                return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
-            ok_disjoint, err = _disjoint_moved_check(base, cur_main, fetch_head, changed_set)
-            if not ok_disjoint:
-                assert err is not None
-                return {**err, **kept}
-            rebased2 = git("rebase", "--onto", cur_main, base, cwd=wt, timeout=300)
-            if rebased2.returncode != 0:
-                git("rebase", "--abort", cwd=wt)
-                return _fail("rebase_conflict", _tail(rebased2), **kept)
-            new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
-            new_changed = git(
-                "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{cur_main}..{new_sha}", cwd=wt
-            )
-            if new_changed.returncode != 0:
-                return _fail("diff_failed", _tail(new_changed), **kept)
-            new_changed_set = {p for p in new_changed.stdout.split("\0") if p}
-            if new_changed_set != changed_set:
-                return _fail(
-                    "main_moved",
-                    "rebased file scope changed after disjoint rebase; the branch needs a new check and review",
-                    **kept,
+            target_sha = sha
+            target_base = base
+            if cur_main != base:
+                if merge_lock_path is None:
+                    return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
+                ok_disjoint, err = _disjoint_moved_check(base, cur_main, fetch_head, changed_set)
+                if not ok_disjoint:
+                    assert err is not None
+                    return {**err, **kept}
+                rebased2 = git("rebase", "--onto", cur_main, base, cwd=wt, timeout=300)
+                if rebased2.returncode != 0:
+                    git("rebase", "--abort", cwd=wt)
+                    return _fail("rebase_conflict", _tail(rebased2), **kept)
+                new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
+                new_changed = git(
+                    "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{cur_main}..{new_sha}", cwd=wt
                 )
-            check2 = run(["sh", str(wt / "dev" / "check.sh"), "--changed", cur_main], CHECK_TIMEOUT)
-            if check2.returncode != 0 or PASS_LINE not in (check2.stdout or ""):
-                return _fail("check_failed", _tail(check2), **kept)
-            fetched_c = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
-            if fetched_c.returncode != 0:
-                return _fail("fetch_failed", _tail(fetched_c), **kept)
-            if {git("rev-parse", ref).stdout.strip() for ref in ("main", "FETCH_HEAD")} != {cur_main}:
-                return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
-            kept["check"] = next(ln for ln in check2.stdout.splitlines() if PASS_LINE in ln)
-            kept["review_reused_after_disjoint_rebase"] = True
-            kept["reviewed_base"] = base
-            kept["reviewed_sha"] = sha
-            kept["merged_base"] = cur_main
-            target_sha = new_sha
-            target_base = cur_main
+                if new_changed.returncode != 0:
+                    return _fail("diff_failed", _tail(new_changed), **kept)
+                new_changed_set = {p for p in new_changed.stdout.split("\0") if p}
+                if new_changed_set != changed_set:
+                    return _fail(
+                        "main_moved",
+                        "rebased file scope changed after disjoint rebase; the branch needs a new check and review",
+                        **kept,
+                    )
+                check2 = run(["sh", str(wt / "dev" / "check.sh"), "--changed", cur_main], CHECK_TIMEOUT)
+                if check2.returncode != 0 or PASS_LINE not in (check2.stdout or ""):
+                    return _fail("check_failed", _tail(check2), **kept)
+                fetched_c = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
+                if fetched_c.returncode != 0:
+                    return _fail("fetch_failed", _tail(fetched_c), **kept)
+                if {git("rev-parse", ref).stdout.strip() for ref in ("main", "FETCH_HEAD")} != {cur_main}:
+                    return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
+                kept["check"] = next(ln for ln in check2.stdout.splitlines() if PASS_LINE in ln)
+                kept["review_reused_after_disjoint_rebase"] = True
+                kept["reviewed_base"] = base
+                kept["reviewed_sha"] = sha
+                kept["merged_base"] = cur_main
+                target_sha = new_sha
+                target_base = cur_main
 
-        ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        rollback_ref = f"{ROLLBACK_PREFIX}{ts}-{target_base[:8]}"
-        ref_proc = git("update-ref", rollback_ref, target_base)
-        if ref_proc.returncode != 0:
-            return _fail("rollback_ref_failed", _tail(ref_proc), **kept)
-        kept["rollback_ref"] = rollback_ref
-        kept["rollback_base"] = target_base
-        merged = git("merge", "--ff-only", target_sha)
-        if merged.returncode != 0:
-            return _fail("merge_failed", _tail(merged), **kept)
-        if git("rev-parse", "main").stdout.strip() != target_sha:
-            return _fail("merge_failed", "main did not move to the checked commit", **kept)
+            ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            rollback_ref = f"{ROLLBACK_PREFIX}{ts}-{target_base[:8]}"
+            ref_proc = git("update-ref", rollback_ref, target_base)
+            if ref_proc.returncode != 0:
+                return _fail("rollback_ref_failed", _tail(ref_proc), **kept)
+            kept["rollback_ref"] = rollback_ref
+            kept["rollback_base"] = target_base
+            if merge_target_path is not None:
+                if merge_target_path.is_symlink():
+                    return _fail("merge_target_failed", f"refusing symlinked merge target path: {merge_target_path}", **kept)
+                merge_target_path.parent.mkdir(parents=True, exist_ok=True)
+                mt_fd, mt_tmp_name = tempfile.mkstemp(prefix=".merge-target-", dir=str(merge_target_path.parent))
+                mt_tmp = Path(mt_tmp_name)
+                try:
+                    os.fchmod(mt_fd, 0o600)
+                    with os.fdopen(mt_fd, "w", encoding="utf-8") as mt_fh:
+                        mt_fh.write(target_sha + "\n")
+                    os.replace(mt_tmp, merge_target_path)
+                except BaseException:
+                    try:
+                        mt_tmp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    raise
+            merged = git("merge", "--ff-only", target_sha)
+            if merged.returncode != 0:
+                return _fail("merge_failed", _tail(merged), **kept)
+            if git("rev-parse", "main").stdout.strip() != target_sha:
+                return _fail("merge_failed", "main did not move to the checked commit", **kept)
 
-        effective_sr = state_root
-        if effective_sr is None:
-            env_sr = (os.environ.get("LOOME_STATE_ROOT") or "").strip()
-            if env_sr:
-                effective_sr = Path(env_sr)
-        if effective_sr is not None:
-            try:
-                import full_suite_batch
-                full_suite_batch.record_change(
-                    effective_sr,
-                    repo_name or repo.name,
-                    target_sha,
-                    work_item_ref=work_item_ref,
-                )
-            except (OSError, ValueError):
-                pass
+            effective_sr = state_root
+            if effective_sr is None:
+                env_sr = (os.environ.get("LOOME_STATE_ROOT") or "").strip()
+                if env_sr:
+                    effective_sr = Path(env_sr)
+                else:
+                    try:
+                        import config as cfg_mod
+                        effective_sr = cfg_mod.state_root()
+                    except Exception:
+                        effective_sr = None
+            if effective_sr is not None:
+                try:
+                    import full_suite_batch
+                    full_suite_batch.record_change(
+                        effective_sr,
+                        repo_name or repo.name,
+                        target_sha,
+                        work_item_ref=work_item_ref,
+                    )
+                except (OSError, ValueError):
+                    pass
 
-        git("worktree", "remove", "--force", str(wt))
-        shutil.rmtree(tmp, ignore_errors=True)
-        # Merged as rebased commits, so the local ref is no longer needed, unless it gained commits meanwhile.
-        # Git also keeps a branch that is checked out in a worktree.
-        gone = git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip and git("branch", "-D", branch).returncode == 0
-        kept["branch_kept"] = not gone
-        pushed = git_retry("push", "origin", f"{target_sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
-        if pushed.returncode != 0:
-            return _fail("push_failed", _tail(pushed), sha=target_sha, **kept)
-        installed = home / ".loome" / "install" / "loome.py"
-        done = install(repo, installed, run)
-        if not done.pop("ok"):
-            return _fail(done.pop("code"), done.pop("detail"), sha=target_sha, **done, **kept)
-        kept.update(done)
-        synced = run([sys.executable, str(installed), "sync"], STEP_TIMEOUT)
-        if synced.returncode != 0:
-            return _fail("sync_failed", _tail(synced), sha=target_sha, **kept)
-        return {"ok": True, "sha": target_sha, **kept}
+            git("worktree", "remove", "--force", str(wt))
+            shutil.rmtree(tmp, ignore_errors=True)
+            # Merged as rebased commits, so the local ref is no longer needed, unless it gained commits meanwhile.
+            # Git also keeps a branch that is checked out in a worktree.
+            gone = git("rev-parse", f"refs/heads/{branch}").stdout.strip() == tip and git("branch", "-D", branch).returncode == 0
+            kept["branch_kept"] = not gone
+            pushed = git_retry("push", "origin", f"{target_sha}:refs/heads/main", timeout=STEP_TIMEOUT)  # only what was reviewed
+            if pushed.returncode != 0:
+                return _fail("push_failed", _tail(pushed), sha=target_sha, **kept)
+            installed = home / ".loome" / "install" / "loome.py"
+            done = install(repo, installed, run)
+            if not done.pop("ok"):
+                return _fail(done.pop("code"), done.pop("detail"), sha=target_sha, **done, **kept)
+            kept.update(done)
+            synced = run([sys.executable, str(installed), "sync"], STEP_TIMEOUT)
+            if synced.returncode != 0:
+                return _fail("sync_failed", _tail(synced), sha=target_sha, **kept)
+            return {"ok": True, "sha": target_sha, **kept}
     finally:
         if wt.exists():
             git("worktree", "remove", "--force", str(wt))
         shutil.rmtree(tmp, ignore_errors=True)
-        if lock_fd is not None:
-            try:
-                fcntl.flock(lock_fd, fcntl.LOCK_UN)
-            finally:
-                os.close(lock_fd)
 
 
 def rollback(repo: str | Path, ref: str, *, run: Runner = _run, home: Path | None = None,
@@ -579,8 +617,19 @@ def for_command(repo: Path | None, branch: str, *, origin: str = "accepted") -> 
     if branch == "main" or known.returncode != 0:
         raise SelfApplyError("usage", f"{branch!r} is not a local branch of {repo} to merge into main")
     os.chdir(Path.home())  # `doctor` and the state root choose their install from the directory
+    sr: Path | None = None
     try:
-        out = apply(repo, branch) if origin == "accepted" else apply(repo, branch, origin=origin)
+        import config as cfg_mod
+        cand = cfg_mod.state_root()
+        if cand is not None and not cand.is_symlink():
+            cand.mkdir(parents=True, exist_ok=True)
+            if cand.is_dir() and os.access(cand, os.W_OK):
+                sr = cand
+    except Exception:
+        sr = None
+    lock_path = (sr / "autopilot" / "self-apply.lock") if sr is not None else None
+    try:
+        out = apply(repo, branch, origin=origin, merge_lock_path=lock_path, state_root=sr)
     except Exception as exc:  # noqa: BLE001 - the caller gets a code, as in the tick
         raise SelfApplyError("apply_error", f"{type(exc).__name__}: {exc}") from exc
     if not out["ok"]:

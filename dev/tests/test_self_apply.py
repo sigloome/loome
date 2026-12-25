@@ -529,7 +529,13 @@ class CommandTests(Base):
         out = io.StringIO()
         real = self_apply.apply
         with mock.patch.object(self_apply, "apply",
-                               lambda repo, branch: real(repo, branch, run=self.run_cmd, home=self.home)), \
+                               lambda repo, branch, **kw: real(
+                                   repo,
+                                   branch,
+                                   run=self.run_cmd,
+                                   home=self.home,
+                                   **{k: v for k, v in kw.items() if k not in ("run", "home")},
+                               )), \
                 contextlib.redirect_stdout(out):
             code = delivery.main(["self-apply", *argv])
         return code, json.loads(out.getvalue())
