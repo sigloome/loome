@@ -107,13 +107,18 @@ def _status_path(state_root: Path, project: str) -> Path:
     return state_root / "feedback" / f"trigger-{tag}.status.json"
 
 
-def _spawn(config: Path, state_root: Path, lock_fd: int) -> None:
+def _spawn(config: Path, state_root: Path, lock_fd: int, project: str | None = None) -> None:
     """Start the reconcile detached, through this script's `--run` mode, which records how it ended.
 
     The wrapper inherits (and so keeps) the lock descriptor until the reconcile exits.
     """
     env = dict(os.environ, LOOME_STATE_ROOT=str(state_root))
-    status = _status_path(state_root, str(config.parents[2].resolve()))
+    proj_key = project
+    if not proj_key:
+        import signals as signals_mod  # noqa: PLC0415
+
+        proj_key = str(signals_mod.resolve_canonical_repo_root(config.parents[2]))
+    status = _status_path(state_root, proj_key)
     subprocess.Popen(
         [sys.executable, "-B", str(Path(__file__).resolve()), "--run", str(status), "--", *child_argv(config)],
         cwd=str(config.parents[2]), env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -170,7 +175,10 @@ def start_if_due(plan: dict, state_root: Path, *, now: float | None = None, spaw
             return "recent"
         signals_mod._write_atomic(stamp_path, json.dumps({"started_at": ts, "project": plan["project"]}) + "\n",
                                   mode=0o600)
-        spawn(plan["config"], state_root, fd)
+        if spawn is _spawn:
+            spawn(plan["config"], state_root, fd, plan["project"])
+        else:
+            spawn(plan["config"], state_root, fd)
         return "started"
     finally:
         os.close(fd)  # the child's inherited copy keeps the lock until it exits

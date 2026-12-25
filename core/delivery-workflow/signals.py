@@ -271,36 +271,40 @@ _AUTOPILOT_WORKTREE_MARKER = "/autopilot/worktrees/"
 _WRAPPER_SPAN, _OUTPUT_SPAN = 160, 100
 
 
-def strip_ephemeral_tool_error_meta(text: str) -> str:
-    """Remove per-call wrapper timestamps (e.g. `Created At: ...`) from tool_error text."""
+def strip_ephemeral_tool_error_meta(text: str, *, collapse_ws: bool = False) -> str:
+    """Remove per-call wrapper timestamps (e.g. `Created At: ...`) from tool_error text.
+
+    Preserves line boundaries by default so credential redaction (`_MULTI_FIELD_RE`) runs first.
+    """
     if not text:
         return ""
     cleaned = _CREATED_AT_META_RE.sub("", text)
-    return " ".join(cleaned.split())
+    return " ".join(cleaned.split()) if collapse_ws else cleaned
 
 
 def resolve_canonical_repo_root(path: Path) -> Path:
     """Resolve a linked git worktree path back to its main repository root (pure file read)."""
-    resolved = Path(path).resolve()
+    try:
+        resolved = Path(path).resolve()
+    except OSError:
+        return Path(path)
     git_marker = resolved / ".git"
-    if git_marker.is_file():
+    if git_marker.is_symlink() or not git_marker.is_file():
+        return resolved
+    try:
+        text = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return resolved
+    if text.startswith("gitdir:"):
+        raw_dir = text.split(":", 1)[1].strip()
+        gd = Path(raw_dir)
         try:
-            text = git_marker.read_text(encoding="utf-8", errors="replace").strip()
-        except OSError:
-            return resolved
-        if text.startswith("gitdir:"):
-            raw_dir = text.split(":", 1)[1].strip()
-            gd = Path(raw_dir)
-            if not gd.is_absolute():
-                gd = (resolved / gd).resolve()
-            else:
-                try:
-                    gd = gd.resolve()
-                except OSError:
-                    return resolved
+            gd = (gd if gd.is_absolute() else (resolved / gd)).resolve()
             # Standard linked worktree layout: <main>/.git/worktrees/<name>
             if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
                 return gd.parent.parent.parent.resolve()
+        except OSError:
+            return resolved
     return resolved
 
 
@@ -376,7 +380,9 @@ def validate_event(event: dict) -> dict:
         if isinstance(raw_features, dict):
             feats_copy = dict(raw_features)
             if isinstance(feats_copy.get("command_head"), str):
-                feats_copy["command_head"] = strip_ephemeral_tool_error_meta(feats_copy["command_head"])
+                feats_copy["command_head"] = strip_ephemeral_tool_error_meta(
+                    feats_copy["command_head"], collapse_ws=True
+                )
             if feats_copy.get("error_class") in (None, "", "tool_error"):
                 # Hosts emit the literal "tool_error"; derive the real class here so every host shares one rule.
                 feats_copy["error_class"] = classify_tool_error(redact(detail_raw, MAX_DETAIL))
@@ -881,7 +887,6 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
         versions = list(dict.fromkeys(e["subject_version"] for e in evs_sorted if e.get("subject_version")))
         samples = list(dict.fromkeys(e["detail"] for e in evs_sorted if e.get("detail")))[:3]
         crosses = len(win) >= eff["group_count"] and len(win_sessions) >= eff["group_sessions"]
-        first_feats = evs_sorted[0].get("features") if isinstance(evs_sorted[0].get("features"), dict) else {}
         group_entry = {
             "fingerprint": fp,
             "kind": ev_kind,
@@ -899,10 +904,12 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
             "crosses_threshold": crosses,
             "route": "audit" if ev_kind in AUDIT_ROUTED_KINDS else "intake",
         }
-        if first_feats.get("tool"):
-            group_entry["tool"] = first_feats["tool"]
-        if first_feats.get("error_class"):
-            group_entry["error_class"] = first_feats["error_class"]
+        for key in ("tool", "error_class", "command_head"):
+            for ev in evs_sorted:
+                feats = ev.get("features")
+                if isinstance(feats, dict) and feats.get(key):
+                    group_entry[key] = feats[key]
+                    break
         groups.append(group_entry)
 
     groups.sort(key=lambda g: (-int(g["crosses_threshold"]), -g["window_count"], g["fingerprint"]))
@@ -946,28 +953,48 @@ def gc_trigger_files(state_root: Path, *, max_age_days: int = 7, now: float | No
 
     removed = 0
     for tag, paths in by_tag.items():
-        try:
-            newest = max(p.stat().st_mtime for p in paths)
-        except OSError:
-            continue
-        if newest >= cutoff:
-            continue
         lock_path = fdir / f"trigger-{tag}.lock"
         fd = None
-        if lock_path.is_file() and not lock_path.is_symlink():
+        if lock_path.is_symlink():
+            continue
+        if lock_path.is_file():
             try:
                 fd = os.open(str(lock_path), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if os.fstat(fd).st_ino != lock_path.stat().st_ino:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    os.close(fd)
+                    continue
             except OSError:
                 if fd is not None:
                     os.close(fd)
                 continue
         try:
+            # Re-stat every file under the lock before deciding to delete.
+            mtimes = []
             for p in paths:
+                if p.is_symlink():
+                    mtimes = []
+                    break
+                try:
+                    mtimes.append(p.stat().st_mtime)
+                except OSError:
+                    continue
+            if not mtimes or max(mtimes) >= cutoff:
+                continue
+            # Unlink non-lock files first, and unlink `.lock` last while holding the lock.
+            non_locks = [p for p in paths if p != lock_path]
+            for p in non_locks:
                 try:
                     if not p.is_symlink():
                         p.unlink(missing_ok=True)
                         removed += 1
+                except OSError:
+                    pass
+            if lock_path in paths and not lock_path.is_symlink():
+                try:
+                    lock_path.unlink(missing_ok=True)
+                    removed += 1
                 except OSError:
                     pass
         finally:

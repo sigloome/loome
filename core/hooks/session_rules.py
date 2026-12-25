@@ -577,8 +577,11 @@ def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, obj
                 if isinstance(rec_doc, dict):
                     projects = rec_doc.get("projects")
                     if isinstance(projects, dict):
-                        canon_key = str(signals_mod.resolve_canonical_repo_root(Path(proj_key)))
-                        proj_rec = projects.get(canon_key) or projects.get(proj_key)
+                        if top is not None:
+                            canon_key = str(signals_mod.resolve_canonical_repo_root(Path(proj_key)))
+                            proj_rec = projects.get(canon_key) or projects.get(proj_key)
+                        else:
+                            proj_rec = projects.get(proj_key)
                     else:
                         proj_rec = rec_doc
                     if isinstance(proj_rec, dict):

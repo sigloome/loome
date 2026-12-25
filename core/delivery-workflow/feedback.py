@@ -88,13 +88,23 @@ def _project_key(conf) -> str:
     return "default"
 
 
+_NON_ERROR_EXIT1_PROBES = frozenset({"grep", "rg", "egrep", "fgrep", "diff", "cmp", "test", "[", "[["})
+
+
 def _is_noisy_bash_exit1(group: dict) -> bool:
-    """True for generic Bash Exit code 1 tool_error groups (e.g. grep/diff/test exit 1)."""
+    """True only for Bash exit_1 tool_error groups on known non-error probe commands."""
     if group.get("kind") != "tool_error":
         return False
     tool = str(group.get("tool") or "").strip().lower()
     err_cls = str(group.get("error_class") or "").strip().lower()
-    return tool == "bash" and err_cls == "exit_1"
+    if tool != "bash" or err_cls != "exit_1":
+        return False
+    head = str(group.get("command_head") or "").strip()
+    if not head:
+        return False
+    first_tok = head.split()[0]
+    cmd_base = first_tok.rsplit("/", 1)[-1].lower()
+    return cmd_base in _NON_ERROR_EXIT1_PROBES
 
 
 BACKLOG_ACTIONS = frozenset({"derive_checks_for_decisions"})
@@ -706,7 +716,7 @@ def reconcile(
             for ck in db.q(kind="check"):
                 reason = ck["data"].get("retired_reason")
                 dismissed = isinstance(reason, str) and reason.strip().lower().startswith("expected:")
-                if ck["data"].get("status") != "retired" or dismissed:
+                if ck["data"].get("status") == "retired" and dismissed:
                     for raw_ref in ck["data"].get("derived_from") or []:
                         if isinstance(raw_ref, str) and raw_ref.startswith("fp:"):
                             dismissed_check_fps.add(raw_ref[3:])
