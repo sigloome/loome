@@ -18,10 +18,16 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
+
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 from data import label, numbers
 import full_suite_batch
@@ -470,14 +476,14 @@ def last_failed_files(db, repo: str, stage: str = "diff") -> set[str]:
 
 
 def scope_matches(scopes: list[str], repo: str, rel: str) -> bool:
-    """True when any `<repo>:<glob>` scope in `scopes` covers `repo:rel`."""
+    """True when any `<repo>:<glob>` or `<repo>@<branch>:<glob>` scope in `scopes` covers `repo:rel`."""
     if not repo or not rel:
         return False
     for s in scopes or ():
-        if not isinstance(s, str):
+        if not isinstance(s, str) or ":" not in s:
             continue
-        s_repo, sep, g = s.partition(":")
-        if sep and s_repo == repo and (g in ("", "**") or glob_re(g).match(rel)):
+        s_repo, _s_branch, g = store_model.parse_scope(s)
+        if s_repo == repo and (g in ("", "**") or glob_re(g).match(rel)):
             return True
     return False
 

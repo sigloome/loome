@@ -16,7 +16,13 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
+
+_STORE_DIR = Path(__file__).resolve().parents[3] / "core" / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 D_ROW = re.compile(r"^\|\s*(D-\d+)\s*\|")
 STORY_LINK = re.compile(r"\[([^\]]+)\]\(https://www\.tapd\.cn/\d+/prong/stories/view/(\d+)\)")
@@ -32,26 +38,15 @@ D_REF = re.compile(r"D-\d+")
 T_REF = re.compile(r"(?<![A-Za-z0-9])T-\d+")
 REPO_ROW = re.compile(r"^\|\s*\[([\w.-]+)/([\w.-]+)\]\(")
 TYPE_PREFIX = re.compile(r"^\s*\[(product|technical|process)\]\s*", re.I)
-VALID_TYPES = ("product", "technical", "process")
-VALID_WORK_ITEM_TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
-PRIVATE_FEEDBACK_FIELDS = ("channel_origin", "reports", "prep", "callbacks", "rule_match", "repro_attempt")
+VALID_TYPES = store_model.DECISION_TYPES
+VALID_WORK_ITEM_TYPES = store_model.WORK_ITEM_TYPES
+PRIVATE_FEEDBACK_FIELDS = store_model.PRIVATE_ONLY_WORK_ITEM_FIELDS
 LEGACY_STATE_MAP = {
     "new": "intake",
-    "intake": "intake",
-    "needs_info": "needs_info",
-    "deferred": "deferred",
     "accepted": "ready",
     "draft": "ready",
-    "ready": "ready",
     "linked": "in_progress",
-    "in_progress": "in_progress",
-    "verifying": "verifying",
-    "released": "released",
-    "done": "done",
-    "declined": "declined",
-    "duplicate": "duplicate",
-    "cancelled": "cancelled",
-    "archived": "archived",
+    **{s: s for s in store_model.WORK_ITEM_STATES},
 }
 
 

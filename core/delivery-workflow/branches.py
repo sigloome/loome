@@ -38,6 +38,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unicodedata
@@ -45,6 +46,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Callable, Iterable
+
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 import branch_sync
 import personal_main
@@ -133,10 +139,7 @@ def _contains(repo: Path, ref: str, sha: str) -> bool:
 
 def _matches(repo: str, branch: str, pattern: str) -> bool:
     """`branch-glob` or `repo-glob:branch-glob` (a branch name cannot hold a colon)."""
-    head, sep, tail = pattern.partition(":")
-    if sep and not fnmatch.fnmatchcase(repo, head):
-        return False
-    return fnmatch.fnmatchcase(branch, tail if sep else head)
+    return store_model.match_branch_pattern(repo, branch, pattern)
 
 
 def _within(path: str, root: str) -> bool:

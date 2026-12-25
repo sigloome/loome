@@ -90,7 +90,7 @@ def remap_repos(repos: list[str] | None, target_branch: str) -> list[str]:
     for entry in repos or ():
         if not isinstance(entry, str) or not entry:
             continue
-        repo = entry.partition(":")[0]
+        repo, _ = store_model.parse_repo_ref(entry)
         if not repo:
             continue
         mapped = f"{repo}:{target_branch}"

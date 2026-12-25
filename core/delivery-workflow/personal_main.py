@@ -19,10 +19,16 @@ import re
 import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 import config as cfg
 
@@ -251,12 +257,23 @@ def _has_unmerged_patches(repo: Path, base_sha: str, branch_sha: str) -> bool:
     return any(line.startswith("+ ") for line in cherry.stdout.splitlines())
 
 
-def _is_excluded_branch(name: str, target_branch: str, base_short: str, prefix: str, user: str) -> bool:
+def _is_excluded_branch(
+    name: str,
+    target_branch: str,
+    base_short: str,
+    prefix: str,
+    user: str,
+    *,
+    repo_name: str = "",
+    delivery_cfg: dict | None = None,
+) -> bool:
     if name == target_branch or name == base_short or name in RESERVED_BRANCHES:
         return True
     for bad in EXCLUDED_PREFIXES:
         if name.startswith(bad):
             return True
+    if delivery_cfg is not None and store_model.is_branch_protected(repo_name, name, delivery_cfg):
+        return True
     # Keep this user's own session branches `<prefix>/<user>/*` (other than `/master`),
     # but exclude other users' personal branches under `<prefix>/`.
     if name.startswith(f"{prefix}/") and not name.startswith(f"{prefix}/{user}/"):
@@ -280,6 +297,8 @@ def _discover_branches(
     prefix: str,
     user: str,
     explicit_branches: list[str] | None,
+    *,
+    delivery_cfg: dict | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[str]]:
     """Return (selected_branches, subsumed_branches, warnings)."""
     warnings: list[str] = []
@@ -315,7 +334,10 @@ def _discover_branches(
             if "\t" not in line:
                 continue
             name, sha = line.split("\t", 1)
-            if _is_excluded_branch(name, target_branch, base_short, prefix, user):
+            if _is_excluded_branch(
+                name, target_branch, base_short, prefix, user,
+                repo_name=_canonical_repo_name(repo), delivery_cfg=delivery_cfg,
+            ):
                 continue
             if not _has_unmerged_patches(repo, base_sha, sha):
                 continue
@@ -517,7 +539,8 @@ def status(
     target = validate_target_branch(repo, resolved_prefix, resolved_user)
     base_ref, base_sha, base_short = _resolve_base(repo, clean_remote, base)
     selected, subsumed, warnings = _discover_branches(
-        repo, base_sha, base_short, target, resolved_prefix, resolved_user, branches
+        repo, base_sha, base_short, target, resolved_prefix, resolved_user, branches,
+        delivery_cfg=getattr(conf, "delivery", None),
     )
     local_tip = _ref_sha(repo, f"refs/heads/{target}")
     has_remote = _remote_exists(repo, clean_remote)
@@ -585,7 +608,8 @@ def sync(
 
     base_ref, base_sha, base_short = _resolve_base(repo, clean_remote, base)
     selected, subsumed, disc_warnings = _discover_branches(
-        repo, base_sha, base_short, target, resolved_prefix, resolved_user, branches
+        repo, base_sha, base_short, target, resolved_prefix, resolved_user, branches,
+        delivery_cfg=getattr(conf, "delivery", None),
     )
     warnings.extend(disc_warnings)
 

@@ -11,7 +11,14 @@ import datetime as dt
 import math
 import re
 import shlex
+import sys
+from pathlib import Path
 from urllib.parse import quote
+
+_STORE_DIR = Path(__file__).resolve().parents[3] / "core" / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 TABLE_CAP = 12      # rows per group in "Waiting on me"
 GRAPH_WI_CAP = 20
@@ -339,7 +346,10 @@ def _hierarchy(snap: dict) -> list[str]:
 # -- (c) status board ----------------------------------------------------------------------
 
 _RUN_COLUMNS = ("queued", "running", "waiting", "ready", "manual", "failed")
-_WI_COLUMNS = ("intake", "needs_info", "ready", "in_progress", "verifying", "deferred")
+_WI_COLUMNS = tuple(
+    s for s in ("intake", "needs_info", "ready", "in_progress", "verifying", "deferred")
+    if s in store_model.WORK_ITEM_STATES
+)
 
 
 def _kanban(columns: list[tuple[str, str, list[str]]]) -> list[str]:

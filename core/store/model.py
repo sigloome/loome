@@ -5,6 +5,7 @@ Tool-agnostic; Python standard library only.
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
@@ -289,6 +290,65 @@ def branch_stage(branch: str) -> str:
     return "dev"
 
 
+def parse_repo_ref(entry: str) -> tuple[str, str | None]:
+    """Parse `<repo>` or `<repo>:<branch>` into `(repo, branch_or_none)`."""
+    if not isinstance(entry, str):
+        return "", None
+    repo, sep, branch = entry.partition(":")
+    if not sep:
+        return repo.strip(), None
+    return repo.strip(), (branch.strip() or None)
+
+
+def parse_scope(entry: str) -> tuple[str, str | None, str]:
+    """Parse `<repo>:<glob>` or `<repo>@<branch>:<glob>` into `(repo, branch_or_none, glob)`."""
+    if not isinstance(entry, str):
+        return "", None, ""
+    lhs, sep, rhs = entry.partition(":")
+    lhs = lhs.strip()
+    if "@" in lhs:
+        repo, branch = lhs.split("@", 1)
+        repo = repo.strip()
+        branch = branch.strip() or None
+    else:
+        repo, branch = lhs, None
+    return repo, branch, (rhs.strip() if sep else "")
+
+
+def match_branch_pattern(repo: str, branch: str, pattern: str) -> bool:
+    """Match `branch` (in `repo`) against a `branch-glob` or `repo-glob:branch-glob` pattern."""
+    if not isinstance(pattern, str) or not pattern or not isinstance(branch, str) or not branch:
+        return False
+    head, sep, tail = pattern.partition(":")
+    if sep and not fnmatch.fnmatchcase(repo, head):
+        return False
+    return fnmatch.fnmatchcase(branch, tail if sep else head)
+
+
+def is_branch_protected(
+    repo: str,
+    branch: str,
+    delivery_cfg: dict | None = None,
+    *,
+    include_requirements: bool = False,
+) -> bool:
+    """Return True when `branch` in `repo` matches `delivery.branches.protect` (and optionally `requirements`)."""
+    if not isinstance(branch, str) or not branch or not isinstance(delivery_cfg, dict):
+        return False
+    section = delivery_cfg.get("branches")
+    if not isinstance(section, dict):
+        return False
+    protect = section.get("protect")
+    patterns = [p for p in protect if isinstance(p, str) and p] if isinstance(protect, list) else []
+    if include_requirements:
+        reqs = section.get("requirements")
+        if isinstance(reqs, dict):
+            for ps in reqs.values():
+                if isinstance(ps, list):
+                    patterns.extend(p for p in ps if isinstance(p, str) and p)
+    return any(match_branch_pattern(repo, branch, pat) for pat in patterns)
+
+
 def _check_branch_pair(repo: str, branch: str, raw: str) -> None:
     if (not repo or not branch
             or any(c.isspace() for c in repo) or any(c.isspace() for c in branch)
@@ -323,9 +383,14 @@ def extract_branches(data: dict) -> list[tuple[str, str]]:
 
 
 def derive_stage(kind: str, data: dict) -> str | None:
-    """Derive a record's stage from branch references in `repos`/`scopes` or `release` kind."""
+    """Derive a record's stage from branch references in `repos`/`scopes`, top-level `branch`, or `release` kind."""
     branches = extract_branches(data)
     stages = {branch_stage(branch) for _, branch in branches}
+    top_branch = data.get("branch")
+    if isinstance(top_branch, str) and top_branch.strip():
+        tb = top_branch.strip()
+        if not any(b == tb for _, b in branches):
+            stages.add(branch_stage(tb))
     if len(stages) > 1:
         raise ModelError(
             "invalid",

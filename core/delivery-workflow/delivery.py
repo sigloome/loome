@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import fnmatch
 import hashlib
 import json
 import os
@@ -77,7 +78,7 @@ from core.handoff import routing as handoff_routing  # noqa: E402
 from core.runner import model_tiers as model_tiers_mod  # noqa: E402
 from core.workflow import autopilot_config, scheduling_history, slot_sizing, wake as wake_files  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path, request_digest, validate_request_id  # noqa: E402
-from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
+from model import PROMOTED_WORK_ITEM_STATES, lead, parse_repo_ref  # noqa: E402
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
@@ -1882,6 +1883,9 @@ def _emit_collected_intake_events(
 
 def resolve_repo(root: Path, name: str) -> Path | None:
     """The local checkout of a logical repo: from the project's registry, else next to the project."""
+    repo_name, _branch = parse_repo_ref(name)
+    if not repo_name:
+        return None
     sys.path.insert(0, str(LOOME_ROOT / "install"))
     try:
         from loome_install import repos as repos_mod
@@ -1891,9 +1895,9 @@ def resolve_repo(root: Path, name: str) -> Path | None:
     finally:
         sys.path.pop(0)
     for rel in rels:
-        if Path(rel).name == name and (root / rel).is_dir():
+        if Path(rel).name == repo_name and (root / rel).is_dir():
             return (root / rel).resolve()
-    sibling = root.parent / name
+    sibling = root.parent / repo_name
     return sibling.resolve() if sibling.is_dir() else None
 
 
@@ -1959,7 +1963,7 @@ def repro_cannot(conf, sr):
             return off
         if conf is not None:
             repos = item.get("repos") or []
-            if any(not r or resolve_repo(conf.root, r) is None for r in repos):
+            if any(not parse_repo_ref(r)[0] or resolve_repo(conf.root, r) is None for r in repos):
                 return "repo_not_resolvable"
         return None
     return why
@@ -4290,14 +4294,14 @@ def _linked_requirement_branches_for(conf, db_conn, rec: dict | None,
             if isinstance(k, str) and k in req_map and k not in req_keys:
                 req_keys.append(k)
     branches: list[str] = []
-    allowed_repos = set(repo_names) if repo_names else None
+    allowed_repos = {parse_repo_ref(r)[0] for r in repo_names if parse_repo_ref(r)[0]} if repo_names else None
     for rk in req_keys:
         for pat in req_map.get(rk) or []:
             if not isinstance(pat, str):
                 continue
             head, sep, tail = pat.partition(":")
             if sep:
-                if allowed_repos is not None and head not in allowed_repos:
+                if allowed_repos is not None and not any(fnmatch.fnmatchcase(r, head) for r in allowed_repos):
                     continue
                 branch = tail
             else:
@@ -4329,6 +4333,7 @@ def autopilot_hooks(a) -> dict:
 
     def repo_branches(repo_name: str, item: dict | None = None) -> list[str]:
         """Active requirement branches for `repo_name` plus explicit branches mentioned on `item`."""
+        target_repo, _ = parse_repo_ref(repo_name)
         req_map = _requirement_branches_map()
         candidates: list[str] = []
         for patterns in req_map.values():
@@ -4339,7 +4344,7 @@ def autopilot_hooks(a) -> dict:
                     continue
                 head, sep, tail = pat.partition(":")
                 if sep:
-                    if head != repo_name:
+                    if not target_repo or not fnmatch.fnmatchcase(target_repo, head):
                         continue
                     branch = tail
                 else:
@@ -5080,10 +5085,20 @@ def run_branches(a):
             rr = None
         return ready_reconcile_mod.reconcile(sr, db=data_mod.Data(a.db), apply=a.apply, resolve_repo=rr), []
     if a.brcmd == "sync":
-        return branch_sync_mod.sync_all(sr, repos=a.repo, check_only=a.check_only), []
+        delivery_cfg = None
+        try:
+            delivery_cfg = cfg.load(a.config).delivery
+        except cfg.ConfigError:
+            delivery_cfg = None
+        return branch_sync_mod.sync_all(sr, repos=a.repo, check_only=a.check_only, delivery_cfg=delivery_cfg), []
     if a.brcmd == "push":
+        delivery_cfg = None
+        try:
+            delivery_cfg = cfg.load(a.config).delivery
+        except cfg.ConfigError:
+            delivery_cfg = None
         return branch_push.push(sr, testing.RunLookup(data_mod.Data(a.db)), repo_arg=a.repo, branch=a.branch,
-                                remote=a.remote, run_refs=a.run, dry_run=a.dry_run)
+                                remote=a.remote, run_refs=a.run, dry_run=a.dry_run, delivery_cfg=delivery_cfg)
     conf, db = cfg.load(a.config), data_mod.Data(a.db, no_sync=True)
     if a.brcmd == "overview":
         return branches_mod.overview(conf, sr, db, roots=a.root, limit=a.limit)
@@ -5153,6 +5168,11 @@ def run_worktree(a):
     if a.wtcmd == "unbind":
         return worktree_bind_mod.unbind_worktree(sr, a.path)
     if a.wtcmd == "gc":
+        delivery_cfg = None
+        try:
+            delivery_cfg = cfg.load(a.config).delivery
+        except cfg.ConfigError:
+            delivery_cfg = None
         return worktree_gc_mod.gc(
             sr,
             db=data_mod.Data(a.db),
@@ -5160,6 +5180,7 @@ def run_worktree(a):
             roots=a.root,
             stale_days=a.stale_days,
             artifact_strip_days=a.artifact_days,
+            delivery_cfg=delivery_cfg,
         )
     if a.wtcmd == "list-unbound":
         roots = a.root

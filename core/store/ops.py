@@ -15,8 +15,8 @@ import uuid
 from model import (BRIEF_TEXT_FIELDS, KINDS, PRIVATE_KINDS, PRIVATE_ONLY_WORK_ITEM_FIELDS,
                    PROMOTED_WORK_ITEM_STATES, STAGE_ORDER, UNSTAGED, UNTYPED, ModelError,
                    _brief_name_from, alias_of, canonical, deterministic_id, is_private, kind_of,
-                   make_version, matches_project, new_id, now, parse_repo_ref, user_number, uuid7,
-                   validate, validate_id, validate_rel, work_item_projection)
+                   make_version, matches_project, new_id, now, parse_repo_ref, parse_scope,
+                   user_number, uuid7, validate, validate_id, validate_rel, work_item_projection)
 
 EXPORT_SCHEMA = 1
 
@@ -468,7 +468,7 @@ def _ref(db, ident: str) -> dict:
 def _in_repo(data: dict, repo: str) -> bool:
     """A record belongs to a repo when it lists it in `repos` (with optional :branch) or has a scope in it."""
     return any(parse_repo_ref(r)[0] == repo for r in data.get("repos", [])) or any(
-        scope.partition(":")[0].partition("@")[0] == repo for scope in data.get("scopes", []))
+        parse_scope(scope)[0] == repo for scope in data.get("scopes", []))
 
 
 def _glob_re(pattern: str) -> re.Pattern:
@@ -498,11 +498,10 @@ def _matches_path(scopes: list[str], path: str) -> bool:
     if not sep or not repo or not rel:
         return False
     for scope in scopes or ():
-        if not isinstance(scope, str):
+        if not isinstance(scope, str) or ":" not in scope:
             continue
-        s_repo_branch, s_sep, glob = scope.partition(":")
-        s_repo = s_repo_branch.partition("@")[0]
-        if s_sep and s_repo == repo and (glob in ("", "**") or _glob_re(glob).match(rel)):
+        s_repo, _s_branch, glob = parse_scope(scope)
+        if s_repo == repo and (glob in ("", "**") or _glob_re(glob).match(rel)):
             return True
     return False
 

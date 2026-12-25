@@ -10,10 +10,14 @@ import datetime as dt
 import json
 import os
 import re
+import sys
 import tempfile
 from pathlib import Path
 
-import sys
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 from data import DataError, label, numbers
 import findings as findings_mod
 import pipeline as pipeline_mod
@@ -113,10 +117,10 @@ def _parse_derived_ref(ref: str) -> tuple[str, str, str | None]:
 
 
 def _parse_scope(scope: str) -> tuple[str, str]:
-    repo, sep, glob = scope.partition(":")
-    if not sep or not repo.strip() or not glob.strip():
+    repo, _branch, glob = store_model.parse_scope(scope)
+    if ":" not in scope or not repo or not glob:
         raise ChecksError(f"scope {scope!r} must be <repo>:<path glob>", "usage")
-    return repo.strip(), glob.strip()
+    return repo, glob
 
 
 def _normalize_glob(glob: str) -> str:
@@ -160,14 +164,18 @@ def _scope_wider(check_scopes: list[str], upstream_scopes: list[str]) -> bool:
         return False
     up_by_repo: dict[str, list[str]] = {}
     for s in upstream_scopes:
-        r, sep, g = s.partition(":")
-        if sep and r and g:
+        if not isinstance(s, str) or ":" not in s:
+            continue
+        r, _b, g = store_model.parse_scope(s)
+        if r and g:
             up_by_repo.setdefault(r, []).append(g)
     if not up_by_repo:
         return False
     for s in check_scopes:
-        r, sep, g = s.partition(":")
-        if not sep or not r:
+        if not isinstance(s, str) or ":" not in s:
+            continue
+        r, _b, g = store_model.parse_scope(s)
+        if not r:
             continue
         up_globs = up_by_repo.get(r)
         if not up_globs:
@@ -201,8 +209,10 @@ def requires_person_approval(
                 reasons.append("guard touches permissions, hooks or always-on rules")
     repos: list[str] = []
     for s in scopes or []:
-        r, sep, g = s.partition(":")
-        if not sep or not r:
+        if not isinstance(s, str) or ":" not in s:
+            continue
+        r, _b, g = store_model.parse_scope(s)
+        if not r:
             continue
         if r not in repos:
             repos.append(r)
@@ -295,12 +305,16 @@ def _check_ident_keys(rec: dict) -> set[str]:
 
 def _scopes_overlap(a: list[str], b: list[str]) -> bool:
     for sa in a or ():
-        ra, seqa, ga = sa.partition(":")
-        if not seqa or not ra:
+        if not isinstance(sa, str) or ":" not in sa:
+            continue
+        ra, _ba, ga = store_model.parse_scope(sa)
+        if not ra:
             continue
         for sb in b or ():
-            rb, seqb, gb = sb.partition(":")
-            if not seqb or ra != rb:
+            if not isinstance(sb, str) or ":" not in sb:
+                continue
+            rb, _bb, gb = store_model.parse_scope(sb)
+            if ra != rb:
                 continue
             if ga == gb or _is_whole_repo_glob(ga) or _is_whole_repo_glob(gb):
                 return True

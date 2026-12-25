@@ -58,32 +58,28 @@ CONDITIONS = ("source", "requester", "assignee", "type", "kind", "space", "proje
 RULE_ACTIONS = ("accept", "triage", "block_auto_start")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 IMMEDIATE_PRIORITIES = ("P0", "P1")
-STATES = (
-    "intake",
-    "needs_info",
-    "deferred",
-    "ready",
-    "in_progress",
-    "verifying",
-    "released",
-    "done",
-    "declined",
-    "duplicate",
-    "cancelled",
-    "archived",
-)
+STATES = store_model.WORK_ITEM_STATES
 OPEN_STATES = ("intake", "needs_info", "ready", "deferred")
-PROMOTED_STATES = frozenset(("ready", "in_progress", "verifying", "released", "done"))
-PRIVATE_ONLY_FIELDS = (
-    "channel_origin",
-    "reports",
-    "prep",
-    "callbacks",
-    "rule_match",
-    "repro_attempt",
-    "attachments",
-)
+PROMOTED_STATES = store_model.PROMOTED_WORK_ITEM_STATES
+PRIVATE_ONLY_FIELDS = store_model.PRIVATE_ONLY_WORK_ITEM_FIELDS
 PRIVATE_ONLY_SET = frozenset(PRIVATE_ONLY_FIELDS)
+
+
+def _repos_match_filter(item_repos: list[str] | tuple[str, ...], wanted: list[str]) -> bool:
+    """Match `item_repos` entries (`<repo>` or `<repo>:<branch>`) against requested repo filters."""
+    for entry in item_repos or ():
+        if not isinstance(entry, str) or not entry:
+            continue
+        repo, _branch = store_model.parse_repo_ref(entry)
+        for w in wanted:
+            if not isinstance(w, str) or not w:
+                continue
+            if ":" in w:
+                if entry == w:
+                    return True
+            elif repo and repo == w:
+                return True
+    return False
 SIDECAR_PROVENANCE_FALLBACK_FIELDS = ("summary", "requester", "links", "ref", "source", "history")
 DECISIONS = {
     "accept": "ready",
@@ -2941,7 +2937,7 @@ class WorkItems:
             and (not assignees or i.get("assignee") in assignees)
             and (not auto_start or i.get("auto_start") is True)
             and (not reason_code or i.get("reason_code") == reason_code)
-            and (not repos or any(r in i.get("repos", []) for r in repos))
+            and (not repos or _repos_match_filter(i.get("repos", []), repos))
             and (not types or i.get("type") in types)
             and (visibility is None or i.get("visibility") == visibility)
             and (parent_id is None
@@ -3152,7 +3148,7 @@ class WorkItems:
             and (i.get("bucket") or DEFAULT_BUCKET) == DEFAULT_BUCKET
             and i.get("auto_start") is True
             and (not assignees or i.get("assignee") in assignees)
-            and (not repos or any(r in i.get("repos", []) for r in repos))
+            and (not repos or _repos_match_filter(i.get("repos", []), repos))
         ]
         rec_map, blockers = self._enrich_links(items)
         pre_out_map = self._pre_release_links_from(rec_map, items)

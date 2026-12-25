@@ -23,8 +23,14 @@ import datetime as dt
 import re
 import shlex
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any
+
+_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 import branches
 import personal_main
@@ -36,7 +42,9 @@ SETTING = "push_branches"
 RELEASE_WORDS = {"main", "master", "prod", "production", "release", "hotfix"}
 
 
-def is_release_branch(branch: str) -> bool:
+def is_release_branch(branch: str, *, repo_name: str = "", delivery_cfg: dict | None = None) -> bool:
+    if delivery_cfg is not None and store_model.is_branch_protected(repo_name, branch, delivery_cfg):
+        return True
     return (branches._is_main_like(branch)
             or bool(RELEASE_WORDS & set(re.split(r"[/_.\-]+", branch.casefold()))))
 
@@ -125,15 +133,17 @@ def unanswered_failures(records: list[dict], named: list[dict], head: str) -> li
 
 
 def push(sr: Path, runs: Any, *, repo_arg: str | None, branch: str, remote: str = "origin",
-         run_refs: list[str] | None = None, dry_run: bool = False) -> tuple[dict, list[str]]:
+         run_refs: list[str] | None = None, dry_run: bool = False,
+         delivery_cfg: dict | None = None) -> tuple[dict, list[str]]:
     """Push HEAD of the checkout to `branch` on `remote`, or refuse with the reason."""
     repo = personal_main.resolve_repo(repo_arg)
     remote = personal_main._validate_remote(remote)
     branch = branch.removeprefix("refs/heads/")
     if branch.startswith(("-", "+")) or _git(repo, "check-ref-format", f"refs/heads/{branch}").returncode != 0:
         raise BranchesError(f"invalid branch name {branch!r}", "usage")
-    if is_release_branch(branch):
-        raise BranchesError(f"{branch!r} is a main, release or production branch; it is never pushed this way", "refused")
+    repo_name = personal_main._canonical_repo_name(repo)
+    if is_release_branch(branch, repo_name=repo_name, delivery_cfg=delivery_cfg):
+        raise BranchesError(f"{branch!r} is a main, release or protected branch; it is never pushed this way", "refused")
     url = _remote_url(repo, remote)
     if branch not in listed_branches(url):
         raise BranchesError(

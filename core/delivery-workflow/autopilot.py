@@ -67,6 +67,10 @@ LOOME_ROOT = HERE.parents[1]
 for _path in (str(HERE), str(LOOME_ROOT)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
+_STORE_DIR = HERE.parent / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 
 import branch_sync  # noqa: E402
 import config as delivery_config  # noqa: E402
@@ -7532,9 +7536,9 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
     branch = f"autopilot/{suffix}"
 
     if resolved_pairs is None:
-        if any(not r for r in raw_repos):
+        if any(not store_model.parse_repo_ref(r)[0] for r in raw_repos):
             raise AutopilotError("repo not resolvable", "no_repo")
-        repos = list(dict.fromkeys(raw_repos))
+        repos = list(dict.fromkeys(store_model.parse_repo_ref(r)[0] for r in raw_repos))
         if not repos:
             root = c.get_project_root() if allow_project_root else None
             if root is not None and (root / ".git").exists():
@@ -8609,7 +8613,12 @@ def _unresolved_repos(resolve_repo: Callable[[str], Path | None] | None, item: d
         return []
     if resolve_repo is None:
         return [str(r) if r else "<empty>" for r in repos]
-    return [str(r) if r else "<empty>" for r in repos if not r or resolve_repo(r) is None]
+    unresolved: list[str] = []
+    for r in repos:
+        repo_name, _branch = store_model.parse_repo_ref(r) if isinstance(r, str) else ("", None)
+        if not repo_name or resolve_repo(repo_name) is None:
+            unresolved.append(str(r) if r else "<empty>")
+    return unresolved
 
 
 def _unstartable(resolve_repo: Callable[[str], Path | None] | None, item: dict) -> str | None:

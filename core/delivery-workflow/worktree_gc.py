@@ -35,6 +35,10 @@ from core.workflow import autopilot_config, stops as stops_store
 from core.workflow.run_store import RunStore, default_db_path
 
 LOOME_ROOT = Path(__file__).resolve().parents[2]
+_STORE_DIR = LOOME_ROOT / "core" / "store"
+if str(_STORE_DIR) not in sys.path:
+    sys.path.append(str(_STORE_DIR))
+import model as store_model  # noqa: E402
 ADAPTERS_ENV = worktree_bind.ADAPTERS_ENV
 
 DEFAULT_INTERVAL_S = 21600  # 6 hours
@@ -1018,6 +1022,17 @@ def _standalone_has_unsaved_refs(wt_path: Path, repo_path: Path | None) -> tuple
         return True, exc.code
 
 
+def _is_branch_protected_gc(repo_path: Path | None, branch: str | None, delivery_cfg: dict | None = None) -> bool:
+    if not branch:
+        return False
+    if branch.lower() in PROTECTED_BRANCHES:
+        return True
+    if delivery_cfg is not None:
+        repo_name = repo_path.name if repo_path is not None else ""
+        return store_model.is_branch_protected(repo_name, branch, delivery_cfg)
+    return False
+
+
 def _reclaim_worktree(
     sr: Path,
     wt_path: Path,
@@ -1033,6 +1048,7 @@ def _reclaim_worktree(
     pass_name: str,
     affected_repos: set[Path],
     work_item_ref: str | None = None,
+    delivery_cfg: dict | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """Reclaim one non-active, non-main worktree safely. Returns `(bucket, entry)`."""
     base_entry: dict[str, Any] = {
@@ -1089,7 +1105,7 @@ def _reclaim_worktree(
                 "error": (rm.stderr if rm else "git error").strip()[:200],
             }
         branch_deleted = False
-        if branch and branch.lower() not in PROTECTED_BRANCHES:
+        if branch and not _is_branch_protected_gc(repo_path, branch, delivery_cfg):
             checked_out = _checked_out_branches(repo_path)
             if checked_out is not None and branch not in checked_out:
                 branch_deleted = ready_reconcile._delete_branch_safely(
@@ -1138,7 +1154,7 @@ def _reclaim_worktree(
         affected_repos.add(repo_path)
 
     branch_deleted = False
-    if is_linked and repo_path is not None and branch and branch.lower() not in PROTECTED_BRANCHES:
+    if is_linked and repo_path is not None and branch and not _is_branch_protected_gc(repo_path, branch, delivery_cfg):
         checked_out = _checked_out_branches(repo_path)
         if checked_out is not None and branch not in checked_out:
             if is_merged:
@@ -1256,6 +1272,7 @@ def gc(
     stale_days: float | None = None,
     artifact_strip_days: float | None = None,
     cmd_wrapper: Callable[[list[str]], list[str]] | None = None,
+    delivery_cfg: dict | None = None,
 ) -> dict[str, Any]:
     """Run 3-pass worktree lifecycle reclamation and periodic GC across discovered roots."""
     sr = Path(state_root)
@@ -1460,7 +1477,7 @@ def _gc_inner(
 
         is_merged, _merged_into = (
             _is_branch_merged(wt_path, repo_path, is_linked)
-            if (live_branch and live_branch.lower() not in PROTECTED_BRANCHES)
+            if (live_branch and not _is_branch_protected_gc(repo_path, live_branch, delivery_cfg))
             else (False, None)
         )
 
@@ -1484,6 +1501,7 @@ def _gc_inner(
             pass_name="bound",
             affected_repos=affected_repos,
             work_item_ref=primary_ref,
+            delivery_cfg=delivery_cfg,
         )
         if bucket == "reclaimed":
             handled_paths.add(wt_res)
@@ -1681,6 +1699,7 @@ def _gc_inner(
             pass_name="stale",
             affected_repos=affected_repos,
             work_item_ref=primary_ref,
+            delivery_cfg=delivery_cfg,
         )
         if bucket == "reclaimed":
             reclaimed.append(entry_out)

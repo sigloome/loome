@@ -198,7 +198,7 @@ def _extract_bindings(data: dict) -> tuple[set[str], set[str], set[str], list[tu
     explicit_repos: set[str] = set()
     for entry in data.get("repos") or ():
         if isinstance(entry, str) and entry:
-            repo = entry.partition(":")[0]
+            repo, _ = store_model.parse_repo_ref(entry)
             if repo:
                 explicit_repos.add(repo)
 
