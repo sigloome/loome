@@ -762,12 +762,16 @@ def open_escalation_hitl(
     }
     if err_code:
         extra_hitl["error_code"] = err_code
+    is_prep_transient = (
+        record.get("source") == "prep_failed"
+        and err_code in TRANSIENT_INTERNAL_ERROR_CODES
+    )
     if is_hard_gate:
         extra_hitl["admission_class"] = "hard_gate"
     elif isinstance(question, str) and question.strip():
         extra_hitl["admission_class"] = "human_reply"
         extra_hitl["questions"] = [{"question": _redact(question.strip(), limit=500)}]
-    elif explicit_diag_hitl or (err_code not in TRANSIENT_INTERNAL_ERROR_CODES and err_code != "not_reproduced"):
+    elif explicit_diag_hitl or (not is_prep_transient and err_code != "not_reproduced"):
         extra_hitl["admission_class"] = "explicit_review"
         extra_hitl["human_review_required"] = True
 

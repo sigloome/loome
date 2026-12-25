@@ -831,7 +831,8 @@ class FinishedLoopTests(unittest.TestCase):
             "items_opened": [], "denials": [], "warnings": [],
         }
         items = autopilot._Items(self.sr, None, self.now, None)
-        with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(self.policy)), \
+        disabled_policy = {**self.policy, "enabled": False}
+        with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(disabled_policy)), \
                 mock.patch.object(autopilot, "_auto_continue_settings", return_value=(False, 0)):
             autopilot._finished(
                 self.sr, self.store, items, out,
@@ -1188,6 +1189,142 @@ class SociableChainTests(unittest.TestCase):
         mock_apply.assert_called_once_with(str(repo), "autopilot/x", origin="accepted")
         res = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertTrue(res["ok"])
+
+    def test_wi_a61cc431_non_loome_auto_accept_review_must_fix_uses_auto_accept_recovery(self):
+        """WI-a61cc431: non-loome repo with auto_accept enabled routes accepted review_must_fix through _auto_accept_recovery."""
+        repo = self.tmp / "non-loome-app"
+        repo.mkdir()
+        (repo / "app.py").write_text("v = 1\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-q", "-m", "init")
+        base = _git(repo, "rev-parse", "main")
+
+        wt_root = autopilot.ap_dir(self.sr) / "worktrees"
+        wt_root.mkdir(parents=True, exist_ok=True)
+        clone = wt_root / "r-nonloome"
+        subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True)
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-q", "-b", "autopilot/nl")
+        (clone / "app.py").write_text("v = 2\n", encoding="utf-8")
+        _git(clone, "add", ".")
+        _git(clone, "commit", "-q", "-m", "feat")
+
+        prompt = self.tmp / "nonloome-prompt.txt"
+        prompt.write_text("Implement non-loome feature\n", encoding="utf-8")
+        sa = {
+            "cwd": str(clone),
+            "prompt_file": str(prompt),
+            "autopilot": {
+                "item": {"id": "wi-nl"},
+                "repo": str(repo),
+                "branch": "autopilot/nl",
+                "base": base,
+            },
+        }
+        # session_id=None exercises allow_restart=True (only enabled via _auto_accept_recovery).
+        self.store.create_run(
+            run_id="r-nonloome", kind="background", status="ready",
+            worktree=str(clone), branch="autopilot/nl", session_id=None,
+            work_item_ref="WI-a61cc431", start_args=sa,
+        )
+        policy = cfg_mod.validate_auto_accept({
+            "enabled": True,
+            "max_retries": 2,
+            "continue_on": ["review_must_fix"],
+        })
+        accept_fail = {
+            "ok": False,
+            "code": "review_must_fix",
+            "detail": "1 must-fix: missing edge case",
+            "review": "autopilot/reviews/r-nonloome.json",
+        }
+        items = autopilot._Items(self.sr, None, self.now, None)
+
+        for expected_attempt in (1, 2):
+            out = {
+                "applied": [], "accepted": [], "manual": [], "cleaned": [],
+                "items_opened": [], "denials": [], "warnings": [],
+            }
+            attempt_fail = {**accept_fail, "detail": f"1 must-fix: missing edge case {expected_attempt}"}
+            with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(policy)):
+                autopilot._finished(
+                    self.sr, self.store, items, out,
+                    self_apply=self_apply.for_tick,
+                    accept=lambda _repo, _br, _base, _wi, _f=attempt_fail: dict(_f),
+                    now=self.now,
+                )
+            row = self.store.get_run("r-nonloome")
+            self.assertEqual(row["status"], "queued")
+            self.assertEqual(row["start_args"]["autopilot"]["resume"]["reason"], "restart")
+            self.assertEqual(row["start_args"]["autopilot"]["auto_accept"]["continue_attempts"], expected_attempt)
+            self.assertEqual(out["auto_accept_retries"][0]["action"], "continue_run")
+            self.assertEqual(out["auto_accept_retries"][0]["code"], "review_must_fix")
+            self.assertEqual(out["auto_accept_retries"][0]["attempt"], expected_attempt)
+            self.assertEqual([i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"], [])
+            # Simulate runner finishing the restart attempt and hitting review_must_fix again.
+            self.store.transition("r-nonloome", ["queued"], "ready")
+
+        # 3rd failure exhausts max_retries=2 and escalates to H4 with auto_accept telemetry.
+        out_exhaust = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(policy)):
+            autopilot._finished(
+                self.sr, self.store, items, out_exhaust,
+                self_apply=self_apply.for_tick,
+                accept=lambda _repo, _br, _base, _wi: dict(accept_fail),
+                now=self.now,
+            )
+        h4 = [i for i in hitl.list_items(self.sr, status="open") if i.get("gate") == "H4"]
+        self.assertEqual(len(h4), 1)
+        aa = self.store.get_run("r-nonloome")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa["escalated_reason"], "max_retries_exhausted")
+
+        # Policy continue_on omitting review_must_fix escalates immediately without continuing.
+        clone2 = wt_root / "r-nonloome-nocon"
+        subprocess.run(["git", "clone", "-q", str(repo), str(clone2)], check=True)
+        _git(clone2, "remote", "remove", "origin")
+        _git(clone2, "checkout", "-q", "-b", "autopilot/nl2")
+        (clone2 / "app.py").write_text("v = 3\n", encoding="utf-8")
+        _git(clone2, "add", ".")
+        _git(clone2, "commit", "-q", "-m", "feat2")
+        self.store.create_run(
+            run_id="r-nonloome-nocon", kind="background", status="ready",
+            worktree=str(clone2), branch="autopilot/nl2", session_id="sess-nl2",
+            work_item_ref="WI-a61cc431-2",
+            start_args={
+                "cwd": str(clone2),
+                "prompt_file": str(prompt),
+                "autopilot": {
+                    "item": {"id": "wi-nl2"},
+                    "repo": str(repo),
+                    "branch": "autopilot/nl2",
+                    "base": base,
+                },
+            },
+        )
+        policy_no_rmf = cfg_mod.validate_auto_accept({
+            "enabled": True,
+            "max_retries": 2,
+            "continue_on": ["check_failed"],
+        })
+        out_nocon = {
+            "applied": [], "accepted": [], "manual": [], "cleaned": [],
+            "items_opened": [], "denials": [], "warnings": [],
+        }
+        with mock.patch.object(autopilot, "_auto_accept_policy", lambda _target: dict(policy_no_rmf)):
+            autopilot._finished(
+                self.sr, self.store, items, out_nocon,
+                self_apply=self_apply.for_tick,
+                accept=lambda _repo, _br, _base, _wi: dict(accept_fail),
+                now=self.now,
+            )
+        self.assertNotIn("auto_accept_retries", out_nocon)
+        self.assertEqual(self.store.get_run("r-nonloome-nocon")["status"], "ready")
+        aa2 = self.store.get_run("r-nonloome-nocon")["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa2["escalated_reason"], "non_recoverable:review_must_fix")
 
 
 if __name__ == "__main__":

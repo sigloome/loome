@@ -301,20 +301,18 @@ def resolve_repo_auto_accept_explicit(
             # Fail closed when a discovered project config for `repo` is malformed,
             # rather than silently falling through to `dev/loome-project.json`.
             return True, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
-        if loaded is not None:
-            found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
-            if found:
-                return True, policy
+        found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
+        if found:
+            return True, policy
         dev_cfg = repo_path / "dev" / "loome-project.json"
         if not dev_cfg.parent.is_symlink() and not dev_cfg.is_symlink() and dev_cfg.is_file():
             try:
                 loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path, ignore_env=True)
             except ConfigError:
                 return True, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
-            if loaded_dev is not None:
-                found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
-                if found:
-                    return True, policy
+            found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
+            if found:
+                return True, policy
     return False, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
 
 

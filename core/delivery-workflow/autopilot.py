@@ -66,6 +66,7 @@ for _path in (str(HERE), str(LOOME_ROOT)):
         sys.path.insert(0, _path)
 
 import branch_sync  # noqa: E402
+import config as delivery_config  # noqa: E402
 import env_health  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
@@ -1636,7 +1637,7 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
             )
             return
         item = _open_h6_safe(
-            items.sr, store, items, guard_row, sa, ap, code, out, items.now, persist=True,
+            items.sr, store, items, guard_row, sa, ap, code, items.now, persist=True,
         )
         if item is None:
             return
@@ -2457,7 +2458,6 @@ def _open_h6_safe(
     sa: dict,
     ap: dict,
     code: str,
-    out: dict,
     now: dt.datetime | None = None,
     *,
     persist: bool = False,
@@ -2472,9 +2472,21 @@ def _open_h6_safe(
         _record_pre_hitl_guard_block(
             sr, gate="H6", row=row, code=code, reason=reason, now=now,
         )
-        ap["hitl_suppressed"] = reason
+        excluded_custody = ("abandoned", "releasing", "released", "stopped")
         if persist:
-            store.set_fields(row["run_id"], start_args=sa)
+            next_sa = copy.deepcopy(sa)
+            next_ap = _ap(next_sa)
+            next_ap["hitl_suppressed"] = reason
+            if store.set_fields_if_custody_not(
+                row["run_id"], row["status"], excluded_custody, start_args=next_sa,
+            ):
+                sa.clear()
+                sa.update(next_sa)
+                ap.clear()
+                ap.update(next_ap)
+                sa["autopilot"] = ap
+        else:
+            ap["hitl_suppressed"] = reason
         return None
 
 
@@ -2617,6 +2629,7 @@ def pre_hitl_guard(
     *,
     row: dict | None = None,
     work_item_id: str | None = None,
+    created_at: str | None = None,
     repo: str | Path | None = None,
     branch: str | None = None,
     base: str | None = None,
@@ -2642,8 +2655,8 @@ def pre_hitl_guard(
             return False, "already_merged"
     elif repo and branch and _is_branch_merged_into_base(repo, branch, base, base_branch=base_branch):
         return False, "already_merged"
-    if store is not None and wi:
-        src_created = str((row or {}).get("created_at") or "")
+    src_created = str((row or {}).get("created_at") or created_at or "")
+    if store is not None and wi and src_created:
         src_status = (row or {}).get("status")
         for st in ("running", "ready", "done"):
             for r in _rows(store, st):
@@ -2672,6 +2685,7 @@ def pre_hitl_guard(
             row.get("kind") == "scheduled"
             or _is_plain_workspace(row, row_ap)
             or bool(row_ap.get("repro") or row_ap.get("prep") or row_ap.get("diagnose"))
+            or row_ap.get("custody") in ("abandoned", "releasing", "released", "stopped")
         )
         has_hold = bool(row_ap.get("hold_messages")) and not ignore_hold_messages
         if not excluded and not has_hold and not _has_undelivered_answer(sr, row, outcome) and not _queued_messages(sr, row["run_id"]):
@@ -6374,7 +6388,7 @@ def _record_prep_failure(sr: Path, row: dict, item: dict, code: str, detail: str
     """Record a failed prep attempt in unified `failure_triage`, auto-retrying transient internal errors."""
     if code in _PREP_TRANSIENT_INTERNAL_CODES:
         item_id = item.get("id")
-        basis = str(item.get("basis") or row["run_id"])
+        basis = str(item.get("basis") or "")
         retry_key = f"{item_id}:{basis}"
         rpath = _prep_transient_retries_path(sr)
         try:
@@ -6438,12 +6452,15 @@ def _prep_finished(sr: Path, row: dict, status: str,
                    intake_prep_record: Callable[[str, dict], Any] | None, out: dict,
                    resolve_repo: Callable[[str], Path | None] | None = None,
                    items: _Items | None = None,
-                   intake_auto_dedup: Callable[..., Any] | None = None) -> None:
-    """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`."""
+                   intake_auto_dedup: Callable[..., Any] | None = None) -> bool:
+    """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`.
+
+    Returns True only after `intake_prep_record` succeeds."""
     sa = _sa(row)
     ap = _ap(sa)
     item = ap["prep"]
     ref = item.get("label") or item.get("alias") or item["id"]
+    succeeded = False
     if status != "ready":
         code = row.get("error_code") or status
         msg = f"{row['run_id']}: prep for {ref} ended {status} ({code})"
@@ -6475,6 +6492,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                 try:
                     _write_prep_detail(sr, safe_ref, raw, item, prep_data)
                     intake_prep_record(item["id"], prep_data)
+                    succeeded = True
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
                     if intake_auto_dedup is not None:
                         try:
@@ -6503,6 +6521,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     _record_prep_failure(sr, row, item, "prep_record_failed", msg)
     if _inside(sr, row.get("worktree")):
         shutil.rmtree(row["worktree"], ignore_errors=True)
+    return succeeded
 
 
 def _exclude_git_paths(clone: Path, rel_paths: Iterable[str]) -> None:
@@ -7201,21 +7220,9 @@ def _auto_accept_policy_many(changed: list[dict]) -> dict:
     }
 
 
-_H4_BACKOFF_RETRY_CODES = frozenset({
-    "fetch_failed",
-    "review_quota",
-    "review_malformed",
-    "review_unavailable",
-    "review_timeout",
-    "review_failed",
-})
-_H4_SYNC_REBASE_CODES = frozenset({
-    "main_moved",
-})
-_H4_CONTINUE_CODES = frozenset({
-    "check_failed",
-    "review_must_fix",
-})
+_H4_BACKOFF_RETRY_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"])
+_H4_SYNC_REBASE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["rebase_on"])
+_H4_CONTINUE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["continue_on"])
 _H4_RECOVERABLE_CODES = _H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES | _H4_CONTINUE_CODES
 
 _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
@@ -7381,22 +7388,22 @@ def _settle_self_apply_result(
     if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
         ap["safety_paths"] = applied["safety_paths"]
     cur_now = now or _utcnow()
+    aa_policy = _auto_accept_policy_many(changed)
     is_applied_failure = applied is not None and not applied.get("ok")
+    is_accepted_failure = isinstance(accepted, dict) and not accepted.get("ok")
     is_accepted_infra_failure = (
-        accepted is not None
-        and not accepted.get("ok")
+        is_accepted_failure
         and str(accepted.get("code") or "") in (_H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES)
     )
     failure_res = (
         applied if is_applied_failure
-        else (accepted if is_accepted_infra_failure else None)
+        else (accepted if (is_accepted_failure if aa_policy.get("enabled") else is_accepted_infra_failure) else None)
     )
     raw_failure_res = (
         applied if is_applied_failure
-        else (accepted if (accepted is not None and not accepted.get("ok")) else None)
+        else (accepted if is_accepted_failure else None)
     )
     failure_code = str(raw_failure_res.get("code") or "") if raw_failure_res else ""
-    aa_policy = _auto_accept_policy_many(changed)
     if (not aa_policy.get("enabled")
             and failure_res is not None
             and failure_code in _H4_RECOVERABLE_CODES
@@ -7648,11 +7655,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               reader: Any = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
-    committed. A ready branch of loome's own repository is applied by `self_apply`
-    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check, review or a later step
-    stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
-    verdict is not clean. Quota-waiting
-    rows are `quota_runs`' and never touched here."""
+    committed. A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept`
+    enabled is applied by `self_apply` instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check,
+    review or a later step stops it. Another repository's branch goes to `accept`; H4 opens when a
+    person accepts it or the verdict is not clean. Quota-waiting rows are `quota_runs`' and never
+    touched here."""
     active_maint, reaped = _poll_self_apply(sr, now=now, reader=reader)
     if active_maint is not None:
         out["active_maintenance"] = active_maint
@@ -7663,7 +7670,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 continue
             sa = _sa(row)
             ap = _ap(sa)
-            if ap.get("custody") in ("releasing", "released"):
+            initial_custody = ap.get("custody")
+            if initial_custody in ("releasing", "released"):
                 continue
             if ap.get("diagnose"):
                 continue  # handled exclusively by _diagnose_finished
@@ -7683,11 +7691,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("prep_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo,
-                               items=items, intake_auto_dedup=intake_auto_dedup)
+                prep_succeeded = _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo,
+                                                items=items, intake_auto_dedup=intake_auto_dedup)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
-                if status == "ready" and not row.get("error_code"):
+                if prep_succeeded and status == "ready" and not row.get("error_code"):
                     _resolve_ops_recovery_for_run(
                         sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
                         source="prep_failed", reason="prep_succeeded", now=now,
@@ -7768,7 +7776,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         )
                         if allow:
                             h6_item = _open_h6_safe(
-                                sr, store, items, guard_row, sa, ap, code, out, now, persist=False,
+                                sr, store, items, guard_row, sa, ap, code, now, persist=False,
                             )
                             if h6_item is not None:
                                 opened.append(h6_item["id"])
@@ -7902,7 +7910,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         )
                         if allow:
                             h6_item = _open_h6_safe(
-                                sr, store, items, guard_row, sa, ap, code, out, now, persist=False,
+                                sr, store, items, guard_row, sa, ap, code, now, persist=False,
                             )
                             if h6_item is not None:
                                 opened.append(h6_item["id"])
@@ -8012,7 +8020,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     )
                     if allow:
                         h6_item = _open_h6_safe(
-                            sr, store, items, row, sa, ap, code, out, now, persist=False,
+                            sr, store, items, row, sa, ap, code, now, persist=False,
                         )
                         if h6_item is not None:
                             opened.append(h6_item["id"])
@@ -8026,7 +8034,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             if final in ("ready", "manual"):
                 ap["phase"] = "settled"
             ap["items"] = [*ap.get("items", []), *opened]
-            store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
+            end_excluded = tuple(
+                c for c in ("abandoned", "releasing", "released", "stopped")
+                if c != initial_custody
+            )
+            store.set_fields_if_custody_not(row["run_id"], final, end_excluded, start_args=sa)
     if reaped is not None and not reaped_consumed:
         _log(sr, "self_apply_reaped_orphaned", run_id=reaped.get("run_id"), branch=reaped.get("branch"),
              ok=bool((reaped.get("result") or {}).get("ok")), code=(reaped.get("result") or {}).get("code"))
@@ -8620,6 +8632,7 @@ def _open_or_suppress_escalation(
         src_targets = _h4_target_entries(src_row, src_ap) if src_row is not None else None
         allow, block_reason = pre_hitl_guard(
             sr, store, row=src_row, work_item_id=rec.get("work_item"),
+            created_at=rec.get("created_at"),
             repo=src_ap.get("repo"),
             branch=(src_row or {}).get("branch") or src_ap.get("branch"),
             base=src_ap.get("base"),

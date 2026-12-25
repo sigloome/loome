@@ -598,21 +598,21 @@ def open_item(
                 "admission_class='notice' requires origin.kind == 'notice' and empty choices",
                 "admission_denied",
             )
-    if error_code and not hard_gate and admission_class not in ("notice", "human_reply", "explicit_review"):
-        raise HitlError(
-            f"internal error_code {error_code!r} cannot enter the human HITL inbox; use record_ops_recovery()",
-            "admission_denied",
-        )
     resolved_admission = admission_class
     if resolved_admission is None:
         if origin_dict.get("kind") == "notice" and not opts:
             resolved_admission = "notice"
         elif hard_gate:
             resolved_admission = "hard_gate"
-        elif gate == "H4" and human_review_required:
+        elif human_review_required:
             resolved_admission = "explicit_review"
         elif has_questions:
             resolved_admission = "human_reply"
+    if error_code and not hard_gate and resolved_admission not in ("notice", "human_reply", "explicit_review"):
+        raise HitlError(
+            f"internal error_code {error_code!r} cannot enter the human HITL inbox; use record_ops_recovery()",
+            "admission_denied",
+        )
     resolved_run_id = run_id or origin_dict.get("run_id")
     resolved_wi_id = work_item_id or origin_dict.get("work_item") or (
         origin_dict.get("ref") if origin_dict.get("record_kind") == "work_item" else None

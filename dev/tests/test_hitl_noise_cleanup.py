@@ -2075,6 +2075,271 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 self.assertEqual(db_after["start_args"]["autopilot"].get("custody"), custody)
                 self.assertNotIn("cleaned", db_after["start_args"]["autopilot"])
 
+    def test_finished_prep_failure_keeps_ops_recovery_open_until_prep_succeeds(self) -> None:
+        """WI-a61cc431: _finished must not resolve prep_failed ops_recovery when _prep_finished failed."""
+        wi = "WI-prep-ops"
+        autopilot._write_private(
+            autopilot._prep_transient_retries_path(self.sr),
+            json.dumps({f"{wi}:b1": 2}),
+        )
+        self.store.create_run(
+            "run-prep-bad", kind="background", status="ready", work_item_ref=wi,
+            start_args={
+                "autopilot": {"prep": {"id": wi, "alias": wi, "basis": "b1"}},
+                "last_result": {"text": "not valid json"},
+            },
+        )
+        out_bad: dict = {"applied": [], "accepted": [], "manual": [], "cleaned": [],
+                         "denials": [], "warnings": [], "prepped": []}
+        items = autopilot._Items(self.sr, None, NOW, None)
+        autopilot._finished(
+            self.sr, self.store, items, out_bad,
+            intake_prep_record=lambda _id, _data: None, now=NOW,
+        )
+        open_ops = [
+            o for o in hitl.list_ops_recovery(self.sr, status="open")
+            if o.get("source") == "prep_failed" and (o.get("binding") or {}).get("work_item_id") == wi
+        ]
+        self.assertEqual(len(open_ops), 1)
+        self.assertEqual(open_ops[0]["code"], "malformed_json")
+        self.assertEqual(open_ops[0]["action"], "retries_exhausted")
+
+        # prep_record_failed (hook exception) must also keep ops_recovery open.
+        self.store.create_run(
+            "run-prep-hook-err", kind="background", status="ready", work_item_ref=wi,
+            start_args={
+                "autopilot": {"prep": {"id": wi, "alias": wi, "basis": "b1"}},
+                "last_result": {"text": json.dumps({
+                    "type": "task", "summary": "Valid summary", "confidence": "high",
+                })},
+            },
+        )
+        out_err: dict = {"applied": [], "accepted": [], "manual": [], "cleaned": [],
+                         "denials": [], "warnings": [], "prepped": []}
+        def _boom(_id, _data):
+            raise RuntimeError("store down")
+        autopilot._finished(
+            self.sr, self.store, items, out_err,
+            intake_prep_record=_boom, now=NOW,
+        )
+        open_ops_after_err = [
+            o for o in hitl.list_ops_recovery(self.sr, status="open")
+            if o.get("source") == "prep_failed" and (o.get("binding") or {}).get("work_item_id") == wi
+        ]
+        self.assertEqual(len(open_ops_after_err), 2)
+
+        # A subsequent prep run whose intake_prep_record succeeds resolves the open prep_failed ops_recovery items.
+        recorded: list[tuple[str, dict]] = []
+        self.store.create_run(
+            "run-prep-good", kind="background", status="ready", work_item_ref=wi,
+            start_args={
+                "autopilot": {"prep": {"id": wi, "alias": wi, "basis": "b1"}},
+                "last_result": {"text": json.dumps({
+                    "type": "task", "summary": "Good summary", "confidence": "high",
+                })},
+            },
+        )
+        out_good: dict = {"applied": [], "accepted": [], "manual": [], "cleaned": [],
+                          "denials": [], "warnings": [], "prepped": []}
+        autopilot._finished(
+            self.sr, self.store, items, out_good,
+            intake_prep_record=lambda iid, data: recorded.append((iid, data)), now=NOW,
+        )
+        self.assertEqual(len(recorded), 1)
+        self.assertEqual(
+            [o for o in hitl.list_ops_recovery(self.sr, status="open")
+             if o.get("source") == "prep_failed" and (o.get("binding") or {}).get("work_item_id") == wi],
+            [],
+        )
+
+    def test_pre_hitl_guard_stop_stall_without_run_id_and_missing_timestamp(self) -> None:
+        """WI-a61cc431: stop_stall triage record without run_id is not falsely suppressed by a prior done run."""
+        wi = "WI-stall-guard"
+        self.store.create_run(
+            "run-prior-done", kind="background", status="done", work_item_ref=wi,
+            start_args={"autopilot": {"item": {"id": wi}}},
+        )
+        prior_row = self.store.get_run("run-prior-done")
+        prior_ts = dt.datetime.fromisoformat(prior_row["created_at"].replace("Z", "+00:00"))
+        later_ts = prior_ts + dt.timedelta(minutes=5)
+        earlier_ts = prior_ts - dt.timedelta(minutes=5)
+
+        # Without any source timestamp, pre_hitl_guard skips work_item_progressed suppression.
+        self.assertEqual(
+            autopilot.pre_hitl_guard(self.sr, self.store, row=None, work_item_id=wi),
+            (True, None),
+        )
+
+        # stop_stall created AFTER the prior done run (no run_id) must open HITL escalation.
+        rec_new = failure_triage.upsert_failure(
+            self.sr, source="stop_stall", primary_id=wi, episode="ep-after",
+            code="stop_stall", work_item=wi, run_id=None,
+            error_code="stop_stall", error_detail="stalled later", now=later_ts,
+        )
+        out_new: dict = {"failure_hitl_opened": []}
+        opened = autopilot._open_or_suppress_escalation(
+            self.sr, rec_new, reason="stop stalled", out=out_new, now=later_ts, store=self.store,
+        )
+        self.assertIsNotNone(opened)
+        self.assertEqual(out_new["failure_hitl_opened"], [opened["id"]])
+
+        # stop_stall created BEFORE the prior done run IS suppressed as work_item_progressed.
+        rec_old = failure_triage.upsert_failure(
+            self.sr, source="stop_stall", primary_id=wi, episode="ep-before",
+            code="stop_stall", work_item=wi, run_id=None,
+            error_code="stop_stall", error_detail="stalled earlier", now=earlier_ts,
+        )
+        out_old: dict = {"failure_hitl_opened": []}
+        suppressed = autopilot._open_or_suppress_escalation(
+            self.sr, rec_old, reason="old stall", out=out_old, now=later_ts, store=self.store,
+        )
+        self.assertIsNone(suppressed)
+        self.assertEqual(out_old["failure_hitl_opened"], [])
+        self.assertEqual(failure_triage.load_failure(self.sr, rec_old["failure_key"])["state"], "resolved")
+
+    def test_finished_and_helpers_respect_terminal_custody_races(self) -> None:
+        """WI-a61cc431: _finished, pre_hitl_guard, and _open_h6_safe never overwrite abandoned/stopped custody."""
+        # 1. pre_hitl_guard excludes terminal custody from empty_worktree suppression.
+        for custody in ("abandoned", "releasing", "released", "stopped"):
+            rid = f"run-guard-cust-{custody}"
+            self.store.create_run(
+                rid, kind="background", status="manual", work_item_ref=f"WI-gc-{custody}",
+                worktree=str(self.sr / "missing-wt"), error_code="timeout",
+                start_args={"autopilot": {"item": {"id": f"WI-gc-{custody}"}, "custody": custody}},
+            )
+            self.assertEqual(
+                autopilot.pre_hitl_guard(self.sr, self.store, row=self.store.get_run(rid), code="timeout"),
+                (True, None),
+            )
+
+        # 2. Concurrent abandoned/stopped custody race through _finished does not overwrite DB custody.
+        for custody in ("abandoned", "stopped"):
+            rid = f"run-fin-race-{custody}"
+            wt = self.sr / "autopilot" / "worktrees" / rid
+            wt.mkdir(parents=True, exist_ok=True)
+            (wt / "keep.txt").write_text("keep\n", encoding="utf-8")
+            self.store.create_run(
+                rid, kind="background", status="manual", work_item_ref=f"WI-fr-{custody}",
+                worktree=str(wt), error_code="timeout",
+                start_args={"autopilot": {"item": {"id": f"WI-fr-{custody}"}}},
+            )
+            orig_guard = autopilot.pre_hitl_guard
+            flipped = {"done": False}
+
+            def _racy_guard(*args, _rid=rid, _custody=custody, _flipped=flipped, **kwargs):
+                res = orig_guard(*args, **kwargs)
+                if not _flipped["done"] and (kwargs.get("row") or {}).get("run_id") == _rid:
+                    _flipped["done"] = True
+                    db_sa = autopilot._sa(self.store.get_run(_rid))
+                    autopilot._ap(db_sa)["custody"] = _custody
+                    self.store.set_fields(_rid, start_args=db_sa)
+                return res
+
+            out_fin: dict = {"applied": [], "accepted": [], "manual": [], "cleaned": [],
+                             "denials": [], "warnings": []}
+            items = autopilot._Items(self.sr, None, NOW, None)
+            with mock.patch.object(autopilot, "_handle_manual_timeout_or_runner", return_value=False), \
+                    mock.patch.object(autopilot, "pre_hitl_guard", side_effect=_racy_guard):
+                autopilot._finished(self.sr, self.store, items, out_fin, now=NOW)
+
+            db_after = self.store.get_run(rid)
+            self.assertEqual(db_after["status"], "manual")
+            self.assertEqual(db_after["start_args"]["autopilot"].get("custody"), custody)
+            self.assertNotIn("cleaned", db_after["start_args"]["autopilot"])
+            self.assertNotIn("processed", db_after["start_args"]["autopilot"])
+            self.assertTrue(wt.exists())
+
+        # 3. _open_h6_safe(persist=True) losing a custody race to abandoned/stopped preserves DB custody.
+        for custody in ("abandoned", "stopped"):
+            rid = f"run-h6safe-race-{custody}"
+            self.store.create_run(
+                rid, kind="background", status="manual", work_item_ref=f"WI-hs-{custody}",
+                error_code="check_failed",
+                start_args={"autopilot": {"item": {"id": f"WI-hs-{custody}"}}},
+            )
+            stale_row = self.store.get_run(rid)
+            caller_sa = autopilot._sa(stale_row)
+            caller_ap = autopilot._ap(caller_sa)
+            db_sa = autopilot._sa(self.store.get_run(rid))
+            autopilot._ap(db_sa)["custody"] = custody
+            self.store.set_fields(rid, start_args=db_sa)
+
+            items = autopilot._Items(self.sr, None, NOW, None)
+            res = autopilot._open_h6_safe(
+                self.sr, self.store, items, stale_row, caller_sa, caller_ap, "check_failed", NOW, persist=True,
+            )
+            self.assertIsNone(res)
+            self.assertNotIn("hitl_suppressed", caller_ap)
+            db_after = self.store.get_run(rid)
+            self.assertEqual(db_after["start_args"]["autopilot"].get("custody"), custody)
+            self.assertNotIn("hitl_suppressed", db_after["start_args"]["autopilot"])
+
+    def test_record_prep_failure_empty_basis_exhausts_after_two_retries(self) -> None:
+        """WI-a61cc431: empty/absent basis uses stable retry key so transient prep retries cap at 2."""
+        wi = "WI-empty-basis"
+        attempts_path = autopilot._prep_attempts_path(self.sr)
+        for attempt_idx, (rid, item_payload) in enumerate([
+            ("r-eb-1", {"id": wi, "alias": wi}),
+            ("r-eb-2", {"id": wi, "alias": wi, "basis": ""}),
+            ("r-eb-3", {"id": wi, "alias": wi}),
+        ], 1):
+            autopilot._write_private(attempts_path, json.dumps({wi: {"run_id": rid, "basis": ""}}))
+            autopilot._record_prep_failure(self.sr, {"run_id": rid}, item_payload, "malformed_json", "bad json")
+            attempts_after = json.loads(attempts_path.read_text(encoding="utf-8"))
+            open_ops = [
+                o for o in hitl.list_ops_recovery(self.sr, status="open")
+                if (o.get("binding") or {}).get("work_item_id") == wi
+            ]
+            if attempt_idx <= 2:
+                self.assertNotIn(wi, attempts_after, f"attempt {attempt_idx} should clear prep-attempts for retry")
+                self.assertEqual(open_ops, [], f"attempt {attempt_idx} should not exhaust retries")
+            else:
+                self.assertIn(wi, attempts_after, "3rd attempt must exhaust retries without clearing prep-attempts")
+                self.assertEqual(len(open_ops), 1)
+                self.assertEqual(open_ops[0]["source"], "prep_failed")
+                self.assertEqual(open_ops[0]["action"], "retries_exhausted")
+                self.assertEqual(open_ops[0]["meta"]["attempts"], 2)
+
+    def test_open_escalation_hitl_allows_non_prep_start_usage_and_inferred_admission(self) -> None:
+        """WI-a61cc431: non-prep run_failed/run_manual start_usage/no_result escalate cleanly; prep_failed stays denied."""
+        for src, err in (("run_failed", "start_usage"), ("run_manual", "no_result")):
+            wi = f"WI-esc-{src}-{err}"
+            rec = failure_triage.upsert_failure(
+                self.sr, source=src, primary_id=wi, episode="ep-1",
+                code=err, work_item=wi, run_id=f"r-{src}",
+                error_code=err, error_detail="cli flag error", now=NOW,
+            )
+            out: dict = {"failure_hitl_opened": []}
+            item = autopilot._open_or_suppress_escalation(
+                self.sr, rec, reason="needs operator", out=out, now=NOW, store=self.store,
+            )
+            self.assertIsNotNone(item, f"expected escalation HITL for {src}/{err}")
+            self.assertEqual(item["admission_class"], "explicit_review")
+            self.assertEqual(out["failure_hitl_opened"], [item["id"]])
+
+        # prep_failed with start_usage is still denied by Layer 1 on direct open_escalation_hitl.
+        rec_prep = failure_triage.upsert_failure(
+            self.sr, source="prep_failed", primary_id="WI-prep-su", episode="ep-1",
+            code="start_usage", work_item="WI-prep-su", run_id="r-prep-su",
+            error_code="start_usage", error_detail="usage", now=NOW,
+        )
+        with self.assertRaises(hitl.HitlError) as ctx:
+            failure_triage.open_escalation_hitl(self.sr, rec_prep, reason="raw prep", now=NOW)
+        self.assertEqual(ctx.exception.code, "admission_denied")
+
+        # hitl.open_item infers resolved_admission before error_code gate (no redundant admission_class needed).
+        inferred_rev = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Explicit review with error_code",
+            choices=["retry", "cancel"], error_code="start_usage", human_review_required=True, now=NOW,
+        )
+        self.assertEqual(inferred_rev["admission_class"], "explicit_review")
+        inferred_q = hitl.open_item(
+            self.sr, hitl_type="triage_decision", title="Question with error_code",
+            choices=["yes", "no"], error_code="start_usage",
+            questions=[{"question": "Proceed?"}], now=NOW,
+        )
+        self.assertEqual(inferred_q["admission_class"], "human_reply")
+
 
 if __name__ == "__main__":
     unittest.main()
