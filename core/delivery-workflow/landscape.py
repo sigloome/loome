@@ -99,6 +99,9 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "admission": ap.get("admission"),
         "slots": ap.get("slots") or {},
         "active_maintenance": ap.get("active_maintenance"),
+        "active_self_applies": ap.get("active_self_applies") or (
+            [ap["active_maintenance"]] if ap.get("active_maintenance") else []
+        ),
         "last_tick": ap.get("last_tick"),
         "runs": runs,
         "hitl": hitl_items,

@@ -58,6 +58,15 @@ DEFAULTS: dict[str, Any] = {
     "diagnose_wait_cap_ticks": 3,
     "max_diagnose_attempts": 1,
     "max_replans": 2,
+    "self_apply": {
+        "max_parallel": 3,
+        "use_pueue": False,
+        "qos": False,
+    },
+    "batched_full_suite": {
+        "enabled": True,
+        "interval_s": 300,
+    },
     "worktree_gc": {
         "enabled": True,
         "interval_s": 21600,
@@ -91,7 +100,8 @@ _SECTION_TYPES = {
     "enabled": bool, "sandbox": bool, "slots": dict, "admission": dict, "resume": dict, "auto_continue": dict,
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
-    "intake_collect_enabled": bool, "worktree_gc": dict, "telemetry_triage": dict,
+    "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
+    "worktree_gc": dict, "telemetry_triage": dict,
 }
 
 
@@ -287,4 +297,29 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'telemetry_triage.{list_key}' must be a list of non-empty strings"
                     )
+    if "self_apply" in data:
+        sa = data["self_apply"]
+        if "max_parallel" in sa:
+            mp = sa["max_parallel"]
+            if isinstance(mp, bool) or not isinstance(mp, int) or mp < 1 or mp > 8:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'self_apply.max_parallel' must be an integer in [1, 8]"
+                )
+        for bool_key in ("use_pueue", "qos"):
+            if bool_key in sa and not isinstance(sa[bool_key], bool):
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'self_apply.{bool_key}' must be bool"
+                )
+    if "batched_full_suite" in data:
+        bfs = data["batched_full_suite"]
+        if "enabled" in bfs and not isinstance(bfs["enabled"], bool):
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'batched_full_suite.enabled' must be bool"
+            )
+        if "interval_s" in bfs:
+            iv = bfs["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'batched_full_suite.interval_s' must be a finite non-negative number"
+                )
     return _merge(DEFAULTS, data)

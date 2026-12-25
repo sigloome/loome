@@ -1192,7 +1192,12 @@ class SociableChainTests(unittest.TestCase):
         with mock.patch.object(self_apply, "apply", return_value={"ok": True, "sha": "e" * 40}) as mock_apply:
             rc = autopilot._run_self_apply_exec(str(spec_path))
         self.assertEqual(rc, 0)
-        mock_apply.assert_called_once_with(str(repo), "autopilot/x", origin="accepted")
+        mock_apply.assert_called_once_with(
+            str(repo),
+            "autopilot/x",
+            origin="accepted",
+            merge_lock_path=autopilot._self_apply_lock_path(self.sr),
+        )
         res = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertTrue(res["ok"])
 

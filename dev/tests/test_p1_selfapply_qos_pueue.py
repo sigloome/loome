@@ -619,7 +619,9 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         )
 
     def test_detached_self_apply_does_not_block_tick_and_surfaces_maintenance(self) -> None:
-        """[WI-55bbcdff] async self-apply releases tick.lock immediately, enforces max-1, and shows in status/landscape."""
+        """[WI-55bbcdff] async self-apply releases tick.lock immediately, enforces max_parallel=1 when configured, and shows in status/landscape."""
+        autopilot_config_path = self.sr / "config" / "autopilot.json"
+        autopilot_config_path.write_text(json.dumps({"enabled": True, "self_apply": {"max_parallel": 1}}), encoding="utf-8")
         self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
         self._make_loome_repo_with_ready_run("r2", "autopilot/r2")
         release = self.tmp / "release"
@@ -830,7 +832,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
     def test_launch_prechecks_symlink_and_cleans_child_on_state_write_error(self) -> None:
         """[WI-55bbcdff] symlinked active state blocks Popen; write failure terminates spawned child."""
         repo = self._make_loome_repo_with_ready_run("r1", "autopilot/r1")
-        ap_path = autopilot.active_self_apply_path(self.sr)
+        ap_path = autopilot.active_self_apply_slot_path(self.sr, "r1")
         ap_path.parent.mkdir(parents=True, exist_ok=True)
         ap_path.symlink_to(self.tmp / "outside.json")
         with mock.patch.object(autopilot.subprocess, "Popen") as popen_mock:
@@ -1083,8 +1085,13 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         term_mock.assert_called_with(88888, grace_s=2.0, pinned=True)
         self.assertTrue(any("self-apply-r-fb" in name for name in wake.pending_wake_names(self.sr)))
 
-        # Also test when run_serialized raises unexpectedly
+        # Also test when run_serialized raises unexpectedly (opt-in use_pueue=True per D-66b2d77d)
         res_path.unlink()
+        spec_path.write_text(json.dumps({
+            "run_id": "r-fb", "repo": str(self.tmp / "no-repo"), "branch": "autopilot/x",
+            "origin": "accepted", "state_root": str(self.sr), "log_path": str(self.tmp / "w.log"),
+            "result_path": str(res_path), "group": "tests", "timeout": 1, "use_pueue": True,
+        }), encoding="utf-8")
         boom_adapter = mock.Mock()
         boom_adapter.run_serialized.side_effect = RuntimeError("queue exploded")
         with mock.patch.object(autopilot, "_exec_queue_adapter", return_value=boom_adapter):
@@ -1094,7 +1101,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         self.assertIn("queue exploded", data2["detail"])
 
     def test_poll_stays_active_while_self_apply_lock_held(self) -> None:
-        """[WI-55bbcdff] _poll_self_apply stays active while self-apply.lock is held even if worker PID exited."""
+        """[WI-55bbcdff] [WI-7c878b9a.AC3] D-66b2d77d: exited slot is reaped even if another slot holds Stage B lock."""
         import fcntl
         lock_path = autopilot._self_apply_lock_path(self.sr)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1113,16 +1120,13 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
         try:
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
             view, reaped = autopilot._poll_self_apply(self.sr, reader=self.reader)
-            self.assertIsNotNone(view)
-            self.assertIsNone(reaped)
-            self.assertTrue(autopilot.active_self_apply_path(self.sr).exists())
+            self.assertIsNone(view)
+            self.assertIsNotNone(reaped)
+            self.assertTrue(reaped["result"]["ok"])
+            self.assertFalse(autopilot.active_self_apply_path(self.sr).exists())
         finally:
             fcntl.flock(lock_fd, fcntl.LOCK_UN)
             os.close(lock_fd)
-        view2, reaped2 = autopilot._poll_self_apply(self.sr, reader=self.reader)
-        self.assertIsNone(view2)
-        self.assertIsNotNone(reaped2)
-        self.assertTrue(reaped2["result"]["ok"])
 
     def test_post_merge_crash_and_timeout_preserve_sha(self) -> None:
         """[WI-55bbcdff] synthesized crash/timeout failure preserves main HEAD sha when main moved past base_head."""
@@ -1267,7 +1271,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
 
         # Simulate concurrent main movement before apply() returns pre-merge main_moved / check_failed.
         for code in ("main_moved", "check_failed"):
-            def fake_apply(_repo, _branch, *, origin="accepted", _code=code):
+            def fake_apply(_repo, _branch, *, origin="accepted", merge_lock_path=None, _code=code):
                 (repo / f"concurrent-{_code}.txt").write_text("moved\n", encoding="utf-8")
                 _git("add", ".", cwd=repo)
                 _git("commit", "-q", "-m", f"concurrent {_code}", cwd=repo)

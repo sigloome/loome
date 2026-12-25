@@ -99,6 +99,7 @@ NOTICE = "autopilot_notice"     # `origin.purpose` of items that are information
 TRIGGER_ENV = "LOOME_AUTOPILOT_TRIGGER"
 EXEC_QUEUE_ENV = "LOOME_EXEC_QUEUE_RUNNER"
 ACTIVE_SELF_APPLY_FILE = "active-self-apply.json"
+ACTIVE_SELF_APPLY_DIR = "active-self-apply"
 SELF_APPLY_GROUP = "tests"
 SELF_APPLY_TIMEOUT = 7200
 
@@ -342,6 +343,14 @@ def active_self_apply_path(sr: Path) -> Path:
     return ap_dir(sr) / ACTIVE_SELF_APPLY_FILE
 
 
+def active_self_apply_dir(sr: Path) -> Path:
+    return ap_dir(sr) / ACTIVE_SELF_APPLY_DIR
+
+
+def active_self_apply_slot_path(sr: Path, run_id: str) -> Path:
+    return active_self_apply_dir(sr) / f"{_slug(run_id)}.json"
+
+
 _EXEC_QUEUE_CACHE: dict[tuple[str, int], Any] = {}
 
 
@@ -473,8 +482,7 @@ def _write_private_nofollow(path: Path, text: str) -> Path:
     return path
 
 
-def _read_active_self_apply_raw(sr: Path) -> dict | None:
-    path = active_self_apply_path(sr)
+def _read_json_nofollow_dict(path: Path) -> dict | None:
     try:
         if path.is_symlink() or not path.is_file():
             return None
@@ -485,6 +493,32 @@ def _read_active_self_apply_raw(sr: Path) -> dict | None:
     except (OSError, ValueError):
         return None
     return data if isinstance(data, dict) else None
+
+
+def _read_active_self_apply_all_raw(sr: Path) -> list[dict]:
+    items: list[dict] = []
+    seen_ids: set[str] = set()
+    slot_dir = active_self_apply_dir(sr)
+    if not slot_dir.is_symlink() and slot_dir.is_dir():
+        for entry in sorted(slot_dir.glob("*.json")):
+            data = _read_json_nofollow_dict(entry)
+            if data is not None:
+                rid = str(data.get("run_id") or "")
+                if rid:
+                    seen_ids.add(rid)
+                items.append(data)
+    legacy = _read_json_nofollow_dict(active_self_apply_path(sr))
+    if legacy is not None:
+        rid = str(legacy.get("run_id") or "")
+        if not rid or rid not in seen_ids:
+            items.append(legacy)
+    items.sort(key=lambda d: (str(d.get("started_at") or ""), str(d.get("run_id") or "")))
+    return items
+
+
+def _read_active_self_apply_raw(sr: Path) -> dict | None:
+    items = _read_active_self_apply_all_raw(sr)
+    return items[0] if items else None
 
 
 def _inside_maintenance_dir(sr: Path, path: str | None) -> bool:
@@ -500,13 +534,46 @@ def _inside_maintenance_dir(sr: Path, path: str | None) -> bool:
 
 
 def _clear_active_self_apply(sr: Path, raw: dict | None = None) -> None:
-    path = active_self_apply_path(sr)
-    try:
-        if not path.is_symlink():
-            path.unlink(missing_ok=True)
-    except OSError:
-        pass
+    legacy_path = active_self_apply_path(sr)
+    if raw is None:
+        try:
+            if not legacy_path.is_symlink():
+                legacy_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        slot_dir = active_self_apply_dir(sr)
+        if not slot_dir.is_symlink() and slot_dir.is_dir():
+            for entry in slot_dir.glob("*.json"):
+                try:
+                    if not entry.is_symlink():
+                        entry.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return
     if isinstance(raw, dict):
+        rid = raw.get("run_id")
+        if rid:
+            slot_p = active_self_apply_slot_path(sr, str(rid))
+            try:
+                if not slot_p.is_symlink():
+                    slot_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        sp_str = raw.get("state_path")
+        if isinstance(sp_str, str) and sp_str:
+            sp = Path(sp_str)
+            try:
+                if not sp.is_symlink() and sp.parent.resolve() in (ap_dir(sr).resolve(), active_self_apply_dir(sr).resolve()):
+                    sp.unlink(missing_ok=True)
+            except OSError:
+                pass
+        legacy_raw = _read_json_nofollow_dict(legacy_path)
+        if legacy_raw is not None and (not rid or legacy_raw.get("run_id") == rid):
+            try:
+                if not legacy_path.is_symlink():
+                    legacy_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         for key in ("result_path", "staging_path", "spec_path", "pre_head_path"):
             p_str = raw.get(key)
             if isinstance(p_str, str) and p_str:
@@ -555,21 +622,27 @@ def _maintenance_view(raw: dict | None, now: dt.datetime | None = None,
     }
 
 
+def _read_active_self_applies(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> list[dict]:
+    views: list[dict] = []
+    for raw in _read_active_self_apply_all_raw(sr):
+        res_path = raw.get("result_path")
+        has_result = (
+            isinstance(res_path, str)
+            and bool(res_path)
+            and not Path(res_path).is_symlink()
+            and Path(res_path).is_file()
+        )
+        view = _maintenance_view(raw, now=now, reader=reader)
+        if view is not None:
+            if has_result:
+                view["result_ready"] = True
+            views.append(view)
+    return views
+
+
 def _read_active_maintenance(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> dict | None:
-    raw = _read_active_self_apply_raw(sr)
-    if raw is None:
-        return None
-    res_path = raw.get("result_path")
-    has_result = (
-        isinstance(res_path, str)
-        and bool(res_path)
-        and not Path(res_path).is_symlink()
-        and Path(res_path).is_file()
-    )
-    view = _maintenance_view(raw, now=now, reader=reader)
-    if view is not None and has_result:
-        view["result_ready"] = True
-    return view
+    views = _read_active_self_applies(sr, now=now, reader=reader)
+    return views[0] if views else None
 
 
 def _is_loome_checkout_dir(path: str | Path) -> bool:
@@ -697,21 +770,23 @@ def _read_json_dict_maintenance(sr: Path, p_str: Any) -> dict | None:
     return loaded if isinstance(loaded, dict) else None
 
 
-def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
-    """Inspect active detached self-apply.
+def _self_apply_jobs_count(max_parallel: int) -> str:
+    return str(max(2, min(8, (os.cpu_count() or 4) // max(1, max_parallel))))
 
-    Only reaps `result_path` and clears `active-self-apply.json` after confirming both
-    that the detached worker process has exited and that `self-apply.lock` is not held,
-    so a second worker can never overlap the tail of a finishing or queued job.
 
-    Returns `(active_view, reaped)`:
-    - `(view, None)` while still running, locked, or unverifiable;
-    - `(None, {"run_id": ..., "result": {...}})` when exited (with result or synthesized error);
-    - `(None, None)` when idle.
+def _poll_one_self_apply(
+    sr: Path,
+    raw: dict,
+    now: dt.datetime | None = None,
+    *,
+    reader: Any = None,
+) -> tuple[dict | None, dict | None]:
+    """Inspect a single detached self-apply slot.
+
+    Reaps `result_path` and clears the slot state as soon as THIS slot's worker process has
+    exited (Stage B serializes merge/push/install via `self-apply.lock`, so an exited worker
+    never overlaps another slot's Stage B).
     """
-    raw = _read_active_self_apply_raw(sr)
-    if raw is None:
-        return None, None
     pid = raw.get("pid")
     valid_pid = pid if _is_valid_pid(pid) else None
     recorded_boot = raw.get("boot_time")
@@ -747,8 +822,6 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
             wake.drop(sr, f"self-apply-{_slug(str(raw.get('run_id') or 'job'))}")
     if state != "exited":
         return _maintenance_view(raw, now=now, reader=reader, liveness_state=state), None
-    if _is_self_apply_lock_held(sr):
-        return _maintenance_view(raw, now=now, reader=reader, liveness_state="live"), None
 
     result = _read_json_dict_maintenance(sr, raw.get("result_path"))
     if result is None:
@@ -778,6 +851,27 @@ def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = 
     }
 
 
+def _poll_self_apply_all(
+    sr: Path, now: dt.datetime | None = None, *, reader: Any = None
+) -> tuple[list[dict], list[dict]]:
+    """Poll all active detached self-apply slots (plus legacy single file if present)."""
+    active_views: list[dict] = []
+    reaped: list[dict] = []
+    for raw in _read_active_self_apply_all_raw(sr):
+        view, done = _poll_one_self_apply(sr, raw, now=now, reader=reader)
+        if view is not None:
+            active_views.append(view)
+        if done is not None:
+            reaped.append(done)
+    return active_views, reaped
+
+
+def _poll_self_apply(sr: Path, now: dt.datetime | None = None, *, reader: Any = None) -> tuple[dict | None, dict | None]:
+    """Backward-compatible single-slot wrapper around `_poll_self_apply_all`."""
+    active_views, reaped = _poll_self_apply_all(sr, now=now, reader=reader)
+    return (active_views[0] if active_views else None, reaped[0] if reaped else None)
+
+
 def _launch_self_apply_async(
     sr: Path,
     run_id: str,
@@ -788,11 +882,28 @@ def _launch_self_apply_async(
     now: dt.datetime | None = None,
     origin: str = "accepted",
     reader: Any = None,
+    cfg: dict | None = None,
 ) -> dict:
-    """Spawn a detached self-apply maintenance worker and record `active-self-apply.json`."""
-    state_path = active_self_apply_path(sr)
+    """Spawn a detached self-apply maintenance worker and record its slot file under `active-self-apply/`."""
+    slot_dir = _private_dir(active_self_apply_dir(sr))
+    if slot_dir.is_symlink():
+        raise OSError(f"refusing symlinked active self-apply dir: {slot_dir}")
+    state_path = active_self_apply_slot_path(sr, run_id)
     if state_path.is_symlink():
         raise OSError(f"refusing symlinked active self-apply state file: {state_path}")
+    legacy_path = active_self_apply_path(sr)
+    if legacy_path.is_symlink():
+        raise OSError(f"refusing symlinked legacy active self-apply state file: {legacy_path}")
+    if cfg is None:
+        try:
+            cfg = autopilot_config.load(sr)
+        except autopilot_config.AutopilotConfigError:
+            cfg = autopilot_config.DEFAULTS
+    sa_cfg = (cfg or {}).get("self_apply") or {}
+    max_parallel = int(sa_cfg.get("max_parallel") or 3)
+    use_pueue = bool(sa_cfg.get("use_pueue", False))
+    qos = bool(sa_cfg.get("qos", False))
+
     started_at = _iso(now or _utcnow())
     base_head = _read_repo_main_head(repo)
     slug = _slug(run_id)
@@ -823,15 +934,16 @@ def _launch_self_apply_async(
         "result_path": str(result_path),
         "group": SELF_APPLY_GROUP,
         "timeout": SELF_APPLY_TIMEOUT,
+        "max_parallel": max_parallel,
+        "use_pueue": use_pueue,
+        "qos": qos,
     }
     _write_private_nofollow(spec_path, json.dumps(spec, ensure_ascii=False))
-    cmd = _wrap_background_cmd(
-        [sys.executable, "-B", str(HERE / "autopilot.py"), "--self-apply-worker", str(spec_path)],
-        pinned=True,
-    )
+    raw_cmd = [sys.executable, "-B", str(HERE / "autopilot.py"), "--self-apply-worker", str(spec_path)]
+    cmd = _wrap_background_cmd(raw_cmd, pinned=True) if qos else raw_cmd
     env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
     if not env.get("LOOME_TEST_JOBS", "").strip():
-        env["LOOME_TEST_JOBS"] = "4"
+        env["LOOME_TEST_JOBS"] = _self_apply_jobs_count(max_parallel)
     log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(log_fd, "ab") as log_fh:
         proc = subprocess.Popen(
@@ -861,6 +973,7 @@ def _launch_self_apply_async(
         "staging_path": str(staging_path),
         "result_path": str(result_path),
         "spec_path": str(spec_path),
+        "state_path": str(state_path),
     }
     try:
         _write_private_nofollow(state_path, json.dumps(raw, ensure_ascii=False))
@@ -876,58 +989,56 @@ def _launch_self_apply_async(
 
 
 def _run_self_apply_exec(spec_path: str) -> int:
-    """Execute `self_apply.apply(...)` under the shared `self-apply.lock` and write `staging_path`."""
+    """Execute `self_apply.apply(..., merge_lock_path=...)` and write `staging_path`.
+
+    Stage A (worktree, rebase, check.sh, review_gate) runs unlocked so parallel slots run
+    concurrently; Stage B acquires `self-apply.lock` only for final reconciliation, merge, push,
+    reinstall, and sync.
+    """
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
     out_path = Path(spec.get("staging_path") or spec["result_path"])
     sr = Path(spec["state_root"])
     lock_path = _self_apply_lock_path(sr)
     _private_dir(lock_path.parent)
-    lock_fd = os.open(
-        str(lock_path),
-        os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-        0o600,
-    )
     import self_apply as self_apply_mod
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        pre_apply_head = _read_repo_main_head(spec.get("repo"))
-        pre_head_str = spec.get("pre_head_path")
-        if pre_apply_head and isinstance(pre_head_str, str) and pre_head_str:
-            try:
-                _write_private_nofollow(Path(pre_head_str), pre_apply_head)
-            except OSError:
-                pass
+    pre_apply_head = _read_repo_main_head(spec.get("repo"))
+    pre_head_str = spec.get("pre_head_path")
+    if pre_apply_head and isinstance(pre_head_str, str) and pre_head_str:
         try:
-            policy = self_apply_mod.auto_accept_policy(spec["repo"], name=spec.get("repo_name"))
-            if not policy.get("enabled"):
-                out = {
-                    "ok": False,
-                    "code": "auto_accept_disabled",
-                    "detail": f"auto_accept is disabled for {spec['repo']}",
-                }
-            else:
-                out = self_apply_mod.apply(spec["repo"], spec["branch"], origin=spec.get("origin") or "accepted")
-        except Exception as exc:  # noqa: BLE001
+            _write_private_nofollow(Path(pre_head_str), pre_apply_head)
+        except OSError:
+            pass
+    try:
+        policy = self_apply_mod.auto_accept_policy(spec["repo"], name=spec.get("repo_name"))
+        if not policy.get("enabled"):
+            out = {
+                "ok": False,
+                "code": "auto_accept_disabled",
+                "detail": f"auto_accept is disabled for {spec['repo']}",
+            }
+        else:
+            out = self_apply_mod.apply(
+                spec["repo"],
+                spec["branch"],
+                origin=spec.get("origin") or "accepted",
+                merge_lock_path=lock_path,
+            )
+    except Exception as exc:  # noqa: BLE001
+        out = _attach_post_merge_sha(
+            {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"},
+            spec.get("repo"),
+            pre_apply_head or spec.get("base_head"),
+        )
+    else:
+        if not isinstance(out, dict):
             out = _attach_post_merge_sha(
-                {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"},
+                {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"},
                 spec.get("repo"),
                 pre_apply_head or spec.get("base_head"),
             )
-        else:
-            if not isinstance(out, dict):
-                out = _attach_post_merge_sha(
-                    {"ok": False, "code": "apply_error", "detail": f"unexpected self_apply result: {type(out).__name__}"},
-                    spec.get("repo"),
-                    pre_apply_head or spec.get("base_head"),
-                )
-        _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
-        return 0 if out.get("ok") else 1
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+    _write_private_nofollow(out_path, json.dumps(out, ensure_ascii=False))
+    return 0 if out.get("ok") else 1
 
 
 def _run_self_apply_direct_fallback(
@@ -936,10 +1047,11 @@ def _run_self_apply_direct_fallback(
     timeout: int,
     env: dict[str, str],
     lock_path: Path,
+    qos: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Direct fallback when no queue adapter is installed: own session + pgid cleanup.
+    """Direct isolated-session execution with pgid cleanup.
 
-    Mutual exclusion is enforced by `--self-apply-exec` holding `lock_path`.
+    Stage B mutual exclusion is enforced inside `self_apply.apply(..., merge_lock_path=lock_path)`.
     """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="loome-self-apply-exec-") as td:
@@ -964,10 +1076,11 @@ def _run_self_apply_direct_fallback(
                 signal.signal(sig, _on_signal)
             except (ValueError, OSError):
                 pass
+        launch_cmd = _wrap_background_cmd(cmd, pinned=True) if qos else cmd
         with open(out_path, "wb") as out_fh, open(err_path, "wb") as err_fh:
             try:
                 proc = subprocess.Popen(
-                    _wrap_background_cmd(cmd, pinned=True),
+                    launch_cmd,
                     stdin=subprocess.DEVNULL,
                     stdout=out_fh,
                     stderr=err_fh,
@@ -1007,36 +1120,37 @@ def _run_self_apply_direct_fallback(
 
 
 def _run_self_apply_worker(spec_path: str) -> int:
-    """Detached worker: run `--self-apply-exec` through the pinned queue adapter (or direct fallback),
-    guarantee `result_path` is written on timeout/error (preserving `sha` if `main` moved),
-    and wake the autopilot tick."""
+    """Detached worker: run `--self-apply-exec` directly (default) or via queue adapter when
+    `use_pueue=True`, guarantee `result_path` is written on timeout/error (preserving `sha` if
+    `main` moved), and wake the autopilot tick."""
     sp = Path(spec_path)
     spec = json.loads(sp.read_text(encoding="utf-8"))
     result_path = Path(spec["result_path"])
     sr = Path(spec["state_root"])
     exec_cmd = [sys.executable, "-B", str(HERE / "autopilot.py"), "--self-apply-exec", str(sp)]
+    max_parallel = int(spec.get("max_parallel") or 3)
+    use_pueue = bool(spec.get("use_pueue", False))
+    qos = bool(spec.get("qos", False))
     env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
     if not env.get("LOOME_TEST_JOBS", "").strip():
-        env["LOOME_TEST_JOBS"] = "4"
+        env["LOOME_TEST_JOBS"] = _self_apply_jobs_count(max_parallel)
     timeout = int(spec.get("timeout") or SELF_APPLY_TIMEOUT)
     group = str(spec.get("group") or SELF_APPLY_GROUP)
     label = f"self-apply:{spec.get('branch') or spec.get('run_id') or 'job'}"
     lock_path = _self_apply_lock_path(sr)
     # Pin strictly to LOOME_ROOT/adapters so env vars cannot redirect self-apply's queue adapter.
-    adapter = _exec_queue_adapter(pinned=True)
+    adapter = _exec_queue_adapter(pinned=True) if use_pueue else None
     run_ser = getattr(adapter, "run_serialized", None) if adapter is not None else None
     proc: subprocess.CompletedProcess
     try:
-        if callable(run_ser):
-            # Mutual exclusion is enforced inside `--self-apply-exec` via self-apply.lock
-            # so queued and direct runs share one lock without self-deadlocking.
+        if use_pueue and callable(run_ser):
             proc = run_ser(
                 exec_cmd,
                 timeout=timeout,
                 env=env,
                 group=group,
                 label=label,
-                qos=True,
+                qos=qos,
                 lock_path=None,
             )
         else:
@@ -1045,6 +1159,7 @@ def _run_self_apply_worker(spec_path: str) -> int:
                 timeout=timeout,
                 env=env,
                 lock_path=lock_path,
+                qos=qos,
             )
     except Exception as exc:  # noqa: BLE001
         proc = subprocess.CompletedProcess(exec_cmd, 1, "", f"{type(exc).__name__}: {exc}")
@@ -7747,10 +7862,17 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
     review or a later step stops it. Another repository's branch goes to `accept`; H4 opens when a
     person accepts it or the verdict is not clean. Quota-waiting rows are `quota_runs`' and never
     touched here."""
-    active_maint, reaped = _poll_self_apply(sr, now=now, reader=reader)
-    if active_maint is not None:
-        out["active_maintenance"] = active_maint
-    reaped_consumed = False
+    active_maint_list, reaped_list = _poll_self_apply_all(sr, now=now, reader=reader)
+    out["active_self_applies"] = list(active_maint_list)
+    if active_maint_list:
+        out["active_maintenance"] = active_maint_list[0]
+    active_by_run_id = {m["run_id"]: m for m in active_maint_list if m.get("run_id")}
+    active_branches = {m.get("branch") for m in active_maint_list if m.get("branch")}
+    reaped_by_run_id = {r["run_id"]: r for r in reaped_list if r.get("run_id")}
+    consumed_reaped_ids: set[str] = set()
+    sa_cfg = (cfg or {}).get("self_apply") or {}
+    max_self_apply_parallel = int(sa_cfg.get("max_parallel") or 3)
+    adm_allows_launch = out.get("admission") is None or bool((out.get("admission") or {}).get("admit", True))
     for status in ("ready", "manual", "waiting"):
         for row in _rows(store, status):
             if status == "waiting" and row.get("wait_reason") in TIMED_WAITS:
@@ -7795,11 +7917,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 continue
             # Resume a run whose detached self-apply is pending (still running, just reaped, or missing).
             if status == "ready" and ap.get("self_apply_pending"):
-                if active_maint is not None and active_maint.get("run_id") == row["run_id"]:
+                if row["run_id"] in active_by_run_id:
                     continue
-                if reaped is not None and reaped.get("run_id") == row["run_id"]:
-                    reaped_consumed = True
-                    applied = reaped["result"]
+                if row["run_id"] in reaped_by_run_id:
+                    consumed_reaped_ids.add(row["run_id"])
+                    applied = reaped_by_run_id[row["run_id"]]["result"]
                 else:
                     applied = {"ok": False, "code": "apply_error",
                                "detail": "active self-apply state disappeared before completion"}
@@ -8040,7 +8162,18 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             if repo_aa_enabled and _should_run_self_apply_async(
                                 self_apply, target["repo"], name=target.get("name"),
                             ):
-                                if active_maint is not None:
+                                if not adm_allows_launch:
+                                    ap["items"] = [*ap.get("items", []), *opened]
+                                    ap["denials_gate_raised"] = gate_raised
+                                    ap["phase"] = "self_apply_waiting"
+                                    out["skipped"].append({"run_id": row["run_id"], "reason": "admission_paused"})
+                                    store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
+                                    continue
+                                if (
+                                    row["run_id"] in active_by_run_id
+                                    or target["branch"] in active_branches
+                                    or len(active_maint_list) >= max_self_apply_parallel
+                                ):
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply_waiting"
@@ -8048,16 +8181,20 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                                 try:
-                                    active_maint = _launch_self_apply_async(
+                                    launched_maint = _launch_self_apply_async(
                                         sr, row["run_id"], target["repo"], target["branch"],
-                                        repo_name=target.get("name"), now=now, reader=reader,
+                                        repo_name=target.get("name"), now=now, reader=reader, cfg=cfg,
                                     )
                                 except Exception as exc:  # noqa: BLE001 - launch failure falls back to H4
                                     applied = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
                                     ap.pop("accepted", None)
                                     accepted = None
                                 else:
-                                    out["active_maintenance"] = active_maint
+                                    active_maint_list.append(launched_maint)
+                                    active_by_run_id[row["run_id"]] = launched_maint
+                                    active_branches.add(target["branch"])
+                                    out["active_self_applies"] = list(active_maint_list)
+                                    out["active_maintenance"] = active_maint_list[0]
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply"
@@ -8126,10 +8263,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if c != initial_custody
             )
             store.set_fields_if_custody_not(row["run_id"], final, end_excluded, start_args=sa)
-    if reaped is not None and not reaped_consumed:
-        _log(sr, "self_apply_reaped_orphaned", run_id=reaped.get("run_id"), branch=reaped.get("branch"),
-             ok=bool((reaped.get("result") or {}).get("ok")), code=(reaped.get("result") or {}).get("code"))
-        out["warnings"].append(f"detached self-apply for {reaped.get('run_id')} finished after run left ready state")
+    for reaped_item in reaped_list:
+        if reaped_item.get("run_id") in consumed_reaped_ids:
+            continue
+        _log(sr, "self_apply_reaped_orphaned", run_id=reaped_item.get("run_id"), branch=reaped_item.get("branch"),
+             ok=bool((reaped_item.get("result") or {}).get("ok")), code=(reaped_item.get("result") or {}).get("code"))
+        out["warnings"].append(f"detached self-apply for {reaped_item.get('run_id')} finished after run left ready state")
 
 
 def _cleanup(sr: Path, store: RunStore, out: dict) -> None:
@@ -9979,7 +10118,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
-        "worktree_gc": None, "active_maintenance": None, "starvation": None, "telemetry_triage": None,
+        "worktree_gc": None, "active_maintenance": None, "active_self_applies": [],
+        "starvation": None, "telemetry_triage": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -10885,6 +11025,7 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
         if orch_backend == "local" and prob.startswith("providers.orchestration: 'local' ") and "local" not in plugin_res.plugins:
             continue
         warnings.append(prob)
+    active_self_applies = _read_active_self_applies(sr, now=now, reader=reader)
     out = {
         "enabled": bool(cfg.get("enabled")),
         "orchestration": {"backend": orch_backend},
@@ -10894,7 +11035,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
                          if sizing[k]["mode"] == "auto" else {})} for k in used},
         "warnings": warnings,
         "runs": by_status,
-        "active_maintenance": _read_active_maintenance(sr, now=now, reader=reader),
+        "active_maintenance": active_self_applies[0] if active_self_applies else None,
+        "active_self_applies": active_self_applies,
         "hitl": {"open": len(open_items),
                  "notices": len(open_notices),
                  "ops_recovery": len(open_ops_recovery),
@@ -10931,8 +11073,13 @@ def render_status(s: dict) -> str:
              "slots: " + ", ".join(
                  f"{k} {v['used']}/{v['limit']}" + (f" ({v['label']})" if v.get("mode") == "auto" else "")
                  for k, v in s["slots"].items())]
-    am = s.get("active_maintenance")
-    if isinstance(am, dict):
+    ams = s.get("active_self_applies")
+    if not isinstance(ams, list):
+        am = s.get("active_maintenance")
+        ams = [am] if isinstance(am, dict) else []
+    for am in ams:
+        if not isinstance(am, dict):
+            continue
         elapsed = am.get("elapsed_s")
         parts: list[str] = []
         if am.get("alive") is False:
