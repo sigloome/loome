@@ -85,9 +85,10 @@ def _default_state_dir(state_root: Path | None = None) -> Path | None:
 
 
 def _read_json_safe(path: Path, *, limit: int = CONFIG_LIMIT) -> dict[str, Any] | None:
-    """Read a JSON object without following symlinks on the file or its parent."""
+    """Read a JSON object without following symlinks on the file or its ancestors."""
     try:
-        if path.is_symlink() or path.parent.is_symlink() or not path.is_file():
+        _reject_symlink_ancestors(path)
+        if not path.is_file():
             return None
         with path.open("rb") as fh:
             raw = fh.read(limit + 1)
@@ -141,12 +142,22 @@ def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
+def _open_jsonl_append(path: Path):
+    """Validate symlink safety and open `path` for append without following a symlink."""
     _reject_symlink_ancestors(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.parent.is_symlink() or path.is_symlink():
         raise ModelTierError(f"refusing to write through symlinked path: {path}", "usage")
-    with path.open("a", encoding="utf-8") as fh:
+    flags = os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except OSError as exc:
+        raise ModelTierError(f"cannot open history file {path}: {exc}", "usage") from exc
+    return os.fdopen(fd, "a", encoding="utf-8")
+
+
+def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
+    with _open_jsonl_append(path) as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
@@ -378,6 +389,7 @@ def get_effective_registry(
             "pinned_tiers": [],
         }
 
+    default_tiers: dict[str, dict[str, Any]] = {}
     tiers: dict[str, dict[str, Any]] = {}
     for tk, tv in raw_tiers.items():
         if tk not in TIERS:
@@ -385,7 +397,8 @@ def get_effective_registry(
         entry = _normalize_tier_entry(tv)
         entry["source"] = "default"
         entry["pinned"] = False
-        tiers[tk] = entry
+        default_tiers[tk] = entry
+        tiers[tk] = copy.deepcopy(entry)
 
     auto_updated_at = None
     if include_auto:
@@ -421,7 +434,7 @@ def get_effective_registry(
                         over = _validate_tier_entry(tv, context=f"pinned[{host}:{tk}]", allow_metadata=True)
                     except ModelTierError:
                         continue
-                    merged = _merge_tier_entry(tiers.get(tk, {}), over)
+                    merged = _merge_tier_entry(default_tiers.get(tk, {}), over)
                     merged["source"] = "pinned"
                     merged["pinned"] = True
                     tiers[tk] = merged
@@ -645,8 +658,15 @@ def apply_refresh(
     pinned_set = set(reg.get("pinned_tiers") or ())
     skipped_pinned: list[str] = []
     candidates: dict[str, dict[str, Any]] = {}
+    seen_tiers: set[str] = set()
     for raw_tier, raw_entry in updates.items():
         tier, _ = parse_tier_spec(raw_tier)
+        if tier in seen_tiers:
+            raise ModelTierError(
+                f"duplicate canonical tier {tier!r} in updates (key {raw_tier!r})",
+                "invalid",
+            )
+        seen_tiers.add(tier)
         if tier in pinned_set:
             skipped_pinned.append(tier)
             continue
@@ -708,7 +728,8 @@ def apply_refresh(
                     )
 
     sdir = _default_state_dir(state_root)
-    assert sdir is not None
+    if sdir is None:
+        raise ModelTierError("state_root could not be resolved", "usage")
     default_reg = get_effective_registry(
         host,
         state_root=state_root,
@@ -752,8 +773,8 @@ def apply_refresh(
                     prior_auto_semantic = {k: v for k, v in validated_prev.items() if k in _SEMANTIC_FIELDS}
                 except ModelTierError:
                     prior_auto_semantic = {}
-            prior_base = _merge_tier_entry(default_tiers.get(tier, {}), prior_auto_semantic)
-            merged_cand = _merge_tier_entry(prior_base, entry)
+            stored = _merge_tier_entry(prior_auto_semantic, entry)
+            merged_cand = _merge_tier_entry(default_tiers.get(tier, {}), stored)
             cur_cmp = {k: (cur.get(k) or None) for k in _SEMANTIC_FIELDS}
             cand_cmp = {k: (merged_cand.get(k) or None) for k in _SEMANTIC_FIELDS}
             if cur_cmp == cand_cmp:
@@ -769,7 +790,6 @@ def apply_refresh(
                 "from_role_alias": cur.get("role_alias"),
                 "to_role_alias": merged_cand.get("role_alias"),
             }
-            stored = _merge_tier_entry(prior_auto_semantic, entry)
             stored["updated_at"] = now
             if sources:
                 stored["sources"] = list(sources)
@@ -796,8 +816,6 @@ def apply_refresh(
         hosts[host] = new_host_obj
         auto_data["schema"] = SCHEMA_VERSION
 
-        _atomic_write_json(sdir / "auto.json", auto_data)
-
         history_id = f"mt-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
         rollback_cmd = f"python3 -B ~/.loome/core/delivery-workflow/delivery.py model-tiers rollback --host {host} --id {history_id}"
         summary_parts = [f"{t}: {c.get('from')} -> {c.get('to')}" for t, c in sorted(applied.items())]
@@ -819,7 +837,9 @@ def apply_refresh(
             "new_auto_host": copy.deepcopy(new_host_obj),
             "preflight": preflight_results,
         }
-        _append_jsonl(sdir / "history.jsonl", record)
+        with _open_jsonl_append(sdir / "history.jsonl") as hist_fh:
+            _atomic_write_json(sdir / "auto.json", auto_data)
+            hist_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     return {
         "ok": True,
         "host": host,
@@ -899,7 +919,6 @@ def rollback(
         else:
             hosts.pop(host, None)
         auto_data["schema"] = SCHEMA_VERSION
-        _atomic_write_json(sdir / "auto.json", auto_data)
 
         now = _utc_now()
         rb_id = f"rb-{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
@@ -912,7 +931,9 @@ def rollback(
             "prev_auto_host": prev_current,
             "new_auto_host": copy.deepcopy(restore_obj),
         }
-        _append_jsonl(sdir / "history.jsonl", record)
+        with _open_jsonl_append(sdir / "history.jsonl") as hist_fh:
+            _atomic_write_json(sdir / "auto.json", auto_data)
+            hist_fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     return {
         "ok": True,
         "host": host,

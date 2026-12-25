@@ -634,6 +634,7 @@ class TestModelTiers(unittest.TestCase):
                 self.state, "demo-host", {"s": {"model": "demo-small-v2"}},
                 user_root=self.user, adapters_root=self.adapters,
             )
+        self.assertFalse((sdir / "auto.json").exists())
 
     def test_scheduling_validate_config_missing_manifest_and_unmapped_tier(self) -> None:
         """[WI-10fa98aa] validate_config reports missing adapter manifest and unmapped tiers."""
@@ -894,6 +895,97 @@ class TestModelTiers(unittest.TestCase):
                     pool="p1", dry_run=True, root=self.adapters,
                 )
         self.assertEqual(ctx.exception.code, "invalid")
+
+    def test_pinned_tier_merges_onto_adapter_default_skipping_auto(self) -> None:
+        """[WI-10fa98aa] User-pinned tier merges onto adapter default, ignoring auto layer."""
+        real_adapters = REPO / "adapters"
+        default_reg = model_tiers.get_effective_registry(
+            "antigravity", state_root=self.state, user_root=self.user, adapters_root=real_adapters,
+        )
+        assert default_reg is not None
+        default_l = default_reg["tiers"]["l"]
+
+        model_tiers.apply_refresh(
+            self.state,
+            "antigravity",
+            {"l": {"model": "gemini-3-pro", "default_effort": "low", "role_alias": "Other"}},
+            available_models=["gemini-3-pro", "gemini-4-neon"],
+            user_root=self.user,
+            adapters_root=real_adapters,
+        )
+        model_tiers.pin_tier(
+            "antigravity", "l", "gemini-4-neon",
+            user_root=self.user, adapters_root=real_adapters,
+        )
+        resolved = model_tiers.resolve(
+            "antigravity", "l:high",
+            state_root=self.state, user_root=self.user, adapters_root=real_adapters,
+        )
+        self.assertEqual(resolved["model"], "gemini-4-neon-high")
+        eff_reg = model_tiers.get_effective_registry(
+            "antigravity", state_root=self.state, user_root=self.user, adapters_root=real_adapters,
+        )
+        assert eff_reg is not None
+        self.assertEqual(eff_reg["tiers"]["l"].get("default_effort"), default_l.get("default_effort"))
+        self.assertEqual(eff_reg["tiers"]["l"].get("role_alias"), default_l.get("role_alias"))
+
+    def test_apply_refresh_stored_first_matches_effective_registry_on_revert(self) -> None:
+        """[WI-10fa98aa] Reverting model to default.model keeps applied, history, registry, and idempotency in sync."""
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"m": {"model": "demo-mid-v2"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        res2 = model_tiers.apply_refresh(
+            self.state, "demo-host", {"m": {"model": "demo-mid"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        eff_reg = model_tiers.get_effective_registry(
+            "demo-host", state_root=self.state, user_root=self.user, adapters_root=self.adapters,
+        )
+        assert eff_reg is not None
+        expected_efforts = {"low": "demo-mid-low", "medium": "demo-mid-med", "high": "demo-mid-high"}
+        self.assertEqual(eff_reg["tiers"]["m"]["efforts"], expected_efforts)
+        self.assertEqual(res2["applied"]["m"]["to_efforts"], expected_efforts)
+        hist = model_tiers.list_history(self.state, host="demo-host", limit=1)
+        self.assertEqual(hist[0]["changed_tiers"]["m"]["to_efforts"], expected_efforts)
+
+        res3 = model_tiers.apply_refresh(
+            self.state, "demo-host", {"m": {"model": "demo-mid"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        self.assertEqual(res3["applied"], {})
+        self.assertEqual(res3["unchanged"], ["m"])
+
+    def test_rollback_symlink_history_fails_closed_without_mutating_auto(self) -> None:
+        """[WI-10fa98aa] rollback() fails closed if history.jsonl is a symlink without touching auto.json."""
+        model_tiers.apply_refresh(
+            self.state, "demo-host", {"s": {"model": "demo-small-v2"}},
+            user_root=self.user, adapters_root=self.adapters,
+        )
+        sdir = self.state / "model-tiers"
+        auto_before = (sdir / "auto.json").read_text(encoding="utf-8")
+        hist_path = sdir / "history.jsonl"
+        hist_backup = self.tmp / "hist-backup.jsonl"
+        hist_backup.write_text(hist_path.read_text(encoding="utf-8"), encoding="utf-8")
+        hist_path.unlink()
+        hist_path.symlink_to(hist_backup)
+
+        with self.assertRaises(model_tiers.ModelTierError):
+            model_tiers.rollback(self.state, "demo-host")
+        self.assertEqual((sdir / "auto.json").read_text(encoding="utf-8"), auto_before)
+
+    def test_apply_refresh_rejects_duplicate_canonical_tier_keys(self) -> None:
+        """[WI-10fa98aa] Duplicate canonical tier keys in updates are rejected with code 'invalid'."""
+        for bad_updates in (
+            {"m": {"model": "demo-mid-v2"}, "M": {"model": "demo-mid-v3"}},
+            {"m": {"model": "demo-mid-v2"}, "m:high": {"model": "demo-mid-v3"}},
+        ):
+            with self.assertRaises(model_tiers.ModelTierError) as ctx:
+                model_tiers.apply_refresh(
+                    self.state, "demo-host", bad_updates,
+                    user_root=self.user, adapters_root=self.adapters,
+                )
+            self.assertEqual(ctx.exception.code, "invalid")
 
 
 def mock_env_user(user_root: Path):

@@ -3778,9 +3778,7 @@ def run_model_tiers(a):
             )
         preflight_fn = None
         if a.preflight:
-            import signal  # noqa: PLC0415
-            import subprocess  # noqa: PLC0415
-            from core.runner.port import RunnerRequest, UnsupportedRequest  # noqa: PLC0415
+            from core.runner.port import RunnerRequest  # noqa: PLC0415
             from core.runner.registry import discover_runners  # noqa: PLC0415
             runners = discover_runners(model_tiers_mod._default_adapters_root())
             runner = runners.get(a.host)
@@ -3795,44 +3793,26 @@ def run_model_tiers(a):
                     prompt="Reply OK.", cwd=Path.cwd(), model=model_id,
                     write_access=False, restricted=True, persist_session=False,
                     disable_slash_commands=True, timeout=30,
+                    extra_env=(runner.job_env() or {}) if hasattr(runner, "job_env") else {},
                 )
                 if hasattr(runner, "preflight"):
                     pre = runner.preflight(req)
                     if not getattr(pre, "ok", False):
                         return {"ok": False, "cause": getattr(pre, "cause", "") or "preflight_failed"}
                 try:
-                    argv = runner.build_argv(req)
-                except UnsupportedRequest as exc:
-                    return {"ok": False, "cause": str(exc)}
-                scrub = set(getattr(runner, "scrub_env", ()) or ())
-                env = {k: v for k, v in os.environ.items() if k not in scrub}
-                if hasattr(runner, "job_env"):
-                    env.update(runner.job_env() or {})
-                try:
-                    proc = subprocess.Popen(
-                        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                        text=True, env=env, stdin=subprocess.DEVNULL,
-                        start_new_session=True,
-                    )
-                except OSError as exc:
-                    return {"ok": False, "cause": f"exec_failed: {exc}"}
-                try:
-                    stdout_text, stderr_text = proc.communicate(timeout=30)
-                except subprocess.TimeoutExpired:
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except (ProcessLookupError, PermissionError):
-                        proc.kill()
-                    proc.communicate()
-                    return {"ok": False, "cause": "timeout"}
-                parsed = runner.parse_output(stdout_text or "", proc.returncode)
-                if parsed.status == "done" and not parsed.is_error and proc.returncode == 0:
+                    parsed = quota_runs._execute(runner, req, lambda _pid: None)
+                except quota_runs.ExecFailure as exc:
+                    if exc.code == "unsupported_request":
+                        return {"ok": False, "cause": exc.detail or "unsupported_request"}
+                    if exc.code == "spawn_failed":
+                        return {"ok": False, "cause": f"exec_failed: {exc.detail}"}
+                    return {"ok": False, "cause": exc.code}
+                if parsed.status == "done" and not parsed.is_error and parsed.exit_code == 0:
                     return {"ok": True, "cause": ""}
                 cause = (
                     parsed.error_code
-                    or (runner.parse_error_stream(stderr_text or "") if hasattr(runner, "parse_error_stream") else "")
                     or parsed.error_message
-                    or (parsed.status if parsed.status != "done" else f"exit_{proc.returncode}")
+                    or (parsed.status if parsed.status != "done" else f"exit_{parsed.exit_code}")
                 )
                 return {"ok": False, "cause": str(cause)}
 
