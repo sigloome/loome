@@ -1712,6 +1712,7 @@ def _handle_manual_timeout_or_runner(
                 sa.update(next_sa)
                 ap.clear()
                 ap.update(_ap(sa))
+                sa["autopilot"] = ap
                 wake.drop(sr, f"empty-{code}-retry-{row['run_id']}")
                 out["cleaned"].append(row["run_id"])
                 out["requeued"].append({"run_id": row["run_id"], "reason": f"empty_{code}_retry",
@@ -1733,6 +1734,7 @@ def _handle_manual_timeout_or_runner(
             sa.update(next_sa)
             ap.clear()
             ap.update(_ap(sa))
+            sa["autopilot"] = ap
             try:
                 hitl.record_ops_recovery(
                     sr,
@@ -1755,8 +1757,9 @@ def _handle_manual_timeout_or_runner(
         return False
     if code == "timeout" and commits > 0 and _head_code(row) is None:
         resumes = int(ap.get("auto_timeout_resumes") or 0)
-        if resumes < 2 and (_session(row) or sa.get("prompt_file")):
-            use_resume = bool(_session(row))
+        use_resume = bool(_session(row))
+        orig_prompt_path = ap.get("orig_prompt_file") or sa.get("prompt_file")
+        if resumes < 2 and (use_resume or orig_prompt_path):
             guidance = (
                 f"Previous run timed out with {commits} commit(s) already saved on the branch "
                 f"(auto-resume {resumes + 1}/2). Review the current branch state, finish any "
@@ -1767,20 +1770,33 @@ def _handle_manual_timeout_or_runner(
                 ok_prompt = True
             else:
                 try:
-                    pfile = Path(sa["prompt_file"])
-                    orig_task = (pfile.read_text(encoding="utf-8")
-                                 if pfile.is_file() and not pfile.is_symlink() else "")
-                except (KeyError, TypeError, OSError, ValueError):
+                    cwd_val = sa.get("cwd")
+                    wt_val = row.get("worktree")
+                    cwd_ok = bool(cwd_val and wt_val and Path(cwd_val).samefile(wt_val))
+                except (TypeError, OSError, ValueError):
+                    cwd_ok = False
+                if cwd_ok:
+                    try:
+                        pfile = Path(orig_prompt_path)
+                        orig_task = (pfile.read_text(encoding="utf-8")
+                                     if pfile.is_file() and not pfile.is_symlink() else "")
+                    except (KeyError, TypeError, OSError, ValueError):
+                        orig_task = ""
+                    ok_prompt = bool(orig_task.strip())
+                else:
                     orig_task = ""
-                ok_prompt = bool(orig_task.strip())
+                    ok_prompt = False
                 prompt_text = _resume_text(ap, RESUME_PREAMBLE, orig_task, guidance) if ok_prompt else ""
             if ok_prompt:
                 next_sa = copy.deepcopy(sa)
                 next_ap = _ap(next_sa)
                 next_ap["auto_timeout_resumes"] = resumes + 1
+                if not use_resume and orig_prompt_path:
+                    next_ap["orig_prompt_file"] = str(orig_prompt_path)
                 next_ap["resume"] = {
                     "prompt_file": _prompt_file(sr, f"{row['run_id']}-to{resumes + 1}", prompt_text),
                     "reason": "timeout_resume" if use_resume else "restart",
+                    **({"auto_continue": True} if not use_resume else {}),
                 }
                 next_ap.pop("processed", None)
                 next_ap.pop("hold_messages", None)
@@ -1793,6 +1809,7 @@ def _handle_manual_timeout_or_runner(
                     sa.update(next_sa)
                     ap.clear()
                     ap.update(_ap(sa))
+                    sa["autopilot"] = ap
                     wake.drop(sr, f"timeout-resume-{row['run_id']}")
                     out["requeued"].append({"run_id": row["run_id"], "reason": "timeout_with_commits_resume",
                                             "attempt": resumes + 1})
@@ -2573,6 +2590,32 @@ def _is_progressed_run(r: dict) -> bool:
     return True
 
 
+def _is_progressed_sibling(
+    r: dict,
+    *,
+    src_run_id: str | None,
+    src_created: str,
+    src_status: str | None = None,
+) -> bool:
+    """True when sibling run `r` shows verified forward progress at or after `src_created`."""
+    if r["run_id"] == src_run_id or not _is_progressed_run(r):
+        return False
+    r_created = str(r.get("created_at") or "")
+    if r_created < src_created:
+        return False
+    if r.get("status") == "ready":
+        # Concurrent sibling `ready` runs (especially unprocessed ones not yet verified
+        # by `_finished`) must not suppress or close each other's HITL cards.
+        if src_status == "ready":
+            return False
+        r_ap = _ap(_sa(r))
+        if not r_ap.get("processed") and not r_ap.get("applied") and not r_ap.get("accepted"):
+            return False
+        if r_created == src_created and not r_ap.get("applied") and not r_ap.get("accepted"):
+            return False
+    return True
+
+
 def _is_protected_h4(item: dict) -> bool:
     """True for hard-gate or post-merge H4 items that must never be auto-closed."""
     if item.get("hard_gate"):
@@ -2660,24 +2703,12 @@ def pre_hitl_guard(
         src_status = (row or {}).get("status")
         for st in ("running", "ready", "done"):
             for r in _rows(store, st):
-                if r.get("work_item_ref") != wi or r["run_id"] == src_run_id:
+                if r.get("work_item_ref") != wi:
                     continue
-                if not _is_progressed_run(r):
-                    continue
-                r_created = str(r.get("created_at") or "")
-                if r_created < src_created:
-                    continue
-                if st == "ready":
-                    # Concurrent sibling `ready` runs (especially unprocessed ones not yet verified
-                    # by `_finished`) must not suppress each other's H4/H6 cards.
-                    if src_status == "ready":
-                        continue
-                    r_ap = _ap(_sa(r))
-                    if not r_ap.get("processed") and not r_ap.get("applied") and not r_ap.get("accepted"):
-                        continue
-                    if r_created == src_created and not r_ap.get("applied") and not r_ap.get("accepted"):
-                        continue
-                return False, "work_item_progressed"
+                if _is_progressed_sibling(
+                    r, src_run_id=src_run_id, src_created=src_created, src_status=src_status,
+                ):
+                    return False, "work_item_progressed"
     has_needs = bool(isinstance(outcome, dict) and (outcome.get("needs") or outcome.get("outcome") in run_outcome.ASKING))
     if row is not None and row.get("status") == "manual" and not has_needs and code in ("timeout", "runner"):
         row_ap = _ap(_sa(row))
@@ -2827,15 +2858,16 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                 close_reason = "not_reproduced_suppressed"
             elif ft_rec is not None and ft_rec.get("state") == "resolved":
                 close_reason = "resolved"
-            else:
+            elif not has_diag_human_question:
                 wi = origin.get("work_item") or (ft_rec or {}).get("work_item")
                 src_run_id = origin.get("run_id") or (ft_rec or {}).get("run_id")
                 src_row = store.get_run(src_run_id) if src_run_id else None
                 src_created = str((src_row or {}).get("created_at") or (item.get("created_at") or ""))
-                if wi and any(
-                    r["run_id"] != src_run_id
-                    and _is_progressed_run(r)
-                    and str(r.get("created_at") or "") >= src_created
+                src_status = (src_row or {}).get("status")
+                if wi and src_created and any(
+                    _is_progressed_sibling(
+                        r, src_run_id=src_run_id, src_created=src_created, src_status=src_status,
+                    )
                     for r in all_runs_by_wi.get(wi, ())
                 ):
                     close_reason = "work_item_progressed"
@@ -2917,14 +2949,26 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                 if ap.get("denials_gate_raised") or _head_code(row) is not None:
                     continue
                 aa_enabled_for_repo = bool(targets and _auto_accept_policy_many(targets).get("enabled"))
-                has_prompt = False
-                if aa_enabled_for_repo and sa.get("prompt_file"):
+                can_restart = False
+                orig_prompt_path = ap.get("orig_prompt_file") or sa.get("prompt_file")
+                if aa_enabled_for_repo and orig_prompt_path:
                     try:
-                        pf = Path(sa["prompt_file"])
-                        has_prompt = pf.is_file() and not pf.is_symlink() and bool(pf.read_text(encoding="utf-8").strip())
-                    except (OSError, TypeError, ValueError):
-                        has_prompt = False
-                if not (_session(row) or has_prompt):
+                        cwd_val = sa.get("cwd")
+                        wt_val = row.get("worktree")
+                        cwd_ok = bool(cwd_val and wt_val and Path(cwd_val).samefile(wt_val))
+                    except (TypeError, OSError, ValueError):
+                        cwd_ok = False
+                    if cwd_ok:
+                        try:
+                            pf = Path(orig_prompt_path)
+                            can_restart = (
+                                pf.is_file()
+                                and not pf.is_symlink()
+                                and bool(pf.read_text(encoding="utf-8").strip())
+                            )
+                        except (OSError, TypeError, ValueError):
+                            can_restart = False
+                if not (_session(row) or can_restart):
                     continue
             if ap.get("custody") not in ("abandoned", "releasing", "released", "stopped") and targets:
                 all_present = all(
@@ -7187,7 +7231,6 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
 
 def _auto_accept_policy(target: dict) -> dict:
     """Resolve the per-repo `auto_accept` policy for a changed target repo (default: disabled)."""
-    import config as delivery_config
     try:
         return delivery_config.resolve_repo_auto_accept(target["repo"], name=target.get("name"))
     except Exception:  # noqa: BLE001 - malformed config falls back to disabled (human H4)
@@ -7199,7 +7242,6 @@ def _auto_accept_policy_many(changed: list[dict]) -> dict:
 
     When multiple repos changed, auto-accept is enabled only if every repo enables it,
     using the most conservative retry budgets."""
-    import config as delivery_config
     if not changed:
         return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
     policies = [_auto_accept_policy(t) for t in changed]
@@ -7235,7 +7277,6 @@ _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
 
 def _recoverable_h4_policy(code: str) -> dict:
     """Fallback retry policy for internal recoverable H4 errors even without explicit auto_accept."""
-    import config as delivery_config
     base = copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
     base["enabled"] = True
     base["continue_on"] = sorted(_H4_CONTINUE_CODES)

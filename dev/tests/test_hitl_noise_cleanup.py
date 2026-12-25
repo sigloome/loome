@@ -246,6 +246,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         _git(wt_commits, "commit", "-m", "wip commit")
 
         sa_commits = {
+            "cwd": str(wt_commits),
             "prompt_file": str(prompt_file),
             "autopilot": {
                 "item": {"id": "WI-c", "title": "commits"},
@@ -262,10 +263,12 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         )
         row_c = self.store.get_run("run-commits")
         out_c: dict = {"cleaned": [], "requeued": []}
+        ap_commits = sa_commits["autopilot"]
         handled_c = autopilot._handle_manual_timeout_or_runner(
-            self.sr, self.store, row_c, sa_commits, sa_commits["autopilot"], "timeout", out_c, NOW,
+            self.sr, self.store, row_c, sa_commits, ap_commits, "timeout", out_c, NOW,
         )
         self.assertTrue(handled_c)
+        self.assertIs(sa_commits["autopilot"], ap_commits)
         self.assertEqual(self.store.get_run("run-commits")["status"], "queued")
         self.assertEqual(out_c["requeued"][0]["reason"], "timeout_with_commits_resume")
 
@@ -2339,6 +2342,302 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             questions=[{"question": "Proceed?"}], now=NOW,
         )
         self.assertEqual(inferred_q["admission_class"], "human_reply")
+
+    def test_sessionless_timeout_with_commits_restart_through_launch_row_two_attempts(self) -> None:
+        """WI-a61cc431: sessionless timeout-with-commits checks cwd, preserves orig_prompt_file, and never double-wraps."""
+        import run_outcome
+
+        repo = _init_repo(self.root / "repo-to-restart")
+        base_sha = _git(repo, "rev-parse", "main").stdout.strip()
+        wt = self.sr / "autopilot" / "worktrees" / "run-to-restart"
+        _git(repo, "clone", str(repo), str(wt))
+        _git(wt, "remote", "remove", "origin")
+        _git(wt, "checkout", "-b", "autopilot/WI-to-restart")
+        (wt / "feat.py").write_text("x = 1\n", encoding="utf-8")
+        _git(wt, "add", "feat.py")
+        _git(wt, "commit", "-m", "partial progress")
+
+        other_dir = self.root / "other-cwd"
+        other_dir.mkdir(parents=True, exist_ok=True)
+        orig_prompt = self.sr / "orig-task-prompt.md"
+        orig_prompt.write_text("UNIQUE_ORIGINAL_TASK_BODY\n", encoding="utf-8")
+
+        # 1. Missing or mismatched cwd fails closed and does NOT queue a restart.
+        for tag, bad_cwd in (("missing", None), ("mismatch", str(other_dir)), ("nonexistent", str(self.root / "nope"))):
+            rid = f"run-to-badcwd-{tag}"
+            bad_sa: dict = {
+                "prompt_file": str(orig_prompt),
+                "autopilot": {
+                    "item": {"id": f"WI-bad-{tag}", "title": "bad cwd"},
+                    "repo": str(repo),
+                    "branch": "autopilot/WI-to-restart",
+                    "base": base_sha,
+                },
+            }
+            if bad_cwd is not None:
+                bad_sa["cwd"] = bad_cwd
+            self.store.create_run(
+                rid, kind="background", status="manual", host="claude-code",
+                work_item_ref=f"WI-bad-{tag}", worktree=str(wt),
+                branch="autopilot/WI-to-restart", error_code="timeout", start_args=bad_sa,
+            )
+            bad_row = self.store.get_run(rid)
+            bad_out: dict = {"cleaned": [], "requeued": []}
+            self.assertFalse(
+                autopilot._handle_manual_timeout_or_runner(
+                    self.sr, self.store, bad_row, bad_sa, bad_sa["autopilot"], "timeout", bad_out, NOW,
+                ),
+                f"expected fail-closed for cwd={tag}",
+            )
+            self.assertEqual(self.store.get_run(rid)["status"], "manual")
+            self.assertEqual(bad_out["requeued"], [])
+
+        # 2. Valid cwd == worktree: run attempt 1 AND attempt 2 end-to-end through _launch_row.
+        rid = "run-to-e2e"
+        sa = {
+            "cwd": str(wt),
+            "prompt_file": str(orig_prompt),
+            "autopilot": {
+                "item": {"id": "WI-to-e2e", "alias": "WI-to-e2e", "title": "timeout restart e2e"},
+                "repo": str(repo),
+                "branch": "autopilot/WI-to-restart",
+                "base": base_sha,
+            },
+        }
+        self.store.create_run(
+            rid, kind="background", status="manual", host="claude-code",
+            work_item_ref="WI-to-e2e", worktree=str(wt),
+            branch="autopilot/WI-to-restart", error_code="timeout", start_args=sa,
+        )
+        items = autopilot._Items(self.sr, None, NOW, None)
+        launched_prompts: list[Path] = []
+
+        def _fake_launcher(argv: list[str], _run_id: str) -> int:
+            pf_idx = argv.index("--prompt-file")
+            launched_prompts.append(Path(argv[pf_idx + 1]))
+            return 54321
+
+        for attempt in (1, 2):
+            row = self.store.get_run(rid)
+            cur_sa = autopilot._sa(row)
+            cur_ap = autopilot._ap(cur_sa)
+            out_h: dict = {"cleaned": [], "requeued": []}
+            handled = autopilot._handle_manual_timeout_or_runner(
+                self.sr, self.store, row, cur_sa, cur_ap, "timeout", out_h, NOW,
+            )
+            self.assertTrue(handled, f"attempt {attempt} should requeue")
+            self.assertIs(cur_sa["autopilot"], cur_ap)
+            self.assertEqual(cur_ap["auto_timeout_resumes"], attempt)
+            self.assertEqual(cur_ap["orig_prompt_file"], str(orig_prompt))
+            self.assertTrue(cur_ap["resume"].get("auto_continue"))
+            self.assertEqual(cur_ap["resume"]["reason"], "restart")
+
+            row_q = self.store.get_run(rid)
+            self.assertEqual(row_q["status"], "queued")
+            launch_out: dict = {"started": [], "skipped": [], "manual": [], "warnings": [], "t2_exceptions": []}
+            ctx = autopilot._Ctx(
+                sr=self.sr, store=self.store, cfg={"enabled": True}, items=items, ctx={},
+                launcher=_fake_launcher, intake_start=None, resolve_repo=None,
+                intake_ready=None, sched_cfg=None, now=NOW, out=launch_out, project_root=repo,
+            )
+            self.assertEqual(autopilot._launch_row(ctx, row_q), "started")
+
+            row_running = self.store.get_run(rid)
+            run_ap = autopilot._ap(autopilot._sa(row_running))
+            self.assertNotIn("restart_attempt", run_ap)
+            self.assertEqual(run_ap.get("orig_prompt_file"), str(orig_prompt))
+
+            prompt_text = launched_prompts[-1].read_text(encoding="utf-8")
+            self.assertEqual(prompt_text.count(autopilot.RESUME_PREAMBLE), 1)
+            self.assertEqual(prompt_text.count("UNIQUE_ORIGINAL_TASK_BODY"), 1)
+            self.assertEqual(prompt_text.count(run_outcome.RULES), 1)
+            self.assertIn(f"(auto-resume {attempt}/2)", prompt_text)
+            if attempt == 2:
+                self.assertNotIn("(auto-resume 1/2)", prompt_text)
+
+            # Simulate timeout before next attempt.
+            if attempt == 1:
+                self.assertTrue(self.store.transition(rid, ["running"], "manual", error_code="timeout"))
+
+        # 3. After 2 attempts, a 3rd timeout does not auto-restart again.
+        self.assertTrue(self.store.transition(rid, ["running"], "manual", error_code="timeout"))
+        row3 = self.store.get_run(rid)
+        sa3 = autopilot._sa(row3)
+        self.assertFalse(autopilot._handle_manual_timeout_or_runner(
+            self.sr, self.store, row3, sa3, autopilot._ap(sa3), "timeout", {"cleaned": [], "requeued": []}, NOW,
+        ))
+
+    def test_close_obsolete_preserves_diag_human_question_empty_ts_unprocessed_ready_and_h4_cwd(self) -> None:
+        """WI-a61cc431: _close_obsolete preserves diag human questions, skips empty src_created / unprocessed ready, and checks H4 cwd."""
+        # 1. Diagnostician human-question cards stay open even with running/ready/done siblings for the same WI.
+        wi_diag = "WI-diag-prog"
+        self.store.create_run(
+            "run-diag-src", kind="background", status="manual", work_item_ref=wi_diag,
+            start_args={"autopilot": {"item": {"id": wi_diag}}},
+        )
+        self.store.create_run(
+            "run-diag-running", kind="background", status="running", work_item_ref=wi_diag,
+            start_args={"autopilot": {"item": {"id": wi_diag}}},
+        )
+        self.store.create_run(
+            "run-diag-done", kind="background", status="done", work_item_ref=wi_diag,
+            start_args={"autopilot": {"item": {"id": wi_diag}}},
+        )
+
+        # (a) human_reply with questions
+        rec_hr = failure_triage.upsert_failure(
+            self.sr, source="run_failed", primary_id=wi_diag, episode="ep-hr",
+            code="test_fail", work_item=wi_diag, run_id="run-diag-src",
+            error_code="test_fail", error_detail="ambiguous spec", now=NOW - dt.timedelta(minutes=5),
+        )
+        h_hr = autopilot._open_or_suppress_escalation(
+            self.sr, rec_hr, reason="need owner decision", out={"failure_hitl_opened": []},
+            now=NOW - dt.timedelta(minutes=5), store=self.store,
+            question="Should we preserve legacy format?", options=["yes", "no"],
+            diagnosis={"action": "hitl", "root_cause": "spec gap", "confidence": "medium",
+                       "hitl_question": "Should we preserve legacy format?"},
+        )
+        self.assertIsNotNone(h_hr)
+
+        # (b) explicit diagnostician action=='hitl' without rail_reason (no hitl_question)
+        rec_exp = failure_triage.upsert_failure(
+            self.sr, source="run_failed", primary_id=wi_diag, episode="ep-exp",
+            code="test_fail", work_item=wi_diag, run_id="run-diag-src",
+            error_code="test_fail", error_detail="risky migration", now=NOW - dt.timedelta(minutes=5),
+        )
+        h_exp = autopilot._open_or_suppress_escalation(
+            self.sr, rec_exp, reason="diag explicit hitl", out={"failure_hitl_opened": []},
+            now=NOW - dt.timedelta(minutes=5), store=self.store,
+            diagnosis={"action": "hitl", "root_cause": "needs review", "confidence": "medium"},
+        )
+        self.assertIsNotNone(h_exp)
+
+        # 2. failure_triage item with empty src_created is NOT closed by a prior/existing done run.
+        wi_empty_ts = "WI-ft-empty-ts"
+        self.store.create_run(
+            "run-empty-ts-done", kind="background", status="done", work_item_ref=wi_empty_ts,
+            start_args={"autopilot": {"item": {"id": wi_empty_ts}}},
+        )
+        h_empty_ts = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Failure escalation for WI-ft-empty-ts",
+            body="missing created_at", choices=["retry", "cancel"], gate="failure_triage",
+            origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-empty-ts",
+                    "work_item": wi_empty_ts},
+            now=NOW - dt.timedelta(minutes=5),
+        )
+        # Clear created_at on disk to simulate a legacy/empty timestamp record.
+        items_path = hitl.items_path(self.sr)
+        raw_lines = []
+        for line in items_path.read_text(encoding="utf-8").splitlines():
+            obj = json.loads(line)
+            if obj.get("id") == h_empty_ts["id"] and isinstance(obj.get("set"), dict):
+                obj["set"]["created_at"] = ""
+            raw_lines.append(json.dumps(obj))
+        items_path.write_text("\n".join(raw_lines) + "\n", encoding="utf-8")
+        self.assertEqual(hitl.get(self.sr, h_empty_ts["id"])["created_at"], "")
+
+        # 3. failure_triage item with only an unprocessed `ready` sibling stays open; closes once processed.
+        wi_unproc = "WI-ft-unproc-ready"
+        self.store.create_run(
+            "run-unproc-ready", kind="background", status="ready", work_item_ref=wi_unproc,
+            start_args={"autopilot": {"item": {"id": wi_unproc}}},
+        )
+        h_unproc = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Failure escalation for WI-ft-unproc-ready",
+            body="waiting", choices=["retry", "cancel"], gate="failure_triage",
+            origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-unproc",
+                    "work_item": wi_unproc},
+            now=NOW - dt.timedelta(minutes=10),
+        )
+
+        # 4. Sessionless _H4_CONTINUE_CODES checks orig_prompt_file and cwd == worktree.
+        repo = _init_repo(self.root / "repo-h4-cwd")
+        base_sha = _git(repo, "rev-parse", "main").stdout.strip()
+        wt_bad = self.sr / "autopilot" / "worktrees" / "h4-bad-cwd"
+        _git(repo, "clone", str(repo), str(wt_bad))
+        _git(wt_bad, "remote", "remove", "origin")
+        _git(wt_bad, "checkout", "-b", "autopilot/h4-cwd")
+        (wt_bad / "w.txt").write_text("w\n", encoding="utf-8")
+        _git(wt_bad, "add", "w.txt")
+        _git(wt_bad, "commit", "-m", "feat w")
+        _git(repo, "fetch", str(wt_bad), "autopilot/h4-cwd:autopilot/h4-cwd")
+
+        wt_ok = self.sr / "autopilot" / "worktrees" / "h4-ok-cwd"
+        _git(repo, "clone", str(repo), str(wt_ok))
+        _git(wt_ok, "remote", "remove", "origin")
+        _git(wt_ok, "checkout", "-b", "autopilot/h4-cwd-ok")
+        (wt_ok / "ok.txt").write_text("ok\n", encoding="utf-8")
+        _git(wt_ok, "add", "ok.txt")
+        _git(wt_ok, "commit", "-m", "feat ok")
+        _git(repo, "fetch", str(wt_ok), "autopilot/h4-cwd-ok:autopilot/h4-cwd-ok")
+
+        orig_pf = self.sr / "h4-orig-prompt.md"
+        orig_pf.write_text("fix check_failed\n", encoding="utf-8")
+        wrong_dir = self.root / "wrong-h4-cwd"
+        wrong_dir.mkdir(parents=True, exist_ok=True)
+
+        self.store.create_run(
+            "run-h4-badcwd", kind="background", status="ready", work_item_ref="WI-h4-badcwd",
+            worktree=str(wt_bad), branch="autopilot/h4-cwd",
+            start_args={
+                "cwd": str(wrong_dir),
+                "prompt_file": str(orig_pf),
+                "autopilot": {"item": {"id": "WI-h4-badcwd"}, "repo": str(repo),
+                              "branch": "autopilot/h4-cwd", "base": base_sha, "processed": "ready"},
+            },
+        )
+        h_badcwd = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Branch ready for WI-h4-badcwd",
+            body="It was not applied automatically: check_failed (err).",
+            choices=["accept", "rework"], gate="H4", human_review_required=True,
+            origin={"kind": "run", "mode": "question", "run_id": "run-h4-badcwd",
+                    "failure_code": "check_failed"},
+            now=NOW - dt.timedelta(minutes=2),
+        )
+        self.store.create_run(
+            "run-h4-origpf", kind="background", status="ready", work_item_ref="WI-h4-origpf",
+            worktree=str(wt_ok), branch="autopilot/h4-cwd-ok",
+            start_args={
+                "cwd": str(wt_ok),
+                "prompt_file": str(self.sr / "deleted-attempt1.md"),
+                "autopilot": {"item": {"id": "WI-h4-origpf"}, "repo": str(repo),
+                              "branch": "autopilot/h4-cwd-ok", "base": base_sha, "processed": "ready",
+                              "orig_prompt_file": str(orig_pf)},
+            },
+        )
+        h_origpf = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Branch ready for WI-h4-origpf",
+            body="It was not applied automatically: check_failed (err).",
+            choices=["accept", "rework"], gate="H4", human_review_required=True,
+            origin={"kind": "run", "mode": "question", "run_id": "run-h4-origpf",
+                    "failure_code": "check_failed"},
+            now=NOW - dt.timedelta(minutes=2),
+        )
+
+        aa_enabled = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True}
+        obs_out: dict = {"closed_questions": [], "cleaned": [], "requeued": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy_many", return_value=aa_enabled):
+            autopilot._close_obsolete(self.sr, self.store, obs_out)
+
+        self.assertEqual(hitl.get(self.sr, h_hr["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h_exp["id"])["status"], "open")
+        self.assertEqual(failure_triage.load_failure(self.sr, rec_hr["failure_key"])["state"], "escalated_hitl")
+        self.assertEqual(failure_triage.load_failure(self.sr, rec_exp["failure_key"])["state"], "escalated_hitl")
+        self.assertEqual(hitl.get(self.sr, h_empty_ts["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h_unproc["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h_badcwd["id"])["status"], "open")
+        self.assertEqual(hitl.get(self.sr, h_origpf["id"])["close_reason"], "requeued_auto_recovery")
+        self.assertEqual(obs_out["requeued"], [{"run_id": "run-h4-origpf", "reason": "h4_recovery:check_failed"}])
+
+        # Once the sibling `ready` run is processed, the non-question failure_triage card closes as work_item_progressed.
+        unproc_row = self.store.get_run("run-unproc-ready")
+        unproc_sa = autopilot._sa(unproc_row)
+        autopilot._ap(unproc_sa)["processed"] = "ready"
+        self.store.set_fields("run-unproc-ready", start_args=unproc_sa)
+        obs_out2: dict = {"closed_questions": [], "cleaned": [], "requeued": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy_many", return_value=aa_enabled):
+            autopilot._close_obsolete(self.sr, self.store, obs_out2)
+        self.assertEqual(hitl.get(self.sr, h_unproc["id"])["close_reason"], "work_item_progressed")
 
 
 if __name__ == "__main__":
