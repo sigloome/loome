@@ -57,11 +57,14 @@ signals_mod = drafts_mod.signals_mod
 
 HITL_DIRNAME = "hitl"
 ITEMS_FILE = "items.jsonl"
+OPS_RECOVERY_FILE = "ops_recovery.jsonl"
 LOCK_FILE = ".lock"
 SEND_LOCK_FILE = ".send.lock"
 WAKE_REL = ("autopilot", "wake")
 URGENCIES = ("blocking", "normal")
 STATUSES = ("open", "closed")
+OPS_RECOVERY_STATUSES = ("open", "resolved")
+ADMISSION_CLASSES = ("human_reply", "hard_gate", "explicit_review", "notice", "ops_recovery")
 POLICY_VERDICTS = ("send", "hold", "drop")
 LOCAL_OUTLET = "local"
 DO_NOT = "do not"  # default answer of a hard gate at its deadline
@@ -87,6 +90,179 @@ def hitl_dir(state_root: Path) -> Path:
 
 def items_path(state_root: Path) -> Path:
     return hitl_dir(state_root) / ITEMS_FILE
+
+
+def ops_recovery_path(state_root: Path) -> Path:
+    return hitl_dir(state_root) / OPS_RECOVERY_FILE
+
+
+def _append_ops_event(state_root: Path, event: dict[str, Any]) -> None:
+    path = ops_recovery_path(state_root)
+    _reject_symlink(path)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(json.dumps(event, ensure_ascii=False) + "\n")
+
+
+def _fold_ops_recovery(state_root: Path) -> dict[str, dict[str, Any]]:
+    path = ops_recovery_path(state_root)
+    _reject_symlink(hitl_dir(state_root))
+    _reject_symlink(path)
+    records: dict[str, dict[str, Any]] = {}
+    if not path.is_file():
+        return records
+    try:
+        with path.open("r", encoding="utf-8") as fh:
+            for raw in fh:
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    ev = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or not isinstance(ev.get("id"), str):
+                    continue
+                changes = ev.get("set")
+                if not isinstance(changes, dict):
+                    continue
+                if ev.get("ev") == "record":
+                    records[ev["id"]] = dict(changes)
+                elif ev["id"] in records:
+                    records[ev["id"]].update(changes)
+                    records[ev["id"]]["updated_at"] = ev.get("at")
+    except OSError:
+        return {}
+    return records
+
+
+def _sanitize_ops_meta(meta: Any) -> dict[str, Any]:
+    if not isinstance(meta, dict):
+        return {}
+    return {redact(str(k), 100): _redact_question_value(v) for k, v in meta.items()}
+
+
+def record_ops_recovery(
+    state_root: Path,
+    *,
+    code: str,
+    title: str,
+    detail: str = "",
+    source: str = "",
+    action: str = "retry",
+    work_item_id: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
+    dedupe_key: str | None = None,
+    meta: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Record or increment a system recovery item in the physically separate `ops_recovery.jsonl` queue."""
+    if not isinstance(code, str) or not code.strip():
+        raise HitlError("ops_recovery requires a non-empty code", "usage")
+    if not isinstance(title, str) or not title.strip():
+        raise HitlError("ops_recovery requires a non-empty title", "usage")
+    clean_code = redact(code.strip(), 100)
+    clean_source = redact(str(source or "").strip(), 100)
+    clean_action = redact(str(action or "retry").strip(), 100)
+    raw_dkey = (
+        str(dedupe_key).strip()
+        if (dedupe_key is not None and str(dedupe_key).strip())
+        else f"{source}:{code.strip()}:{work_item_id or ''}:{run_id or ''}"
+    )
+    dkey = sanitize_dedupe_key(raw_dkey, 300)
+    ts = _now_iso(now)
+    binding = {
+        k: sanitize_binding_value(v, 200) for k, v in (
+            ("work_item_id", work_item_id),
+            ("run_id", run_id),
+            ("branch_head", branch_head),
+        ) if v
+    }
+    clean_meta = _sanitize_ops_meta(meta)
+    with _lock(state_root, LOCK_FILE):
+        existing = _fold_ops_recovery(state_root)
+        matched = next(
+            (r for r in existing.values() if r.get("dedupe_key") == dkey and r.get("status") == "open"),
+            None,
+        )
+        if matched is not None:
+            rec_id = matched["id"]
+            changes = {
+                "count": int(matched.get("count") or 1) + 1,
+                "detail": redact(detail, 1000) if detail else matched.get("detail", ""),
+                "action": clean_action or matched.get("action", "retry"),
+                "updated_at": ts,
+            }
+            if binding:
+                changes["binding"] = {**(matched.get("binding") or {}), **binding}
+            if clean_meta:
+                changes["meta"] = {**(matched.get("meta") or {}), **clean_meta}
+            _append_ops_event(state_root, {"ev": "update", "id": rec_id, "at": ts, "set": changes})
+            return {**matched, **changes}
+        rec_id = f"OR-{secrets.token_hex(4)}"
+        while rec_id in existing:
+            rec_id = f"OR-{secrets.token_hex(4)}"
+        rec = {
+            "id": rec_id,
+            "channel": "ops_recovery",
+            "status": "open",
+            "code": clean_code,
+            "source": clean_source,
+            "action": clean_action,
+            "title": redact(title.strip(), 300),
+            "detail": redact(detail, 1000),
+            "dedupe_key": dkey,
+            "binding": binding,
+            "meta": clean_meta,
+            "count": 1,
+            "close_reason": None,
+            "created_at": ts,
+            "updated_at": ts,
+        }
+        _append_ops_event(state_root, {"ev": "record", "id": rec_id, "at": ts, "set": rec})
+        return rec
+
+
+def list_ops_recovery(state_root: Path, status: str | None = "open") -> list[dict[str, Any]]:
+    """List items in the separate `ops_recovery` queue, newest updated first."""
+    if status is not None and status not in OPS_RECOVERY_STATUSES:
+        raise HitlError(f"ops_recovery status must be one of: {', '.join(OPS_RECOVERY_STATUSES)}", "usage")
+    out = [
+        r for r in _fold_ops_recovery(state_root).values()
+        if status is None or r.get("status") == status
+    ]
+    out.sort(key=lambda r: (r.get("updated_at") or "", r["id"]), reverse=True)
+    return out
+
+
+def resolve_ops_recovery(
+    state_root: Path,
+    ref: str,
+    *,
+    reason: str = "resolved",
+    by: str = "autopilot",
+    now: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Resolve an open `ops_recovery` record by id or dedupe_key."""
+    ts = _now_iso(now)
+    sanitized_ref = sanitize_dedupe_key(str(ref).strip(), 300) if isinstance(ref, str) else ""
+    redacted_ref = redact(str(ref).strip(), 300) if isinstance(ref, str) else ""
+    with _lock(state_root, LOCK_FILE):
+        records = _fold_ops_recovery(state_root)
+        target = records.get(ref) or next(
+            (r for r in records.values()
+             if r.get("dedupe_key") in (ref, sanitized_ref, redacted_ref) and r.get("status") == "open"),
+            None,
+        )
+        if target is None:
+            return None
+        if target.get("status") == "resolved":
+            return target
+        changes = {"status": "resolved", "close_reason": reason, "resolved_by": by, "updated_at": ts}
+        _append_ops_event(state_root, {"ev": "resolve", "id": target["id"], "at": ts, "set": changes})
+        return {**target, **changes}
 
 
 def _reject_symlink(path: Path) -> None:
@@ -143,8 +319,20 @@ def _parse_iso(value: Any) -> dt.datetime | None:
 
 # -- G1 redaction ------------------------------------------------------------
 
-def redact(text: Any, limit: int = MAX_BODY) -> str:
-    """Layout-preserving redaction of secrets, tokens, emails, phones and home paths."""
+_STRUCTURED_ID_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"[a-z]{2,4}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    r"|(?:run|diag)-[0-9]{8,14}T?[0-9]{0,6}Z?-[0-9a-f]{4,32}"
+    r"|H-[A-Za-z0-9]{4,32}"
+    r"|OR-[0-9a-f]{4,32}"
+    r"|multi:[0-9a-f]{8,64}"
+    r"|[0-9a-f]{40}"
+    r")(?![A-Za-z0-9_-])"
+)
+
+
+def _redact_text(text: Any, limit: int, *, preserve_structured_ids: bool = False) -> str:
+    """Layout-preserving G1 redaction of secrets, tokens, emails, phones and home paths."""
     s = str(text or "")
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
@@ -155,8 +343,34 @@ def redact(text: Any, limit: int = MAX_BODY) -> str:
     s = m._HOME_UNIX_RE.sub("~", s)
     s = m._KNOWN_TOKEN_RE.sub("<token>", s)
     s = m._EMAIL_RE.sub("<email>", s)
-    s = m.redact_phones_and_ids(s, preserve_git_sha=True)
+    if preserve_structured_ids:
+        parts = _STRUCTURED_ID_RE.split(s)
+        for i in range(0, len(parts), 2):
+            parts[i] = m.redact_phones_and_ids(parts[i], preserve_git_sha=True)
+        s = "".join(parts)
+    else:
+        s = m.redact_phones_and_ids(s, preserve_git_sha=True)
     return s[:limit]
+
+
+def _sanitize_structured_text(text: Any, limit: int) -> str:
+    """G1-redact credentials, tokens, emails, phones and home paths while preserving structured loome IDs."""
+    return _redact_text(text, limit, preserve_structured_ids=True)
+
+
+def sanitize_binding_value(value: Any, limit: int = 200) -> str:
+    """Sanitize a binding field (`work_item_id`, `run_id`, `branch_head`) while keeping structured loome IDs."""
+    return _sanitize_structured_text(value, limit)
+
+
+def sanitize_dedupe_key(value: Any, limit: int = 300) -> str:
+    """Sanitize an `ops_recovery` dedupe key while keeping structured loome IDs."""
+    return _sanitize_structured_text(value, limit)
+
+
+def redact(text: Any, limit: int = MAX_BODY) -> str:
+    """Layout-preserving redaction of secrets, tokens, emails, phones and home paths."""
+    return _redact_text(text, limit, preserve_structured_ids=False)
 
 
 # -- configuration -----------------------------------------------------------
@@ -270,6 +484,29 @@ def _quick_replies(value: Any) -> list[dict[str, str]]:
     return out
 
 
+def _redact_question_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return redact(val, 500)
+    if isinstance(val, list):
+        return [_redact_question_value(v) for v in val[:50]]
+    if isinstance(val, dict):
+        return {redact(str(k), 100): _redact_question_value(v) for k, v in val.items()}
+    return val
+
+
+def _sanitize_questions(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise HitlError("questions must be a list of objects", "usage")
+    out: list[dict[str, Any]] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            raise HitlError("each question must be an object", "usage")
+        out.append({redact(str(k), 100): _redact_question_value(v) for k, v in entry.items()})
+    return out
+
+
 def open_item(
     state_root: Path,
     *,
@@ -287,9 +524,25 @@ def open_item(
     quick_replies: list[dict[str, str]] | None = None,
     outcome: dict[str, Any] | None = None,
     callback_token: str | None = None,
+    admission_class: str | None = None,
+    questions: list[dict[str, Any]] | None = None,
+    error_code: str | None = None,
+    human_review_required: bool = False,
+    work_item_id: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
+
+    Enforces the D-9b711ba7 allowlist contract when `admission_class` or `error_code` is provided:
+    - `human_reply`: requires non-empty `questions` or `outcome.needs`.
+    - `hard_gate`: requires `hard_gate=True`.
+    - `explicit_review`: requires `human_review_required=True`.
+    - `notice`: informational zero-choice notice (excluded from human HITL open counts).
+    - `ops_recovery`: forbidden in Human Inbox; use `record_ops_recovery()` instead.
+    - Non-empty `error_code` without `hard_gate=True` or an allowed admission class
+      (`notice`, `human_reply`, `explicit_review`) is rejected at the protocol layer.
 
     `outcome` is the structured form of a stopped run's question, already bounded and redacted by
     core/delivery-workflow/run_outcome.py; outlets may render it instead of the body."""
@@ -308,11 +561,74 @@ def open_item(
         raise HitlError(f"deadline is not a valid ISO timestamp: {deadline!r}", "usage")
     if origin is not None and not isinstance(origin, dict):
         raise HitlError("origin must be an object", "usage")
+    origin_dict = dict(origin or {})
+    clean_questions = _sanitize_questions(questions)
+    has_questions = bool(
+        any(bool(q) for q in clean_questions)
+        or (isinstance(outcome, dict) and isinstance(outcome.get("needs"), list) and any(bool(q) for q in outcome["needs"]))
+    )
+    if admission_class is not None:
+        if admission_class not in ADMISSION_CLASSES:
+            raise HitlError(
+                f"unknown admission_class {admission_class!r}; expected: {', '.join(ADMISSION_CLASSES)}",
+                "usage",
+            )
+        if admission_class == "ops_recovery":
+            raise HitlError(
+                "ops_recovery items must not enter the human HITL inbox; call record_ops_recovery()",
+                "admission_denied",
+            )
+        if admission_class == "human_reply" and not has_questions:
+            raise HitlError(
+                "admission_class='human_reply' requires non-empty questions[] or outcome.needs[]",
+                "admission_denied",
+            )
+        if admission_class == "hard_gate" and not hard_gate:
+            raise HitlError(
+                "admission_class='hard_gate' requires hard_gate=True",
+                "admission_denied",
+            )
+        if admission_class == "explicit_review" and not human_review_required:
+            raise HitlError(
+                "admission_class='explicit_review' requires human_review_required=True",
+                "admission_denied",
+            )
+        if admission_class == "notice" and (origin_dict.get("kind") != "notice" or bool(opts)):
+            raise HitlError(
+                "admission_class='notice' requires origin.kind == 'notice' and empty choices",
+                "admission_denied",
+            )
+    if error_code and not hard_gate and admission_class not in ("notice", "human_reply", "explicit_review"):
+        raise HitlError(
+            f"internal error_code {error_code!r} cannot enter the human HITL inbox; use record_ops_recovery()",
+            "admission_denied",
+        )
+    resolved_admission = admission_class
+    if resolved_admission is None:
+        if origin_dict.get("kind") == "notice" and not opts:
+            resolved_admission = "notice"
+        elif hard_gate:
+            resolved_admission = "hard_gate"
+        elif gate == "H4" and human_review_required:
+            resolved_admission = "explicit_review"
+        elif has_questions:
+            resolved_admission = "human_reply"
+    resolved_run_id = run_id or origin_dict.get("run_id")
+    resolved_wi_id = work_item_id or origin_dict.get("work_item") or (
+        origin_dict.get("ref") if origin_dict.get("record_kind") == "work_item" else None
+    )
+    binding = {
+        k: sanitize_binding_value(v, 200) for k, v in (
+            ("work_item_id", resolved_wi_id),
+            ("run_id", resolved_run_id),
+            ("branch_head", branch_head),
+        ) if v
+    }
     if callback_token is not None:
         if not isinstance(callback_token, str) or not callback_token.strip():
             raise HitlError("callback_token must be a non-empty string", "usage")
         resolved_token: str | None = callback_token.strip()
-    elif (origin or {}).get("kind") == ORIGIN_RUN:
+    elif origin_dict.get("kind") == ORIGIN_RUN:
         resolved_token = f"cb-{secrets.token_hex(6)}"
     else:
         resolved_token = None
@@ -330,11 +646,14 @@ def open_item(
             "choices": opts,
             "quick_replies": quick,
             **({"outcome": outcome} if outcome is not None else {}),
+            **({"admission_class": resolved_admission} if resolved_admission is not None else {}),
+            **({"questions": clean_questions} if clean_questions else {}),
+            **({"binding": binding} if binding else {}),
             "recommended": recommended,
             "default": default,
             "deadline": deadline,
             "urgency": urgency,
-            "origin": dict(origin or {}),
+            "origin": origin_dict,
             **({"callback_token": resolved_token} if resolved_token is not None else {}),
             "gate": gate,
             "hard_gate": bool(hard_gate),
@@ -377,7 +696,7 @@ def list_items(state_root: Path, status: str | None = "open", *, include_notices
         i for i in _fold(state_root).values()
         if (status is None or i.get("status") == status) and (include_notices or not is_notice(i))
     ]
-    out.sort(key=lambda i: (i.get("created_at") or "", i["id"]))
+    out.sort(key=lambda i: i.get("created_at") or "")
     return out
 
 

@@ -47,14 +47,15 @@ class ConfigValidationTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.tmp = Path(tmp.name)
-        home = self.tmp / "home"
-        home.mkdir()
-        sr = self.tmp / "state"
-        sr.mkdir()
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.sr = self.tmp / "state"
+        self.sr.mkdir()
         env = mock.patch.dict(os.environ, {
-            "HOME": str(home),
-            "CODEX_HOME": str(home / ".codex"),
-            "LOOME_STATE_ROOT": str(sr),
+            "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
+            "LOOME_STATE_ROOT": str(self.sr),
+            **GIT_ENV,
         })
         env.start()
         self.addCleanup(env.stop)
@@ -70,7 +71,8 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(enabled["fetch_retries"], 3)
         self.assertEqual(enabled["continue_on"], ["check_failed", "review_must_fix"])
         self.assertEqual(enabled["rebase_on"], ["main_moved"])
-        self.assertEqual(enabled["backoff_on"], ["fetch_failed"])
+        self.assertEqual(enabled["backoff_on"], ["fetch_failed", "review_quota", "review_malformed",
+                                                 "review_unavailable", "review_timeout", "review_failed"])
 
     def test_wi_d69febf5_object_override_and_errors(self):
         custom = cfg_mod.validate_auto_accept({
@@ -151,6 +153,39 @@ class ConfigValidationTests(unittest.TestCase):
         (root / "dev").symlink_to(real_dev)
         self.assertFalse(cfg_mod.resolve_repo_auto_accept(root)["enabled"])
 
+    def test_wi_a61cc431_resolve_repo_auto_accept_fails_closed_and_ignores_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "fake-loome"
+            (root / "dev").mkdir(parents=True)
+            (root / ".loome" / "config").mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+            # dev/loome-project.json enables auto_accept, but .loome/config/project.json is malformed.
+            (root / "dev" / "loome-project.json").write_text(json.dumps({
+                "delivery": {
+                    "project": "fake-loome",
+                    "repositories": {"fake-loome": {"auto_accept": True}},
+                },
+            }), encoding="utf-8")
+            (root / ".loome" / "config" / "project.json").write_text("{not-valid-json", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"LOOME_STATE_ROOT": str(Path(tmp) / "state")}):
+                self.assertFalse(cfg_mod.resolve_repo_auto_accept(root)["enabled"])
+
+            # Remove malformed config and verify LOOME_PROJECT_CONFIG does NOT override a specific repo.
+            (root / ".loome" / "config" / "project.json").unlink()
+            (root / "dev" / "loome-project.json").unlink()
+            other_cfg = Path(tmp) / "other-project.json"
+            other_cfg.write_text(json.dumps({
+                "delivery": {
+                    "project": "other",
+                    "repositories": {"fake-loome": {"auto_accept": True}},
+                },
+            }), encoding="utf-8")
+            with mock.patch.dict(os.environ, {
+                "LOOME_STATE_ROOT": str(Path(tmp) / "state"),
+                "LOOME_PROJECT_CONFIG": str(other_cfg),
+            }):
+                self.assertFalse(cfg_mod.resolve_repo_auto_accept(root)["enabled"])
+
     def test_wi_d69febf5_for_tick_gates_on_auto_accept_and_loome_checkout(self):
         with tempfile.TemporaryDirectory() as tmp:
             biz = Path(tmp) / "biz-repo"
@@ -168,9 +203,225 @@ class ConfigValidationTests(unittest.TestCase):
                     mock.patch.object(self_apply, "apply", lambda *_a, **_k: {"ok": True, "sha": "abc"}):
                 self.assertEqual(self_apply.for_tick(str(biz), "autopilot/x"), {"ok": True, "sha": "abc"})
 
+    def test_wi_a61cc431_acceptance_for_tick_respects_repo_auto_accept(self):
+        """WI-a61cc431: acceptance.for_tick honors explicit per-repo auto_accept, explicit item review_gate guards, and review_gate fallback."""
+        import acceptance
+
+        class _FakeDB:
+            def __init__(self, records, *, linked=None, children=None):
+                self._records = {r["id"]: r for r in records}
+                self._linked = linked or {}
+                self._children = children or {}
+
+            def get(self, item_id):
+                return self._records[item_id]
+
+            def q(self, **kw):
+                if "linked" in kw:
+                    return list(self._linked.get(kw["linked"], []))
+                if "parent" in kw:
+                    return list(self._children.get(kw["parent"], []))
+                return []
+
+        rec = {
+            "id": "wi-1",
+            "alias": "WI-1",
+            "kind": "work_item",
+            "data": {"title": "Test item", "summary": "Summary", "acceptance": ["passes"]},
+        }
+        db = _FakeDB([rec])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            biz = Path(tmp) / "biz-svc"
+            biz.mkdir()
+            # 1. Explicit auto_accept: true runs review_branch when item-level review_gate is unset.
+            conf_true = cfg_mod.Config(None, {
+                "delivery": {"repositories": {"biz-svc": {"auto_accept": True}}},
+            }, biz)
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "r.json"}) as m_rev:
+                res = acceptance.for_tick(conf_true, db, "wi-1", str(biz), "autopilot/x", "main")
+            self.assertEqual(res, {"ok": True, "review": "r.json"})
+            self.assertEqual(m_rev.call_count, 1)
+
+            # 1b. Repo auto_accept: true still respects explicit item-level review_gate: "required".
+            rec_req = {
+                "id": "wi-req",
+                "alias": "WI-REQ",
+                "kind": "work_item",
+                "data": {"title": "Sensitive", "summary": "Needs human", "review_gate": "required"},
+            }
+            db_req = _FakeDB([rec_req])
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_true, db_req, "wi-req", str(biz), "autopilot/x", "main")
+            self.assertIsNone(res)
+            self.assertEqual(m_rev.call_count, 0)
+
+            # 1c. Repo auto_accept: true still respects parent & linked review_gate: "required" when own gate is unset.
+            parent_req = {
+                "id": "wi-parent",
+                "alias": "WI-PARENT",
+                "kind": "work_item",
+                "data": {"title": "Parent", "review_gate": "required"},
+            }
+            child_unset = {
+                "id": "wi-child",
+                "alias": "WI-CHILD",
+                "kind": "work_item",
+                "data": {"title": "Child", "parent": "wi-parent"},
+            }
+            db_parent = _FakeDB([parent_req, child_unset])
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_true, db_parent, "wi-child", str(biz), "autopilot/x", "main")
+            self.assertIsNone(res)
+            self.assertEqual(m_rev.call_count, 0)
+
+            linked_req = {
+                "id": "wi-linked-req",
+                "alias": "WI-LINKED",
+                "kind": "work_item",
+                "data": {"title": "Linked", "review_gate": "required"},
+            }
+            db_linked = _FakeDB([rec, linked_req], linked={"wi-1": [linked_req]})
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_true, db_linked, "wi-1", str(biz), "autopilot/x", "main")
+            self.assertIsNone(res)
+            self.assertEqual(m_rev.call_count, 0)
+
+            # 1d. Repo auto_accept: true runs AI acceptance when item-level review_gate is explicitly "auto".
+            rec_auto = {
+                "id": "wi-auto",
+                "alias": "WI-AUTO",
+                "kind": "work_item",
+                "data": {"title": "Auto item", "parent": "wi-parent", "review_gate": "auto"},
+            }
+            db_auto = _FakeDB([parent_req, rec_auto])
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "r2.json"}) as m_rev:
+                res = acceptance.for_tick(conf_true, db_auto, "wi-auto", str(biz), "autopilot/x", "main")
+            self.assertEqual(res, {"ok": True, "review": "r2.json"})
+            self.assertEqual(m_rev.call_count, 1)
+
+            # 2. Explicit auto_accept: false returns None even when review_gate is auto.
+            conf_false = cfg_mod.Config(None, {
+                "delivery": {
+                    "policies": {"review_gate": {"default": "auto"}},
+                    "repositories": {"biz-svc": {"auto_accept": False}},
+                },
+            }, biz)
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_false, db, "wi-1", str(biz), "autopilot/x", "main")
+            self.assertIsNone(res)
+            self.assertEqual(m_rev.call_count, 0)
+
+            # 3. Unset auto_accept falls back to delivery.policies.review_gate.
+            conf_fallback_auto = cfg_mod.Config(None, {
+                "delivery": {"policies": {"review_gate": {"default": "auto"}}},
+            }, biz)
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_fallback_auto, db, "wi-1", str(biz), "autopilot/x", "main")
+            self.assertEqual(res, {"ok": True})
+            self.assertEqual(m_rev.call_count, 1)
+
+            conf_fallback_req = cfg_mod.Config(None, {
+                "delivery": {"policies": {"review_gate": {"default": "required"}}},
+            }, biz)
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+                res = acceptance.for_tick(conf_fallback_req, db, "wi-1", str(biz), "autopilot/x", "main")
+            self.assertIsNone(res)
+            self.assertEqual(m_rev.call_count, 0)
+
+    def test_wi_a61cc431_accept_hook_forwards_logical_repo_name_and_supports_legacy_hooks(self):
+        """WI-a61cc431: autopilot._accept and delivery.autopilot_hooks.accept forward logical repo `name`."""
+        import acceptance
+        import delivery
+        from types import SimpleNamespace
+
+        row = {"run_id": "r-alias", "start_args": {"autopilot": {"item": {"id": "wi-alias"}}}}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Directory basename differs from logical registry name "logical-svc".
+            actual_dir = root / "different-dir-name"
+            actual_dir.mkdir()
+            entry = {"name": "logical-svc", "repo": str(actual_dir), "branch": "autopilot/x", "base": "main"}
+
+            # 1. Legacy 4-arg hook continues to work without TypeError.
+            legacy_calls = []
+            res_legacy = autopilot._accept(
+                lambda item_id, repo, branch, base: legacy_calls.append((item_id, repo, branch, base)) or {"ok": True},
+                row,
+                entry,
+            )
+            self.assertEqual(res_legacy, {"ok": True})
+            self.assertEqual(legacy_calls, [("wi-alias", str(actual_dir), "autopilot/x", "main")])
+
+            # 2. Keyword-capable hook receives logical repo `name`.
+            named_calls = []
+
+            def named_hook(item_id, repo, branch, base, *, name=None):
+                named_calls.append((item_id, repo, branch, base, name))
+                return {"ok": True, "review": "ok.json"}
+
+            res_named = autopilot._accept(named_hook, row, entry)
+            self.assertEqual(res_named, {"ok": True, "review": "ok.json"})
+            self.assertEqual(named_calls, [("wi-alias", str(actual_dir), "autopilot/x", "main", "logical-svc")])
+
+            # 3. End-to-end delivery.autopilot_hooks(... )["accept"] forwards `name` into acceptance.for_tick.
+            proj = root / "proj"
+            (proj / ".loome" / "config").mkdir(parents=True)
+            cfg_path = proj / ".loome" / "config" / "project.json"
+            cfg_path.write_text(json.dumps({
+                "delivery": {
+                    "project": "demo",
+                    "policies": {"review_gate": {"default": "auto"}},
+                    "repositories": {
+                        "logical-svc": {"auto_accept": False},
+                        "logical-auto": {"auto_accept": True},
+                    },
+                },
+            }), encoding="utf-8")
+
+            class _StubDB:
+                def __init__(self, *_a, **_k):
+                    pass
+
+                def get(self, item_id):
+                    return {"id": item_id, "alias": "WI-ALIAS", "kind": "work_item", "data": {"title": "Alias test"}}
+
+                def q(self, **_k):
+                    return []
+
+            hooks = delivery.autopilot_hooks(SimpleNamespace(config=str(cfg_path), db=None))
+            with mock.patch.object(delivery.data_mod, "Data", _StubDB), \
+                    mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "r.json"}) as m_rev:
+                # Explicit auto_accept: false on logical-svc overrides review_gate: auto -> returns None.
+                self.assertIsNone(autopilot._accept(hooks["accept"], row, entry))
+                self.assertEqual(m_rev.call_count, 0)
+
+                # Explicit auto_accept: true on logical-auto runs AI acceptance despite directory basename mismatch.
+                entry_auto = {**entry, "name": "logical-auto"}
+                self.assertEqual(
+                    autopilot._accept(hooks["accept"], row, entry_auto),
+                    {"ok": True, "review": "r.json"},
+                )
+                self.assertEqual(m_rev.call_count, 1)
+
 
 class RecoveryDecisionTests(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        home = root / "home"
+        home.mkdir()
+        sr = root / "state"
+        sr.mkdir()
+        env = mock.patch.dict(os.environ, {
+            "HOME": str(home),
+            "CODEX_HOME": str(home / ".codex"),
+            "LOOME_STATE_ROOT": str(sr),
+        })
+        env.start()
+        self.addCleanup(env.stop)
         self.now = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
         self.policy = cfg_mod.validate_auto_accept({
             "enabled": True,
@@ -225,8 +476,10 @@ class RecoveryDecisionTests(unittest.TestCase):
         cases = [
             ({"ok": False, "code": "sync_failed", "sha": "a" * 40}, None, "post_merge_sha"),
             ({"ok": False, "code": "safety_path_requires_human"}, None, "hard_gate:safety_path_requires_human"),
-            ({"ok": False, "code": "rebase_conflict"}, None, "non_retryable:rebase_conflict"),
+            ({"ok": False, "code": "main_not_checked_out"}, None, "non_retryable:main_not_checked_out"),
             ({"ok": False, "code": "main_dirty"}, None, "non_retryable:main_dirty"),
+            ({"ok": False, "code": "main_not_synced"}, None, "non_retryable:main_not_synced"),
+            ({"ok": False, "code": "rebase_conflict"}, None, "non_retryable:rebase_conflict"),
             ({"ok": False, "code": "check_failed"}, {"outcome": "needs_decision", "needs": [{"question": "Q"}]},
              "outcome_asks:needs_decision"),
             ({"ok": False, "code": "check_failed"}, {"outcome": "blocked", "summary": "blocked"},

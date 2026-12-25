@@ -30,7 +30,8 @@ AUTO_ACCEPT_DEFAULTS: dict[str, Any] = {
     "max_backoff_seconds": 1800,
     "continue_on": ["check_failed", "review_must_fix"],
     "rebase_on": ["main_moved"],
-    "backoff_on": ["fetch_failed"],
+    "backoff_on": ["fetch_failed", "review_quota", "review_malformed", "review_unavailable",
+                   "review_timeout", "review_failed"],
 }
 _AUTO_ACCEPT_KEYS = frozenset(AUTO_ACCEPT_DEFAULTS.keys())
 _AUTO_ACCEPT_INT_KEYS = (
@@ -214,14 +215,14 @@ class Config:
                 "entrypoints": self.delivery.get("entrypoints", {})}
 
 
-def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
-    """--config, then LOOME_PROJECT_CONFIG, then <git top level>/.loome/config/project.json,
+def load(explicit: str | None = None, cwd: Path | None = None, *, ignore_env: bool = False) -> Config:
+    """--config, then LOOME_PROJECT_CONFIG (unless `ignore_env=True`), then <git top level>/.loome/config/project.json,
     then, for a business repo a project's registry lists (`loome repos sync`), that project's.
 
     Without a config file the workflow still runs with empty settings rooted at the git
     top level (or the current directory), so intake works before a project is set up.
     """
-    value = explicit or os.environ.get("LOOME_PROJECT_CONFIG")
+    value = explicit or (None if ignore_env else os.environ.get("LOOME_PROJECT_CONFIG"))
     base_cwd = cwd if cwd is not None else _safe_cwd()
     top = git_toplevel(base_cwd) if _is_existing_dir(base_cwd) else None
     root: Path | None = None
@@ -271,40 +272,58 @@ def load(explicit: str | None = None, cwd: Path | None = None) -> Config:
     return Config(path, data, root, central)
 
 
+def resolve_repo_auto_accept_explicit(
+    repo: str | Path,
+    *,
+    conf: Config | None = None,
+    name: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    """Resolve `(configured, policy)` for `repo`'s `delivery.repositories.<repo>.auto_accept`.
+
+    `configured` is True when an explicit `auto_accept` entry was found for `repo` (or `name`),
+    False when falling back to `AUTO_ACCEPT_DEFAULTS`.
+
+    Lookup order:
+    1. Explicit `conf` (if provided).
+    2. Project config discovered from `repo` (central place, `.loome/config/project.json`, or mapped project).
+    3. Repository-local `dev/loome-project.json` when present (for repos that keep their delivery config there).
+    4. `(False, AUTO_ACCEPT_DEFAULTS)` (`enabled: False`).
+    """
+    repo_path = Path(repo)
+    if conf is not None:
+        found, policy = conf._find_repo_auto_accept(repo=repo_path, name=name)
+        if found:
+            return True, policy
+    if repo_path.is_dir():
+        try:
+            loaded = load(cwd=repo_path, ignore_env=True)
+        except ConfigError:
+            # Fail closed when a discovered project config for `repo` is malformed,
+            # rather than silently falling through to `dev/loome-project.json`.
+            return True, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+        if loaded is not None:
+            found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
+            if found:
+                return True, policy
+        dev_cfg = repo_path / "dev" / "loome-project.json"
+        if not dev_cfg.parent.is_symlink() and not dev_cfg.is_symlink() and dev_cfg.is_file():
+            try:
+                loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path, ignore_env=True)
+            except ConfigError:
+                return True, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+            if loaded_dev is not None:
+                found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
+                if found:
+                    return True, policy
+    return False, copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+
+
 def resolve_repo_auto_accept(
     repo: str | Path,
     *,
     conf: Config | None = None,
     name: str | None = None,
 ) -> dict[str, Any]:
-    """Resolve the normalized `auto_accept` policy for `repo` (default: disabled).
-
-    Lookup order:
-    1. Explicit `conf` (if provided).
-    2. Project config discovered from `repo` (central place, `.loome/config/project.json`, or mapped project).
-    3. Repository-local `dev/loome-project.json` when present (for repos that keep their delivery config there).
-    4. `AUTO_ACCEPT_DEFAULTS` (`enabled: False`).
-    """
-    repo_path = Path(repo)
-    if conf is not None:
-        found, policy = conf._find_repo_auto_accept(repo=repo_path, name=name)
-        if found:
-            return policy
-    if repo_path.is_dir():
-        try:
-            loaded = load(cwd=repo_path)
-        except ConfigError:
-            return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
-        found, policy = loaded._find_repo_auto_accept(repo=repo_path, name=name)
-        if found:
-            return policy
-        dev_cfg = repo_path / "dev" / "loome-project.json"
-        if not dev_cfg.parent.is_symlink() and not dev_cfg.is_symlink() and dev_cfg.is_file():
-            try:
-                loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path)
-            except ConfigError:
-                return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
-            found, policy = loaded_dev._find_repo_auto_accept(repo=repo_path, name=name)
-            if found:
-                return policy
-    return copy.deepcopy(AUTO_ACCEPT_DEFAULTS)
+    """Resolve the normalized `auto_accept` policy for `repo` (default: disabled)."""
+    _configured, policy = resolve_repo_auto_accept_explicit(repo, conf=conf, name=name)
+    return policy

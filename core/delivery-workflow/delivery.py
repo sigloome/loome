@@ -2910,7 +2910,8 @@ def run_hitl(a, *, warnings: list[str] | None = None):
         )
     items = hitl_items.list_items(sr, status=None if a.all else "open")
     notices = [i for i in items if hitl_items.is_notice(i)]
-    shown = items if getattr(a, "include_notices", False) else [i for i in items if not hitl_items.is_notice(i)]
+    human_only = [i for i in items if not hitl_items.is_notice(i)]
+    shown = items if getattr(a, "include_notices", False) else human_only
     h4_groups = _load_h4_groups(
         sr, getattr(a, "db", None), [i for i in items if i.get("status") == "open"],
         strict=False, warnings=warnings,
@@ -2918,15 +2919,24 @@ def run_hitl(a, *, warnings: list[str] | None = None):
     if getattr(a, "grouped", False) and h4_groups:
         superseded = {sid for g in h4_groups for sid in g.get("superseded_ids") or ()}
         shown = [i for i in shown if i["id"] not in superseded]
+    ops_recovery = hitl_items.list_ops_recovery(sr, status=None if a.all else "open")
     summarize = lambda i: {
         "id": i["id"], "status": i["status"], "hitl_type": i["hitl_type"], "title": i["title"],
         "choices": i["choices"], "recommended": i["recommended"], "deadline": i["deadline"],
         "urgency": i["urgency"], "origin": _origin_summary(i.get("origin") or {}),
+        **({"admission_class": i["admission_class"]} if i.get("admission_class") else {}),
+        **({"binding": i["binding"]} if i.get("binding") else {}),
     }
     return {
         "items": [summarize(i) for i in shown],
         "notices": [summarize(i) for i in notices],
         "h4_groups": h4_groups,
+        "ops_recovery": ops_recovery,
+        "counts": {
+            "hitl_open": sum(1 for i in human_only if i.get("status") == "open"),
+            "notices_open": sum(1 for i in notices if i.get("status") == "open"),
+            "ops_recovery_open": sum(1 for r in ops_recovery if r.get("status") == "open"),
+        },
     }
 
 
@@ -3250,9 +3260,11 @@ def autopilot_hooks(a) -> dict:
             return None
         return data_mod.label(work_items.ident(item))
 
-    def accept(item_id: str, repo: str, branch: str, base: str) -> dict | None:
+    def accept(item_id: str, repo: str, branch: str, base: str, *, name: str | None = None) -> dict | None:
         p = project()
-        return acceptance.for_tick(p["conf"], data_mod.Data(a.db, no_sync=True), item_id, repo, branch, base)
+        return acceptance.for_tick(
+            p["conf"], data_mod.Data(a.db, no_sync=True), item_id, repo, branch, base, name=name,
+        )
 
     def on_completed(item_id: str, event_name: str, ctx: dict) -> dict | None:
         sr_cb = cfg.state_root()

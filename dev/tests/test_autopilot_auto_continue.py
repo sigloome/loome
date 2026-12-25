@@ -311,8 +311,6 @@ class AutopilotAutoContinueTests(unittest.TestCase):
             ("r_need", {"outcome": "needs_decision", "summary": "need input", "done": [], "left": ["x"], "needs": [{"kind": "decision", "question": "A or B?"}]}, None, None, "H6"),
             ("r_gate", {"outcome": "done", "summary": "done", "done": [], "left": ["x"], "needs": []}, None, [{"tool": "Bash", "kind": "push", "source": "hook"}], "H4"),
             ("r_merged", {"outcome": "done", "summary": "done", "done": [], "left": [], "needs": []}, {"ok": False, "code": "sync_failed", "detail": "NEEDS YOU", "sha": "deadbeef"}, None, "H4"),
-            ("r_quota", {"outcome": "done", "summary": "done", "done": [], "left": [], "needs": []}, {"ok": False, "code": "review_quota", "detail": "no quota"}, None, "H4"),
-            ("r_main_moved", {"outcome": "done", "summary": "done", "done": [], "left": [], "needs": []}, {"ok": False, "code": "main_moved", "detail": "moved"}, None, "H4"),
         ]
         for rid, outcome, sa_res, denials, expected_gate in cases:
             with self.subTest(rid=rid):
@@ -323,6 +321,20 @@ class AutopilotAutoContinueTests(unittest.TestCase):
                     any(i.get("gate") == expected_gate and (i.get("origin") or {}).get("run_id") == rid
                         for i in self.open_items()),
                     f"expected {expected_gate} for {rid}",
+                )
+        # WI-a61cc431: review_quota and main_moved retry/rebase automatically instead of opening H4.
+        for rid, sa_res, expected_action in (
+            ("r_quota", {"ok": False, "code": "review_quota", "detail": "no quota"}, "retry_backoff"),
+            ("r_main_moved", {"ok": False, "code": "main_moved", "detail": "moved"}, "retry_rebase"),
+        ):
+            with self.subTest(rid=rid):
+                self.make_item_run(run_id=rid, outcome={"outcome": "done", "summary": "done", "done": [], "left": [], "needs": []})
+                out = self.tick(self_apply=lambda _r, _b, res=sa_res: res)
+                self.assertFalse(any((i.get("origin") or {}).get("run_id") == rid for i in self.open_items("H4")))
+                self.assertTrue(
+                    any(r.get("run_id") == rid and r.get("action") == expected_action
+                        for r in (out.get("auto_accept_retries") or [])),
+                    f"expected {expected_action} for {rid}, got {out.get('auto_accept_retries')}",
                 )
 
     def test_config_validation_and_disabled_auto_continue(self) -> None:

@@ -87,17 +87,47 @@ def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
     return gates.review_gate(policies, [*own, *others])
 
 
-def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str) -> dict | None:
-    """The tick's hook for a ready branch: None when a person accepts it, else the review's result."""
+def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str,
+             *, name: str | None = None) -> dict | None:
+    """The tick's hook for a ready branch: None when a person accepts it, else the review's result.
+
+    Respects per-repo `delivery.repositories.<repo>.auto_accept` when explicitly configured
+    (`enabled: true` enables AI acceptance unless an explicit item/parent/linked `review_gate: "required"`
+    guard requires a person; `enabled: false` disables AI acceptance and opens H4). When
+    `auto_accept` is not configured for `repo`, falls back to `delivery.policies.review_gate`.
+    """
     rec = db.get(item_id)
     if rec.get("kind") != "work_item":
         return None
     children = db.q(kind="work_item", parent=item_id)
     linked = db.q(kind="work_item", linked=item_id)
     others = [r for r in (*children, *linked) if r["id"] != item_id]
+    parent_id = (rec.get("data") or {}).get("parent")
+    if parent_id and parent_id != item_id and all(r["id"] != parent_id for r in others):
+        try:
+            parent_rec = db.get(parent_id)
+            if parent_rec and parent_rec.get("kind") == "work_item" and parent_rec.get("id") != item_id:
+                others.append(parent_rec)
+        except data_mod.DataError:
+            pass
     own = [rec]
-    if _judge(conf.delivery.get("policies") or {}, own, others) == "required":
-        return None
+    policies = dict(conf.delivery.get("policies") or {})
+    configured, aa_policy = cfg.resolve_repo_auto_accept_explicit(repo, conf=conf, name=name)
+    if configured:
+        if not aa_policy.get("enabled"):
+            return None
+        rg_policy = policies.get("review_gate")
+        if rg_policy is None:
+            eff_policies = {**policies, "review_gate": {"default": "auto"}}
+        elif isinstance(rg_policy, dict) and rg_policy.get("default") in gates.REVIEW_GATES:
+            eff_policies = {**policies, "review_gate": {**rg_policy, "default": "auto"}}
+        else:
+            eff_policies = policies
+        if _judge(eff_policies, own, others) == "required":
+            return None
+    else:
+        if _judge(policies, own, others) == "required":
+            return None
     item = rec["data"]
     lines = [f"Item: {data_mod.label(rec)}", f"Title: {item.get('title') or '-'}", "", item.get("summary") or ""]
     criteria = list(item.get("acceptance") or [])

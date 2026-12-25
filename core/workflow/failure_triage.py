@@ -43,6 +43,11 @@ HARD_GATE_ERROR_CODES = frozenset({
     "run_store",
     "denied",
 })
+TRANSIENT_INTERNAL_ERROR_CODES = frozenset({
+    "start_usage",
+    "no_result",
+})
+_RAW_RECORD_ID_RE = re.compile(r"^[a-z]{2,4}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 MAX_REPLANS_CEILING = 3
 MAX_DIAGNOSE_ATTEMPTS_CEILING = 2
 MAX_SUBTASKS = 5
@@ -650,6 +655,25 @@ def _hitl_mod():
     return hitl
 
 
+def _display_target_label(record: dict[str, Any]) -> str:
+    """Return a human-readable label that `hitl.redact` will not mask as `<id>`."""
+    meta = record.get("meta") if isinstance(record.get("meta"), dict) else {}
+    for candidate in (meta.get("ref"), record.get("work_item"), record.get("checkpoint_ref"),
+                      record.get("run_id"), record.get("failure_key")):
+        if not isinstance(candidate, str) or not candidate.strip():
+            continue
+        s = candidate.strip()
+        if _RAW_RECORD_ID_RE.fullmatch(s):
+            continue
+        return s
+    # Fall back to short non-secret prefix of work_item/run_id rather than `<id>`.
+    wi = str(record.get("work_item") or "").strip()
+    if wi and _RAW_RECORD_ID_RE.fullmatch(wi):
+        prefix, _, rest = wi.partition("-")
+        return f"{prefix.upper()}-{rest.split('-')[-1][:8]}"
+    return str(record.get("run_id") or record.get("failure_key") or "unknown")
+
+
 def open_escalation_hitl(
     sr: Path | str,
     record: dict[str, Any],
@@ -692,7 +716,7 @@ def open_escalation_hitl(
     eff_urgency = urgency or (
         "blocking" if (post_merge_sha or record.get("error_code") == "run_store") else "normal"
     )
-    target_label = wi_ref or record.get("checkpoint_ref") or run_id or fkey
+    target_label = _display_target_label(record)
     title_raw = f"Failure escalation for {target_label} ({record.get('error_code') or record.get('source')})"
     body_lines = [
         f"Failure key: {fkey}",
@@ -725,6 +749,28 @@ def open_escalation_hitl(
     if clean_rec not in clean_opts:
         clean_rec = None
 
+    err_code = str(record.get("error_code") or "").strip() or None
+    is_hard_gate = bool(post_merge_sha or record.get("error_code") in HARD_GATE_ERROR_CODES)
+    explicit_diag_hitl = bool(
+        isinstance(diag, dict)
+        and diag.get("action") == "hitl"
+        and not diag.get("rail_reason")
+    )
+    extra_hitl: dict[str, Any] = {
+        "work_item_id": wi_ref,
+        "run_id": run_id,
+    }
+    if err_code:
+        extra_hitl["error_code"] = err_code
+    if is_hard_gate:
+        extra_hitl["admission_class"] = "hard_gate"
+    elif isinstance(question, str) and question.strip():
+        extra_hitl["admission_class"] = "human_reply"
+        extra_hitl["questions"] = [{"question": _redact(question.strip(), limit=500)}]
+    elif explicit_diag_hitl or (err_code not in TRANSIENT_INTERNAL_ERROR_CODES and err_code != "not_reproduced"):
+        extra_hitl["admission_class"] = "explicit_review"
+        extra_hitl["human_review_required"] = True
+
     item = hitl.open_item(
         sr_path,
         hitl_type="permission_admin",
@@ -742,8 +788,9 @@ def open_escalation_hitl(
             "purpose": "failure_escalation",
         },
         gate="failure_triage",
-        hard_gate=bool(post_merge_sha or record.get("error_code") in HARD_GATE_ERROR_CODES),
+        hard_gate=is_hard_gate,
         now=now,
+        **extra_hitl,
     )
     try:
         hitl.notify(sr_path, item["id"], **(notify_ctx or {}))

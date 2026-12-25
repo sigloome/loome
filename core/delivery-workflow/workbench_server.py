@@ -254,6 +254,10 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
     <summary>Activity &amp; Notices (<span id="cnt-notices">0</span>)</summary>
     <div id="view-notices"></div>
   </details>
+  <details class="notices">
+    <summary>Ops Recovery (<span id="cnt-ops-recovery">0</span>)</summary>
+    <div id="view-ops-recovery"></div>
+  </details>
 </main>
 <div id="toast" class="toast"></div>
 <script>
@@ -337,6 +341,7 @@ function renderFleet(d) {
   const pendingArch = ((d.callbacks_pending || {}).drafts || []).length + ((d.callbacks_pending || {}).relay || []).length;
   document.getElementById('cnt-archive').textContent = (d.archive || []).length + pendingArch;
   document.getElementById('cnt-notices').textContent = (d.notices || []).length;
+  document.getElementById('cnt-ops-recovery').textContent = (d.ops_recovery || []).length;
 }
 function renderNeeds(d) {
   const el = document.getElementById('view-needs');
@@ -491,6 +496,19 @@ function renderNotices(d) {
   el.innerHTML = items.length ? items.map(n =>
     `<div class="card muted"><strong>${esc(n.title)}</strong> · ${esc(n.hitl_type)} · ${esc(n.created_at || '')}</div>`
   ).join('') : '<div class="muted">No notices.</div>';
+  const opsEl = document.getElementById('view-ops-recovery');
+  if (opsEl) {
+    const ops = d.ops_recovery || [];
+    opsEl.innerHTML = ops.length ? ops.map(o => {
+      const cnt = Number(o.count || 1);
+      const parts = [];
+      if (o.code) parts.push(`<strong>${esc(o.code)}</strong>`);
+      if (o.title) parts.push(esc(o.title));
+      if (cnt > 1) parts.push(`count=${esc(String(cnt))}`);
+      if (o.action) parts.push(esc(o.action));
+      return `<div class="card muted">${parts.join(' · ')}</div>`;
+    }).join('') : '<div class="muted">No ops recovery items.</div>';
+  }
 }
 function fmtMs(ms) {
   const v = Number(ms || 0);

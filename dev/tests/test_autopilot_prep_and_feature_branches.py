@@ -288,7 +288,35 @@ class AutoPrepTests(PrepAndBranchBase):
             if dr["run_id"] != row["run_id"] and dr["status"] == "running":
                 self.store().transition(dr["run_id"], ["running"], "done")
 
-        # Next tick with same basis does NOT re-run prep.
+        # WI-a61cc431: transient malformed_json auto-retries on next tick without HITL escalation,
+        # and stops retrying for the same basis after 2 retries.
+        self.launched.clear()
+        autopilot.tick(
+            self.sr,
+            reader=self.reader,
+            launcher=self.launcher,
+            sched_cfg=SCHED,
+            intake_prep_pending=lambda: prep_items,
+        )
+        self.assertEqual(len(self.launched), 1)
+        row2 = [r for r in self.store().list_runs(kind="background") if r["run_id"] != row["run_id"]][0]
+        autopilot._write_private(autopilot._prep_attempts_path(self.sr),
+                                 json.dumps({"i-1": {"run_id": row2["run_id"], "basis": "fp-v1"}}))
+        # Second transient failure consumes retry #2 (clears attempts).
+        autopilot._record_prep_failure(self.sr, {"run_id": row2["run_id"]},
+                                       {"id": "i-1", "alias": "IN-1", "basis": "fp-v1"},
+                                       "malformed_json", "still not valid json")
+        # Third transient failure hits cap -> keeps attempts entry so same basis is deduped.
+        autopilot._write_private(autopilot._prep_attempts_path(self.sr),
+                                 json.dumps({"i-1": {"run_id": row2["run_id"], "basis": "fp-v1"}}))
+        autopilot._record_prep_failure(self.sr, {"run_id": row2["run_id"]},
+                                       {"id": "i-1", "alias": "IN-1", "basis": "fp-v1"},
+                                       "malformed_json", "still not valid json 3")
+        self.assertEqual(hitl.list_items(self.sr), [])
+
+        # Finish row2 so the next tick tests prep-attempts.json dedup rather than _busy(store).
+        self.store().transition(row2["run_id"], [row2["status"]], "done")
+        # Next tick with same basis after retry cap does NOT re-run prep.
         self.launched.clear()
         autopilot.tick(
             self.sr,

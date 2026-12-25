@@ -71,17 +71,23 @@ AI auto-accept is configured per repository under `delivery.repositories.<repo>.
   "max_backoff_seconds": 1800,
   "continue_on": ["check_failed", "review_must_fix"],
   "rebase_on": ["main_moved"],
-  "backoff_on": ["fetch_failed"]
+  "backoff_on": [
+    "fetch_failed",
+    "review_quota",
+    "review_malformed",
+    "review_unavailable",
+    "review_timeout",
+    "review_failed"
+  ]
 }
 ```
 
-- `auto_accept` controls `self_apply` and its automatic recovery loop on `loome` checkouts (non-loome repositories continue to follow `delivery.policies.review_gate` via `acceptance.for_tick`).
-- When disabled (default) on a `loome` checkout, `self_apply.for_tick` returns `None`, detached async `self_apply` is skipped, and finished branches open H4 for human acceptance (unless `acceptance.for_tick` accepts under `review_gate: auto`).
-- When enabled (for example, `loome` in `dev/loome-project.json`), `self_apply` runs automatically and recoverable failures are handled before opening H4:
+- When explicitly disabled (`auto_accept: false`), both `self_apply.for_tick` (loome checkouts) and `acceptance.for_tick` (non-loome repos, overriding `review_gate`) return `None` and finished branches open H4 for human acceptance. When `auto_accept` is unset for a repo, `self_apply.for_tick` stays disabled and `acceptance.for_tick` falls back to `delivery.policies.review_gate` (which itself defaults to `required`).
+- When explicitly enabled (`auto_accept: true` or an object with `"enabled": true`; for example, `loome` in `dev/loome-project.json`), loome checkouts run `self_apply.for_tick`, non-loome repos run `acceptance.for_tick`, and recoverable failures are handled automatically before opening H4:
   - `continue_on` (`check_failed`, `review_must_fix`): resumes the run with failure details and review record path, up to `max_retries` (subject to `_maybe_auto_continue` liveness, loop detection, and `auto_continue.enabled`).
   - `rebase_on` (`main_moved`): retries rebase, check and review on the next tick, up to `rebase_retries`.
-  - `backoff_on` (`fetch_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
-- Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, `rebase_conflict`, dirty/unsynced `main`) and exhausted retry budgets escalate immediately to H4.
+  - `backoff_on` (`fetch_failed`, `review_quota`, `review_malformed`, `review_unavailable`, `review_timeout`, `review_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
+- Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, `rebase_conflict`, dirty/unsynced `main`: `main_not_checked_out`, `main_dirty`, `main_not_synced`) and exhausted retry budgets escalate immediately to H4.
 
 ## Checking and advancing
 

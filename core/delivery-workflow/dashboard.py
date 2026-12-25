@@ -393,6 +393,7 @@ def from_snapshot(
 
     hitl_items = linked.get("hitl") or []
     snap_notices = linked.get("notices") or []
+    ops_recovery = list(linked.get("ops_recovery") or [])
     session_work_items = linked.get("session_work_items") or []
     wi_section = linked.get("work_items") or {}
     wi_open = wi_section.get("open") or []
@@ -468,6 +469,7 @@ def from_snapshot(
             "counts": {
                 "blocking_hitl": len(needs_me),
                 "notices": len(notices),
+                "ops_recovery": len(ops_recovery),
                 "active_issues": len(issues),
                 "running_agents": running_agents,
                 "ready_branches": len(ready_branches),
@@ -479,6 +481,7 @@ def from_snapshot(
         "needs_me": needs_me,
         "h4_groups": list(linked.get("h4_groups") or []),
         "notices": notices,
+        "ops_recovery": ops_recovery,
         "issues": issues,
         "ready_branches": ready_branches,
         "worktrees": list(worktrees),

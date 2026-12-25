@@ -43,6 +43,7 @@ import datetime as dt
 import fcntl
 import hashlib
 import importlib.util
+import inspect
 import json
 import os
 import re
@@ -575,7 +576,20 @@ def _is_loome_checkout_dir(path: str | Path) -> bool:
     return (p / "install" / "loome.py").is_file() and (p / "core" / "router.md").is_file()
 
 
-def _should_run_self_apply_async(self_apply: Callable[[str, str], dict | None] | None, repo: str) -> bool:
+def _is_real_self_apply_for_tick(self_apply: Callable[..., dict | None] | None) -> bool:
+    return (
+        self_apply is not None
+        and getattr(self_apply, "__module__", "") == "self_apply"
+        and getattr(self_apply, "__name__", "") == "for_tick"
+    )
+
+
+def _should_run_self_apply_async(
+    self_apply: Callable[..., dict | None] | None,
+    repo: str,
+    *,
+    name: str | None = None,
+) -> bool:
     """Use detached maintenance execution only for the real `self_apply.for_tick` on a loome checkout.
 
     Tests that pass mock/in-process callables keep the synchronous contract unchanged.
@@ -587,9 +601,13 @@ def _should_run_self_apply_async(self_apply: Callable[[str, str], dict | None] |
         return False
     if not _is_loome_checkout_dir(repo):
         return False
-    mod_name = getattr(self_apply, "__module__", "")
-    fn_name = getattr(self_apply, "__name__", "")
-    return mod_name == "self_apply" and fn_name == "for_tick"
+    if not _is_real_self_apply_for_tick(self_apply):
+        return False
+    import self_apply as self_apply_mod
+    try:
+        return bool(self_apply_mod.auto_accept_policy(repo, name=name).get("enabled"))
+    except Exception:  # noqa: BLE001 - fail closed (disabled)
+        return False
 
 
 def _self_apply_lock_path(sr: Path) -> Path:
@@ -1146,9 +1164,7 @@ class _Items:
         keeps the single "keep waiting" choice."""
         ref = self.ref(row)
         outcome = _outcome(self.sr, row)
-        sent = _ap(_sa(row)).get("delivering") or [] if _delivered(row, outcome) else []
-        undelivered = any(p.name.startswith(ANSWER_FILE) and str(p) not in sent
-                          for p, _t in _queued_messages(self.sr, row["run_id"]))
+        undelivered = _has_undelivered_answer(self.sr, row, outcome)
         title = f"Run {ref} needs a person ({code})"
         head = (f"Run {row['run_id']} is `manual`: {code}. It will not be resumed automatically. "
                 f"Worktree: {row.get('worktree') or '-'}; branch: {row.get('branch') or '-'}.")
@@ -1181,16 +1197,39 @@ class _Items:
                     title = f"Run {ref} waits for your answer: {len(outcome['needs'])} question(s)"
                 head += (f" `{run_outcome.ANSWER_AND_CONTINUE}` sends your answer to the run, which goes on in the "
                          "same folder; nothing is removed.")
+        h6_needs = list(outcome.get("needs") or []) if isinstance(outcome, dict) else []
+        is_hard_gate = code in failure_triage.HARD_GATE_ERROR_CODES
+        is_prep_or_repro = bool(_ap(_sa(row)).get("prep") or _ap(_sa(row)).get("repro"))
+        extra_h6: dict[str, Any] = {
+            "work_item_id": row.get("work_item_ref"),
+            "run_id": row["run_id"],
+            "branch_head": _branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")),
+            "error_code": code,
+        }
+        if is_hard_gate:
+            extra_h6["hard_gate"] = True
+            extra_h6["admission_class"] = "hard_gate"
+        elif h6_needs:
+            extra_h6["admission_class"] = "human_reply"
+            extra_h6["questions"] = h6_needs
+        elif (
+            (code == "fetch_failed" and row.get("status") == "manual" and not is_prep_or_repro)
+            or (code not in _H4_RECOVERABLE_CODES
+                and (not is_prep_or_repro or code not in _PREP_TRANSIENT_INTERNAL_CODES)
+                and code not in ("prep_record_failed", "missing_summary", "malformed_json", "not_reproduced"))
+        ):
+            extra_h6["admission_class"] = "explicit_review"
+            extra_h6["human_review_required"] = True
         return self.open(
             hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head, undelivered),
             choices=choices, recommended=recommended, urgency="normal",
-            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome)
+            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome, **extra_h6)
 
     def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
            *, changed: list[dict] | None = None, plain_workspace: bool = False,
            auto_continue_stopped: str | None = None, auto_continue_attempts: int = 0,
-           auto_accept: dict | None = None) -> dict:
+           auto_accept: dict | None = None, human_review_required: bool = False) -> dict:
         """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
         branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
         either is said in the body.
@@ -1239,11 +1278,44 @@ class _Items:
             details = f"Run {row['run_id']} finished: branches in {desc}. "
         else:
             details = f"Run {row['run_id']} finished: branch {row.get('branch') or '-'} in {repo}, base {base}. "
+        h4_origin = _item_origin(row["run_id"])
+        fail_obj = (
+            applied if (applied is not None and not applied.get("ok"))
+            else (accepted if (accepted is not None and not accepted.get("ok")) else None)
+        )
+        if fail_obj is not None:
+            if fail_obj.get("code"):
+                h4_origin["failure_code"] = str(fail_obj["code"])
+            if fail_obj.get("sha"):
+                h4_origin["post_merge_sha"] = str(fail_obj["sha"])
+        is_hard_gate = bool(
+            (applied is not None and (applied.get("sha") or applied.get("code") in failure_triage.HARD_GATE_ERROR_CODES))
+            or (accepted is not None and accepted.get("code") in failure_triage.HARD_GATE_ERROR_CODES)
+        )
+        h4_targets = (
+            list(changed)
+            if changed
+            else ([{"repo": repo, "branch": row.get("branch")}] if repo else [])
+        )
+        fail_code = str(fail_obj["code"]).strip() if (fail_obj is not None and fail_obj.get("code")) else None
+        h4_extra: dict[str, Any] = {
+            "work_item_id": row.get("work_item_ref"),
+            "run_id": row["run_id"],
+            "branch_head": _branch_heads_binding(h4_targets),
+        }
+        if fail_code:
+            h4_extra["error_code"] = fail_code
+        if is_hard_gate:
+            h4_extra["admission_class"] = "hard_gate"
+            h4_extra["hard_gate"] = True
+        elif human_review_required:
+            h4_extra["admission_class"] = "explicit_review"
+            h4_extra["human_review_required"] = True
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
             body=run_outcome.body(outcome or _outcome(self.sr, row), None, details + state),
-            choices=["accept", "rework"], urgency="normal", origin=_item_origin(row["run_id"]), gate="H4",
-            outcome=outcome)
+            choices=["accept", "rework"], urgency="normal", origin=h4_origin, gate="H4",
+            outcome=outcome, **h4_extra)
 
     def gate(self, row: dict, denials: list[dict]) -> dict:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
@@ -1257,7 +1329,9 @@ class _Items:
             hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} denied request(s)",
             body="The host denied these requests and the run must not route around them:\n" + "\n".join(lines),
             choices=["do not"], recommended="do not", default="do not",
-            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True)
+            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True,
+            admission_class="hard_gate", work_item_id=row.get("work_item_ref"),
+            run_id=row["run_id"], branch_head=_branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")))
 
 
 GATED_KINDS = ("outside-path", "network", "push", "credential")  # structural `kind`s the owner must hear about
@@ -1528,9 +1602,12 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
     sa = _sa(row)
     ap = _ap(sa)
     ap["processed"] = "manual"
+    prev_hold = bool(ap.get("hold_messages"))
+    queued_msgs = _queued_messages(items.sr, row["run_id"])
     # An inbox is not authorization to bypass a failed fresh-start check.
-    if ((row["kind"] == "background" and row.get("host") and not _session(row))
-            or any(p.name.startswith(ANSWER_FILE) for p, _t in _queued_messages(items.sr, row["run_id"]))):
+    fresh_start_hold = bool(row["kind"] == "background" and row.get("host") and not _session(row))
+    has_answer_msg = any(p.name.startswith(ANSWER_FILE) for p, _t in queued_msgs)
+    if fresh_start_hold or has_answer_msg:
         ap["hold_messages"] = True
     if store.transition(row["run_id"], [from_status], "manual", error_code=code, error_detail=code,
                         wait_reason=None, resume_after=None, start_args=sa):
@@ -1539,12 +1616,187 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
             return  # prep failures settle quietly without opening H6 notices
         if ap.get("diagnose"):
             return  # handled by _diagnose_finished meta-failure fallback
-        item = items.h6(row, code)
+        cur_row = store.get_run(row["run_id"])
+        ignore_synthetic_hold = fresh_start_hold and not prev_hold and not queued_msgs
+        if cur_row is not None and _handle_manual_timeout_or_runner(
+            items.sr, store, cur_row, sa, ap, code, out, items.now,
+            ignore_hold_messages=ignore_synthetic_hold,
+        ):
+            return
+        guard_row = cur_row or row
+        allow, block_reason = pre_hitl_guard(
+            items.sr, store, row=guard_row, work_item_id=guard_row.get("work_item_ref"),
+            code=code, outcome=_outcome(items.sr, guard_row),
+            hard_gate=code in failure_triage.HARD_GATE_ERROR_CODES,
+            ignore_hold_messages=ignore_synthetic_hold,
+        )
+        if not allow:
+            _apply_h6_guard_suppression(
+                items.sr, store, guard_row, sa, ap, code, block_reason or "blocked", out, items.now, persist=True,
+            )
+            return
+        item = _open_h6_safe(
+            items.sr, store, items, guard_row, sa, ap, code, out, items.now, persist=True,
+        )
+        if item is None:
+            return
         sa = _sa(store.get_run(row["run_id"]))
         _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
         _ap(sa)["outcome"] = item["outcome"]
         store.set_fields(row["run_id"], start_args=sa)
         out["manual"].append({"run_id": row["run_id"], "code": code})
+
+
+def _handle_manual_timeout_or_runner(
+    sr: Path,
+    store: RunStore,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    code: str,
+    out: dict,
+    now: dt.datetime | None = None,
+    *,
+    ignore_hold_messages: bool = False,
+) -> bool:
+    """Auto-clean empty timeout/runner folders (with retry) and auto-resume timeout runs with commits.
+
+    Returns True when the run was handled automatically and no H6 card should be opened."""
+    if code not in ("timeout", "runner"):
+        return False
+    if ap.get("repro") or ap.get("prep") or ap.get("diagnose"):
+        return False
+    if row.get("kind") == "scheduled" or _is_plain_workspace(row, ap):
+        return False
+    if ap.get("custody") in ("abandoned", "releasing", "released", "stopped"):
+        return False
+    if _effective_liveness(row) != "exited":
+        return False
+    outcome = ap.get("outcome") or _outcome(sr, row)
+    if run_outcome.asks(outcome):
+        return False
+    queued_msgs = _queued_messages(sr, row["run_id"])
+    if _has_undelivered_answer(sr, row, outcome) or queued_msgs:
+        return False
+    if ap.get("hold_messages") and not ignore_hold_messages:
+        return False
+    report = _work_report(row, ap)
+    if report is None:
+        return False
+    commits, files = int(report.get("commits") or 0), int(report.get("files") or 0)
+    if commits == 0 and files == 0:
+        old_wt = row.get("worktree")
+        retries = int(ap.get("auto_empty_retries") or 0)
+        if retries < 2 and ap.get("item") and sa.get("prompt_file"):
+            next_sa = copy.deepcopy(sa)
+            next_ap = _ap(next_sa)
+            next_ap["auto_empty_retries"] = retries + 1
+            next_ap["already_linked"] = True
+            next_ap.pop("cleaned", None)
+            next_ap.pop("processed", None)
+            next_ap.pop("hold_messages", None)
+            next_ap.pop("resume", None)
+            next_sa.pop("cwd", None)
+            next_sa.pop("directory_id", None)
+            next_sa.pop("session_id", None)
+            if store.transition(
+                row["run_id"], ["manual"], "queued",
+                error_code=None, error_detail=None, wait_reason=None, resume_after=None,
+                worktree=None, session_id=None, start_args=next_sa,
+                exclude_custody=("abandoned", "releasing", "released", "stopped"),
+            ):
+                if _inside(sr, old_wt):
+                    shutil.rmtree(old_wt, ignore_errors=True)
+                sa.clear()
+                sa.update(next_sa)
+                ap.clear()
+                ap.update(_ap(sa))
+                wake.drop(sr, f"empty-{code}-retry-{row['run_id']}")
+                out["cleaned"].append(row["run_id"])
+                out["requeued"].append({"run_id": row["run_id"], "reason": f"empty_{code}_retry",
+                                        "attempt": retries + 1})
+                return True
+            return False
+        next_sa = copy.deepcopy(sa)
+        next_ap = _ap(next_sa)
+        next_ap["cleaned"] = True
+        next_ap["processed"] = "done"
+        if store.transition(
+            row["run_id"], ["manual"], "done", error_code=code,
+            error_detail=f"empty_worktree_cleaned:{code}", start_args=next_sa,
+            exclude_custody=("abandoned", "releasing", "released", "stopped"),
+        ):
+            if _inside(sr, old_wt):
+                shutil.rmtree(old_wt, ignore_errors=True)
+            sa.clear()
+            sa.update(next_sa)
+            ap.clear()
+            ap.update(_ap(sa))
+            try:
+                hitl.record_ops_recovery(
+                    sr,
+                    code=f"empty_worktree_{code}",
+                    title=f"Empty worktree cleaned after retries exhausted ({code}) for {row.get('work_item_ref') or row['run_id']}",
+                    detail=(
+                        f"empty_worktree_cleaned:{code} "
+                        f"(retries={retries}, has_item={bool(ap.get('item'))}, has_prompt={bool(sa.get('prompt_file'))})"
+                    ),
+                    source="empty_worktree_cleanup",
+                    action="retries_exhausted",
+                    work_item_id=row.get("work_item_ref"),
+                    run_id=row["run_id"],
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001 - best-effort ops channel never blocks tick
+                pass
+            out["cleaned"].append(row["run_id"])
+            return True
+        return False
+    if code == "timeout" and commits > 0 and _head_code(row) is None:
+        resumes = int(ap.get("auto_timeout_resumes") or 0)
+        if resumes < 2 and (_session(row) or sa.get("prompt_file")):
+            use_resume = bool(_session(row))
+            guidance = (
+                f"Previous run timed out with {commits} commit(s) already saved on the branch "
+                f"(auto-resume {resumes + 1}/2). Review the current branch state, finish any "
+                "remaining work and tests, commit locally, and finish cleanly."
+            )
+            if use_resume:
+                prompt_text = _resume_text(ap, guidance)
+                ok_prompt = True
+            else:
+                try:
+                    pfile = Path(sa["prompt_file"])
+                    orig_task = (pfile.read_text(encoding="utf-8")
+                                 if pfile.is_file() and not pfile.is_symlink() else "")
+                except (KeyError, TypeError, OSError, ValueError):
+                    orig_task = ""
+                ok_prompt = bool(orig_task.strip())
+                prompt_text = _resume_text(ap, RESUME_PREAMBLE, orig_task, guidance) if ok_prompt else ""
+            if ok_prompt:
+                next_sa = copy.deepcopy(sa)
+                next_ap = _ap(next_sa)
+                next_ap["auto_timeout_resumes"] = resumes + 1
+                next_ap["resume"] = {
+                    "prompt_file": _prompt_file(sr, f"{row['run_id']}-to{resumes + 1}", prompt_text),
+                    "reason": "timeout_resume" if use_resume else "restart",
+                }
+                next_ap.pop("processed", None)
+                next_ap.pop("hold_messages", None)
+                if store.transition(
+                    row["run_id"], ["manual"], "queued",
+                    error_code=None, error_detail=None, wait_reason=None, resume_after=None,
+                    start_args=next_sa, exclude_custody=("abandoned", "releasing", "released", "stopped"),
+                ):
+                    sa.clear()
+                    sa.update(next_sa)
+                    ap.clear()
+                    ap.update(_ap(sa))
+                    wake.drop(sr, f"timeout-resume-{row['run_id']}")
+                    out["requeued"].append({"run_id": row["run_id"], "reason": "timeout_with_commits_resume",
+                                            "attempt": resumes + 1})
+                    return True
+    return False
 
 
 def _liveness_state(row: dict) -> str:
@@ -1795,6 +2047,20 @@ def _delivered(row: dict, outcome: dict) -> bool:
     return _agent_ran(row) and not (row["status"] == "manual" and failed and not outcome["structured"])
 
 
+def _has_undelivered_answer(sr: Path, row: dict, outcome: dict | None = None) -> bool:
+    """True when an owner answer file is queued in the run's inbox and has not been delivered."""
+    answers = [p for p, _t in _queued_messages(sr, row["run_id"]) if p.name.startswith(ANSWER_FILE)]
+    if not answers:
+        return False
+    out = (
+        outcome
+        if isinstance(outcome, dict) and "error" in outcome and "structured" in outcome
+        else _outcome(sr, row)
+    )
+    sent = _ap(_sa(row)).get("delivering") or [] if _delivered(row, out) else []
+    return any(str(p) not in sent for p in answers)
+
+
 def _pending_h6_answer(sr: Path, row: dict) -> dict | None:
     """Return an unconsumed `answer and continue` for the run's latest question without side effects."""
     asked = _h6_items(sr)
@@ -1894,11 +2160,551 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
             origin={"kind": "record", "record_kind": "environment", "ref": ref}, gate="H6")
 
 
-def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
-    """Close the open H6 items that no longer ask anything: every one of a run that left `manual`, and all
-    but the newest of a manual run. Closed without an answer, so `_cleanup` never reads a removal into it.
-    An item whose run row is gone ("cannot be prepared") stays: it is about the intake item. The newest goes
-    by its creation, and is put on the row when a tick died before it could record it."""
+def _branch_head_sha(repo: str | Path | None, branch: str | None) -> str | None:
+    """Return the commit SHA of `refs/heads/<branch>` in `repo`, or None."""
+    if not (repo and branch):
+        return None
+    repo_path = Path(repo)
+    if not repo_path.is_dir():
+        return None
+    proc = _git(repo_path, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}", timeout=15)
+    if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+
+def _resolve_target_base_ref(repo_path: Path, base: str | None = None, base_branch: str | None = None) -> str | None:
+    """Resolve the current target branch ref in `repo_path` for merge detection.
+
+    When `base` is a 40-char commit SHA (as stored in `ap['base']` on real autopilot runs),
+    checking ancestry against that frozen SHA would never detect a later merge into `main`;
+    instead resolve `base_branch` or the repo's default branch (`main`/`master`/`origin/HEAD`).
+    """
+    candidates: list[str] = []
+    if base_branch and not _HEX_SHA_RE.fullmatch(base_branch):
+        candidates.extend([f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"])
+    if base and not _HEX_SHA_RE.fullmatch(base):
+        if base.startswith("refs/"):
+            candidates.append(base)
+        else:
+            candidates.extend([f"refs/heads/{base}", f"refs/remotes/origin/{base}"])
+    candidates.extend(["refs/heads/main", "refs/heads/master"])
+    sym = _git(repo_path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", timeout=15)
+    if sym is not None and sym.returncode == 0 and sym.stdout.strip():
+        candidates.append(sym.stdout.strip())
+    candidates.extend(["refs/remotes/origin/main", "refs/remotes/origin/master"])
+    seen: set[str] = set()
+    for ref in candidates:
+        if ref in seen:
+            continue
+        seen.add(ref)
+        proc = _git(repo_path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", timeout=15)
+        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+            return ref
+    return None
+
+
+def _is_branch_merged_into_base(
+    repo: str | Path | None,
+    branch: str | None,
+    base: str | None = None,
+    *,
+    base_branch: str | None = None,
+) -> bool:
+    """Return True when `refs/heads/<branch>` is an ancestor of the resolved target base branch."""
+    if not (repo and branch):
+        return False
+    repo_path = Path(repo)
+    if not repo_path.is_dir():
+        return False
+    bproc = _git(repo_path, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}", timeout=15)
+    if bproc is None or bproc.returncode != 0:
+        return False
+    target_ref = _resolve_target_base_ref(repo_path, base=base, base_branch=base_branch)
+    if not target_ref:
+        return False
+    proc = _git(repo_path, "merge-base", "--is-ancestor", f"refs/heads/{branch}", target_ref, timeout=15)
+    return proc is not None and proc.returncode == 0
+
+
+def _h4_target_entries(
+    row: dict | None,
+    ap: dict | None,
+    *,
+    changed: list[dict] | None = None,
+    repo: str | Path | None = None,
+    branch: str | None = None,
+    base: str | None = None,
+    base_branch: str | None = None,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+) -> list[dict]:
+    """Return all repo target dicts (`repo`, `branch`, `base`, `base_branch`, `name`) for an H4 item."""
+    ap = ap or {}
+    row_branch = branch or (row or {}).get("branch") or ap.get("branch")
+    if changed:
+        out: list[dict] = []
+        for entry in changed:
+            if not isinstance(entry, dict) or not entry.get("repo"):
+                continue
+            out.append({
+                "name": entry.get("name"),
+                "repo": str(entry["repo"]),
+                "branch": entry.get("branch") or row_branch,
+                "base": entry.get("base") or ap.get("base"),
+                "base_branch": entry.get("base_branch") or ap.get("base_branch"),
+            })
+        if out:
+            return out
+    saved = ap.get("brought_back_entries")
+    if isinstance(saved, list) and saved:
+        out = [
+            {
+                "name": e.get("name"),
+                "repo": str(e["repo"]),
+                "branch": e.get("branch") or row_branch,
+                "base": e.get("base") or ap.get("base"),
+                "base_branch": e.get("base_branch") or ap.get("base_branch"),
+            }
+            for e in saved
+            if isinstance(e, dict) and e.get("repo")
+        ]
+        if out:
+            return out
+    ap_repos = ap.get("repos")
+    if isinstance(ap_repos, list) and ap_repos:
+        all_entries: list[dict] = []
+        present_entries: list[dict] = []
+        for e in ap_repos:
+            if not isinstance(e, dict) or not e.get("repo"):
+                continue
+            item = {
+                "name": e.get("name"),
+                "repo": str(e["repo"]),
+                "branch": e.get("branch") or row_branch,
+                "base": e.get("base") or ap.get("base"),
+                "base_branch": e.get("base_branch") or ap.get("base_branch"),
+            }
+            all_entries.append(item)
+            if _branch_head_sha(item["repo"], item["branch"]) is not None:
+                present_entries.append(item)
+        if present_entries:
+            return present_entries
+        if all_entries:
+            return all_entries
+    single_repo = repo or ap.get("repo")
+    if single_repo:
+        return [{
+            "name": (ap.get("item") or {}).get("repos", [None])[0]
+            if isinstance((ap.get("item") or {}).get("repos"), list) and len((ap.get("item") or {}).get("repos") or []) == 1
+            else None,
+            "repo": str(single_repo),
+            "branch": row_branch,
+            "base": base or ap.get("base"),
+            "base_branch": base_branch or ap.get("base_branch"),
+        }]
+    if resolve_repo is not None:
+        repos_list = (ap.get("item") or {}).get("repos") or []
+        resolved_entries: list[dict] = []
+        present_resolved: list[dict] = []
+        for rname in repos_list:
+            resolved = resolve_repo(rname)
+            if resolved is None:
+                continue
+            item = {
+                "name": rname,
+                "repo": str(resolved),
+                "branch": row_branch,
+                "base": base or ap.get("base"),
+                "base_branch": base_branch or ap.get("base_branch"),
+            }
+            resolved_entries.append(item)
+            if _branch_head_sha(item["repo"], item["branch"]) is not None:
+                present_resolved.append(item)
+        if present_resolved:
+            return present_resolved
+        if resolved_entries:
+            return resolved_entries
+    return []
+
+
+def _all_branches_merged_into_base(targets: list[dict]) -> bool:
+    """Return True only when every target repo branch exists and is merged into its own target base."""
+    if not targets:
+        return False
+    return all(
+        _is_branch_merged_into_base(
+            t.get("repo"),
+            t.get("branch"),
+            t.get("base"),
+            base_branch=t.get("base_branch"),
+        )
+        for t in targets
+    )
+
+
+def _branch_heads_binding(targets: list[dict]) -> str | None:
+    """Deterministic branch-head binding across one or more changed repos.
+
+    Single-repo runs keep the plain 40-char commit SHA; multi-repo runs use a deterministic
+    digest over sorted `(repo, branch, sha)` tuples so repo ordering never causes false mismatches.
+    """
+    if not targets:
+        return None
+    if len(targets) == 1:
+        return _branch_head_sha(targets[0].get("repo"), targets[0].get("branch"))
+    ordered = sorted(
+        targets,
+        key=lambda t: (str(t.get("repo") or ""), str(t.get("branch") or "")),
+    )
+    parts: list[str] = []
+    for t in ordered:
+        sha = _branch_head_sha(t.get("repo"), t.get("branch"))
+        if not sha:
+            return None
+        parts.append(f"{t.get('repo')}|{t.get('branch')}|{sha}")
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"multi:{digest}"
+
+
+def _brought_back_changed_entries(row: dict, ap: dict) -> list[dict]:
+    """Resolve brought-back local branches directly in target repo(s) when the run's clone was cleaned."""
+    saved = ap.get("brought_back_entries")
+    if isinstance(saved, list) and saved:
+        out: list[dict] = []
+        for e in saved:
+            if not isinstance(e, dict):
+                continue
+            r, br = e.get("repo"), e.get("branch") or row.get("branch")
+            if r and br and _branch_head_sha(r, br) is not None:
+                out.append({**e, "repo": str(r), "branch": br})
+        return out
+    entries = _repo_entries(row, ap)
+    out = []
+    for e in entries:
+        r, br, base = e.get("repo"), e.get("branch") or row.get("branch"), e.get("base")
+        if not (r and br) or _branch_head_sha(r, br) is None:
+            continue
+        if base:
+            ahead = _git(r, "rev-list", "--count", f"{base}..refs/heads/{br}", timeout=15)
+            if ahead is not None and ahead.returncode == 0:
+                try:
+                    if int(ahead.stdout.strip() or 0) < 1:
+                        continue
+                except ValueError:
+                    pass
+        out.append({
+            "name": e.get("name"),
+            "repo": str(r),
+            "branch": br,
+            "base": base,
+            "base_branch": e.get("base_branch") or ap.get("base_branch"),
+        })
+    return out
+
+
+def _resolve_ops_recovery_for_run(
+    sr: Path,
+    *,
+    run_id: str | None = None,
+    work_item_id: str | None = None,
+    source: str | None = None,
+    reason: str = "run_succeeded",
+    now: dt.datetime | None = None,
+) -> list[str]:
+    """Automatically resolve open `ops_recovery` items tied to a succeeded/completed run or work item."""
+    if not (run_id or work_item_id):
+        return []
+    sanitized_run = hitl.sanitize_binding_value(str(run_id), 200) if run_id else None
+    redacted_run = hitl.redact(str(run_id), 200) if run_id else None
+    sanitized_wi = hitl.sanitize_binding_value(str(work_item_id), 200) if work_item_id else None
+    redacted_wi = hitl.redact(str(work_item_id), 200) if work_item_id else None
+    run_candidates = {v for v in (run_id, sanitized_run, redacted_run) if v and v != "<id>"}
+    wi_candidates = {v for v in (work_item_id, sanitized_wi, redacted_wi) if v and v != "<id>"}
+    resolved_ids: list[str] = []
+    try:
+        open_ops = hitl.list_ops_recovery(sr, status="open")
+    except Exception:  # noqa: BLE001
+        return []
+    for rec in open_ops:
+        if source and rec.get("source") != source:
+            continue
+        binding = rec.get("binding") or {}
+        b_run = binding.get("run_id")
+        b_wi = binding.get("work_item_id")
+        matched = bool(
+            (b_run and b_run in run_candidates)
+            or (b_wi and b_wi in wi_candidates)
+        )
+        if not matched:
+            continue
+        try:
+            res = hitl.resolve_ops_recovery(sr, rec["id"], reason=reason, by="autopilot", now=now)
+            if res is not None:
+                resolved_ids.append(rec["id"])
+        except Exception:  # noqa: BLE001
+            continue
+    return resolved_ids
+
+
+def _open_h6_safe(
+    sr: Path,
+    store: RunStore,
+    items: _Items,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    code: str,
+    out: dict,
+    now: dt.datetime | None = None,
+    *,
+    persist: bool = False,
+) -> dict | None:
+    """Open an H6 item, routing `admission_denied` to `ops_recovery` so one row never wedges `_finished`/`_escalate`."""
+    try:
+        return items.h6(row, code)
+    except hitl.HitlError as exc:
+        if exc.code != "admission_denied":
+            raise
+        reason = f"admission_denied:{code}"
+        _record_pre_hitl_guard_block(
+            sr, gate="H6", row=row, code=code, reason=reason, now=now,
+        )
+        ap["hitl_suppressed"] = reason
+        if persist:
+            store.set_fields(row["run_id"], start_args=sa)
+        return None
+
+
+def _apply_h6_guard_suppression(
+    sr: Path,
+    store: RunStore,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    code: str,
+    block_reason: str,
+    out: dict,
+    now: dt.datetime | None = None,
+    *,
+    persist: bool = True,
+) -> str:
+    """Record a Pre-HITL Guard H6 suppression and prevent `_sweep_unhandled_failures` from diagnosing it.
+
+    Returns the run's final status (`'done'` if an empty worktree was cleaned, else `'manual'`)."""
+    _record_pre_hitl_guard_block(
+        sr, gate="H6", row=row, code=code, reason=block_reason, now=now,
+    )
+    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+    next_sa = copy.deepcopy(sa)
+    next_ap = _ap(next_sa)
+    next_ap["hitl_suppressed"] = block_reason
+    transition_failed = False
+    if (block_reason == "empty_worktree"
+            and _effective_liveness(row) == "exited"
+            and next_ap.get("custody") not in excluded_custody):
+        wt = row.get("worktree")
+        clean_sa = copy.deepcopy(next_sa)
+        clean_ap = _ap(clean_sa)
+        clean_ap["cleaned"] = True
+        clean_ap["processed"] = "done"
+        if store.transition(
+            row["run_id"], ["manual"], "done", error_code=code,
+            error_detail=f"empty_worktree_cleaned:{code}", start_args=clean_sa,
+            exclude_custody=excluded_custody,
+        ):
+            sa.clear()
+            sa.update(clean_sa)
+            ap.clear()
+            ap.update(clean_ap)
+            sa["autopilot"] = ap
+            if _inside(sr, wt):
+                shutil.rmtree(wt, ignore_errors=True)
+            out.setdefault("cleaned", []).append(row["run_id"])
+            return "done"
+        transition_failed = True
+    if persist:
+        if store.set_fields_if_custody_not(
+            row["run_id"], row["status"], excluded_custody, start_args=next_sa,
+        ):
+            sa.clear()
+            sa.update(next_sa)
+            ap.clear()
+            ap.update(next_ap)
+            sa["autopilot"] = ap
+    elif not transition_failed:
+        sa.clear()
+        sa.update(next_sa)
+        ap.clear()
+        ap.update(next_ap)
+        sa["autopilot"] = ap
+    return "manual"
+
+
+def _is_progressed_run(r: dict) -> bool:
+    """True when `r` represents a real implementation run showing forward progress (not prep/diagnose/repro/failed)."""
+    st = r.get("status")
+    if st not in ("running", "ready", "done"):
+        return False
+    r_ap = _ap(_sa(r))
+    if r_ap.get("prep") or r_ap.get("diagnose") or r_ap.get("repro"):
+        return False
+    if st == "done":
+        err = str(r.get("error_code") or "")
+        detail = str(r.get("error_detail") or "")
+        if detail.startswith("empty_worktree_cleaned"):
+            return False
+        if err and err != "nothing_to_do":
+            return False
+    return True
+
+
+def _is_protected_h4(item: dict) -> bool:
+    """True for hard-gate or post-merge H4 items that must never be auto-closed."""
+    if item.get("hard_gate"):
+        return True
+    origin = item.get("origin") or {}
+    if origin.get("post_merge_sha"):
+        return True
+    return "It was merged to main as " in str(item.get("body") or "")
+
+
+def _h4_failure_code(item: dict) -> str | None:
+    """Read structured H4 failure code from `origin`, falling back to legacy body prose."""
+    origin = item.get("origin") or {}
+    code = origin.get("failure_code") or origin.get("code")
+    if isinstance(code, str) and code.strip():
+        return code.strip()
+    m = _H4_BODY_CODE_RE.search(str(item.get("body") or ""))
+    return m.group(1) if m else None
+
+
+def _record_pre_hitl_guard_block(
+    sr: Path,
+    *,
+    gate: str,
+    row: dict | None,
+    code: str | None,
+    reason: str,
+    work_item_id: str | None = None,
+    now: dt.datetime | None = None,
+) -> None:
+    """Log a Pre-HITL Guard block and record it in the isolated ops_recovery channel."""
+    rid = (row or {}).get("run_id")
+    wi = work_item_id or (row or {}).get("work_item_ref")
+    try:
+        hitl.record_ops_recovery(
+            sr,
+            code=str(code or reason),
+            title=f"Pre-HITL guard blocked {gate} ({reason}) for {wi or rid or 'item'}",
+            detail=reason,
+            source="pre_hitl_guard",
+            action="suppressed",
+            work_item_id=wi,
+            run_id=rid,
+            now=now,
+        )
+    except Exception:  # noqa: BLE001 - best-effort ops channel never blocks tick
+        pass
+    _log(sr, "pre_hitl_guard_blocked", gate=gate, run_id=rid, work_item=wi, code=code, reason=reason)
+
+
+def pre_hitl_guard(
+    sr: Path,
+    store: RunStore | None = None,
+    *,
+    row: dict | None = None,
+    work_item_id: str | None = None,
+    repo: str | Path | None = None,
+    branch: str | None = None,
+    base: str | None = None,
+    base_branch: str | None = None,
+    repos: list[dict] | None = None,
+    code: str | None = None,
+    outcome: dict | None = None,
+    hard_gate: bool = False,
+    ignore_hold_messages: bool = False,
+) -> tuple[bool, str | None]:
+    """D-9b711ba7 Layer 3 Pre-HITL Guard: verify before opening a human HITL card.
+
+    Returns `(allow, block_reason)`. Hard gates always pass through.
+    Blocks: already merged branches, progressed/closed work items, and empty worktrees
+    with no questions (recoverable H4 error codes are handled beforehand by
+    `_auto_accept_recovery` / `_maybe_auto_continue` and `hitl.open_item`'s allowlist)."""
+    if hard_gate:
+        return True, None
+    wi = work_item_id or (row or {}).get("work_item_ref")
+    src_run_id = (row or {}).get("run_id")
+    if repos:
+        if _all_branches_merged_into_base(repos):
+            return False, "already_merged"
+    elif repo and branch and _is_branch_merged_into_base(repo, branch, base, base_branch=base_branch):
+        return False, "already_merged"
+    if store is not None and wi:
+        src_created = str((row or {}).get("created_at") or "")
+        src_status = (row or {}).get("status")
+        for st in ("running", "ready", "done"):
+            for r in _rows(store, st):
+                if r.get("work_item_ref") != wi or r["run_id"] == src_run_id:
+                    continue
+                if not _is_progressed_run(r):
+                    continue
+                r_created = str(r.get("created_at") or "")
+                if r_created < src_created:
+                    continue
+                if st == "ready":
+                    # Concurrent sibling `ready` runs (especially unprocessed ones not yet verified
+                    # by `_finished`) must not suppress each other's H4/H6 cards.
+                    if src_status == "ready":
+                        continue
+                    r_ap = _ap(_sa(r))
+                    if not r_ap.get("processed") and not r_ap.get("applied") and not r_ap.get("accepted"):
+                        continue
+                    if r_created == src_created and not r_ap.get("applied") and not r_ap.get("accepted"):
+                        continue
+                return False, "work_item_progressed"
+    has_needs = bool(isinstance(outcome, dict) and (outcome.get("needs") or outcome.get("outcome") in run_outcome.ASKING))
+    if row is not None and row.get("status") == "manual" and not has_needs and code in ("timeout", "runner"):
+        row_ap = _ap(_sa(row))
+        excluded = (
+            row.get("kind") == "scheduled"
+            or _is_plain_workspace(row, row_ap)
+            or bool(row_ap.get("repro") or row_ap.get("prep") or row_ap.get("diagnose"))
+        )
+        has_hold = bool(row_ap.get("hold_messages")) and not ignore_hold_messages
+        if not excluded and not has_hold and not _has_undelivered_answer(sr, row, outcome) and not _queued_messages(sr, row["run_id"]):
+            wt = row.get("worktree")
+            if not wt or not Path(wt).exists():
+                return False, "empty_worktree"
+            report = _work_report(row, row_ap)
+            if report is not None and int(report.get("commits") or 0) == 0 and int(report.get("files") or 0) == 0:
+                return False, "empty_worktree"
+    return True, None
+
+
+_H4_BODY_CODE_RE = re.compile(
+    r"(?:It was not applied automatically|loome did not accept it):\s*([a-z0-9_]+)"
+)
+
+
+def _close_obsolete(sr: Path, store: RunStore, out: dict,
+                    resolve_repo: Callable[[str], Path | None] | None = None,
+                    just_opened: set[str] | None = None) -> None:
+    """Close open HITL items that no longer require human action and requeue recoverable H4 runs.
+
+    Handles:
+    - Obsolete/duplicate H6 items for runs that left `manual` or were superseded.
+    - Empty H6 `timeout`/`runner` cards (0 commits, 0 files, no questions): auto-clean folder and close.
+    - Duplicate open H4 items for the same work item (keep only the newest; preserve hard gates).
+    - Already-merged open H4 items whose branch is already in its target base branch.
+    - Recoverable open H4 items (`review_malformed`, `review_quota`, `review_unavailable`,
+      `review_timeout`, `review_failed`, `fetch_failed`, `main_moved`, `check_failed`,
+      `review_must_fix`): close bogus H4 and re-enter auto-recovery when resumable.
+    - Stale `failure_triage` escalations (`not_reproduced`, already `resolved`, or work item progressed;
+      preserve hard gates).
+    """
     asked = _h6_items(sr)
     by_run: dict[str, list[dict]] = {}
     for i in asked.values():
@@ -1912,23 +2718,239 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict) -> None:
         row = store.get_run(origin["run_id"])
         if row is None:
             continue
+        reason: str | None = None
         if row["status"] != "manual":
             reason = f"run_{row['status']}" if row["status"] in ("ready", "done", "failed") else "run_resumed"
         else:
             sa = _sa(row)
-            known = {i: n for n, i in enumerate(_ap(sa).get("items") or [])}
+            ap = _ap(sa)
+            known = {i: n for n, i in enumerate(ap.get("items") or [])}
             newest = max(by_run[row["run_id"]], key=lambda i: (i.get("created_at") or "", known.get(i["id"], -1)))
-            if item["id"] == newest["id"]:
+            if item["id"] != newest["id"]:
+                reason = "superseded"
+            else:
                 if item["id"] not in known:
-                    _ap(sa)["items"] = [*known, item["id"]]
+                    ap["items"] = [*known, item["id"]]
                     store.set_fields(row["run_id"], start_args=sa)
-                continue
-            reason = "superseded"
+                # Empty timeout/runner card with no questions: auto-clean and close.
+                err_code = row.get("error_code") or ""
+                outcome = item.get("outcome") or {}
+                if (err_code in ("timeout", "runner")
+                        and not item.get("hard_gate")
+                        and _effective_liveness(row) == "exited"
+                        and outcome.get("outcome") not in run_outcome.ASKING
+                        and not outcome.get("needs")
+                        and not ap.get("hold_messages")
+                        and not _has_undelivered_answer(sr, row)
+                        and not _queued_messages(sr, row["run_id"])
+                        and not ap.get("repro") and not ap.get("prep") and not ap.get("diagnose")
+                        and row.get("kind") != "scheduled"
+                        and not _is_plain_workspace(row, ap)):
+                    wt = row.get("worktree")
+                    wt_missing = not wt or not Path(wt).exists()
+                    report = None if wt_missing else _work_report(row, ap)
+                    if wt_missing or (report is not None and report["commits"] == 0 and report["files"] == 0):
+                        ap["cleaned"] = True
+                        ap["processed"] = "done"
+                        if store.transition(
+                            row["run_id"], ["manual"], "done", error_code=err_code,
+                            error_detail=f"empty_worktree_cleaned:{err_code}", start_args=sa,
+                            exclude_custody=("abandoned", "releasing", "released", "stopped"),
+                        ):
+                            if not wt_missing and _inside(sr, wt):
+                                shutil.rmtree(wt, ignore_errors=True)
+                            out["cleaned"].append(row["run_id"])
+                            reason = "empty_worktree_cleaned"
+        if reason is None:
+            continue
         try:
             hitl.close_item(sr, item["id"], reason=reason, by="autopilot")
         except hitl.HitlError:  # answered in this very moment: the answer wins
             continue
         out["closed_questions"].append({"id": item["id"], "run_id": row["run_id"], "reason": reason})
+
+    # Reconcile open H4 items and stale failure_triage escalations.
+    opened_this_tick = set(just_opened or ())
+    all_open = hitl.list_items(sr, status="open", include_notices=False)
+    h4_by_wi: dict[str, list[tuple[int, dict, dict | None]]] = {}
+    all_runs_by_wi: dict[str, list[dict]] = {}
+    for st in ("queued", "running", "ready", "manual", "waiting", "interrupted", "done"):
+        for r in _rows(store, st):
+            wi = r.get("work_item_ref")
+            if wi:
+                all_runs_by_wi.setdefault(wi, []).append(r)
+
+    for idx, item in enumerate(all_open):
+        origin = item.get("origin") or {}
+        gate = item.get("gate")
+        if gate == "H4" and origin.get("run_id"):
+            row = store.get_run(origin["run_id"])
+            wi = (row or {}).get("work_item_ref") or origin.get("run_id")
+            h4_by_wi.setdefault(wi, []).append((idx, item, row))
+        elif origin.get("record_kind") == "failure_triage":
+            if item.get("hard_gate"):
+                continue
+            fkey = origin.get("ref")
+            ft_rec = failure_triage.load_failure(sr, fkey, fail_open=True) if fkey else None
+            err_code = (ft_rec or {}).get("error_code") or ""
+            if (err_code in failure_triage.HARD_GATE_ERROR_CODES
+                    or ((ft_rec or {}).get("meta") or {}).get("post_merge_sha")):
+                continue
+            ft_diag = (ft_rec or {}).get("diagnosis")
+            explicit_diag_hitl = bool(
+                isinstance(ft_diag, dict)
+                and ft_diag.get("action") == "hitl"
+                and not ft_diag.get("rail_reason")
+            )
+            has_diag_human_question = bool(
+                item.get("admission_class") == "human_reply"
+                or item.get("questions")
+                or explicit_diag_hitl
+            )
+            close_reason: str | None = None
+            if (not has_diag_human_question
+                    and ("(not_reproduced)" in str(item.get("title") or "") or err_code == "not_reproduced")):
+                close_reason = "not_reproduced_suppressed"
+            elif ft_rec is not None and ft_rec.get("state") == "resolved":
+                close_reason = "resolved"
+            else:
+                wi = origin.get("work_item") or (ft_rec or {}).get("work_item")
+                src_run_id = origin.get("run_id") or (ft_rec or {}).get("run_id")
+                src_row = store.get_run(src_run_id) if src_run_id else None
+                src_created = str((src_row or {}).get("created_at") or (item.get("created_at") or ""))
+                if wi and any(
+                    r["run_id"] != src_run_id
+                    and _is_progressed_run(r)
+                    and str(r.get("created_at") or "") >= src_created
+                    for r in all_runs_by_wi.get(wi, ())
+                ):
+                    close_reason = "work_item_progressed"
+            if close_reason:
+                try:
+                    hitl.close_item(sr, item["id"], reason=close_reason, by="autopilot")
+                except hitl.HitlError:
+                    continue
+                if ft_rec is not None and ft_rec.get("state") != "resolved":
+                    try:
+                        failure_triage.update_failure(sr, fkey, state="resolved",
+                                                      append_trace=[f"auto-closed {item['id']}: {close_reason}"])
+                    except Exception:  # noqa: BLE001
+                        pass
+                out["closed_questions"].append({"id": item["id"], "run_id": origin.get("run_id"), "reason": close_reason})
+
+    # Duplicate H4, already-merged H4, and recoverable H4 auto-reentry.
+    for wi, pairs in h4_by_wi.items():
+        pairs_sorted = sorted(
+            pairs,
+            key=lambda p: (p[1].get("created_at") or "", 1 if p[1]["id"] in opened_this_tick else 0, p[0]),
+        )
+        for _old_idx, old_item, old_row in pairs_sorted[:-1]:
+            if _is_protected_h4(old_item) or old_item["id"] in opened_this_tick:
+                continue
+            try:
+                hitl.close_item(sr, old_item["id"], reason="superseded", by="autopilot")
+            except hitl.HitlError:
+                continue
+            out["closed_questions"].append({
+                "id": old_item["id"],
+                "run_id": (old_row or {}).get("run_id"),
+                "reason": "superseded",
+            })
+        _idx, item, row = pairs_sorted[-1]
+        if row is None or _is_protected_h4(item):
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
+        if _all_branches_merged_into_base(targets):
+            try:
+                hitl.close_item(sr, item["id"], reason="already_merged", by="autopilot")
+            except hitl.HitlError:
+                continue
+            _resolve_ops_recovery_for_run(
+                sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"), reason="already_merged",
+            )
+            out["closed_questions"].append({"id": item["id"], "run_id": row["run_id"], "reason": "already_merged"})
+            continue
+        bound_head = (item.get("binding") or {}).get("branch_head")
+        cur_head = _branch_heads_binding(targets) if bound_head else None
+        if bound_head and cur_head and cur_head != bound_head:
+            try:
+                hitl.close_item(sr, item["id"], reason="superseded", by="autopilot")
+            except hitl.HitlError:
+                continue
+            out["closed_questions"].append({"id": item["id"], "run_id": row["run_id"], "reason": "superseded"})
+            continue
+        if item["id"] in opened_this_tick or ap.get("h4_recovery_requeued"):
+            continue  # never immediately requeue an H4 just opened in this tick or already requeued once
+        if (ap.get("auto_continue_stopped")
+                or ap.get("auto_continue_not_resumable")
+                or (ap.get("auto_accept") or {}).get("escalated_reason")):
+            continue  # already exhausted automatic recovery budget or explicitly escalated
+        rec_code = _h4_failure_code(item)
+        if rec_code and rec_code in _H4_RECOVERABLE_CODES and row.get("status") in ("ready", "done"):
+            if _effective_liveness(row) != "exited":
+                continue
+            # Only auto-requeue on `check_failed`/`review_must_fix` if auto_continue wasn't explicitly disabled
+            # and the run's clone is intact and resumable (preventing duplicate H4 loops).
+            if rec_code in _H4_CONTINUE_CODES:
+                try:
+                    ac_cfg = autopilot_config.load(sr).get("auto_continue") or {}
+                except Exception:  # noqa: BLE001
+                    ac_cfg = {}
+                if ac_cfg.get("enabled") is False:
+                    continue
+                if ap.get("denials_gate_raised") or _head_code(row) is not None:
+                    continue
+                aa_enabled_for_repo = bool(targets and _auto_accept_policy_many(targets).get("enabled"))
+                has_prompt = False
+                if aa_enabled_for_repo and sa.get("prompt_file"):
+                    try:
+                        pf = Path(sa["prompt_file"])
+                        has_prompt = pf.is_file() and not pf.is_symlink() and bool(pf.read_text(encoding="utf-8").strip())
+                    except (OSError, TypeError, ValueError):
+                        has_prompt = False
+                if not (_session(row) or has_prompt):
+                    continue
+            if ap.get("custody") not in ("abandoned", "releasing", "released", "stopped") and targets:
+                all_present = all(
+                    _branch_head_sha(t.get("repo"), t.get("branch")) is not None
+                    for t in targets
+                )
+                if all_present:
+                    next_sa = copy.deepcopy(sa)
+                    next_ap = _ap(next_sa)
+                    next_ap.pop("processed", None)
+                    next_ap.pop("accepted", None)
+                    next_ap.pop("safety_paths", None)
+                    next_ap.pop("auto_accept", None)
+                    next_ap["h4_recovery_requeued"] = True
+                    target_status = "ready"
+                    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+                    if row["status"] != target_status:
+                        updated = store.transition(
+                            row["run_id"], [row["status"]], target_status,
+                            error_code=None, error_detail=None, start_args=next_sa,
+                            exclude_custody=excluded_custody,
+                        )
+                    else:
+                        updated = store.set_fields_if_custody_not(
+                            row["run_id"], target_status, excluded_custody, start_args=next_sa,
+                        )
+                    if not updated:
+                        continue
+                    try:
+                        hitl.close_item(sr, item["id"], reason="requeued_auto_recovery", by="autopilot")
+                    except hitl.HitlError:
+                        pass
+                    else:
+                        out["closed_questions"].append({
+                            "id": item["id"],
+                            "run_id": row["run_id"],
+                            "reason": "requeued_auto_recovery",
+                        })
+                    wake.drop(sr, f"h4-recovery-{row['run_id']}")
+                    out["requeued"].append({"run_id": row["run_id"], "reason": f"h4_recovery:{rec_code}"})
 
 
 def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
@@ -1963,6 +2985,7 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
             ap.pop("processed", None)
             ap.pop("denials_gate_raised", None)
             ap.pop("auto_accept", None)
+            ap.pop("auto_continue_not_resumable", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa,
                                 exclude_custody=("abandoned", "releasing", "released")):
                 out["messages"].append({"run_id": row["run_id"], "count": len(msgs)})
@@ -2985,11 +4008,12 @@ class _Ctx:
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
                  sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None,
-                 intake_prep_pending=None, repo_branches=None, available_repos=None):
+                 intake_prep_pending=None, repo_branches=None, available_repos=None, intake_repro=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
         self.intake_repro_pending = intake_repro_pending
+        self.intake_repro = intake_repro
         self.intake_only = intake_only
         self.project_root = project_root
         self.intake_prep_pending = intake_prep_pending
@@ -3358,6 +4382,7 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
             entry["branches"] = binfo["branches"]
         if binfo.get("base_branch"):
             entry["base_branch"] = binfo["base_branch"]
+            ap["base_branch"] = binfo["base_branch"]
         prep: dict[str, Any] = {
             "cwd": path, "branch": branch, "entries": [entry], "plain": False, "skipped_repos": [],
         }
@@ -5334,8 +6359,57 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
     )
 
 
+_PREP_TRANSIENT_INTERNAL_CODES = failure_triage.TRANSIENT_INTERNAL_ERROR_CODES | frozenset({
+    "prep_record_failed",
+    "missing_summary",
+    "malformed_json",
+})
+
+
+def _prep_transient_retries_path(sr: Path) -> Path:
+    return ap_dir(sr) / "prep-transient-retries.json"
+
+
 def _record_prep_failure(sr: Path, row: dict, item: dict, code: str, detail: str) -> None:
-    """Record a failed prep attempt in unified `failure_triage` instead of dropping silently."""
+    """Record a failed prep attempt in unified `failure_triage`, auto-retrying transient internal errors."""
+    if code in _PREP_TRANSIENT_INTERNAL_CODES:
+        item_id = item.get("id")
+        basis = str(item.get("basis") or row["run_id"])
+        retry_key = f"{item_id}:{basis}"
+        rpath = _prep_transient_retries_path(sr)
+        try:
+            counts = json.loads(rpath.read_text(encoding="utf-8")) if rpath.is_file() else {}
+            if not isinstance(counts, dict):
+                counts = {}
+        except (OSError, ValueError):
+            counts = {}
+        transient_n = int(counts.get(retry_key) or 0)
+        if transient_n < 2:
+            counts[retry_key] = transient_n + 1
+            _write_private(rpath, json.dumps(counts, ensure_ascii=False))
+            attempts = _load_prep_attempts(sr)
+            if isinstance(attempts, dict) and item_id in attempts:
+                attempts.pop(item_id, None)
+                _write_private(_prep_attempts_path(sr), json.dumps(attempts))
+            _log(sr, "prep_transient_retry", run_id=row["run_id"], item=item_id,
+                 code=code, attempt=transient_n + 1)
+            return
+        try:
+            hitl.record_ops_recovery(
+                sr,
+                code=code,
+                title=f"Prep transient retries exhausted ({code}) for {item.get('alias') or item_id or row['run_id']}",
+                detail=detail or code,
+                source="prep_failed",
+                action="retries_exhausted",
+                work_item_id=item_id,
+                run_id=row["run_id"],
+                meta={"basis": basis, "attempts": transient_n},
+            )
+        except Exception:  # noqa: BLE001 - best-effort ops channel never blocks tick
+            pass
+        _log(sr, "prep_transient_suppressed", run_id=row["run_id"], item=item_id, code=code)
+        return
     try:
         cfg = autopilot_config.load(sr)
     except Exception:  # noqa: BLE001
@@ -5681,11 +6755,13 @@ def _repro_out(out: dict, run_id: str, item_id: str, result: dict, res: dict) ->
         return
     entry = {"run_id": run_id, "item": item_id}
     if result["outcome"] == "reproduced":
-        out["reproduced"].append(entry)
+        out.setdefault("reproduced", []).append(entry)
     elif res.get("status") == "declined":
-        out["auto_declined"].append(entry)
+        out.setdefault("auto_declined", []).append(entry)
     else:
-        out["repro_open"].append({**entry, **{k: result[k] for k in ("outcome", "code", "needs") if result.get(k)}})
+        out.setdefault("repro_open", []).append(
+            {**entry, **{k: result[k] for k in ("outcome", "code", "needs") if result.get(k)}}
+        )
 
 
 def _repro_reason(result: dict) -> str:
@@ -5716,7 +6792,7 @@ def _settle_repro(sr: Path, store: RunStore, items: _Items, out: dict, pending: 
             continue
         row = mine.get(used[-1]) or {"run_id": used[-1], "status": "ready"}
         src_ap = _ap(_sa(row))
-        if src_ap.get("repro_option_a_pending") or src_ap.get("repro_option_a_settled") in ("hitl", "replan"):
+        if src_ap.get("repro_option_a_pending") or src_ap.get("repro_option_a_settled") in ("hitl", "replan", "suppressed"):
             continue
         result = src_ap.get("repro_outcome") or _repro_outcome(
             row, row["status"], None)
@@ -5751,33 +6827,53 @@ def _raise_denials(row: dict, sa: dict, items: _Items, out: dict) -> list[str]:
     return [items.gate(row, raised)["id"]] if raised else []
 
 
-def _is_real_self_apply_for_tick(self_apply: Callable[..., dict | None] | None) -> bool:
-    return (
-        self_apply is not None
-        and getattr(self_apply, "__module__", "") == "self_apply"
-        and getattr(self_apply, "__name__", "") == "for_tick"
-    )
-
-
-def _self_apply(self_apply: Callable[..., dict | None] | None, repo: str, branch: str,
-                *, repo_name: str | None = None) -> dict | None:
+def _self_apply(
+    self_apply: Callable[..., dict | None] | None,
+    repo: str,
+    branch: str,
+    *,
+    name: str | None = None,
+    repo_name: str | None = None,
+) -> dict | None:
     """The self-apply hook's result for a ready branch (None: not loome's repository, the owner accepts)."""
     if self_apply is None:
         return None
+    resolved_name = name if name is not None else repo_name
     try:
         if _is_real_self_apply_for_tick(self_apply):
-            return self_apply(repo, branch, name=repo_name)
+            return self_apply(repo, branch, name=resolved_name)
         return self_apply(repo, branch)
     except Exception as exc:  # noqa: BLE001 - a failed apply falls back to the acceptance item
         return {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
 
 
-def _accept(accept: Callable[[str, str, str, str], dict | None] | None, row: dict, entry: dict) -> dict | None:
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    """True when `fn` accepts `kwarg` as a keyword argument (explicitly or via `**kwargs`)."""
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _accept(accept: Callable[..., dict | None] | None, row: dict, entry: dict) -> dict | None:
     """The acceptance hook's result for a ready branch (None: a person accepts it)."""
     if accept is None:
         return None
     try:
-        return accept(_ap(_sa(row))["item"]["id"], entry["repo"], entry["branch"], entry["base"])
+        item_id = _ap(_sa(row))["item"]["id"]
+        name = entry.get("name")
+        if name and _accepts_kwarg(accept, "name"):
+            return accept(item_id, entry["repo"], entry["branch"], entry["base"], name=name)
+        return accept(item_id, entry["repo"], entry["branch"], entry["base"])
     except Exception as exc:  # noqa: BLE001 - a failed acceptance falls back to the person
         return {"ok": False, "code": "accept_error", "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -5930,63 +7026,63 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
                          gate_raised: bool = False,
                          max_attempts_override: int | None = None,
                          attempt_count: int | None = None,
+                         attempt_override: int | None = None,
                          track_attempts: bool = True,
+                         prompt_override: str | None = None,
                          allow_restart: bool = False,
+                         resume_reason: str = "auto_continue",
                          review_path: str | None = None,
-                         ap_updates: dict | None = None) -> str:
+                         ap_updates: dict | None = None,
+                         skip_reason_out: list[str] | None = None) -> str:
     """Re-queue a `ready` item run to keep working when `left` is non-empty or check/review failed.
 
     Returns `"continued"` when the run was re-queued (caller must skip `_remove_clone` and H4),
     `"transition_failed"` when `store.transition` lost a custody race (caller must `continue`
     without touching the clone or opening H4), or `"not_continued"` so the caller falls back to
     the normal H4/H6 path. Never bypasses hard gates, `asks`, `nothing_to_do`, `applied.sha`,
-    max_attempts or loop detection."""
-    enabled, default_max = _auto_continue_settings(cfg)
-    max_attempts = max_attempts_override if max_attempts_override is not None else default_max
+    `auto_continue.enabled: false`, `max_attempts`, or loop detection."""
+    def _skip(why: str) -> str:
+        ap["auto_continue_blocked_reason"] = why
+        if skip_reason_out is not None:
+            skip_reason_out.append(why)
+        return "not_continued"
+
+    enabled, cfg_max_attempts = _auto_continue_settings(cfg)
+    max_attempts = max_attempts_override if max_attempts_override is not None else cfg_max_attempts
     if not enabled:
-        ap["auto_continue_blocked_reason"] = "auto_continue_disabled"
-        return "not_continued"
+        return _skip("auto_continue_disabled")
     if max_attempts <= 0:
-        ap["auto_continue_blocked_reason"] = "max_retries_exhausted"
-        return "not_continued"
+        return _skip("max_retries_exhausted")
     outcome = ap.get("outcome") or {}
     if gate_raised:
-        ap["auto_continue_blocked_reason"] = "gate_raised"
-        return "not_continued"
+        return _skip("gate_raised")
     asks = run_outcome.asks(outcome)
     if asks:
-        ap["auto_continue_blocked_reason"] = f"outcome_asks:{asks}"
-        return "not_continued"
+        return _skip(f"outcome_asks:{asks}")
     if outcome.get("outcome") == "nothing_to_do":
-        ap["auto_continue_blocked_reason"] = "nothing_to_do"
-        return "not_continued"
+        return _skip("nothing_to_do")
     custody = ap.get("custody")
     if custody in ("abandoned", "releasing", "released", "stopped"):
-        ap["auto_continue_blocked_reason"] = f"custody:{custody}"
-        return "not_continued"
-    head_code = _head_code(row)
-    if head_code is not None:
-        ap["auto_continue_blocked_reason"] = f"head_code:{head_code}"
-        return "not_continued"
-    if _effective_liveness(row) != "exited":
-        ap["auto_continue_blocked_reason"] = "process_not_exited"
-        return "not_continued"
+        return _skip(f"custody:{custody}")
+    hcode = _head_code(row)
+    if hcode is not None:
+        return _skip(f"head_code:{hcode}")
+    live_state = _effective_liveness(row)
+    if live_state != "exited":
+        return _skip("process_not_exited")
     use_resume = bool(_session(row))
     orig_task = ""
     orig_prompt_path = ap.get("orig_prompt_file") or sa.get("prompt_file")
     if not use_resume:
         if not allow_restart:
-            ap["auto_continue_blocked_reason"] = "missing_session"
-            return "not_continued"
+            return _skip("missing_session")
         try:
             cwd_val = sa.get("cwd")
             wt_val = row.get("worktree")
             if not cwd_val or not wt_val or not Path(cwd_val).samefile(wt_val):
-                ap["auto_continue_blocked_reason"] = "cwd_mismatch"
-                return "not_continued"
+                return _skip("cwd_mismatch")
         except (TypeError, OSError, ValueError):
-            ap["auto_continue_blocked_reason"] = "cwd_unreadable"
-            return "not_continued"
+            return _skip("cwd_unreadable")
         try:
             pfile = Path(orig_prompt_path)
             orig_task = (pfile.read_text(encoding="utf-8")
@@ -5994,15 +7090,13 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
         except (KeyError, TypeError, OSError, ValueError):
             orig_task = ""
         if not orig_task.strip():
-            ap["auto_continue_blocked_reason"] = "missing_prompt_file"
-            return "not_continued"
+            return _skip("missing_prompt_file")
     n = int(attempt_count if attempt_count is not None else (ap.get("auto_continue_attempts") or 0))
     if n >= max_attempts:
         if track_attempts:
             ap["auto_continue_stopped"] = "max_attempts"
-        ap["auto_continue_blocked_reason"] = "max_retries_exhausted"
         _log(sr, "auto_continue_exhausted", run_id=row["run_id"], reason=reason, attempts=n, max_attempts=max_attempts)
-        return "not_continued"
+        return _skip("max_retries_exhausted")
     entries = brought_entries if brought_entries is not None else _repo_entries(row, ap)
     head_sha = _auto_continue_head_sha(row, ap, entries)
     payload_obj = outcome.get("left") if reason == "left" else (findings or detail)
@@ -6010,27 +7104,35 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     fp = hashlib.sha256(f"{reason}|{head_sha}|{payload_text}".encode("utf-8")).hexdigest()[:16]
     history = list(ap.get("auto_continue_history") or [])
     if history and isinstance(history[-1], dict) and history[-1].get("fingerprint") == fp:
-        if track_attempts:
-            ap["auto_continue_stopped"] = "loop_detected"
-        ap["auto_continue_blocked_reason"] = "loop_detected"
+        ap["auto_continue_stopped"] = "loop_detected"
         _log(sr, "auto_continue_loop_detected", run_id=row["run_id"], reason=reason, head=head_sha, fingerprint=fp)
-        return "not_continued"
-    next_attempt = n + 1
+        return _skip("loop_detected")
+    next_attempt = attempt_override if attempt_override is not None else (n + 1)
     next_sa = copy.deepcopy(sa)
     next_ap = _ap(next_sa)
     if ap_updates:
         next_ap.update(ap_updates)
-    prompt_body = _auto_continue_prompt(
-        reason, next_attempt, max_attempts, outcome, detail, findings, review_path=review_path,
+    prompt_body = (
+        prompt_override
+        if prompt_override is not None
+        else _auto_continue_prompt(
+            reason, next_attempt, max_attempts, outcome, detail, findings, review_path=review_path,
+        )
     )
-    full_prompt = (
-        _resume_text(next_ap, prompt_body)
-        if use_resume
-        else _resume_text(next_ap, RESUME_PREAMBLE, orig_task, prompt_body)
+    if use_resume:
+        full_prompt = _resume_text(next_ap, prompt_body)
+        eff_resume_reason = resume_reason
+    else:
+        full_prompt = _resume_text(next_ap, RESUME_PREAMBLE, orig_task, prompt_body)
+        eff_resume_reason = "restart"
+    prompt_tag = (
+        f"{row['run_id']}-aa{next_attempt}"
+        if resume_reason == "auto_accept_continue"
+        else f"{row['run_id']}-autocont{next_attempt}"
     )
-    prompt_path = _prompt_file(sr, f"{row['run_id']}-autocont{next_attempt}", full_prompt)
+    prompt_path = _prompt_file(sr, prompt_tag, full_prompt)
     if track_attempts:
-        next_ap["auto_continue_attempts"] = next_attempt
+        next_ap["auto_continue_attempts"] = n + 1
     if not use_resume and orig_prompt_path:
         next_ap["orig_prompt_file"] = str(orig_prompt_path)
     next_ap["auto_continue_history"] = [
@@ -6040,7 +7142,7 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     ]
     next_ap["resume"] = {
         "prompt_file": prompt_path,
-        "reason": "auto_continue" if use_resume else "restart",
+        "reason": eff_resume_reason,
         **({"auto_continue": True} if not use_resume else {}),
     }
     next_ap.pop("processed", None)
@@ -6050,6 +7152,7 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     next_ap.pop("hold_messages", None)
     next_ap.pop("auto_continue_stopped", None)
     next_ap.pop("auto_continue_blocked_reason", None)
+    next_ap.pop("auto_continue_not_resumable", None)
     if not store.transition(row["run_id"], ["ready"], "queued", error_code=None, error_detail=None,
                             wait_reason=None, resume_after=None, start_args=next_sa,
                             exclude_custody=("abandoned", "releasing", "released", "stopped")):
@@ -6058,10 +7161,7 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     _log(sr, "auto_continue", run_id=row["run_id"], reason=reason, attempt=next_attempt,
          max_attempts=max_attempts, head=head_sha)
     out.setdefault("auto_continued", []).append({
-        "run_id": row["run_id"],
-        "reason": reason,
-        "attempt": next_attempt,
-        "max_attempts": max_attempts,
+        "run_id": row["run_id"], "reason": reason, "attempt": next_attempt, "max_attempts": max_attempts,
     })
     return "continued"
 
@@ -6071,16 +7171,72 @@ def _auto_accept_policy(target: dict) -> dict:
     import config as delivery_config
     try:
         return delivery_config.resolve_repo_auto_accept(target["repo"], name=target.get("name"))
-    except (delivery_config.ConfigError, OSError):  # malformed config falls back to disabled (human H4)
+    except Exception:  # noqa: BLE001 - malformed config falls back to disabled (human H4)
         return copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
 
 
+def _auto_accept_policy_many(changed: list[dict]) -> dict:
+    """Resolve `auto_accept` across one or more changed repos.
+
+    When multiple repos changed, auto-accept is enabled only if every repo enables it,
+    using the most conservative retry budgets."""
+    import config as delivery_config
+    if not changed:
+        return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
+    policies = [_auto_accept_policy(t) for t in changed]
+    if len(policies) == 1:
+        return policies[0]
+    if not all(p.get("enabled") for p in policies):
+        return dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
+    return {
+        "enabled": True,
+        "max_retries": min(int(p.get("max_retries") or 0) for p in policies),
+        "rebase_retries": min(int(p.get("rebase_retries") or 0) for p in policies),
+        "fetch_retries": min(int(p.get("fetch_retries") or 0) for p in policies),
+        "retry_backoff_seconds": max(int(p.get("retry_backoff_seconds") or 0) for p in policies),
+        "max_backoff_seconds": max(int(p.get("max_backoff_seconds") or 0) for p in policies),
+        "continue_on": sorted(set.intersection(*(set(p.get("continue_on") or ()) for p in policies))),
+        "rebase_on": sorted(set.intersection(*(set(p.get("rebase_on") or ()) for p in policies))),
+        "backoff_on": sorted(set.intersection(*(set(p.get("backoff_on") or ()) for p in policies))),
+    }
+
+
+_H4_BACKOFF_RETRY_CODES = frozenset({
+    "fetch_failed",
+    "review_quota",
+    "review_malformed",
+    "review_unavailable",
+    "review_timeout",
+    "review_failed",
+})
+_H4_SYNC_REBASE_CODES = frozenset({
+    "main_moved",
+})
+_H4_CONTINUE_CODES = frozenset({
+    "check_failed",
+    "review_must_fix",
+})
+_H4_RECOVERABLE_CODES = _H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES | _H4_CONTINUE_CODES
+
 _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
-    "rebase_conflict",
     "main_not_checked_out",
     "main_dirty",
     "main_not_synced",
+    "rebase_conflict",
 })
+
+
+def _recoverable_h4_policy(code: str) -> dict:
+    """Fallback retry policy for internal recoverable H4 errors even without explicit auto_accept."""
+    import config as delivery_config
+    base = copy.deepcopy(delivery_config.AUTO_ACCEPT_DEFAULTS)
+    base["enabled"] = True
+    base["continue_on"] = sorted(_H4_CONTINUE_CODES)
+    base["rebase_on"] = sorted(_H4_SYNC_REBASE_CODES)
+    base["backoff_on"] = sorted(_H4_BACKOFF_RETRY_CODES)
+    if code in _H4_BACKOFF_RETRY_CODES:
+        base["fetch_retries"] = max(int(base.get("fetch_retries") or 0), 3)
+    return base
 
 
 def _auto_accept_recovery(
@@ -6151,6 +7307,35 @@ def _auto_accept_recovery(
     return "hitl", {"reason": f"non_recoverable:{code}"}
 
 
+def _auto_accept_continue_prompt(failure: dict, attempt: int, limit: int, *, findings: str = "") -> str:
+    """Build the continuation prompt injected when auto-accept resumes a run after check/review failure."""
+    code = str(failure.get("code") or "failed")
+    detail = hitl.redact(str(failure.get("detail") or "").strip(), AUTO_CONTINUE_MAX_DETAIL)
+    if code == "check_failed" and "TimeoutExpired" in detail:
+        lines = [
+            f"Auto-accept verification stopped with `check_failed` timeout (attempt {attempt}/{limit}).",
+            "Investigate why the check timed out, reduce unnecessary work or fix the hang, "
+            "re-run the relevant tests, commit locally (do NOT amend or rebase earlier commits), and finish cleanly.",
+        ]
+    else:
+        lines = [
+            f"Auto-accept verification stopped with `{code}` (attempt {attempt}/{limit}).",
+            "Fix every reported issue on this branch, re-run the relevant tests, commit locally "
+            "(do NOT amend or rebase earlier commits), and finish cleanly.",
+        ]
+    lines.append(
+        "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree."
+    )
+    if findings:
+        lines.extend(["", "Review findings:", findings])
+    elif detail:
+        lines.extend(["", "Failure detail:", detail])
+    review_path = failure.get("review")
+    if review_path:
+        lines.extend(["", f"Review record: {review_path}"])
+    return "\n".join(lines)
+
+
 def _settle_self_apply_result(
     sr: Path,
     store: RunStore,
@@ -6180,22 +7365,57 @@ def _settle_self_apply_result(
             ap["review"] = res["review"]
         if res and res.get("reviews"):
             ap["reviews"] = res["reviews"]
+    if changed:
+        ap["brought_back_entries"] = [
+            {
+                "name": e.get("name"),
+                "repo": str(e["repo"]),
+                "branch": e.get("branch") or row.get("branch"),
+                "base": e.get("base") or ap.get("base"),
+                "base_branch": e.get("base_branch") or ap.get("base_branch"),
+            }
+            for e in changed
+            if isinstance(e, dict) and e.get("repo")
+        ]
     ap.pop("safety_paths", None)
     if applied and applied.get("sha") and applied.get("safety_paths"):  # merged; `status` shows them
         ap["safety_paths"] = applied["safety_paths"]
     cur_now = now or _utcnow()
-    aa_policy = _auto_accept_policy(changed[0]) if len(changed) == 1 else {"enabled": False}
+    is_applied_failure = applied is not None and not applied.get("ok")
+    is_accepted_infra_failure = (
+        accepted is not None
+        and not accepted.get("ok")
+        and str(accepted.get("code") or "") in (_H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES)
+    )
+    failure_res = (
+        applied if is_applied_failure
+        else (accepted if is_accepted_infra_failure else None)
+    )
+    raw_failure_res = (
+        applied if is_applied_failure
+        else (accepted if (accepted is not None and not accepted.get("ok")) else None)
+    )
+    failure_code = str(raw_failure_res.get("code") or "") if raw_failure_res else ""
+    aa_policy = _auto_accept_policy_many(changed)
+    if (not aa_policy.get("enabled")
+            and failure_res is not None
+            and failure_code in _H4_RECOVERABLE_CODES
+            and failure_code not in (AUTO_CONTINUE_SELF_APPLY_CODES | AUTO_CONTINUE_ACCEPT_CODES)
+            and not failure_res.get("sha")):
+        # Internal review/sync/conflict errors never land on human H4 before automatic retries are exhausted.
+        # (`check_failed`/`review_must_fix` fall through to `_maybe_auto_continue` when `auto_accept` is off.)
+        aa_policy = _recoverable_h4_policy(failure_code)
     aa_enabled = bool(aa_policy.get("enabled"))
     aa_state = dict(ap.get("auto_accept") or {}) if aa_enabled else {}
     if aa_enabled:
         aa_state.pop("next_retry_at", None)
         aa_state.pop("escalated_reason", None)
         if isinstance(ap.get("auto_accept"), dict):
+            ap["auto_accept"].pop("next_retry_at", None)
             ap["auto_accept"].pop("escalated_reason", None)
     else:
         ap.pop("auto_accept", None)
-    if not ac_stopped_now and aa_enabled and applied is not None and not applied.get("ok"):
-        failure_res = applied
+    if not ac_stopped_now and aa_enabled and failure_res is not None:
         aa_candidate = dict(aa_state)
         prior_continue_attempts = int(aa_state.get("continue_attempts") or 0)
         action, aa_info = _auto_accept_recovery(
@@ -6213,7 +7433,7 @@ def _settle_self_apply_result(
                 **aa_info,
             })
             store.set_fields_if_custody_not(
-                row["run_id"], "ready", ("releasing", "released"), start_args=sa,
+                row["run_id"], "ready", ("abandoned", "releasing", "released", "stopped"), start_args=sa,
             )
             return True
         if action == "continue_run":
@@ -6222,21 +7442,30 @@ def _settle_self_apply_result(
                 _read_review_must_fix(sr, failure_res.get("review"))
                 if aa_code == "review_must_fix" else ""
             )
-            cont_res = _maybe_auto_continue(
-                sr, store, row, sa, ap, cfg, out, now,
+            guidance = _auto_accept_continue_prompt(
+                failure_res, aa_info["attempt"], aa_info["limit"],
+                findings=aa_findings,
+            )
+            skip_reasons: list[str] = []
+            ac_res = _maybe_auto_continue(
+                sr, store, row, sa, ap, cfg, out, cur_now,
                 reason=aa_code,
-                detail=failure_res.get("detail") or "",
+                detail=str(failure_res.get("detail") or ""),
                 findings=aa_findings,
                 brought_entries=changed,
                 gate_raised=gate_raised,
                 max_attempts_override=int(aa_policy.get("max_retries") or 0),
                 attempt_count=prior_continue_attempts,
+                attempt_override=aa_info["attempt"],
                 track_attempts=False,
+                prompt_override=guidance,
                 allow_restart=True,
+                resume_reason="auto_accept_continue",
                 review_path=failure_res.get("review"),
                 ap_updates={"auto_accept": aa_candidate},
+                skip_reason_out=skip_reasons,
             )
-            if cont_res == "continued":
+            if ac_res == "continued":
                 out.setdefault("auto_accept_retries", []).append({
                     "run_id": row["run_id"],
                     "action": action,
@@ -6244,9 +7473,12 @@ def _settle_self_apply_result(
                     **aa_info,
                 })
                 return True
-            if cont_res == "transition_failed":
+            if ac_res == "transition_failed":
                 return True
-            blocked_reason = ap.pop("auto_continue_blocked_reason", None) or "auto_continue_blocked"
+            blocked_reason = (
+                ap.pop("auto_continue_blocked_reason", None)
+                or (skip_reasons[0] if skip_reasons else "auto_continue_blocked")
+            )
             aa_state["last_code"] = aa_code
             aa_state["escalated_reason"] = blocked_reason
             ap["auto_accept"] = aa_state
@@ -6259,21 +7491,27 @@ def _settle_self_apply_result(
         ac_reason = applied["code"]
         ac_findings = (_read_review_must_fix(sr, applied.get("review"))
                        if ac_reason == "review_must_fix" else "")
-        if _maybe_auto_continue(
+        ac_res = _maybe_auto_continue(
             sr, store, row, sa, ap, cfg, out, now,
             reason=ac_reason, detail=applied.get("detail") or "",
             findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-        ) in ("continued", "transition_failed"):
+        )
+        if ac_res in ("continued", "transition_failed"):
             return True
+        if not ap.get("auto_continue_stopped"):
+            ap["auto_continue_not_resumable"] = True
     elif (not ac_stopped_now and accepted is not None and not accepted.get("ok")
           and accepted.get("code") in AUTO_CONTINUE_ACCEPT_CODES):
         ac_findings = _read_review_must_fix(sr, accepted.get("review"))
-        if _maybe_auto_continue(
+        ac_res = _maybe_auto_continue(
             sr, store, row, sa, ap, cfg, out, now,
             reason="accept_review_must_fix", detail=accepted.get("detail") or "",
             findings=ac_findings, brought_entries=changed, gate_raised=gate_raised,
-        ) in ("continued", "transition_failed"):
+        )
+        if ac_res in ("continued", "transition_failed"):
             return True
+        if not ap.get("auto_continue_stopped"):
+            ap["auto_continue_not_resumable"] = True
     folder = None
     if _inside(sr, row.get("worktree")):  # uncommitted leftovers are saved first (D-0795a2fe)
         brought = {e["clone"] for e in changed if e.get("clone")}
@@ -6299,6 +7537,9 @@ def _settle_self_apply_result(
         if applied.get("safety_paths"):
             notes = {**notes, "safety_paths": applied["safety_paths"]}
         out["applied"].append({"run_id": row["run_id"], "sha": applied["sha"], **notes})
+        _resolve_ops_recovery_for_run(
+            sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"), reason="applied", now=cur_now,
+        )
         if on_completed is not None:
             try:
                 on_completed(ap["item"]["id"], "work_item.merged", {
@@ -6322,6 +7563,9 @@ def _settle_self_apply_result(
             "review": accepted.get("review"),
             **({"reviews": accepted["reviews"]} if accepted.get("reviews") else {}),
         })
+        _resolve_ops_recovery_for_run(
+            sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"), reason="accepted", now=cur_now,
+        )
         if on_completed is not None:
             try:
                 cb_repo = (target["repo"] if len(changed) == 1
@@ -6344,12 +7588,30 @@ def _settle_self_apply_result(
                 _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
                      callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
     else:
+        is_hard_gate = bool(
+            (applied is not None and (applied.get("sha") or applied.get("code") in failure_triage.HARD_GATE_ERROR_CODES))
+            or (accepted is not None and accepted.get("code") in failure_triage.HARD_GATE_ERROR_CODES)
+        )
+        allow, block_reason = pre_hitl_guard(
+            sr, store, row=row, work_item_id=row.get("work_item_ref"),
+            repo=target.get("repo"), branch=target.get("branch"), base=target.get("base"),
+            base_branch=target.get("base_branch") or ap.get("base_branch"),
+            repos=changed,
+            outcome=ap.get("outcome"), hard_gate=is_hard_gate,
+        )
+        if not allow:
+            _record_pre_hitl_guard_block(
+                sr, gate="H4", row=row, code=failure_code or None, reason=block_reason or "blocked", now=cur_now,
+            )
+            return False
+        human_review_required = not is_hard_gate
         h4_item = items.h4(
             row, target["repo"], target["base"], applied, folder, accepted,
             ap["outcome"], changed=changed if len(changed) > 1 else None,
             auto_continue_stopped=ap.get("auto_continue_stopped"),
             auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
             auto_accept=ap.get("auto_accept"),
+            human_review_required=human_review_required,
         )
         opened.append(h4_item["id"])
         if applied is not None and applied.get("sha"):
@@ -6386,11 +7648,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               reader: Any = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
-    committed. A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept`
-    enabled is applied by `self_apply` instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check,
-    review or a later step stops it. Another repository's branch goes to `accept`; H4 opens when a
-    person accepts it or the verdict is not clean. Quota-waiting rows are `quota_runs`' and never
-    touched here."""
+    committed. A ready branch of loome's own repository is applied by `self_apply`
+    instead (D-4ba728c7, D-2d0de44c); H4 opens only when its check, review or a later step
+    stops it. Another repository's branch goes to `accept`; H4 opens when a person accepts it or the
+    verdict is not clean. Quota-waiting
+    rows are `quota_runs`' and never touched here."""
     active_maint, reaped = _poll_self_apply(sr, now=now, reader=reader)
     if active_maint is not None:
         out["active_maintenance"] = active_maint
@@ -6425,6 +7687,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                items=items, intake_auto_dedup=intake_auto_dedup)
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
+                if status == "ready" and not row.get("error_code"):
+                    _resolve_ops_recovery_for_run(
+                        sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
+                        source="prep_failed", reason="prep_succeeded", now=now,
+                    )
                 if not store.transition(row["run_id"], [status], "done", start_args=sa,
                                         exclude_custody=("releasing", "released")):
                     store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
@@ -6462,7 +7729,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
             gate_raised = bool(opened or ap.get("denials_gate_raised"))
             final = status
             if status != "waiting":
-                ap["outcome"] = _outcome(sr, row)
+                fresh_outcome = _outcome(sr, row)
+                if not ((ap.get("cleaned") or ap.get("h4_recovery_requeued"))
+                        and isinstance(ap.get("outcome"), dict)
+                        and ap["outcome"].get("structured")
+                        and not fresh_outcome.get("structured")):
+                    ap["outcome"] = fresh_outcome
             if status == "ready" and ap.get("item"):
                 ap.pop("auto_continue_stopped", None)
                 ap["phase"] = "verify"
@@ -6487,52 +7759,91 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             continue
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
-                        opened.append(items.h6(row, code)["id"])
+                        guard_row = store.get_run(row["run_id"]) or row
+                        allow, block_reason = pre_hitl_guard(
+                            sr, store, row=guard_row,
+                            work_item_id=row.get("work_item_ref"), code=code,
+                            outcome=ap.get("outcome"),
+                            hard_gate=code in failure_triage.HARD_GATE_ERROR_CODES,
+                        )
+                        if allow:
+                            h6_item = _open_h6_safe(
+                                sr, store, items, guard_row, sa, ap, code, out, now, persist=False,
+                            )
+                            if h6_item is not None:
+                                opened.append(h6_item["id"])
+                        else:
+                            final = _apply_h6_guard_suppression(
+                                sr, store, guard_row, sa, ap, code, block_reason or "blocked",
+                                out, now, persist=False,
+                            )
                     else:
                         ap["phase"] = "review"
                         ap.pop("accepted", None)
                         ap.pop("safety_paths", None)
                         folder = f"no git repository; the run directory stays at {row.get('worktree')}."
-                        opened.append(items.h4(row, None, None, None, folder, None, ap["outcome"],
-                                               plain_workspace=True,
-                                               auto_continue_stopped=ap.get("auto_continue_stopped"),
-                                               auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0))["id"])
-                else:
-                    entries = _repo_entries(row, ap)
-                    if entries:
-                        observed_list = [
-                            run_outcome.verify_observed_handoff(e.get("clone"), e.get("base"))
-                            for e in entries
-                        ]
-                        primary_obs = observed_list[0]
-                        if len(observed_list) > 1:
-                            ap["observed_git"] = {
-                                "commits_ahead": sum(o["commits_ahead"] for o in observed_list),
-                                "dirty_files": [f for o in observed_list for f in o["dirty_files"]],
-                                "verified": (
-                                    any(o["verified"] for o in observed_list)
-                                    and not any(o["dirty_files"] for o in observed_list)
-                                    and all(o.get("error") is None for o in observed_list)
-                                ),
-                                "repos": observed_list,
-                            }
+                        allow, block_reason = pre_hitl_guard(
+                            sr, store, row=row, work_item_id=row.get("work_item_ref"),
+                            outcome=ap.get("outcome"), hard_gate=False,
+                        )
+                        if allow:
+                            opened.append(items.h4(row, None, None, None, folder, None, ap["outcome"],
+                                                   plain_workspace=True,
+                                                   auto_continue_stopped=ap.get("auto_continue_stopped"),
+                                                   auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
+                                                   human_review_required=True)["id"])
                         else:
-                            ap["observed_git"] = primary_obs
-                    code = _branch_ready(row, ap)
-                    if code in (None, "no_commits") and asks:
-                        code = asks
-                    elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
-                        code = "nothing_to_do"
-                    if code in (None, "no_commits") and ap["outcome"].get("left"):
-                        if _maybe_auto_continue(
-                            sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
-                        ) in ("continued", "transition_failed"):
-                            continue
-                        ac_stopped_now = bool(ap.get("auto_continue_stopped"))
-                    code = code or _bring_back(row, ap)
-                    changed = _changed_entries(row, ap) if not code else None
-                    if not code and not changed:
-                        code = "head_unreadable"
+                            _record_pre_hitl_guard_block(
+                                sr, gate="H4", row=row, code=None, reason=block_reason or "blocked", now=now,
+                            )
+                else:
+                    brought_retry_changed: list[dict] | None = None
+                    if ((ap.get("cleaned") or ap.get("h4_recovery_requeued"))
+                            and not asks
+                            and _head_code(row) == "head_unreadable"):
+                        cand_brought = _brought_back_changed_entries(row, ap)
+                        if cand_brought:
+                            brought_retry_changed = cand_brought
+                    if brought_retry_changed is not None:
+                        entries = brought_retry_changed
+                        code = None
+                        changed = brought_retry_changed
+                    else:
+                        entries = _repo_entries(row, ap)
+                        if entries:
+                            observed_list = [
+                                run_outcome.verify_observed_handoff(e.get("clone"), e.get("base"))
+                                for e in entries
+                            ]
+                            primary_obs = observed_list[0]
+                            if len(observed_list) > 1:
+                                ap["observed_git"] = {
+                                    "commits_ahead": sum(o["commits_ahead"] for o in observed_list),
+                                    "dirty_files": [f for o in observed_list for f in o["dirty_files"]],
+                                    "verified": (
+                                        any(o["verified"] for o in observed_list)
+                                        and not any(o["dirty_files"] for o in observed_list)
+                                        and all(o.get("error") is None for o in observed_list)
+                                    ),
+                                    "repos": observed_list,
+                                }
+                            else:
+                                ap["observed_git"] = primary_obs
+                        code = _branch_ready(row, ap)
+                        if code in (None, "no_commits") and asks:
+                            code = asks
+                        elif code == "no_commits" and ap["outcome"]["outcome"] == "nothing_to_do":
+                            code = "nothing_to_do"
+                        if code in (None, "no_commits") and ap["outcome"].get("left"):
+                            if _maybe_auto_continue(
+                                sr, store, row, sa, ap, cfg, out, now, reason="left", gate_raised=gate_raised,
+                            ) in ("continued", "transition_failed"):
+                                continue
+                            ac_stopped_now = bool(ap.get("auto_continue_stopped"))
+                        code = code or _bring_back(row, ap)
+                        changed = _changed_entries(row, ap) if not code else None
+                        if not code and not changed:
+                            code = "head_unreadable"
                     if code == "nothing_to_do" and ap.get("custody") not in ("releasing", "released"):
                         evidence = str((ap.get("outcome") or {}).get("evidence") or "").strip()
                         report = _work_report(row, ap) if evidence else None
@@ -6546,6 +7857,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     ap["cleaned"] = True
                                     out["cleaned"].append(row["run_id"])
                                     final = "done"
+                                    _resolve_ops_recovery_for_run(
+                                        sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
+                                        reason="done", now=now,
+                                    )
                                     opened.append(_nothing_to_do_notice(
                                         items, row, ap["outcome"], removed_worktree=had_dir,
                                     )["id"])
@@ -6578,14 +7893,32 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             continue
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
-                        opened.append(items.h6(row, code)["id"])
+                        guard_row = store.get_run(row["run_id"]) or row
+                        allow, block_reason = pre_hitl_guard(
+                            sr, store, row=guard_row,
+                            work_item_id=row.get("work_item_ref"), code=code,
+                            outcome=ap.get("outcome"),
+                            hard_gate=code in failure_triage.HARD_GATE_ERROR_CODES,
+                        )
+                        if allow:
+                            h6_item = _open_h6_safe(
+                                sr, store, items, guard_row, sa, ap, code, out, now, persist=False,
+                            )
+                            if h6_item is not None:
+                                opened.append(h6_item["id"])
+                        else:
+                            final = _apply_h6_guard_suppression(
+                                sr, store, guard_row, sa, ap, code, block_reason or "blocked",
+                                out, now, persist=False,
+                            )
                     elif final != "done":  # the branch(es) are local refs in the real repo(s) now; the clone(s) are not needed
                         ap["phase"] = "review"
                         cur_now = now or _utcnow()
-                        aa_policy = _auto_accept_policy(changed[0]) if len(changed) == 1 else {"enabled": False}
-                        aa_enabled = bool(aa_policy.get("enabled"))
-                        aa_state = dict(ap.get("auto_accept") or {}) if aa_enabled else {}
-                        if not ac_stopped_now and aa_enabled and aa_state.get("next_retry_at"):
+                        aa_policy = _auto_accept_policy_many(changed)
+                        repo_aa_enabled = bool(aa_policy.get("enabled"))
+                        aa_state = dict(ap.get("auto_accept") or {})
+                        aa_waiting_enabled = repo_aa_enabled or bool(aa_state.get("next_retry_at"))
+                        if not ac_stopped_now and aa_waiting_enabled and aa_state.get("next_retry_at"):
                             age = _age_s(aa_state["next_retry_at"], cur_now)
                             if age is not None and age < 0:
                                 out.setdefault("auto_accept_waiting", []).append({
@@ -6596,7 +7929,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 ap["auto_accept"] = aa_state
                                 ap["items"] = [*ap.get("items", []), *opened]
                                 ap["denials_gate_raised"] = gate_raised
-                                store.set_fields_if_custody_not(row["run_id"], final, ("releasing", "released"), start_args=sa)
+                                store.set_fields_if_custody_not(
+                                    row["run_id"], final, ("abandoned", "releasing", "released", "stopped"), start_args=sa,
+                                )
                                 continue
                             aa_state.pop("next_retry_at", None)
                             ap["auto_accept"] = aa_state
@@ -6607,7 +7942,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             accepted = None
                         elif len(changed) == 1:
                             target = changed[0]
-                            if aa_enabled and _should_run_self_apply_async(self_apply, target["repo"]):
+                            if repo_aa_enabled and _should_run_self_apply_async(
+                                self_apply, target["repo"], name=target.get("name"),
+                            ):
                                 if active_maint is not None:
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_gate_raised"] = gate_raised
@@ -6636,7 +7973,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                             else:
-                                if not aa_enabled and _is_real_self_apply_for_tick(self_apply):
+                                if not repo_aa_enabled and _is_real_self_apply_for_tick(self_apply):
                                     applied = None
                                 else:
                                     applied = _self_apply(
@@ -6665,8 +8002,25 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     if not existing or existing.get("cause") != code or existing.get("kind") != "config":
                         model = None if code in run_outcome.POOL_WIDE_ERRORS else (row.get("model") or None)
                         env_health.report(sr, scope, "config", code, "run", now or _utcnow(), sched_cfg, model=model)
+                elif _handle_manual_timeout_or_runner(sr, store, row, sa, ap, code, out, now):
+                    continue
                 else:
-                    opened.append(items.h6(row, code)["id"])
+                    allow, block_reason = pre_hitl_guard(
+                        sr, store, row=row, work_item_id=row.get("work_item_ref"),
+                        code=code, outcome=ap.get("outcome"),
+                        hard_gate=code in failure_triage.HARD_GATE_ERROR_CODES,
+                    )
+                    if allow:
+                        h6_item = _open_h6_safe(
+                            sr, store, items, row, sa, ap, code, out, now, persist=False,
+                        )
+                        if h6_item is not None:
+                            opened.append(h6_item["id"])
+                    else:
+                        final = _apply_h6_guard_suppression(
+                            sr, store, row, sa, ap, code, block_reason or "blocked",
+                            out, now, persist=False,
+                        )
             ap.pop("denials_gate_raised", None)
             ap["processed"] = final
             if final in ("ready", "manual"):
@@ -7076,7 +8430,7 @@ def _sweep_unhandled_failures(
             if ap.get("repro") or ap.get("prep") or ap.get("repro_done") or ap.get("prep_done") or ap.get("repro_superseded") or ap.get("prep_superseded"):
                 continue
             save_reason = (ap.get("save") or {}).get("reason")
-            if ap.get("cleaned") or save_reason == "keep_chosen":
+            if ap.get("cleaned") or ap.get("hitl_suppressed") or save_reason == "keep_chosen":
                 continue
             if status == "manual" and save_reason != "save_failed" and row["run_id"] in closed_h6_runs:
                 continue
@@ -7221,6 +8575,171 @@ def _set_prep_settled(store: RunStore | None, rec: dict, verdict: str) -> None:
     store.set_fields(src_row["run_id"], start_args=s_sa)
 
 
+def _triage_suppress_reason(rec: dict) -> str | None:
+    """Return a suppression reason when a triage failure must never open a human escalation HITL card."""
+    source = str(rec.get("source") or "")
+    code = str(rec.get("error_code") or "")
+    if source == "repro_not_reproduced" or code == "not_reproduced":
+        return "not_reproduced_no_escalation"
+    if source == "prep_failed" and code in _PREP_TRANSIENT_INTERNAL_CODES:
+        return f"transient_internal:{code}"
+    return None
+
+
+def _open_or_suppress_escalation(
+    sr: Path,
+    rec: dict,
+    *,
+    reason: str,
+    out: dict,
+    now: dt.datetime,
+    store: RunStore | None = None,
+    notify_ctx: dict | None = None,
+    question: str | None = None,
+    options: list[str] | None = None,
+    recommended: str | None = None,
+    diagnosis: dict | None = None,
+    intake_repro: Callable[[str, dict], Any] | None = None,
+) -> dict | None:
+    """Open a failure escalation HITL card unless the failure is suppressed/auto-retried."""
+    has_diag_question = bool(isinstance(question, str) and question.strip())
+    explicit_diag_hitl = bool(
+        isinstance(diagnosis, dict)
+        and diagnosis.get("action") == "hitl"
+        and not diagnosis.get("rail_reason")
+    )
+    suppress = None if (has_diag_question or explicit_diag_hitl) else _triage_suppress_reason(rec)
+    src_row = store.get_run(rec["run_id"]) if (store is not None and rec.get("run_id")) else None
+    src_ap = _ap(_sa(src_row)) if src_row is not None else {}
+    if not suppress and not has_diag_question and not explicit_diag_hitl:
+        err_code = str(rec.get("error_code") or "")
+        is_hard = bool(
+            err_code in failure_triage.HARD_GATE_ERROR_CODES
+            or (rec.get("meta") or {}).get("post_merge_sha")
+        )
+        src_targets = _h4_target_entries(src_row, src_ap) if src_row is not None else None
+        allow, block_reason = pre_hitl_guard(
+            sr, store, row=src_row, work_item_id=rec.get("work_item"),
+            repo=src_ap.get("repo"),
+            branch=(src_row or {}).get("branch") or src_ap.get("branch"),
+            base=src_ap.get("base"),
+            base_branch=src_ap.get("base_branch"),
+            repos=src_targets or None,
+            code=err_code or None,
+            outcome=src_ap.get("outcome"),
+            hard_gate=is_hard,
+        )
+        if not allow:
+            suppress = f"pre_hitl_guard:{block_reason}"
+    if suppress:
+        is_repro_nr = (
+            rec.get("source") == "repro_not_reproduced"
+            or str(rec.get("error_code") or "") == "not_reproduced"
+        )
+        repro_settled_ok = not is_repro_nr
+        if is_repro_nr:
+            if intake_repro is not None and rec.get("work_item"):
+                repro_res = (
+                    (rec.get("meta") or {}).get("repro_result")
+                    or src_ap.get("repro_outcome")
+                    or {"outcome": "not_reproduced", "evidence": rec.get("error_detail") or ""}
+                )
+                if isinstance(repro_res, dict):
+                    try:
+                        res = intake_repro(rec["work_item"], repro_res) or {}
+                        _repro_out(out, rec.get("run_id") or "", rec["work_item"], repro_res, res)
+                        repro_settled_ok = True
+                    except Exception as exc:  # noqa: BLE001 - leave for _settle_repro retry on next tick
+                        out.setdefault("warnings", []).append(
+                            f"{rec.get('run_id') or rec.get('failure_key')}: recording suppressed repro result "
+                            f"for {rec['work_item']} failed: {type(exc).__name__}: {exc}"
+                        )
+            if not repro_settled_ok and store is not None and src_row is not None:
+                s_sa = _sa(src_row)
+                if _ap(s_sa).pop("repro_option_a_pending", None) is not None:
+                    store.set_fields(src_row["run_id"], start_args=s_sa)
+        if store is not None:
+            if repro_settled_ok:
+                _set_repro_option_a_settled(store, rec, "suppressed")
+            _set_prep_settled(store, rec, "suppressed")
+        if rec.get("source") == "prep_failed" and rec.get("work_item"):
+            attempts = _load_prep_attempts(sr)
+            if isinstance(attempts, dict) and rec["work_item"] in attempts:
+                attempts.pop(rec["work_item"], None)
+                _write_private(_prep_attempts_path(sr), json.dumps(attempts))
+        fkey = rec.get("failure_key")
+        if fkey and failure_triage.load_failure(sr, fkey, fail_open=True) is not None:
+            trace_note = f"suppressed HITL escalation ({suppress}): {reason}"
+            if is_repro_nr and not repro_settled_ok:
+                trace_note += " (repro settlement deferred to _settle_repro)"
+            failure_triage.update_failure(
+                sr, fkey, state="resolved",
+                append_trace=[trace_note],
+                now=now,
+            )
+        try:
+            hitl.record_ops_recovery(
+                sr,
+                code=str(rec.get("error_code") or suppress),
+                title=f"Ops recovery ({suppress}) for {rec.get('work_item') or rec.get('run_id') or fkey}",
+                detail=reason,
+                source=str(rec.get("source") or "failure_triage"),
+                action="auto_retry" if "transient" in suppress else "suppressed",
+                work_item_id=rec.get("work_item"),
+                run_id=rec.get("run_id"),
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        _log(sr, "failure_escalation_suppressed", failure_key=fkey, reason=suppress,
+             work_item=rec.get("work_item"), error_code=rec.get("error_code"))
+        return None
+    if store is not None:
+        _set_repro_option_a_settled(store, rec, "hitl")
+        _set_prep_settled(store, rec, "hitl")
+    try:
+        item = failure_triage.open_escalation_hitl(
+            sr, rec,
+            reason=reason,
+            question=question,
+            options=options,
+            recommended=recommended,
+            diagnosis=diagnosis,
+            notify_ctx=notify_ctx,
+            now=now,
+        )
+    except hitl.HitlError as exc:
+        if exc.code != "admission_denied":
+            raise
+        fkey = rec.get("failure_key")
+        if fkey and failure_triage.load_failure(sr, fkey, fail_open=True) is not None:
+            failure_triage.update_failure(
+                sr, fkey, state="resolved",
+                append_trace=[f"layer1 admission_denied ({rec.get('error_code')}): {reason}"],
+                now=now,
+            )
+        try:
+            hitl.record_ops_recovery(
+                sr,
+                code=str(rec.get("error_code") or "admission_denied"),
+                title=f"Ops recovery (admission_denied) for {rec.get('work_item') or rec.get('run_id') or fkey}",
+                detail=reason,
+                source=str(rec.get("source") or "failure_triage"),
+                action="suppressed",
+                work_item_id=rec.get("work_item"),
+                run_id=rec.get("run_id"),
+                now=now,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        _log(sr, "failure_escalation_suppressed", failure_key=fkey, reason="layer1:admission_denied",
+             work_item=rec.get("work_item"), error_code=rec.get("error_code"))
+        return None
+    if item["id"] not in out["failure_hitl_opened"]:
+        out["failure_hitl_opened"].append(item["id"])
+    return item
+
+
 def _advance_diagnose_wait_cap(
     sr: Path,
     cfg: dict,
@@ -7230,6 +8749,7 @@ def _advance_diagnose_wait_cap(
     notify_ctx: dict | None = None,
     *,
     reason_prefix: str = "admission_closed",
+    intake_repro: Callable[[str, dict], Any] | None = None,
 ) -> None:
     """Increment `wait_ticks` on pending triage records and escalate to HITL once wait cap is reached."""
     wait_cap = max(1, int(cfg.get("diagnose_wait_cap_ticks", 3)))
@@ -7237,43 +8757,26 @@ def _advance_diagnose_wait_cap(
         try:
             bypass = _failure_bypass_reason(sr, rec, cfg)
             if bypass:
-                if store is not None:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    _set_prep_settled(store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
-                    sr, rec, reason=f"Escalated directly ({bypass}): {rec.get('error_detail') or rec.get('error_code')}",
-                    notify_ctx=notify_ctx, now=now,
+                _open_or_suppress_escalation(
+                    sr, rec,
+                    reason=f"Escalated directly ({bypass}): {rec.get('error_detail') or rec.get('error_code')}",
+                    out=out, now=now, store=store, notify_ctx=notify_ctx, intake_repro=intake_repro,
                 )
-                if item["id"] not in out["failure_hitl_opened"]:
-                    out["failure_hitl_opened"].append(item["id"])
                 continue
             wt = int(rec.get("wait_ticks") or 0) + 1
             if wt >= wait_cap:
-                if store is not None:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    _set_prep_settled(store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     sr, rec,
                     reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {reason_prefix}) exceeded",
-                    notify_ctx=notify_ctx, now=now,
+                    out=out, now=now, store=store, notify_ctx=notify_ctx, intake_repro=intake_repro,
                 )
-                if item["id"] not in out["failure_hitl_opened"]:
-                    out["failure_hitl_opened"].append(item["id"])
             else:
                 failure_triage.update_failure(sr, rec["failure_key"], wait_ticks=wt, now=now)
         except Exception as exc:  # noqa: BLE001
-            if store is not None:
-                try:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    _set_prep_settled(store, rec, "hitl")
-                except Exception:  # noqa: BLE001
-                    pass
-            item = failure_triage.open_escalation_hitl(
+            _open_or_suppress_escalation(
                 sr, rec, reason=f"Wait-cap fallback error: {type(exc).__name__}: {exc}",
-                notify_ctx=notify_ctx, now=now,
+                out=out, now=now, store=store, notify_ctx=notify_ctx, intake_repro=intake_repro,
             )
-            if item["id"] not in out["failure_hitl_opened"]:
-                out["failure_hitl_opened"].append(item["id"])
 
 
 def _active_diagnose_count(store: RunStore) -> int:
@@ -7387,52 +8890,36 @@ def _new_diagnose(c: _Ctx) -> None:
         try:
             bypass = _failure_bypass_reason(c.sr, rec, c.cfg or {})
             if bypass:
-                _set_repro_option_a_settled(c.store, rec, "hitl")
-                _set_prep_settled(c.store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     c.sr, rec,
                     reason=f"Bypassed auto-replan ({bypass}): {rec.get('error_detail') or rec.get('error_code')}",
-                    notify_ctx=c.hitl_ctx, now=c.now,
+                    out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                 )
-                if item["id"] not in c.out["failure_hitl_opened"]:
-                    c.out["failure_hitl_opened"].append(item["id"])
                 continue
 
             if diag_cap <= 0:
-                _set_repro_option_a_settled(c.store, rec, "hitl")
-                _set_prep_settled(c.store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     c.sr, rec, reason="diagnose_max_concurrent=0; escalating directly to HITL.",
-                    notify_ctx=c.hitl_ctx, now=c.now,
+                    out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                 )
-                if item["id"] not in c.out["failure_hitl_opened"]:
-                    c.out["failure_hitl_opened"].append(item["id"])
                 continue
 
             q_state, q_reason = _diagnose_quota_check(c)
             if q_state == "fail":
-                _set_repro_option_a_settled(c.store, rec, "hitl")
-                _set_prep_settled(c.store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     c.sr, rec, reason=f"Diagnostician pool unavailable ({q_reason}).",
-                    notify_ctx=c.hitl_ctx, now=c.now,
+                    out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                 )
-                if item["id"] not in c.out["failure_hitl_opened"]:
-                    c.out["failure_hitl_opened"].append(item["id"])
                 continue
 
             if q_state == "wait" or active >= diag_cap or c.limit("background") - c.store.count("background") <= 0:
                 wt = int(rec.get("wait_ticks") or 0) + 1
                 if wt >= wait_cap:
                     why = q_reason if q_state == "wait" else "no_slot"
-                    _set_repro_option_a_settled(c.store, rec, "hitl")
-                    _set_prep_settled(c.store, rec, "hitl")
-                    item = failure_triage.open_escalation_hitl(
+                    _open_or_suppress_escalation(
                         c.sr, rec, reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {why}) exceeded.",
-                        notify_ctx=c.hitl_ctx, now=c.now,
+                        out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                     )
-                    if item["id"] not in c.out["failure_hitl_opened"]:
-                        c.out["failure_hitl_opened"].append(item["id"])
                 else:
                     failure_triage.update_failure(c.sr, rec["failure_key"], wait_ticks=wt, now=c.now)
                 continue
@@ -7490,14 +8977,10 @@ def _new_diagnose(c: _Ctx) -> None:
                     shutil.rmtree(diag_cwd, ignore_errors=True)
                 wt = int(rec.get("wait_ticks") or 0) + 1
                 if wt >= wait_cap:
-                    _set_repro_option_a_settled(c.store, rec, "hitl")
-                    _set_prep_settled(c.store, rec, "hitl")
-                    item = failure_triage.open_escalation_hitl(
+                    _open_or_suppress_escalation(
                         c.sr, rec, reason=f"Diagnostician wait cap ({wt}/{wait_cap} ticks, {res}) exceeded.",
-                        notify_ctx=c.hitl_ctx, now=c.now,
+                        out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                     )
-                    if item["id"] not in c.out["failure_hitl_opened"]:
-                        c.out["failure_hitl_opened"].append(item["id"])
                 else:
                     failure_triage.update_failure(c.sr, rec["failure_key"], wait_ticks=wt, now=c.now)
             else:
@@ -7510,24 +8993,16 @@ def _new_diagnose(c: _Ctx) -> None:
                     c.store.transition(run_id, [launched_row["status"]], "done", start_args=l_sa)
                 if cleanup_cwd and _inside_diagnose_dir(c.sr, str(diag_cwd)):
                     shutil.rmtree(diag_cwd, ignore_errors=True)
-                _set_repro_option_a_settled(c.store, rec, "hitl")
-                _set_prep_settled(c.store, rec, "hitl")
-                item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     c.sr, rec,
                     reason=f"Diagnostician launch failed ({res}, error_code={err_code}).",
-                    notify_ctx=c.hitl_ctx, now=c.now,
+                    out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
                 )
-                if item["id"] not in c.out["failure_hitl_opened"]:
-                    c.out["failure_hitl_opened"].append(item["id"])
         except Exception as exc:  # noqa: BLE001 - meta-failure guarantee
-            _set_repro_option_a_settled(c.store, rec, "hitl")
-            _set_prep_settled(c.store, rec, "hitl")
-            item = failure_triage.open_escalation_hitl(
+            _open_or_suppress_escalation(
                 c.sr, rec, reason=f"Diagnostician launch exception: {type(exc).__name__}: {exc}",
-                notify_ctx=c.hitl_ctx, now=c.now,
+                out=c.out, now=c.now, store=c.store, notify_ctx=c.hitl_ctx, intake_repro=c.intake_repro,
             )
-            if item["id"] not in c.out["failure_hitl_opened"]:
-                c.out["failure_hitl_opened"].append(item["id"])
 
 
 def _format_plan_adjustment(diag: dict) -> str:
@@ -7643,19 +9118,18 @@ def _diagnose_finished(
             store.transition(row["run_id"], [status], "done", start_args=sa)
 
             if status != "ready":
-                _set_repro_option_a_settled(store, rec, "hitl")
-                _set_prep_settled(store, rec, "hitl")
                 err_code = row.get("error_code") or status
                 err_msg = ((sa.get("last_result") or {}).get("error") or {}).get("message") or row.get("error_detail") or err_code
-                hitl_item = failure_triage.open_escalation_hitl(
+                _open_or_suppress_escalation(
                     sr,
                     rec,
                     reason=f"Diagnostician run {row['run_id']} ended {status} ({err_code}: {err_msg})",
-                    notify_ctx=items.ctx,
+                    out=out,
                     now=now,
+                    store=store,
+                    notify_ctx=items.ctx,
+                    intake_repro=intake_repro,
                 )
-                if hitl_item["id"] not in out["failure_hitl_opened"]:
-                    out["failure_hitl_opened"].append(hitl_item["id"])
                 out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "hitl", "meta_failure": err_code})
                 continue
 
@@ -7759,17 +9233,12 @@ def _diagnose_finished(
                         )
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "replan"})
                 else:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    _set_prep_settled(store, rec, "hitl")
-                    hitl_item = failure_triage.open_escalation_hitl(
+                    _open_or_suppress_escalation(
                         sr, rec,
                         reason=f"Replan could not be applied automatically: {diagnosis.get('root_cause') or 'no target'}",
-                        diagnosis=diagnosis,
-                        notify_ctx=items.ctx,
-                        now=now,
+                        out=out, now=now, store=store, diagnosis=diagnosis, notify_ctx=items.ctx,
+                        intake_repro=intake_repro,
                     )
-                    if hitl_item["id"] not in out["failure_hitl_opened"]:
-                        out["failure_hitl_opened"].append(hitl_item["id"])
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "hitl"})
                 continue
 
@@ -7800,17 +9269,12 @@ def _diagnose_finished(
                         stops.remove_stall(sr, rec["checkpoint_ref"])
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "split", "children": len(created)})
                 else:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    _set_prep_settled(store, rec, "hitl")
-                    hitl_item = failure_triage.open_escalation_hitl(
+                    _open_or_suppress_escalation(
                         sr, rec,
                         reason=f"Split requested but split hook unavailable: {diagnosis.get('root_cause') or ''}",
-                        diagnosis=diagnosis,
-                        notify_ctx=items.ctx,
-                        now=now,
+                        out=out, now=now, store=store, diagnosis=diagnosis, notify_ctx=items.ctx,
+                        intake_repro=intake_repro,
                     )
-                    if hitl_item["id"] not in out["failure_hitl_opened"]:
-                        out["failure_hitl_opened"].append(hitl_item["id"])
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "hitl"})
                 continue
 
@@ -7846,36 +9310,33 @@ def _diagnose_finished(
                         **({"notice_id": notice_id} if notice_id else {}),
                     })
                 else:
-                    _set_repro_option_a_settled(store, rec, "hitl")
-                    hitl_item = failure_triage.open_escalation_hitl(
+                    _open_or_suppress_escalation(
                         sr, rec, reason="confirm_cannot_reproduce missing intake_repro hook or repro_result",
-                        diagnosis=diagnosis, notify_ctx=items.ctx, now=now,
+                        out=out, now=now, store=store, diagnosis=diagnosis, notify_ctx=items.ctx,
+                        intake_repro=intake_repro,
                     )
-                    if hitl_item["id"] not in out["failure_hitl_opened"]:
-                        out["failure_hitl_opened"].append(hitl_item["id"])
                     out["diagnose_finished"].append({"failure_key": rec["failure_key"], "run_id": row["run_id"], "action": "hitl"})
                 continue
 
             # action == "hitl" (explicit or rail-downgraded)
-            _set_repro_option_a_settled(store, rec, "hitl")
-            _set_prep_settled(store, rec, "hitl")
             reason = (
                 f"Diagnosis safety rail ({rail_res['rail_reason']}): {diagnosis.get('root_cause') or 'escalated'}"
                 if rail_res.get("downgraded")
                 else (diagnosis.get("root_cause") or "Diagnostician requested HITL")
             )
-            hitl_item = failure_triage.open_escalation_hitl(
+            _open_or_suppress_escalation(
                 sr, rec,
                 reason=reason,
+                out=out,
+                now=now,
+                store=store,
                 question=diagnosis.get("hitl_question"),
                 options=diagnosis.get("hitl_options"),
                 recommended=diagnosis.get("hitl_recommended"),
                 diagnosis=diagnosis,
                 notify_ctx=items.ctx,
-                now=now,
+                intake_repro=intake_repro,
             )
-            if hitl_item["id"] not in out["failure_hitl_opened"]:
-                out["failure_hitl_opened"].append(hitl_item["id"])
             out["diagnose_finished"].append({
                 "failure_key": rec["failure_key"],
                 "run_id": row["run_id"],
@@ -7883,14 +9344,10 @@ def _diagnose_finished(
                 "downgraded": bool(rail_res.get("downgraded")),
             })
         except Exception as exc:  # noqa: BLE001 - meta-failure guarantee
-            _set_repro_option_a_settled(store, rec, "hitl")
-            _set_prep_settled(store, rec, "hitl")
-            hitl_item = failure_triage.open_escalation_hitl(
+            _open_or_suppress_escalation(
                 sr, rec, reason=f"Diagnostician finish exception: {type(exc).__name__}: {exc}",
-                notify_ctx=items.ctx, now=now,
+                out=out, now=now, store=store, notify_ctx=items.ctx, intake_repro=intake_repro,
             )
-            if hitl_item["id"] not in out["failure_hitl_opened"]:
-                out["failure_hitl_opened"].append(hitl_item["id"])
 
 
 def _phase_errors_path(sr: Path) -> Path:
@@ -8510,7 +9967,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
-        _phase(out, sr, "obsolete", _close_obsolete, sr, store, out)
+        _phase(out, sr, "obsolete", _close_obsolete, sr, store, out, resolve_repo,
+               {x["id"] for x in items.opened if isinstance(x, dict) and x.get("id")})
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "diagnose_finished", _diagnose_finished, sr, store, items, cfg, out, now,
                intake_repro, intake_split)
@@ -8520,14 +9978,18 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             if decision is not None and decision.admit:
                 c_diag = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                               intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
-                              intake_prep_pending, repo_branches)
+                              intake_prep_pending, repo_branches, intake_repro=intake_repro)
                 c_diag.readings = sizing_readings
                 c_diag.quota_cap = quota_cap
                 c_diag.max_background_slots = decision.max_background_slots
                 _phase(out, sr, "new_diagnose", _new_diagnose, c_diag)
             else:
-                _phase(out, sr, "diagnose_wait_cap", _advance_diagnose_wait_cap, sr, cfg, out, now,
-                       store, ctx)
+                _phase(
+                    out, sr, "diagnose_wait_cap",
+                    lambda: _advance_diagnose_wait_cap(
+                        sr, cfg, out, now, store, ctx, intake_repro=intake_repro,
+                    ),
+                )
         _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
@@ -8664,6 +10126,7 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
         ap.pop("save", None)
         ap.pop("cleaned", None)
         ap.pop("auto_accept", None)
+        ap.pop("auto_continue_not_resumable", None)
         ap["resume"] = {
             "prompt_file": _prompt_file(sr, f"{run_id}-followup", _resume_text(ap, *(t for _p, t in msgs))),
             "reason": "follow_up",
@@ -8822,6 +10285,7 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
     ap.pop("hold_messages", None)
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
     ap.pop("auto_accept", None)
+    ap.pop("auto_continue_not_resumable", None)
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,
                             error_code=None, error_detail=None, retryable=False, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released"), **extra_fields):
@@ -9269,7 +10733,9 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
             pass
     sizing = {k: slot_sizing.explain(k, state_root=sr, config=cfg, readings=sizing_readings,
                                      quota_cap=quota_cap) for k in used}
-    open_items = hitl.list_items(sr, status="open")
+    open_items = hitl.list_items(sr, status="open", include_notices=False)
+    open_notices = [i for i in hitl.list_items(sr, status="open") if hitl.is_notice(i)]
+    open_ops_recovery = hitl.list_ops_recovery(sr, status="open")
     adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
     plugin_layers, warnings = _read_plugin_layers(sr)
     if cfg.get("models"):
@@ -9321,6 +10787,8 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
         "runs": by_status,
         "active_maintenance": _read_active_maintenance(sr, now=now, reader=reader),
         "hitl": {"open": len(open_items),
+                 "notices": len(open_notices),
+                 "ops_recovery": len(open_ops_recovery),
                  "first": [{"id": i["id"], "title": i["title"], "choices": i.get("choices") or []}
                            for i in open_items[:5]]},
         "last_tick": _read_last_tick(sr),
@@ -9375,7 +10843,15 @@ def render_status(s: dict) -> str:
                      if r.get("safety_paths") else "")
                   + (f" [{r['save']}]" if r.get("save") else "")
                   + (f"\n    {_outcome_line(r)}" if st == "manual" and r.get("outcome") else "") for r in rs]
-    lines.append(f"HITL open: {s['hitl']['open']}")
+    hitl_line = f"HITL open: {s['hitl']['open']}"
+    extra_counts = []
+    if s["hitl"].get("notices"):
+        extra_counts.append(f"notices: {s['hitl']['notices']}")
+    if s["hitl"].get("ops_recovery"):
+        extra_counts.append(f"ops_recovery: {s['hitl']['ops_recovery']}")
+    if extra_counts:
+        hitl_line += f" ({', '.join(extra_counts)})"
+    lines.append(hitl_line)
     lines += [f"  {i['id']} {i['title']} [{' / '.join(i['choices'])}]" for i in s["hitl"]["first"]]
     lt = s["last_tick"]
     lines.append(f"last tick: {lt['at'] if lt else 'never'}")

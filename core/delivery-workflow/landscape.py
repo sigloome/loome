@@ -80,6 +80,7 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
     runs = _project_runs(raw_runs)
     hitl_items = section("hitl", lambda: _hitl(sr), [])
     notices = section("notices", lambda: _notices(sr), [])
+    ops_recovery = section("ops_recovery", lambda: hitl.list_ops_recovery(sr, status="open"), [])
     # Items a run or a decision points at are always listed, so the page can draw them.
     keep = {r.get("work_item_ref") for rows in runs.values() for r in rows}
     keep |= {(h.get("origin") or {}).get("ref") for h in hitl_items}
@@ -103,6 +104,12 @@ def snapshot(state_root: Path | str, *, db: Any = None, project: str | None = No
         "hitl": hitl_items,
         "h4_groups": h4_groups,
         "notices": notices,
+        "ops_recovery": ops_recovery,
+        "counts": {
+            "hitl_open": len(hitl_items),
+            "notices_open": len(notices),
+            "ops_recovery_open": len(ops_recovery),
+        },
         "work_items": wi_data,
         "session_work_items": section("session_work_items", lambda: stops.work_rows(sr, project=project), []),
         "worktrees": section("worktrees", lambda: worktree_bind.list_bindings(sr), []),

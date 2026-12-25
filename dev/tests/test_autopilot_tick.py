@@ -977,7 +977,7 @@ class FinishedTests(Base):
                       next(b for b in bodies if "autopilot/c" in b))
 
     def test_ap_tick_self_apply_review_findings_reach_the_h4_body_and_the_row(self):
-        """[SELF-APPLY.AC10] D-2d0de44c: must-fix findings open H4 listing them; the row keeps the verdict's path."""
+        """[SELF-APPLY.AC10] D-2d0de44c: non-resumable must-fix findings open H4 listing them; the row keeps the verdict's path."""
         self.item_row("r1", "ready")
         out = self.tick(self_apply=lambda _r, _b: {
             "ok": False, "code": "review_must_fix", "detail": "1 must-fix: b.txt:1: wrong value",
