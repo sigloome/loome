@@ -111,7 +111,7 @@ def remap_scopes(scopes: list[str] | None, target_branch: str) -> list[str]:
         if not sep:
             mapped = raw
         elif "@" in lhs:
-            repo, _ = lhs.split("@", 1)
+            repo, _branch, _glob = store_model.parse_scope(raw)
             mapped = f"{repo}@{target_branch}:{rhs}"
         elif decision_check._is_branch_only_scope(lhs, rhs):
             mapped = f"{lhs}:{target_branch}"

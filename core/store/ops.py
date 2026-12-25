@@ -116,6 +116,13 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
                              current_rev=cur["rev"], current=view(db, rec))
         merged = dict(changes) if replace else {**cur["data"], **changes}
         merged = {k: v for k, v in merged.items() if v is not None}
+        if (
+            not replace
+            and rec["kind"] != "decision"
+            and "stage" not in changes
+            and any(k in changes for k in ("branch", "repos", "scopes"))
+        ):
+            merged.pop("stage", None)
         prior_actor = None if (replace or "decided_by" in changes) else cur["data"].get("decided_by")
         clean = validate(rec["kind"], merged, allow_legacy_decided_by=prior_actor)
         old_stage = cur["data"].get("stage")

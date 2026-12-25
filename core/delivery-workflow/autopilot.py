@@ -13014,7 +13014,9 @@ def _branch_sync_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None
     out["branch_sync"] = summary
 
 
-def _worktree_gc_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any = None) -> None:
+def _worktree_gc_phase(
+    sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any = None, project_root: Path | None = None,
+) -> None:
     enabled, interval_s = _periodic_cfg(cfg, "worktree_gc", worktree_gc.DEFAULT_INTERVAL_S)
     if not enabled or not _periodic_due(sr, "worktree_gc", interval_s, now):
         return
@@ -13024,7 +13026,8 @@ def _worktree_gc_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any
         return
     use_qos = bool(cfg.get("maintenance_qos", True))
     wrapper = (lambda argv: _wrap_background_cmd(argv, pinned=True)) if use_qos else None
-    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper)
+    delivery_cfg = delivery_config.load(cwd=project_root).delivery
+    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper, delivery_cfg=delivery_cfg)
     summary = {"counts": res["counts"], "roots": res["roots"]}
     _record_periodic(sr, "worktree_gc", now, summary)
     out["worktree_gc"] = summary
@@ -13132,7 +13135,7 @@ def _row_touches_repo(row: dict, repo_name: str, repo_path: Path) -> bool:
     if ap.get("repo_name") == repo_name or _path_matches(ap.get("repo"), target_resolved):
         return True
     item_repos = (ap.get("item") or {}).get("repos") or []
-    if repo_name in item_repos:
+    if any(store_model.parse_repo_ref(r)[0] == repo_name for r in item_repos if isinstance(r, str)):
         return True
     for entry in ap.get("repos") or []:
         if entry == repo_name:
@@ -16078,7 +16081,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             )
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _sync_phase("branch_sync", _branch_sync_phase, sr, cfg, now, out)
-        _sync_phase("worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
+        _sync_phase("worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db, project_root)
         if not intake_only and decision is not None and decision.admit:
             _phase(
                 out, sr, "batched_full_suite",

@@ -1,15 +1,20 @@
-"""Contract tests for WI-50851460: single-source repo:branch / scope@branch parsing,
-enum reuse from core/store/model.py, branch stage derivation, and branch protection.
+"""Contract and sociable integration tests for WI-50851460: single-source repo:branch /
+scope@branch parsing, enum reuse from core/store/model.py, branch stage derivation,
+and branch protection wiring.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import importlib.util
+import json
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "core" / "store"))
@@ -20,6 +25,7 @@ import branch_push  # noqa: E402
 import branch_sync  # noqa: E402
 import branches  # noqa: E402
 import checks  # noqa: E402
+import config as delivery_cfg_mod  # noqa: E402
 import delivery  # noqa: E402
 import model  # noqa: E402
 import ops  # noqa: E402
@@ -27,6 +33,7 @@ import personal_main  # noqa: E402
 import testing  # noqa: E402
 import work_items  # noqa: E402
 import worktree_gc  # noqa: E402
+from adapters.sqlite.store.backend import open_memory  # noqa: E402
 
 
 def _load_module(name: str, path: Path):
@@ -35,6 +42,16 @@ def _load_module(name: str, path: Path):
     assert spec and spec.loader
     spec.loader.exec_module(mod)
     return mod
+
+
+def _init_git_repo(path: Path, branch: str = "main") -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-b", branch, str(path)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "config", "user.name", "T"], check=True, capture_output=True)
+    (path / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(path), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(path), "commit", "-m", "init"], check=True, capture_output=True)
 
 
 class TestSingleSourceContracts(unittest.TestCase):
@@ -58,8 +75,54 @@ class TestSingleSourceContracts(unittest.TestCase):
     def test_work_items_repo_filter_matches_repo_branch(self):
         self.assertTrue(work_items._repos_match_filter(["app:proto/x"], ["app"]))
         self.assertTrue(work_items._repos_match_filter(["app:proto/x"], ["app:proto/x"]))
+        self.assertTrue(work_items._repos_match_filter(["app:proto/x"], ["app:"]))
+        self.assertTrue(work_items._repos_match_filter([" app : proto/x "], ["app"]))
         self.assertFalse(work_items._repos_match_filter(["app:proto/x"], ["app:proto/y"]))
         self.assertFalse(work_items._repos_match_filter(["other:proto/x"], ["app"]))
+
+    def test_work_items_list_and_next_match_repo_branch(self):
+        class FakeData:
+            def __init__(self, recs):
+                self._recs = recs
+
+            def q(self, kind=None, project=None, limit=None):
+                return [r for r in self._recs if kind is None or r["kind"] == kind]
+
+            def get_many(self, idents):
+                wanted = set(idents)
+                return [r for r in self._recs if r["id"] in wanted]
+
+            def get(self, ident):
+                for r in self._recs:
+                    if r["id"] == ident:
+                        return r
+                raise work_items.DataError("not_found", ident, 1)
+
+        rec = {
+            "id": "wi-11111111-1111-7111-8111-111111111111",
+            "kind": "work_item",
+            "alias": "WI-11111111",
+            "rev": 1,
+            "data": {
+                "title": "Proto item",
+                "type": "feature",
+                "status": "ready",
+                "visibility": "shared",
+                "bucket": "work",
+                "project": "demo",
+                "auto_start": True,
+                "priority": "P1",
+                "repos": ["myapp:proto/edu-1"],
+            },
+            "links": {"out": [], "in": []},
+        }
+        wi = work_items.WorkItems(FakeData([rec]), "demo", None)
+        listed = wi.list(statuses=["ready"], assignees=None, repos=["myapp"])
+        self.assertEqual([i["id"] for i in listed], [rec["id"]])
+        nxt = wi.next(repos=["myapp"])
+        self.assertIsNotNone(nxt)
+        self.assertEqual(nxt["id"], rec["id"])
+        self.assertIsNone(wi.next(repos=["other"]))
 
     def test_delivery_resolve_repo_strips_branch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,7 +133,7 @@ class TestSingleSourceContracts(unittest.TestCase):
             self.assertEqual(delivery.resolve_repo(root, "myapp:proto/demo"), sibling.resolve())
             self.assertIsNone(delivery.resolve_repo(root, ":proto/demo"))
 
-    def test_autopilot_unresolved_repos_strips_branch(self):
+    def test_autopilot_unresolved_repos_and_row_touches_repo_strip_branch(self):
         seen: list[str] = []
 
         def fake_resolve(name: str) -> Path | None:
@@ -80,6 +143,9 @@ class TestSingleSourceContracts(unittest.TestCase):
         unresolved = autopilot._unresolved_repos(fake_resolve, {"repos": ["myapp:proto/demo", "missing:feat/x"]})
         self.assertEqual(seen, ["myapp", "missing"])
         self.assertEqual(unresolved, ["missing:feat/x"])
+        row = {"start_args": {"autopilot": {"item": {"repos": ["myapp:proto/demo"]}}}}
+        self.assertTrue(autopilot._row_touches_repo(row, "myapp", Path("/tmp/other")))
+        self.assertFalse(autopilot._row_touches_repo(row, "other", Path("/tmp/other")))
 
     # -- F-06: parse_scope ----------------------------------------------------
 
@@ -98,11 +164,39 @@ class TestSingleSourceContracts(unittest.TestCase):
 
     # -- F-07: top-level branch stage derivation & req glob matching ----------
 
-    def test_derive_stage_uses_top_level_branch(self):
+    def test_derive_stage_top_level_branch_and_cross_stage_update(self):
         self.assertEqual(model.derive_stage("work_item", {"branch": "proto/edu-1"}), "prototype")
         self.assertEqual(model.derive_stage("work_item", {"branch": "feat/auth"}), "dev")
+        # testrun carries top-level `branch` and must NOT be stamped with `stage`.
+        self.assertIsNone(model.derive_stage("testrun", {"branch": "proto/edu-1"}))
         with self.assertRaises(model.ModelError):
             model.derive_stage("work_item", {"branch": "proto/edu-1", "repos": ["app:main"]})
+
+        db = open_memory("test-dev")
+        with db.tx():
+            created = ops.add(db, "work_item", {
+                "title": "Cross-stage branch item",
+                "branch": "proto/edu-1",
+                "project": "demo",
+            })
+            ident = created["record"]["id"]
+            self.assertEqual(created["record"]["data"].get("stage"), "prototype")
+            updated = ops.update(db, ident, {"branch": "feat/edu-1"}, expect_rev=None)
+            self.assertEqual(updated["record"]["data"].get("stage"), "dev")
+            tr = ops.add(db, "testrun", {"title": "Run on proto", "branch": "proto/edu-1"})
+            self.assertNotIn("stage", tr["record"]["data"])
+
+    def test_delivery_autopilot_hooks_repo_branches_glob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "project.json"
+            cfg_path.write_text(
+                json.dumps({"delivery": {"project": "demo", "branches": {"requirements": {"R-1": ["my-*:feat/req-1"]}}}}),
+                encoding="utf-8",
+            )
+            args = SimpleNamespace(config=str(cfg_path), db=str(Path(tmp) / "loome.db"))
+            hooks = delivery.autopilot_hooks(args)
+            self.assertIn("feat/req-1", hooks["repo_branches"]("my-app:proto/x"))
+            self.assertNotIn("feat/req-1", hooks["repo_branches"]("other-app"))
 
     def test_linked_requirement_branches_supports_repo_glob(self):
         class FakeDB:
@@ -140,7 +234,7 @@ class TestSingleSourceContracts(unittest.TestCase):
         for col in renderer._WI_COLUMNS:
             self.assertIn(col, model.WORK_ITEM_STATES)
 
-    # -- F-18: is_branch_protected --------------------------------------------
+    # -- F-18: is_branch_protected & real entrypoints -------------------------
 
     def test_is_branch_protected_and_consumers(self):
         dcfg = {
@@ -156,6 +250,15 @@ class TestSingleSourceContracts(unittest.TestCase):
         self.assertTrue(model.is_branch_protected("api", "req/r1", dcfg, include_requirements=True))
 
         self.assertTrue(branches._matches("web-app", "spike/test", "web-*:spike/*"))
+        # branches._blocked uses is_branch_protected(..., include_requirements=True).
+        conf = SimpleNamespace(delivery=dcfg)
+        opts = branches.Options(conf)
+        reasons = branches._blocked(
+            "api", Path("/tmp/nonexistent"), [], None,
+            {"branch": "req/r1", "tree": None}, opts, SimpleNamespace(of=lambda *_: []), {},
+        )
+        self.assertEqual([r["code"] for r in reasons], ["protected"])
+
         self.assertTrue(
             personal_main._is_excluded_branch(
                 "feat/hold-123", "loome/u/master", "main", "loome", "u",
@@ -172,6 +275,77 @@ class TestSingleSourceContracts(unittest.TestCase):
         self.assertFalse(branch_push.is_release_branch("feat/normal", repo_name="api", delivery_cfg=dcfg))
         self.assertTrue(worktree_gc._is_branch_protected_gc(Path("/tmp/api"), "feat/hold-123", dcfg))
         self.assertFalse(worktree_gc._is_branch_protected_gc(Path("/tmp/api"), "feat/normal", dcfg))
+
+    def test_branch_push_and_delivery_fail_closed_on_corrupt_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "myapp"
+            _init_git_repo(repo)
+            dcfg = {"branches": {"protect": ["feat/hold-*"]}}
+            with self.assertRaises(branches.BranchesError) as ctx:
+                branch_push.push(
+                    Path(tmp) / "sr", None, repo_arg=str(repo), branch="feat/hold-99",
+                    delivery_cfg=dcfg,
+                )
+            self.assertEqual(ctx.exception.code, "refused")
+
+            corrupt_cfg = Path(tmp) / "bad.json"
+            corrupt_cfg.write_text("{not-json", encoding="utf-8")
+            sr = Path(tmp) / "sr"
+            sr.mkdir()
+            with mock.patch.object(delivery_cfg_mod, "state_root", return_value=sr):
+                push_args = SimpleNamespace(
+                    brcmd="push", config=str(corrupt_cfg), db=None, repo=str(repo),
+                    branch="feat/ok", remote="origin", run=None, dry_run=True,
+                )
+                with self.assertRaises(delivery_cfg_mod.ConfigError):
+                    delivery.run_branches(push_args)
+                gc_args = SimpleNamespace(
+                    wtcmd="gc", config=str(corrupt_cfg), db=None, apply=False, dry_run=True,
+                    root=None, stale_days=None, artifact_days=None,
+                )
+                with self.assertRaises(delivery_cfg_mod.ConfigError):
+                    delivery.run_worktree(gc_args)
+
+    def test_autopilot_worktree_gc_phase_passes_delivery_cfg_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp) / "sr"
+            sr.mkdir()
+            proj = Path(tmp) / "proj"
+            _init_git_repo(proj)
+            (proj / ".loome" / "config").mkdir(parents=True)
+            dcfg = {"branches": {"protect": ["feat/hold-*"]}}
+            (proj / ".loome" / "config" / "project.json").write_text(
+                json.dumps({"delivery": dcfg}), encoding="utf-8",
+            )
+            now = dt.datetime(2026, 12, 25, 12, 0, tzinfo=dt.timezone.utc)
+            out: dict = {}
+            captured: dict = {}
+
+            def fake_gc(sr_arg, **kwargs):
+                captured.update(kwargs)
+                return {"counts": {}, "roots": []}
+
+            with mock.patch.object(autopilot.worktree_gc, "gc", side_effect=fake_gc):
+                autopilot._worktree_gc_phase(sr, {}, now, out, db=None, project_root=proj)
+            self.assertEqual(captured.get("delivery_cfg"), dcfg)
+
+            # Corrupt project.json must fail closed instead of silently dropping delivery_cfg.
+            (proj / ".loome" / "config" / "project.json").write_text("{corrupt", encoding="utf-8")
+            with mock.patch.object(autopilot, "_periodic_due", return_value=True):
+                with self.assertRaises(delivery_cfg_mod.ConfigError):
+                    autopilot._worktree_gc_phase(sr, {}, now, {}, db=None, project_root=proj)
+
+    def test_branch_sync_does_not_skip_protected_default_branch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+            work = Path(tmp) / "myapp"
+            _init_git_repo(work)
+            subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            res = branch_sync.sync_repo(work, check_only=True)
+            self.assertEqual(res["status"], "up_to_date")
+            self.assertEqual(res["default_branch"], "main")
 
 
 if __name__ == "__main__":

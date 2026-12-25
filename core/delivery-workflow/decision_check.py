@@ -206,12 +206,12 @@ def _extract_bindings(data: dict) -> tuple[set[str], set[str], set[str], list[tu
     scoped_repos: set[str] = set()
     wide_from_scopes: set[str] = set()
     for raw in data.get("scopes") or ():
-        if not isinstance(raw, str):
+        if not isinstance(raw, str) or ":" not in raw:
             continue
-        lhs, sep, rhs = raw.partition(":")
-        if not sep or not lhs:
+        lhs, _, rhs = raw.partition(":")
+        if not lhs:
             continue
-        repo = lhs.partition("@")[0]
+        repo, _branch, _glob = store_model.parse_scope(raw)
         if not repo:
             continue
         scoped_repos.add(repo)

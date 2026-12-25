@@ -14,15 +14,9 @@ import datetime as dt
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any
-
-_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
-if str(_STORE_DIR) not in sys.path:
-    sys.path.append(str(_STORE_DIR))
-import model as store_model  # noqa: E402
 
 DEFAULT_FETCH_TIMEOUT_S = 30
 DEFAULT_INTERVAL_S = 1800
@@ -205,7 +199,6 @@ def sync_repo(
     *,
     check_only: bool = False,
     fetch_timeout: int = DEFAULT_FETCH_TIMEOUT_S,
-    delivery_cfg: dict | None = None,
 ) -> dict[str, Any]:
     """Safely check and optionally fast-forward one repository's local default branch."""
     repo_path = Path(repo).expanduser().resolve()
@@ -243,9 +236,6 @@ def sync_repo(
         entry["status"] = "no_default_branch"
         return entry
     entry["default_branch"] = default
-    if delivery_cfg is not None and store_model.is_branch_protected(repo_path.name, default, delivery_cfg):
-        entry["status"] = "protected"
-        return entry
 
     local_ref = f"refs/heads/{default}"
     remote_ref = f"refs/remotes/origin/{default}"
@@ -333,15 +323,11 @@ def sync_all(
     check_only: bool = False,
     fetch_timeout: int = DEFAULT_FETCH_TIMEOUT_S,
     now: dt.datetime | None = None,
-    delivery_cfg: dict | None = None,
 ) -> dict[str, Any]:
     """Run safe default-branch sync across all discovered or explicit repositories."""
     ts = _utcnow(now)
     targets = discover_repos(state_root, repos) if (state_root is not None or repos) else []
-    results = [
-        sync_repo(r, check_only=check_only, fetch_timeout=fetch_timeout, delivery_cfg=delivery_cfg)
-        for r in targets
-    ]
+    results = [sync_repo(r, check_only=check_only, fetch_timeout=fetch_timeout) for r in targets]
     counts: dict[str, int] = {}
     for r in results:
         st = r["status"]

@@ -67,17 +67,15 @@ PRIVATE_ONLY_SET = frozenset(PRIVATE_ONLY_FIELDS)
 
 def _repos_match_filter(item_repos: list[str] | tuple[str, ...], wanted: list[str]) -> bool:
     """Match `item_repos` entries (`<repo>` or `<repo>:<branch>`) against requested repo filters."""
+    parsed_wanted = [store_model.parse_repo_ref(w) for w in wanted if isinstance(w, str) and w]
     for entry in item_repos or ():
         if not isinstance(entry, str) or not entry:
             continue
-        repo, _branch = store_model.parse_repo_ref(entry)
-        for w in wanted:
-            if not isinstance(w, str) or not w:
-                continue
-            if ":" in w:
-                if entry == w:
-                    return True
-            elif repo and repo == w:
+        repo, branch = store_model.parse_repo_ref(entry)
+        if not repo:
+            continue
+        for w_repo, w_branch in parsed_wanted:
+            if w_repo and repo == w_repo and (w_branch is None or branch == w_branch):
                 return True
     return False
 SIDECAR_PROVENANCE_FALLBACK_FIELDS = ("summary", "requester", "links", "ref", "source", "history")
@@ -3494,6 +3492,9 @@ class WorkItems:
                     if merged_atts != cur_atts:
                         item["attachments"] = merged_atts
                         changed.append("attachments")
+            if "branch" in changed or "repos" in changed:
+                # Clear previously derived stage so model.validate() re-derives from the updated branch/repos.
+                item.pop("stage", None)
             if parent_val == "":
                 if item.pop("parent", None) is not None:
                     changed.append("parent")

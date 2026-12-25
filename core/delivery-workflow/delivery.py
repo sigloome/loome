@@ -5085,18 +5085,10 @@ def run_branches(a):
             rr = None
         return ready_reconcile_mod.reconcile(sr, db=data_mod.Data(a.db), apply=a.apply, resolve_repo=rr), []
     if a.brcmd == "sync":
-        delivery_cfg = None
-        try:
-            delivery_cfg = cfg.load(a.config).delivery
-        except cfg.ConfigError:
-            delivery_cfg = None
-        return branch_sync_mod.sync_all(sr, repos=a.repo, check_only=a.check_only, delivery_cfg=delivery_cfg), []
+        return branch_sync_mod.sync_all(sr, repos=a.repo, check_only=a.check_only), []
     if a.brcmd == "push":
-        delivery_cfg = None
-        try:
-            delivery_cfg = cfg.load(a.config).delivery
-        except cfg.ConfigError:
-            delivery_cfg = None
+        target_repo = personal_main.resolve_repo(a.repo)
+        delivery_cfg = cfg.load(a.config, cwd=target_repo).delivery
         return branch_push.push(sr, testing.RunLookup(data_mod.Data(a.db)), repo_arg=a.repo, branch=a.branch,
                                 remote=a.remote, run_refs=a.run, dry_run=a.dry_run, delivery_cfg=delivery_cfg)
     conf, db = cfg.load(a.config), data_mod.Data(a.db, no_sync=True)
@@ -5168,11 +5160,7 @@ def run_worktree(a):
     if a.wtcmd == "unbind":
         return worktree_bind_mod.unbind_worktree(sr, a.path)
     if a.wtcmd == "gc":
-        delivery_cfg = None
-        try:
-            delivery_cfg = cfg.load(a.config).delivery
-        except cfg.ConfigError:
-            delivery_cfg = None
+        delivery_cfg = cfg.load(a.config).delivery
         return worktree_gc_mod.gc(
             sr,
             db=data_mod.Data(a.db),

@@ -386,11 +386,12 @@ def derive_stage(kind: str, data: dict) -> str | None:
     """Derive a record's stage from branch references in `repos`/`scopes`, top-level `branch`, or `release` kind."""
     branches = extract_branches(data)
     stages = {branch_stage(branch) for _, branch in branches}
-    top_branch = data.get("branch")
-    if isinstance(top_branch, str) and top_branch.strip():
-        tb = top_branch.strip()
-        if not any(b == tb for _, b in branches):
-            stages.add(branch_stage(tb))
+    if kind in ("work_item", "decision"):
+        top_branch = data.get("branch")
+        if isinstance(top_branch, str) and top_branch.strip():
+            tb = top_branch.strip()
+            if not any(b == tb for _, b in branches):
+                stages.add(branch_stage(tb))
     if len(stages) > 1:
         raise ModelError(
             "invalid",

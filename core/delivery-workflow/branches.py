@@ -744,7 +744,8 @@ def _freed_bytes(path: str) -> int:
 
 class Options:
     def __init__(self, conf: Any, *, exclude_branch=(), exclude_path=(), idle_days: float = IDLE_DAYS):
-        section = conf.delivery.get("branches") or {}
+        self.delivery_cfg: dict[str, Any] = conf.delivery if isinstance(conf.delivery, dict) else {}
+        section = self.delivery_cfg.get("branches") or {}
         self.requirements: dict[str, list[str]] = section.get("requirements") or {}
         self.protect = list(section.get("protect") or []) + [p for ps in self.requirements.values() for p in ps]
         self.count_only = list(section.get("count_only") or [])
@@ -770,7 +771,7 @@ def _blocked(repo: str, common: Path, heads: list[dict], base: tuple[str, str] |
     if tree and tree["main"]:
         return [_why("protected")]
     if branch and (_is_main_like(branch) or (base and base[0].startswith("refs/remotes/") and base[0].split("/", 3)[3] == branch)
-                   or any(_matches(repo, branch, p) for p in opts.protect)
+                   or store_model.is_branch_protected(repo, branch, opts.delivery_cfg, include_requirements=True)
                    or any(h["branch"].startswith(branch + "--") for h in heads)  # others were made to go into it
                    or any(h["symref"] and branch in (h["branch"], h["symref"]) for h in heads)):
         return [_why("protected")]
