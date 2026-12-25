@@ -648,6 +648,71 @@ class TestMultiSlotAutopilot(unittest.TestCase):
         )
         self.assertEqual(count, 2)
 
+    def test_poll_one_self_apply_merge_target_attribution_before_clear(self) -> None:
+        """_poll_one_self_apply reads merge_target_path before _clear_active_self_apply deletes it."""
+        pre_head = _git(self.repo, "rev-parse", "main")
+        (self.repo / "peer.txt").write_text("peer\n", encoding="utf-8")
+        _git(self.repo, "add", "peer.txt")
+        _git(self.repo, "commit", "-m", "peer commit on main")
+        merged_sha = _git(self.repo, "rev-parse", "main")
+
+        _git(self.repo, "checkout", "-q", "-b", "unmerged-slot", pre_head)
+        (self.repo / "unmerged.txt").write_text("unmerged\n", encoding="utf-8")
+        _git(self.repo, "add", "unmerged.txt")
+        _git(self.repo, "commit", "-m", "unmerged commit")
+        unmerged_sha = _git(self.repo, "rev-parse", "HEAD")
+        _git(self.repo, "checkout", "-q", "main")
+
+        maint_dir = autopilot.ap_dir(self.sr) / "maintenance"
+        maint_dir.mkdir(parents=True, exist_ok=True)
+        slot_dir = autopilot.active_self_apply_dir(self.sr)
+        slot_dir.mkdir(parents=True, exist_ok=True)
+
+        def _make_raw(slot_id: str, branch: str, target_sha: str) -> tuple[dict, Path]:
+            p = subprocess.Popen([sys.executable, "-c", "pass"])
+            p.wait(timeout=5)
+            mt_path = maint_dir / f"self-apply-{slot_id}.merge_target"
+            mt_path.write_text(target_sha + "\n", encoding="utf-8")
+            ph_path = maint_dir / f"self-apply-{slot_id}.pre_head"
+            ph_path.write_text(pre_head + "\n", encoding="utf-8")
+            slot_path = autopilot.active_self_apply_slot_path(self.sr, slot_id)
+            raw = {
+                "kind": "self-apply",
+                "run_id": slot_id,
+                "repo": str(self.repo),
+                "branch": branch,
+                "pid": p.pid,
+                "pgid": p.pid,
+                "pid_started_at": autopilot.liveness.process_started_at(p.pid),
+                "boot_time": self.reader.boot_time(),
+                "started_at": "2026-12-25T09:00:00Z",
+                "log_path": "",
+                "result_path": str(maint_dir / f"self-apply-{slot_id}.result.json"),
+                "pre_head_path": str(ph_path),
+                "merge_target_path": str(mt_path),
+                "state_path": str(slot_path),
+            }
+            slot_path.write_text(json.dumps(raw), encoding="utf-8")
+            return raw, mt_path
+
+        # (a) Post-merge attribution when target_sha is an ancestor of main
+        raw_a, mt_a = _make_raw("slot-a", "main", merged_sha)
+        view_a, done_a = autopilot._poll_one_self_apply(self.sr, raw_a, reader=self.reader)
+        self.assertIsNone(view_a)
+        self.assertIsNotNone(done_a)
+        self.assertFalse(done_a["result"]["ok"])
+        self.assertEqual(done_a["result"].get("sha"), merged_sha)
+        self.assertFalse(mt_a.exists())
+
+        # (b) Pre-merge non-attribution when a peer merged a different commit on main
+        raw_b, mt_b = _make_raw("slot-b", "unmerged-slot", unmerged_sha)
+        view_b, done_b = autopilot._poll_one_self_apply(self.sr, raw_b, reader=self.reader)
+        self.assertIsNone(view_b)
+        self.assertIsNotNone(done_b)
+        self.assertFalse(done_b["result"]["ok"])
+        self.assertNotIn("sha", done_b["result"])
+        self.assertFalse(mt_b.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

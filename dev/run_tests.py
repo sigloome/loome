@@ -472,7 +472,7 @@ def run_worker(tests_dir: Path) -> int:
 def default_jobs() -> int:
     cpus = max(1, os.cpu_count() or 4)
     env_val = os.environ.get("LOOME_TEST_JOBS", "").strip()
-    if env_val.isdigit():
+    if env_val.isascii() and env_val.isdigit():
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))

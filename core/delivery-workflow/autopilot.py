@@ -849,7 +849,6 @@ def _poll_one_self_apply(
         _terminate_pgid(pgid, grace_s=1.0, pinned=True)
     log_path = raw.get("log_path") or ""
     pre_head = _read_pre_apply_head(sr, raw)
-    _clear_active_self_apply(sr, raw)
     err_detail = f"detached self-apply exited without writing a result (pid {pid}, log: {log_path})"
     synthesized = _attach_post_merge_sha(
         {"ok": False, "code": "apply_error", "detail": err_detail},
@@ -857,6 +856,7 @@ def _poll_one_self_apply(
         pre_head,
         merge_target_path=raw.get("merge_target_path"),
     )
+    _clear_active_self_apply(sr, raw)
     return None, {
         "run_id": raw.get("run_id"),
         "repo": raw.get("repo"),
@@ -8919,6 +8919,8 @@ def _launch_batched_full_suite_async(
 
     spec_path = maint_dir / f"batched-full-suite-{safe_repo}.spec.json"
     result_path = maint_dir / f"batched-full-suite-{safe_repo}.result.json"
+    if result_path.is_symlink():
+        raise OSError(f"refusing symlinked batched-full-suite result file: {result_path}")
     log_path = logs / f"batched-full-suite-{safe_repo}.log"
     for stale in (result_path,):
         try:
@@ -8998,6 +9000,14 @@ def _run_batched_full_suite_worker(spec_path: str) -> int:
     outcome = "error"
     duration_s: float | None = 0.001
     tail = ""
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        raise InterruptedError(f"received signal {signum}")
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    prev_int = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
     try:
         outcome, duration_s, tail = _run_batched_full_suite_cmd(
             Path(spec["repo_path"]),
@@ -9010,6 +9020,9 @@ def _run_batched_full_suite_worker(spec_path: str) -> int:
         outcome = "error"
         duration_s = 0.001
         tail = f"{type(exc).__name__}: {exc}"
+    finally:
+        signal.signal(signal.SIGTERM, prev_term)
+        signal.signal(signal.SIGINT, prev_int)
     payload = {
         "repo_name": spec["repo_name"],
         "head_sha": spec["head_sha"],
@@ -9062,6 +9075,26 @@ def _poll_batched_full_suite_workers(
             recorded_boot=recorded_boot,
             current_boot=boot_now,
         )
+        res_path_str = raw.get("result_path")
+        res_path = Path(res_path_str) if isinstance(res_path_str, str) and res_path_str else None
+        has_result = res_path is not None and res_path.is_file() and not res_path.is_symlink()
+        if proc_state == "live" and has_result:
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                if valid_pid is not None and same_boot:
+                    liveness.try_reap_child(valid_pid)
+                proc_state = liveness.check_process(
+                    valid_pid,
+                    raw.get("pid_started_at"),
+                    recorded_boot=recorded_boot,
+                    current_boot=boot_now,
+                )
+                if proc_state == "exited":
+                    break
+                time.sleep(0.05)
+            if proc_state != "exited":
+                safe_repo = str(raw.get("safe_repo") or full_suite_batch.safe_repo_id(repo_name or "repo"))
+                wake.drop(sr, f"batched-full-suite-{safe_repo}")
         if proc_state != "exited":
             if repo_name:
                 live_repos.add(repo_name)
@@ -9262,8 +9295,8 @@ def _batched_full_suite_phase(
                     "head": head_sha,
                     "pid": launched["pid"],
                 }
+        _record_periodic(sr, "batched_full_suite", now, summary)
 
-    _record_periodic(sr, "batched_full_suite", now, summary)
     out["batched_full_suite"] = summary
 
 

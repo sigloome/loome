@@ -383,7 +383,7 @@ def record_full_result(
                 state["last_change_at"] = None
                 state["pending_commits"] = []
                 state["pending_items"] = []
-        elif outcome in ("failed", "error"):
+        elif outcome != "passed":
             state["last_failed_sha"] = sha
             state["last_failed_at"] = ts
         save_state(state_root, repo, state)

@@ -277,6 +277,31 @@ class BatchedStatePersistenceTests(unittest.TestCase):
         self.assertTrue(d_sched["run"])
         self.assertEqual(d_sched["reason"], "schedule")
 
+    def test_record_full_result_no_tests_enters_failed_cooldown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp) / "state"
+            sr.mkdir()
+            rc = {"full_suite": "batched", "batched": {"quiet_window_s": 60, "max_wait_s": 300, "schedule": "daily"}}
+            t0 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
+            full_suite_batch.record_change(sr, "app", "sha_nt", now=t0)
+            st = full_suite_batch.record_full_result(
+                sr, "app", "sha_nt", duration_s=1.0, outcome="no_tests", now=t0 + dt.timedelta(minutes=1)
+            )
+            self.assertEqual(st["last_failed_sha"], "sha_nt")
+            self.assertEqual(st["last_failed_at"], "2026-12-25T10:01:00Z")
+
+            d_cool = full_suite_batch.should_run_full_suite(
+                rc, st, current_head="sha_nt", active_runs_for_repo=0, now=t0 + dt.timedelta(minutes=30)
+            )
+            self.assertFalse(d_cool["run"])
+            self.assertEqual(d_cool["reason"], "failed_cooldown")
+
+            d_sched = full_suite_batch.should_run_full_suite(
+                rc, st, current_head="sha_nt", active_runs_for_repo=0, now=t0 + dt.timedelta(hours=25)
+            )
+            self.assertTrue(d_sched["run"])
+            self.assertEqual(d_sched["reason"], "schedule")
+
     def test_symlink_rejected_on_state_file_and_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)

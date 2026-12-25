@@ -233,6 +233,10 @@ def _optional_lock(lock_path: Path | None):
     if lock_path is None:
         yield
         return
+    if lock_path.parent.is_symlink():
+        raise OSError(f"refusing symlinked lock parent dir: {lock_path.parent}")
+    if lock_path.is_symlink():
+        raise OSError(f"refusing symlinked lock file: {lock_path}")
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(
         str(lock_path),
@@ -480,7 +484,7 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
                     import full_suite_batch
                     full_suite_batch.record_change(
                         effective_sr,
-                        repo_name or repo.name,
+                        repo_name or ("loome" if is_loome_checkout(repo) else repo.name),
                         target_sha,
                         work_item_ref=work_item_ref,
                     )
@@ -629,7 +633,7 @@ def for_command(repo: Path | None, branch: str, *, origin: str = "accepted") -> 
         sr = None
     lock_path = (sr / "autopilot" / "self-apply.lock") if sr is not None else None
     try:
-        out = apply(repo, branch, origin=origin, merge_lock_path=lock_path, state_root=sr)
+        out = apply(repo, branch, origin=origin, merge_lock_path=lock_path, state_root=sr, repo_name="loome")
     except Exception as exc:  # noqa: BLE001 - the caller gets a code, as in the tick
         raise SelfApplyError("apply_error", f"{type(exc).__name__}: {exc}") from exc
     if not out["ok"]:
