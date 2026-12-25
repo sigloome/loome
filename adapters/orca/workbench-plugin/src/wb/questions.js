@@ -572,7 +572,7 @@
     if (dr && dr.u === q.updated_at && !(dr.choice && q.blocked && q.blocked[dr.choice])) return dr;
     if (!q.answerable) return null;
     const c = q.rec ? q.rec.choice : null;
-    if (q.op.table === 'H6' && (c === 'save and remove' || (q.context.review && q.choices.length > 1))) return null;
+    if (q.op.table === 'H6' && (c === 'save and remove' || (c === CONT && needsOf(q).length > 0) || (q.context.review && q.choices.length > 1))) return null;
     // Pre-select only reversible recommendations; an irreversible one must be picked by the owner.
     return c && cs.includes(c) && effectOf(q, c).rev !== 'irrev' ? { u: q.updated_at, choice: c, src: 'default', f: {} } : null;
   }
@@ -619,12 +619,15 @@
   }
   function fieldVal(q, s, name) { return s && s.f && s.f[name] != null ? s.f[name] : fieldDefault(q, name); }
   const needsOf = q => (q.outcome && Array.isArray(q.outcome.needs) && q.outcome.needs) || [];
+  const needKey = (n, i) => (n && n.id != null && n.id !== '') ? String(n.id) : 'q' + (i + 1);
+  const hasStructuredNeeds = q => !!(q && q.op && q.op.table === 'H6' && needsOf(q).length > 0);
+  const cleanNeedOpt = text => str(text).replace(/\s*[（(]推荐[）)]\s*$/, '');
   function missing(q, s) {
     if (!s || !s.choice) return [];
     if (s.choice === CONT) { // loome takes one answer per question, or a note that covers the rest
       if (one(fieldVal(q, s, 'text'))) return [];
       const ns = needsOf(q);
-      return ns.length ? ns.filter(n => !one(fieldVal(q, s, 'need:' + n.id))).map(n => 'need:' + n.id) : ['text'];
+      return ns.length ? ns.map((n, i) => 'need:' + needKey(n, i)).filter(k => !one(fieldVal(q, s, k))) : ['text'];
     }
     const e = effectOf(q, s.choice);
     return (e.needs || []).filter(n => !one(fieldVal(q, s, n)));
@@ -676,9 +679,8 @@
       h('div', { class: 'wbq-fact decide' }, h('span', { text: '需要你决定' }),
         h('div', { text: '只需确认知晓并保留限制。提交不会授权访问、不会重试，也不会改变关联任务的处理方式。' })));
   }
-  function runBrief(q) {
-    const r = runOf(q) || {}, out = q.outcome || {}, count = needsOf(q).length;
-    const code = q.op.code;
+  function stopReasonText(q) {
+    const r = runOf(q) || {}, out = q.outcome || {}, code = q.op.code;
     const reported = one(out.error?.message || r.host_error || r.error_detail);
     const why = {
       needs_decision: '执行前还缺少你的选择。', timeout: '任务超过运行时限，执行已停止。',
@@ -686,12 +688,17 @@
       head_unreadable: '无法读取工作目录或当前分支，不能确认从哪里继续。',
       runner: '执行程序意外退出，任务没有自动恢复。',
     };
-    const row = (label, value, kind = '') => h('div', { class: 'wbq-fact ' + kind },
-      h('span', { text: label }), h('div', { text: value }));
     let reason = why[code] || CODE_ZH[code] || '执行中断，未记录具体原因。';
     if (code === 'runner' && /quota reached|rate.limit/i.test(reported)) reason = '执行工具的额度或请求频率已达上限，任务中断。';
     if (code === 'runner' && /model is not supported/i.test(reported)) reason = why.model_not_found;
     if (code === 'runner' && /stream disconnected/i.test(reported) && !/model is not supported/i.test(reported)) reason = '执行时连接中断，没有收到完整结果。';
+    return reason;
+  }
+  function runBrief(q) {
+    const r = runOf(q) || {}, out = q.outcome || {}, count = needsOf(q).length;
+    const row = (label, value, kind = '') => h('div', { class: 'wbq-fact ' + kind },
+      h('span', { text: label }), h('div', { text: value }));
+    let reason = stopReasonText(q);
     if (out.structured && out.summary) reason = clip(out.summary, 170);
     if (r.status && !['manual', 'failed'].includes(r.status)) reason = '这条提醒来自先前的中断，任务状态已变为 ' + r.status + '。请先核对最新进度。';
     const decision = q.choices.includes(CONT)
@@ -712,11 +719,13 @@
       row('需要你决定', review && q.choices.includes('keep folder') ? '建议选「保留目录」关闭旧提醒，保留所有文件，不启动新任务。' : decision, 'decide'));
   }
   function whatTitle(q) {
-    if (q.triage?.task) return q.triage.task;
     const r = runOf(q), ref = refOf(q), n = (q.context.denials || []).length || (q.title.match(/(\d+) denied/) || [])[1];
-    switch (baseKey(q.op.key)) {
+    const base = baseKey(q.op.key);
+    // For H6 runs, prefer review title or actual work item / run title over generic triage fallbacks.
+    if (base === 'H6') return q.context.review?.title || (r && runTitle(r)) || q.triage?.task || ((r?.host || '后台') + ' 任务 · ' + ref);
+    if (q.triage?.task) return q.triage.task;
+    switch (base) {
       case 'H4': return `验收分支 ${(r && r.branch) || ref}？`;
-      case 'H6': return q.context.review?.title || (r && runTitle(r)) || ((r?.host || '后台') + ' 任务 · ' + ref);
       case 'H6:prepare': return `${ref} 准备失败，是否让 autopilot 重试？`;
       case 'GATE:notice': return `确认知晓：${ref} 有 ${n || '若干'} 个请求被拒绝`;
       case 'GATE:hard': return q.context.review?.title || (r && runTitle(r)) || (ref + ' · 操作被拒绝');
@@ -1459,23 +1468,33 @@
     }
     renderCard(q, g) {
       const stopped = q.op.table === 'H6', gate = q.op.key === 'GATE:hard';
+      const hasNeeds = hasStructuredNeeds(q);
+      const needs = hasNeeds ? needsOf(q) : [];
       const s = sel(q); const res = results[q.id];
-      const card = h('article', { class: 'wbq-card' + (q.answerable ? '' : ' notice') + (this.focusId === q.id ? ' focus' : '') + (s && s.choice ? ' picked' : ''), 'data-id': q.id, tabindex: '-1',
+      const r = runOf(q);
+      const card = h('article', { class: 'wbq-card' + (q.answerable ? '' : ' notice') + (this.focusId === q.id ? ' focus' : '') + (s && s.choice ? ' picked' : '') + (hasNeeds ? ' wbq-has-needs' : ''), 'data-id': q.id, tabindex: '-1',
         onclick: () => this.focus(q.id, false) });
       card.dataset.version = q.updated_at;
       const sameRun = q.run_id ? ALL.filter(x => x.run_id === q.run_id && matches(this.filter, x)).length : 0;
+      const isBlockedNeeds = hasNeeds && q.outcome && q.outcome.outcome === 'blocked';
+      const kindCls = 'wbq-kind k-' + baseKey(q.op.key).replace(/[^\w]/g, '_') + (isBlockedNeeds ? ' k-H6-blocked' : '');
+      const kindText = hasNeeds
+        ? (isBlockedNeeds ? '受阻' : '待回答') + ' · ' + needs.length + ' 题'
+        : (gate ? '受限操作' : stopped ? runPurpose(q) : KIND_BADGE[baseKey(q.op.key)] || '问题');
+      const statusEl = h('span', { class: 'wbq-st ' + (!q.answerable ? 'notice' : s && s.choice ? 'picked' : 'open'),
+        title: !q.answerable ? '只是通知，没有要选的' : s && s.choice ? '已选好，还没提交；在底部「提交」后才生效' : '还没选',
+        text: !q.answerable ? '仅通知' : s && s.choice ? '已选「' + choiceLabel(s.choice) + '」· 未提交' : (hasNeeds ? '待回答' : '待选择') });
       const top = h('div', { class: 'wbq-ctop' },
-        h('span', { class: 'wbq-kind k-' + baseKey(q.op.key).replace(/[^\w]/g, '_'), text: gate ? '受限操作' : stopped ? runPurpose(q) : KIND_BADGE[baseKey(q.op.key)] || '问题' }),
+        h('span', { class: kindCls, text: kindText }),
         h('span', { class: 'wbq-what', text: whatTitle(q), title: q.title }),
         // The left stripe's meaning, in words: amber = not chosen yet, blue = chosen (draft), grey = notice.
-        h('span', { class: 'wbq-st ' + (!q.answerable ? 'notice' : s && s.choice ? 'picked' : 'open'),
-          title: !q.answerable ? '只是通知，没有要选的' : s && s.choice ? '已选好，还没提交；在底部「提交」后才生效' : '还没选',
-          text: !q.answerable ? '仅通知' : s && s.choice ? '已选「' + choiceLabel(s.choice) + '」· 未提交' : '待选择' }),
+        statusEl,
         h('span', { class: 'wbq-wait', title: '提出于 ' + abs(q.t), text: q.answerable ? '等了 ' + dur(Date.now() - q.t) : rel(q.t) }));
       const wiMeta = q.unpushed ? q.context.work_item : null;
       const meta = h('div', { class: 'wbq-meta' },
         h('span', { class: 'mono', text: q.unpushed ? q.work_item_ref : q.id }),
         !q.unpushed && refOf(q) ? h('span', { text: refOf(q) }) : null,
+        hasNeeds && r && r.branch ? h('span', { class: 'mono', text: r.branch }) : null,
         wiMeta && wiMeta.source ? h('span', { class: 'wbq-chip', text: wiMeta.source }) : null,
         wiMeta && (wiMeta.type || wiMeta.kind) ? h('span', { class: 'wbq-chip', text: KIND_ZH[wiMeta.type || wiMeta.kind] || wiMeta.type || wiMeta.kind }) : null,
         wiMeta && wiMeta.priority ? h('span', { class: 'wbq-chip', text: wiMeta.priority }) : null,
@@ -1484,13 +1503,16 @@
         wiMeta && wiMeta.due ? h('span', { text: '截止 ' + abs(ts(wiMeta.due)) }) : null,
         wiMeta && wiMeta.overdue ? h('span', { class: 'wbq-chip own', text: wiMeta.status === 'needs_info' ? '待补充已超时' : '推迟已到期' }) : null,
         wiMeta && wiMeta.status === 'ready' && wiMeta.questions_open ? h('span', { class: 'wbq-chip own', text: '待回答开工问题' }) : null,
-        stopped ? h('span', { text: [runOf(q)?.host, CODE_ZH[q.op.code]].filter(Boolean).join(' · ') }) :
+        stopped ? h('span', { text: [r?.host, CODE_ZH[q.op.code]].filter(Boolean).join(' · ') }) :
           q.op.gate ? h('span', { class: 'mono', text: q.op.gate }) : null,
         sameRun > 1 && !(g && g.kind === 'run') ? h('button', { class: 'wbq-chip run', title: '切换到按 run 分组', onclick: e => { e.stopPropagation(); this.groupBy = 'run'; this.render(); const el = this.list.querySelector(`[data-g="run:${CSS.escape(q.run_id)}"]`); if (el) el.scrollIntoView({ block: 'start' }); } }, `同一 run 的 ${sameRun} 个问题`) : null,
         s && s.src === 'own' && g && this.groupHasSel(g, q) ? h('span', { class: 'wbq-chip own', text: '已单独修改' }) : null,
         s && s.src === 'group' ? h('span', { class: 'wbq-chip grp', text: '组选择' }) : null,
         res ? h('span', { class: 'wbq-res ' + (RES_ZH[res.status] || RES_ZH.error)[1], title: res.message || '', text: (RES_ZH[res.status] || RES_ZH.error)[0] + (res.message ? '：' + clip(res.message, 60) : '') }) : null);
       if (stopped || gate) card.classList.add('wbq-paused');
+      if (hasNeeds) {
+        return this.renderNeedsCard(q, g, card, top, statusEl, meta);
+      }
       const tri = q.triage;
       if (tri && (!q.managed || tri.sufficient)) {
         const fact = (k,v,c='')=> h('div',{class:'wbq-fact '+c}, h('span',{text:k}),h('div',{text:v}));
@@ -1616,6 +1638,381 @@
             onclick: ev => { ev.stopPropagation(); this.openSheet([q.id]); } }, direct ? '提交' : '提交…')));
       }
       return card;
+    }
+    // Dedicated layout for H6 cards carrying structured outcome.needs: context strip + always-expanded interactive Q&A + subordinate folder actions + single context disclosure.
+    renderNeedsCard(q, g, card, top, statusEl, meta) {
+      const r = runOf(q) || {}, out = q.outcome || {}, needs = needsOf(q), res = results[q.id];
+      const allChoices = choicesOf(q);
+      const canCont = q.answerable && allChoices.includes(CONT);
+      const secondaryChoices = q.answerable ? allChoices.filter(c => c !== CONT) : [];
+
+      // 1. Concise context strip (never shows misleading triage "资料不足" boilerplate).
+      const ctxStrip = h('div', { class: 'wbq-ctx' });
+      if (r.status && !['manual', 'failed'].includes(r.status)) {
+        ctxStrip.append(h('div', { class: 'wbq-ctx-warn', text: '任务状态已变为 ' + r.status + '，这条提醒可能来自先前中断，请先核对最新进度' }));
+      }
+      const summaryText = one(out.summary) || one(q.triage && q.triage.blocker) || stopReasonText(q);
+      ctxStrip.append(h('div', { class: 'wbq-ctx-summary' },
+        h('span', { class: 'wbq-ctx-label', text: '卡点背景' }),
+        h('div', { class: 'wbq-ctx-text', text: summaryText })));
+      const dirty = q.body.match(/(\d+) uncommitted or untracked file/);
+      if (dirty && +dirty[1] > 0) {
+        ctxStrip.append(h('div', { class: 'wbq-ctx-warn', text: '中断时有 ' + dirty[1] + ' 个未提交或未跟踪文件，移除目录前请核对。' }));
+      }
+      if (q.triage && Array.isArray(q.triage.related) && q.triage.related.length) {
+        ctxStrip.append(h('div', { class: 'wbq-ctx-rel' },
+          h('span', { class: 'wbq-ctx-label', text: '相关决定' }),
+          h('div', { class: 'wbq-ctx-text', text: q.triage.related.join(' · ') })));
+      }
+      card.append(top, meta, ctxStrip);
+
+      // 2. Immediately visible, all-expanded interactive Q&A panel (the primary surface of the card).
+      if (canCont) {
+        const qaBox = h('div', { class: 'wbq-qa', onclick: e => e.stopPropagation() });
+        const progressEl = h('span', { class: 'wbq-qa-prog', 'aria-live': 'polite' });
+        const switchBanner = h('div', { class: 'wbq-qa-switch', hidden: true });
+        qaBox.append(
+          h('div', { class: 'wbq-qa-head' }, h('b', { text: '需要回答的问题' }), progressEl),
+          switchBanner);
+
+        const curDraft = sel(q);
+        const values = needs.map((n, i) => fieldVal(q, curDraft, 'need:' + needKey(n, i)));
+        let noteVal = fieldVal(q, curDraft, 'text');
+        const qaList = h('div', { class: 'wbq-qa-list' });
+        const secBtns = [];
+        let secSubmitWrap = null;
+
+        const hintEl = h('span', { class: 'wbq-qa-hint' });
+        const primaryBtn = h('button', {
+          type: 'button',
+          class: 'wbq-primary wbq-qa-go',
+          text: '回答并继续',
+          onclick: ev => {
+            ev.stopPropagation();
+            ensureCont();
+            syncQaUi();
+            this.openSheet([q.id]);
+          },
+        });
+
+        const notifyPeers = () => { for (const inst of instances) if (inst !== this) inst.render(); };
+        const ensureCont = () => {
+          const cur = sel(q);
+          if (!(cur && cur.choice === CONT)) {
+            setSel(q, CONT, 'own');
+            return true;
+          }
+          return false;
+        };
+
+        const syncQaUi = () => {
+          const cur = sel(q);
+          const answered = values.filter(one).length;
+          const allAnswered = answered === needs.length;
+          const hasNote = !!one(noteVal);
+          const ready = allAnswered || hasNote;
+          const isSec = !!(cur && cur.choice && cur.choice !== CONT);
+
+          progressEl.textContent = '已答 ' + answered + ' / ' + needs.length;
+          progressEl.classList.toggle('done', allAnswered);
+          qaBox.classList.toggle('dim', isSec);
+          switchBanner.hidden = !isSec;
+          if (isSec) {
+            switchBanner.textContent = '当前已选「' + choiceLabel(cur.choice) + '」，点击任意选项可切回「回答并继续」';
+          }
+
+          card.classList.toggle('picked', !!(cur && cur.choice));
+          if (cur && cur.choice === CONT) {
+            statusEl.className = 'wbq-st picked';
+            statusEl.textContent = ready ? '已答完 · 未提交' : '已答 ' + answered + '/' + needs.length + ' · 未提交';
+            statusEl.title = '已选好，还没提交；点击「回答并继续」或底部「提交」后才生效';
+          } else if (cur && cur.choice) {
+            statusEl.className = 'wbq-st picked';
+            statusEl.textContent = '已选「' + choiceLabel(cur.choice) + '」· 未提交';
+            statusEl.title = '已选好，还没提交';
+          } else {
+            statusEl.className = 'wbq-st open';
+            statusEl.textContent = '待回答';
+            statusEl.title = '还没选';
+          }
+
+          const pendingNow = !!(results[q.id] && results[q.id].status === 'pending');
+          primaryBtn.disabled = pendingNow || !ready;
+          if (isSec && ready) {
+            hintEl.className = 'wbq-qa-hint';
+            hintEl.textContent = '当前已选「' + choiceLabel(cur.choice) + '」，点此可改用「回答并继续」提交';
+          } else if (ready) {
+            hintEl.className = 'wbq-qa-hint ready';
+            hintEl.textContent = allAnswered
+              ? '已答完 ' + answered + '/' + needs.length + ' 题，提交后将在原目录继续执行'
+              : '已填写补充说明，可直接继续执行';
+          } else {
+            hintEl.className = 'wbq-qa-hint';
+            hintEl.textContent = '请先完成全部 ' + needs.length + ' 题（或填写补充说明）';
+          }
+
+          for (const { choice, btn } of secBtns) {
+            const on = !!(cur && cur.choice === choice);
+            btn.classList.toggle('on', on);
+            btn.setAttribute('aria-pressed', String(on));
+          }
+          if (secSubmitWrap) {
+            secSubmitWrap.hidden = !isSec;
+            const sbtn = secSubmitWrap.querySelector('button.wbq-sec-go');
+            if (sbtn && isSec) {
+              const se = effectOf(q, cur.choice);
+              sbtn.textContent = '提交「' + choiceLabel(cur.choice) + '」';
+              sbtn.className = 'wbq-btn wbq-sec-go ' + (se.rev === 'irrev' ? 'irrev' : 'one');
+              sbtn.disabled = pendingNow;
+            }
+          }
+        };
+
+        needs.forEach((n, i) => {
+          const qk = needKey(n, i);
+          const qText = n.question || n.prompt || '';
+          const choices = Array.isArray(n.options) ? n.options : (Array.isArray(n.choices) ? n.choices : []);
+          const stepEl = h('span', { class: 'wbq-step' });
+          const itemEl = h('div', { class: 'wbq-qa-item', 'data-need-id': qk },
+            h('div', { class: 'wbq-qa-q' }, stepEl, h('div', { class: 'wbq-prompt', text: qText })));
+          const bodyEl = h('div', { class: 'wbq-qa-body' },
+            n.why ? h('div', { class: 'wbq-rationale', text: n.why }) : null);
+
+          const customInput = h('textarea', {
+            class: 'wbq-qa-custom-in',
+            rows: '2',
+            'aria-label': qText || ('第 ' + (i + 1) + ' 题'),
+            placeholder: '写下你的回答',
+            oninput: () => {
+              const v = customInput.value;
+              const switched = one(v) ? ensureCont() : false;
+              values[i] = v;
+              setField(q, 'need:' + qk, v);
+              if (!one(v) && !values.some(one) && !one(noteVal) && sel(q)?.choice === CONT) setSel(q, null, 'own');
+              markItem();
+              syncQaUi();
+              this.renderFoot();
+              this.renderOutline(this.qs());
+              if (switched) notifyPeers();
+            },
+          });
+          const customWrap = h('div', { class: 'wbq-qa-custom-wrap' }, customInput);
+          const optBtns = choices.map(o => {
+            const cleaned = cleanNeedOpt(o);
+            const isRec = n.recommended === o || cleaned !== o;
+            return h('button', {
+              type: 'button',
+              class: 'wbq-answer',
+              'data-need-id': qk,
+              'data-v': o,
+              onclick: ev => {
+                ev.stopPropagation();
+                const cur = sel(q);
+                if (values[i] === o && cur && cur.choice === CONT) {
+                  // Clicking the active option again unselects it.
+                  values[i] = '';
+                  setField(q, 'need:' + qk, '');
+                  if (!values.some(one) && !one(noteVal)) setSel(q, null, 'own');
+                } else {
+                  customWrap.hidden = true;
+                  customInput.value = '';
+                  ensureCont();
+                  values[i] = o;
+                  setField(q, 'need:' + qk, o);
+                }
+                markItem();
+                syncQaUi();
+                this.renderFoot();
+                this.renderOutline(this.qs());
+                notifyPeers();
+              },
+            }, h('span', { text: cleaned }), isRec ? h('span', { class: 'wbq-rec', text: '推荐' }) : null);
+          });
+          const customToggle = h('button', {
+            type: 'button',
+            class: 'wbq-custom',
+            text: '自定义回答',
+            onclick: ev => {
+              ev.stopPropagation();
+              customWrap.hidden = false;
+              ensureCont();
+              values[i] = customInput.value;
+              setField(q, 'need:' + qk, customInput.value);
+              markItem();
+              syncQaUi();
+              this.renderFoot();
+              customInput.focus();
+            },
+          });
+
+          const markItem = () => {
+            const v = values[i], filled = !!one(v);
+            stepEl.textContent = filled ? '✓' : String(i + 1);
+            stepEl.classList.toggle('answered', filled);
+            stepEl.setAttribute('aria-label', '第 ' + (i + 1) + ' 题' + (filled ? '已答' : '未答'));
+            optBtns.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.v === v)));
+            if (choices.length) customToggle.hidden = !customWrap.hidden;
+          };
+
+          customInput.value = choices.includes(values[i]) ? '' : values[i];
+          customWrap.hidden = !!choices.length && !customInput.value;
+          markItem();
+
+          if (optBtns.length) bodyEl.append(h('div', { class: 'wbq-qa-opts' }, ...optBtns));
+          bodyEl.append(customWrap);
+          if (choices.length) bodyEl.append(h('div', { class: 'wbq-qa-custom-row' }, customToggle));
+          itemEl.append(bodyEl);
+          qaList.append(itemEl);
+        });
+        qaBox.append(qaList);
+
+        // Optional note (--text)
+        const noteInput = h('textarea', {
+          class: 'wbq-qa-note-in',
+          rows: '2',
+          placeholder: '补充说明（可选，只填这里也可以直接继续）',
+          oninput: () => {
+            noteVal = noteInput.value;
+            const switched = one(noteVal) ? ensureCont() : false;
+            setField(q, 'text', noteVal);
+            if (!one(noteVal) && !values.some(one) && sel(q)?.choice === CONT) setSel(q, null, 'own');
+            syncQaUi();
+            this.renderFoot();
+            this.renderOutline(this.qs());
+            if (switched) notifyPeers();
+          },
+        });
+        noteInput.value = noteVal;
+        qaBox.append(
+          h('label', { class: 'wbq-qa-note' },
+            h('span', { class: 'wbq-k', text: '补充说明（可选）' }),
+            noteInput),
+          h('div', { class: 'wbq-qa-submit' }, hintEl, primaryBtn));
+        card.append(qaBox);
+
+        // 3. Subordinate secondary folder actions (do not continue run).
+        if (secondaryChoices.length) {
+          const secEffects = {
+            'save and remove': '先在本机保存并核验，成功后删除目录',
+            'keep folder': '保留全部文件，关闭这条提醒',
+            'keep waiting': '关闭提醒，保留文件，不自动重试',
+          };
+          const secList = h('div', { class: 'wbq-sec-list' });
+          for (const c of secondaryChoices) {
+            const e = effectOf(q, c);
+            const keyIdx = allChoices.indexOf(c);
+            const btn = h('button', {
+              type: 'button',
+              class: 'wbq-sec-btn' + (e.rev === 'irrev' ? ' irrev' : ''),
+              'data-choice': c,
+              onclick: ev => { ev.stopPropagation(); this.pickOpt(q, c, g); },
+            },
+            h('div', { class: 'wbq-sec-head' },
+              keyIdx >= 0 && keyIdx < 4 ? h('span', { class: 'wbq-key', text: String(keyIdx + 1) }) : null,
+              h('b', { text: choiceLabel(c) }),
+              e.rev === 'irrev' ? h('span', { class: 'wbq-rev irrev', text: '不可撤销' }) : null),
+            h('span', { class: 'wbq-sec-eff', text: secEffects[c] || e.effect }));
+            secBtns.push({ choice: c, btn });
+            secList.append(btn);
+          }
+          secSubmitWrap = h('div', { class: 'wbq-sec-submit', hidden: true },
+            h('button', {
+              type: 'button',
+              class: 'wbq-btn wbq-sec-go one',
+              onclick: ev => { ev.stopPropagation(); this.openSheet([q.id]); },
+            }, '提交'));
+          card.append(h('div', { class: 'wbq-sec', onclick: e => e.stopPropagation() },
+            h('div', { class: 'wbq-sec-label', text: '其他处理方式（不继续运行）' }),
+            secList,
+            secSubmitWrap));
+        }
+
+        syncQaUi();
+      } else {
+        // Rare edge case: structured needs exist, but CONT is not among available choices.
+        card.append(h('div', { class: 'wbq-qa' },
+          h('div', { class: 'wbq-qa-head' }, h('b', { text: '需要回答的问题' }), h('span', { class: 'wbq-qa-prog', text: needs.length + ' 题' })),
+          h('div', { class: 'wbq-qa-list' }, needs.map((n, i) =>
+            h('div', { class: 'wbq-qa-item' },
+              h('div', { class: 'wbq-qa-q' }, h('span', { class: 'wbq-step', text: String(i + 1) }), h('div', { class: 'wbq-prompt', text: n.question || n.prompt || '' })),
+              n.why ? h('div', { class: 'wbq-qa-body' }, h('div', { class: 'wbq-rationale', text: n.why })) : null)))));
+        if (secondaryChoices.length) {
+          const cur = sel(q);
+          const secEffects = {
+            'save and remove': '先在本机保存并核验，成功后删除目录',
+            'keep folder': '保留全部文件，关闭这条提醒',
+            'keep waiting': '关闭提醒，保留文件，不自动重试',
+          };
+          const secList = h('div', { class: 'wbq-sec-list' }, secondaryChoices.map(c => {
+            const e = effectOf(q, c);
+            const on = !!(cur && cur.choice === c);
+            const keyIdx = allChoices.indexOf(c);
+            return h('button', {
+              type: 'button',
+              class: 'wbq-sec-btn' + (on ? ' on' : '') + (e.rev === 'irrev' ? ' irrev' : ''),
+              'data-choice': c,
+              'aria-pressed': String(on),
+              onclick: ev => { ev.stopPropagation(); this.pickOpt(q, c, g); },
+            },
+            h('div', { class: 'wbq-sec-head' },
+              keyIdx >= 0 && keyIdx < 4 ? h('span', { class: 'wbq-key', text: String(keyIdx + 1) }) : null,
+              h('b', { text: choiceLabel(c) }),
+              e.rev === 'irrev' ? h('span', { class: 'wbq-rev irrev', text: '不可撤销' }) : null),
+            h('span', { class: 'wbq-sec-eff', text: secEffects[c] || e.effect }));
+          }));
+          const secWrap = h('div', { class: 'wbq-sec', onclick: e => e.stopPropagation() },
+            h('div', { class: 'wbq-sec-label', text: '处理方式' }),
+            secList);
+          if (cur && cur.choice) {
+            const se = effectOf(q, cur.choice);
+            secWrap.append(h('div', { class: 'wbq-sec-submit' },
+              h('button', {
+                type: 'button',
+                class: 'wbq-btn wbq-sec-go ' + (se.rev === 'irrev' ? 'irrev' : 'one'),
+                disabled: !!(res && res.status === 'pending'),
+                onclick: ev => { ev.stopPropagation(); this.openSheet([q.id]); },
+              }, '提交「' + choiceLabel(cur.choice) + '」')));
+          }
+          card.append(secWrap);
+        }
+      }
+
+      // 4. Single clean collapsible execution context + ask-agent button.
+      const ctxDet = this.needsContextDetails(q);
+      if (q.answerable) {
+        const st = chatState(q.id);
+        const who = st.activeLabel || st.activePool;
+        const askBtn = h('button', { type: 'button', class: 'wbq-askbtn' + (chatOpen.has(q.id) ? ' on' : ''), 'data-id': q.id, 'aria-expanded': chatOpen.has(q.id) ? 'true' : 'false',
+          title: '和只读 ' + (who || 'agent') + ' 聊聊这个问题（它不会替你作答）', onclick: e => { e.stopPropagation(); toggleChat(q.id); } },
+          '问 ' + (who || 'agent'), st.turns.length ? h('span', { class: 'wbq-muted', text: ' ' + Math.ceil(st.turns.length / 2) }) : null);
+        card.append(h('div', { class: 'wbq-evrow' }, ctxDet, askBtn), h('div', { class: 'wbq-chatslot', 'data-id': q.id }, chatOpen.has(q.id) ? chatBox(q.id) : null));
+        if (chatOpen.has(q.id) && !st.loaded && !st.loading) setTimeout(() => chatLoad(q.id), 0);
+      } else {
+        card.append(ctxDet);
+      }
+
+      for (const [c, why] of Object.entries(q.blocked || {})) {
+        card.append(h('div', { class: 'wbq-blocked', text: '「' + choiceLabel(c) + '」暂不可选：' + why }));
+      }
+      return card;
+    }
+    needsContextDetails(q) {
+      const out = q.outcome || {};
+      const rows = [];
+      const addList = (label, xs) => {
+        if (!Array.isArray(xs) || !xs.length) return;
+        rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: label }), h('ul', { class: 'wbq-asks' }, xs.map(x => h('li', { text: str(x) })))));
+      };
+      addList('已做', out.done);
+      addList('还没做', out.left);
+      if (out.evidence) rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: '依据' }), h('span', { text: str(out.evidence) })));
+      rows.push(...this.evidenceRows(q));
+      const n = rows.length;
+      const det = h('details', { class: 'wbq-ev wbq-ctx-det', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
+        h('summary', { onclick: e => e.stopPropagation() }, '查看执行上下文与原文', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
+      if (n) det.append(h('div', { class: 'wbq-evb' }, rows));
+      else det.append(h('div', { class: 'wbq-muted', text: '没有可显示的上下文。' }));
+      return det;
     }
     groupHasSel(g, q) { return g.kind === 'type'; }
     fields(q, s, names, req) {
@@ -1754,7 +2151,7 @@
         list('还没做', out.left), list('已做', out.done),
         out.evidence ? h('div', null, h('span', { class: 'wbq-k', text: '依据' }), out.evidence) : null);
     }
-    evidence(q) {
+    evidenceRows(q) {
       const r = runOf(q), it = q.context.work_item, den = q.context.denials || [];
       const rows = [];
       const kv = (k, v, mono) => { if (v == null || v === '') return; rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: k }), h('span', { class: mono ? 'mono' : '', text: v }))); };
@@ -1797,6 +2194,10 @@
       if (p.path) kv('调研笔记', p.path, true);
       if (p.asks && p.asks.length) rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: '待你回答' }), h('ol', { class: 'wbq-asks' }, p.asks.map(a => h('li', { text: a.replace(/^\d+[.、]\s*/, '') })))));
       if (q.body) rows.push(h('details', { class: 'wbq-raw-body' }, h('summary', { text: '原文' }), h('pre', { text: q.body })));
+      return rows;
+    }
+    evidence(q) {
+      const rows = this.evidenceRows(q);
       const n = rows.length;
       const det = h('details', { class: 'wbq-ev', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
         h('summary', { onclick: e => e.stopPropagation() }, '证据', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
@@ -1852,7 +2253,7 @@
       const row = ([q, s], kind) => {
         const e = effectOf(q, s.choice); const res = S.results && S.results[q.id];
         const flds = Object.entries(Object.assign({}, ...(e.needs || []).concat(e.optional || []).map(n => ({ [n]: fieldVal(q, s, n) })))).filter(([, v]) => typeof v === 'boolean' ? v : one(v));
-        const replies = s.choice === CONT ? needsOf(q).filter(n => one(fieldVal(q, s, 'need:' + n.id))) : [];
+        const replies = s.choice === CONT ? needsOf(q).map((n, i) => [n, needKey(n, i)]).filter(([, k]) => one(fieldVal(q, s, 'need:' + k))) : [];
         return h('li', { class: 'wbq-srow ' + kind },
           kind === 'irrev' && S.phase === 'review' ? h('input', { type: 'checkbox', checked: !!S.ticks[q.id], title: '确认这一项不可撤销', onchange: ev => { S.ticks[q.id] = ev.target.checked; this.renderSheet(); } }) : null,
           h('div', { class: 'wbq-sbody' },
@@ -1861,10 +2262,10 @@
               flds.length ? h('span', { class: 'wbq-muted', text: ' · ' + flds.map(([k, v]) => FIELD[k].label + '：' + (typeof v === 'boolean' ? '是' : clip(v, 40))).join(' · ') }) : null),
             replies.length ? h('details', { open: items.length === 1 },
               h('summary', { text: '查看 ' + replies.length + ' 项回答' }),
-              h('ol', { class: 'wbq-brief-answers' }, replies.map(n => h('li', null,
-                h('b', { text: clip(n.question, 70) }), h('div', { text: fieldVal(q, s, 'need:' + n.id) }))))) : null,
+              h('ol', { class: 'wbq-brief-answers' }, replies.map(([n, k]) => h('li', null,
+                h('b', { text: clip(n.question || n.prompt || k, 70) }), h('div', { text: fieldVal(q, s, 'need:' + k) }))))) : null,
             h('div', { class: 'wbq-muted', text: e.effect }),
-            kind === 'missing' ? h('div', { class: 'wbq-bad', text: '缺少：' + missing(q, s).map(n => n.startsWith('need:') ? '第 ' + n.slice(6) + ' 题的回答' : FIELD[n].label).join('、') + '，将跳过' }) : null,
+            kind === 'missing' ? h('div', { class: 'wbq-bad', text: '缺少：' + missing(q, s).map(n => n.startsWith('need:') ? '问题 ' + n.slice(5) + ' 的回答' : FIELD[n].label).join('、') + '，将跳过' }) : null,
             res ? h('div', { class: 'wbq-res ' + (RES_ZH[res.status] || RES_ZH.error)[1], text: (RES_ZH[res.status] || RES_ZH.error)[0] + (res.message ? '：' + res.message : '') + (res.applied ? ' · ' + clip(appliedText(res.applied), 120) : '') }) : null));
       };
       const ticked = irr.filter(([q]) => S.ticks[q.id]).length;
@@ -1959,7 +2360,7 @@
           const e = effectOf(q, s.choice);
           const a = { id: q.id, choice: s.choice === '*text' ? one(fieldVal(q, s, 'text')) : s.choice, expect_updated_at: q.updated_at };
           for (const n of (e.needs || []).concat(e.optional || [])) { const v = one(fieldVal(q, s, n)); if (v && !(n === 'text' && s.choice === '*text')) a[n] = v; }
-          if (s.choice === CONT) for (const n of needsOf(q)) { const v = one(fieldVal(q, s, 'need:' + n.id)); if (v) (a.answers = a.answers || {})[n.id] = v; }
+          if (s.choice === CONT) needsOf(q).forEach((n, i) => { const k = needKey(n, i); const v = one(fieldVal(q, s, 'need:' + k)); if (v) (a.answers = a.answers || {})[k] = v; });
           if (e.rev === 'irrev') a.confirm = true;
           return a;
         });
@@ -2052,7 +2453,10 @@
     groupH4(data) { return groupH4Questions(normalize(data)); },
     pending(data) {
       return normalize(data).filter(q => q.answerable && !q.managed).map(q => ({
-        ...q, title:q.triage ? [q.triage.task,q.triage.decision || '背景待核实'].join(' · ') : q.title
+        ...q,
+        title: hasStructuredNeeds(q)
+          ? whatTitle(q) + ' · 待回答 ' + needsOf(q).length + ' 题'
+          : (q.triage ? [q.triage.task, q.triage.decision || '背景待核实'].join(' · ') : q.title),
       }));
     },
     panelOpen() { return !!(panelEl && panelEl.classList.contains('open')); },

@@ -189,6 +189,31 @@ class StatusTests(WorkbenchCase):
         rendered = self.ok("workbench", "render")
         self.assertTrue(Path(rendered["path"]).is_file())
 
+    def test_wi_74b49af0_dashboard_h6_needs_enrichment_is_read_only(self):
+        """[WI-74b49af0] `status --view dashboard` enriches run-backed HITL items without mutating state."""
+        item = self.seed()
+        hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Run needs decision",
+            choices=["answer and continue", "keep folder"],
+            gate="H6",
+            origin={"kind": "run", "mode": "question", "run_id": "run-20261208000000-aaaaaa"},
+            outcome={
+                "structured": True,
+                "summary": "Waiting on export format choice.",
+                "needs": [{"id": "q1", "question": "Format?", "why": "Ambiguous spec", "options": ["CSV", "XLSX"]}],
+            },
+        )
+        before = tree(self.sr)
+        dash = self.ok("status", "--view", "dashboard")
+        self.assertEqual(tree(self.sr), before)
+        enriched = [n for n in dash["needs_me"] if (n.get("outcome") or {}).get("needs")]
+        self.assertEqual(len(enriched), 1)
+        self.assertEqual(enriched[0]["work_item_ref"], item["alias"])
+        self.assertEqual(enriched[0]["work_item_title"], "export fails")
+        self.assertEqual(enriched[0]["branch"], "autopilot/WI-1")
+
 
     def test_wb_ac17_the_open_intake_list_is_capped_unless_full(self):
         """[WB.AC17] counts cover every item; 25 per state are listed, plus those a run or decision names."""

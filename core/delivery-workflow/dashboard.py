@@ -142,6 +142,7 @@ def _build_needs_and_notices(
     hitl_items: list[dict],
     session_work_items: list[dict],
     runs_by_id: dict[str, dict],
+    wi_by_ref: dict[str, dict] | None = None,
 ) -> tuple[list[dict], list[dict]]:
     needs_me: list[dict] = []
     notices: list[dict] = []
@@ -164,23 +165,36 @@ def _build_needs_and_notices(
         run = runs_by_id.get(origin.get("run_id") or "")
         if origin.get("ref"):
             represented_refs.add(str(origin["ref"]))
-        needs_me.append(
-            {
-                "kind": "hitl",
-                "id": h["id"],
-                "hitl_type": h.get("hitl_type"),
-                "title": h.get("title"),
-                "urgency": h.get("urgency") or "normal",
-                "deadline": h.get("deadline"),
-                "choices": list(h.get("choices") or []),
-                "recommended": h.get("recommended"),
-                "origin": origin,
-                "outcome": h.get("outcome"),
-                "gate": h.get("gate"),
-                "created_at": h.get("created_at"),
-                "open": list((run or {}).get("open") or []),
-            }
-        )
+        entry: dict[str, Any] = {
+            "kind": "hitl",
+            "id": h["id"],
+            "hitl_type": h.get("hitl_type"),
+            "title": h.get("title"),
+            "urgency": h.get("urgency") or "normal",
+            "deadline": h.get("deadline"),
+            "choices": list(h.get("choices") or []),
+            "recommended": h.get("recommended"),
+            "origin": origin,
+            "outcome": h.get("outcome"),
+            "gate": h.get("gate"),
+            "created_at": h.get("created_at"),
+            "open": list((run or {}).get("open") or []),
+        }
+        if origin.get("run_id"):
+            raw_wi_ref = (run or {}).get("work_item_ref") or origin.get("ref")
+            wi_item = (wi_by_ref or {}).get(str(raw_wi_ref)) if raw_wi_ref else None
+            entry["work_item_ref"] = (
+                (wi_item.get("number") or wi_item.get("alias") or wi_item.get("id"))
+                if wi_item
+                else raw_wi_ref
+            )
+            entry["work_item_title"] = (
+                (wi_item.get("title") if wi_item else None)
+                or (run or {}).get("task_title")
+                or (run or {}).get("work_item_title")
+            )
+            entry["branch"] = (run or {}).get("branch")
+        needs_me.append(entry)
 
     for issue in session_work_items:
         gate = issue.get("gate")
@@ -400,7 +414,17 @@ def from_snapshot(
     wi_referenced = wi_section.get("referenced") or []
     worktrees = linked.get("worktrees") or []
 
-    needs_me, notices = _build_needs_and_notices(hitl_items, session_work_items, runs_by_id)
+    wi_by_ref: dict[str, dict] = {}
+    for wi in [*(wi_referenced or ()), *(wi_open or ())]:
+        if not isinstance(wi, dict):
+            continue
+        for key in (wi.get("id"), wi.get("alias"), wi.get("number"), wi.get("full_number")):
+            if key:
+                wi_by_ref[str(key)] = wi
+
+    needs_me, notices = _build_needs_and_notices(
+        hitl_items, session_work_items, runs_by_id, wi_by_ref=wi_by_ref
+    )
     seen_notices = {n["id"] for n in notices}
     for n in snap_notices:
         if isinstance(n, dict) and n.get("id") and n["id"] not in seen_notices:

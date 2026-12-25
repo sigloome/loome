@@ -203,7 +203,18 @@ input, select {
   background: var(--bg); color: var(--text); border: 1px solid var(--border);
   border-radius: 6px; padding: 5px 8px; font-size: 13px; width: 100%; margin-top: 4px;
 }
-.q-block { margin: 8px 0; padding: 8px; background: var(--surface-2); border-radius: 6px; }
+.q-block { margin: 8px 0; padding: 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
+.q-ctx { margin: 8px 0; padding: 8px 10px; background: var(--surface-2); border-left: 3px solid var(--accent); border-radius: 6px; font-size: 13px; }
+.q-why { margin: 4px 0 8px; }
+.q-opts { display: grid; gap: 6px; margin-top: 6px; }
+.q-opt {
+  display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px;
+  background: var(--surface); border: 1px solid var(--border); border-radius: 6px; cursor: pointer;
+}
+.q-opt:hover { border-color: var(--accent); }
+.q-opt input[type="radio"] { width: auto; margin: 3px 0 0; flex: none; }
+.q-opt .badge { margin-left: auto; flex: none; }
+.q-custom { margin-top: 6px; }
 .run-row {
   display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
   gap: 8px; padding: 8px; margin-top: 6px; background: var(--surface-2); border-radius: 6px;
@@ -391,14 +402,50 @@ function renderNeeds(d) {
         `<div class="muted">Stage: ${esc(item.stage)} · Remaining AC: ${esc((item.remaining_ac || []).join(', ') || 'none')}</div></div>`;
     }
     const qs = (item.outcome && item.outcome.needs) || [];
-    const qHtml = qs.map((q, idx) => {
-      const qid = q.id || ('q' + (idx + 1));
-      const opts = q.choices || q.options || [];
-      const ctrl = opts.length
-        ? `<select data-qid="${esc(qid)}">${opts.map(o => `<option value="${esc(o)}"${o === q.recommended ? ' selected' : ''}>${esc(o)}</option>`).join('')}</select>`
-        : `<input data-qid="${esc(qid)}" placeholder="Answer...">`;
-      return `<div class="q-block"><div><strong>${esc(qid)}</strong>: ${esc(q.question || q.prompt || '')}</div>${ctrl}</div>`;
-    }).join('');
+    const choiceLabel = {
+      'answer and continue': '回答并继续',
+      'save and remove': '保存后删除目录',
+      'keep folder': '保留目录',
+      'keep waiting': '知道了，先留着',
+    };
+    const cleanOpt = o => String(o || '').replace(/\s*[（(]推荐[）)]\s*$/, '');
+    if (qs.length > 0) {
+      const displayTitle = [item.work_item_ref, item.work_item_title].filter(Boolean).join(' · ') || item.title;
+      const summaryHtml = item.outcome && item.outcome.summary
+        ? `<div class="q-ctx"><strong>背景：</strong>${esc(item.outcome.summary)}</div>` : '';
+      const qHtml = qs.map((q, idx) => {
+        const qid = q.id || ('q' + (idx + 1));
+        const opts = q.options || q.choices || [];
+        const whyHtml = q.why ? `<div class="q-why muted">${esc(q.why)}</div>` : '';
+        let ctrl = '';
+        if (opts.length) {
+          const radios = opts.map(o => {
+            const cleaned = cleanOpt(o);
+            const isRec = o === q.recommended || cleaned !== String(o || '');
+            return `<label class="q-opt"><input type="radio" name="q-${esc(item.id)}-${esc(qid)}" data-qid="${esc(qid)}" value="${esc(o)}"${o === q.recommended ? ' checked' : ''}><span>${esc(cleaned)}</span>${isRec ? '<span class="badge ok">推荐</span>' : ''}</label>`;
+          }).join('');
+          ctrl = `<div class="q-opts">${radios}</div>` +
+            `<input class="q-custom" data-qid-custom="${esc(qid)}" placeholder="自定义回答（填写此项将覆盖上面选项）...">`;
+        } else {
+          ctrl = `<input data-qid="${esc(qid)}" placeholder="写下你的回答...">`;
+        }
+        return `<div class="q-block"><div><strong>${idx + 1}. ${esc(q.question || q.prompt || '')}</strong></div>${whyHtml}${ctrl}</div>`;
+      }).join('');
+      const ordered = (item.choices || []).slice().sort((a, b) => (a === 'answer and continue' ? -1 : b === 'answer and continue' ? 1 : 0));
+      const choices = ordered.map(ch => {
+        const cls = ch === 'answer and continue' ? 'primary' : '';
+        return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(choiceLabel[ch] || ch)}</button>`;
+      }).join(' ');
+      const metaBadges = [
+        `<span class="badge">${esc(item.id)}</span>`,
+        item.branch ? `<span class="badge"><code>${esc(item.branch)}</code></span>` : '',
+        `<span class="badge warn">待回答 · ${qs.length} 题</span>`,
+      ].filter(Boolean).join('');
+      return `<div class="card" data-card-id="${esc(item.id)}">` +
+        `<div class="row between"><div class="card-title">${esc(displayTitle)}</div>` +
+        `<div class="row">${metaBadges}</div></div>` +
+        `${summaryHtml}${qHtml}<input data-note placeholder="补充说明（可选，--text）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
+    }
     const choices = (item.choices || []).map(ch => {
       const cls = ch === item.recommended ? 'primary' : '';
       return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(ch)}</button>`;
@@ -407,7 +454,7 @@ function renderNeeds(d) {
       `<div class="row between"><div class="card-title">${esc(item.id)} · ${esc(item.title)}</div>` +
       `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
       `<div class="muted">${esc(item.hitl_type)}${item.recommended ? ' · recommended: ' + esc(item.recommended) : ''}</div>` +
-      `${qHtml}<input data-note placeholder="Optional note (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
+      `<input data-note placeholder="Optional note (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
   }).join('');
   el.innerHTML = h4Html + restHtml;
 }
@@ -660,6 +707,26 @@ document.getElementById('btn-theme').addEventListener('click', () => {
 });
 const savedTheme = localStorage.getItem('loome_theme');
 if (savedTheme) document.documentElement.setAttribute('data-theme', savedTheme);
+document.addEventListener('change', ev => {
+  const t = ev.target;
+  if (t && t.matches && t.matches('input[type="radio"][data-qid]')) {
+    const card = t.closest('[data-card-id]');
+    if (!card) return;
+    card.querySelectorAll('[data-qid-custom]').forEach(inp => {
+      if (inp.dataset.qidCustom === t.dataset.qid) inp.value = '';
+    });
+  }
+});
+document.addEventListener('input', ev => {
+  const t = ev.target;
+  if (t && t.dataset && t.dataset.qidCustom && t.value.trim()) {
+    const card = t.closest('[data-card-id]');
+    if (!card) return;
+    card.querySelectorAll('input[type="radio"][data-qid]').forEach(r => {
+      if (r.dataset.qid === t.dataset.qidCustom) r.checked = false;
+    });
+  }
+});
 document.addEventListener('click', async ev => {
   const t = ev.target;
   try {
@@ -678,8 +745,16 @@ document.addEventListener('click', async ev => {
       const answers = {};
       if (choice === 'answer and continue') {
         card.querySelectorAll('[data-qid]').forEach(inp => {
+          if (inp.type === 'radio') {
+            if (inp.checked && (inp.value || '').trim()) answers[inp.dataset.qid] = inp.value.trim();
+            return;
+          }
           const val = (inp.value || '').trim();
           if (val) answers[inp.dataset.qid] = val;
+        });
+        card.querySelectorAll('[data-qid-custom]').forEach(inp => {
+          const val = (inp.value || '').trim();
+          if (val) answers[inp.dataset.qidCustom] = val;
         });
       }
       const noteEl = card.querySelector('[data-note]');

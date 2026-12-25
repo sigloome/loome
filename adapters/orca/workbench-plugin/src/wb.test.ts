@@ -1541,3 +1541,466 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
   assert.equal(fbGroups.length, 1, 'client fallback must resolve parent through open work_items even when links.work_item_by_id omits parent')
   assert.equal((fbGroups[0].root_work_item as Record<string, unknown>).id, 'wi-epic')
 })
+
+test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible meta, all-expanded Q&A, auto-select CONT, and secondary folder actions', async () => {
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const needsCss = await readFile(path.join('src', 'wb', 'needs.css'), 'utf8')
+  assert.ok(needsCss.includes('.wbq-qa-item') && needsCss.includes('.wbq-sec-btn'), 'needs.css missing H6 Q&A styles')
+
+  interface QEl {
+    tagName: string
+    className: string
+    hidden: boolean
+    open?: boolean
+    disabled?: boolean
+    value: string
+    type: string
+    isConnected: boolean
+    dataset: Record<string, string>
+    attrs: Record<string, string>
+    style: Record<string, string>
+    children: QEl[]
+    parentNode: QEl | null
+    _text: string
+    textContent: string
+    classList: {
+      add: (...cls: string[]) => void
+      remove: (...cls: string[]) => void
+      toggle: (cls: string, force?: boolean) => void
+      contains: (cls: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | undefined
+    append: (...nodes: Array<QEl | string | null>) => void
+    prepend: (...nodes: Array<QEl | string | null>) => void
+    replaceChildren: (...nodes: Array<QEl | string | null>) => void
+    querySelectorAll: (sel: string) => QEl[]
+    querySelector: (sel: string) => QEl | null
+    closest: (sel: string) => QEl | null
+    focus: () => void
+    scrollIntoView: () => void
+    getClientRects: () => Array<unknown>
+    listeners: Record<string, Array<(ev: unknown) => unknown>>
+    addEventListener: (ev: string, fn: (ev: unknown) => unknown) => void
+    click: () => void
+    input: (val: string) => void
+    remove: () => void
+    all: QEl[]
+  }
+
+  const matchesSel = (el: QEl, sel: string): boolean => {
+    const parts = sel.split(/(?=[.#\[])/)
+    for (const p of parts) {
+      if (!p) continue
+      if (p.startsWith('.')) {
+        if (!el.classList.contains(p.slice(1))) return false
+      } else if (p.startsWith('[')) {
+        const m = p.match(/^\[([^=\]]+)(?:="([^"]*)")?\]$/)
+        if (!m) return false
+        const [, k, v] = m
+        const actual = k.startsWith('data-')
+          ? el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())]
+          : el.attrs[k]
+        if (v !== undefined ? actual !== v : actual === undefined) return false
+      } else {
+        if (el.tagName !== p.toUpperCase()) return false
+      }
+    }
+    return true
+  }
+  const collect = (root: QEl, sel: string, out: QEl[] = []): QEl[] => {
+    for (const c of root.children) {
+      if (matchesSel(c, sel)) out.push(c)
+      collect(c, sel, out)
+    }
+    return out
+  }
+  class MockNode {}
+  const makeEl = (tag: string): QEl => {
+    const el: QEl = Object.assign(Object.create(MockNode.prototype), {
+      tagName: tag.toUpperCase(),
+      className: '',
+      hidden: false,
+      disabled: false,
+      value: '',
+      type: '',
+      isConnected: true,
+      dataset: {},
+      attrs: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      _text: '',
+      classList: {
+        add(...cls: string[]) {
+          const s = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) s.add(c)
+          el.className = Array.from(s).join(' ')
+        },
+        remove(...cls: string[]) {
+          const r = new Set(cls)
+          el.className = el.className.split(/\s+/).filter((c) => c && !r.has(c)).join(' ')
+        },
+        toggle(cls: string, force?: boolean) {
+          const has = el.classList.contains(cls)
+          const next = force === undefined ? !has : Boolean(force)
+          if (next) el.classList.add(cls)
+          else el.classList.remove(cls)
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls)
+        }
+      },
+      setAttribute(k: string, v: string) {
+        this.attrs[k] = String(v)
+        if (k === 'open') this.open = true
+        if (k === 'hidden') this.hidden = true
+        if (k === 'class') this.className = String(v)
+        if (k.startsWith('data-')) {
+          const dk = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())
+          this.dataset[dk] = String(v)
+        }
+      },
+      getAttribute(k: string) {
+        return this.attrs[k]
+      },
+      append(...nodes: Array<QEl | string | null>) {
+        for (const n of nodes) {
+          if (!n) continue
+          if (typeof n === 'string') {
+            const t = makeEl('#text')
+            t.textContent = n
+            t.parentNode = this
+            this.children.push(t)
+          } else {
+            n.parentNode = this
+            this.children.push(n)
+          }
+        }
+      },
+      prepend(...nodes: Array<QEl | string | null>) {
+        const added: QEl[] = []
+        for (const n of nodes) {
+          if (!n) continue
+          if (typeof n === 'string') {
+            const t = makeEl('#text')
+            t.textContent = n
+            t.parentNode = this
+            added.push(t)
+          } else {
+            n.parentNode = this
+            added.push(n)
+          }
+        }
+        this.children.unshift(...added)
+      },
+      replaceChildren(...nodes: Array<QEl | string | null>) {
+        this.children = []
+        this.append(...nodes)
+      },
+      querySelectorAll(sel: string) {
+        return collect(this, sel)
+      },
+      querySelector(sel: string) {
+        return collect(this, sel)[0] || null
+      },
+      closest(sel: string) {
+        let cur: QEl | null = this
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      },
+      focus() {},
+      scrollIntoView() {},
+      getClientRects() {
+        return [{ width: 100, height: 100 }]
+      },
+      listeners: {},
+      addEventListener(ev: string, fn: (ev: unknown) => unknown) {
+        if (!this.listeners[ev]) this.listeners[ev] = []
+        this.listeners[ev].push(fn)
+      },
+      click() {
+        const ev = { stopPropagation() {}, preventDefault() {} }
+        for (const fn of this.listeners.click || []) fn(ev)
+      },
+      input(val: string) {
+        this.value = val
+        const ev = { target: this, stopPropagation() {} }
+        for (const fn of this.listeners.input || []) fn(ev)
+      },
+      remove() {}
+    })
+    Object.defineProperties(el, {
+      textContent: {
+        get() {
+          return this.children.length ? this.children.map((c: QEl) => c.textContent).join('') : this._text
+        },
+        set(v: string) {
+          this.children = []
+          this._text = v == null ? '' : String(v)
+        },
+        enumerable: true,
+        configurable: true
+      },
+      all: {
+        get() {
+          const out: QEl[] = [this]
+          for (const c of this.children) out.push(...c.all)
+          return out
+        },
+        enumerable: true,
+        configurable: true
+      }
+    })
+    return el
+  }
+
+  const storage = new Map<string, string>()
+  const posted: Array<{ url: string; body: Record<string, unknown> }> = []
+  const mockWindow: Record<string, unknown> = {
+    addEventListener() {},
+    WBData: { changed: async () => true },
+    WBRequest: async (url: string, opts: { body?: string }) => {
+      const body = JSON.parse(opts.body || '{}')
+      posted.push({ url, body })
+      const answers = (body.answers || []) as Array<{ id: string }>
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: answers.map((a) => ({ id: a.id, ok: true, status: 'answered', message: '', applied: { status: 'closed' } }))
+        })
+      }
+    }
+  }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      activeElement: null,
+      createElement: makeEl,
+      createDocumentFragment: () => makeEl('#fragment'),
+      createTextNode: (s: string) => s,
+      body: makeEl('body'),
+      addEventListener() {}
+    },
+    Node: MockNode,
+    location: { search: '' },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) }
+    },
+    CSS: { escape: (s: string) => s },
+    getComputedStyle: () => ({ overflowY: 'visible', display: 'block' }),
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 0,
+    clearInterval() {},
+    Date, Math, JSON, Object, Array, Map, Set, String, Number, RegExp, Promise, console
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(qJs, sandbox, { filename: 'questions.js' })
+  const WBQ = (sandbox.window as Record<string, unknown>).WBQuestions as {
+    mount: (c: QEl, d: unknown, o: unknown) => { list: QEl; foot: QEl; render: () => void }
+    pending: (d: unknown) => Array<{ id: string; title: string }>
+  }
+
+  const longSummary = '已完成接口与数据结构调研，但在落地导出能力前有两个产品与实现分支必须由你确认；其中第二项涉及兼容旧版客户端缓存格式与新增字段默认值，决定后会直接完成剩余实现并补齐单测。' +
+    '同时已排查现有定时导出任务、历史归档文件和权限校验路径，确认本次改造不会影响既有导出接口的向后兼容，只需要确认默认文件格式以及是否保留旧缓存迁移脚本即可推进。' +
+    '（额外补充细节以验证超过 170 字的完整上下文不会被强行截断，让用户一眼看懂来龙去脉。）'
+  assert.ok(longSummary.length > 170, 'longSummary must exceed legacy 170-char clip limit')
+
+  const data = {
+    questions: [
+      {
+        id: 'H-needs-1',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-1 needs a person (needs_decision)',
+        body: 'Run r-1 is `manual`: needs_decision. Unsaved work: 2 uncommitted or untracked file(s).',
+        choices: ['answer and continue', 'save and remove', 'keep folder'],
+        recommended: 'answer and continue',
+        created_at: '2026-12-24T01:00:00Z',
+        updated_at: '2026-12-24T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'run-needs-1' },
+        outcome: {
+          structured: true,
+          outcome: 'needs_decision',
+          summary: longSummary,
+          done: ['已核对现有导出服务'],
+          left: ['落地选中格式并补充测试'],
+          evidence: 'src/export.py:42',
+          needs: [
+            {
+              id: 'q1',
+              question: '导出文件采用哪种默认格式？',
+              why: '需求文档未明确 CSV 还是 XLSX。',
+              options: ['CSV（推荐）', 'XLSX'],
+              recommended: 'CSV（推荐）'
+            },
+            {
+              id: 'q2',
+              question: '旧版客户端缓存是否需要兼容迁移？',
+              why: '不兼容会触发旧客户端重新拉取。',
+              options: ['兼容旧缓存', '直接切换新格式']
+            }
+          ]
+        },
+        context: {
+          triage: {
+            sufficient: false,
+            task: '后台任务进度核查',
+            blocker: 'old triage blocker',
+            related: ['D-1234']
+          },
+          run: {
+            run_id: 'run-needs-1',
+            status: 'manual',
+            host: 'codex',
+            branch: 'feat/WI-EXPORT',
+            work_item_ref: 'WI-EXPORT',
+            work_item_label: 'WI-EXPORT',
+            task_title: '优化示例商城导出格式与缓存兼容'
+          }
+        }
+      },
+      {
+        id: 'H-blocked-2',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-2 needs a person (blocked)',
+        body: 'Run r-2 is `manual`: blocked.',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-24T02:00:00Z',
+        updated_at: '2026-12-24T02:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'run-blocked-2' },
+        outcome: {
+          structured: true,
+          outcome: 'blocked',
+          summary: '缺少测试环境凭证，需要提供临时测试账号。',
+          needs: [
+            { id: 'cred', question: '请提供测试环境租户 ID', why: '用于执行集成测试' }
+          ]
+        },
+        context: {
+          run: {
+            run_id: 'run-blocked-2',
+            status: 'manual',
+            host: 'claude-code',
+            branch: 'fix/WI-CRED',
+            work_item_label: 'WI-CRED',
+            task_title: '补齐集成测试配置'
+          }
+        }
+      }
+    ]
+  }
+
+  // WBQuestions.pending uses real run title rather than generic triage fallback
+  const pend = WBQ.pending(data)
+  assert.ok(pend[0].title.includes('优化示例商城导出格式与缓存兼容'), 'pending title should use run.task_title')
+  assert.equal(pend[0].title.includes('后台任务进度核查'), false)
+  assert.equal(pend[0].title.includes('背景待核实'), false)
+
+  const container = makeEl('div')
+  const inst = WBQ.mount(container, data, { mode: 'inline', outline: false, keyboard: false })
+  const card1 = inst.list.querySelector('.wbq-card[data-id="H-needs-1"]')!
+  assert.ok(card1, 'H-needs-1 card must render')
+  assert.ok(card1.classList.contains('wbq-has-needs'), 'card1 must have wbq-has-needs class')
+
+  // 1. Accurate title & badge, zero misleading 资料不足 / 查看任务来源 boilerplate
+  assert.equal(card1.querySelector('.wbq-what')!.textContent, '优化示例商城导出格式与缓存兼容')
+  assert.equal(card1.querySelector('.wbq-kind')!.textContent, '待回答 · 2 题')
+  assert.equal(card1.textContent.includes('资料不足'), false, 'must never show 资料不足 when outcome.needs is present')
+  assert.equal(card1.textContent.includes('后台任务进度核查'), false, 'generic triage.task must not override run.task_title')
+  assert.equal(card1.textContent.includes('查看任务来源'), false, 'meta must not be hidden inside 查看任务来源')
+
+  // 2. Always-visible meta directly on card (ID, WI ref, branch, host)
+  const meta1 = card1.querySelector('.wbq-meta')!
+  assert.ok(meta1.textContent.includes('H-needs-1'), 'meta must include H-needs-1')
+  assert.ok(meta1.textContent.includes('WI-EXPORT'), 'meta must include WI-EXPORT')
+  assert.ok(meta1.textContent.includes('feat/WI-EXPORT'), 'meta must include branch')
+  assert.ok(meta1.textContent.includes('codex'), 'meta must include host')
+
+  // 3. Full untruncated context strip + dirty file note + related decisions
+  const ctx1 = card1.querySelector('.wbq-ctx')!
+  assert.ok(ctx1.textContent.includes(longSummary), 'outcome.summary must not be truncated to 170 chars')
+  assert.ok(ctx1.textContent.includes('2 个未提交或未跟踪文件'), 'ctx must include dirty file note')
+  assert.ok(ctx1.textContent.includes('D-1234'), 'ctx must include related decision')
+
+  // 4. All questions expanded immediately without clicking 回答并继续 first
+  const qaItems = card1.querySelectorAll('.wbq-qa-item')
+  assert.equal(qaItems.length, 2, 'all 2 questions must be visible simultaneously')
+  assert.equal(card1.querySelectorAll('details.wbq-need').length, 0, 'must not collapse questions into single-open accordion')
+  assert.ok(qaItems[0].textContent.includes('导出文件采用哪种默认格式？'), 'Q1 question visible')
+  assert.ok(qaItems[0].textContent.includes('需求文档未明确 CSV 还是 XLSX。'), 'Q1 why visible')
+  assert.ok(qaItems[1].textContent.includes('旧版客户端缓存是否需要兼容迁移？'), 'Q2 question visible')
+  assert.equal(card1.querySelector('.wbq-qa-prog')!.textContent, '已答 0 / 2')
+  const primaryGo = card1.querySelector('.wbq-qa-go')!
+  assert.equal(primaryGo.disabled, true, 'primary submit button starts disabled until questions are answered')
+
+  // Single collapsible context disclosure
+  const ctxDets = card1.querySelectorAll('details.wbq-ctx-det')
+  assert.equal(ctxDets.length, 1)
+  assert.ok(ctxDets[0].textContent.includes('查看执行上下文与原文'), 'ctx details summary')
+  assert.ok(ctxDets[0].textContent.includes('已核对现有导出服务'), 'ctx details done')
+  assert.ok(ctxDets[0].textContent.includes('src/export.py:42'), 'ctx details evidence')
+
+  // 5. Clicking Q1 option auto-selects CONT and updates progress & status pill
+  const q1CsvBtn = card1.querySelector('button.wbq-answer[data-need-id="q1"][data-v="CSV（推荐）"]')!
+  assert.ok(q1CsvBtn.textContent.includes('推荐'), 'recommended pill visible')
+  q1CsvBtn.click()
+  assert.equal(card1.querySelector('.wbq-qa-prog')!.textContent, '已答 1 / 2')
+  assert.equal(card1.querySelector('.wbq-st')!.textContent, '已答 1/2 · 未提交')
+  assert.equal(q1CsvBtn.getAttribute('aria-pressed'), 'true')
+  assert.equal(primaryGo.disabled, true, 'still disabled when 1/2 answered and no note')
+
+  // 6. Switching to secondary action keep folder and back to CONT via clicking Q2 option
+  const keepBtn = card1.querySelector('button.wbq-sec-btn[data-choice="keep folder"]')!
+  keepBtn.click()
+  const card1AfterKeep = inst.list.querySelector('.wbq-card[data-id="H-needs-1"]')!
+  assert.equal(card1AfterKeep.querySelector('.wbq-st')!.textContent, '已选「保留目录」· 未提交')
+  assert.ok(card1AfterKeep.querySelector('.wbq-qa')!.classList.contains('dim'), 'qa box dims when secondary action chosen')
+  assert.equal(card1AfterKeep.querySelector('.wbq-sec-submit')!.hidden, false)
+
+  // Clicking Q2 option switches seamlessly back to CONT while preserving Q1 draft
+  const q2OptBtn = card1AfterKeep.querySelector('button.wbq-answer[data-need-id="q2"][data-v="兼容旧缓存"]')!
+  q2OptBtn.click()
+  assert.equal(card1AfterKeep.querySelector('.wbq-qa-prog')!.textContent, '已答 2 / 2')
+  assert.equal(card1AfterKeep.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
+  assert.equal(card1AfterKeep.querySelector('.wbq-qa')!.classList.contains('dim'), false)
+  assert.equal(card1AfterKeep.querySelector('.wbq-sec-submit')!.hidden, true)
+  const goAfter = card1AfterKeep.querySelector('.wbq-qa-go')!
+  assert.equal(goAfter.disabled, false, 'primary submit button enables once all questions are answered')
+
+  // 7. Submit produces exact postAnswers payload
+  goAfter.click()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(posted.length, 1)
+  assert.equal(posted[0].url, '/api/answer')
+  assert.deepEqual(posted[0].body, {
+    answers: [{
+      id: 'H-needs-1',
+      choice: 'answer and continue',
+      expect_updated_at: '2026-12-24T01:00:00Z',
+      answers: { q1: 'CSV（推荐）', q2: '兼容旧缓存' }
+    }]
+  })
+
+  // 8. Blocked card shows 受阻 · 1 题 badge and directly visible free-text textarea
+  const card2 = inst.list.querySelector('.wbq-card[data-id="H-blocked-2"]')!
+  assert.equal(card2.querySelector('.wbq-kind')!.textContent, '受阻 · 1 题')
+  const ta2 = card2.querySelector('textarea.wbq-qa-custom-in')!
+  assert.equal(ta2.closest('.wbq-qa-custom-wrap')!.hidden, false, 'no-option question shows textarea directly')
+  ta2.input('tenant-007')
+  assert.equal(card2.querySelector('.wbq-qa-prog')!.textContent, '已答 1 / 1')
+  assert.equal(card2.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
+  assert.equal(card2.querySelector('.wbq-qa-go')!.disabled, false)
+})

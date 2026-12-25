@@ -240,6 +240,54 @@ class DashboardProjectionTests(WorkbenchCase):
         self.assertEqual(out_tsv["upgrades"][0]["id"], "tsv-1")
         self.assertTrue(out_tsv["upgrades"][0]["auto_applied"])
 
+    def test_wi_74b49af0_needs_me_enriches_run_work_item_metadata(self):
+        """[WI-74b49af0] needs_me HITL items linked to runs include work_item_ref, work_item_title, and branch."""
+        item = self.seed()
+        store = RunStore(default_db_path(self.sr))
+        store.create_run(
+            "run-20261208000009-dddddd",
+            kind="background",
+            status="manual",
+            work_item_ref=item["id"],
+            branch="feat/wi-74b49af0-export",
+            host="codex",
+            error_code="needs_decision",
+            start_args={},
+        )
+        h6 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Run run-20261208000009-dddddd needs a person (needs_decision)",
+            choices=["answer and continue", "save and remove", "keep folder"],
+            recommended="answer and continue",
+            urgency="blocking",
+            gate="H6",
+            origin={"kind": "run", "mode": "question", "run_id": "run-20261208000009-dddddd"},
+            outcome={
+                "structured": True,
+                "outcome": "needs_decision",
+                "summary": "Need format confirmation before continuing.",
+                "needs": [
+                    {
+                        "id": "q1",
+                        "question": "Which export format?",
+                        "why": "Spec leaves CSV vs XLSX open.",
+                        "options": ["CSV", "XLSX"],
+                        "recommended": "CSV",
+                    }
+                ],
+            },
+        )
+        out = self.ok("status", "--view", "dashboard")
+        by_id = {n["id"]: n for n in out["needs_me"] if n.get("kind") == "hitl"}
+        self.assertIn(h6["id"], by_id)
+        entry = by_id[h6["id"]]
+        self.assertEqual(entry["work_item_ref"], item["alias"])
+        self.assertEqual(entry["work_item_title"], "export fails")
+        self.assertEqual(entry["branch"], "feat/wi-74b49af0-export")
+        self.assertEqual(entry["outcome"]["summary"], "Need format confirmation before continuing.")
+        self.assertEqual(len(entry["outcome"]["needs"]), 1)
+
 
 class WorkbenchServerTests(WorkbenchCase):
     _OVERRIDE_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
@@ -462,3 +510,167 @@ class WorkbenchServerTests(WorkbenchCase):
                 self.assertEqual(resp.status, 200)
         finally:
             self._stop_server(srv, t)
+
+    def test_wi_74b49af0_web_workbench_renders_needs_with_summary_why_radios_and_collects_answers(self):
+        """[WI-74b49af0] Web workbench renders outcome.needs with summary, why, radio options, custom input, and collects answers cleanly."""
+        import shutil
+        import subprocess
+
+        html = workbench_server.INDEX_HTML
+        for token in (
+            'type="radio"',
+            "data-qid-custom=",
+            "背景：",
+            "待回答 ·",
+            "回答并继续",
+            "保存后删除目录",
+            "保留目录",
+            "q-why",
+            "q-opt",
+        ):
+            self.assertIn(token, html, f"INDEX_HTML missing {token}")
+        self.assertNotIn("<select data-qid=", html)
+
+        node = shutil.which("node")
+        if not node:
+            return
+        script = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const html = process.env.WB_SCRIPT;
+const viewNeeds = { innerHTML: '' };
+const listeners = {};
+const posted = [];
+const sandbox = {
+  state: { data: null, metrics: null, tab: 'needs' },
+  location: { search: '', href: 'http://127.0.0.1:7742/' },
+  history: { replaceState() {} },
+  URLSearchParams, URL, Set, Map, Object, Array, String, Number, JSON, Promise,
+  localStorage: { getItem: () => null, setItem() {} },
+  EventSource: function EventSource() { this.addEventListener = () => {}; },
+  fetch: async (url, opts) => {
+    if (url === '/api/actions') {
+      posted.push(JSON.parse(opts.body));
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+    return { ok: true, status: 200, json: async () => ({ needs_me: [], h4_groups: [], fleet: {} }) };
+  },
+  document: {
+    documentElement: { getAttribute: () => null, setAttribute() {} },
+    getElementById(id) {
+      if (id === 'view-needs') return viewNeeds;
+      return { textContent: '', innerHTML: '', style: {}, classList: { add() {}, remove() {} }, addEventListener() {} };
+    },
+    querySelectorAll() { return []; },
+    addEventListener(ev, fn) { (listeners[ev] ||= []).push(fn); },
+  },
+  setTimeout, clearTimeout,
+};
+vm.runInNewContext(html, sandbox);
+
+// 1. Render an H6 card with outcome.needs (one radio + custom, one free-text)
+sandbox.renderNeeds({
+  h4_groups: [],
+  needs_me: [{
+    kind: 'hitl',
+    id: 'H-web-1',
+    hitl_type: 'acceptance_release',
+    title: 'Run r-1 needs a person',
+    work_item_ref: 'WI-EXPORT',
+    work_item_title: '优化导出格式',
+    branch: 'feat/export',
+    urgency: 'blocking',
+    choices: ['save and remove', 'answer and continue', 'keep folder'],
+    recommended: 'answer and continue',
+    outcome: {
+      structured: true,
+      summary: '已完成调研，确认格式后即可完成开发。',
+      needs: [
+        { id: 'q1', question: '导出用哪种格式？', why: '需求未明确。', options: ['CSV', 'XLSX'], recommended: 'CSV' },
+        { id: 'q2', question: '备注列名规则', why: '需要确认表头语言。' },
+      ],
+    },
+  }],
+});
+
+const out = viewNeeds.innerHTML;
+assert.ok(out.includes('WI-EXPORT · 优化导出格式'));
+assert.ok(out.includes('H-web-1'));
+assert.ok(out.includes('feat/export'));
+assert.ok(out.includes('待回答 · 2 题'));
+assert.ok(out.includes('已完成调研，确认格式后即可完成开发。'));
+assert.ok(out.includes('1. 导出用哪种格式？'));
+assert.ok(out.includes('需求未明确。'));
+assert.ok(out.includes('type="radio"'));
+assert.ok(out.includes('name="q-H-web-1-q1"'));
+assert.ok(out.includes('data-qid="q1"'));
+assert.ok(out.includes('data-qid-custom="q1"'));
+assert.ok(out.includes('<span class="badge ok">推荐</span>'));
+assert.ok(out.includes('2. 备注列名规则'));
+assert.ok(out.includes('data-choice="answer and continue">回答并继续</button>'));
+assert.ok(out.includes('data-choice="save and remove">保存后删除目录</button>'));
+assert.ok(out.includes('data-choice="keep folder">保留目录</button>'));
+
+// 2. Test click handler collecting radio, custom override, and plain text inputs
+(async () => {
+  const mkCard = (radios, plains, customs, noteVal) => ({
+    querySelectorAll(sel) {
+      if (sel === '[data-qid]') return [...radios, ...plains];
+      if (sel === '[data-qid-custom]') return customs;
+      return [];
+    },
+    querySelector(sel) {
+      return sel === '[data-note]' ? { value: noteVal } : null;
+    },
+  });
+
+  // Case A: radio checked + plain text
+  const cardA = mkCard(
+    [
+      { type: 'radio', checked: true, value: 'CSV', dataset: { qid: 'q1' } },
+      { type: 'radio', checked: false, value: 'XLSX', dataset: { qid: 'q1' } },
+    ],
+    [{ type: 'text', value: '中文表头', dataset: { qid: 'q2' } }],
+    [{ value: '', dataset: { qidCustom: 'q1' } }],
+    '加紧处理'
+  );
+  for (const fn of listeners.click) {
+    await fn({ target: { dataset: { hitlId: 'H-web-1', choice: 'answer and continue' }, closest: () => cardA } });
+  }
+  assert.deepEqual(posted[0], {
+    action: 'hitl_answer',
+    item_id: 'H-web-1',
+    choice: 'answer and continue',
+    answers: { q1: 'CSV', q2: '中文表头' },
+    text: '加紧处理',
+  });
+
+  // Case B: custom input overrides radio for q1
+  const cardB = mkCard(
+    [{ type: 'radio', checked: true, value: 'CSV', dataset: { qid: 'q1' } }],
+    [{ type: 'text', value: '英文表头', dataset: { qid: 'q2' } }],
+    [{ value: 'JSONL 自定义', dataset: { qidCustom: 'q1' } }],
+    ''
+  );
+  for (const fn of listeners.click) {
+    await fn({ target: { dataset: { hitlId: 'H-web-1', choice: 'answer and continue' }, closest: () => cardB } });
+  }
+  assert.deepEqual(posted[1], {
+    action: 'hitl_answer',
+    item_id: 'H-web-1',
+    choice: 'answer and continue',
+    answers: { q1: 'JSONL 自定义', q2: '英文表头' },
+  });
+  console.log('OK');
+})();
+"""
+        proc = subprocess.run(
+            [node, "-e", driver],
+            env={**os.environ, "WB_SCRIPT": script},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        self.assertIn("OK", proc.stdout)
