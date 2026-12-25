@@ -88,6 +88,7 @@ Each repo sets `full_suite` in its test config:
 | Value | Meaning |
 | --- | --- |
 | `on_merge` (default) | run the full suite before any merge into a main branch (the repo's main or a personal main), and after merging parallel sub-branches |
+| `batched` | run diff-scoped tests on merge (unless measured full-suite duration is below `small_suite_threshold_s` or `escalate_on_merge` is true) and batch full-suite runs using adaptive or pinned timings (`drain`, `max_wait`, `schedule`), storing state in `<state-root>/test-suite-state/<safe-repo-id>.json` |
 | `manual` | only when someone asks |
 | `scheduled` | on `schedule` (e.g. `daily`, `weekly`, or a 5-field cron expression), configured via `loome init --test-trigger` or `delivery.py test trigger --repo <r> [--mode agent-cron\|launchd\|cron\|manual] [--repo-dir <path>]` (print-only) |
 | `never` | never; the reason belongs in the project's notes |
@@ -143,6 +144,7 @@ A run passes only with exit code 0 and at least one non-skipped test. A run whos
 | `risk` | `[{"glob": <path glob>, "tags": ["authz", "money", …]}]` — touching a matched path pulls in every test carrying `risk:<tag>` (`SEL-6`) |
 | `quarantine` | globs of quarantined test files excluded from selection and listed in every run (`SEL-8`) |
 | `full_suite`, `schedule` | the full-suite policy above |
+| `batched` | optional object for `full_suite: "batched"`: `small_suite_threshold_s` (60s), `quiet_window_s` (`"auto"` or seconds), `max_wait_s` (`"auto"` or seconds), `schedule` (`"daily"`), `adaptive` (true), `min_quiet_window_s`/`max_quiet_window_s`, `min_max_wait_s`/`max_max_wait_s`, `base_full_timeout_s`, `escalate_on_merge` (false). Adaptive timings scale from the rolling median of observed full-suite durations and trigger on `drain` (0 active runs + quiet window), `max_wait`, or `schedule`. |
 
 Test files opt into `SEL-5` and `SEL-6` via explicit markers in file text: `@smoke`, `[smoke]`, `@Tag("smoke")`, `@pytest.mark.smoke`, or `loome: smoke` for smoke tests; `risk:<tag>` (e.g. `[risk:authz]`, `@Tag("risk:money")`) for risk-tagged suites.
 

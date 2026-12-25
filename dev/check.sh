@@ -13,6 +13,7 @@ cd "$root"
 mode="full"
 base=""
 jobs=""
+escalate_flag=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --full)
@@ -45,6 +46,10 @@ while [ "$#" -gt 0 ]; do
       fi
       shift
       ;;
+    --no-escalate|--escalate)
+      escalate_flag="$1"
+      shift
+      ;;
     *)
       echo "dev/check.sh: unknown option: $1" >&2
       exit 2
@@ -67,6 +72,9 @@ if [ -f "$root/dev/run_tests.py" ]; then
   fi
   if [ -n "$jobs" ]; then
     set -- "$@" --jobs "$jobs"
+  fi
+  if [ -n "$escalate_flag" ]; then
+    set -- "$@" "$escalate_flag"
   fi
   "$@" >"$out" 2>&1 || status=$?
 else

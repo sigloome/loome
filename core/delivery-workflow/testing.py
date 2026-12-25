@@ -23,8 +23,9 @@ from pathlib import Path
 from xml.sax.saxutils import escape as xml_escape
 
 from data import label, numbers
+import full_suite_batch
 
-FULL_SUITE_POLICIES = ("on_merge", "manual", "scheduled", "never")
+FULL_SUITE_POLICIES = ("on_merge", "batched", "manual", "scheduled", "never")
 TEST_TRIGGERS = ("agent-cron", "launchd", "cron", "manual")
 DEFAULT_TEST_TRIGGER = "agent-cron"
 OUTCOMES = ("passed", "failed", "no_tests", "error")
@@ -87,7 +88,14 @@ def repo_config(conf, repo: str) -> dict:
     quarantine = rc.get("quarantine", [])
     if not isinstance(quarantine, list) or not all(isinstance(q, str) and q for q in quarantine):
         raise TestsError(f"delivery.tests.{repo}.quarantine must be a list of path globs")
-    return {**rc, "full_suite": policy}
+    out = {**rc, "full_suite": policy}
+    raw_batched = rc.get("batched")
+    if raw_batched is not None or policy == "batched":
+        try:
+            out["batched"] = full_suite_batch.validate_batched_config(raw_batched)
+        except ValueError as exc:
+            raise TestsError(f"delivery.tests.{repo}.batched: {exc}") from exc
+    return out
 
 
 def compile_re(pattern: str, what: str) -> re.Pattern:
@@ -97,11 +105,34 @@ def compile_re(pattern: str, what: str) -> re.Pattern:
         raise TestsError(f"{what} is not a valid regex: {exc}") from exc
 
 
-def policy(conf, repo: str, trigger: str | None = None) -> dict:
+def _resolve_state_root(state_root: Path | None = None) -> Path | None:
+    if state_root is not None:
+        return state_root
+    try:
+        import config as cfg
+        return cfg.state_root()
+    except Exception:
+        return None
+
+
+def policy(conf, repo: str, trigger: str | None = None, *, state_root: Path | None = None) -> dict:
     rc = repo_config(conf, repo)
     p = rc["full_suite"]
-    required = {"merge": p == "on_merge", "schedule": p == "scheduled", "manual": False}
+    is_small = False
+    batched_timings = None
+    if p == "batched":
+        sr = _resolve_state_root(state_root)
+        state = full_suite_batch.load_state(sr, repo) if sr is not None else {}
+        batched_timings = full_suite_batch.effective_timings(rc.get("batched"), state)
+        is_small = bool(batched_timings["is_small_suite"])
+    required = {
+        "merge": p == "on_merge" or (p == "batched" and is_small),
+        "schedule": p == "scheduled",
+        "manual": False,
+    }
     out = {"repo": repo, "full_suite": p, "schedule": rc.get("schedule")}
+    if batched_timings is not None:
+        out["batched"] = batched_timings
     if trigger:
         if trigger not in required:
             raise TestsError(f"unknown trigger {trigger!r}; use merge, schedule or manual", "usage")
@@ -510,9 +541,14 @@ def select(conf, db, repo: str, root: Path, item: str | None = None, base: str |
         changed = changed_files(root, base)
         out["changed"] = changed
         triggers = [p for p in changed if matches(p, rc.get("full_triggers"))]
-        if triggers:
+        escalate_triggers = rc["full_suite"] != "batched" or bool(
+            (rc.get("batched") or {}).get("escalate_on_merge", False)
+        )
+        if triggers and escalate_triggers:
             out.update(mode="full", command=rc["commands"]["full"], full_reason=triggers)
             return out
+        if triggers:
+            out["deferred_full_triggers"] = triggers
         test_set = set(test_files)
         ignore = rc.get("ignore") or []
         sources = []
@@ -635,7 +671,8 @@ def outcome_of(exit_code: int, counts: dict, timed_out: bool = False) -> str:
 
 
 def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None,
-        transcript: str | None, trigger: str | None, timeout: int | None, log_dir: Path | None) -> dict:
+        transcript: str | None, trigger: str | None, timeout: int | None, log_dir: Path | None,
+        state_root: Path | None = None) -> dict:
     rc = repo_config(conf, sel["repo"])
     root = Path(sel["root"])
     commit, dirty = head_commit(root)
@@ -677,8 +714,22 @@ def run(conf, db, sel: dict, *, verifies: list[str], expect: str, by: str | None
             data[extra_key] = sel[extra_key]
     if sel.get("mode") == "diff" and "risk_omitted" in sel:
         data["risk_omitted"] = sel["risk_omitted"]
-    return record(conf, db, data, verifies=verifies, by=by, transcript=transcript, trigger=trigger,
-                  log_text=output, log_dir=log_dir)
+    res = record(conf, db, data, verifies=verifies, by=by, transcript=transcript, trigger=trigger,
+                 log_text=output, log_dir=log_dir)
+    if sel.get("mode") == "full" and expect != "fail":
+        sr = _resolve_state_root(state_root)
+        if sr is not None:
+            try:
+                full_suite_batch.record_full_result(
+                    sr,
+                    sel["repo"],
+                    commit if not dirty else None,
+                    duration_s=duration,
+                    outcome=outcome,
+                )
+            except Exception:
+                pass
+    return res
 
 
 def record(conf, db, data: dict, *, verifies: list[str], by: str | None, transcript: str | None,

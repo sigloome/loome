@@ -135,7 +135,44 @@ def all_test_files(root: Path, globs: list[str], tests_dir: Path) -> list[str]:
     return found
 
 
-def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
+def _new_project_json_targets(root: Path, base: str, test_set: set[str]) -> list[str]:
+    """Extract newly added `"to"` test targets from dev/loome-project.json diff."""
+    targets: list[str] = []
+    for diff_args in (
+        ("diff", "--no-color", "-U0", f"{base}...HEAD", "--", "dev/loome-project.json"),
+        ("diff", "--no-color", "-U0", "HEAD", "--", "dev/loome-project.json"),
+    ):
+        proc = _git(root, *diff_args)
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        for line in proc.stdout.splitlines():
+            if not line.startswith("+") or line.startswith("+++"):
+                continue
+            for m in re.finditer(r'"to"\s*:\s*"([^"]+)"', line):
+                cand = m.group(1)
+                if cand in test_set and cand not in targets:
+                    targets.append(cand)
+    return targets
+
+
+def _heuristic_test_matches(path: str, test_set: set[str]) -> list[str]:
+    """Lightweight stem-based matcher for unmapped changed files."""
+    stem = Path(path).stem
+    if not stem or stem == "__init__":
+        return []
+    exact_name = f"test_{stem}.py"
+    exact: list[str] = []
+    partial: list[str] = []
+    for tf in sorted(test_set):
+        name = Path(tf).name
+        if name == exact_name:
+            exact.append(tf)
+        elif name.startswith("test_") and name.endswith(".py") and stem in name[5:-3]:
+            partial.append(tf)
+    return exact or partial
+
+
+def select_changed(root: Path, tests_dir: Path, base: str | None, escalate: bool | None = None) -> dict:
     """Select test files for `--changed [base]`, escalating to full suite when unsafe."""
     resolved_base = base if base else default_base(root)
     config_path = root / "dev" / "loome-project.json"
@@ -147,6 +184,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "changed": [],
             "files": all_test_files(root, fallback_globs, tests_dir),
             "escalation": "missing dev/loome-project.json",
+            "deferred_unmapped": [],
         }
     try:
         conf = json.loads(config_path.read_text(encoding="utf-8"))
@@ -158,7 +196,17 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "changed": [],
             "files": all_test_files(root, fallback_globs, tests_dir),
             "escalation": f"invalid dev/loome-project.json ({exc})",
+            "deferred_unmapped": [],
         }
+
+    if escalate is None:
+        if rc.get("full_suite") == "batched":
+            batched_cfg = rc.get("batched") if isinstance(rc.get("batched"), dict) else {}
+            effective_escalate = bool(batched_cfg.get("escalate_on_merge", False))
+        else:
+            effective_escalate = True
+    else:
+        effective_escalate = bool(escalate)
 
     file_globs = rc.get("files") or fallback_globs
     test_files = all_test_files(root, file_globs, tests_dir)
@@ -173,6 +221,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "changed": [],
             "files": test_files,
             "escalation": str(exc),
+            "deferred_unmapped": [],
         }
 
     if not changed:
@@ -182,16 +231,18 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "changed": [],
             "files": test_files,
             "escalation": f"no changed files vs {resolved_base}",
+            "deferred_unmapped": [],
         }
 
     triggers = [p for p in changed if matches(p, rc.get("full_triggers"))]
-    if triggers:
+    if triggers and effective_escalate:
         return {
             "mode": "full",
             "base": resolved_base,
             "changed": changed,
             "files": test_files,
             "escalation": f"full_trigger matched ({', '.join(triggers)})",
+            "deferred_unmapped": [],
         }
 
     ignore = rc.get("ignore") or []
@@ -217,17 +268,49 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             if target in test_set:
                 selected.add(target)
                 mapped = True
+        if not effective_escalate and path in triggers:
+            if path == "dev/loome-project.json":
+                for cand in (
+                    "dev/tests/test_testing.py",
+                    "dev/tests/test_merge_check.py",
+                    *_new_project_json_targets(root, resolved_base, test_set),
+                ):
+                    if cand in test_set:
+                        selected.add(cand)
+                        mapped = True
+            elif path in ("dev/run_tests.py", "dev/check.sh"):
+                for cand in (
+                    "dev/tests/test_testing.py",
+                    "dev/tests/test_batched_full_suite.py",
+                    "dev/tests/test_merge_check.py",
+                ):
+                    if cand in test_set:
+                        selected.add(cand)
+                        mapped = True
         if not in_tests and not mapped:
             unmapped.append(path)
 
+    deferred_unmapped: list[str] = []
     if unmapped:
-        return {
-            "mode": "full",
-            "base": resolved_base,
-            "changed": changed,
-            "files": test_files,
-            "escalation": f"unmapped changed files ({', '.join(unmapped)})",
-        }
+        if effective_escalate:
+            return {
+                "mode": "full",
+                "base": resolved_base,
+                "changed": changed,
+                "files": test_files,
+                "escalation": f"unmapped changed files ({', '.join(unmapped)})",
+                "deferred_unmapped": [],
+            }
+        for path in unmapped:
+            heur = _heuristic_test_matches(path, test_set)
+            if heur:
+                selected.update(heur)
+            else:
+                deferred_unmapped.append(path)
+
+    for guard in STATIC_GUARDRAILS:
+        if guard in test_set:
+            selected.add(guard)
 
     if not selected:
         return {
@@ -236,11 +319,8 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
             "changed": changed,
             "files": test_files,
             "escalation": f"no tests selected for diff vs {resolved_base}",
+            "deferred_unmapped": deferred_unmapped,
         }
-
-    for guard in STATIC_GUARDRAILS:
-        if guard in test_set:
-            selected.add(guard)
 
     return {
         "mode": "changed",
@@ -248,6 +328,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None) -> dict:
         "changed": changed,
         "files": sorted(selected),
         "escalation": None,
+        "deferred_unmapped": deferred_unmapped,
     }
 
 
@@ -395,7 +476,7 @@ def default_jobs() -> int:
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))
-    return max(1, min(cpus, 4))
+    return max(1, min(8, max(4, cpus // 2)))
 
 
 def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) -> list[dict]:
@@ -635,6 +716,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--files", nargs="+", help="Explicit test files to run.")
     p.add_argument("--changed", nargs="?", const="", default=None, metavar="BASE",
                    help="Run tests mapped to git diff against BASE (default: origin/main or main).")
+    esc_grp = p.add_mutually_exclusive_group()
+    esc_grp.add_argument("--escalate", dest="escalate", action="store_true", default=None,
+                         help="Force full-suite escalation on full_triggers or unmapped changes.")
+    esc_grp.add_argument("--no-escalate", dest="escalate", action="store_false",
+                         help="Defer full_triggers/unmapped changes to the batched full suite.")
     p.add_argument("--jobs", "-j", type=int, default=None, help="Number of parallel worker processes.")
     p.add_argument("--dry-run", "--list", dest="dry_run", action="store_true",
                    help="Print selected test files and exit without running tests.")
@@ -664,9 +750,11 @@ def main(argv: list[str] | None = None) -> int:
 
     selected_files: list[str] | None = None
     if args.changed is not None:
-        sel = select_changed(root, tests_dir, args.changed or None)
+        sel = select_changed(root, tests_dir, args.changed or None, escalate=args.escalate)
         if sel["escalation"]:
             print(f"escalated to full suite: {sel['escalation']}")
+        elif sel.get("deferred_unmapped"):
+            print(f"deferred to batched full suite: {', '.join(sel['deferred_unmapped'])}")
         if args.dry_run:
             print(f"mode: {sel['mode']} (base={sel['base']}, changed={len(sel['changed'])})")
             for f in sel["files"]:
