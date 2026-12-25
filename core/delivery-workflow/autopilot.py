@@ -2593,6 +2593,24 @@ def _is_progressed_run(r: dict) -> bool:
     return True
 
 
+def _parse_iso_utc(ts: Any) -> dt.datetime | None:
+    """Parse a timezone-aware ISO-8601 timestamp into UTC; return None if naive or invalid."""
+    if not isinstance(ts, str):
+        return None
+    text = ts.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = dt.datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(dt.timezone.utc)
+
+
 def _is_progressed_sibling(
     r: dict,
     *,
@@ -2603,8 +2621,11 @@ def _is_progressed_sibling(
     """True when sibling run `r` shows verified forward progress at or after `src_created`."""
     if r["run_id"] == src_run_id or not _is_progressed_run(r):
         return False
-    r_created = str(r.get("created_at") or "")
-    if r_created < src_created:
+    r_dt = _parse_iso_utc(r.get("created_at"))
+    src_dt = _parse_iso_utc(src_created)
+    if r_dt is None or src_dt is None:
+        return False
+    if r_dt < src_dt:
         return False
     if r.get("status") == "ready":
         # Concurrent sibling `ready` runs (especially unprocessed ones not yet verified
@@ -2614,7 +2635,7 @@ def _is_progressed_sibling(
         r_ap = _ap(_sa(r))
         if not r_ap.get("processed") and not r_ap.get("applied") and not r_ap.get("accepted"):
             return False
-        if r_created == src_created and not r_ap.get("applied") and not r_ap.get("accepted"):
+        if r_dt == src_dt and not r_ap.get("applied") and not r_ap.get("accepted"):
             return False
     return True
 
@@ -6453,7 +6474,10 @@ def _record_prep_failure(sr: Path, row: dict, item: dict, code: str, detail: str
                 counts = {}
         except (OSError, ValueError):
             counts = {}
-        transient_n = int(counts.get(retry_key) or 0)
+        try:
+            transient_n = int(counts.get(retry_key) or 0)
+        except (TypeError, ValueError):
+            transient_n = 0
         if transient_n < 2:
             counts[retry_key] = transient_n + 1
             _write_private(rpath, json.dumps(counts, ensure_ascii=False))
@@ -8743,7 +8767,11 @@ def _open_or_suppress_escalation(
             if repro_settled_ok:
                 _set_repro_option_a_settled(store, rec, "suppressed")
             _set_prep_settled(store, rec, "suppressed")
-        if rec.get("source") == "prep_failed" and rec.get("work_item"):
+        if (
+            rec.get("source") == "prep_failed"
+            and rec.get("work_item")
+            and suppress.startswith("transient_internal:")
+        ):
             attempts = _load_prep_attempts(sr)
             if isinstance(attempts, dict) and rec["work_item"] in attempts:
                 attempts.pop(rec["work_item"], None)

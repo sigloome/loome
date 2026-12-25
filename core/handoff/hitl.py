@@ -169,7 +169,7 @@ def record_ops_recovery(
     raw_dkey = (
         str(dedupe_key).strip()
         if (dedupe_key is not None and str(dedupe_key).strip())
-        else f"{source}:{code.strip()}:{work_item_id or ''}:{run_id or ''}"
+        else f"{clean_source}:{code.strip()}:{work_item_id or ''}:{run_id or ''}"
     )
     dkey = sanitize_dedupe_key(raw_dkey, 300)
     ts = _now_iso(now)

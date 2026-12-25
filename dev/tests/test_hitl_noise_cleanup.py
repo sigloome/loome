@@ -2816,7 +2816,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertEqual(out["cleaned"], [])
         self.assertEqual(out["closed_questions"], [])
 
-    def test_review7_defensive_cleanups(self) -> None:
+    def test_ops_recovery_redaction_policy_deepcopy_and_orig_prompt_prune(self) -> None:
         """WI-a61cc431: deep-copy auto_accept defaults, resolve_ops_recovery validation/redaction, and _prune orig_prompt_file."""
         # 1. _auto_accept_policy_many returns deep copies of AUTO_ACCEPT_DEFAULTS.
         orig_backoff = list(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"])
@@ -2875,6 +2875,120 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertTrue(orig_pf.exists())
         self.assertTrue(cur_pf.exists())
         self.assertFalse(stale_pf.exists())
+
+    def test_progressed_sibling_utc_timestamp_comparison(self) -> None:
+        """WI-a61cc431: _is_progressed_sibling compares parsed UTC datetimes across +00:00, Z, offsets, and rejects invalid/naive."""
+        def _row(rid: str, status: str, created_at: object, ap: dict | None = None) -> dict:
+            return {
+                "run_id": rid,
+                "status": status,
+                "created_at": created_at,
+                "start_args": {"autopilot": ap or {}},
+            }
+
+        # Same-second `+00:00` vs `Z` (previously '+' < 'Z' made r_created < src_created True).
+        self.assertTrue(autopilot._is_progressed_sibling(
+            _row("run-2", "running", "2026-12-25T01:00:00+00:00"),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+        self.assertTrue(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T01:00:00+00:00", {"processed": "ready", "applied": True}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+        # Same-second ready sibling that is only processed (not applied/accepted) must NOT suppress in either order.
+        self.assertFalse(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T01:00:00+00:00", {"processed": "ready"}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+        self.assertFalse(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T01:00:00Z", {"processed": "ready"}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00+00:00",
+        ))
+        self.assertTrue(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T01:00:00Z", {"processed": "ready", "accepted": True}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00+00:00",
+        ))
+
+        # Mixed timezone offsets: +08:00 compared accurately in UTC.
+        self.assertTrue(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T09:00:01+08:00", {"processed": "ready"}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+        self.assertFalse(autopilot._is_progressed_sibling(
+            _row("run-2", "running", "2026-12-25T08:59:59+08:00"),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+        self.assertFalse(autopilot._is_progressed_sibling(
+            _row("run-2", "ready", "2026-12-25T09:00:00+08:00", {"processed": "ready"}),
+            src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+        ))
+
+        # Naive or unparseable timestamps fail closed.
+        for bad in ("", None, "not-a-timestamp", "2026-12-25T01:00:00", "2026-12-25"):
+            self.assertFalse(autopilot._is_progressed_sibling(
+                _row("run-2", "running", bad),
+                src_run_id="run-1", src_created="2026-12-25T01:00:00Z",
+            ), f"expected fail-closed for r.created_at={bad!r}")
+        for bad in ("", "not-a-timestamp", "2026-12-25T01:00:00", "2026-12-25"):
+            self.assertFalse(autopilot._is_progressed_sibling(
+                _row("run-2", "running", "2026-12-25T02:00:00Z"),
+                src_run_id="run-1", src_created=bad,
+            ), f"expected fail-closed for src_created={bad!r}")
+
+    def test_prep_suppression_corrupt_retry_count_and_ops_recovery_none_source(self) -> None:
+        """WI-a61cc431: non-transient prep suppression preserves prep-attempts, corrupt retry count falls back to 0, None source normalizes in dedupe_key."""
+        # 1. _open_or_suppress_escalation only pops prep-attempts.json on transient_internal:* suppression.
+        attempts_path = autopilot._prep_attempts_path(self.sr)
+        attempts_path.parent.mkdir(parents=True, exist_ok=True)
+        attempts_path.write_text(json.dumps({"WI-prog": 2, "WI-trans": 2}), encoding="utf-8")
+
+        self.store.create_run(
+            "run-prog-active", kind="background", status="running", work_item_ref="WI-prog",
+            start_args={"autopilot": {"item": {"id": "WI-prog"}}},
+        )
+        rec_prog = {
+            "failure_key": "prep_failed:WI-prog:b1",
+            "source": "prep_failed",
+            "work_item": "WI-prog",
+            "error_code": "prep_blocked",
+            "created_at": "2020-01-01T00:00:00Z",
+        }
+        self.assertIsNone(autopilot._open_or_suppress_escalation(
+            self.sr, rec_prog, reason="progressed", out={}, now=NOW, store=self.store,
+        ))
+        self.assertIn("WI-prog", json.loads(attempts_path.read_text(encoding="utf-8")))
+
+        rec_trans = {
+            "failure_key": "prep_failed:WI-trans:b1",
+            "source": "prep_failed",
+            "work_item": "WI-trans",
+            "error_code": "missing_summary",
+            "created_at": "2026-12-25T01:00:00Z",
+        }
+        self.assertIsNone(autopilot._open_or_suppress_escalation(
+            self.sr, rec_trans, reason="transient", out={}, now=NOW, store=self.store,
+        ))
+        self.assertNotIn("WI-trans", json.loads(attempts_path.read_text(encoding="utf-8")))
+
+        # 2. _record_prep_failure tolerates a corrupted non-integer entry in prep-transient-retries.json.
+        rpath = autopilot._prep_transient_retries_path(self.sr)
+        rpath.write_text(json.dumps({"WI-corrupt:b1": "not-an-int"}), encoding="utf-8")
+        autopilot._record_prep_failure(
+            self.sr,
+            {"run_id": "run-prep-corrupt"},
+            {"id": "WI-corrupt", "basis": "b1"},
+            "missing_summary",
+            "corrupted count test",
+        )
+        self.assertEqual(json.loads(rpath.read_text(encoding="utf-8"))["WI-corrupt:b1"], 1)
+
+        # 3. record_ops_recovery normalizes source=None to "" in the default dedupe_key.
+        rec = hitl.record_ops_recovery(
+            self.sr, code="review_timeout", title="Timeout", source=None,  # type: ignore[arg-type]
+            work_item_id="WI-none-src", run_id="run-none-src", now=NOW,
+        )
+        self.assertTrue(rec["dedupe_key"].startswith(":review_timeout:"))
+        self.assertFalse(rec["dedupe_key"].startswith("None:"))
 
 
 if __name__ == "__main__":
