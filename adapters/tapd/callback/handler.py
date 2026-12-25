@@ -19,9 +19,13 @@ from typing import Any
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[2]
+WORKFLOW_DIR = LOOME_ROOT / "core" / "delivery-workflow"
 if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
+if str(WORKFLOW_DIR) not in sys.path:
+    sys.path.append(str(WORKFLOW_DIR))
 
+import signals as signals_mod  # noqa: E402
 from core.handoff.drafts import HandoffError  # noqa: E402
 
 
@@ -181,14 +185,27 @@ def evaluate_status_check(
 
 
 def _normalize_home_paths(text: str) -> str:
-    """Replace local home directory paths with `~` to avoid false G1 home path blocks."""
+    """Replace local and Unix home directory paths with `~` to avoid false G1 home path blocks."""
     s = str(text)
     if not s:
         return s
     homes = {str(Path.home()), str(Path.home().resolve())}
     for home in sorted((h for h in homes if h and h != "/"), key=len, reverse=True):
-        s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
-    return s
+        s = re.sub(re.escape(home) + r"(?=[/'\"`\s),.;:\]]|$)", "~", s)
+    # Also normalize Unix home paths from other users/hosts or fake-HOME runs so G1 passes,
+    # stopping before sentence/Markdown delimiters so closing backticks/parens stay intact.
+    s = re.sub(r"/(?:Users|home)/[^/\s\"'`(),;\]]+", "~", s)
+    return signals_mod._HOME_UNIX_RE.sub("~", s)
+
+
+def _normalize_value(value: Any) -> Any:
+    if isinstance(value, str):
+        return _normalize_home_paths(value)
+    if isinstance(value, list):
+        return [_normalize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _normalize_value(v) for k, v in value.items()}
+    return value
 
 
 def render_comment(
@@ -348,6 +365,14 @@ def prepare_completion(
         if candidate and candidate not in mentions:
             mentions.append(candidate)
 
+    raw_verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
+    norm_completion_payload = {
+        "event": payload.get("event"),
+        "summary": _normalize_home_paths(str(payload.get("summary") or "")),
+        "verification": [_normalize_home_paths(str(v)) for v in raw_verification],
+        "links": _normalize_value(payload.get("links") if isinstance(payload.get("links"), dict) else {}),
+    }
+
     return {
         "adapter": "tapd",
         "target_kind": cb.get("target_kind") or "issue",
@@ -358,6 +383,7 @@ def prepare_completion(
         "mention": mentions,
         "target_meta": target_meta,
         "status_check": status_check,
+        "completion_payload": norm_completion_payload,
     }
 
 

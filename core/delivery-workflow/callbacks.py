@@ -2003,15 +2003,16 @@ def emit_event(
                         )
                         trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
+                        norm_cp = prepared.get("completion_payload") if isinstance(prepared.get("completion_payload"), dict) else {}
                         draft_meta: dict[str, Any] = {
                             "mode": eff_mode,
                             "target_meta": prepared.get("target_meta") or cb.get("target_meta") or {},
                             "status_check": status_check,
                             "completion_payload": {
-                                "event": payload["event"],
-                                "summary": payload["summary"],
-                                "verification": payload["verification"],
-                                "links": payload["links"],
+                                "event": norm_cp.get("event", payload["event"]),
+                                "summary": norm_cp.get("summary", payload["summary"]),
+                                "verification": norm_cp.get("verification", payload["verification"]),
+                                "links": norm_cp.get("links", payload["links"]),
                             },
                         }
                         verified_origin = _verified_issue_origin(

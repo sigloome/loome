@@ -673,14 +673,20 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         self.assertEqual(tp_deployed_sc["proposed_updates"].get("status"), "resolved")
 
     def test_tapd_render_comment_normalizes_home_paths_for_g1(self) -> None:
-        """[WI-1ebfffca] TAPD callback normalizes local home paths to ~ while keeping G1 secret/PII checks intact."""
+        """[WI-1ebfffca] TAPD callback normalizes local/Unix home paths to ~ while keeping G1 secret/PII checks intact."""
         home_str = str(self.home)
         sibling_prefix = f"{home_str}_other/file.log"
         payload = {
             "event": "work_item.done",
             "item": {"label": "WI-1ebfffca", "title": "Fix test path leak"},
-            "summary": f"Ran checks in {home_str}/work/repo/app and kept {sibling_prefix}",
-            "verification": [f"pytest log: {home_str}/logs/test.log (passed)"],
+            "summary": (
+                f"Ran checks in {home_str}/work/repo/app, bare `{home_str}`, ({home_str}), "
+                f"and kept {sibling_prefix}"
+            ),
+            "verification": [
+                f"pytest log: {home_str}/logs/test.log (passed)",
+                "ci log: `/home/runner/work/app` and (/Users/alice/dev/repo)",
+            ],
             "context": {
                 "evidence": f"artifact at {home_str}/artifacts/out.txt",
             },
@@ -690,11 +696,17 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
         title, body = tapd_handler.render_comment(payload, sc, meta)
 
         self.assertIn("~/work/repo/app", body)
+        self.assertIn("`~`", body)
+        self.assertIn("(~)", body)
         self.assertIn("~/logs/test.log", body)
+        self.assertIn("`~/work/app`", body)
+        self.assertIn("(~/dev/repo)", body)
         self.assertIn("~/artifacts/out.txt", body)
-        # Do not rewrite a different directory that merely shares the home path prefix.
+        # Do not rewrite a non-Unix temp directory that merely shares the home path prefix.
         self.assertIn(sibling_prefix, body)
         self.assertNotIn(f"{home_str}/", body)
+        self.assertNotIn("/home/runner", body)
+        self.assertNotIn("/Users/alice", body)
         # G1 scan passes after normalization.
         scan = handoff_drafts.scan_trust_zone(
             handoff_drafts.combined_g1_text(title, body),
@@ -734,6 +746,91 @@ class TestAutopilotAndInstallIntegration(IssueCallbackTestBase):
                 s_scan = handoff_drafts.scan_trust_zone(s_body, "internal_git")
                 self.assertFalse(s_scan["clean"])
                 self.assertIn(expected, s_scan["findings"])
+
+    def test_tapd_emit_event_chain_normalizes_metadata_and_auto_delivers_with_g1(self) -> None:
+        """[WI-1ebfffca] End-to-end callbacks.emit_event -> create_draft -> auto-deliver passes G1 on body and metadata."""
+        home_str = str(self.home)
+        tp = self.ok(
+            "work-item", "add",
+            "--source", "tapd",
+            "--ref", "tapd:54321:bug:1154321001000088888",
+            "--title", "TAPD callback home path normalization chain",
+            "--requester", "qa_lin",
+            "--type", "bug",
+            "--priority", "P1",
+        )
+        conf = cfg_mod.load(str(self.cfg_path))
+        db = data_mod.Data(str(self.db_path))
+        q = work_items_mod.WorkItems(db, conf.project, None)
+        tp_item, _ = q.load(tp["id"])
+
+        tp_calls: list[tuple[str, dict]] = []
+
+        def fake_tp_client(tool_name: str, arguments: dict):
+            tp_calls.append((tool_name, dict(arguments)))
+            return {"id": "tp-cmt-888"}
+
+        res = callbacks_mod.emit_event(
+            conf, db, self.state_root, "work_item.done",
+            work_item=tp_item,
+            context={
+                "summary": f"Ran checks in {home_str}/repo, bare `{home_str}`, and (/Users/alice/app)",
+                "evidence": f"artifact at {home_str}/out/report.txt",
+                "verification": [f"log: /home/runner/work/test.log"],
+                "clients": {"tapd": fake_tp_client},
+            },
+        )
+        tp_fired = next(e for e in res["fired"] if e.get("adapter") == "tapd")
+        self.assertEqual(tp_fired["status"], "sent")
+        self.assertTrue(tp_fired["auto_delivered"])
+        self.assertEqual([c[0] for c in tp_calls], ["create_comments", "update_bug"])
+
+        draft = handoff_drafts.get_draft(self.state_root, tp_fired["draft_id"])
+        self.assertTrue(draft["g1_scan"]["clean"], msg=f"unexpected G1 findings: {draft['g1_scan']['findings']}")
+        cp = draft["metadata"]["completion_payload"]
+        self.assertIn("~/repo", cp["summary"])
+        self.assertIn("`~`", cp["summary"])
+        self.assertIn("(~/app)", cp["summary"])
+        self.assertNotIn(f"{home_str}/", cp["summary"])
+        self.assertNotIn("/Users/alice", cp["summary"])
+        self.assertTrue(any("~/out/report.txt" in v for v in cp["verification"]))
+        self.assertTrue(any("~/work/test.log" in v for v in cp["verification"]))
+        self.assertFalse(any("/home/runner" in v for v in cp["verification"]))
+        self.assertIn("~/repo", draft["body"])
+        self.assertIn("~/out/report.txt", draft["body"])
+        self.assertIn("~/work/test.log", draft["body"])
+
+        # Secrets/tokens/phones must still be blocked by G1 through the full emit_event chain.
+        tp_sec = self.ok(
+            "work-item", "add",
+            "--source", "tapd",
+            "--ref", "tapd:54321:bug:1154321001000088889",
+            "--title", "TAPD callback secret still blocked",
+            "--requester", "qa_lin",
+            "--type", "bug",
+            "--priority", "P1",
+        )
+        tp_sec_item, _ = q.load(tp_sec["id"])
+        sec_calls: list[tuple[str, dict]] = []
+
+        def fake_sec_client(tool_name: str, arguments: dict):
+            sec_calls.append((tool_name, dict(arguments)))
+            return {"id": "should-not-send"}
+
+        res_sec = callbacks_mod.emit_event(
+            conf, db, self.state_root, "work_item.done",
+            work_item=tp_sec_item,
+            context={
+                "summary": f"Config in {home_str}/cfg token=ghp_1234567890abcdef1234567890abcdef1234",
+                "clients": {"tapd": fake_sec_client},
+            },
+        )
+        sec_fired = next(e for e in res_sec["fired"] if e.get("adapter") == "tapd")
+        self.assertEqual(sec_calls, [])
+        self.assertNotEqual(sec_fired["status"], "sent")
+        sec_draft = handoff_drafts.get_draft(self.state_root, sec_fired["draft_id"])
+        self.assertFalse(sec_draft["g1_scan"]["clean"])
+        self.assertIn("secret assignment", sec_draft["g1_scan"]["findings"])
 
     def test_autopilot_hooks_on_completed_nothing_to_do_phase_gating(self) -> None:
         """[IN-dcc29917 / D-acbc2106] delivery.autopilot_hooks()['on_completed'] gates nothing_to_do callbacks by work_item phase/status."""
