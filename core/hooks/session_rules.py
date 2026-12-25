@@ -577,7 +577,8 @@ def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, obj
                 if isinstance(rec_doc, dict):
                     projects = rec_doc.get("projects")
                     if isinstance(projects, dict):
-                        proj_rec = projects.get(proj_key)
+                        canon_key = str(signals_mod.resolve_canonical_repo_root(Path(proj_key)))
+                        proj_rec = projects.get(canon_key) or projects.get(proj_key)
                     else:
                         proj_rec = rec_doc
                     if isinstance(proj_rec, dict):
@@ -586,13 +587,25 @@ def feedback_notice(cwd: str | None, core: Path = CORE) -> tuple[str | None, obj
                             active_count = sum(
                                 int(a.get("count") or 0)
                                 for a in summaries
-                                if isinstance(a, dict) and a.get("stage") in actionable
+                                if isinstance(a, dict)
+                                and a.get("stage") in actionable
+                                and not a.get("backlog")
+                                and a.get("action") != "derive_checks_for_decisions"
+                            )
+                            backlog_count = sum(
+                                int(a.get("count") or 0)
+                                for a in summaries
+                                if isinstance(a, dict)
+                                and a.get("stage") in actionable
+                                and (a.get("backlog") or a.get("action") == "derive_checks_for_decisions")
                             )
                         else:
                             active_count = int(proj_rec.get("pending_review_count") or 0)
+                            backlog_count = int(proj_rec.get("backlog_review_count") or 0)
                         if active_count > 0:
+                            extra = f" (+{backlog_count} historical backlog)" if backlog_count > 0 else ""
                             lines.append(
-                                f"Feedback review: {active_count} item(s) awaiting review. "
+                                f"Feedback review: {active_count} item(s) awaiting review{extra}. "
                                 "Run skill `reconciling-feedback`.\n"
                             )
         return ("".join(lines) or None), commit_ps4

@@ -75,6 +75,8 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else os.getcwd()
     if session_rules.repo_install_elsewhere(cwd, install_root / "core"):
         return False
+    if ledger_mod.is_autopilot_worktree(cwd):
+        return False
     if ledger_mod.is_bot_environment(install_root):
         return False
     repo_name, repo_kind = ledger_mod.classify_repo(cwd, install_root)
@@ -82,11 +84,12 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     if not capture_all and repo_kind not in ledger_mod.IN_SCOPE_REPO_KINDS:
         return False
 
+    source = _first_str(payload, "source")
     questions = None
     if mode == "prompt":
         event = "user_prompt"
         text = _first_str(payload, "prompt", "user_prompt", "message")
-        if str(payload.get("source")) in ledger_mod.MACHINE_SOURCES or ledger_mod.is_noise(text):
+        if ledger_mod.is_machine_source(source) or ledger_mod.is_noise(text):
             return False
     elif mode == "stop":
         event = "assistant_stop"
@@ -125,6 +128,8 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
     }
     if questions:
         entry["questions"] = questions
+    if source:
+        entry["source"] = source.strip()
 
     sr = state_root if state_root is not None else ledger_mod.resolve_state_root(install_root)
     ledger_mod.append_entry(sr, entry, retention_days=ledger_mod.retention_days_for(install_root))

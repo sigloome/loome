@@ -77,9 +77,27 @@ def _mtime_iso(path: Path) -> str:
 
 def _project_key(conf) -> str:
     root = getattr(conf, "root", None)
+    project = getattr(conf, "project", None)
     if root is not None:
-        return str(Path(root).resolve())
+        canon = signals_mod.resolve_canonical_repo_root(Path(root))
+        if signals_mod.is_autopilot_worktree_path(canon) and isinstance(project, str) and project.strip():
+            return f"project:{project.strip()}"
+        return str(canon)
+    if isinstance(project, str) and project.strip():
+        return f"project:{project.strip()}"
     return "default"
+
+
+def _is_noisy_bash_exit1(group: dict) -> bool:
+    """True for generic Bash Exit code 1 tool_error groups (e.g. grep/diff/test exit 1)."""
+    if group.get("kind") != "tool_error":
+        return False
+    tool = str(group.get("tool") or "").strip().lower()
+    err_cls = str(group.get("error_class") or "").strip().lower()
+    return tool == "bash" and err_cls == "exit_1"
+
+
+BACKLOG_ACTIONS = frozenset({"derive_checks_for_decisions"})
 
 
 def _collect_testrun_events(db) -> list[dict]:
@@ -388,6 +406,8 @@ def _should_touch_existing_intake(prev: dict, group: dict, *, reg_on: bool) -> b
     last_seen = group.get("last_seen")
     if prev.get("status") not in work_items_mod.OPEN_STATES:
         if prev.get("status") == "archived" and _is_telemetry_item(prev) and not prev.get("fixed_in"):
+            if prev.get("reason_code") in work_items_mod.NON_REOPENING_ARCHIVE_REASON_CODES:
+                return False
             return bool(last_seen and not work_items_mod.WorkItems._is_older_time(last_seen, prev.get("archived_at")))
         if not reg_on:
             return False
@@ -673,6 +693,27 @@ def reconcile(
         i.get("ref"): i for i in existing_intake
         if _is_telemetry_item(i) and isinstance(i.get("ref"), str)
     }
+    suppressed_fps: set[str] = {
+        ref[3:]
+        for ref, item in existing_by_fp.items()
+        if ref.startswith("fp:")
+        and item.get("status") == "archived"
+        and item.get("reason_code") in work_items_mod.NON_REOPENING_ARCHIVE_REASON_CODES
+    }
+    dismissed_check_fps: set[str] = set()
+    if stages["checks"]["mode"] != "off":
+        try:
+            for ck in db.q(kind="check"):
+                reason = ck["data"].get("retired_reason")
+                dismissed = isinstance(reason, str) and reason.strip().lower().startswith("expected:")
+                if ck["data"].get("status") != "retired" or dismissed:
+                    for raw_ref in ck["data"].get("derived_from") or []:
+                        if isinstance(raw_ref, str) and raw_ref.startswith("fp:"):
+                            dismissed_check_fps.add(raw_ref[3:])
+        except DataError as exc:
+            if exc.code != "uninitialized":
+                raise
+    blocked_fps = suppressed_fps | dismissed_check_fps
 
     intake_created: list[dict] = []
     intake_updated: list[dict] = []
@@ -686,10 +727,15 @@ def reconcile(
         reg_on = stages["regression"]["mode"] != "off" and stages["regression"]["provider"] != "external"
         # Permission groups go to the audit (a next action below), not to one work item per fingerprint.
         groups_to_process: dict[str, dict] = {
-            g["fingerprint"]: g for g in groups_data.get("crossing") or [] if g.get("route") != "audit"}
+            g["fingerprint"]: g
+            for g in groups_data.get("crossing") or []
+            if g.get("route") != "audit"
+            and g["fingerprint"] not in blocked_fps
+            and not (_is_noisy_bash_exit1(g) and f"fp:{g['fingerprint']}" not in existing_by_fp)
+        }
         if reg_on:
             for g in groups_data.get("groups") or []:
-                if g.get("route") == "audit":
+                if g.get("route") == "audit" or g["fingerprint"] in suppressed_fps:
                     continue
                 ref = f"fp:{g['fingerprint']}"
                 prev = existing_by_fp.get(ref)
@@ -832,7 +878,7 @@ def reconcile(
          "count": g["count"], "window_count": g["window_count"], "sessions": _group_session_count(g),
          "hosts": g.get("hosts") or []}
         for g in groups_data.get("crossing") or []
-        if g["kind"] in RULE_VIOLATION_KINDS and g["fingerprint"] not in derived_fps
+        if g["kind"] in RULE_VIOLATION_KINDS and g["fingerprint"] not in (derived_fps | suppressed_fps)
     ]
 
     # 6. Stalled chains (§6, §8.3).
@@ -869,6 +915,8 @@ def reconcile(
             if not is_harness_group(g):
                 continue
             fp = g["fingerprint"]
+            if fp in blocked_fps or (_is_noisy_bash_exit1(g) and f"fp:{fp}" not in existing_by_fp):
+                continue
             rec_rep = reports_idx.get(fp) or {}
             issue_url = rec_rep.get("issue_url") or g.get("issue_url")
             last_sent_count = int(rec_rep.get("last_sent_count") or 0)
@@ -916,6 +964,7 @@ def reconcile(
                                  "items": checks_sync_res["probation_proposals"]})
         if not checks_external and stalled["decisions_without_checks"]:
             next_actions.append({"action": "derive_checks_for_decisions", "stage": "checks",
+                                 "backlog": True,
                                  "count": len(stalled["decisions_without_checks"]),
                                  "items": stalled["decisions_without_checks"]})
         if not checks_external and pending_reusable_findings:
@@ -928,7 +977,9 @@ def reconcile(
         audit_groups = [
             {"fingerprint": g["fingerprint"], "title": _group_sample_detail(g) or g["fingerprint"],
              "window_count": g["window_count"], "sessions": _group_session_count(g), "hosts": g.get("hosts") or []}
-            for g in groups_data.get("crossing") or [] if g.get("route") == "audit"]
+            for g in groups_data.get("crossing") or []
+            if g.get("route") == "audit" and g["fingerprint"] not in (derived_fps | suppressed_fps)
+        ]
         if audit_groups:
             next_actions.append({"action": "audit_permission_prompts", "stage": "intake",
                                  "skill": "auditing-permission-prompts",
@@ -962,8 +1013,13 @@ def reconcile(
                              "count": len(stalled["merged_without_merge_check"]),
                              "items": stalled["merged_without_merge_check"]})
 
-    pending_review_count = sum(a["count"] for a in next_actions)
+    backlog_counts = {a["action"]: a["count"] for a in next_actions if a["action"] in BACKLOG_ACTIONS}
+    backlog_review_count = sum(backlog_counts.values())
+    pending_review_count = sum(a["count"] for a in next_actions if a["action"] not in BACKLOG_ACTIONS)
     enabled_stages = {s: stages[s]["mode"] for s in pipeline_mod.STAGES if stages[s]["mode"] != "off"}
+    triggers_gc_removed = signals_mod.gc_trigger_files(
+        sr, now=(now_dt.timestamp() if now_dt is not None else None)
+    )
 
     pending_drafts = [
         {
@@ -1024,20 +1080,31 @@ def reconcile(
         "pending_handoffs": pending_drafts,
         "next_actions": next_actions,
         "pending_review_count": pending_review_count,
+        "backlog_review_count": backlog_review_count,
+        "backlog_counts": backlog_counts,
+        "triggers_gc_removed": triggers_gc_removed,
         "warnings": warnings,
     }
     result["backlog_digest"] = plan_backlog_digest(result)
 
     if not dry_run:
-        # Persist `<state-root>/feedback/last-reconcile.json` scoped per project (preserving top-level `at` for doctor).
+        # Persist `<state-root>/feedback/last-reconcile.json` scoped per canonical project key (preserving top-level `at` for doctor).
         proj_entry = {
             "at": ts,
             "preset": pipe["preset"]["id"],
             "enabled_stages": enabled_stages,
             "pending_review_count": pending_review_count,
+            "backlog_review_count": backlog_review_count,
+            "backlog_counts": backlog_counts,
             "trigger_files_pruned": trigger_pruned,
             "next_actions_summary": [
-                {"action": a["action"], "stage": a["stage"], "count": a["count"]} for a in next_actions
+                {
+                    "action": a["action"],
+                    "stage": a["stage"],
+                    "count": a["count"],
+                    **({"backlog": True} if a.get("backlog") else {}),
+                }
+                for a in next_actions
             ],
         }
         rec_path = last_reconcile_path(sr)
@@ -1050,9 +1117,13 @@ def reconcile(
                         existing_doc = loaded
                 except (OSError, ValueError):
                     existing_doc = {}
-            projects = existing_doc.get("projects")
-            if not isinstance(projects, dict):
-                projects = {}
+            raw_projects = existing_doc.get("projects")
+            projects: dict = {}
+            if isinstance(raw_projects, dict):
+                # Drop stale temporary autopilot worktree keys so last-reconcile.json stays bounded.
+                for k, v in raw_projects.items():
+                    if not signals_mod.is_autopilot_worktree_path(k):
+                        projects[k] = v
             projects[proj_key] = proj_entry
             state_record = {
                 **proj_entry,

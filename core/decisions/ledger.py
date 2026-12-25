@@ -38,6 +38,7 @@ LOCK_FILENAME = ".lock"
 IN_SCOPE_REPO_KINDS = ("loome", "project", "business")
 
 # Automated or relayed payloads that must not enter the user-decision ledger.
+# Protocol-syntax wrappers and exact harness prompt headers only (no free-text wordlists).
 NOISE_PREFIXES = (
     "<system-reminder>",
     "<task-notification>",
@@ -46,13 +47,29 @@ NOISE_PREFIXES = (
     "<artifact-content-authored-by-others",
     "<command-name>",
     "<local-command-",
+    "<t3_code_instructions>",
     "This session is being continued from a previous conversation",
     "[Request interrupted by user",
+    'Implement this ready work item up to "branch ready, not pushed".',
+    "Reproduce this reported bug. Do not fix it.",
+    "Your previous process stopped unexpectedly.",
+    "Automatic continuation (",
+    "<USER_REQUEST>\nImplement this ready work item",
+    "<USER_REQUEST>\nReproduce this reported bug.",
 )
 RELAY_PREAMBLE_RE = re.compile(r"^Another \S+ session sent a message:")
+AUTOPILOT_WORKTREE_MARKER = "/autopilot/worktrees/"
 # Values of the prompt hook's `source` field that name a machine-injected turn (a host may
 # omit it while rolling it out; then only the wrapper tags above tell).
-MACHINE_SOURCES = frozenset({"system", "loop_wakeup", "schedule_wakeup", "poll_event"})
+MACHINE_SOURCES = frozenset({
+    "system",
+    "loop_wakeup",
+    "schedule_wakeup",
+    "poll_event",
+    "autopilot",
+    "auto_continue",
+    "subagent",
+})
 O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 
@@ -152,6 +169,18 @@ def _capture_lock(state_root: Path):
             os.close(fd)
 
 
+def is_autopilot_worktree(cwd: str | None) -> bool:
+    """True when cwd sits inside an ephemeral autopilot worktree directory."""
+    if not cwd or not isinstance(cwd, str):
+        return False
+    return AUTOPILOT_WORKTREE_MARKER in cwd.replace("\\", "/")
+
+
+def is_machine_source(source: object) -> bool:
+    """True when a hook/entry `source` field explicitly names a machine-injected turn."""
+    return isinstance(source, str) and source.strip().lower() in MACHINE_SOURCES
+
+
 def is_noise(text: str | None) -> bool:
     if not isinstance(text, str):
         return True
@@ -161,6 +190,19 @@ def is_noise(text: str | None) -> bool:
     if any(s.startswith(p) for p in NOISE_PREFIXES) or RELAY_PREAMBLE_RE.match(s):
         return True
     if "<cross-session-message" in s[:400] or "<task-notification>" in s[:200]:
+        return True
+    return False
+
+
+def is_machine_entry(entry: dict) -> bool:
+    """True when a ledger entry came from a machine source, autopilot worktree, or noise payload."""
+    if not isinstance(entry, dict):
+        return True
+    if is_machine_source(entry.get("source")):
+        return True
+    if is_autopilot_worktree(entry.get("cwd")):
+        return True
+    if entry.get("event") == "user_prompt" and is_noise(entry.get("text")):
         return True
     return False
 
@@ -378,7 +420,7 @@ def read_entries(state_root: Path, *, max_age_days: int | None = RETENTION_DAYS,
             dt = parse_ts(item.get("ts"))
             if dt is not None and dt < cutoff:
                 continue
-        if not include_noise and item.get("event") == "user_prompt" and is_noise(item.get("text")):
+        if not include_noise and item.get("event") == "user_prompt" and is_machine_entry(item):
             continue
         out.append(item)
     return out
@@ -421,6 +463,51 @@ def mark_reviewed(state_root: Path, ids: list[str], *, recorded_ref: str | None 
                     refs.append(recorded_ref)
         save_cursor(state_root, cursor)
     return {"marked": added, "total_reviewed": len(cursor["reviewed_ids"])}
+
+
+def mark_noise_reviewed(state_root: Path, *, dry_run: bool = False,
+                        retention_days: int = RETENTION_DAYS,
+                        now_dt: datetime | None = None) -> dict:
+    """Batch-mark existing unreviewed machine/autopilot/noise user turns as reviewed (non_decision).
+
+    Leaves the raw ledger intact (append-only); only advances cursor.json.
+    """
+    entries = read_entries(state_root, max_age_days=retention_days, now_dt=now_dt, include_noise=True)
+    cursor = load_cursor(state_root)
+    reviewed = set(cursor["reviewed_ids"])
+    matched: list[str] = []
+    reasons: dict[str, int] = {"machine_source": 0, "autopilot_worktree": 0, "noise_prefix": 0}
+    for e in entries:
+        if e.get("event") not in ("user_prompt", "ask_user_question"):
+            continue
+        eid = e.get("id")
+        if not eid or eid in reviewed:
+            continue
+        if is_machine_source(e.get("source")):
+            matched.append(eid)
+            reasons["machine_source"] += 1
+        elif is_autopilot_worktree(e.get("cwd")):
+            matched.append(eid)
+            reasons["autopilot_worktree"] += 1
+        elif is_noise(e.get("text")):
+            matched.append(eid)
+            reasons["noise_prefix"] += 1
+    if dry_run or not matched:
+        return {
+            "dry_run": dry_run,
+            "matched": len(matched),
+            "marked_count": 0,
+            "reasons": reasons,
+            "total_reviewed": len(reviewed),
+        }
+    res = mark_reviewed(state_root, matched)
+    return {
+        "dry_run": False,
+        "matched": len(matched),
+        "marked_count": len(res["marked"]),
+        "reasons": reasons,
+        "total_reviewed": res["total_reviewed"],
+    }
 
 
 def load_metrics(state_root: Path) -> dict:

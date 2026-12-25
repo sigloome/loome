@@ -263,7 +263,52 @@ _OUTPUT_RULES = (
     ("no_such_file", re.compile(r"no such file|does not exist", re.I)),
 )
 _EXIT_CODE_RE = re.compile(r"\bexit(?: code)?[ :]+(-?\d+)", re.I)
+_CREATED_AT_META_RE = re.compile(
+    r"(?:\bCreated At:\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*)",
+    re.I,
+)
+_AUTOPILOT_WORKTREE_MARKER = "/autopilot/worktrees/"
 _WRAPPER_SPAN, _OUTPUT_SPAN = 160, 100
+
+
+def strip_ephemeral_tool_error_meta(text: str) -> str:
+    """Remove per-call wrapper timestamps (e.g. `Created At: ...`) from tool_error text."""
+    if not text:
+        return ""
+    cleaned = _CREATED_AT_META_RE.sub("", text)
+    return " ".join(cleaned.split())
+
+
+def resolve_canonical_repo_root(path: Path) -> Path:
+    """Resolve a linked git worktree path back to its main repository root (pure file read)."""
+    resolved = Path(path).resolve()
+    git_marker = resolved / ".git"
+    if git_marker.is_file():
+        try:
+            text = git_marker.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            return resolved
+        if text.startswith("gitdir:"):
+            raw_dir = text.split(":", 1)[1].strip()
+            gd = Path(raw_dir)
+            if not gd.is_absolute():
+                gd = (resolved / gd).resolve()
+            else:
+                try:
+                    gd = gd.resolve()
+                except OSError:
+                    return resolved
+            # Standard linked worktree layout: <main>/.git/worktrees/<name>
+            if gd.parent.name == "worktrees" and gd.parent.parent.name == ".git":
+                return gd.parent.parent.parent.resolve()
+    return resolved
+
+
+def is_autopilot_worktree_path(path: Path | str | None) -> bool:
+    """True when `path` lies inside an ephemeral autopilot worktree directory."""
+    if not path:
+        return False
+    return _AUTOPILOT_WORKTREE_MARKER in str(path).replace("\\", "/")
 
 
 def classify_tool_error(text: str) -> str:
@@ -325,16 +370,24 @@ def validate_event(event: dict) -> dict:
         repo = ""
     subject_version = _str("subject_version", "")
     raw_features = event.get("features")
-    if kind == "tool_error" and isinstance(raw_features, dict) and raw_features.get("error_class") in (None, "", "tool_error"):
-        # Hosts emit the literal "tool_error"; derive the real class here so every host shares one rule.
-        raw_features = {**raw_features, "error_class": classify_tool_error(redact(_str("detail", ""), MAX_DETAIL))}
+    detail_raw = _str("detail", "")
+    if kind == "tool_error":
+        detail_raw = strip_ephemeral_tool_error_meta(detail_raw)
+        if isinstance(raw_features, dict):
+            feats_copy = dict(raw_features)
+            if isinstance(feats_copy.get("command_head"), str):
+                feats_copy["command_head"] = strip_ephemeral_tool_error_meta(feats_copy["command_head"])
+            if feats_copy.get("error_class") in (None, "", "tool_error"):
+                # Hosts emit the literal "tool_error"; derive the real class here so every host shares one rule.
+                feats_copy["error_class"] = classify_tool_error(redact(detail_raw, MAX_DETAIL))
+            raw_features = feats_copy
     features = normalize_features(raw_features, kind)
     fp = _str("fingerprint", "")
     if not fp:
         fp = fingerprint(kind, features)
     elif not re.fullmatch(r"[A-Za-z0-9_.:-]{4,64}", fp):
         raise SignalError(f"invalid fingerprint {fp!r}")
-    detail = redact(_str("detail", ""), MAX_DETAIL)
+    detail = redact(detail_raw, MAX_DETAIL)
 
     out: dict = {
         "at": at,
@@ -828,7 +881,8 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
         versions = list(dict.fromkeys(e["subject_version"] for e in evs_sorted if e.get("subject_version")))
         samples = list(dict.fromkeys(e["detail"] for e in evs_sorted if e.get("detail")))[:3]
         crosses = len(win) >= eff["group_count"] and len(win_sessions) >= eff["group_sessions"]
-        groups.append({
+        first_feats = evs_sorted[0].get("features") if isinstance(evs_sorted[0].get("features"), dict) else {}
+        group_entry = {
             "fingerprint": fp,
             "kind": ev_kind,
             "count": len(evs_sorted),
@@ -844,7 +898,12 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
             "sample_details": samples,
             "crosses_threshold": crosses,
             "route": "audit" if ev_kind in AUDIT_ROUTED_KINDS else "intake",
-        })
+        }
+        if first_feats.get("tool"):
+            group_entry["tool"] = first_feats["tool"]
+        if first_feats.get("error_class"):
+            group_entry["error_class"] = first_feats["error_class"]
+        groups.append(group_entry)
 
     groups.sort(key=lambda g: (-int(g["crosses_threshold"]), -g["window_count"], g["fingerprint"]))
     result = {
@@ -859,6 +918,65 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
         with _feedback_lock(state_root):
             _write_atomic(groups_path(state_root), json.dumps(result, indent=2, ensure_ascii=False) + "\n", mode=0o600)
     return result
+
+
+def gc_trigger_files(state_root: Path, *, max_age_days: int = 7, now: float | None = None) -> int:
+    """Remove stale, unlocked `trigger-<tag>.*` files left behind by ephemeral worktrees."""
+    fdir = feedback_dir(state_root)
+    if fdir.is_symlink() or not fdir.is_dir():
+        return 0
+    cutoff = (now if now is not None else dt.datetime.now(dt.timezone.utc).timestamp()) - (max_age_days * 86_400)
+    by_tag: dict[str, list[Path]] = {}
+    for path in fdir.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        name = path.name
+        if not name.startswith("trigger-"):
+            continue
+        if name.endswith(".status.json"):
+            tag = name[len("trigger-"):-len(".status.json")]
+        elif name.endswith(".json"):
+            tag = name[len("trigger-"):-len(".json")]
+        elif name.endswith(".lock"):
+            tag = name[len("trigger-"):-len(".lock")]
+        else:
+            continue
+        if tag:
+            by_tag.setdefault(tag, []).append(path)
+
+    removed = 0
+    for tag, paths in by_tag.items():
+        try:
+            newest = max(p.stat().st_mtime for p in paths)
+        except OSError:
+            continue
+        if newest >= cutoff:
+            continue
+        lock_path = fdir / f"trigger-{tag}.lock"
+        fd = None
+        if lock_path.is_file() and not lock_path.is_symlink():
+            try:
+                fd = os.open(str(lock_path), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if fd is not None:
+                    os.close(fd)
+                continue
+        try:
+            for p in paths:
+                try:
+                    if not p.is_symlink():
+                        p.unlink(missing_ok=True)
+                        removed += 1
+                except OSError:
+                    pass
+        finally:
+            if fd is not None:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                finally:
+                    os.close(fd)
+    return removed
 
 
 def _load_json_dict(path: Path) -> dict:

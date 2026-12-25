@@ -111,6 +111,9 @@ MODE_TO_REL = {"hard": "blocks_release", "soft": "warns_release"}
 REL_TO_MODE = {"blocks_release": "hard", "warns_release": "soft"}
 CLOSED_PRE_RELEASE_STATES = ("done", "released", "declined", "duplicate", "cancelled", "archived")
 COMPLETION_CLOSED_STATES = ("done", "declined", "duplicate", "cancelled", "archived")
+# Archived telemetry reason codes that represent an explicit human decision to keep the gate/behaviour;
+# reconcile must never reopen items archived with one of these codes on recurrence.
+NON_REOPENING_ARCHIVE_REASON_CODES = frozenset({"keep_gate", "expected", "audit_keep_gate"})
 RESOLVED_WORK_STATES = ("released", "done")
 # Legacy state mappings for inputs/migration compatibility.
 LEGACY_STATE = {"new": "intake", "accepted": "ready", "linked": "in_progress", "started": "in_progress", "draft": "ready"}
@@ -2822,6 +2825,7 @@ class WorkItems:
             can_reopen_archived = (
                 item["status"] == "archived"
                 and item.get("source") == "telemetry"
+                and item.get("reason_code") not in NON_REOPENING_ARCHIVE_REASON_CODES
                 and not (isinstance(fixed_in, str) and fixed_in.strip())
                 and (event_at is not None and not self._is_older_time(event_at, archived_at))
             )

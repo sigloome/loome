@@ -54,9 +54,10 @@ def _project_config(cwd: str, core: Path) -> Path | None:
 
 def _project_root(cwd: str, cfg: Path) -> Path:
     import session_rules  # noqa: PLC0415
+    import signals as signals_mod  # noqa: PLC0415
 
     top = session_rules.project_root(cwd)[0]
-    return (top or cfg.parents[2]).resolve()
+    return signals_mod.resolve_canonical_repo_root(top or cfg.parents[2])
 
 
 def decide(cwd: str, *, core: Path = CORE, user_root: Path | None = None) -> dict | None:
@@ -66,6 +67,8 @@ def decide(cwd: str, *, core: Path = CORE, user_root: Path | None = None) -> dic
 
     install = core.parent
     uroot = user_root if user_root is not None else Path(os.path.expanduser("~")) / ".loome"
+    if signals_mod.is_autopilot_worktree_path(cwd):
+        return None
     cfg = _project_config(cwd, core)
     if cfg is None:
         return None

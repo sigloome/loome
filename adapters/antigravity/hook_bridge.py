@@ -238,6 +238,9 @@ def to_loome_input(event: str, payload: dict) -> tuple[dict, str]:
     turn_id = _first_str(payload, "turnId", "turn_id")
     if turn_id:
         out["turn_id"] = turn_id
+    source = _first_str(payload, "source")
+    if source:
+        out["source"] = source
 
     if event in ("session_start", "user_prompt_submit", "stop"):
         # Older versions omit the root ID even on subagents. They may still

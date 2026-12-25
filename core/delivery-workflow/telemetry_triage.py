@@ -379,9 +379,10 @@ def apply_proposal_answer(
 
     if choice == "decline":
         reason = (text or "").strip() or f"Declined telemetry proposal {key}"
+        rc = "keep_gate" if key.startswith("permission:") else None
         archived_ids: list[str] = []
         for m in members:
-            q.archive(m["_id"], by=by, reason=reason, now_dt=now_dt)
+            q.archive(m["_id"], by=by, reason=reason, now_dt=now_dt, reason_code=rc)
             archived_ids.append(m["_id"])
         return {
             "action": "decline",

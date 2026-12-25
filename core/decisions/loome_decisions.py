@@ -120,6 +120,11 @@ def build_parser() -> argparse.ArgumentParser:
     mk.add_argument("--state-root", help="override state root")
     mk.add_argument("--outcome", choices=("already_recorded", "non_decision", "skipped"), default="non_decision")
 
+    mn = sub.add_parser("mark-noise", help="batch-mark unreviewed machine/autopilot/noise user turns as non_decision")
+    mn.add_argument("--state-root", help="override state root")
+    mn.add_argument("--days", type=int, default=ledger_mod.RETENTION_DAYS)
+    mn.add_argument("--dry-run", action="store_true")
+
     pr = sub.add_parser("prune", help="drop capture ledger entries older than retention days (default 90)")
     pr.add_argument("--state-root", help="override state root")
     pr.add_argument("--days", type=int, default=ledger_mod.RETENTION_DAYS)
@@ -169,6 +174,13 @@ def main(argv: list[str] | None = None) -> int:
             elif args.outcome == "skipped":
                 ledger_mod.update_metrics(state_root, proposed=len(res["marked"]), skipped=len(res["marked"]))
             emit({"schema": 1, "ok": True, "data": {**res, "outcome": args.outcome}, "warnings": warnings})
+            return EXIT_OK
+
+        if args.cmd == "mark-noise":
+            if args.days < 1:
+                raise UsageError("--days must be at least 1")
+            res = ledger_mod.mark_noise_reviewed(state_root, dry_run=args.dry_run, retention_days=args.days)
+            emit({"schema": 1, "ok": True, "data": {**res, "outcome": "non_decision"}, "warnings": warnings})
             return EXIT_OK
 
         if args.cmd == "review":
