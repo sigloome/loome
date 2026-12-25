@@ -830,6 +830,142 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         gitlab_warns = [w for w in out["warnings"] if "gitlab" in w]
         self.assertEqual(gitlab_warns, ["gitlab: glab missing"])
 
+    def test_collect_py_bidirectional_reconcile_reasons_and_fail_closed(self) -> None:
+        """[WI-923767c3] collect.py reconciles closed, reassigned, and terminal-labeled issues; fails closed on errors."""
+        collect_mod = load_gitlab_collect()
+        open_list = [
+            {
+                "title": "Still active issue",
+                "labels": ["bug"],
+                "assignees": [{"username": "alice"}],
+                "state": "opened",
+                "references": {"full": "group/proj#201"},
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/201",
+            },
+            {
+                "title": "Already labeled for QA retest",
+                "labels": ["bug", "已提测待回测"],
+                "assignees": [{"username": "alice"}],
+                "state": "opened",
+                "references": {"full": "group/proj#202"},
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/202",
+            },
+            {
+                "title": "Brand new already-released issue",
+                "labels": ["feature", "已上线"],
+                "assignees": [{"username": "alice"}],
+                "state": "opened",
+                "references": {"full": "group/proj#206"},
+                "web_url": "https://gitlab.example.com/group/proj/-/issues/206",
+            },
+        ]
+        by_endpoint = {
+            "projects/group%2Fproj/issues/203": (0, json.dumps({
+                "state": "closed",
+                "labels": ["bug"],
+                "assignees": [{"username": "alice"}],
+            }), ""),
+            "projects/group%2Fproj/issues/204": (0, json.dumps({
+                "state": "opened",
+                "labels": ["bug"],
+                "assignees": [{"username": "qa_bot"}],
+            }), ""),
+            "projects/group%2Fproj/issues/205": (1, "", "500 Internal Server Error"),
+        }
+
+        def fake_runner(cmd, **kwargs):
+            endpoint = cmd[2]
+            if endpoint.startswith("issues?"):
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(open_list), "")
+            rc, out, err = by_endpoint[endpoint]
+            return subprocess.CompletedProcess(cmd, rc, out, err)
+
+        local_open = [
+            {"id": "wi-201", "ref": "group/proj#201", "status": "intake"},
+            {"id": "wi-202", "ref": "group/proj#202", "status": "ready"},
+            {"id": "wi-203", "ref": "group/proj#203", "status": "in_progress"},
+            {"id": "wi-204", "ref": "group/proj#204", "status": "intake"},
+            {"id": "wi-205", "ref": "group/proj#205", "status": "intake"},
+        ]
+        res = collect_mod.collect("alice", open_items=local_open, runner=fake_runner)
+
+        # Only active issue #201 stays in collected items (#202 and #206 carry terminal labels).
+        self.assertEqual([i["ref"] for i in res["items"]], ["group/proj#201"])
+        # Reconcile emits archive instructions for #202 (label), #203 (closed), #204 (reassigned).
+        # #201 stays open; #205 fails closed with warning and is NOT archived.
+        rec_by_ref = {r["ref"]: r for r in res["reconcile"]}
+        self.assertEqual(set(rec_by_ref), {"group/proj#202", "group/proj#203", "group/proj#204"})
+        self.assertEqual(rec_by_ref["group/proj#202"]["reason_code"], "remote_label")
+        self.assertEqual(rec_by_ref["group/proj#203"]["reason_code"], "remote_closed")
+        self.assertEqual(rec_by_ref["group/proj#204"]["reason_code"], "remote_reassigned")
+        self.assertIn("205", res.get("warning", ""))
+
+    def test_delivery_collect_reconcile_archives_and_closes_hitl(self) -> None:
+        """[WI-923767c3] delivery.py work-item collect reconciles dry-run/apply and closes linked open HITL cards."""
+        from core.handoff import hitl as hitl_mod
+
+        added = self.run_delivery(
+            "work-item", "add",
+            "--source", "gitlab",
+            "--ref", "group/proj#262",
+            "--title", "Already handed to QA manually",
+            "--type", "bug",
+            "--priority", "P1",
+        )["data"]
+        item_id = added["id"]
+
+        # Open a linked HITL decision card for this work item.
+        card = hitl_mod.open_item(
+            self.state_root,
+            hitl_type="triage_decision",
+            title="Confirm #262 priority?",
+            choices=["accept", "defer"],
+            origin={"kind": "record", "record_kind": "work_item", "id": item_id},
+        )
+        self.assertEqual(card["status"], "open")
+
+        bin_dir = self.tmp / "fake-bin-reconcile"
+        bin_dir.mkdir(exist_ok=True)
+        glab_path = bin_dir / "glab"
+        glab_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "endpoint = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if endpoint.startswith('issues?'):\n"
+            "    sys.stdout.write('[]')\n"
+            "elif endpoint == 'projects/group%2Fproj/issues/262':\n"
+            "    sys.stdout.write(json.dumps({'state': 'opened', 'labels': ['已提测待回测'], 'assignees': [{'username': 'qa_user'}]}))\n"
+            "else:\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(glab_path, os.stat(glab_path).st_mode | stat.S_IXUSR)
+        env_with_glab = {"PATH": f"{bin_dir}:{self.env.get('PATH', os.environ.get('PATH', ''))}"}
+
+        # 1. Dry-run reports reconciled without archiving item or closing HITL card.
+        dry = self.run_delivery(
+            "work-item", "collect", "--source", "gitlab", "--dry-run", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertEqual(dry["reconciled"], 1)
+        self.assertEqual(dry["reconciled_items"][0]["reason_code"], "remote_label")
+        self.assertEqual(self.run_delivery("work-item", "show", item_id)["data"]["status"], "intake")
+        self.assertEqual(hitl_mod.get(self.state_root, card["id"])["status"], "open")
+
+        # 2. Real run archives the work item and closes the linked HITL card.
+        real = self.run_delivery(
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertEqual(real["reconciled"], 1)
+        self.assertEqual(len(real.get("closed_hitl") or []), 1)
+        shown = self.run_delivery("work-item", "show", item_id)["data"]
+        self.assertEqual(shown["status"], "archived")
+        self.assertEqual(shown["reason_code"], "remote_label")
+        closed_card = hitl_mod.get(self.state_root, card["id"])
+        self.assertEqual(closed_card["status"], "closed")
+        self.assertEqual(closed_card["close_reason"], "reconciled:remote_label")
+
 
 if __name__ == "__main__":
     unittest.main()

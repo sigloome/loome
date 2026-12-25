@@ -20,8 +20,10 @@ The GitLab channel for [`triaging-intake`](../../../core/skills/triaging-intake/
 `delivery.py work-item collect [--source gitlab] [--dry-run] [--no-sync]` runs [collect.py](collect.py) for the configured `owner` in `intake-rules.json`:
 
 1. Queries open issues assigned to `owner` via read-only `glab api` (`issues?assignee_username=<owner>&scope=all&state=opened&per_page=100`, paginating up to 10 pages, with `GLAB_CHECK_UPDATE=false` and `GLAB_SEND_TELEMETRY=false`).
-2. Confirms `owner` in `assignees[].username`, builds `<project_path>#<iid>` via `hooks.py:parse_issue_ref`, maps labels/dates/links, and feeds candidates into `WorkItems.add(...)` (deduplicating by `(source, ref)` and auto-attaching `cb-gitlab-completion` on the linked private `feedback` sidecar).
-3. Returns a non-fatal skip (`glab_unavailable`, `glab_unauthenticated`, etc.) if `glab` is missing or not logged in. `autopilot tick` runs this collector periodically (cooldown `intake_collect_interval_seconds`, default 600s; `intake_collect_enabled: false` disables it).
+2. Confirms `owner` in `assignees[].username`, builds `<project_path>#<iid>` via `hooks.py:parse_issue_ref`, maps labels/dates/links, skips issues already carrying terminal labels (`已提测待回测`, `已上线`), and feeds candidates into `WorkItems.add(...)` (deduplicating by `(source, ref)` and auto-attaching `cb-gitlab-completion` on the linked private `feedback` sidecar).
+3. Reconciles local open `source=gitlab` items (`intake`, `ready`, `in_progress`) against remote state: if a remote issue is closed, reassigned away from `owner`, or labeled `已提测待回测` / `已上线`, emits an `archive` entry (`remote_closed`, `remote_reassigned`, or `remote_label`) so `work_items.py` archives the local item and `delivery.py` closes any linked open HITL decision cards. Transient API errors fail closed (warn and keep the local item open).
+4. Returns a non-fatal skip (`glab_unavailable`, `glab_unauthenticated`, etc.) if `glab` is missing or not logged in. `autopilot tick` runs this collector periodically (cooldown `intake_collect_interval_seconds`, default 600s; `intake_collect_enabled: false` disables it).
+5. During bug reproduction, `attachments.py:fetch_attachments` downloads relative `/uploads/...` issue attachments referenced in the summary or full GitLab description into a private temp directory (`0o700`/`0o600`, no redirects, capped size/count) when GitLab REST URL and token are configured.
 
 ### Manual / MCP fallback
 

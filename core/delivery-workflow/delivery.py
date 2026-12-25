@@ -14,6 +14,7 @@ import datetime as dt
 import fnmatch
 import hashlib
 import json
+import importlib.util
 import os
 import shlex
 import sqlite3
@@ -1881,6 +1882,48 @@ def _emit_collected_intake_events(
         _maybe_drop_prep_wake(sr, q, entry.get("id"))
 
 
+def _close_reconciled_hitl(
+    sr,
+    reconciled_items: list[dict],
+    warnings: list[str] | None = None,
+) -> list[dict]:
+    """Close open HITL decision cards linked to work items archived by remote reconciliation."""
+    if sr is None or not reconciled_items:
+        return []
+    reasons_by_key: dict[str, str] = {}
+    for entry in reconciled_items:
+        if not isinstance(entry, dict):
+            continue
+        reason_code = str(entry.get("reason_code") or "remote_closed").strip() or "remote_closed"
+        for k in (entry.get("id"), entry.get("alias"), entry.get("number")):
+            if isinstance(k, str) and k.strip():
+                reasons_by_key[k.strip()] = reason_code
+    if not reasons_by_key:
+        return []
+    try:
+        open_items = hitl_items.list_items(sr, status="open")
+    except hitl_items.HitlError as exc:
+        if warnings is not None:
+            warnings.append(f"reconcile HITL cleanup skipped: {exc}")
+        return []
+    closed: list[dict] = []
+    for h in open_items:
+        origin = h.get("origin") or {}
+        if origin.get("kind") != "record" or origin.get("record_kind") != "work_item":
+            continue
+        rec_id = str(origin.get("record_id") or origin.get("id") or "").strip()
+        if rec_id not in reasons_by_key:
+            continue
+        reason = f"reconciled:{reasons_by_key[rec_id]}"
+        try:
+            hitl_items.close_item(sr, h["id"], reason=reason, by="collector")
+            closed.append({"id": h["id"], "work_item_id": rec_id, "reason": reason})
+        except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+            if warnings is not None:
+                warnings.append(f"reconcile HITL close failed for {h.get('id')}: {exc}")
+    return closed
+
+
 def resolve_repo(root: Path, name: str) -> Path | None:
     """The local checkout of a logical repo: from the project's registry, else next to the project."""
     repo_name, _branch = parse_repo_ref(name)
@@ -3035,7 +3078,10 @@ def run(a):
         warnings.extend(res.pop("warnings", []) or [])
         if not a.dry_run:
             _emit_collected_intake_events(conf, db, sr, q, res.get("items") or [], warnings=warnings)
-            if do_sync and res.get("added"):
+            closed_hitl = _close_reconciled_hitl(sr, res.get("reconciled_items") or [], warnings=warnings)
+            if closed_hitl:
+                res["closed_hitl"] = closed_hitl
+            if do_sync and (res.get("added") or res.get("reconciled")):
                 warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "list":
@@ -4419,6 +4465,7 @@ def autopilot_hooks(a) -> dict:
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "type": "bug", "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
+                        **({"source": item["source"]} if item.get("source") else {}),
                         **({"priority": eff_priority} if eff_priority else {}),
                         **({"due": item["due"]} if item.get("due") else {}),
                         **({"received_at": item["received_at"]} if item.get("received_at") else {}),
@@ -4654,9 +4701,12 @@ def autopilot_hooks(a) -> dict:
         sr_cb = cfg.state_root()
         cb_warnings: list[str] = []
         _emit_collected_intake_events(p["conf"], p["q"].data, sr_cb, p["q"], res.get("items") or [], warnings=cb_warnings)
+        closed_hitl = _close_reconciled_hitl(sr_cb, res.get("reconciled_items") or [], warnings=cb_warnings)
+        if closed_hitl:
+            res["closed_hitl"] = closed_hitl
         if cb_warnings:
             res.setdefault("warnings", []).extend(cb_warnings)
-        if res.get("added"):
+        if res.get("added") or res.get("reconciled"):
             try:
                 with _deadline(60, "work-item sync"):
                     work_item_sync.after_write(a.db)
@@ -4751,6 +4801,35 @@ def autopilot_hooks(a) -> dict:
         _collect_project = None
     collect_intake.project_key = _collect_project or "default"
 
+    def repo_bootstrap(name: str) -> dict | None:
+        p = project()
+        repos_cfg = (p["conf"].delivery or {}).get("repositories")
+        if not isinstance(repos_cfg, dict):
+            return None
+        entry = repos_cfg.get(name)
+        if not isinstance(entry, dict):
+            return None
+        bcfg = entry.get("worktree_bootstrap")
+        return dict(bcfg) if isinstance(bcfg, dict) and bcfg else None
+
+    def fetch_attachments(item: dict, dest_dir: Path) -> dict | None:
+        src = item.get("source")
+        if not isinstance(src, str) or not src.strip():
+            return None
+        try:
+            att_path = callbacks_mod.resolve_intake_collector_path(src.strip(), "attachments.py")
+        except callbacks_mod.CallbackError:
+            return None
+        spec = importlib.util.spec_from_file_location(f"loome_adapter_intake_attachments_{src.strip()}", att_path)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fn = getattr(mod, "fetch_attachments", None)
+        if not callable(fn):
+            return None
+        return fn(item, dest_dir)
+
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "project_root": project_root, "available_repos": available_repos, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
@@ -4760,7 +4839,8 @@ def autopilot_hooks(a) -> dict:
             "ready_reconcile_db": data_mod.Data(a.db, no_sync=True), "intake_collect": collect_intake,
             "intake_archive_stale": archive_stale_items, "intake_split": split_work_item,
             "intake_close_nothing_to_do": close_nothing_to_do, "intake_create_cleanups": create_cleanups,
-            "intake_mark_stale_decision": mark_stale_decision, "intake_reconcile_merged": reconcile_merged}
+            "intake_mark_stale_decision": mark_stale_decision, "intake_reconcile_merged": reconcile_merged,
+            "repo_bootstrap": repo_bootstrap, "fetch_attachments": fetch_attachments}
 
 
 def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:

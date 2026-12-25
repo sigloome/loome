@@ -16,6 +16,8 @@ DEFAULT_MAX_PAGES = 10
 DEFAULT_TIMEOUT_S = 30
 MAX_SUMMARY_CHARS = 500
 MAX_NOTE_PAGES = 5
+RECONCILE_OPEN_STATUSES = frozenset({"intake", "ready", "in_progress"})
+DEFAULT_DONE_LABELS = ("已提测待回测", "已上线")
 
 _PRIORITY_LABELS: tuple[tuple[str, frozenset[str]], ...] = (
     ("P0", frozenset({"优先级：紧急", "p0", "urgent"})),
@@ -272,6 +274,145 @@ def _classify_glab_failure(returncode: int, stderr: str, stdout: str) -> tuple[s
     return code, msg
 
 
+def _extract_assignee_usernames(issue: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    assignees = issue.get("assignees")
+    if isinstance(assignees, list):
+        for entry in assignees:
+            if isinstance(entry, dict):
+                uname = entry.get("username")
+                if isinstance(uname, str) and uname.strip() and uname.strip() not in out:
+                    out.append(uname.strip())
+        return out
+    assignee = issue.get("assignee")
+    if isinstance(assignee, dict):
+        uname = assignee.get("username")
+        if isinstance(uname, str) and uname.strip():
+            out.append(uname.strip())
+    return out
+
+
+def _classify_reconcile_reason(
+    issue: dict[str, Any],
+    owner_clean: str,
+    done_labels: frozenset[str],
+) -> tuple[str, str] | None:
+    """Return `(reason_code, reason)` if a remote GitLab issue should close/archive its local item."""
+    state = str(issue.get("state") or "").strip().lower()
+    if state == "closed":
+        return "remote_closed", "GitLab issue is closed"
+
+    labels = _extract_labels(issue.get("labels"))
+    matched_done = [lb for lb in labels if lb in done_labels]
+    if matched_done:
+        return "remote_label", f"GitLab issue labeled {', '.join(matched_done)}"
+
+    assignees = _extract_assignee_usernames(issue)
+    owner_lower = owner_clean.lower()
+    if not any(u.lower() == owner_lower for u in assignees):
+        target = ", ".join(assignees) if assignees else "unassigned"
+        return "remote_reassigned", f"GitLab issue reassigned to {target}"
+
+    return None
+
+
+def _reconcile_entry(
+    local_item: dict[str, Any],
+    issue: dict[str, Any],
+    reason_code: str,
+    reason: str,
+) -> dict[str, Any]:
+    return {
+        "source": "gitlab",
+        "id": local_item.get("id"),
+        "alias": local_item.get("alias"),
+        "ref": local_item["ref"],
+        "status": local_item.get("status"),
+        "action": "archive",
+        "reason_code": reason_code,
+        "reason": reason,
+        "remote_state": str(issue.get("state") or "").strip().lower() or None,
+        "remote_assignees": _extract_assignee_usernames(issue),
+        "remote_labels": _extract_labels(issue.get("labels")),
+    }
+
+
+def _reconcile_open_items(
+    open_items: list[dict[str, Any]],
+    owner_clean: str,
+    fetched_by_ref: dict[str, dict[str, Any]],
+    done_labels: frozenset[str],
+    run_fn: Callable[..., subprocess.CompletedProcess],
+    env: dict[str, str],
+    timeout: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Compare local open GitLab items against remote state and emit archive instructions."""
+    reconcile: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    seen_ids: set[str] = set()
+
+    for local_item in open_items:
+        if not isinstance(local_item, dict):
+            continue
+        if local_item.get("status") not in RECONCILE_OPEN_STATUSES:
+            continue
+        ref = local_item.get("ref")
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        ref_clean = ref.strip()
+        item_key = str(local_item.get("id") or ref_clean)
+        if item_key in seen_ids:
+            continue
+        seen_ids.add(item_key)
+
+        raw_issue = fetched_by_ref.get(ref_clean)
+        if raw_issue is None:
+            parsed = parse_issue_ref(ref_clean)
+            if parsed is None:
+                continue
+            project_enc = quote(parsed["project"], safe="")
+            endpoint = f"projects/{project_enc}/issues/{parsed['iid']}"
+            try:
+                proc = run_fn(
+                    ["glab", "api", endpoint],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                    timeout=timeout,
+                )
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+                warnings.append(f"reconcile {ref_clean}: glab call failed ({type(exc).__name__})")
+                continue
+            if proc.returncode != 0:
+                _code, msg = _classify_glab_failure(proc.returncode, proc.stderr or "", proc.stdout or "")
+                warnings.append(f"reconcile {ref_clean}: {msg}")
+                continue
+            try:
+                payload = json.loads(proc.stdout or "")
+            except ValueError as exc:
+                warnings.append(f"reconcile {ref_clean}: invalid JSON ({exc})")
+                continue
+            if not isinstance(payload, dict):
+                warnings.append(f"reconcile {ref_clean}: unexpected {type(payload).__name__} payload")
+                continue
+            raw_issue = payload
+            fetched_by_ref[ref_clean] = raw_issue
+
+        classified = _classify_reconcile_reason(raw_issue, owner_clean, done_labels)
+        if classified is None:
+            continue
+        reason_code, reason = classified
+        reconcile.append(_reconcile_entry(
+            {**local_item, "ref": ref_clean},
+            raw_issue,
+            reason_code,
+            reason,
+        ))
+
+    return reconcile, warnings
+
+
 def collect(
     owner: str,
     *,
@@ -280,19 +421,27 @@ def collect(
     timeout: int = DEFAULT_TIMEOUT_S,
     runner: Callable[..., subprocess.CompletedProcess] | None = None,
     fetch_notes: bool | None = None,
+    open_items: list[dict[str, Any]] | None = None,
+    done_labels: tuple[str, ...] | list[str] | frozenset[str] | None = None,
 ) -> dict[str, Any]:
-    """Collect open GitLab issues assigned to `owner` via `glab api` (strictly read-only)."""
+    """Collect open GitLab issues assigned to `owner` and reconcile local open items via `glab api`."""
     if not isinstance(owner, str) or not owner.strip():
-        return {"items": [], "skipped": "no_owner", "warning": "no intake owner configured"}
+        return {"items": [], "reconcile": [], "skipped": "no_owner", "warning": "no intake owner configured"}
     owner_clean = owner.strip()
     run_fn = runner or subprocess.run
     env = dict(os.environ)
     env["GLAB_CHECK_UPDATE"] = "false"
     env["GLAB_SEND_TELEMETRY"] = "false"
     env["GLAB_DEBUG_HTTP"] = "false"
+    eff_done_labels = frozenset(
+        str(lb).strip()
+        for lb in (DEFAULT_DONE_LABELS if done_labels is None else done_labels)
+        if isinstance(lb, str) and lb.strip()
+    )
 
     items: list[dict[str, Any]] = []
     seen_refs: set[str] = set()
+    fetched_by_ref: dict[str, dict[str, Any]] = {}
     pages_fetched = 0
 
     for page in range(1, max_pages + 1):
@@ -311,35 +460,46 @@ def collect(
             )
         except FileNotFoundError:
             msg = "glab CLI not found in PATH"
-            return {"items": items, **({"skipped": "glab_unavailable"} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": "glab_unavailable"} if page == 1 else {}), "warning": msg}
         except subprocess.TimeoutExpired:
             msg = f"glab api timed out after {timeout}s"
-            return {"items": items, **({"skipped": "glab_timeout"} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": "glab_timeout"} if page == 1 else {}), "warning": msg}
         except OSError as exc:
             msg = f"failed to run glab: {exc}"
-            return {"items": items, **({"skipped": "glab_unavailable"} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": "glab_unavailable"} if page == 1 else {}), "warning": msg}
 
         if proc.returncode != 0:
             code, msg = _classify_glab_failure(proc.returncode, proc.stderr or "", proc.stdout or "")
-            return {"items": items, **({"skipped": code} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": code} if page == 1 else {}), "warning": msg}
 
         try:
             payload = json.loads(proc.stdout or "")
         except ValueError as exc:
             msg = f"glab api returned invalid JSON: {exc}"
-            return {"items": items, **({"skipped": "glab_invalid_response"} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": "glab_invalid_response"} if page == 1 else {}), "warning": msg}
 
         if not isinstance(payload, list):
             msg = f"glab api returned unexpected {type(payload).__name__} payload"
-            return {"items": items, **({"skipped": "glab_invalid_response"} if page == 1 else {}), "warning": msg}
+            return {"items": items, "reconcile": [], **({"skipped": "glab_invalid_response"} if page == 1 else {}), "warning": msg}
 
         pages_fetched = page
         if not payload:
             break
 
         for raw_issue in payload:
+            if not isinstance(raw_issue, dict):
+                continue
+            raw_url = raw_issue.get("web_url")
+            web_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
+            refs = raw_issue.get("references")
+            full_ref = refs.get("full") if isinstance(refs, dict) else None
+            parsed_ref = parse_issue_ref(full_ref, [web_url] if web_url else None)
+            if parsed_ref is not None and parsed_ref["target"] not in fetched_by_ref:
+                fetched_by_ref[parsed_ref["target"]] = raw_issue
             prelim = _map_issue(raw_issue, owner_clean)
             if prelim is None or prelim["ref"] in seen_refs:
+                continue
+            if _classify_reconcile_reason(raw_issue, owner_clean, eff_done_labels) is not None:
                 continue
             seen_refs.add(prelim["ref"])
             notes_count = raw_issue.get("user_notes_count") if isinstance(raw_issue, dict) else None
@@ -353,26 +513,30 @@ def collect(
                     )
                 )
             )
-            if should_fetch_notes:
-                raw_url = raw_issue.get("web_url")
-                web_url = raw_url.strip() if isinstance(raw_url, str) and raw_url.strip() else None
-                refs = raw_issue.get("references")
-                full_ref = refs.get("full") if isinstance(refs, dict) else None
-                parsed_ref = parse_issue_ref(full_ref, [web_url] if web_url else None)
-                if parsed_ref is not None:
-                    note_atts = _fetch_note_attachments(
-                        parsed_ref["project"],
-                        parsed_ref["iid"],
-                        web_url=web_url,
-                        run_fn=run_fn,
-                        env=env,
-                        timeout=timeout,
-                    )
-                    if note_atts:
-                        prelim = _map_issue(raw_issue, owner_clean, note_attachments=note_atts) or prelim
+            if should_fetch_notes and parsed_ref is not None:
+                note_atts = _fetch_note_attachments(
+                    parsed_ref["project"],
+                    parsed_ref["iid"],
+                    web_url=web_url,
+                    run_fn=run_fn,
+                    env=env,
+                    timeout=timeout,
+                )
+                if note_atts:
+                    prelim = _map_issue(raw_issue, owner_clean, note_attachments=note_atts) or prelim
             items.append(prelim)
 
         if len(payload) < per_page:
             break
 
-    return {"items": items, "pages": pages_fetched}
+    reconcile: list[dict[str, Any]] = []
+    reconcile_warnings: list[str] = []
+    if open_items:
+        reconcile, reconcile_warnings = _reconcile_open_items(
+            open_items, owner_clean, fetched_by_ref, eff_done_labels, run_fn, env, timeout,
+        )
+
+    out: dict[str, Any] = {"items": items, "reconcile": reconcile, "pages": pages_fetched}
+    if reconcile_warnings:
+        out["warning"] = "; ".join(reconcile_warnings)
+    return out

@@ -19,6 +19,7 @@ from __future__ import annotations
 import datetime as dt
 import errno
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -5117,22 +5118,42 @@ class WorkItems:
                 "warnings": warnings,
             }
 
-        existing_by_ref = {
-            (i.get("source"), i.get("ref")): i
-            for i in self.all()
-            if self._in_own_project(i)
-        }
+        all_items = [i for i in self.all() if self._in_own_project(i)]
+        existing_by_ref = {(i.get("source"), i.get("ref")): i for i in all_items}
         source_summaries: list[dict] = []
         results_items: list[dict] = []
+        reconciled_items: list[dict] = []
 
         for spec in selected:
             src_name = spec["source"]
-            src_summary: dict = {"source": src_name, "collected": 0, "added": 0, "deduped": 0}
+            src_summary: dict = {"source": src_name, "collected": 0, "added": 0, "deduped": 0, "reconciled": 0}
+            open_for_source = [
+                {
+                    "id": i["_id"],
+                    "alias": i.get("_alias"),
+                    "ref": i["ref"],
+                    "status": i["status"],
+                }
+                for i in all_items
+                if i.get("source") == src_name
+                and i.get("status") in ("intake", "ready", "in_progress")
+                and isinstance(i.get("ref"), str)
+                and i["ref"].strip()
+            ]
             try:
                 mod = callbacks_mod.load_intake_collector(
                     spec["adapter"], spec["collector"], loome_root=loome_root,
                 )
-                raw_res = mod.collect(owner_clean)
+                collect_fn = mod.collect
+                accepts_open_items = False
+                try:
+                    sig = inspect.signature(collect_fn)
+                    accepts_open_items = "open_items" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    )
+                except (TypeError, ValueError):
+                    accepts_open_items = False
+                raw_res = collect_fn(owner_clean, open_items=open_for_source) if accepts_open_items else collect_fn(owner_clean)
             except Exception as exc:  # noqa: BLE001 - one failing collector never blocks others
                 msg = f"{src_name}: collector failed ({type(exc).__name__}: {exc})"
                 warnings.append(msg)
@@ -5143,10 +5164,12 @@ class WorkItems:
 
             if isinstance(raw_res, list):
                 raw_items = raw_res
+                raw_reconcile = []
                 src_skipped = None
                 src_warning = None
             elif isinstance(raw_res, dict):
                 raw_items = raw_res.get("items") or []
+                raw_reconcile = raw_res.get("reconcile") or []
                 src_skipped = raw_res.get("skipped")
                 src_warning = raw_res.get("warning")
             else:
@@ -5256,6 +5279,60 @@ class WorkItems:
                 }
                 results_items.append({**added_res, "source": src_name, "ref": cand_ref})
 
+            open_by_ref = {
+                str(i["ref"]).strip(): i
+                for i in all_items
+                if i.get("source") == src_name
+                and i.get("status") in ("intake", "ready", "in_progress")
+                and isinstance(i.get("ref"), str)
+                and i["ref"].strip()
+            }
+            for rec_cand in raw_reconcile:
+                if not isinstance(rec_cand, dict):
+                    continue
+                if rec_cand.get("action") != "archive":
+                    continue
+                rec_source = rec_cand.get("source") or src_name
+                if rec_source != src_name:
+                    warnings.append(f"{src_name}: ignored reconcile entry with mismatched source {rec_source!r}")
+                    continue
+                rec_ref = str(rec_cand.get("ref") or "").strip()
+                target_item = open_by_ref.get(rec_ref)
+                if target_item is None:
+                    continue
+                reason_code = str(rec_cand.get("reason_code") or "").strip() or "remote_closed"
+                reason = str(rec_cand.get("reason") or "").strip() or f"reconciled from {src_name}"
+                if dry_run:
+                    src_summary["reconciled"] += 1
+                    reconciled_items.append({
+                        "id": target_item["_id"],
+                        "alias": target_item.get("_alias"),
+                        "source": src_name,
+                        "ref": rec_ref,
+                        "status": target_item["status"],
+                        "action": "archive",
+                        "reason_code": reason_code,
+                        "reason": reason,
+                    })
+                    continue
+                try:
+                    arch_res = self.archive(
+                        target_item["_id"],
+                        by=by or f"collector:{src_name}",
+                        reason=reason,
+                        reason_code=reason_code,
+                    )
+                except WorkItemError as exc:
+                    warnings.append(f"{src_name}: reconcile skipped {rec_ref!r} ({exc})")
+                    continue
+                src_summary["reconciled"] += 1
+                reconciled_items.append({
+                    **arch_res,
+                    "source": src_name,
+                    "ref": rec_ref,
+                    "action": "archive",
+                })
+
             source_summaries.append(src_summary)
 
         return {
@@ -5265,6 +5342,8 @@ class WorkItems:
             "collected": sum(s["collected"] for s in source_summaries),
             "added": sum(s["added"] for s in source_summaries),
             "deduped": sum(s["deduped"] for s in source_summaries),
+            "reconciled": sum(s["reconciled"] for s in source_summaries),
             "items": results_items,
+            **({"reconciled_items": reconciled_items} if reconciled_items else {}),
             "warnings": warnings,
         }

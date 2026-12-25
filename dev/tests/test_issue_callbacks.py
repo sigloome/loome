@@ -2273,6 +2273,38 @@ class TestAutoDeliverCallbacks(IssueCallbackTestBase):
         self.assertEqual(http_hits, [])
         self.assertFalse(handoff_drafts.sent_log_path(self.state_root).exists())
 
+    def test_gitlab_handler_normalizes_home_paths_for_g1_scan(self) -> None:
+        """[WI-923767c3] Local /Users/... and /home/... paths in summaries/logs normalize to ~ without hiding secrets."""
+        payload = {
+            "event": "work_item.done",
+            "item": {"label": "WI-235", "title": "Fix build", "ref": "demo-org/prd-docs#235"},
+            "summary": "Verified in /Users/alice/workspace/repo/src/index.ts",
+            "verification": ["Log from /home/bob/project/test.log: PASS"],
+            "context": {"evidence": "Checked /Users/alice/.loome/local/run.out"},
+            "links": {},
+        }
+        draft_data = gitlab_handler.prepare_completion(payload)
+        self.assertIsNotNone(draft_data)
+        body = draft_data["body"]
+        self.assertNotIn("/Users/alice", body)
+        self.assertNotIn("/home/bob", body)
+        self.assertIn("~/workspace/repo/src/index.ts", body)
+        scan = handoff_drafts.scan_trust_zone(body, draft_data["trust_zone"])
+        self.assertTrue(scan["clean"], scan)
+
+        # Real secrets are NOT redacted by _normalize_home_paths and remain blocked by G1.
+        secret_payload = {
+            "event": "work_item.done",
+            "item": {"label": "WI-236", "title": "Leak test", "ref": "demo-org/prd-docs#236"},
+            "summary": "token=ghp_123456789012345678901234567890123456",
+            "verification": [],
+            "context": {},
+            "links": {},
+        }
+        sec_draft = gitlab_handler.prepare_completion(secret_payload)
+        sec_scan = handoff_drafts.scan_trust_zone(sec_draft["body"], sec_draft["trust_zone"])
+        self.assertFalse(sec_scan["clean"])
+
 
 if __name__ == "__main__":
     unittest.main()

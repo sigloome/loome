@@ -12,6 +12,7 @@ Python standard library only.
 from __future__ import annotations
 
 import importlib.util
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,19 @@ if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
 
 from core.handoff.drafts import HandoffError  # noqa: E402
+
+_HOME_UNIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
+
+
+def _normalize_home_paths(text: Any) -> str:
+    """Replace local Unix home directory prefixes with `~` so build/test logs do not trip G1 home-path blocks."""
+    s = str(text or "")
+    if not s:
+        return s
+    home = str(Path.home())
+    if home and home != "/":
+        s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    return _HOME_UNIX_RE.sub("~", s)
 
 
 def _load_intake_hooks():
@@ -187,13 +201,14 @@ def render_comment(
     ref_display = f"{project}#{iid}" if project and iid is not None else (item.get("ref") or item.get("label") or "")
     title = f"[{event}] {ref_display}: {item.get('title') or ''}".strip()
 
+    summary_text = _normalize_home_paths(payload.get("summary") or "Completed.")
     lines = [
         f"### Completion Update (`{event}`)",
         "",
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
-        f"- **Summary**: {payload.get('summary') or 'Completed.'}",
+        f"- **Summary**: {summary_text}",
     ]
-    evidence = str(ctx.get("evidence") or "").strip()
+    evidence = _normalize_home_paths(str(ctx.get("evidence") or "").strip())
     if evidence and not any(evidence in str(v) for v in verification):
         lines.append(f"- **Evidence**: {evidence}")
     if wi_info:
@@ -214,7 +229,7 @@ def render_comment(
 
     lines.extend(["", "#### Verification"])
     if verification:
-        lines.extend(f"- {v}" for v in verification)
+        lines.extend(f"- {_normalize_home_paths(v)}" for v in verification)
     else:
         lines.append("- No automated verification log attached in callback context.")
 
