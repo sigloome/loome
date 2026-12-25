@@ -1271,7 +1271,7 @@ class TestAsyncSelfApplyInAutopilot(unittest.TestCase):
 
         # Simulate concurrent main movement before apply() returns pre-merge main_moved / check_failed.
         for code in ("main_moved", "check_failed"):
-            def fake_apply(_repo, _branch, *, origin="accepted", merge_lock_path=None, _code=code):
+            def fake_apply(_repo, _branch, *, origin="accepted", merge_lock_path=None, _code=code, **_kw):
                 (repo / f"concurrent-{_code}.txt").write_text("moved\n", encoding="utf-8")
                 _git("add", ".", cwd=repo)
                 _git("commit", "-q", "-m", f"concurrent {_code}", cwd=repo)

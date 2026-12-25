@@ -398,5 +398,192 @@ class RunTestsRunnerBatchedTests(unittest.TestCase):
                 self.assertEqual(run_tests.default_jobs(), 3)
 
 
+class BatchedFullSuiteIntegrationTests(unittest.TestCase):
+    """[WI-7c878b9a.AC1][WI-7c878b9a.AC4] Sociable integration with self_apply and autopilot."""
+
+    def _init_loome_repo(self, root: Path, bare_origin: Path) -> None:
+        for rel, text in (
+            ("install/loome.py", "# stub\n"),
+            ("core/router.md", "# router\n"),
+            ("core/skills/reviewing-changes/SKILL.md", "MAIN RULES\n"),
+            (
+                "dev/check.sh",
+                "#!/bin/sh\necho 'dev/check.sh: PASS (changed suite, 1 tests, 0 skipped)'\n",
+            ),
+            ("dev/tests/test_sample.py", "import unittest\n"),
+        ):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_text(text, encoding="utf-8")
+        write_json(
+            root / "dev" / "loome-project.json",
+            {
+                "delivery": {
+                    "project": "loome",
+                    "tests": {
+                        "loome": {
+                            "files": ["dev/tests/test_*.py"],
+                            "commands": {
+                                "files": "python3 -B dev/run_tests.py --files {files}",
+                                "full": "sh dev/check.sh --full",
+                            },
+                            "full_suite": "batched",
+                            "schedule": "daily",
+                            "batched": {
+                                "small_suite_threshold_s": 60,
+                                "quiet_window_s": 60,
+                                "max_wait_s": 1800,
+                                "schedule": "daily",
+                                "adaptive": True,
+                                "escalate_on_merge": False,
+                            },
+                        }
+                    },
+                }
+            },
+        )
+        subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+        subprocess.run(
+            ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "init"],
+            check=True,
+        )
+        subprocess.run(["git", "init", "-q", "--bare", str(bare_origin)], check=True)
+        subprocess.run(["git", "-C", str(root), "remote", "add", "origin", str(bare_origin)], check=True)
+        subprocess.run(["git", "-C", str(root), "push", "-q", "origin", "main"], check=True)
+
+    def test_self_apply_records_change_and_autopilot_runs_batched_full_suite(self):
+        import autopilot
+        import self_apply
+        import work_items as work_items_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            sr = base / "state"
+            sr.mkdir()
+            home = base / "home"
+            (home / ".loome" / "install").mkdir(parents=True)
+            (home / ".loome" / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
+            repo = base / "loome"
+            origin = base / "origin.git"
+            self._init_loome_repo(repo, origin)
+
+            # Create a feature branch and merge it via self_apply.apply with state_root
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat/wi-1"], check=True)
+            (repo / "feature.txt").write_text("ok\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(repo), "add", "feature.txt"], check=True)
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "feat"],
+                check=True,
+            )
+            subprocess.run(["git", "-C", str(repo), "checkout", "-q", "main"], check=True)
+
+            def fake_run(argv, timeout):
+                if argv[0] == sys.executable:
+                    return subprocess.CompletedProcess(argv, 0, "", "")
+                return self_apply._run(argv, timeout)
+
+            with mock.patch.object(self_apply, "review_gate", return_value={"ok": True, "review": "clean"}):
+                res = self_apply.apply(
+                    repo,
+                    "feat/wi-1",
+                    run=fake_run,
+                    home=home,
+                    state_root=sr,
+                    repo_name="loome",
+                    work_item_ref="WI-11111111",
+                )
+            self.assertTrue(res["ok"], res)
+            merged_sha = res["sha"]
+
+            state_after_merge = full_suite_batch.load_state(sr, "loome")
+            self.assertIn(merged_sha, state_after_merge["pending_commits"])
+            self.assertIn("WI-11111111", state_after_merge["pending_items"])
+            self.assertIsNotNone(state_after_merge["last_change_at"])
+
+            # Run autopilot._batched_full_suite_phase after quiet_window_s elapsed
+            db_path = base / "store.db"
+            db = data_mod.Data(str(db_path), no_sync=True)
+            db.ensure()
+
+            t_change = dt.datetime.fromisoformat(state_after_merge["last_change_at"].replace("Z", "+00:00"))
+            t_drain = t_change + dt.timedelta(seconds=90)
+
+            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}}
+            store = autopilot.RunStore(autopilot.default_db_path(sr))
+
+            # 1) Failing run opens a single deduped regression work item
+            out1: dict = {"warnings": [], "errors": []}
+            calls: list[dict] = []
+
+            def failing_runner(**kwargs):
+                calls.append(kwargs)
+                return {"outcome": "failed", "duration_s": 42.5, "tail": "AssertionError: boom"}
+
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t_drain, out1,
+                admit=True,
+                resolve_repo=lambda name: repo if name == "loome" else None,
+                project_root=repo,
+                ready_reconcile_db=db,
+                runner=failing_runner,
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(len(out1["batched_full_suite"]["failed"]), 1)
+            wi_id_1 = out1["batched_full_suite"]["failed"][0]["work_item"]
+
+            q = work_items_mod.WorkItems(db, "loome", None)
+            all_items = q.all()
+            self.assertEqual(len(all_items), 1)
+            self.assertEqual(all_items[0]["_id"], wi_id_1)
+            self.assertEqual(all_items[0]["priority"], "P1")
+            self.assertIn(merged_sha[:8], all_items[0]["summary"])
+            self.assertIn("WI-11111111", all_items[0]["summary"])
+            self.assertIn("AssertionError: boom", all_items[0]["summary"])
+
+            # State recorded duration sample & effective_duration_s
+            st_fail = full_suite_batch.load_state(sr, "loome")
+            self.assertEqual(st_fail["last_full_outcome"], "failed")
+            self.assertEqual(st_fail["effective_duration_s"], 42.5)
+
+            # 2) Repeated tick at same head_sha dedups work_item (still 1 item)
+            out2: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t_drain + dt.timedelta(seconds=5), out2,
+                admit=True,
+                resolve_repo=lambda name: repo if name == "loome" else None,
+                project_root=repo,
+                ready_reconcile_db=db,
+                runner=failing_runner,
+            )
+            self.assertEqual(len(q.all()), 1)
+
+            # 3) Passing run clears pending state and subsequent tick skips as up_to_date
+            out3: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t_drain + dt.timedelta(seconds=10), out3,
+                admit=True,
+                resolve_repo=lambda name: repo if name == "loome" else None,
+                project_root=repo,
+                ready_reconcile_db=db,
+                runner=lambda **kwargs: {"outcome": "passed", "duration_s": 50.0, "tail": "OK"},
+            )
+            self.assertEqual(len(out3["batched_full_suite"]["ran"]), 1)
+            st_pass = full_suite_batch.load_state(sr, "loome")
+            self.assertEqual(st_pass["last_full_sha"], merged_sha)
+            self.assertEqual(st_pass["pending_commits"], [])
+            self.assertEqual(st_pass["pending_items"], [])
+
+            out4: dict = {"warnings": [], "errors": []}
+            autopilot._batched_full_suite_phase(
+                sr, ap_cfg, store, t_drain + dt.timedelta(seconds=20), out4,
+                admit=True,
+                resolve_repo=lambda name: repo if name == "loome" else None,
+                project_root=repo,
+                ready_reconcile_db=db,
+                runner=failing_runner,
+            )
+            self.assertEqual(out4["batched_full_suite"]["skipped"][0]["reason"], "up_to_date")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -364,10 +364,10 @@ class LoomeOwnTestsConfig(TestsTestCase):
         run = self.ok("--config", conf, "test", "run", "--repo", "loome", "--item", it["alias"])
         self.assertEqual((run["outcome"], run["counts"]["total"]), ("passed", 1), run)
         merge_policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "merge")
-        self.assertEqual((merge_policy["full_suite"], merge_policy["full_required"]), ("scheduled", False))
+        self.assertEqual((merge_policy["full_suite"], merge_policy["full_required"]), ("batched", False))
         sched_policy = self.ok("--config", conf, "test", "policy", "--repo", "loome", "--trigger", "schedule")
         self.assertEqual((sched_policy["full_suite"], sched_policy["full_required"], sched_policy["schedule"]),
-                         ("scheduled", True, "daily"))
+                         ("batched", False, "daily"))
 
 
 class RunAndStatusTests(TestsTestCase):
@@ -549,7 +549,7 @@ class TriggerTests(TestsTestCase):
         self.assertEqual(out["repo"], "loome")
         self.assertEqual(out["mode"], "agent-cron")
         self.assertEqual(out["schedule"], "daily")
-        self.assertEqual(out["full_suite"], "scheduled")
+        self.assertEqual(out["full_suite"], "batched")
         self.assertEqual(out["command"], "sh dev/check.sh --full")
         self.assertTrue(out["print_only"])
         self.assertIn("sh dev/check.sh --full", out["prompt"])

@@ -879,6 +879,7 @@ def _launch_self_apply_async(
     branch: str,
     *,
     repo_name: str | None = None,
+    work_item_ref: str | None = None,
     now: dt.datetime | None = None,
     origin: str = "accepted",
     reader: Any = None,
@@ -924,6 +925,7 @@ def _launch_self_apply_async(
         "run_id": run_id,
         "repo": repo,
         "repo_name": repo_name,
+        "work_item_ref": work_item_ref,
         "branch": branch,
         "origin": origin,
         "base_head": base_head,
@@ -960,6 +962,7 @@ def _launch_self_apply_async(
         "kind": "self-apply",
         "run_id": run_id,
         "repo": repo,
+        "repo_name": repo_name,
         "branch": branch,
         "origin": origin,
         "base_head": base_head,
@@ -1023,6 +1026,9 @@ def _run_self_apply_exec(spec_path: str) -> int:
                 spec["branch"],
                 origin=spec.get("origin") or "accepted",
                 merge_lock_path=lock_path,
+                state_root=sr,
+                repo_name=spec.get("repo_name"),
+                work_item_ref=spec.get("work_item_ref"),
             )
     except Exception as exc:  # noqa: BLE001
         out = _attach_post_merge_sha(
@@ -8183,7 +8189,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 try:
                                     launched_maint = _launch_self_apply_async(
                                         sr, row["run_id"], target["repo"], target["branch"],
-                                        repo_name=target.get("name"), now=now, reader=reader, cfg=cfg,
+                                        repo_name=target.get("name"),
+                                        work_item_ref=row.get("work_item_ref"),
+                                        now=now, reader=reader, cfg=cfg,
                                     )
                                 except Exception as exc:  # noqa: BLE001 - launch failure falls back to H4
                                     applied = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
@@ -8522,6 +8530,362 @@ def _telemetry_triage_phase(
     }
     _record_periodic(sr, "telemetry_triage", now, summary)
     out["telemetry_triage"] = summary
+
+
+def _batched_full_suite_repos(
+    resolve_repo: Callable[[str], Path | None] | None,
+    project_root: Path | str | Callable[[], Path | str | None] | None,
+    available_repos: Callable[[], list[dict]] | None,
+) -> list[tuple[str, Path, dict, Any]]:
+    """Discover `(repo_name, repo_path, rc, conf)` entries configured for `full_suite: "batched"`."""
+    import config as cfg_mod
+    import testing as testing_mod
+
+    raw_proj = project_root() if callable(project_root) else project_root
+    proj_root = Path(raw_proj) if raw_proj else None
+    proj_conf = None
+    if proj_root is not None and proj_root.is_dir():
+        try:
+            proj_conf = cfg_mod.load(cwd=proj_root, ignore_env=True)
+        except cfg_mod.ConfigError:
+            proj_conf = None
+
+    targets: list[tuple[str, Path, dict, Any]] = []
+    seen: set[str] = set()
+
+    if proj_conf is not None:
+        tests_cfg = proj_conf.delivery.get("tests")
+        if isinstance(tests_cfg, dict):
+            for rname in sorted(tests_cfg):
+                try:
+                    rc = testing_mod.repo_config(proj_conf, rname)
+                except testing_mod.TestsError:
+                    continue
+                if rc.get("full_suite") != "batched":
+                    continue
+                rpath = resolve_repo(rname) if callable(resolve_repo) else None
+                if rpath is None and proj_root is not None and (proj_conf.project == rname or proj_root.name == rname):
+                    rpath = proj_root
+                if rpath is not None:
+                    targets.append((rname, Path(rpath), rc, proj_conf))
+                    seen.add(rname)
+
+    if "loome" not in seen:
+        loome_path: Path | None = None
+        if callable(resolve_repo):
+            res = resolve_repo("loome")
+            loome_path = Path(res) if res is not None else None
+        elif proj_root is not None and _is_loome_checkout_dir(proj_root):
+            loome_path = proj_root
+        if loome_path is not None and _is_loome_checkout_dir(loome_path):
+            dev_cfg = loome_path / "dev" / "loome-project.json"
+            if dev_cfg.is_file() and not dev_cfg.is_symlink():
+                try:
+                    loome_conf = cfg_mod.load(explicit=str(dev_cfg), cwd=loome_path, ignore_env=True)
+                    if "loome" in (loome_conf.delivery.get("tests") or {}):
+                        loome_rc = testing_mod.repo_config(loome_conf, "loome")
+                        if loome_rc.get("full_suite") == "batched":
+                            targets.append(("loome", loome_path, loome_rc, loome_conf))
+                            seen.add("loome")
+                except (cfg_mod.ConfigError, testing_mod.TestsError):
+                    pass
+
+    return targets
+
+
+def _row_touches_repo(row: dict, repo_name: str, repo_path: Path) -> bool:
+    if row.get("repo_name") == repo_name or row.get("repo") == str(repo_path):
+        return True
+    ap = _ap(_sa(row))
+    item_repos = (ap.get("item") or {}).get("repos") or []
+    if repo_name in item_repos:
+        return True
+    for entry in ap.get("repos") or []:
+        if entry == repo_name:
+            return True
+        if isinstance(entry, dict) and (entry.get("name") == repo_name or entry.get("repo") == str(repo_path)):
+            return True
+    return False
+
+
+def _active_runs_for_repo(
+    sr: Path,
+    store: RunStore,
+    repo_name: str,
+    repo_path: Path,
+    now: dt.datetime,
+) -> int:
+    count = 0
+    for status in ("running", "queued"):
+        for row in _rows(store, status):
+            if _row_touches_repo(row, repo_name, repo_path):
+                count += 1
+    repo_str = str(repo_path)
+    for view in _read_active_self_applies(sr, now=now):
+        v_repo = view.get("repo") or ""
+        if view.get("repo_name") == repo_name or v_repo == repo_str or Path(v_repo).name == repo_name:
+            count += 1
+    return count
+
+
+def _read_clean_repo_head(repo_path: Path) -> str | None:
+    if not repo_path.is_dir():
+        return None
+    head_proc = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "HEAD"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if head_proc.returncode != 0:
+        return None
+    head_sha = (head_proc.stdout or "").strip()
+    if not head_sha:
+        return None
+    dirty_proc = subprocess.run(
+        ["git", "-C", str(repo_path), "status", "--porcelain"],
+        capture_output=True, text=True, timeout=15,
+    )
+    if dirty_proc.returncode != 0 or (dirty_proc.stdout or "").strip():
+        return None
+    return head_sha
+
+
+def _run_batched_full_suite_cmd(
+    repo_path: Path,
+    head_sha: str,
+    full_cmd: str,
+    timeout_s: int,
+) -> tuple[str, float, str]:
+    tmp = Path(tempfile.mkdtemp(prefix="loome-full-suite-"))
+    wt = tmp / "wt"
+    wt_created = False
+    run_cwd = repo_path
+    try:
+        added = subprocess.run(
+            ["git", "-C", str(repo_path), "worktree", "add", "--detach", str(wt), head_sha],
+            capture_output=True, text=True, timeout=60,
+        )
+        if added.returncode == 0 and wt.is_dir():
+            wt_created = True
+            run_cwd = wt
+        env = dict(os.environ)
+        if not env.get("LOOME_TEST_JOBS", "").strip():
+            env["LOOME_TEST_JOBS"] = str(max(2, min(8, os.cpu_count() or 4)))
+        t0 = time.monotonic()
+        try:
+            proc = subprocess.run(
+                full_cmd,
+                shell=True,
+                cwd=str(run_cwd),
+                timeout=max(1, int(timeout_s)),
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            duration_s = max(0.001, time.monotonic() - t0)
+            outcome = "passed" if proc.returncode == 0 else "failed"
+            tail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1000:]
+            return outcome, duration_s, tail
+        except subprocess.TimeoutExpired:
+            duration_s = max(0.001, time.monotonic() - t0)
+            return "error", duration_s, f"timed out after {timeout_s}s"
+        except OSError as exc:
+            duration_s = max(0.001, time.monotonic() - t0)
+            return "error", duration_s, str(exc)
+    finally:
+        if wt_created:
+            subprocess.run(
+                ["git", "-C", str(repo_path), "worktree", "remove", "--force", str(wt)],
+                capture_output=True, text=True, timeout=30,
+            )
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _open_batched_regression_item(
+    conf: Any,
+    db: Any,
+    *,
+    repo_name: str,
+    head_sha: str,
+    reason: str,
+    outcome: str,
+    full_cmd: str,
+    tail: str,
+    state: dict[str, Any],
+    pending_commits: list[str],
+    pending_items: list[str],
+) -> str | None:
+    from types import SimpleNamespace
+    import data as data_mod
+    import work_items as work_items_mod
+
+    target_db = db
+    if target_db is None and conf is not None:
+        dp = conf.path_of("data")
+        if dp is not None and dp.is_dir():
+            target_db = data_mod.Data(dp, no_sync=True)
+    if target_db is None:
+        return None
+    q = work_items_mod.WorkItems(
+        target_db,
+        conf.project if conf else None,
+        None,
+        delivery_cfg=conf.delivery if conf else None,
+    )
+    last_full = (state.get("last_full_sha") or "none")[:8]
+    commits_str = ", ".join(c[:8] for c in pending_commits) or "none"
+    items_str = ", ".join(pending_items) or "none"
+    tail_clipped = (tail or "").strip()[-500:] or "(no output)"
+    summary = (
+        f"Batched full-suite {outcome} for {repo_name} at {head_sha[:8]} "
+        f"(trigger={reason}, since={last_full}). "
+        f"Pending commits: {commits_str}. Pending items: {items_str}. "
+        f"Command: {full_cmd}. Tail: {tail_clipped}"
+    )[:1500]
+    res = q.add(SimpleNamespace(
+        source="other",
+        ref=f"batched-full-suite:{repo_name}:{head_sha}",
+        title=f"[{repo_name}] Batched full-suite regression at {head_sha[:8]} ({reason})",
+        summary=summary,
+        bucket="work",
+        type="bug",
+        kind="bug",
+        repo=[repo_name],
+        priority="P1",
+        requester="autopilot",
+        assignee=None,
+        link=[],
+        received_at=None,
+        due=None,
+        trigger=None,
+        by="autopilot:batched_full_suite",
+        status="intake",
+        visibility="private",
+        parent=None,
+        channel_origin=None,
+        callback=[],
+        input_id=None,
+        subject_version=None,
+        derived_from=[],
+        depends_on=[],
+        blocks_release=[],
+        warns_release=[],
+        pre_release=[],
+        pre_release_mode=None,
+    ))
+    return res.get("id")
+
+
+def _batched_full_suite_phase(
+    sr: Path,
+    cfg: dict,
+    store: RunStore,
+    now: dt.datetime,
+    out: dict,
+    *,
+    admit: bool = True,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+    project_root: Path | str | Callable[[], Path | str | None] | None = None,
+    available_repos: Callable[[], list[dict]] | None = None,
+    ready_reconcile_db: Any = None,
+    runner: Callable[..., dict | None] | None = None,
+) -> None:
+    if not admit:
+        return
+    enabled, interval_s = _periodic_cfg(cfg, "batched_full_suite", 300)
+    if not enabled or not _periodic_due(sr, "batched_full_suite", interval_s, now):
+        return
+    import full_suite_batch
+
+    targets = _batched_full_suite_repos(resolve_repo, project_root, available_repos)
+    summary: dict[str, Any] = {"repos": {}, "ran": [], "skipped": [], "failed": []}
+    for repo_name, repo_path, rc, repo_conf in targets:
+        head_sha = _read_clean_repo_head(repo_path)
+        if not head_sha:
+            summary["repos"][repo_name] = {"action": "skip", "reason": "dirty_or_unreadable"}
+            summary["skipped"].append({"repo": repo_name, "reason": "dirty_or_unreadable"})
+            continue
+        state = full_suite_batch.load_state(sr, repo_name)
+        active_count = _active_runs_for_repo(sr, store, repo_name, repo_path, now)
+        decision = full_suite_batch.should_run_full_suite(
+            rc, state, current_head=head_sha, active_runs_for_repo=active_count, now=now,
+        )
+        if not decision["run"]:
+            summary["repos"][repo_name] = {"action": "skip", "reason": decision["reason"], "head": head_sha}
+            summary["skipped"].append({"repo": repo_name, "reason": decision["reason"]})
+            continue
+
+        lock_path = _private_dir(ap_dir(sr)) / f"full-suite-{full_suite_batch.safe_repo_id(repo_name)}.lock"
+        lock_fd = os.open(str(lock_path), os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                summary["repos"][repo_name] = {"action": "skip", "reason": "locked", "head": head_sha}
+                summary["skipped"].append({"repo": repo_name, "reason": "locked"})
+                continue
+
+            full_cmd = str((rc.get("commands") or {}).get("full") or "")
+            timeout_s = int(decision["timings"]["full_timeout_s"])
+            if runner is not None:
+                res = runner(
+                    repo_name=repo_name,
+                    repo_path=repo_path,
+                    head_sha=head_sha,
+                    cmd=full_cmd,
+                    timeout_s=timeout_s,
+                    decision=decision,
+                ) or {}
+                outcome = str(res.get("outcome") or ("passed" if res.get("ok") else "failed"))
+                duration_s = res.get("duration_s")
+                tail = str(res.get("tail") or res.get("detail") or "")
+            else:
+                outcome, duration_s, tail = _run_batched_full_suite_cmd(repo_path, head_sha, full_cmd, timeout_s)
+
+            full_suite_batch.record_full_result(
+                sr, repo_name, head_sha, duration_s=duration_s, outcome=outcome, now=now,
+            )
+            entry: dict[str, Any] = {
+                "action": "run",
+                "reason": decision["reason"],
+                "head": head_sha,
+                "outcome": outcome,
+                "duration_s": duration_s,
+            }
+            if outcome == "passed":
+                summary["ran"].append({"repo": repo_name, "head": head_sha, "reason": decision["reason"], "duration_s": duration_s})
+            else:
+                wi_id = _open_batched_regression_item(
+                    repo_conf,
+                    ready_reconcile_db,
+                    repo_name=repo_name,
+                    head_sha=head_sha,
+                    reason=decision["reason"],
+                    outcome=outcome,
+                    full_cmd=full_cmd,
+                    tail=tail,
+                    state=state,
+                    pending_commits=decision["pending_commits"],
+                    pending_items=decision["pending_items"],
+                )
+                if wi_id:
+                    entry["work_item"] = wi_id
+                summary["failed"].append({
+                    "repo": repo_name,
+                    "head": head_sha,
+                    "reason": decision["reason"],
+                    "outcome": outcome,
+                    **({"work_item": wi_id} if wi_id else {}),
+                })
+            summary["repos"][repo_name] = entry
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            os.close(lock_fd)
+
+    _record_periodic(sr, "batched_full_suite", now, summary)
+    out["batched_full_suite"] = summary
 
 
 def _escalate_tick_error(sr: Path, phase: str, exc: Exception, *, out: dict | None = None,
@@ -9681,7 +10045,8 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_archive_stale: Callable[..., dict | None] | None = None,
          intake_split: Callable[[str, list[dict]], list[dict]] | None = None,
          available_repos: Callable[[], list[dict]] | None = None,
-         intake_telemetry_triage: Callable[..., dict | None] | None = None) -> dict:
+         intake_telemetry_triage: Callable[..., dict | None] | None = None,
+         batched_full_suite_runner: Callable[..., dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -9699,7 +10064,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
                      intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup,
                      intake_archive_stale, intake_split, available_repos,
-                     intake_telemetry_triage)
+                     intake_telemetry_triage, batched_full_suite_runner)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -10110,7 +10475,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_collect=None, project_root=None,
           intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
           intake_auto_dedup=None, intake_archive_stale=None, intake_split=None,
-          available_repos=None, intake_telemetry_triage=None) -> dict:
+          available_repos=None, intake_telemetry_triage=None,
+          batched_full_suite_runner=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -10119,7 +10485,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
         "worktree_gc": None, "active_maintenance": None, "active_self_applies": [],
-        "starvation": None, "telemetry_triage": None,
+        "starvation": None, "telemetry_triage": None, "batched_full_suite": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
     # The job file's QueueDirectories and log paths need these to exist.
     _phase(out, sr, "dirs", lambda: (_private_dir(wake.wake_dir(sr)), _private_dir(ap_dir(sr) / "logs")))
@@ -10243,6 +10609,19 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "sync_completed", _sync_completed_phase, sr, cfg, store, now, out, ready_reconcile_db)
         _phase(out, sr, "branch_sync", _branch_sync_phase, sr, cfg, now, out)
         _phase(out, sr, "worktree_gc", _worktree_gc_phase, sr, cfg, now, out, ready_reconcile_db)
+        if not intake_only and decision is not None and decision.admit:
+            _phase(
+                out, sr, "batched_full_suite",
+                lambda: _batched_full_suite_phase(
+                    sr, cfg, store, now, out,
+                    admit=True,
+                    resolve_repo=resolve_repo,
+                    project_root=project_root,
+                    available_repos=available_repos,
+                    ready_reconcile_db=ready_reconcile_db,
+                    runner=batched_full_suite_runner,
+                ),
+            )
         _phase(out, sr, "sysmon", lambda: _sysmon_phase(sr, store, out["admission"], now, out, reader=reader, cfg=cfg))
         _phase(out, sr, "prune", _prune, sr, store, now, out)
         cached_ready = (

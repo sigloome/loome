@@ -229,7 +229,10 @@ def install(repo: Path, installed: Path, run: Runner) -> dict:
 def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
           run: Runner = _run, home: Path | None = None,
           sleep: Callable[[float], None] = time.sleep,
-          merge_lock_path: Path | None = None) -> dict:
+          merge_lock_path: Path | None = None,
+          state_root: Path | None = None,
+          repo_name: str | None = None,
+          work_item_ref: str | None = None) -> dict:
     """Rebase, check, review, fast-forward, push and reinstall. `{"ok": True, "sha": ...}` or a failure
     (`code`, `detail`; `sha` once `main` moved; `review`, the kept verdict; `check`, the check's PASS line;
     `safety_paths`, the safety-relevant files it changes, from a clean review on;
@@ -423,6 +426,23 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
             return _fail("merge_failed", _tail(merged), **kept)
         if git("rev-parse", "main").stdout.strip() != target_sha:
             return _fail("merge_failed", "main did not move to the checked commit", **kept)
+
+        effective_sr = state_root
+        if effective_sr is None:
+            env_sr = (os.environ.get("LOOME_STATE_ROOT") or "").strip()
+            if env_sr:
+                effective_sr = Path(env_sr)
+        if effective_sr is not None:
+            try:
+                import full_suite_batch
+                full_suite_batch.record_change(
+                    effective_sr,
+                    repo_name or repo.name,
+                    target_sha,
+                    work_item_ref=work_item_ref,
+                )
+            except (OSError, ValueError):
+                pass
 
         git("worktree", "remove", "--force", str(wt))
         shutil.rmtree(tmp, ignore_errors=True)

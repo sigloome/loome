@@ -171,6 +171,12 @@
           {"from": "core/(workflow/(plugins|registry)|runner/port)\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "dev/tests/plugin_harness\\.py", "to": "dev/tests/test_plugins.py"},
           {"from": "core/delivery-workflow/(autopilot|quota_runs|delivery|self_apply|apply_review)\\.py", "to": "dev/tests/test_autopilot_tick.py"},
+          {"from": "core/delivery-workflow/full_suite_batch\\.py", "to": "dev/tests/test_batched_full_suite.py"},
+          {"from": "core/delivery-workflow/(testing|autopilot|self_apply)\\.py", "to": "dev/tests/test_batched_full_suite.py"},
+          {"from": "dev/tests/test_batched_full_suite\\.py", "to": "dev/tests/test_batched_full_suite.py"},
+          {"from": "core/delivery-workflow/(self_apply|autopilot|landscape)\\.py", "to": "dev/tests/test_parallel_self_apply.py"},
+          {"from": "core/workflow/autopilot_config\\.py", "to": "dev/tests/test_parallel_self_apply.py"},
+          {"from": "dev/tests/test_parallel_self_apply\\.py", "to": "dev/tests/test_parallel_self_apply.py"},
           {"from": "core/delivery-workflow/(config|autopilot|self_apply|acceptance)\\.py", "to": "dev/tests/test_auto_accept.py"},
           {"from": "dev/tests/test_auto_accept\\.py", "to": "dev/tests/test_auto_accept.py"},
           {"from": "core/delivery-workflow/(config|autopilot|landscape|dashboard|workbench_server|delivery)\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},
@@ -399,8 +405,16 @@
           "full": "sh dev/check.sh --full"
         },
         "count": "^Ran (?P<total>\\d+) tests?",
-        "full_suite": "scheduled",
-        "schedule": "daily"
+        "full_suite": "batched",
+        "schedule": "daily",
+        "batched": {
+          "small_suite_threshold_s": 60,
+          "quiet_window_s": "auto",
+          "max_wait_s": "auto",
+          "schedule": "daily",
+          "adaptive": true,
+          "escalate_on_merge": false
+        }
       }
     }
   }

@@ -1197,6 +1197,9 @@ class SociableChainTests(unittest.TestCase):
             "autopilot/x",
             origin="accepted",
             merge_lock_path=autopilot._self_apply_lock_path(self.sr),
+            state_root=self.sr,
+            repo_name="loome",
+            work_item_ref=None,
         )
         res = json.loads(out_path.read_text(encoding="utf-8"))
         self.assertTrue(res["ok"])
