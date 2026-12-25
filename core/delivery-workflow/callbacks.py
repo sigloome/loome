@@ -1102,7 +1102,7 @@ def _related_work_items_for_parent(db, parent_rec: dict[str, Any]) -> list[dict[
     if not isinstance(parent_id, str) or not parent_id:
         return []
     try:
-        all_wi = db.q(kind="work_item", limit=2000) or []
+        all_wi = db.q(kind="work_item", limit=0) or []
     except DataError:
         all_wi = []
     children_by_parent: dict[str, list[str]] = {}

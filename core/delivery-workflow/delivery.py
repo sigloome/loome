@@ -270,6 +270,18 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--by", required=True)
     s.add_argument("--reason", required=True)
 
+    s = _wi_sub("spawn", help="spawn a sanitized cross-Space work item (raw context stays on private FB- sidecar)")
+    s.add_argument("id", help="source work_item ref")
+    s.add_argument("--to-space", required=True, help="target Space slug (e.g. loome, personal)")
+    s.add_argument("--title", help="sanitized title for the target Space work item")
+    s.add_argument("--summary", default="", help="sanitized summary (never copies raw source summary)")
+    s.add_argument("--type", choices=work_items.TYPES, help="work_item type (default: source type)")
+    s.add_argument("--lane", help="optional lane profile for the spawned item")
+    s.add_argument("--priority", choices=work_items.PRIORITIES)
+    s.add_argument("--repo", action="append", help="repo in target Space (repeatable)")
+    s.add_argument("--no-depends-on", action="store_true", help="do not attach depends_on from source to spawned item")
+    s.add_argument("--by", default="agent")
+
     s = _wi_sub("archive-stale", help="archive idle telemetry or suggestion items (work requires --include-work --confirm)")
     s.add_argument("--bucket", choices=(*work_items.BUCKETS, "all"), default="telemetry")
     s.add_argument("--days", type=int, default=30)
@@ -2887,14 +2899,18 @@ def run(a):
             context=ctx, force_draft=bool(a.draft),
         ), warnings
     rules_path = Path(a.rules) if a.rules else conf.rules_path
-    rules = work_items.load_rules(rules_path) if rules_path else None
-    q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     try:
         sr = cfg.state_root()
     except Exception as exc:  # noqa: BLE001 - callbacks are optional when loome.json is malformed
         if exc.__class__.__name__ != "LoomeError":
             raise
         sr = None
+    env_rules_file = Path(os.environ["LOOME_ENV_RULES"]) if os.environ.get("LOOME_ENV_RULES") else (
+        (sr / "env" / "intake-rules.json") if sr is not None else None
+    )
+    env_rules = work_items.load_env_rules(env_rules_file)
+    rules = work_items.load_rules(rules_path, env_rules=env_rules) if (rules_path or env_rules) else None
+    q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     do_sync = not getattr(a, "no_sync", False)
     if a.icmd == "add":
         res = q.add(a)
@@ -3043,6 +3059,22 @@ def run(a):
         return res, warnings
     if a.icmd == "archive":
         res = q.archive(a.id, by=a.by, reason=a.reason)
+        if do_sync:
+            warnings.extend(work_item_sync.after_write(a.db))
+        return res, warnings
+    if a.icmd == "spawn":
+        res = q.spawn(
+            a.id,
+            to_space=a.to_space,
+            title=a.title,
+            summary=a.summary,
+            wtype=a.type,
+            lane=a.lane,
+            priority=a.priority,
+            repos=a.repo,
+            depends_on=not a.no_depends_on,
+            by=a.by,
+        )
         if do_sync:
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
@@ -3582,7 +3614,7 @@ def autopilot_hooks(a) -> dict:
             td = rec.get("data") or {}
             if td.get("status") in ("done", "cancelled", "released", "declined", "duplicate", "archived"):
                 continue
-            if p["conf"].project and td.get("project") not in (None, p["conf"].project):
+            if p["conf"].project and not work_items.store_model.matches_project(td, p["conf"].project, allow_unscoped=True):
                 continue
             recent_work_items.append({
                 "ref": data_mod.label(rec),

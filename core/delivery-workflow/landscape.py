@@ -257,10 +257,11 @@ def _work_items(
         and bool(({i.get("_id"), i.get("_alias"), (i.get("_numbers") or {}).get("number"),
                    (i.get("_numbers") or {}).get("full_number")} - {None}) & keep_refs)
     ]
+    from core.store import model as store_model
     open_recs = [
         rec for rec in (db.q(kind="work_item") or [])
         if (rec.get("data") or {}).get("status") not in CLOSED_WORK_ITEMS
-        and (not project or (rec.get("data") or {}).get("project") in (None, project))
+        and (not project or store_model.matches_project(rec.get("data") or {}, project, allow_unscoped=True))
     ]
     pre_fn = getattr(work_items, "collect_pre_release_for_work_items", None)
     pre_by_wi = pre_fn(db, open_recs) if (open_recs and callable(pre_fn)) else {}

@@ -12,10 +12,11 @@ import json
 import re
 import uuid
 
-from model import (KINDS, PRIVATE_KINDS, PRIVATE_ONLY_WORK_ITEM_FIELDS, PROMOTED_WORK_ITEM_STATES,
-                   STAGE_ORDER, UNSTAGED, UNTYPED, ModelError, alias_of, canonical, deterministic_id,
-                   is_private, kind_of, make_version, new_id, now, user_number, uuid7, validate,
-                   validate_id, validate_rel)
+from model import (BRIEF_TEXT_FIELDS, KINDS, PRIVATE_KINDS, PRIVATE_ONLY_WORK_ITEM_FIELDS,
+                   PROMOTED_WORK_ITEM_STATES, STAGE_ORDER, UNSTAGED, UNTYPED, ModelError,
+                   _brief_name_from, alias_of, canonical, deterministic_id, is_private, kind_of,
+                   make_version, matches_project, new_id, now, parse_repo_ref, user_number, uuid7,
+                   validate, validate_id, validate_rel, work_item_projection)
 
 EXPORT_SCHEMA = 1
 
@@ -327,7 +328,7 @@ def query(db, kind=None, project=None, status=None, linked=None, rel=None, path=
             continue
         v = head_version(db, rec)
         data = v["data"]
-        if project and project != data.get("project") and project not in data.get("projects", []):
+        if project and not matches_project(data, project, allow_unscoped=False):
             continue
         if status and data.get("status") != status:
             continue
@@ -396,10 +397,6 @@ def _mark_replaced(db, item: dict, replaced_by: dict) -> None:
             item[key] = [_ref(db, s) for s in by]
 
 
-# The field shown as a record's text in the brief form: the first one it has.
-BRIEF_TEXT_FIELDS = ("decision", "statement", "status_text", "summary", "question", "body", "next_step")
-
-
 def brief(item: dict, clip: int) -> dict:
     """A record cut down to what a lookup reads, so the output needs no post-processing.
 
@@ -407,37 +404,12 @@ def brief(item: dict, clip: int) -> dict:
     so a reader cannot report the alias in the number's place. `clip` limits `title` and `text` to that many characters (0 keeps them whole);
     empty keys are left out.
     """
-    data = item.get("data", {})
-
-    def cut(value) -> str:
-        text = value if isinstance(value, str) else canonical(value)
-        if not clip:
-            return text
-        text = " ".join(text.split())
-        return text if len(text) <= clip else text[:clip] + "…"
-
-    out = {**_brief_name(item), "rev": item["rev"], "status": data.get("status"),
-           "type": data.get("type") if item.get("kind") in ("decision", "work_item") else None,
-           "visibility": data.get("visibility") if item.get("kind") == "work_item" else None,
-           "scope": data.get("scope") if item.get("kind") == "decision" else None,
-           "decision_origin": data.get("decision_origin") if item.get("kind") == "decision" else None,
-           "stage": data.get("stage"),
-           "repos": data.get("repos"),
-           "date": data.get("date") or data.get("decided_at"),
-           "title": cut(data.get("title") or ""),
-           "text": next((cut(data[k]) for k in BRIEF_TEXT_FIELDS if data.get(k)), ""),
-           "revised_by": [_brief_name(r) for r in item.get("revised_by", [])],
-           "superseded_by": [_brief_name(r) for r in item.get("superseded_by", [])],
-           "promoted_by": [_brief_name(r) for r in item.get("promoted_by", [])],
-           "conflicts": item.get("conflicts"),
-           "branch_versions": item.get("branch_versions")}
-    return {k: v for k, v in out.items() if v not in (None, "", [])}
+    return work_item_projection(item, view="lookup", clip=clip, include_id=False)
 
 
 def _brief_name(item: dict) -> dict:
     """The user's number (with `full_number`), else the alias, else the full ID."""
-    named = {k: item[k] for k in ("number", "full_number") if k in item}
-    return named or ({"alias": item["alias"]} if "alias" in item else {"id": item["id"]})
+    return _brief_name_from(item, include_id=False)
 
 
 def _item_origin(item: dict) -> str | None:
@@ -495,7 +467,7 @@ def _ref(db, ident: str) -> dict:
 
 def _in_repo(data: dict, repo: str) -> bool:
     """A record belongs to a repo when it lists it in `repos` (with optional :branch) or has a scope in it."""
-    return any(r.partition(":")[0] == repo for r in data.get("repos", [])) or any(
+    return any(parse_repo_ref(r)[0] == repo for r in data.get("repos", [])) or any(
         scope.partition(":")[0].partition("@")[0] == repo for scope in data.get("scopes", []))
 
 

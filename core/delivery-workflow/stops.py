@@ -574,7 +574,7 @@ def index_entries(records: list[dict]) -> list[dict]:
 
 def index_records(db) -> list[dict]:
     """The records the index is built from: unified work_item records."""
-    return list(db.q(kind="work_item", limit=2000) or [])
+    return list(db.q(kind="work_item", limit=0) or [])
 
 
 def refresh_index(sr: Path, records: list[dict]) -> dict:
@@ -643,7 +643,8 @@ def _work_item(db, ref, project, *, parent=False, allow_done=False):
     closed = status in store.CLOSED_STATUSES and not (allow_done and status == "done")
     if closed or record.get("conflicts"):
         raise StopsError(f"{ref} is closed or in conflict; check its current record")
-    if project and fields.get("project") not in (None, project):
+    from core.store import model as store_model
+    if project and not store_model.matches_project(fields, project, allow_unscoped=True):
         raise StopsError(f"{ref} belongs to another project; run from its project directory")
     return record
 
@@ -716,7 +717,8 @@ def _reconcile(issues, item, project, *, renames: list[tuple[str, str]] | None =
             renames.append((previous, ref))
     issue = issues.get(ref) or {}
     work = issue.get("work")
-    if work and (work["id"] != item["id"] or (project and work.get("project") not in (None, project))):
+    from core.store import model as store_model
+    if work and (work["id"] != item["id"] or (project and not store_model.matches_project(work, project, allow_unscoped=True))):
         raise StopsError(f"{ref} has another identity or project; check the original binding")
     if item["data"].get("session_progress") != (_summary(issue) if work else None):
         raise StopsError(f"{ref} progress differs from this machine; restore the original state before resuming")

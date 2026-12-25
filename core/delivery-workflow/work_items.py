@@ -41,16 +41,21 @@ import media as media_mod
 
 HERE = Path(__file__).resolve().parent
 LOOME_ROOT = HERE.parents[1]
+if str(LOOME_ROOT) not in sys.path:
+    sys.path.append(str(LOOME_ROOT))
 
-CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "other")
-BUCKETS = ("work", "telemetry", "suggestion")
+from core.store import model as store_model  # noqa: E402
+
+CORE_SOURCES = ("bot", "chat", "manual", "tapd", "gitlab", "ext-suite", "telemetry", "self-proposed", "other")
+BUCKETS = store_model.WORK_ITEM_BUCKETS
 DEFAULT_BUCKET = "work"
 VIEWS = ("triage", "ready", "waiting", "snoozed", "future", "telemetry", "suggestions", "archived", "prep", "decide")
-TYPES = ("epic", "feature", "bug", "improvement", "chore", "task")
-DEFAULT_TYPE = "feature"
+TYPES = store_model.WORK_ITEM_TYPES
+DEFAULT_TYPE = store_model.DEFAULT_WORK_ITEM_TYPE
 KINDS = TYPES
-VISIBILITIES = ("private", "shared")
-CONDITIONS = ("source", "requester", "assignee", "type", "kind", "project", "text_any")
+VISIBILITIES = store_model.WORK_ITEM_VISIBILITIES
+CONDITIONS = ("source", "requester", "assignee", "type", "kind", "space", "project", "repo", "lane", "text_any")
+RULE_ACTIONS = ("accept", "triage", "block_auto_start")
 PRIORITIES = ("P0", "P1", "P2", "P3")
 IMMEDIATE_PRIORITIES = ("P0", "P1")
 STATES = (
@@ -511,9 +516,49 @@ def _load_trusted_requesters_file(raw_path, rules_path: Path) -> list[str]:
     )
 
 
-def load_rules(path: Path | None) -> dict | None:
+def load_actor_aliases(rules: dict | None = None) -> dict[str, str]:
+    """Load canonical actor username aliases from rules or env config (`loome-env`)."""
+    out: dict[str, str] = {}
+    if isinstance(rules, dict) and isinstance(rules.get("actor_aliases"), dict):
+        for k, v in rules["actor_aliases"].items():
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip():
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _validate_rule_list(raw_rules, path: Path | str, *, layer: str = "project") -> list[dict]:
+    if not isinstance(raw_rules, list):
+        raise WorkItemError(f"rules in {path} must be a list")
+    out: list[dict] = []
+    for r in raw_rules:
+        if not isinstance(r, dict):
+            raise WorkItemError(f"each rule in {path} must be a JSON object")
+        when = r.get("when")
+        if "id" not in r or not isinstance(when, dict) or not when:
+            raise WorkItemError(f"rule needs an id and a non-empty when: {r!r}")
+        for key, wanted in when.items():
+            if key not in CONDITIONS:
+                raise WorkItemError(f"rule {r['id']}: unknown condition {key!r}")
+            if not isinstance(wanted, list) or not wanted or not all(isinstance(w, str) and w for w in wanted):
+                raise WorkItemError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
+        then = r.get("then") or {}
+        if not isinstance(then, dict):
+            raise WorkItemError(f"rule {r['id']}: 'then' must be a JSON object")
+        p = then.get("priority")
+        if p is not None and p not in PRIORITIES:
+            raise WorkItemError(f"rule {r['id']}: bad priority {p!r}")
+        action = then.get("action")
+        if action is not None and action not in RULE_ACTIONS:
+            raise WorkItemError(f"rule {r['id']}: bad action {action!r}; expected: {', '.join(RULE_ACTIONS)}")
+        copied = dict(r)
+        copied.setdefault("_layer", layer)
+        out.append(copied)
+    return out
+
+
+def load_rules(path: Path | None, *, env_rules: dict | None = None) -> dict | None:
     if not path:
-        return None
+        return merge_rules(env_rules, None) if env_rules else None
     rules_path = Path(path)
     try:
         rules = json.loads(rules_path.read_text(encoding="utf-8"))
@@ -524,7 +569,7 @@ def load_rules(path: Path | None) -> dict | None:
     if not isinstance(rules, dict):
         raise WorkItemError(f"rules {path} must be a JSON object")
     sv = rules.get("schema_version")
-    if type(sv) is not int or sv != 1:
+    if type(sv) is not int or sv not in (1, 2):
         raise WorkItemError(f"unsupported rules schema_version in {path}")
     has_trusted = "trusted_requesters" in rules
     has_trusted_file = "trusted_requesters_file" in rules
@@ -538,21 +583,57 @@ def load_rules(path: Path | None) -> dict | None:
     )
     if has_trusted or has_trusted_file:
         rules["trusted_requesters"] = list(dict.fromkeys([*inline_trusted, *file_trusted]))
-    for r in rules.get("rules", []):
-        when = r.get("when")
-        if "id" not in r or not isinstance(when, dict) or not when:
-            raise WorkItemError(f"rule needs an id and a non-empty when: {r!r}")
-        for key, wanted in when.items():
-            if key not in CONDITIONS:
-                raise WorkItemError(f"rule {r['id']}: unknown condition {key!r}")
-            if not isinstance(wanted, list) or not wanted or not all(isinstance(w, str) and w for w in wanted):
-                raise WorkItemError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
-        p = r.get("then", {}).get("priority")
-        if p is not None and p not in PRIORITIES:
-            raise WorkItemError(f"rule {r['id']}: bad priority {p!r}")
+    if "actor_aliases" in rules:
+        if not isinstance(rules["actor_aliases"], dict) or not all(
+            isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+            for k, v in rules["actor_aliases"].items()
+        ):
+            raise WorkItemError(f"actor_aliases in {path} must be a JSON object of non-empty string pairs")
+    rules["rules"] = _validate_rule_list(rules.get("rules", []), path, layer="project")
     if rules.get("default_priority", "P2") not in PRIORITIES:
         raise WorkItemError(f"bad default_priority {rules.get('default_priority')!r}")
-    return rules
+    return merge_rules(env_rules, rules) if env_rules else rules
+
+
+def merge_rules(env_rules: dict | None, project_rules: dict | None) -> dict | None:
+    """Combine Layer-1 `loome-env` guardrail rules (evaluated first) with Layer-2 Space rules."""
+    if not env_rules:
+        return project_rules
+    if not project_rules:
+        return dict(env_rules)
+    merged = dict(project_rules)
+    env_sv = env_rules.get("schema_version", 2)
+    proj_sv = project_rules.get("schema_version", 1)
+    # Track per-rule schema_version so legacy v1 rules keep `when.project` -> repos semantics.
+    env_list = [
+        {**r, "_layer": "env", "_schema_version": r.get("_schema_version", env_sv)}
+        for r in env_rules.get("rules", [])
+    ]
+    proj_list = [
+        {**r, "_layer": "project", "_schema_version": r.get("_schema_version", proj_sv)}
+        for r in project_rules.get("rules", [])
+    ]
+    merged["rules"] = [*env_list, *proj_list]
+    if not merged.get("owner") and env_rules.get("owner"):
+        merged["owner"] = env_rules["owner"]
+    aliases: dict[str, str] = {}
+    for src in (env_rules.get("actor_aliases"), project_rules.get("actor_aliases")):
+        if isinstance(src, dict):
+            aliases.update(src)
+    if aliases:
+        merged["actor_aliases"] = aliases
+    return merged
+
+
+def load_env_rules(env_rules_path: Path | None) -> dict | None:
+    """Load optional Layer-1 `loome-env` guardrail rules; returns None if missing."""
+    if not env_rules_path or not Path(env_rules_path).is_file():
+        return None
+    loaded = load_rules(Path(env_rules_path))
+    if loaded:
+        for r in loaded.get("rules", []):
+            r["_layer"] = "env"
+    return loaded
 
 
 def _expand_wanted(wanted: list[str], owner: str | None,
@@ -589,7 +670,12 @@ def _has_external_origin(channel_origin) -> bool:
     return False
 
 
-def _effective_requester(item: dict, owner: str | None) -> str | None:
+def _effective_requester(
+    item: dict,
+    owner: str | None,
+    *,
+    aliases: dict[str, str] | None = None,
+) -> str | None:
     """Resolve `requester` for rule matching.
 
     Explicit `requester` always wins. For `source == "manual"` items without `requester`
@@ -599,36 +685,60 @@ def _effective_requester(item: dict, owner: str | None) -> str | None:
     """
     requester = item.get("requester")
     if isinstance(requester, str) and requester.strip():
-        return requester.strip()
-    clean_owner = owner.strip() if isinstance(owner, str) and owner.strip() else None
-    if clean_owner and item.get("source") == "manual" and not _has_external_origin(item.get("channel_origin")):
+        return store_model.normalize_actor(requester, aliases)
+    clean_owner = store_model.normalize_actor(owner, aliases)
+    if clean_owner and store_model.normalize_source(item.get("source")) == "manual" and not _has_external_origin(item.get("channel_origin")):
         history = item.get("history")
         if isinstance(history, list) and history and isinstance(history[0], dict):
             creator_by = history[0].get("by")
-            if isinstance(creator_by, str) and creator_by.strip() == clean_owner:
+            if isinstance(creator_by, str) and store_model.normalize_actor(creator_by, aliases) == clean_owner:
                 return clean_owner
     return None
 
 
 def rule_matches(rule: dict, item: dict, owner: str | None,
-                 trusted_requesters: list[str] | tuple[str, ...] | None = None) -> bool:
+                 trusted_requesters: list[str] | tuple[str, ...] | None = None,
+                 *,
+                 schema_version: int = 1,
+                 aliases: dict[str, str] | None = None) -> bool:
+    eff_sv = rule.get("_schema_version", schema_version)
+    norm_owner = store_model.normalize_actor(owner, aliases)
+    norm_trusted = (
+        [store_model.normalize_actor(t, aliases) or t for t in trusted_requesters]
+        if trusted_requesters is not None else None
+    )
     for key, wanted in rule["when"].items():
         if key == "text_any":
             text = f"{item.get('title', '')}\n{item.get('summary', '')}".lower()
             if not any(w.lower() in text for w in wanted):
                 return False
             continue
-        expanded = _expand_wanted(wanted, owner, trusted_requesters)
+        expanded = _expand_wanted(wanted, norm_owner, norm_trusted)
         if not expanded:
             return False
-        # `project` in a rule matches the item's repos (kept for rule-file compatibility).
-        # `kind` in a rule matches the item's `type` (Scheme B).
+        if key == "space":
+            if not any(store_model.matches_project(item, w, allow_unscoped=False) for w in expanded):
+                return False
+            continue
         if key == "project":
-            value = item.get("repos")
-        elif key == "kind":
+            if eff_sv >= 2:
+                if not any(store_model.matches_project(item, w, allow_unscoped=False) for w in expanded):
+                    return False
+                continue
+            # Legacy v1 rule-file compatibility: `when.project` matched `item["repos"]`.
+            value = [store_model.parse_repo_ref(r)[0] for r in (item.get("repos") or [])]
+        elif key == "repo":
+            value = [store_model.parse_repo_ref(r)[0] for r in (item.get("repos") or [])]
+        elif key == "lane":
+            value = item.get("lane") or "delivery"
+        elif key in ("type", "kind"):
             value = item.get("type") or item.get("kind")
         elif key == "requester":
-            value = _effective_requester(item, owner)
+            value = _effective_requester(item, norm_owner, aliases=aliases)
+        elif key == "assignee":
+            value = store_model.normalize_actor(item.get("assignee"), aliases)
+        elif key == "source":
+            value = store_model.normalize_source(item.get("source"))
         else:
             value = item.get(key)
         values = value if isinstance(value, list) else [value]
@@ -637,9 +747,20 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
     return True
 
 
+def _is_guardrail_rule(rule: dict) -> bool:
+    then = rule.get("then") or {}
+    return bool(
+        rule.get("_layer") == "env"
+        or rule.get("guardrail") is True
+        or then.get("action") in ("triage", "block_auto_start")
+    )
+
+
 def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str | None:
     """Auto-accept an `intake` item if a rule matches. Returns the matched rule id or None.
 
+    Two-layer evaluation: Layer-1 `loome-env` guardrails and explicit `triage` /
+    `block_auto_start` guardrail rules are evaluated before permissive Space rules.
     A bug without a reproduction is not accepted: the match is kept as `rule_match`
     (persisted on the private `feedback` sidecar) and applied when `repro` records one.
     """
@@ -648,24 +769,45 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
         return None
     owner = rules.get("owner")
+    aliases = load_actor_aliases(rules)
+    sv = rules.get("schema_version", 1)
     raw_trusted = rules.get("trusted_requesters")
     trusted = list(dict.fromkeys(raw_trusted)) if isinstance(raw_trusted, (list, tuple)) else None
-    for rule in rules.get("rules", []):
-        if rule_matches(rule, item, owner, trusted_requesters=trusted):
-            then = rule.get("then", {})
-            priority = then.get("priority") or item.get("priority") or rules.get("default_priority", "P2")
-            auto = bool(then.get("auto_start", False))
-            if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
-                pending = {"rule": rule["id"], "priority": priority, "auto_start": auto}
-                if item.get("rule_match") != pending:
-                    item["rule_match"] = pending
-                    item["history"].append({"at": at or now(), "by": f"rule:{rule['id']}", "state": "intake",
-                                            "reason": f"matched rule {rule['id']}; waiting for a reproduction"})
-                return None
-            item.pop("rule_match", None)
-            transition(item, "ready", f"rule:{rule['id']}", at=at, priority=priority, auto_start=auto,
-                       reason=f"matched rule {rule['id']}")
-            return rule["id"]
+    all_rules = rules.get("rules", [])
+    ordered = [r for r in all_rules if _is_guardrail_rule(r)] + [r for r in all_rules if not _is_guardrail_rule(r)]
+    auto_start_blocked = False
+    for rule in ordered:
+        if not rule_matches(rule, item, owner, trusted_requesters=trusted, schema_version=sv, aliases=aliases):
+            continue
+        then = rule.get("then", {})
+        action = then.get("action")
+        if action == "triage":
+            pending = {"rule": rule["id"], "action": "triage", "auto_start": False}
+            if item.get("rule_match") != pending:
+                item["rule_match"] = pending
+                item["history"].append({
+                    "at": at or now(),
+                    "by": f"rule:{rule['id']}",
+                    "state": "intake",
+                    "reason": f"matched guardrail rule {rule['id']}; kept in intake for triage",
+                })
+            return None
+        if action == "block_auto_start":
+            auto_start_blocked = True
+            continue
+        priority = then.get("priority") or item.get("priority") or rules.get("default_priority", "P2")
+        auto = False if auto_start_blocked else bool(then.get("auto_start", False))
+        if (item.get("type") or item.get("kind")) == "bug" and not item.get("repro"):
+            pending = {"rule": rule["id"], "priority": priority, "auto_start": auto}
+            if item.get("rule_match") != pending:
+                item["rule_match"] = pending
+                item["history"].append({"at": at or now(), "by": f"rule:{rule['id']}", "state": "intake",
+                                        "reason": f"matched rule {rule['id']}; waiting for a reproduction"})
+            return None
+        item.pop("rule_match", None)
+        transition(item, "ready", f"rule:{rule['id']}", at=at, priority=priority, auto_start=auto,
+                   reason=f"matched rule {rule['id']}")
+        return rule["id"]
     return None
 
 
@@ -1281,14 +1423,16 @@ def gating_reasons(
 
 
 def brief(item: dict) -> dict:
+    base = store_model.work_item_projection(item, view="compact", include_id=True)
     out = {
+        **base,
         **ident(item),
         "type": item.get("type") or item.get("kind") or DEFAULT_TYPE,
         "status": item["status"],
         "visibility": item.get("visibility") or "private",
         "bucket": item.get("bucket") or DEFAULT_BUCKET,
     }
-    for key in ("parent", "project", "phase", "priority", "auto_start", "source", "ref", "title",
+    for key in ("parent", "project", "lane", "stage", "phase", "priority", "auto_start", "source", "ref", "title",
                 "requester", "assignee", "received_at", "updated_at", "due", "revisit_at",
                 "waiting_on", "trigger", "triggers", "unblock_delay", "blocked_by", "blocks_release", "warns_release",
                 "blocks_completion", "repos", "rule_match", "released_at", "done_at",
@@ -1922,7 +2066,7 @@ class WorkItems:
     def _feedback_map(self) -> dict[str, dict]:
         """Batch-load all linked private feedback sidecars keyed by target `work_item` ID."""
         try:
-            fb_recs = self.data.q(kind="feedback", limit=10000)
+            fb_recs = self.data.q(kind="feedback", limit=0)
         except DataError as exc:
             if exc.code == "uninitialized":
                 return {}
@@ -1951,7 +2095,7 @@ class WorkItems:
     # -- reads
     def all(self) -> list[dict]:
         try:
-            recs = self.data.q(kind="work_item", limit=10000)
+            recs = self.data.q(kind="work_item", limit=0)
         except DataError as exc:
             if exc.code == "uninitialized":
                 return []
@@ -1959,7 +2103,7 @@ class WorkItems:
         fb_map = self._feedback_map()
         items = [normalize(r, fb_map.get(r["id"]))[0] for r in recs]
         if self.project:
-            items = [i for i in items if i.get("project") in (None, self.project)]
+            items = [i for i in items if store_model.matches_project(i, self.project, allow_unscoped=True)]
         return items
 
     def load(self, ref: str) -> tuple[dict, int]:
@@ -2250,25 +2394,33 @@ class WorkItems:
                 "usage",
             )
         # Default to private on intake creation so rule auto-accept does not silently promote to shared.
-        visibility = "private" if bucket == "suggestion" else (raw_visibility or "private")
+        # Personal Space items are always private (synced only to loome-env).
+        is_personal = self.project == store_model.PERSONAL_SPACE
+        if is_personal and raw_visibility == "shared":
+            raise WorkItemError("personal space work_item must have visibility='private'", "usage")
+        visibility = "private" if (is_personal or bucket == "suggestion") else (raw_visibility or "private")
         priority = a.priority or ("P3" if bucket == "suggestion" else None)
+        aliases = load_actor_aliases(self.rules)
+        norm_source = store_model.normalize_source(a.source) or a.source
         raw_owner = (self.rules or {}).get("owner")
-        owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
-        raw_req = a.requester.strip() if isinstance(a.requester, str) and a.requester.strip() else None
+        owner = store_model.normalize_actor(raw_owner, aliases)
+        raw_req = store_model.normalize_actor(a.requester, aliases)
+        norm_assignee = store_model.normalize_actor(a.assignee, aliases)
+        norm_by = store_model.normalize_actor(a.by, aliases) or a.by
         eff_requester = raw_req
-        if (not eff_requester and a.source == "manual" and owner
+        if (not eff_requester and norm_source == "manual" and owner
                 and not _has_external_origin(channel_origin)
-                and isinstance(a.by, str) and a.by.strip() == owner):
+                and norm_by == owner):
             eff_requester = owner
         item = {
-            "title": a.title, "summary": a.summary or "", "project": self.project, "source": a.source,
-            "bucket": bucket, "ref": a.ref, "requester": eff_requester, "assignee": a.assignee,
+            "title": a.title, "summary": a.summary or "", "project": self.project, "source": norm_source,
+            "bucket": bucket, "ref": a.ref, "requester": eff_requester, "assignee": norm_assignee,
             "type": wtype, "repos": a.repo or [], "priority": priority, "links": a.link or [],
             "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
             **({"unblock_delay": unblock_delay} if unblock_delay else {}),
             "updated_at": ts, "status": initial_status, "visibility": visibility,
             "auto_start": False,
-            "history": [{"at": ts, "by": a.by, "state": initial_status}],
+            "history": [{"at": ts, "by": norm_by, "state": initial_status}],
         }
         if parent_id:
             item["parent"] = parent_id
@@ -4313,6 +4465,112 @@ class WorkItems:
             "days": days,
             "count": len(archived),
             "archived": archived,
+        }
+
+    def spawn(
+        self,
+        ref: str,
+        *,
+        to_space: str,
+        title: str | None = None,
+        summary: str = "",
+        wtype: str | None = None,
+        lane: str | None = None,
+        priority: str | None = None,
+        repos: list[str] | None = None,
+        depends_on: bool = True,
+        by: str = "agent",
+    ) -> dict:
+        """Create a sanitized cross-Space work item derived from `ref`.
+
+        Raw business context stays on a private `feedback` (`FB-`) sidecar linked to the
+        source work item (synced only to `loome-env`, never copied onto the new Space's
+        record). The new item carries `derived_from` (and optional `depends_on`) links
+        pointing back to the source item.
+        """
+        target_space = (to_space or "").strip()
+        if not target_space:
+            raise WorkItemError("--to-space must be a non-empty Space slug", "usage")
+        self.data.ensure()
+        src_item, _ = self.load(ref)
+        src_id = src_item["_id"]
+        src_ref = label(ident(src_item))
+        src_space = src_item.get("project")
+        raw_context = {
+            "source_work_item": src_id,
+            "source_ref": src_ref,
+            "source_space": src_space,
+            "raw_title": src_item.get("title"),
+            "raw_summary": src_item.get("summary"),
+            "raw_ref": src_item.get("ref"),
+            "raw_links": list(src_item.get("links") or []),
+            "spawned_to_space": target_space,
+            "spawned_at": now(),
+        }
+        fb = get_or_create_feedback(
+            self.data,
+            src_id,
+            src_item.get("title") or src_ref,
+            initial={"raw_context": raw_context},
+        )
+        aliases = load_actor_aliases(self.rules)
+        norm_by = store_model.normalize_actor(by, aliases) or by
+        norm_type = wtype or src_item.get("type") or DEFAULT_TYPE
+        if norm_type not in TYPES:
+            raise WorkItemError(f"unknown type {norm_type!r}; expected: {', '.join(TYPES)}", "usage")
+        is_personal = target_space == store_model.PERSONAL_SPACE
+        ts = now()
+        spawned_ref = f"spawn:{src_id}:{target_space}"
+        new_data: dict = {
+            "title": (title or f"[{target_space}] Derived from {src_ref}").strip(),
+            "summary": (summary or "").strip(),
+            "project": target_space,
+            "source": "manual",
+            "bucket": DEFAULT_BUCKET,
+            "ref": spawned_ref,
+            "requester": store_model.normalize_actor(src_item.get("requester"), aliases),
+            "type": norm_type,
+            "repos": list(repos or []),
+            "priority": priority or src_item.get("priority"),
+            "links": [],
+            "received_at": ts,
+            "created_at": ts,
+            "updated_at": ts,
+            "status": "intake",
+            "visibility": "private",
+            "auto_start": False,
+            "history": [{
+                "at": ts,
+                "by": norm_by,
+                "state": "intake",
+                "reason": f"spawned sanitized from {src_ref} ({src_space or 'unscoped'}) to space {target_space}",
+            }],
+        }
+        if lane:
+            new_data["lane"] = lane.strip()
+        if is_personal:
+            new_data["visibility"] = "private"
+        added = self.data.add("work_item", new_data)
+        new_rec = added["record"] if isinstance(added, dict) and isinstance(added.get("record"), dict) else added
+        new_id = new_rec["id"]
+        self.data.link(new_id, "derived_from", src_id)
+        if depends_on:
+            self.data.link(src_id, "depends_on", new_id)
+        return {
+            "source": ident(src_item),
+            "source_space": src_space,
+            "feedback_id": fb["id"],
+            "spawned": {
+                "id": new_id,
+                "alias": new_rec["alias"],
+                "project": target_space,
+                "visibility": new_data["visibility"],
+                "type": norm_type,
+                **({"lane": new_data["lane"]} if new_data.get("lane") else {}),
+                "title": new_data["title"],
+                "derived_from": src_id,
+                "depends_on_attached": bool(depends_on),
+            },
         }
 
     def add_callback(self, ref: str, callback_spec, *, by: str = "agent") -> dict:

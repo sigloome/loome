@@ -58,7 +58,6 @@ SAVED_PREFIX = "refs/loome/saved/branches/"  # same private namespace as saved r
 IDLE_DAYS = 3.0
 CLEANUP_KIND, CONFIRM, DECLINE = "branch_cleanup", "清理", "不清理"
 ANY_AGE_DAYS = 3650
-MAX_RECORDS = 2000
 WORKERS = 8
 CLOSED_RUNS = ("done", "cancelled")
 STORY_RE = re.compile(r"--(?:story|bug|task)=(\d{5,})")
@@ -531,11 +530,8 @@ def _all_readable(root: Path, *, parse: bool) -> None:
 
 
 def _records(db: Any) -> list[dict]:
-    """The records stop control indexes, all of them or an error."""
-    rows = db.q(kind="work_item", limit=MAX_RECORDS) or []
-    if len(rows) >= MAX_RECORDS:
-        raise BranchesError(f"more than {MAX_RECORDS} records of kind work_item: some would be missed")
-    return list(rows)
+    """The records stop control indexes, loading all of them without a hard cap."""
+    return list(db.q(kind="work_item", limit=0) or [])
 
 
 def record_entries(sr: Path, db: Any) -> list[dict]:
@@ -1247,7 +1243,7 @@ def overview(conf: Any, sr: Path, db: Any, *, roots=None, limit: int | None = No
     entries = record_entries(sr, db)
     records: dict[str, dict] = {}
     if db is not None:
-        for rec in db.q(kind="work_item", limit=2000) or []:
+        for rec in db.q(kind="work_item", limit=0) or []:
             records[rec["id"]] = rec
     name_of = {e["id"]: e["ref"] for e in entries if e.get("id")}
     alias = {str(a): i for i, r in records.items() for a in (i, r.get("number"), r.get("full_number"), r.get("alias")) if a}

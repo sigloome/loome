@@ -50,6 +50,21 @@ PROMOTED_WORK_ITEM_STATES = frozenset(("ready", "in_progress", "verifying", "rel
 WORK_ITEM_VISIBILITIES = ("private", "shared")
 PRIVATE_DEFAULT_WORK_ITEM_STATES = frozenset(("intake", "needs_info", "deferred", "declined", "duplicate"))
 WORK_ITEM_BUCKETS = ("work", "telemetry", "suggestion")
+# Physical Space slug for private personal records (always visibility="private", loome-env only).
+PERSONAL_SPACE = "personal"
+WORK_ITEM_SOURCES = (
+    "manual",
+    "bot",
+    "chat",
+    "tapd",
+    "gitlab",
+    "ext-suite",
+    "telemetry",
+    "self-proposed",
+    "other",
+)
+NON_HUMAN_ACTOR_PREFIXES = ("system:", "agent:")
+BRIEF_TEXT_FIELDS = ("decision", "statement", "status_text", "summary", "question", "body", "next_step")
 # Private channel/raw provenance fields belong on a linked private `feedback` record (FB-)
 # and are rejected on any `work_item` whose visibility is `"shared"`.
 PRIVATE_ONLY_WORK_ITEM_FIELDS = (
@@ -399,9 +414,11 @@ def validate(
             if pkey in out and out[pkey] is None:
                 del out[pkey]
         vis = out.get("visibility")
+        is_personal = out.get("project") == PERSONAL_SPACE
         if vis is None:
             has_private_fields = any(pkey in out for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS)
-            if (out["status"] in PRIVATE_DEFAULT_WORK_ITEM_STATES
+            if (is_personal
+                    or out["status"] in PRIVATE_DEFAULT_WORK_ITEM_STATES
                     or out.get("bucket") in ("telemetry", "suggestion")
                     or has_private_fields):
                 out["visibility"] = "private"
@@ -409,6 +426,11 @@ def validate(
                 out["visibility"] = "shared"
         elif not isinstance(vis, str) or vis not in WORK_ITEM_VISIBILITIES:
             raise ModelError("invalid", f"work_item visibility must be one of {', '.join(WORK_ITEM_VISIBILITIES)}")
+        elif is_personal and vis != "private":
+            raise ModelError(
+                "invalid",
+                "personal space work_item must have visibility='private' (synced only to loome-env)",
+            )
         if out["visibility"] == "shared":
             forbidden = [pkey for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS if pkey in out]
             if forbidden:
@@ -548,3 +570,173 @@ def validate(
 def validate_rel(rel: str) -> None:
     if not REL_RE.match(rel):
         raise ModelError("invalid", f"link relation {rel!r} must be lower_snake_case")
+
+
+# -- cross-layer pure helpers (Space/project, repo ref, actor/source, brief projection) --
+
+def parse_repo_ref(entry: str) -> tuple[str, str | None]:
+    """Split `<repo>:<branch>` into `(repo, branch)`; returns `(entry, None)` if unbranched."""
+    if not isinstance(entry, str):
+        return "", None
+    raw = entry.strip()
+    if ":" not in raw:
+        return raw, None
+    repo, branch = raw.split(":", 1)
+    return repo.strip(), branch.strip() or None
+
+
+def matches_project(data: dict | None, project: str | None, *, allow_unscoped: bool = False) -> bool:
+    """Return True when `data` belongs to `project` (Space).
+
+    Checks both scalar `project` and list `projects`. When `allow_unscoped=True`,
+    records carrying neither `project` nor non-empty `projects` also match.
+    """
+    if not project:
+        return True
+    if not isinstance(data, dict):
+        return allow_unscoped
+    rec_project = data.get("project")
+    rec_projects = data.get("projects")
+    if isinstance(rec_projects, (list, tuple, set)):
+        has_projects = bool(rec_projects)
+        in_projects = project in rec_projects
+    else:
+        has_projects = False
+        in_projects = False
+    if rec_project == project or in_projects:
+        return True
+    if allow_unscoped and rec_project is None and not has_projects:
+        return True
+    return False
+
+
+def is_non_human_actor(actor: str | None) -> bool:
+    """Return True for explicit non-human actor prefixes (`system:` or `agent:`)."""
+    if not isinstance(actor, str):
+        return False
+    low = actor.strip().lower()
+    return any(low.startswith(prefix) and len(low) > len(prefix) for prefix in NON_HUMAN_ACTOR_PREFIXES)
+
+
+def normalize_actor(actor: str | None, aliases: dict[str, str] | None = None) -> str | None:
+    """Normalize a human or non-human actor identifier using an optional alias table.
+
+    Non-human identifiers keep their `system:` / `agent:` prefix (lowercased prefix).
+    Human usernames are mapped through `aliases` (case-insensitive key match, cycle-safe).
+    """
+    if not isinstance(actor, str):
+        return None
+    cleaned = actor.strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    for prefix in NON_HUMAN_ACTOR_PREFIXES:
+        if low.startswith(prefix):
+            rest = cleaned[len(prefix):].strip()
+            return f"{prefix}{rest}" if rest else None
+    if aliases:
+        lookup = {
+            str(k).strip().lower(): str(v).strip()
+            for k, v in aliases.items()
+            if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+        }
+        seen: set[str] = set()
+        cur = cleaned
+        while cur.lower() in lookup and cur.lower() not in seen:
+            seen.add(cur.lower())
+            cur = lookup[cur.lower()]
+        return cur
+    return cleaned
+
+
+def normalize_source(source: str | None) -> str | None:
+    """Normalize a work-item `source` string to canonical lowercase hyphenated form."""
+    if not isinstance(source, str):
+        return None
+    cleaned = source.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned == "self_proposed":
+        return "self-proposed"
+    return cleaned
+
+
+def _brief_name_from(item: dict, *, include_id: bool = False) -> dict:
+    """Identity keys for a brief projection.
+
+    Store lookup briefs omit `alias` when `number` is present (so callers cannot report
+    the alias in place of the number). `include_id=True` also includes `id` and `alias`
+    for workflow views that key mutations by ID.
+    """
+    if "_numbers" in item and isinstance(item["_numbers"], dict):
+        nums = item["_numbers"]
+        named = {k: nums[k] for k in ("number", "full_number") if nums.get(k)}
+        alias = item.get("_alias")
+        rid = item.get("_id")
+    else:
+        named = {k: item[k] for k in ("number", "full_number") if item.get(k)}
+        alias = item.get("alias")
+        rid = item.get("id")
+    if include_id:
+        out: dict = {}
+        if rid:
+            out["id"] = rid
+        if alias:
+            out["alias"] = alias
+        out.update(named)
+        return out
+    return named or ({"alias": alias} if alias else ({"id": rid} if rid else {}))
+
+
+def _clip_text(value, clip: int) -> str:
+    text = value if isinstance(value, str) else canonical(value)
+    if not clip:
+        return text
+    text = " ".join(text.split())
+    return text if len(text) <= clip else text[:clip] + "…"
+
+
+def work_item_projection(
+    item: dict,
+    *,
+    view: str = "compact",
+    clip: int = 0,
+    include_id: bool | None = None,
+) -> dict:
+    """Shared canonical projection for `ops.brief`, `work_items.brief`, and `landscape._work_item_brief`.
+
+    Accepts either a store record envelope (`{"id", "alias", "rev", "kind", "data": {...}}`)
+    or a normalized `work_items` dict (`{"_id", "_alias", "_numbers", "status", ...}`).
+    """
+    is_store_rec = "data" in item and isinstance(item.get("data"), dict)
+    data = item["data"] if is_store_rec else item
+    kind = item.get("kind") or ("work_item" if not is_store_rec else None)
+    use_id = (not is_store_rec) if include_id is None else include_id
+    out: dict = {
+        **_brief_name_from(item, include_id=use_id),
+        "rev": item.get("rev"),
+        "status": data.get("status"),
+        "type": data.get("type") if kind in ("decision", "work_item") else None,
+        "visibility": data.get("visibility") if kind == "work_item" else None,
+        "bucket": data.get("bucket") if kind == "work_item" else None,
+        "scope": data.get("scope") if kind == "decision" else None,
+        "decision_origin": data.get("decision_origin") if kind == "decision" else None,
+        "project": data.get("project"),
+        "parent": data.get("parent") if kind == "work_item" else None,
+        "lane": data.get("lane") if kind == "work_item" else None,
+        "stage": data.get("stage"),
+        "phase": data.get("phase") if kind == "work_item" else None,
+        "priority": data.get("priority"),
+        "auto_start": data.get("auto_start") if kind == "work_item" else None,
+        "repos": data.get("repos"),
+        "date": data.get("date") or data.get("decided_at"),
+        "title": _clip_text(data.get("title") or "", clip),
+    }
+    if view == "lookup":
+        out["text"] = next((_clip_text(data[k], clip) for k in BRIEF_TEXT_FIELDS if data.get(k)), "")
+        out["revised_by"] = [_brief_name_from(r) for r in item.get("revised_by", [])]
+        out["superseded_by"] = [_brief_name_from(r) for r in item.get("superseded_by", [])]
+        out["promoted_by"] = [_brief_name_from(r) for r in item.get("promoted_by", [])]
+        out["conflicts"] = item.get("conflicts")
+        out["branch_versions"] = item.get("branch_versions")
+    return {k: v for k, v in out.items() if v not in (None, "", [])}
