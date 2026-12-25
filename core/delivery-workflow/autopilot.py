@@ -191,7 +191,7 @@ Title: {title}
 Rules for this run:
 - Inspect only the files in this workspace using read/search tools. Do NOT write files, commit, push,
   or invoke shell commands.
-- When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with `read_file` / `Read` before digesting or proposing a decision.
+- When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with your file-read tool before digesting or proposing a decision.
 - Keep all output concise. Your ENTIRE final response must end with a single fenced JSON block
   (```json ... ```) matching this schema, with nothing after it:
   {{"type": "{prep_kind}",
@@ -4761,7 +4761,7 @@ def _materialize_item_media(c: _Ctx, item: dict) -> tuple[str, list[str]]:
             att_dir = media_mod.attachments_dir_for(c.sr, item_ref).resolve()
             if not media_mod.attachments_dir_for(c.sr, item_ref).is_symlink() and att_dir.is_dir():
                 extra_dirs.append(str(att_dir))
-        except Exception:  # noqa: BLE001
+        except (media_mod.MediaError, OSError, ValueError):
             pass
     return f"{links_block}{media_block}", extra_dirs
 
@@ -5816,7 +5816,8 @@ def _launch_implement_candidate(c: _Ctx, picked: dict) -> str:
     run_id = f"run-{c.now.strftime('%Y%m%d%H%M%S')}-{os.urandom(3).hex()}"
     item_meta = {
         k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                   "branch", "requirement_branches", "answers", "links", "attachments")
+                                   "branch", "requirement_branches", "answers", "source", "ref",
+                                   "links", "attachments")
         if picked.get(k) is not None
     }
     if "type" not in item_meta and _item_type(picked):
@@ -5932,7 +5933,7 @@ def _launch_repro_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
     c.store.create_run(run_id, kind="background", status="queued", work_item_ref=picked["id"],
                        task_type="repro", start_args={"autopilot": {"repro": {
                            k: picked.get(k) for k in ("id", "alias", "legacy", "title", "type", "summary", "repos",
-                                                      "branch", "ref", "links", "attachments", "requirement_branches", "basis")
+                                                      "branch", "source", "ref", "links", "attachments", "requirement_branches", "basis")
                            if picked.get(k) is not None}}})
     result = _launch_row(c, c.store.get_run(run_id))
     if result in ("no_slot", "fetch_failed", "no_quota"):  # nothing happened: not an attempt

@@ -1,4 +1,4 @@
-"""Tests for media attachment storage, extraction, GitLab fetching, CLI, autopilot & runners."""
+"""[WI-99c2b36e] Tests for media attachment storage, extraction, GitLab fetching, CLI, autopilot & runners."""
 
 from __future__ import annotations
 
@@ -85,10 +85,16 @@ class MediaModuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="loome-media-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
         self.sr = self.tmp / "state"
         self.sr.mkdir()
+        self.env_patch = mock.patch.dict(os.environ, {"HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)})
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
 
     def test_sniffing_and_validation_rejects_bad_magic_oversize_and_symlinks(self) -> None:
+        """[WI-99c2b36e.AC1] Sniffing rejects bad magic, non-video ftyp brands, oversize files, and symlinks."""
         self.assertEqual(media_mod.sniff_image_bytes(PNG_BYTES), "image/png")
         self.assertEqual(media_mod.sniff_image_bytes(JPG_BYTES), "image/jpeg")
         self.assertEqual(media_mod.sniff_image_bytes(WEBP_BYTES), "image/webp")
@@ -102,7 +108,7 @@ class MediaModuleTests(unittest.TestCase):
         self.assertEqual(media_mod.sniff_video_bytes(AVI_BYTES), "video/x-msvideo")
         self.assertIsNone(media_mod.sniff_video_bytes(b"plain text"))
 
-        # Regression MF-5: non-video ftyp brands & bogus moov/box sizes must be rejected.
+        # Non-video ftyp brands & bogus moov/box sizes must be rejected.
         for bad_brand in (b"M4A ", b"heic", b"avif", b"mif1"):
             self.assertIsNone(media_mod.sniff_video_bytes(b"\x00\x00\x00\x14ftyp" + bad_brand + b"\x00" * 8))
         self.assertIsNone(media_mod.sniff_video_bytes(b"textmoov12345678"))
@@ -132,6 +138,7 @@ class MediaModuleTests(unittest.TestCase):
             media_mod.ingest_local_attachments(self.sr, "WI-1", [big_img])
 
     def test_local_ingestion_permissions_collision_dedup_and_optional_preview(self) -> None:
+        """[WI-99c2b36e.AC1] Local ingestion enforces permissions, collision safety, dedup, and ffmpeg hardening."""
         d1 = self.tmp / "a"
         d2 = self.tmp / "b"
         d1.mkdir()
@@ -176,7 +183,7 @@ class MediaModuleTests(unittest.TestCase):
         prev = Path(vid_atts[0]["preview_path"])
         self.assertEqual(prev.name, "clip.mp4.frames.jpg")
         self.assertTrue(prev.is_file())
-        # Regression MF-4: ffprobe and ffmpeg harden protocol whitelist & stdin.
+        # ffprobe and ffmpeg harden protocol whitelist & stdin.
         ffprobe_cmd, ffprobe_stdin = seen_cmds[0]
         ffmpeg_cmd, ffmpeg_stdin = seen_cmds[1]
         self.assertEqual(ffprobe_stdin, subprocess.DEVNULL)
@@ -189,6 +196,7 @@ class MediaModuleTests(unittest.TestCase):
         self.assertLess(ffmpeg_cmd.index("-protocol_whitelist"), ffmpeg_cmd.index("-i"))
 
     def test_extract_markdown_and_html_media(self) -> None:
+        """[WI-99c2b36e.AC1] Extract image and video media from Markdown and HTML."""
         text = """
         Here is a screenshot:
         ![err](/uploads/sec111/screen.png)
@@ -221,6 +229,7 @@ class MediaModuleTests(unittest.TestCase):
         self.assertEqual(found[4]["kind"], "video")
 
     def test_fetch_gitlab_issue_media_downloads_and_blocks_cross_host_redirect(self) -> None:
+        """[WI-99c2b36e.AC1] Fetch GitLab issue media safely while blocking cross-host token leaks and uncontained paths."""
         issue_payload = {
             "id": 10,
             "iid": 55,
@@ -306,7 +315,7 @@ class MediaModuleTests(unittest.TestCase):
         self.assertFalse(any("super-secret-tok" in w for w in warnings2))
         self.assertFalse(any("local_path" in a for a in atts2))
 
-        # Regression MF-1: cfg_origin is None + env token set must NEVER leak PRIVATE-TOKEN
+        # When no GitLab host is configured, env token must NEVER leak PRIVATE-TOKEN
         # or download third-party / unconfigured loopback URLs.
         leaked_calls: list[tuple[str, str | None]] = []
 
@@ -347,7 +356,7 @@ class MediaModuleTests(unittest.TestCase):
                 "links": ["https://gitlab.example.com/group/proj/-/issues/1"],
             }))
 
-        # Regression MF-2: uncontained local_path/preview_path is stripped by materialize_for_item & fetch_issue_media.
+        # Uncontained local_path/preview_path is stripped by materialize_for_item & fetch_issue_media.
         etc_passwd = "/etc/passwd"
         outside_file = self.tmp / "outside.png"
         outside_file.write_bytes(PNG_BYTES)
@@ -373,8 +382,86 @@ class MediaModuleTests(unittest.TestCase):
         prompt_block = media_mod.format_media_prompt(atts, warnings=["test warn"])
         self.assertIn("a.png", prompt_block)
         self.assertIn("clip.mp4", prompt_block)
-        self.assertIn("read_file", prompt_block)
+        self.assertIn("file-read tool", prompt_block)
         self.assertIn("test warn", prompt_block)
+
+    def test_containment_blocks_external_symlink_parent_and_collision_symlink(self) -> None:
+        """[WI-99c2b36e.AC1] Containment rejects external symlinked parents and symlinked collision targets."""
+        item_dir = media_mod.attachments_dir_for(self.sr, "WI-symlink")
+        item_dir.mkdir(parents=True, exist_ok=True)
+        (item_dir / "shot.png").write_bytes(PNG_BYTES)
+        evil_link = self.tmp / "evil-link"
+        evil_link.symlink_to(item_dir)
+        self.assertFalse(media_mod.is_contained_attachment_path(self.sr, "WI-symlink", str(evil_link / "shot.png")))
+        self.assertTrue(media_mod.is_contained_attachment_path(self.sr, "WI-symlink", str(item_dir / "shot.png")))
+
+        # Symlinked hash-suffixed collision target must be rejected cleanly (not chmodded).
+        import hashlib
+        first = media_mod.store_attachment_bytes(
+            self.sr, "WI-symlink", "shot.png", PNG_BYTES, origin="local",
+        )
+        self.assertEqual(first["name"], "shot.png")
+        alt_png = PNG_BYTES + b"1"
+        alt_digest = hashlib.sha256(alt_png).hexdigest()
+        target_collision = item_dir / f"shot-{alt_digest[:8]}.png"
+        decoy = self.tmp / "decoy.png"
+        decoy.write_bytes(JPG_BYTES)
+        target_collision.symlink_to(decoy)
+        with self.assertRaises(media_mod.MediaError):
+            media_mod.store_attachment_bytes(
+                self.sr, "WI-symlink", "shot.png", alt_png, origin="local",
+            )
+
+    def test_glab_configured_host_fetches_without_url_env_while_blocking_third_party(self) -> None:
+        """[WI-99c2b36e.AC1] Standard glab-configured host downloads media when URL env is unset while rejecting third-party hosts."""
+        import io
+        downloaded: list[tuple[str, str | None]] = []
+
+        class FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._buf = io.BytesIO(body)
+                self.headers = {}
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def opener(req, timeout=30):
+            downloaded.append((req.full_url, req.get_header("Private-token")))
+            if req.full_url.endswith("/issues/88"):
+                return FakeResp(json.dumps({
+                    "iid": 88,
+                    "web_url": "https://glab.example.com/group/proj/-/issues/88",
+                    "description": "![ok](/uploads/sec88/ok.png)\n![bad](https://evil.example/uploads/sec99/bad.png)",
+                }).encode())
+            if "/issues/88/notes" in req.full_url:
+                return FakeResp(b"[]")
+            if req.full_url.endswith("/ok.png"):
+                return FakeResp(PNG_BYTES)
+            raise AssertionError(f"Unexpected download URL: {req.full_url}")
+
+        with mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=True), \
+             mock.patch.object(gitlab_media, "_glab_configured_origin", return_value="https://glab.example.com"), \
+             mock.patch.object(gitlab_media, "_glab_host_token", return_value="glab-tok"):
+            atts, warnings = gitlab_media.fetch_issue_media(
+                self.sr, "WI-glab88", ["https://glab.example.com/group/proj/-/issues/88"],
+                http_opener=opener,
+            )
+
+        self.assertIn(
+            ("https://glab.example.com/api/v4/projects/group%2Fproj/uploads/sec88/ok.png", "glab-tok"),
+            downloaded,
+        )
+        self.assertFalse(any("evil.example" in u for u, _ in downloaded))
+        by_name = {a["name"]: a for a in atts}
+        self.assertTrue(Path(by_name["ok.png"]["local_path"]).is_file())
+        self.assertNotIn("local_path", by_name["bad.png"])
+        self.assertTrue(any("untrusted" in w for w in warnings))
 
 
 class CollectorAndCliMediaTests(unittest.TestCase):
@@ -423,6 +510,7 @@ class CollectorAndCliMediaTests(unittest.TestCase):
         return json.loads(proc.stdout.strip().splitlines()[-1])
 
     def test_collect_extracts_media_past_500_chars_and_from_notes(self) -> None:
+        """[WI-99c2b36e.AC1] Collector extracts media past 500 chars and from issue notes."""
         collect_mod = load_gitlab_collect()
         long_issue = {
             "title": "UI broken past 500 chars",
@@ -466,6 +554,7 @@ class CollectorAndCliMediaTests(unittest.TestCase):
         self.assertEqual([a["name"] for a in res2["items"][0]["attachments"]], ["late.png", "bug.mp4"])
 
     def test_cli_attachment_flags_private_sidecar_isolation_and_media_fetch(self) -> None:
+        """[WI-99c2b36e.AC3] CLI attachment flags keep attachments on private FB- sidecar and support media fetch."""
         img = self.tmp / "bug.png"
         img.write_bytes(PNG_BYTES)
         img2 = self.tmp / "extra.jpg"
@@ -574,6 +663,61 @@ class CollectorAndCliMediaTests(unittest.TestCase):
         self.assertTrue(all(a["exists_locally"] for a in fetched["attachments"]))
         self.assertTrue(Path(fetched["attachments_dir"]).is_dir())
 
+    def test_conflict_dedup_and_media_fetch_preserve_attachments(self) -> None:
+        """[WI-99c2b36e.AC3] Conflict dedup in add() and concurrent mutations in media_fetch() preserve attachments."""
+        with mock.patch.dict(os.environ, self.env):
+            db = data_mod.Data(self.env["LOOME_DATA_DB"], no_sync=True)
+            rules = work_items_mod.load_rules(self.repo / "project" / "delivery" / "intake-rules.json")
+            q = work_items_mod.WorkItems(db, "demo", rules, state_root=self.sr)
+            base = q.add(SimpleNamespace(
+                source="bot", ref="conflict-ref", title="Initial", summary="",
+                requester="alice", assignee="alice", type="bug", kind=None, repo=[],
+                priority="P2", link=[], attachment=[],
+                received_at=None, due=None, trigger=None, derived_from=[], depends_on=[],
+                subject_version=None, bucket=None, channel_origin=None, callback=[], input_id=None, by="alice",
+            ))
+            extra_img = self.tmp / "conflict.png"
+            extra_img.write_bytes(PNG_BYTES)
+            orig_all = q.all
+            orig_add = q.data.add
+
+            def conflict_on_wi(kind, *args, **kwargs):
+                if kind == "work_item":
+                    raise work_items_mod.DataError("conflict", "dup", 1)
+                return orig_add(kind, *args, **kwargs)
+
+            with mock.patch.object(q, "all", side_effect=[[], orig_all()]):
+                with mock.patch.object(q.data, "add", side_effect=conflict_on_wi):
+                    dup_res = q.add(SimpleNamespace(
+                        source="bot", ref="conflict-ref", title="Initial", summary="",
+                        requester="alice", assignee="alice", type="bug", kind=None, repo=[],
+                        priority="P2", link=[], attachment=[str(extra_img)],
+                        received_at=None, due=None, trigger=None, derived_from=[], depends_on=[],
+                        subject_version=None, bucket=None, channel_origin=None, callback=[], input_id=None, by="alice",
+                    ))
+            self.assertTrue(dup_res["duplicate_ref"])
+            self.assertEqual(dup_res["id"], base["id"])
+            listed = q.media_list(base["id"])
+            self.assertEqual([a["name"] for a in listed["attachments"]], ["conflict.png"])
+
+            # media_fetch must preserve concurrently added valid attachments on FB-.
+            conc_img = self.tmp / "concurrent.jpg"
+            conc_img.write_bytes(JPG_BYTES)
+            orig_materialize = work_items_mod.media_mod.materialize_for_item
+
+            def racing_materialize(*args, **kwargs):
+                q.edit(SimpleNamespace(
+                    id=base["id"], by="alice", source_ref=None, title=None, type=None, repo=None,
+                    due=None, assignee=None, note=None, review=False,
+                    link=[], attachment=[str(conc_img)],
+                ))
+                return orig_materialize(*args, **kwargs)
+
+            with mock.patch.object(work_items_mod.media_mod, "materialize_for_item", side_effect=racing_materialize):
+                q.media_fetch(base["id"])
+            names_after = {a["name"] for a in q.media_list(base["id"])["attachments"]}
+            self.assertEqual(names_after, {"conflict.png", "concurrent.jpg"})
+
 
 class AutopilotAndRunnerMediaTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -617,6 +761,7 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         )
 
     def test_ready_repro_prep_pending_and_autopilot_prompts_include_media_and_read_only_dirs(self) -> None:
+        """[WI-99c2b36e.AC4] Autopilot prep/repro/implement include links, attachments, and read_only_dirs across runners."""
         img = self.tmp / "shot.png"
         img.write_bytes(PNG_BYTES)
         db = data_mod.Data(str(self.tmp / "data.db"), no_sync=True)
@@ -662,13 +807,25 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         prep_prompt = Path(sa_prep["prompt_file"]).read_text(encoding="utf-8")
         self.assertIn("https://example.com/issue/1", prep_prompt)
         self.assertIn("shot.png", prep_prompt)
-        self.assertIn("read_file", prep_prompt)
+        self.assertIn("file-read tool", prep_prompt)
         self.assertEqual(sa_prep["read_only_dirs"], [str(media_mod.attachments_dir_for(self.sr, item_res["alias"]).resolve())])
 
-        # Verify RunnerRequest & all 3 runners accept read_only_dirs in read-only mode.
-        req_ro = quota_runs._start_request({**sa_prep, "write_access": False}, prep_prompt, None)
-        self.assertEqual(req_ro.read_only_dirs, (Path(sa_prep["read_only_dirs"][0]),))
+        # Verify RunnerRequest & all 3 runners handle read_only_dirs cleanly:
+        # - restricted=True (prep) keeps permissions.allow == [] and omits read_only_dirs from --add-dir
+        # - restricted=False read-only grants read_file + --add-dir
+        req_prep = quota_runs._start_request({**sa_prep, "write_access": False}, prep_prompt, None)
+        self.assertEqual(req_prep.read_only_dirs, (Path(sa_prep["read_only_dirs"][0]),))
+        prep_agy_argv = agy_runner.AgyRunner().build_argv(req_prep, binary="/bin/agy")
+        self.assertNotIn("--add-dir", prep_agy_argv)
+        prep_agy_settings = json.loads(prep_agy_argv[prep_agy_argv.index("--settings") + 1])
+        self.assertEqual(prep_agy_settings["permissions"]["allow"], [])
+        prep_claude_argv = claude_runner.ClaudeRunner().build_argv(req_prep, binary="/bin/claude")
+        self.assertNotIn("--add-dir", prep_claude_argv)
 
+        req_ro = RunnerRequest(
+            prompt=prep_prompt, cwd=req_prep.cwd, write_access=False, restricted=False,
+            read_only_dirs=req_prep.read_only_dirs,
+        )
         agy_argv = agy_runner.AgyRunner().build_argv(req_ro, binary="/bin/agy")
         self.assertIn("--add-dir", agy_argv)
         agy_settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
@@ -727,8 +884,7 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         self.assertIn("https://example.com/issue/1", impl_prompt)
         self.assertIn("shot.png", impl_prompt)
 
-        # Regression MF-2: WorkItems._validate_attachments_input strips caller local_path/preview_path,
-        # and media_list strips uncontained paths.
+        # Uncontained local_path/preview_path is stripped on input and on media_list.
         _, cleaned_dicts = q._validate_attachments_input([{
             "name": "x.png", "kind": "image", "local_path": "/etc/passwd", "preview_path": "/etc/hosts",
         }])
@@ -748,8 +904,8 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         self.assertFalse(ml["attachments"][0]["exists_locally"])
         self.assertNotIn("local_path", ml["attachments"][0])
 
-        # Regression MF-3: AgyRunner and ClaudeRunner must omit rejected/sensitive/ancestor/symlink/non-dir
-        # read_only_dirs from BOTH permissions.allow AND --add-dir.
+        # AgyRunner and ClaudeRunner must omit rejected/sensitive/ancestor/symlink/non-dir
+        # read_only_dirs from BOTH permissions.allow AND --add-dir even when restricted=False.
         secrets_file = self.home / ".loome" / "secrets.env"
         secrets_file.parent.mkdir(parents=True, exist_ok=True)
         secrets_file.write_text("SECRET=1\n", encoding="utf-8")
@@ -761,7 +917,7 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         sym_dir = self.tmp / "sym-dir"
         sym_dir.symlink_to(real_ok)
         bad_ro_req = RunnerRequest(
-            prompt="p", cwd=self.repo, write_access=False, restricted=True,
+            prompt="p", cwd=self.repo, write_access=False, restricted=False,
             read_only_dirs=(secrets_file, ssh_dir, loome_dir, sym_dir, self.home, Path("/")),
         )
         bad_agy_argv = agy_runner.AgyRunner().build_argv(bad_ro_req, binary="/bin/agy")
@@ -771,6 +927,91 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
 
         bad_claude_argv = claude_runner.ClaudeRunner().build_argv(bad_ro_req, binary="/bin/claude")
         self.assertNotIn("--add-dir", bad_claude_argv)
+
+        # restricted=True keeps permissions.allow == [] and omits read_only_dirs from --add-dir even for valid dirs.
+        restr_req = RunnerRequest(
+            prompt="p", cwd=self.repo, write_access=False, restricted=True,
+            read_only_dirs=(real_ok,),
+        )
+        restr_agy_argv = agy_runner.AgyRunner().build_argv(restr_req, binary="/bin/agy")
+        self.assertNotIn("--add-dir", restr_agy_argv)
+        restr_settings = json.loads(restr_agy_argv[restr_agy_argv.index("--settings") + 1])
+        self.assertEqual(restr_settings["permissions"]["allow"], [])
+        restr_claude_argv = claude_runner.ClaudeRunner().build_argv(restr_req, binary="/bin/claude")
+        self.assertNotIn("--add-dir", restr_claude_argv)
+
+        # write_access=True with read_only_dirs enforces write deny rules on both AgyRunner and ClaudeRunner.
+        rw_req = RunnerRequest(
+            prompt="p", cwd=self.repo, write_access=True, restricted=False,
+            read_only_dirs=(real_ok,),
+        )
+        rw_agy_argv = agy_runner.AgyRunner().build_argv(rw_req, binary="/bin/agy")
+        self.assertIn("--add-dir", rw_agy_argv)
+        rw_settings = json.loads(rw_agy_argv[rw_agy_argv.index("--settings") + 1])
+        resolved_ok = real_ok.resolve()
+        self.assertIn(f"write_file({resolved_ok})", rw_settings["permissions"]["deny"])
+        self.assertNotIn("allow", rw_settings["permissions"])
+
+        rw_claude_argv = claude_runner.ClaudeRunner().build_argv(rw_req, binary="/bin/claude")
+        self.assertIn("--add-dir", rw_claude_argv)
+        disallowed = rw_claude_argv[rw_claude_argv.index("--disallowedTools") + 1]
+        posix_ok = resolved_ok.as_posix().lstrip("/")
+        self.assertIn(f"Edit(/{posix_ok}/**)", disallowed)
+        self.assertIn(f"Write(/{posix_ok}/**)", disallowed)
+
+    def test_ref_only_gitlab_item_propagates_source_and_ref_through_ready_repro_and_launch(self) -> None:
+        """[WI-99c2b36e.AC4] Ref-only GitLab items propagate source and ref into ready, repro_pending, and launched candidates."""
+        db = data_mod.Data(str(self.tmp / "data.db"), no_sync=True)
+        rules = work_items_mod.load_rules(self.repo / "project" / "delivery" / "intake-rules.json")
+        q = work_items_mod.WorkItems(db, "demo", rules, state_root=self.sr)
+        hooks = delivery_mod.autopilot_hooks(SimpleNamespace(
+            config=str(self.repo / ".loome" / "config" / "project.json"),
+            db=str(self.tmp / "data.db"),
+        ))
+        ref_item = q.add(SimpleNamespace(
+            source="gitlab", ref="group/proj#42", title="Ref-only GitLab bug", summary="",
+            requester="alice", assignee="alice", type="bug", kind=None, repo=[],
+            priority="P1", link=[], attachment=[],
+            received_at=None, due=None, trigger=None, derived_from=[], depends_on=[],
+            subject_version=None, bucket=None, channel_origin=None, callback=[], input_id=None, by="alice",
+        ))
+        q.decide(SimpleNamespace(
+            id=ref_item["id"], decision="accept", by="alice", priority="P1", reason=None,
+            duplicate_of=None, auto_start=True, due=None, revisit_at=None, trigger=None,
+            clear_trigger=False, waiting_on=None, repro=None, queue_repro=True, fixed_in=None,
+        ))
+        repro_rows = hooks["intake_repro_pending"]()
+        self.assertEqual(len(repro_rows), 1)
+        self.assertEqual(repro_rows[0]["source"], "gitlab")
+        self.assertEqual(repro_rows[0]["ref"], "group/proj#42")
+
+        store = RunStore(default_db_path(self.sr))
+        out = {"started": [], "skipped": [], "warnings": [], "errors": [], "t2_exceptions": [], "manual": []}
+        ctx = autopilot._Ctx(
+            self.sr, store, {"enabled": True, "slots": {"background": 4}}, None, None,
+            lambda args, name: os.getpid(),
+            hooks["intake_start"], hooks["resolve_repo"], hooks["intake_ready"],
+            None, dt.datetime.now(dt.timezone.utc), out,
+            intake_repro_pending=hooks["intake_repro_pending"],
+            project_root=hooks["project_root"],
+            intake_prep_pending=hooks["intake_prep_pending"],
+            available_repos=hooks["available_repos"],
+        )
+        self.assertEqual(autopilot._launch_repro_candidate(ctx, repro_rows[0], {}), "started")
+        repro_run = store.list_runs()[0]
+        self.assertEqual(repro_run["start_args"]["autopilot"]["repro"]["source"], "gitlab")
+        self.assertEqual(repro_run["start_args"]["autopilot"]["repro"]["ref"], "group/proj#42")
+
+        q.repro(SimpleNamespace(id=ref_item["id"], evidence="repro.py", by="alice"))
+        ready_rows = hooks["intake_ready"]()
+        self.assertEqual(len(ready_rows), 1)
+        self.assertEqual(ready_rows[0]["source"], "gitlab")
+        self.assertEqual(ready_rows[0]["ref"], "group/proj#42")
+
+        self.assertEqual(autopilot._launch_implement_candidate(ctx, ready_rows[0]), "started")
+        impl_runs = [r for r in store.list_runs() if r["task_type"] != "repro"]
+        self.assertEqual(impl_runs[0]["start_args"]["autopilot"]["item"]["source"], "gitlab")
+        self.assertEqual(impl_runs[0]["start_args"]["autopilot"]["item"]["ref"], "group/proj#42")
 
 
 if __name__ == "__main__":

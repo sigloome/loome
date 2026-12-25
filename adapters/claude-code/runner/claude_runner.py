@@ -61,15 +61,15 @@ def _safe_read_only_dir(directory: Path) -> Path | None:
         return None
     for rel in _SENSITIVE_HOME_PATHS:
         for base in (raw_home, resolved_home):
-            for cand in (base / rel,):
-                targets = [cand]
-                try:
-                    targets.append(cand.resolve())
-                except (OSError, RuntimeError):
-                    pass
-                for target in targets:
-                    if resolved == target or target in resolved.parents or resolved in target.parents:
-                        return None
+            cand = base / rel
+            targets = [cand]
+            try:
+                targets.append(cand.resolve())
+            except (OSError, RuntimeError):
+                pass
+            for target in targets:
+                if resolved == target or target in resolved.parents or resolved in target.parents:
+                    return None
     return resolved
 
 
@@ -160,7 +160,11 @@ class ClaudeRunner:
         if request.disable_slash_commands and not request.plugin_dirs and not request.slash_command:
             argv.append("--disable-slash-commands")
         seen_dirs: set[str] = set()
-        validated_ro = [p for d in request.read_only_dirs if (p := _safe_read_only_dir(d)) is not None]
+        validated_ro = (
+            []
+            if getattr(request, "restricted", False)
+            else [p for d in request.read_only_dirs if (p := _safe_read_only_dir(d)) is not None]
+        )
         for directory in (*request.add_dirs, *validated_ro):
             d_str = str(directory)
             if d_str not in seen_dirs:
@@ -225,10 +229,17 @@ class ClaudeRunner:
     @staticmethod
     def _denied(request: RunnerRequest) -> tuple[str, ...]:
         """The edit tools never touch the repository metadata of the working directory (hooks and
-        config there run later); commits go through Bash."""
+        config there run later) or mounted read-only directories; commits go through Bash."""
         if request.write_access:
             root = str(Path(request.cwd).resolve())
-            return (f"Edit(/{root}/.git/**)", f"Write(/{root}/.git/**)")
+            denied = [f"Edit(/{root}/.git/**)", f"Write(/{root}/.git/**)"]
+            for ro_dir in request.read_only_dirs:
+                safe_dir = _safe_read_only_dir(ro_dir)
+                if safe_dir is not None:
+                    posix_dir = safe_dir.as_posix().lstrip("/")
+                    denied.append(f"Edit(/{posix_dir}/**)")
+                    denied.append(f"Write(/{posix_dir}/**)")
+            return tuple(denied)
         return ()
 
     def build_resume_argv(

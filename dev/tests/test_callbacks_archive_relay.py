@@ -68,17 +68,15 @@ class CallbacksArchiveRelayTestBase(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
-        home_patch = mock.patch.dict(os.environ, {"HOME": str(self.home)}, clear=False)
+        home_patch = mock.patch.dict(
+            os.environ,
+            {"HOME": str(self.home), "LOOME_HOME": str(self.home / ".loome")},
+            clear=False,
+        )
         home_patch.start()
         self.addCleanup(home_patch.stop)
         self.state_root = self.root / "state"
         self.state_root.mkdir()
-        self._env_patch = mock.patch.dict(
-            os.environ,
-            {"HOME": str(self.home), "LOOME_HOME": str(self.home / ".loome")},
-        )
-        self._env_patch.start()
-        self.addCleanup(self._env_patch.stop)
         self.db_path = self.root / "loome.db"
         self.cfg_path = self.root / "project.json"
         self.workdir = self.root / "requirements"

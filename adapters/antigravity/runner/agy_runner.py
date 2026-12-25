@@ -305,10 +305,11 @@ class AgyRunner:
                 if resolved_rule not in deny:
                     deny.append(resolved_rule)
         validated_ro_dirs: list[Path] = []
-        for ro_dir in request.read_only_dirs:
-            safe_dir = _safe_read_only_dir(ro_dir, raw_home, resolved_home, denied_targets)
-            if safe_dir is not None and safe_dir not in validated_ro_dirs:
-                validated_ro_dirs.append(safe_dir)
+        if not request.restricted:
+            for ro_dir in request.read_only_dirs:
+                safe_dir = _safe_read_only_dir(ro_dir, raw_home, resolved_home, denied_targets)
+                if safe_dir is not None and safe_dir not in validated_ro_dirs:
+                    validated_ro_dirs.append(safe_dir)
 
         seen_dirs: set[str] = set()
         for directory in (*request.add_dirs, *validated_ro_dirs):
@@ -330,22 +331,31 @@ class AgyRunner:
                     deny.append(rule)
             perms["deny"] = deny
             if request.restricted:
-                allow: list[str] = []
+                perms["allow"] = []
             else:
                 raw_allow = perms.get("allow")
                 req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
-                allow = []
+                allow: list[str] = []
                 for rule in (*req_allow, *user_perms["allow"]):
                     safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home, denied_targets)
                     if safe and safe not in allow:
                         allow.append(safe)
-            for safe_dir in validated_ro_dirs:
-                rule = f"read_file({safe_dir})"
-                if rule not in allow:
-                    allow.append(rule)
-            perms["allow"] = allow
+                for safe_dir in validated_ro_dirs:
+                    rule = f"read_file({safe_dir})"
+                    if rule not in allow:
+                        allow.append(rule)
+                perms["allow"] = allow
             settings["permissions"] = perms
         else:
+            if validated_ro_dirs:
+                perms = dict(perms_in)
+                ro_deny = list(deny)
+                for safe_dir in validated_ro_dirs:
+                    rule = f"write_file({safe_dir})"
+                    if rule not in ro_deny:
+                        ro_deny.append(rule)
+                perms["deny"] = ro_deny
+                settings["permissions"] = perms
             if request.disable_slash_commands and not request.slash_command:
                 argv.append("--disable-slash-commands")
             if request.sandbox:

@@ -1769,7 +1769,11 @@ class WorkItems:
         try:
             import config as cfg_mod  # noqa: PLC0415
             return cfg_mod.state_root()
-        except Exception:  # noqa: BLE001
+        except (ImportError, OSError, ValueError):
+            return None
+        except Exception as exc:
+            if exc.__class__.__name__ != "LoomeError":
+                raise
             return None
 
     @staticmethod
@@ -1810,6 +1814,31 @@ class WorkItems:
             except media_mod.MediaError as exc:
                 raise WorkItemError(str(exc), exc.code) from exc
         return media_mod.merge_attachments(dict_entries, ingested)
+
+    def _merge_duplicate_add_attachments(
+        self,
+        item_id: str,
+        item_alias: str | None,
+        local_att_paths: list[Path],
+        dict_att_entries: list[dict],
+    ) -> None:
+        if not (local_att_paths or dict_att_entries):
+            return
+        merged_atts = self._ingest_attachments(
+            item_alias or item_id, local_att_paths, dict_att_entries, origin="local",
+        )
+        if not merged_atts:
+            return
+
+        def _merge_att_fn(cur):
+            updated = media_mod.merge_attachments(cur.get("attachments") or [], merged_atts)
+            if updated == (cur.get("attachments") or []):
+                return {"_unchanged": True}
+            cur["attachments"] = updated
+            cur["updated_at"] = now()
+            return {"attachments": updated}
+
+        self.mutate(item_id, _merge_att_fn)
 
     # -- sidecar helpers
     def _feedback_map(self) -> dict[str, dict]:
@@ -2216,18 +2245,9 @@ class WorkItems:
                 seen_res = self._seen(existing["_id"], a.summary, subject_version=subject_version,
                                       event_at=received, by=a.by)
                 if raw_attachments:
-                    merged_atts = self._ingest_attachments(
-                        existing.get("_alias") or existing["_id"], local_att_paths, dict_att_entries, origin="local",
+                    self._merge_duplicate_add_attachments(
+                        existing["_id"], existing.get("_alias"), local_att_paths, dict_att_entries,
                     )
-                    if merged_atts:
-                        def _merge_att_fn(cur):
-                            updated = media_mod.merge_attachments(cur.get("attachments") or [], merged_atts)
-                            if updated == (cur.get("attachments") or []):
-                                return {"_unchanged": True}
-                            cur["attachments"] = updated
-                            cur["updated_at"] = now()
-                            return {"attachments": updated}
-                        self.mutate(existing["_id"], _merge_att_fn)
                 return seen_res
         hard_targets = list(hard_map.values())
         soft_targets = list(soft_map.values())
@@ -2253,25 +2273,21 @@ class WorkItems:
             found = [i for i in self.all() if i.get("source") == a.source and i.get("ref") == a.ref]
             if not found:
                 raise
-            return self._seen(found[0]["_id"], a.summary, subject_version=subject_version,
-                              event_at=received, by=a.by)
+            seen_res = self._seen(found[0]["_id"], a.summary, subject_version=subject_version,
+                                  event_at=received, by=a.by)
+            if raw_attachments:
+                self._merge_duplicate_add_attachments(
+                    found[0]["_id"], found[0].get("_alias"), local_att_paths, dict_att_entries,
+                )
+            return seen_res
         rec = out["record"]
         if out.get("replayed"):
             seen_res = self._seen(rec["id"], a.summary, subject_version=subject_version,
                                   event_at=received, by=a.by)
             if raw_attachments:
-                merged_atts = self._ingest_attachments(
-                    rec.get("alias") or rec["id"], local_att_paths, dict_att_entries, origin="local",
+                self._merge_duplicate_add_attachments(
+                    rec["id"], rec.get("alias"), local_att_paths, dict_att_entries,
                 )
-                if merged_atts:
-                    def _merge_replayed_att(cur):
-                        updated = media_mod.merge_attachments(cur.get("attachments") or [], merged_atts)
-                        if updated == (cur.get("attachments") or []):
-                            return {"_unchanged": True}
-                        cur["attachments"] = updated
-                        cur["updated_at"] = now()
-                        return {"attachments": updated}
-                    self.mutate(rec["id"], _merge_replayed_att)
             return seen_res
         if local_att_paths:
             ingested_atts = self._ingest_attachments(
@@ -3778,18 +3794,21 @@ class WorkItems:
         att_dir = media_mod.ensure_attachments_dir(sr, item_ref)
         fetched, warnings = media_mod.materialize_for_item(sr, item_ref, item, timeout=timeout)
         fetched = media_mod.strip_uncontained_paths(sr, item_ref, fetched)
-        changed = False
-        if fetched != list(item.get("attachments") or []):
-            def _save_att(cur):
-                if fetched == list(cur.get("attachments") or []):
-                    return {"_unchanged": True}
-                cur["attachments"] = fetched
-                cur["updated_at"] = now()
-                return {"changed": True}
-            res = self.mutate(ref, _save_att)
-            changed = bool(isinstance(res, dict) and res.get("changed"))
+        def _save_att(cur):
+            cur_raw = list(cur.get("attachments") or [])
+            cur_clean = media_mod.strip_uncontained_paths(sr, item_ref, cur_raw)
+            merged = media_mod.merge_attachments(cur_clean, fetched)
+            if merged == cur_raw:
+                return {"_unchanged": True, "attachments": merged}
+            cur["attachments"] = merged
+            cur["updated_at"] = now()
+            return {"changed": True, "attachments": merged}
+
+        res = self.mutate(ref, _save_att)
+        changed = bool(isinstance(res, dict) and res.get("changed"))
+        final_atts = res.get("attachments") if isinstance(res, dict) and isinstance(res.get("attachments"), list) else fetched
         out_atts = []
-        for entry in fetched:
+        for entry in final_atts:
             exists = media_mod.is_contained_attachment_path(sr, item_ref, entry.get("local_path"))
             out_atts.append({**entry, "exists_locally": exists})
         return {

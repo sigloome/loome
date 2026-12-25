@@ -217,7 +217,6 @@ def is_contained_attachment_path(
     cand = Path(str(path))
     if not cand.is_absolute():
         return False
-    # Reject symlinked file or symlinked intermediate segments inside item_dir.
     try:
         resolved_dir = item_dir.resolve(strict=True)
         resolved_cand = cand.resolve(strict=True)
@@ -225,9 +224,20 @@ def is_contained_attachment_path(
         return False
     if resolved_cand == resolved_dir or not resolved_cand.is_relative_to(resolved_dir):
         return False
-    rel_parts = resolved_cand.relative_to(resolved_dir).parts
+    # Require `cand` itself to be lexically inside `item_dir` (or `resolved_dir`) and walk every
+    # segment from `item_dir` to `cand` so external symlinked directories cannot masquerade.
+    if cand.is_relative_to(item_dir):
+        lex_rel = cand.relative_to(item_dir)
+    elif cand.is_relative_to(resolved_dir):
+        lex_rel = cand.relative_to(resolved_dir)
+    else:
+        return False
+    if not lex_rel.parts:
+        return False
     cur = item_dir
-    for part in rel_parts:
+    for part in lex_rel.parts:
+        if part in ("", ".", ".."):
+            return False
         cur = cur / part
         if cur.is_symlink():
             return False
@@ -396,9 +406,9 @@ def store_attachment_bytes(
     dest = target_dir / safe_name
 
     # Avoid overwriting a distinct file that shares the same filename.
+    if dest.is_symlink():
+        raise MediaError(f"{dest}: refusing symlink target", "security")
     if dest.exists():
-        if dest.is_symlink():
-            raise MediaError(f"{dest}: refusing symlink target", "security")
         existing_hash = None
         try:
             existing_hash = hashlib.sha256(dest.read_bytes()).hexdigest()
@@ -407,6 +417,8 @@ def store_attachment_bytes(
         if existing_hash != digest:
             stem, ext_part = os.path.splitext(safe_name)
             dest = target_dir / f"{stem[:64]}-{digest[:8]}{ext_part}"
+            if dest.is_symlink():
+                raise MediaError(f"{dest}: refusing symlink target", "security")
 
     if not dest.exists():
         _write_atomic_bytes(dest, data)
@@ -773,7 +785,7 @@ def format_media_prompt(
     lines: list[str] = []
     if items:
         lines.append(
-            "Attached media (inspect EVERY image and video/storyboard below using `read_file` / `Read` "
+            "Attached media (inspect EVERY image and video/storyboard below using your file-read tool "
             "before deciding, reproducing, or coding):"
         )
         for entry in items[:max_items]:
@@ -788,7 +800,10 @@ def format_media_prompt(
             if entry.get("preview_path"):
                 lines.append(f"  preview_path: {entry['preview_path']}")
             if entry.get("source_url"):
-                lines.append(f"  source_url: {entry['source_url']}")
+                raw_su = str(entry["source_url"])
+                pu = urlparse(raw_su)
+                safe_su = urlunparse((pu.scheme, pu.netloc, pu.path, "", "", "")) if (pu.scheme and pu.netloc) else raw_su.split("?", 1)[0]
+                lines.append(f"  source_url: {safe_su}")
         if len(items) > max_items:
             lines.append(f"- ... ({len(items) - max_items} more attachment(s) omitted)")
     if warn_list:

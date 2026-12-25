@@ -153,6 +153,31 @@ def _configured_origin() -> str | None:
     return _origin_from_api_base(cfg_api)
 
 
+def _glab_configured_origin(*, timeout: int = 5) -> str | None:
+    """Resolve the default host configured in `glab` (`glab config get host`), normalized to origin."""
+    try:
+        proc = subprocess.run(
+            ["glab", "config", "get", "host"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=_clean_glab_env(),
+            timeout=min(timeout, 5),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    raw = (proc.stdout or "").strip()
+    if not raw or any(ch.isspace() or ord(ch) < 32 for ch in raw):
+        return None
+    if not raw.startswith(("http://", "https://")):
+        if "/" in raw or "?" in raw or "#" in raw:
+            return None
+        raw = f"https://{raw}"
+    return _origin_from_url(raw, allow_loopback=False)
+
+
 def _glab_host_token(hostname: str | None, *, timeout: int = 10) -> str | None:
     """Best-effort host-scoped token lookup via `glab config get token --host <hostname>`."""
     if not hostname or any(ch.isspace() for ch in hostname):
@@ -233,7 +258,7 @@ def extract_gitlab_media(
     web_origin, inferred_proj = _infer_project_from_web_url(web_url)
     eff_proj = (project_path.strip("/") if isinstance(project_path, str) and project_path.strip() else None) or inferred_proj
 
-    def _classify(raw_url: str, *, require_media_hint: bool) -> dict[str, Any] | None:
+    def _classify(raw_url: str) -> dict[str, Any] | None:
         cleaned = raw_url.strip() if isinstance(raw_url, str) else ""
         if not cleaned or cleaned.startswith(("data:", "javascript:", "mailto:", "#")):
             return None
@@ -272,8 +297,6 @@ def extract_gitlab_media(
             kind, mime = "video", media_mod.VIDEO_EXT_MIME[ext]
         else:
             return None
-        if require_media_hint and not upload_match and ext not in media_mod.SUPPORTED_EXTS:
-            return None
 
         source_url: str | None = None
         if parsed.scheme in ("http", "https"):
@@ -299,14 +322,13 @@ def extract_gitlab_media(
 
     found: list[dict[str, Any]] = []
     for m in media_mod._MD_LINK_RE.finditer(text):
-        is_image_syntax = bool(m.group(1))
         url = (m.group(3) or m.group(4) or "").strip()
-        entry = _classify(url, require_media_hint=not is_image_syntax)
+        entry = _classify(url)
         if entry is not None:
             found.append(entry)
     for m in media_mod._HTML_MEDIA_TAG_RE.finditer(text):
         url = (m.group(1) or m.group(2) or m.group(3) or "").strip()
-        entry = _classify(url, require_media_hint=False)
+        entry = _classify(url)
         if entry is not None:
             found.append(entry)
     return media_mod.merge_attachments([], found)
@@ -318,8 +340,9 @@ def _is_allowed_gitlab_origin(
     cfg_origin: str | None,
     eff_origin: str | None,
     has_custom_opener: bool,
+    glab_origin: str | None = None,
 ) -> bool:
-    """Return True only when `cand_origin` matches the verified GitLab host and passes loopback policy."""
+    """Return True only when `cand_origin` matches the verified GitLab host (`cfg_origin` or `glab_origin`)."""
     if not cand_origin:
         return False
     parsed = urllib.parse.urlparse(cand_origin)
@@ -329,9 +352,10 @@ def _is_allowed_gitlab_origin(
         matches_cfg = cfg_origin is not None and cfg_origin.lower() == cand_origin.lower()
         if not (matches_cfg or has_custom_opener):
             return False
-    if cfg_origin is not None:
-        return cand_origin.lower() == cfg_origin.lower()
-    if eff_origin is not None:
+    trusted_origin = cfg_origin or glab_origin
+    if trusted_origin is not None:
+        return cand_origin.lower() == trusted_origin.lower()
+    if eff_origin is not None and has_custom_opener:
         return cand_origin.lower() == eff_origin.lower()
     return False
 
@@ -340,6 +364,7 @@ def _parse_targets(
     issue_urls_or_refs: Any,
     *,
     cfg_origin: str | None,
+    glab_origin: str | None,
     has_custom_opener: bool,
 ) -> tuple[list[dict[str, Any]], str | None, list[str]]:
     if isinstance(issue_urls_or_refs, str):
@@ -351,7 +376,7 @@ def _parse_targets(
 
     targets: list[dict[str, Any]] = []
     seen: set[str] = set()
-    discovered_origin: str | None = cfg_origin
+    discovered_origin: str | None = cfg_origin or glab_origin
     warnings: list[str] = []
 
     for raw in raw_items:
@@ -368,6 +393,7 @@ def _parse_targets(
                 cfg_origin=cfg_origin,
                 eff_origin=discovered_origin,
                 has_custom_opener=has_custom_opener,
+                glab_origin=glab_origin,
             ):
                 warnings.append(f"skipped untrusted issue host {_sanitize_url_for_log(raw)}")
                 continue
@@ -583,9 +609,13 @@ def fetch_issue_media(
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Fetch full GitLab issue + non-system notes media and materialize files under `<state-root>/attachments/`."""
     cfg_origin = _configured_origin()
+    glab_origin = _glab_configured_origin(timeout=timeout) if cfg_origin is None else None
     has_custom_opener = http_opener is not None
     targets, target_origin, warnings = _parse_targets(
-        issue_urls_or_refs, cfg_origin=cfg_origin, has_custom_opener=has_custom_opener,
+        issue_urls_or_refs,
+        cfg_origin=cfg_origin,
+        glab_origin=glab_origin,
+        has_custom_opener=has_custom_opener,
     )
 
     existing_list = media_mod.strip_uncontained_paths(state_root, item_ref, existing or ())
@@ -594,11 +624,12 @@ def fetch_issue_media(
             cand = _origin_from_url(entry.get("source_url"), allow_loopback=True)
             if cand and _is_allowed_gitlab_origin(
                 cand, cfg_origin=cfg_origin, eff_origin=None, has_custom_opener=has_custom_opener,
+                glab_origin=glab_origin,
             ):
                 target_origin = cand
                 break
 
-    eff_origin = cfg_origin or target_origin
+    eff_origin = cfg_origin or glab_origin or target_origin
     allow_loopback = bool(
         eff_origin
         and _origin_from_url(eff_origin, allow_loopback=True) == eff_origin
@@ -609,6 +640,7 @@ def fetch_issue_media(
     )
     if eff_origin and not _is_allowed_gitlab_origin(
         eff_origin, cfg_origin=cfg_origin, eff_origin=eff_origin, has_custom_opener=has_custom_opener,
+        glab_origin=glab_origin,
     ):
         eff_origin = None
 
@@ -645,6 +677,7 @@ def fetch_issue_media(
                 web_orig = _origin_from_url(raw_web_url, allow_loopback=True)
                 if _is_allowed_gitlab_origin(
                     web_orig, cfg_origin=cfg_origin, eff_origin=eff_origin, has_custom_opener=has_custom_opener,
+                    glab_origin=glab_origin,
                 ):
                     eff_web_url = raw_web_url
                     if eff_origin is None and web_orig is not None:
@@ -725,6 +758,7 @@ def fetch_issue_media(
         entry_origin = _origin_from_url(entry.get("source_url"), allow_loopback=True) or eff_origin
         if not _is_allowed_gitlab_origin(
             entry_origin, cfg_origin=cfg_origin, eff_origin=eff_origin, has_custom_opener=has_custom_opener,
+            glab_origin=glab_origin,
         ):
             warnings.append(
                 f"{entry.get('name') or 'attachment'}: skipped download from untrusted or unconfigured host "
@@ -766,28 +800,31 @@ def can_handle(item: dict[str, Any], existing: Iterable[dict[str, Any]] = ()) ->
         return False
     if item.get("source") == "gitlab":
         return True
-    cfg_origin = _configured_origin()
-    for link in item.get("links") or ():
-        if not isinstance(link, str) or not link.strip():
-            continue
-        parsed_link = urllib.parse.urlparse(link.strip())
+    trusted_origin = _configured_origin()
+    links = [link.strip() for link in (item.get("links") or ()) if isinstance(link, str) and link.strip()]
+    atts = [att for att in (existing or ()) if isinstance(att, dict)]
+    if trusted_origin is None and (
+        any(_GITLAB_ISSUE_PATH_RE.match(urllib.parse.urlparse(lk).path) for lk in links)
+        or any(att.get("project_path") and att.get("secret") for att in atts)
+    ):
+        trusted_origin = _glab_configured_origin()
+    for link in links:
+        parsed_link = urllib.parse.urlparse(link)
         if not parsed_link.scheme or not parsed_link.netloc:
             continue
         link_origin = f"{parsed_link.scheme}://{parsed_link.netloc}"
         if _GITLAB_ISSUE_PATH_RE.match(parsed_link.path):
-            if cfg_origin is None or cfg_origin.lower() == link_origin.lower():
+            if trusted_origin is None or trusted_origin.lower() == link_origin.lower():
                 return True
-        if cfg_origin is not None and cfg_origin.lower() == link_origin.lower():
-            if parse_issue_ref(None, [link.strip()]) is not None:
+        if trusted_origin is not None and trusted_origin.lower() == link_origin.lower():
+            if parse_issue_ref(None, [link]) is not None:
                 return True
-    for att in existing or ():
-        if not isinstance(att, dict):
-            continue
+    for att in atts:
         if att.get("project_path") and att.get("secret"):
-            if cfg_origin is None:
+            if trusted_origin is None:
                 return True
             src_origin = _origin_from_url(att.get("source_url"), allow_loopback=True)
-            if src_origin is None or src_origin.lower() == cfg_origin.lower():
+            if src_origin is None or src_origin.lower() == trusted_origin.lower():
                 return True
     return False
 
