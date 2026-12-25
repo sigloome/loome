@@ -1645,6 +1645,27 @@
       const allChoices = choicesOf(q);
       const canCont = q.answerable && allChoices.includes(CONT);
       const secondaryChoices = q.answerable ? allChoices.filter(c => c !== CONT) : [];
+      const secEffects = {
+        'save and remove': '先在本机保存并核验，成功后删除目录',
+        'keep folder': '保留全部文件，关闭这条提醒',
+        'keep waiting': '关闭提醒，保留文件，不自动重试',
+      };
+      const buildSecBtn = (c, on) => {
+        const e = effectOf(q, c);
+        const keyIdx = allChoices.indexOf(c);
+        return h('button', {
+          type: 'button',
+          class: 'wbq-sec-btn' + (on ? ' on' : '') + (e.rev === 'irrev' ? ' irrev' : ''),
+          'data-choice': c,
+          'aria-pressed': String(!!on),
+          onclick: ev => { ev.stopPropagation(); this.pickOpt(q, c, g); },
+        },
+        h('div', { class: 'wbq-sec-head' },
+          keyIdx >= 0 && keyIdx < 4 ? h('span', { class: 'wbq-key', text: String(keyIdx + 1) }) : null,
+          h('b', { text: choiceLabel(c) }),
+          e.rev === 'irrev' ? h('span', { class: 'wbq-rev irrev', text: '不可撤销' }) : null),
+        h('span', { class: 'wbq-sec-eff', text: secEffects[c] || e.effect }));
+      };
 
       // 1. Concise context strip (never shows misleading triage "资料不足" boilerplate).
       const ctxStrip = h('div', { class: 'wbq-ctx' });
@@ -1785,15 +1806,17 @@
             placeholder: '写下你的回答',
             oninput: () => {
               const v = customInput.value;
-              const switched = one(v) ? ensureCont() : false;
+              const prevChoice = sel(q)?.choice || null;
+              if (one(v)) ensureCont();
               values[i] = v;
               setField(q, 'need:' + qk, v);
               if (!one(v) && !values.some(one) && !one(noteVal) && sel(q)?.choice === CONT) setSel(q, null, 'own');
+              const nextChoice = sel(q)?.choice || null;
               markItem();
               syncQaUi();
               this.renderFoot();
               this.renderOutline(this.qs());
-              if (switched) notifyPeers();
+              if (prevChoice !== nextChoice) notifyPeers();
             },
           });
           const customWrap = h('div', { class: 'wbq-qa-custom-wrap' }, customInput);
@@ -1835,12 +1858,22 @@
             onclick: ev => {
               ev.stopPropagation();
               customWrap.hidden = false;
-              ensureCont();
-              values[i] = customInput.value;
-              setField(q, 'need:' + qk, customInput.value);
+              const prevChoice = sel(q)?.choice || null;
+              if (one(customInput.value)) {
+                ensureCont();
+                values[i] = customInput.value;
+                setField(q, 'need:' + qk, customInput.value);
+              } else if (values[i] !== '') {
+                values[i] = '';
+                setField(q, 'need:' + qk, '');
+                if (!values.some(one) && !one(noteVal) && sel(q)?.choice === CONT) setSel(q, null, 'own');
+              }
+              const nextChoice = sel(q)?.choice || null;
               markItem();
               syncQaUi();
               this.renderFoot();
+              this.renderOutline(this.qs());
+              if (prevChoice !== nextChoice) notifyPeers();
               customInput.focus();
             },
           });
@@ -1873,13 +1906,15 @@
           placeholder: '补充说明（可选，只填这里也可以直接继续）',
           oninput: () => {
             noteVal = noteInput.value;
-            const switched = one(noteVal) ? ensureCont() : false;
+            const prevChoice = sel(q)?.choice || null;
+            if (one(noteVal)) ensureCont();
             setField(q, 'text', noteVal);
             if (!one(noteVal) && !values.some(one) && sel(q)?.choice === CONT) setSel(q, null, 'own');
+            const nextChoice = sel(q)?.choice || null;
             syncQaUi();
             this.renderFoot();
             this.renderOutline(this.qs());
-            if (switched) notifyPeers();
+            if (prevChoice !== nextChoice) notifyPeers();
           },
         });
         noteInput.value = noteVal;
@@ -1892,26 +1927,9 @@
 
         // 3. Subordinate secondary folder actions (do not continue run).
         if (secondaryChoices.length) {
-          const secEffects = {
-            'save and remove': '先在本机保存并核验，成功后删除目录',
-            'keep folder': '保留全部文件，关闭这条提醒',
-            'keep waiting': '关闭提醒，保留文件，不自动重试',
-          };
           const secList = h('div', { class: 'wbq-sec-list' });
           for (const c of secondaryChoices) {
-            const e = effectOf(q, c);
-            const keyIdx = allChoices.indexOf(c);
-            const btn = h('button', {
-              type: 'button',
-              class: 'wbq-sec-btn' + (e.rev === 'irrev' ? ' irrev' : ''),
-              'data-choice': c,
-              onclick: ev => { ev.stopPropagation(); this.pickOpt(q, c, g); },
-            },
-            h('div', { class: 'wbq-sec-head' },
-              keyIdx >= 0 && keyIdx < 4 ? h('span', { class: 'wbq-key', text: String(keyIdx + 1) }) : null,
-              h('b', { text: choiceLabel(c) }),
-              e.rev === 'irrev' ? h('span', { class: 'wbq-rev irrev', text: '不可撤销' }) : null),
-            h('span', { class: 'wbq-sec-eff', text: secEffects[c] || e.effect }));
+            const btn = buildSecBtn(c, false);
             secBtns.push({ choice: c, btn });
             secList.append(btn);
           }
@@ -1938,28 +1956,7 @@
               n.why ? h('div', { class: 'wbq-qa-body' }, h('div', { class: 'wbq-rationale', text: n.why })) : null)))));
         if (secondaryChoices.length) {
           const cur = sel(q);
-          const secEffects = {
-            'save and remove': '先在本机保存并核验，成功后删除目录',
-            'keep folder': '保留全部文件，关闭这条提醒',
-            'keep waiting': '关闭提醒，保留文件，不自动重试',
-          };
-          const secList = h('div', { class: 'wbq-sec-list' }, secondaryChoices.map(c => {
-            const e = effectOf(q, c);
-            const on = !!(cur && cur.choice === c);
-            const keyIdx = allChoices.indexOf(c);
-            return h('button', {
-              type: 'button',
-              class: 'wbq-sec-btn' + (on ? ' on' : '') + (e.rev === 'irrev' ? ' irrev' : ''),
-              'data-choice': c,
-              'aria-pressed': String(on),
-              onclick: ev => { ev.stopPropagation(); this.pickOpt(q, c, g); },
-            },
-            h('div', { class: 'wbq-sec-head' },
-              keyIdx >= 0 && keyIdx < 4 ? h('span', { class: 'wbq-key', text: String(keyIdx + 1) }) : null,
-              h('b', { text: choiceLabel(c) }),
-              e.rev === 'irrev' ? h('span', { class: 'wbq-rev irrev', text: '不可撤销' }) : null),
-            h('span', { class: 'wbq-sec-eff', text: secEffects[c] || e.effect }));
-          }));
+          const secList = h('div', { class: 'wbq-sec-list' }, secondaryChoices.map(c => buildSecBtn(c, !!(cur && cur.choice === c))));
           const secWrap = h('div', { class: 'wbq-sec', onclick: e => e.stopPropagation() },
             h('div', { class: 'wbq-sec-label', text: '处理方式' }),
             secList);

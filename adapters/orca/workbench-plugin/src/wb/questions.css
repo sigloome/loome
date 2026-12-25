@@ -512,7 +512,6 @@ button.wbq-chip.ask:hover:not(:disabled) { color: var(--q-blue); border-color: v
 .wbq-paused .wbq-what { flex: 1 1 280px; font-size: 14.5px; font-weight: 650; line-height: 1.4; }
 .wbq-paused .wbq-meta { color: var(--q-ink2); margin: 5px 0 11px; }
 .wbq-has-needs .wbq-meta { margin: 4px 0 9px; }
-.wbq-has-needs .wbq-evrow { margin: 2px 0 0; }
 .wbq-brief { display: grid; gap: 7px; line-height: 1.58; }
 .wbq-fact { display: grid; grid-template-columns: 74px minmax(0,1fr); gap: 8px; font-size: 12.5px; }
 .wbq-fact > span { color: var(--q-ink3); font-size: 11.5px; line-height: 1.75; }
@@ -523,6 +522,7 @@ button.wbq-chip.ask:hover:not(:disabled) { color: var(--q-blue); border-color: v
 .wbq-paused .wbq-rep > summary { color: var(--q-ink2); padding: 2px 0; font-weight: 450; }
 .wbq-paused .wbq-rep .wbq-out { padding: 9px 10px; background: var(--q-bg2); border-radius: 6px; }
 .wbq-paused .wbq-evrow { margin: 4px 0 10px; align-items: center; }
+.wbq-paused.wbq-has-needs .wbq-evrow { margin: 2px 0 0; }
 .wbq-paused .wbq-optk { margin: 10px 0 6px; color: var(--q-ink2); font-weight: 600; font-size: 12px; }
 .wbq-paused .wbq-opts { gap: 7px; }
 .wbq-paused .wbq-opt { padding: 9px 11px; }

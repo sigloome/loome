@@ -525,11 +525,13 @@ class WorkbenchServerTests(WorkbenchCase):
             "回答并继续",
             "保存后删除目录",
             "保留目录",
+            "补充说明（可选）...",
             "q-why",
             "q-opt",
         ):
             self.assertIn(token, html, f"INDEX_HTML missing {token}")
         self.assertNotIn("<select data-qid=", html)
+        self.assertNotIn("补充说明（可选，--text）", html)
 
         node = shutil.which("node")
         if not node:
@@ -662,6 +664,31 @@ assert.ok(out.includes('data-choice="keep folder">保留目录</button>'));
     choice: 'answer and continue',
     answers: { q1: 'JSONL 自定义', q2: '英文表头' },
   });
+
+  // Case C: radio change & custom input mutual exclusion listeners
+  const rQ1A = { type: 'radio', checked: true, value: 'CSV', dataset: { qid: 'q1' }, matches: s => s === 'input[type="radio"][data-qid]', closest: () => cardC };
+  const rQ1B = { type: 'radio', checked: false, value: 'XLSX', dataset: { qid: 'q1' }, matches: s => s === 'input[type="radio"][data-qid]', closest: () => cardC };
+  const rOther = { type: 'radio', checked: true, value: 'Keep', dataset: { qid: 'q3' }, matches: s => s === 'input[type="radio"][data-qid]', closest: () => cardC };
+  const cQ1 = { value: '', dataset: { qidCustom: 'q1' }, closest: () => cardC };
+  const cOther = { value: 'Other custom', dataset: { qidCustom: 'q3' }, closest: () => cardC };
+  const cardC = {
+    querySelectorAll(sel) {
+      if (sel === 'input[type="radio"][data-qid]') return [rQ1A, rQ1B, rOther];
+      if (sel === '[data-qid-custom]') return [cQ1, cOther];
+      return [];
+    },
+  };
+  // Typing non-empty custom text for q1 unchecks q1 radios without touching q3
+  cQ1.value = 'Parquet';
+  for (const fn of listeners.input || []) fn({ target: cQ1 });
+  assert.equal(rQ1A.checked, false);
+  assert.equal(rQ1B.checked, false);
+  assert.equal(rOther.checked, true);
+  // Picking radio for q1 clears q1 custom input without touching q3 custom input
+  rQ1B.checked = true;
+  for (const fn of listeners.change || []) fn({ target: rQ1B });
+  assert.equal(cQ1.value, '');
+  assert.equal(cOther.value, 'Other custom');
   console.log('OK');
 })();
 """

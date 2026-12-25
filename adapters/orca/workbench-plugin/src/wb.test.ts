@@ -2004,7 +2004,7 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
   assert.equal(card2.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
   assert.equal(card2.querySelector('.wbq-qa-go')!.disabled, false)
 
-  // 9. Narrow sidebar CSS hardening assertions in needs.css
+  // 9. Narrow sidebar CSS hardening assertions in needs.css & questions.css specificity
   for (const sel of ['.wbq-ctx', '.wbq-qa', '.wbq-qa-list', '.wbq-qa-opts', '.wbq-qa-note', '.wbq-sec']) {
     const m = needsCss.match(new RegExp('(?:^|\\n)' + sel.replace('.', '\\.') + '\\s*\\{([^}]*)\\}'))
     assert.ok(m, `needs.css missing rule for ${sel}`)
@@ -2016,6 +2016,110 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
     assert.ok(m, `needs.css missing rule for ${sel}`)
     assert.match(m[1], /min-width:\s*0\b/, `${sel} must set min-width: 0`)
   }
+  const qCss = await readFile(path.join('src', 'wb', 'questions.css'), 'utf8')
+  const pausedEvIdx = qCss.indexOf('.wbq-paused .wbq-evrow')
+  const needsEvIdx = qCss.indexOf('.wbq-paused.wbq-has-needs .wbq-evrow')
+  assert.ok(pausedEvIdx >= 0 && needsEvIdx > pausedEvIdx, 'questions.css must declare .wbq-paused.wbq-has-needs .wbq-evrow after .wbq-paused .wbq-evrow')
+
+  // 10. customToggle does not prematurely select CONT before typing; unselecting last option reverts to 待回答; secondary .wbq-sec-go submit; canCont === false fallback
+  storage.clear()
+  posted.length = 0
+  const edgeData = {
+    questions: [
+      {
+        id: 'H-edge-custom',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-edge needs a person (needs_decision)',
+        body: 'Run r-edge is `manual`: needs_decision.',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-24T03:00:00Z',
+        updated_at: '2026-12-24T03:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-edge' },
+        outcome: {
+          structured: true,
+          summary: '选择方案或输入自定义回复',
+          needs: [{ id: 'q1', question: '选择策略？', options: ['方案 A', '方案 B'] }]
+        },
+        context: { run: { run_id: 'r-edge', status: 'manual', host: 'codex', task_title: '边界行为验证' } }
+      },
+      {
+        id: 'H-edge-nocont',
+        status: 'open',
+        hitl_type: 'acceptance_release',
+        gate: 'H6',
+        title: 'Run r-nocont needs a person (needs_decision)',
+        body: 'Run r-nocont is `manual`: needs_decision.',
+        choices: ['keep folder', 'save and remove'],
+        created_at: '2026-12-24T04:00:00Z',
+        updated_at: '2026-12-24T04:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-nocont' },
+        outcome: {
+          structured: true,
+          summary: '仅目录处理可用',
+          needs: [{ id: 'q1', question: '原问题文本' }]
+        },
+        context: { run: { run_id: 'r-nocont', status: 'manual', host: 'codex', task_title: '无继续选项卡片' } }
+      }
+    ]
+  }
+  const edgeContainer = makeEl('div')
+  const edgeInst = WBQ.mount(edgeContainer, edgeData, { mode: 'inline', outline: false, keyboard: false })
+  const edgeCard = edgeInst.list.querySelector('.wbq-card[data-id="H-edge-custom"]')!
+
+  // Clicking customToggle opens textarea WITHOUT prematurely selecting CONT or marking footer missing
+  const customToggleBtn = edgeCard.querySelector('button.wbq-custom')!
+  customToggleBtn.click()
+  assert.equal(edgeCard.querySelector('.wbq-qa-custom-wrap')!.hidden, false, 'customToggle opens custom textarea')
+  assert.equal(edgeCard.querySelector('.wbq-st')!.textContent, '待回答', 'customToggle must not prematurely select CONT before typing')
+  assert.equal(edgeCard.classList.contains('picked'), false, 'card must not become picked before user types')
+
+  // Typing in custom textarea selects CONT; clearing reverts to 待回答
+  const edgeTa = edgeCard.querySelector('textarea.wbq-qa-custom-in')!
+  edgeTa.input('自定义策略 C')
+  assert.equal(edgeCard.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
+  assert.equal(edgeCard.classList.contains('picked'), true)
+  edgeTa.input('')
+  assert.equal(edgeCard.querySelector('.wbq-st')!.textContent, '待回答', 'clearing last custom answer reverts to 待回答')
+  assert.equal(edgeCard.classList.contains('picked'), false)
+
+  // Selecting then unselecting the only option reverts choice to null (待回答)
+  const optABtn = edgeCard.querySelector('button.wbq-answer[data-need-id="q1"][data-v="方案 A"]')!
+  optABtn.click()
+  assert.equal(edgeCard.querySelector('.wbq-st')!.textContent, '已答完 · 未提交')
+  optABtn.click()
+  assert.equal(edgeCard.querySelector('.wbq-st')!.textContent, '待回答', 'unselecting last option reverts to 待回答')
+  assert.equal(edgeCard.classList.contains('picked'), false)
+
+  // Selecting secondary action and clicking .wbq-sec-go submits secondary choice
+  edgeCard.querySelector('button.wbq-sec-btn[data-choice="keep folder"]')!.click()
+  const edgeCardSec = edgeInst.list.querySelector('.wbq-card[data-id="H-edge-custom"]')!
+  const secGoBtn = edgeCardSec.querySelector('button.wbq-sec-go')!
+  assert.equal(edgeCardSec.querySelector('.wbq-sec-submit')!.hidden, false)
+  secGoBtn.click()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(posted.length, 1)
+  assert.deepEqual(posted[0].body, {
+    answers: [{ id: 'H-edge-custom', choice: 'keep folder', expect_updated_at: '2026-12-24T03:00:00Z' }]
+  })
+  ;(edgeInst as unknown as { closeSheet: () => void }).closeSheet()
+
+  // canCont === false fallback still renders read-only questions and actionable secondary choices
+  const noContCard = edgeInst.list.querySelector('.wbq-card[data-id="H-edge-nocont"]')!
+  assert.ok(noContCard.textContent.includes('原问题文本'), 'no-CONT card renders question text')
+  assert.equal(noContCard.querySelector('.wbq-qa-go'), null, 'no-CONT card has no 回答并继续 submit button')
+  const noContKeep = noContCard.querySelector('button.wbq-sec-btn[data-choice="keep folder"]')!
+  noContKeep.click()
+  const noContAfter = edgeInst.list.querySelector('.wbq-card[data-id="H-edge-nocont"]')!
+  const noContSubmit = noContAfter.querySelector('button.wbq-sec-go')!
+  assert.ok(noContSubmit, 'no-CONT card shows secondary submit button once choice is picked')
+  noContSubmit.click()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(posted.length, 2)
+  assert.deepEqual(posted[1].body, {
+    answers: [{ id: 'H-edge-nocont', choice: 'keep folder', expect_updated_at: '2026-12-24T04:00:00Z' }]
+  })
 })
 
 test('WI-74b49af0: work-items.html agents view keeps real work_item.title and surfaces outcome.summary/needs over 背景资料核查中', async () => {

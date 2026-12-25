@@ -444,7 +444,7 @@ function renderNeeds(d) {
       return `<div class="card" data-card-id="${esc(item.id)}">` +
         `<div class="row between"><div class="card-title">${esc(displayTitle)}</div>` +
         `<div class="row">${metaBadges}</div></div>` +
-        `${summaryHtml}${qHtml}<input data-note placeholder="补充说明（可选，--text）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
+        `${summaryHtml}${qHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
     }
     const choices = (item.choices || []).map(ch => {
       const cls = ch === item.recommended ? 'primary' : '';
