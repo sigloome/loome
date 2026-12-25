@@ -156,11 +156,6 @@ def _open_jsonl_append(path: Path):
     return os.fdopen(fd, "a", encoding="utf-8")
 
 
-def _append_jsonl(path: Path, entry: dict[str, Any]) -> None:
-    with _open_jsonl_append(path) as fh:
-        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
-
-
 def _read_jsonl(path: Path, *, limit: int = HISTORY_LIMIT) -> list[dict[str, Any]]:
     try:
         if path.is_symlink() or path.parent.is_symlink() or path.parent.parent.is_symlink() or not path.is_file():

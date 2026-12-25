@@ -853,7 +853,7 @@ class TestModelTiers(unittest.TestCase):
                 },
             },
             "task_types": {"implement": ["p1"]},
-            "quota_balancing": False,
+            "balancing": {"enabled": False},
         }
         with mock_env_user(self.user):
             plan_auto = quota_runs.start_run(
@@ -885,7 +885,7 @@ class TestModelTiers(unittest.TestCase):
                 },
             },
             "task_types": {"implement": ["p1"]},
-            "quota_balancing": False,
+            "balancing": {"enabled": False},
         }
         with self.assertRaises(quota_runs.QuotaRunsError) as ctx:
             with mock_env_user(self.user):
