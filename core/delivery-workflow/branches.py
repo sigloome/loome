@@ -1009,7 +1009,29 @@ def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict,
             title=f"清理 {branches} 个分支和 {trees} 个工作树？清单编号 {full['id']}",
             body="，".join(f"{k} {v} 项" for k, v in per_repo.items()) + f"。\n完整清单：{plan_path.resolve().parent}\n"
                  "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。"
-                 f"最近 {full['options']['idle_days']:g} 天内有提交或切换的不清理。\n" + listed)
+                 f"最近 {full['options']['idle_days']:g} 天内有提交或切换的不清理。\n" + listed,
+            payload={
+                "kind": "hard_gate",
+                "subtype": "cleanup_plan",
+                "plan_id": full["id"],
+                "branch_count": branches,
+                "worktree_count": trees,
+                "per_repo": per_repo,
+                "idle_days": full["options"]["idle_days"],
+                "items": [
+                    {
+                        "repo": r["repo"],
+                        "branch": i["branch"] or "",
+                        "worktree": i["worktree"] or "",
+                        "kept_by": i["kept_by"]["ref"].removeprefix("refs/"),
+                    }
+                    for r, i in wanted[:30]
+                ],
+                "choice_effects": {
+                    CONFIRM: {"label": "确认清理", "effect": "先保存提交引用再清理清单中的分支和工作树。", "reversible": False, "next": "重新执行命令时生效"},
+                    DECLINE: {"label": "取消", "effect": "不清理任何分支或工作树。", "reversible": True, "next": "无"},
+                },
+            })
     raise BranchesError(f"the owner has not confirmed this list yet; nothing was removed. Once {item['id']} is answered, "
                         "run the same command again", "unconfirmed", hitl=item["id"], choices=item["choices"])
 

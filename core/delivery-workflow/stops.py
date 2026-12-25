@@ -970,7 +970,16 @@ def ask(sr: Path, ref: str, *, gate: str, title: str, body: str = "", choices: l
     item = hitl.open_item(
         sr, hitl_type=GATE_HITL_TYPE.get(gate, "permission_admin"), title=title, body=body, choices=choices or [],
         recommended=recommended, urgency="normal", gate=gate, hard_gate=True,
-        origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "work_item", "ref": ref})
+        origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "work_item", "ref": ref},
+        payload={
+            "kind": "stop_gate",
+            "gate": gate,
+            "work_item_ref": ref,
+            "summary": body[:1000] if body else "",
+            "choice_effects": {
+                "do not": {"label": "不要做", "effect": "记录「不要做」，关闭停靠请求。", "reversible": True, "next": "无"},
+            },
+        })
     if notify_ctx is not None:
         try:
             hitl.notify(sr, item["id"], **notify_ctx)

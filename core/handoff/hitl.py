@@ -501,6 +501,48 @@ def _redact_question_value(val: Any) -> Any:
     return val
 
 
+_STRUCTURED_PAYLOAD_ID_KEYS = frozenset({
+    "id", "ref", "work_item_id", "work_item_ref", "run_id", "cluster_key", "cluster_ref",
+    "branch", "base", "post_merge_sha", "plan_id", "proposal_id", "failure_key", "label",
+    "member_ids", "target_repo", "repo", "repos", "component", "signal_kind", "source",
+    "kind", "subtype", "code", "failure_code", "error_code", "gate", "duplicate_of",
+})
+_MAX_PAYLOAD_LIST = 50
+_MAX_PAYLOAD_STR = 1000
+_MAX_PAYLOAD_DEPTH = 6
+
+
+def _sanitize_payload_value(val: Any, *, key: str = "", depth: int = 0) -> Any:
+    if depth >= _MAX_PAYLOAD_DEPTH:
+        return None
+    if val is None or isinstance(val, (bool, int, float)):
+        return val
+    if isinstance(val, str):
+        if key in _STRUCTURED_PAYLOAD_ID_KEYS or key.endswith(("_id", "_ref")):
+            return _sanitize_structured_text(val, _MAX_PAYLOAD_STR)
+        return redact(val, _MAX_PAYLOAD_STR)
+    if isinstance(val, list):
+        return [_sanitize_payload_value(v, key=key, depth=depth + 1) for v in val[:_MAX_PAYLOAD_LIST]]
+    if isinstance(val, dict):
+        return {
+            redact(str(k), 100): _sanitize_payload_value(v, key=str(k), depth=depth + 1)
+            for k, v in list(val.items())[:100]
+        }
+    return redact(str(val), _MAX_PAYLOAD_STR)
+
+
+def sanitize_payload(value: Any) -> dict[str, Any]:
+    """Validate and G1-redact a structured HITL `payload` dict."""
+    if not isinstance(value, dict):
+        raise HitlError("payload must be an object", "usage")
+    kind = value.get("kind")
+    if not isinstance(kind, str) or not kind.strip():
+        raise HitlError("payload requires a non-empty string 'kind'", "usage")
+    cleaned = _sanitize_payload_value(value, depth=0)
+    cleaned["kind"] = redact(kind.strip(), 80)
+    return cleaned
+
+
 def _sanitize_questions(value: Any) -> list[dict[str, Any]]:
     if value is None:
         return []
@@ -530,6 +572,7 @@ def open_item(
     hard_gate: bool = False,
     quick_replies: list[dict[str, str]] | None = None,
     outcome: dict[str, Any] | None = None,
+    payload: dict[str, Any] | None = None,
     callback_token: str | None = None,
     admission_class: str | None = None,
     questions: list[dict[str, Any]] | None = None,
@@ -575,6 +618,7 @@ def open_item(
     if origin is not None and not isinstance(origin, dict):
         raise HitlError("origin must be an object", "usage")
     origin_dict = dict(origin or {})
+    clean_payload = sanitize_payload(payload) if payload is not None else None
     clean_questions = _sanitize_questions(questions)
     clean_denials = structured_mod.normalize_denials(denials, redact)
     clean_apply_status = structured_mod.normalize_apply_status(apply_status, redact)
@@ -665,6 +709,7 @@ def open_item(
             "choices": opts,
             "quick_replies": quick,
             **({"outcome": outcome} if outcome is not None else {}),
+            **({"payload": clean_payload} if clean_payload is not None else {}),
             **({"admission_class": resolved_admission} if resolved_admission is not None else {}),
             **({"questions": clean_questions} if clean_questions else {}),
             **({"denials": clean_denials} if clean_denials else {}),
@@ -833,7 +878,7 @@ def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[
 # -- outlets -----------------------------------------------------------------
 
 ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency", "quick_replies",
-               "outcome")
+               "outcome", "payload")
 
 
 def load_outlet(loome_root: Path, name: str):
@@ -928,7 +973,7 @@ def _findings(view: dict[str, Any], ctx: dict[str, Any]) -> list[str]:
     """G1 findings over everything an outlet would get of an item."""
     quick = [part for q in view.get("quick_replies") or [] for part in (q["label"], q["text"])]
     return _scan_text("\n".join([view.get("title") or "", view.get("body") or "", *(view.get("choices") or []), *quick,
-                                 *_strings(view.get("outcome"))]), ctx)
+                                 *_strings(view.get("outcome")), *_strings(view.get("payload"))]), ctx)
 
 
 def _sendable(view: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
@@ -940,6 +985,8 @@ def _sendable(view: dict[str, Any], ctx: dict[str, Any]) -> tuple[dict[str, Any]
         return view, findings
     details = (view["body"] or "").rpartition("\n\n")[2]  # the mechanics are the last paragraph
     copy = {**view, "body": f"{WITHHELD}\n\n{details}", "outcome": {"summary": WITHHELD}}
+    if view.get("payload") is not None:
+        copy["payload"] = {"kind": (view["payload"] or {}).get("kind", "unknown"), "withheld": True}
     return (view, findings) if _findings(copy, ctx) else (copy, [])
 
 

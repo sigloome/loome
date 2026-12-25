@@ -1350,7 +1350,60 @@ def hitl_item_fields(row: dict, summary: str | None, questions: list | None = No
             shown = f"{text} {sug['priority']}（建议）" if sug.get("priority") else f"{text}（建议）"
         quick.append({"label": shown, "text": f"{label(row)} {text}"})
     quick.append({"label": f"💬 {FOLLOW_UP_LABEL}", "text": f"{label(row)} {FOLLOW_UP_LABEL}"})
-    return {"title": f"{label(row)} {_one_line(row.get('title'))}", "body": "\n".join(lines), "quick_replies": quick}
+    choice_effects = {
+        "accept": {
+            "label": "接受",
+            "effect": "先校验预处理，再接受：建链接、按优先级入队，触发 work_item.accepted 回调。",
+            "reversible": True,
+            "next": "回调 + 工作项同步",
+        },
+        "defer": {
+            "label": "推迟",
+            "effect": "推迟，之后可以再决定。",
+            "reversible": True,
+            "next": "回调 + 工作项同步",
+        },
+        "decline": {
+            "label": "拒绝",
+            "effect": "拒绝这条工作项，关闭后无法直接通过分拣恢复。",
+            "reversible": False,
+            "next": "回调 work_item.declined",
+        },
+        "needs_info": {
+            "label": "待补充",
+            "effect": "转为等待提问人补充信息。",
+            "reversible": True,
+            "next": "回调；等待回复",
+        },
+        "duplicate": {
+            "label": "重复",
+            "effect": "标为重复，合并报告与链接到保留的条目。",
+            "reversible": False,
+            "next": "回调 + 工作项同步",
+        },
+    }
+    payload = {
+        "kind": "work_item_triage",
+        "work_item_ref": label(row),
+        "title": _one_line(row.get("title")),
+        "summary": _one_line(summary) if summary else "",
+        "priority": sug.get("priority") or row.get("priority") or "",
+        "suggestion": sug.get("decision") or sug.get("suggestion") or "",
+        "suggestion_label": PUSH_DECISION_LABELS.get(sug.get("decision") or "", ""),
+        "reason": _one_line(sug["reason"]) if sug.get("reason") else "",
+        "questions": [_one_line(q) for q in (questions or [])[:20]],
+        "questions_open": waits,
+        "duplicate_of": sug.get("duplicate_of") or sug.get("attach_to") or "",
+        "blocked": dict(offer.get("blocked") or {}),
+        "repos": [str(r) for r in (row.get("repos") or []) if r],
+        "choice_effects": {k: v for k, v in choice_effects.items() if k in offer.get("choices", [])},
+    }
+    return {
+        "title": f"{label(row)} {_one_line(row.get('title'))}",
+        "body": "\n".join(lines),
+        "quick_replies": quick,
+        "payload": payload,
+    }
 
 
 def overview_quick_replies(rows: list[dict]) -> list[dict]:

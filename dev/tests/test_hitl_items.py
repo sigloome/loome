@@ -177,6 +177,43 @@ class QuickReplyStoreTests(Base):
             with self.assertRaises(hitl.HitlError, msg=bad):
                 self.item(quick_replies=bad)
 
+    def test_payload_stored_validated_and_redacted(self):  # [WI-70ad9db8]
+        it = self.item(payload={
+            "kind": "telemetry_proposal",
+            "cluster_key": "permission:bash:loome",
+            "cluster_ref": "telemetry-cluster:deadbeef0123",
+            "target_repo": "loome",
+            "signal_count": 2,
+            "total_events": 5,
+            "hosts": ["codex"],
+            "members": [{"id": "wi-11111111-2222-3333-4444-555555555555", "label": "WI-1", "title": "email a@b.com"}],
+            "choice_effects": {"accept": {"label": "接受并立项", "effect": "创建工作项", "reversible": True}},
+        })
+        saved = hitl.get(self.sr, it["id"])["payload"]
+        self.assertEqual(saved["kind"], "telemetry_proposal")
+        self.assertEqual(saved["cluster_key"], "permission:bash:loome")
+        self.assertEqual(saved["members"][0]["id"], "wi-11111111-2222-3333-4444-555555555555")
+        self.assertEqual(saved["members"][0]["title"], "email <email>")
+        self.assertIn("payload", hitl.ITEM_FIELDS)
+        for bad in ("x", {}, {"kind": ""}, {"kind": 123}):
+            with self.assertRaises(hitl.HitlError, msg=bad):
+                self.item(payload=bad)
+        # G1 scan covers payload strings before sending to an outlet.
+        view = {
+            "id": it["id"],
+            "hitl_type": "triage_decision",
+            "title": "t",
+            "body": "b",
+            "choices": ["accept"],
+            "outcome": {"summary": "ok"},
+            "payload": {"kind": "telemetry_proposal", "note": "sk-proj-123456789012345678901234567890"},
+        }
+        ctx = {"trust_zone": "internal_im", "handoff": {}}
+        self.assertTrue(hitl._findings(view, ctx))
+        copy_view, findings = hitl._sendable(view, ctx)
+        self.assertEqual(findings, [])
+        self.assertTrue(copy_view["payload"]["withheld"])
+
 
 class AnswerTests(Base):
     def test_reanswer_idempotent_and_conflict(self):  # [HITL1.AC2]

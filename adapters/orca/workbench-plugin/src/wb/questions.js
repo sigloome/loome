@@ -219,7 +219,7 @@
   /* ---------------- choices, openers, effects ---------------- */
   const CONT = 'answer and continue'; // a stopped run goes on with the answers to its own questions
   const C_LABEL = { [CONT]: '回答并继续', accept: '接受', rework: '返工', 'keep waiting': '知道了，先留着', 'save and remove': '保存后删除目录', 'keep folder': '保留目录', noted: '知道了', 'do not': '不要绕过',
-    decline: '拒绝', defer: '推迟', needs_info: '待补充', duplicate: '重复' };
+    decline: '拒绝', defer: '推迟', needs_info: '待补充', duplicate: '重复', approve: '批准', reject: '拒绝' };
   const SUGGEST_ZH = { '接受': 'accept', '拒绝': 'decline', '推迟': 'defer', '待补充': 'needs_info', '重复': 'duplicate' };
   const CODE_ZH = { runner: '运行器异常退出', no_session: '宿主没有建立会话', no_commits: '运行结束但没有提交',
     needs_decision: '等你决定', blocked: '缺东西做不下去', nothing_to_do: '没有要做的了', timeout: '运行超时', model_not_found: '模型不可用',
@@ -280,13 +280,25 @@
       needs_info: { effect: '转为等待指定人员补充信息。', rev: 'rev', next: '回调；等回复或到期再分拣', needs: ['waiting_on'], optional: ['reason'] },
       duplicate: { effect: '标为重复，合并报告与链接到保留的条目。难以撤销。', rev: 'irrev', next: '工作项同步', needs: ['duplicate_of', 'reason'] },
     },
+    telemetry_proposal: {
+      accept: { effect: '将该遥测聚类创建为低优先级改进工作项（auto_start=True）并归档当前成员信号。', rev: 'rev', next: 'autopilot 自动拉起分支修复', optional: ['text'] },
+      decline: { effect: '拒绝该遥测提案并归档当前成员信号，后续除非出现更新信号否则不再提醒。', rev: 'irrev', next: '归档成员信号，不创建工作项', optional: ['text'] },
+    },
+    evolve_proposal: {
+      approve: { effect: '记录批准，后续按流程应用该演进提案。', rev: 'rev', next: '进入应用流程' },
+      reject: { effect: '拒绝并关闭该演进提案。', rev: 'irrev', next: '不再应用', optional: ['text'] },
+      defer: { effect: '暂不处理，保留后续再议。', rev: 'rev', next: '保持挂起', optional: ['text'] },
+    },
+    failure_escalation: {
+      '*': { effect: '记录你的决定并交给失败分拣流程处理。', rev: 'rev', next: '由失败分拣流程继续', optional: ['text'] },
+    },
     chat: { '*': { effect: '答复原样发回聊天线程。已发出的回复无法撤回。', rev: 'irrev', next: 'outlet 回复' } },
     stops: { '*': { effect: '关闭停靠请求并把答案交给 agent，由 agent 读答案决定怎么做。', rev: 'unknown', next: '无自动动作' },
       'do not': { effect: '记录「不要做」，关闭停靠请求。', rev: 'safe', next: '无' } },
     free: { '*': { effect: '把你写的文字作为答案交回。', rev: 'unknown', next: '由来源处理', needs: ['text'] } },
     generic: { '*': { effect: '仅记录你的回答。', rev: 'safe', next: '无' } },
   };
-  const GROUP_ORDER = ['work_item', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
+  const GROUP_ORDER = ['work_item', 'telemetry_proposal', 'evolve_proposal', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'failure_escalation', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
 
   function inferGate(q) {
     if (q.gate) return q.gate;
@@ -298,19 +310,37 @@
     return null;
   }
   function opener(q) {
-    const o = q.origin, g = inferGate(q), t = str(q.title);
-    if (o.kind === 'notice' || !ANSWERABLE_ORIGINS[o.kind]) return { key: 'notice', table: null, gate: g, notice: true };
-    if (o.kind === 'record' && o.record_kind === 'work_item') return { key: 'work_item', table: 'work_item', gate: g };
-    if (g === 'H4') return { key: 'H4', table: 'H4', gate: g };
-    if (g === 'H6') {
-      const p = t.match(/cannot be prepared \(([\w-]+)\)/);
-      if (p) return { key: 'H6:prepare', table: 'H6:prepare', gate: g, code: p[1] };
+    const o = q.origin || {}, p = q.payload || null, pk = p && p.kind, g = inferGate(q), t = str(q.title);
+    if (o.kind === 'notice' || pk === 'notice') return { key: 'notice', table: null, gate: g, notice: true };
+    if (pk === 'telemetry_proposal' || (o.kind === 'record' && o.record_kind === 'telemetry_cluster')) {
+      return { key: 'telemetry_proposal', table: 'telemetry_proposal', gate: g };
+    }
+    if (pk === 'evolve_proposal' || o.kind === 'evolve') {
+      return { key: 'evolve_proposal', table: 'evolve_proposal', gate: g };
+    }
+    if (pk === 'failure_escalation' || (o.kind === 'record' && o.record_kind === 'failure_triage')) {
+      return { key: 'failure_escalation', table: 'failure_escalation', gate: g };
+    }
+    if (pk === 'stop_gate') {
+      return { key: 'stops:' + (g || p.gate || '?'), table: 'stops', gate: g || p.gate };
+    }
+    if (!ANSWERABLE_ORIGINS[o.kind] && o.kind !== 'evolve') return { key: 'notice', table: null, gate: g, notice: true };
+    if (pk === 'work_item_triage' || (o.kind === 'record' && o.record_kind === 'work_item')) return { key: 'work_item', table: 'work_item', gate: g };
+    if (pk === 'h4_branch_ready' || g === 'H4') return { key: 'H4', table: 'H4', gate: g || 'H4' };
+    if (pk === 'h6_run_question' || g === 'H6') {
+      if (p && p.kind === 'h6_run_question') {
+        if (p.subtype === 'prepare_failed') return { key: 'H6:prepare', table: 'H6:prepare', gate: g || 'H6', code: p.code || '?' };
+        if (p.subtype === 'environment') return { key: 'H6:environment', table: 'H6', gate: g || 'H6', code: p.cause || 'environment' };
+        return { key: 'H6:' + (p.code || '?'), table: 'H6', gate: g || 'H6', code: p.code || '?' };
+      }
+      const pm = t.match(/cannot be prepared \(([\w-]+)\)/);
+      if (pm) return { key: 'H6:prepare', table: 'H6:prepare', gate: g, code: pm[1] };
       const m = t.match(/needs a person \(([\w-]+)\)/) || str(q.body).match(/`manual`:\s*([\w-]+)/);
       const code = (m && m[1]) || (q.context.run && q.context.run.error_code) || '?';
       return { key: 'H6:' + code, table: 'H6', gate: g, code };
     }
-    if (g === 'GATE') return (q.hard_gate || q.choices.includes('do not')) ? { key: 'GATE:hard', table: 'GATE:hard', gate: g } : { key: 'GATE:notice', table: 'GATE:notice', gate: g };
-    if (g === 'H1') return { key: 'H1', table: 'H1', gate: g };
+    if (pk === 'hard_gate' || g === 'GATE') return (q.hard_gate || q.choices.includes('do not')) ? { key: 'GATE:hard', table: 'GATE:hard', gate: g || 'GATE' } : { key: 'GATE:notice', table: 'GATE:notice', gate: g || 'GATE' };
+    if (pk === 'repro_notice' || g === 'H1') return { key: 'H1', table: 'H1', gate: g || 'H1' };
     if (o.kind === 'record' && o.record_kind === 'work_item_stop') return { key: 'stops:' + (g || '?'), table: 'stops', gate: g };
     if (o.kind === 'chat_thread') return { key: 'chat', table: 'chat', gate: g };
     if (!q.choices.length) return { key: 'free', table: 'free', gate: g };
@@ -319,7 +349,15 @@
   function baseKey(key) { return key.startsWith('H6:') && key !== 'H6:prepare' ? 'H6' : key.split(':')[0] === 'stops' ? 'stops' : key.split(':')[0] === 'generic' ? 'generic' : key; }
   function effectOf(q, choice) {
     const tbl = q.unpushed ? EFFECTS.work_item_unpushed : (EFFECTS[q.op.table] || EFFECTS.generic);
-    const e = tbl[choice] || tbl['*'] || (choice === 'do not' ? EFFECTS['GATE:hard']['do not'] : EFFECTS.generic['*']);
+    const base = tbl[choice] || tbl['*'] || (choice === 'do not' ? EFFECTS['GATE:hard']['do not'] : EFFECTS.generic['*']);
+    const pe = q.payload && q.payload.choice_effects && q.payload.choice_effects[choice];
+    const e = pe && typeof pe === 'object'
+      ? Object.assign({}, base, {
+          effect: pe.effect || base.effect,
+          next: pe.next || base.next,
+          rev: pe.reversible === false ? 'irrev' : (pe.reversible === true ? (base.rev === 'safe' ? 'safe' : 'rev') : base.rev),
+        })
+      : base;
     if (q.unpushed && choice === 'accept' && q.context.work_item) {
       const wi = q.context.work_item;
       const needs = ['priority'];
@@ -619,9 +657,26 @@
       if (!ctx.work_item && q.origin.record_kind === 'work_item' && q.origin.ref) ctx.work_item = workItemContext(q.origin.ref, d);
       q.context = ctx;
       if (MOCK) mockEnrich(q, () => mockWi++);
-      if (!Array.isArray(ctx.denials) || !ctx.denials.length) ctx.denials = parseDenials(q.body);
+      if (!Array.isArray(ctx.denials) || !ctx.denials.length) {
+        ctx.denials = (q.payload && q.payload.kind === 'hard_gate' && Array.isArray(q.payload.denials) && q.payload.denials.length)
+          ? q.payload.denials
+          : parseDenials(q.body);
+      }
       q.op = opener(q);
-      q.parsed = q.op.table === 'work_item' ? Object.assign(parseWorkItemBody(q.body), prepOf(ctx.work_item)) : {};
+      if (q.op.table === 'work_item') {
+        const fromPayload = q.payload && q.payload.kind === 'work_item_triage' ? {
+          choice: q.payload.suggestion || null,
+          suggest: q.payload.suggestion_label || (q.payload.suggestion ? C_LABEL[q.payload.suggestion] || q.payload.suggestion : null),
+          priority: q.payload.priority || null,
+          reason: q.payload.reason || null,
+          summary: q.payload.summary || null,
+          asks: Array.isArray(q.payload.questions) && q.payload.questions.length ? q.payload.questions.map(str) : null,
+          target: q.payload.duplicate_of || null,
+        } : {};
+        q.parsed = Object.assign(parseWorkItemBody(q.body), fromPayload, prepOf(ctx.work_item));
+      } else {
+        q.parsed = {};
+      }
       // Never offer a choice the command is sure to refuse (D-52037868). Stopgap until loome itself only sends workable choices.
       q.blocked = blockedChoices(q);
       q.choices = q.choices.filter(c => !q.blocked[c]);
@@ -950,6 +1005,47 @@
       dirty && +dirty[1] > 0 ? row('改动提示', '中断时有 ' + dirty[1] + ' 个未提交或未跟踪文件，移除目录前请核对。', 'risk') : null,
       row('需要你决定', review && q.choices.includes('keep folder') ? '建议选「保留目录」关闭旧提醒，保留所有文件，不启动新任务。' : decision, 'decide'));
   }
+  function telemetryBrief(q) {
+    const p = q.payload && q.payload.kind === 'telemetry_proposal' ? q.payload : {};
+    const o = q.origin || {};
+    const key = p.cluster_key || o.cluster_key || '';
+    const repo = (Array.isArray(p.repos) && p.repos.length ? p.repos.join(', ') : p.target_repo) || o.target_repo || '-';
+    const members = Array.isArray(p.members) ? p.members : [];
+    const sigCount = p.signal_count != null ? p.signal_count : (members.length || (Array.isArray(o.member_ids) ? o.member_ids.length : 0));
+    const events = p.total_events != null ? p.total_events : null;
+    const hosts = Array.isArray(p.hosts) ? p.hosts : [];
+    const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    return h('div', { class: 'wbq-brief' },
+      row('聚类键', key),
+      row('目标仓库', repo),
+      row('统计', `${sigCount} 条信号${events != null ? ' · ' + events + ' 次事件' : ''}`),
+      hosts.length ? row('来源宿主', hosts.join(', ')) : null,
+      members.length ? h('div', { class: 'wbq-fact' }, h('span', { text: '信号成员' }),
+        h('ul', { class: 'wbq-members' }, members.slice(0, 15).map(m =>
+          h('li', { class: 'wbq-member-row' },
+            h('span', { class: 'mono', text: m.label || m.id || m.ref || '' }),
+            m.events != null ? h('span', { class: 'wbq-chip', text: m.events + ' 次' }) : null,
+            ' ' + (m.title || ''),
+            m.ref ? h('span', { class: 'wbq-muted', text: ' (' + m.ref + ')' }) : null)))) : null,
+      row('需要你决定', '接受后将创建低优先级改进工作项并自动排期修复；拒绝将归档当前成员信号。', 'decide'));
+  }
+  function evolveBrief(q) {
+    const p = q.payload && q.payload.kind === 'evolve_proposal' ? q.payload : {};
+    const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    return h('div', { class: 'wbq-brief' },
+      row('提案编号', p.proposal_id || q.origin.ref),
+      row('风险等级', p.risk_tier || q.origin.tier),
+      p.evidence_summary ? row('依据', clip(p.evidence_summary, 280)) : null,
+      Array.isArray(p.safety_paths) && p.safety_paths.length ? row('安全路径', p.safety_paths.join(', '), 'risk') : null);
+  }
+  function failureBrief(q) {
+    const p = q.payload && q.payload.kind === 'failure_escalation' ? q.payload : {};
+    const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    return h('div', { class: 'wbq-brief' },
+      row('错误码', p.error_code),
+      row('原因', p.reason),
+      p.question ? row('需要你决定', p.question, 'decide') : null);
+  }
   function whatTitle(q) {
     const r = runOf(q), ref = refOf(q), n = (q.context.denials || []).length || (q.title.match(/(\d+) denied/) || [])[1];
     const base = baseKey(q.op.key);
@@ -958,7 +1054,19 @@
     if (base === 'H6') raw = q.context.review?.title || (r && runTitle(r)) || q.triage?.task || ((r?.host || '后台') + ' 任务 · ' + ref);
     else if (q.triage?.task) raw = q.triage.task;
     else switch (base) {
-      case 'H4': raw = (r && runTitle(r)) || `验收分支 ${(r && r.branch) || ref}？`; break;
+      case 'telemetry_proposal': {
+        const p = q.payload || {};
+        const key = p.cluster_key || q.origin.cluster_key || q.title;
+        raw = `遥测提案：${key}`;
+        break;
+      }
+      case 'evolve_proposal': {
+        const p = q.payload || {};
+        raw = `演进提案：${p.title || q.title}`;
+        break;
+      }
+      case 'failure_escalation': raw = `故障升级：${q.title}`; break;
+      case 'H4': raw = (r && runTitle(r)) || `验收分支 ${(r && r.branch) || (q.payload && q.payload.branch) || ref}？`; break;
       case 'H6:prepare': raw = `${ref} 准备失败，是否让 autopilot 重试？`; break;
       case 'GATE:notice': raw = `确认知晓：${ref} 有 ${n || '若干'} 个请求被拒绝`; break;
       case 'GATE:hard': raw = q.context.review?.title || (r && runTitle(r)) || (ref + ' · 操作被拒绝'); break;
@@ -993,10 +1101,13 @@
       default: return q.body ? clip(q.body.split('\n')[0], 200) : '（没有说明）';
     }
   }
-  const KIND_BADGE = { H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', work_item: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
+  const KIND_BADGE = { telemetry_proposal: '遥测提案', evolve_proposal: '演进提案', failure_escalation: '故障升级', H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', work_item: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
   function groupInfo(q) {
     const b = baseKey(q.op.key);
     switch (b) {
+      case 'telemetry_proposal': return { label: '遥测提案（需人工确认）', expl: '涉及策略/权限边界的遥测聚类，接受后按低优先级立项，拒绝则归档成员信号。' };
+      case 'evolve_proposal': return { label: '演进提案', expl: '' };
+      case 'failure_escalation': return { label: '故障升级', expl: '' };
       case 'H6': return { label: routes[runRoute(q)], expl: '' };
       case 'H4': return { label: '交付验收', expl: '' };
       case 'GATE:notice': return { label: '被拒请求（无法归类）', expl: '「知道了」无副作用，可以整批确认。' };
@@ -2117,6 +2228,15 @@
           }
         }
         card.append(crumb, top, meta, detail);
+      } else if (baseKey(q.op.key) === 'telemetry_proposal') {
+        card.classList.add('wbq-paused');
+        card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, telemetryBrief(q));
+      } else if (baseKey(q.op.key) === 'evolve_proposal') {
+        card.classList.add('wbq-paused');
+        card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, evolveBrief(q));
+      } else if (baseKey(q.op.key) === 'failure_escalation') {
+        card.classList.add('wbq-paused');
+        card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, failureBrief(q));
       } else card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, gate ? gateBrief(q) : stopped ? runBrief(q) : h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '为什么问' }), renderRefText(whyText(q))));
       const report = this.report(q); if (report) card.append(report);
       if (q.answerable) {

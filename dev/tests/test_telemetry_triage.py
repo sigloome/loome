@@ -862,6 +862,17 @@ class TelemetryTriageTests(unittest.TestCase):
 
         perm_h = [h for h in open_items if (h.get("origin") or {}).get("cluster_key") == "permission:bash:loome"][0]
         nudge_h = [h for h in open_items if (h.get("origin") or {}).get("cluster_key") == "nudge:edit:loome"][0]
+        # [WI-70ad9db8] Telemetry proposals carry strongly typed structured payload.
+        perm_payload = perm_h.get("payload") or {}
+        self.assertEqual(perm_payload.get("kind"), "telemetry_proposal")
+        self.assertEqual(perm_payload.get("cluster_key"), "permission:bash:loome")
+        self.assertEqual(perm_payload.get("target_repo"), "loome")
+        self.assertEqual(perm_payload.get("signal_count"), 1)
+        self.assertGreaterEqual(perm_payload.get("total_events", 0), 1)
+        self.assertEqual(len(perm_payload.get("members") or []), 1)
+        self.assertEqual(perm_payload["members"][0]["id"], perm_sig["id"])
+        self.assertIn("accept", perm_payload.get("choice_effects") or {})
+        self.assertIn("decline", perm_payload.get("choice_effects") or {})
 
         # Accept permission proposal -> promotes work item at P3, archives signal, drops wake file.
         accepted = run_delivery("hitl", "answer", perm_h["id"], "accept", "--by", "owner")

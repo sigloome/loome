@@ -235,6 +235,21 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 1
 .tel-table { width: 100%; border-collapse: collapse; font-size: 12px; margin-top: 6px; }
 .tel-table th, .tel-table td { padding: 3px 6px; text-align: left; }
 .tel-table th.num, .tel-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.hitl-meta { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-top: 6px; font-size: 12px; color: var(--muted); }
+.hitl-box { margin-top: 8px; padding: 8px 10px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; font-size: 12.5px; }
+.hitl-kv { display: flex; gap: 8px; margin-top: 3px; }
+.hitl-kv:first-child { margin-top: 0; }
+.hitl-k { color: var(--muted); min-width: 72px; flex: none; font-size: 12px; }
+.hitl-members { margin: 6px 0 0; padding-left: 18px; font-size: 12px; }
+.hitl-members li { margin: 2px 0; }
+.hitl-body { margin: 6px 0 0; white-space: pre-wrap; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; color: var(--muted); max-height: 240px; overflow: auto; }
+.hitl-effects { margin-top: 8px; display: grid; gap: 4px; font-size: 12px; }
+.hitl-effect-row { padding: 5px 8px; border-radius: 6px; background: var(--surface-2); }
+.hitl-effect-row.irrev { border-left: 3px solid var(--bad); }
+.hitl-kind { background: var(--surface-2); color: var(--text); }
+.hitl-kind.telemetry { background: var(--warn-bg); color: var(--warn); border-color: transparent; }
+.hitl-kind.gate { background: var(--bad-bg); color: var(--bad); border-color: transparent; }
+.hitl-kind.h4 { background: var(--ok-bg); color: var(--ok); border-color: transparent; }
 </style>
 </head>
 <body>
@@ -354,6 +369,136 @@ function renderFleet(d) {
   document.getElementById('cnt-notices').textContent = (d.notices || []).length;
   document.getElementById('cnt-ops-recovery').textContent = (d.ops_recovery || []).length;
 }
+function hitlKindMeta(item) {
+  const p = item.payload || {};
+  const o = item.origin || {};
+  const pk = p.kind || '';
+  if (pk === 'telemetry_proposal' || (o.kind === 'record' && o.record_kind === 'telemetry_cluster')) return { key: 'telemetry_proposal', label: '遥测提案', cls: 'telemetry' };
+  if (pk === 'work_item_triage' || (o.kind === 'record' && o.record_kind === 'work_item' && !item.hard_gate)) return { key: 'work_item_triage', label: '需求分拣', cls: '' };
+  if (pk === 'h4_branch_ready' || item.gate === 'H4') return { key: 'h4_branch_ready', label: '交付验收', cls: 'h4' };
+  if (pk === 'h6_run_question' || item.gate === 'H6') return { key: 'h6_run_question', label: '运行中断', cls: '' };
+  if (pk === 'hard_gate' || item.hard_gate || item.gate === 'GATE' || item.gate === 'delete') return { key: 'hard_gate', label: '受限硬门', cls: 'gate' };
+  if (pk === 'stop_gate') return { key: 'stop_gate', label: '停靠决策', cls: 'gate' };
+  if (pk === 'evolve_proposal' || o.kind === 'evolve') return { key: 'evolve_proposal', label: '演进提案', cls: 'h4' };
+  if (pk === 'failure_escalation' || o.record_kind === 'failure_triage') return { key: 'failure_escalation', label: '故障升级', cls: 'gate' };
+  if (pk === 'repro_notice' || item.gate === 'H1') return { key: 'repro_notice', label: '未复现', cls: '' };
+  return { key: pk || 'generic', label: item.hitl_type || '待决策', cls: '' };
+}
+function hitlChoiceLabel(ch, p) {
+  const ce = p && p.choice_effects && p.choice_effects[ch];
+  if (ce && ce.label) return ce.label;
+  return ({
+    accept: '接受', decline: '拒绝', defer: '推迟', needs_info: '待补充', duplicate: '重复',
+    rework: '返工', 'do not': '不要绕过', noted: '知道了', 'keep waiting': '知道了，先留着',
+    'keep folder': '保留目录', 'save and remove': '保存后删除目录', 'answer and continue': '回答并继续',
+    approve: '批准', reject: '拒绝',
+  })[ch] || ch;
+}
+function renderHitlPayload(item) {
+  const p = item.payload || null;
+  const o = item.origin || {};
+  const rows = [];
+  const kv = (k, v, mono) => {
+    if (v == null || v === '') return;
+    rows.push(`<div class="hitl-kv"><span class="hitl-k">${esc(k)}</span><span${mono ? ' class="mono"' : ''}>${esc(v)}</span></div>`);
+  };
+  if (p && p.kind === 'telemetry_proposal') {
+    kv('聚类键', p.cluster_key, true);
+    kv('信号类型', [p.signal_kind, p.component].filter(Boolean).join(' / '), true);
+    kv('目标仓库', (p.repos && p.repos.length ? p.repos.join(', ') : p.target_repo) || '-', true);
+    kv('统计', `${p.signal_count ?? (p.members || []).length} 条信号 · ${p.total_events ?? '-'} 次事件`);
+    if (Array.isArray(p.hosts) && p.hosts.length) kv('来源宿主', p.hosts.join(', '));
+    const mems = Array.isArray(p.members) ? p.members : [];
+    const memHtml = mems.length
+      ? `<ul class="hitl-members">${mems.map(m => `<li><code>${esc(m.label || m.id || m.ref || '')}</code>${m.events != null ? ` <span class="badge">${esc(m.events)} 次</span>` : ''} ${esc(m.title || '')}${m.ref ? ` <span class="muted">(${esc(m.ref)})</span>` : ''}</li>`).join('')}</ul>`
+      : '';
+    return `<div class="hitl-box">${rows.join('')}${memHtml}</div>`;
+  }
+  if (p && p.kind === 'work_item_triage') {
+    kv('工作项', p.work_item_ref, true);
+    if (p.suggestion_label || p.suggestion) kv('预处理建议', [p.suggestion_label || p.suggestion, p.priority].filter(Boolean).join(' '));
+    if (p.reason) kv('理由', p.reason);
+    if (p.summary) kv('摘要', p.summary);
+    if (p.duplicate_of) kv('重复于', p.duplicate_of, true);
+    if (Array.isArray(p.questions) && p.questions.length) {
+      rows.push(`<div class="hitl-kv"><span class="hitl-k">待你回答</span><ol class="hitl-members" style="margin-top:0">${p.questions.map(q => `<li>${esc(q)}</li>`).join('')}</ol></div>`);
+    }
+    return `<div class="hitl-box">${rows.join('')}</div>`;
+  }
+  if (p && p.kind === 'h4_branch_ready') {
+    kv('分支', [p.repo, p.branch].filter(Boolean).join(' · ') + (p.base ? ` → ${p.base}` : ''), true);
+    if (p.failure_code) kv('异常', p.failure_code + (p.failure_detail ? ` · ${p.failure_detail}` : ''));
+    if (p.folder_state) kv('目录状态', p.folder_state);
+    if (p.post_merge_sha) kv('已合入提交', p.post_merge_sha, true);
+    if (Array.isArray(p.safety_paths) && p.safety_paths.length) kv('安全路径', p.safety_paths.join(', '), true);
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  if (p && p.kind === 'h6_run_question') {
+    if (p.subtype === 'environment') {
+      kv('环境目标', p.target_label || p.scope, true);
+      kv('原因', p.cause);
+      kv('起始时间', p.since);
+      kv('连续失败', p.failure_count != null ? `${p.failure_count} 次` : '');
+    } else {
+      kv('运行编号', p.run_id, true);
+      kv('错误码', p.code, true);
+      if (p.failure_count) kv('连续失败', `${p.failure_count} 次`);
+      if (p.branch) kv('分支', p.branch, true);
+      if (p.worktree) kv('目录', p.worktree, true);
+    }
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  if (p && p.kind === 'hard_gate') {
+    if (p.subtype === 'cleanup_plan') {
+      kv('清单编号', p.plan_id, true);
+      kv('范围', `${p.branch_count || 0} 个分支 · ${p.worktree_count || 0} 个工作树（保留最近 ${p.idle_days ?? '-'} 天）`);
+      const items = Array.isArray(p.items) ? p.items : [];
+      const listHtml = items.length ? `<ul class="hitl-members">${items.map(it => `<li><code>${esc(it.repo)}</code> · ${esc(it.branch || it.worktree)}</li>`).join('')}</ul>` : '';
+      return `<div class="hitl-box">${rows.join('')}${listHtml}</div>`;
+    }
+    const dens = Array.isArray(p.denials) ? p.denials : [];
+    kv('被拒次数', p.denial_count != null ? `${p.denial_count}` : `${dens.length}`);
+    if (Array.isArray(p.days) && p.days.length) kv('日期', p.days.join(', '));
+    const listHtml = dens.length ? `<ul class="hitl-members">${dens.map(d => `<li><code>${esc(d.tool || '?')}</code> ${esc([d.class, d.source, d.command_prefix && '命令前缀 ' + d.command_prefix, d.path_class && '路径 ' + d.path_class, d.kind].filter(Boolean).join(' · '))}</li>`).join('')}</ul>` : '';
+    return `<div class="hitl-box">${rows.join('')}${listHtml}</div>`;
+  }
+  if (p && p.kind === 'stop_gate') {
+    kv('停靠门', p.gate, true);
+    kv('工作项', p.work_item_ref, true);
+    if (p.summary) kv('说明', p.summary);
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  if (p && p.kind === 'evolve_proposal') {
+    kv('提案编号', p.proposal_id, true);
+    kv('风险等级', p.risk_tier, true);
+    if (p.evidence_summary) kv('依据', p.evidence_summary);
+    if (Array.isArray(p.safety_paths) && p.safety_paths.length) kv('安全路径', p.safety_paths.join(', '), true);
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  if (p && p.kind === 'failure_escalation') {
+    kv('工作项', p.work_item_ref, true);
+    kv('错误码', p.error_code, true);
+    if (p.reason) kv('原因', p.reason);
+    if (p.question) kv('待你决定', p.question);
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  if (p && p.kind === 'repro_notice') {
+    kv('工作项', p.work_item_ref, true);
+    kv('运行编号', p.run_id, true);
+    if (p.reason) kv('未复现原因', p.reason);
+    return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+  }
+  // Legacy / unknown type fallback: show origin metadata + body text so nothing is lost.
+  if (o.record_kind === 'telemetry_cluster') {
+    kv('聚类键', o.cluster_key, true);
+    kv('目标仓库', o.target_repo, true);
+    if (Array.isArray(o.member_ids) && o.member_ids.length) kv('成员数', `${o.member_ids.length} 条信号`);
+  }
+  if (item.body) {
+    return `<div class="hitl-box">${rows.join('')}<pre class="hitl-body">${esc(item.body)}</pre></div>`;
+  }
+  return rows.length ? `<div class="hitl-box">${rows.join('')}</div>` : '';
+}
 function renderNeeds(d) {
   const el = document.getElementById('view-needs');
   const { h4Groups, items } = ungroupedNeeds(d);
@@ -364,22 +509,22 @@ function renderNeeds(d) {
     const title = root.title || g.group_key;
     const ref = root.ref || g.group_key;
     const testsBadge = sum.tests && sum.tests !== 'unknown'
-      ? `<span class="badge ${sum.tests === 'pass' ? 'ok' : sum.tests === 'fail' ? 'bad' : 'warn'}">tests: ${esc(sum.tests)}</span>` : '';
+      ? `<span class="badge ${sum.tests === 'pass' ? 'ok' : sum.tests === 'fail' ? 'bad' : 'warn'}">测试: ${esc(sum.tests)}</span>` : '';
     const revBadge = sum.review && sum.review !== 'unknown'
-      ? `<span class="badge ${sum.review === 'pass' ? 'ok' : sum.review === 'fail' ? 'bad' : 'warn'}">review: ${esc(sum.review)}</span>` : '';
+      ? `<span class="badge ${sum.review === 'pass' ? 'ok' : sum.review === 'fail' ? 'bad' : 'warn'}">评审: ${esc(sum.review)}</span>` : '';
     const dupBadge = sum.total_superseded > 0
-      ? `<span class="badge">collapsed ${esc(sum.total_superseded)} stale</span>` : '';
+      ? `<span class="badge">收拢 ${esc(sum.total_superseded)} 条旧卡</span>` : '';
     const acceptableCount = (g.items || []).filter(c => (c.choices || []).includes('accept')).length;
     const childrenHtml = (g.items || []).map(c => {
       const repoBranch = [((c.repos || []).join(', ')), c.branch].filter(Boolean).join(' · ') || '-';
       const choices = c.choices || [];
       const btns = choices.map(ch => {
         const cls = ch === 'rework' ? 'danger' : (ch === 'accept' ? 'primary' : '');
-        const label = ch === 'accept' ? 'Accept' : (ch === 'rework' ? 'Rework' : ch);
+        const label = ch === 'accept' ? '接受' : (ch === 'rework' ? '返工' : ch);
         return `<button class="${cls}" data-hitl-id="${esc(c.item_id)}" data-choice="${esc(ch)}">${esc(label)}</button>`;
       }).join('');
       const noteInput = choices.includes('rework')
-        ? `<input data-note placeholder="Rework note..." style="width:180px;margin-top:0">` : '';
+        ? `<input data-note placeholder="返工说明..." style="width:180px;margin-top:0">` : '';
       return `<div class="run-row" data-card-id="${esc(c.item_id)}">` +
         `<div><strong>${esc(c.work_item_ref || c.item_id)}</strong> · ${esc(c.work_item_title || c.title)} ` +
         `<span class="muted">${esc(repoBranch)}</span> ` +
@@ -387,13 +532,13 @@ function renderNeeds(d) {
         `<div class="row">${noteInput}${btns}</div></div>`;
     }).join('');
     const acceptAllBtn = acceptableCount > 0
-      ? `<button class="primary" data-h4-group="${esc(g.group_key)}" data-choice="accept">Accept All (${esc(acceptableCount)})</button>`
+      ? `<button class="primary" data-h4-group="${esc(g.group_key)}" data-choice="accept">全部接受 (${esc(acceptableCount)})</button>`
       : '';
     return `<div class="card" data-group-key="${esc(g.group_key)}">` +
       `<div class="row between"><div class="card-title">${esc(ref)} · ${esc(title)}</div>` +
-      `<div class="row"><span class="badge warn">H4 · ${esc(sum.total_active || (g.items || []).length)} item(s)</span>${testsBadge}${revBadge}${dupBadge}</div></div>` +
+      `<div class="row"><span class="badge ok">交付验收 · ${esc(sum.total_active || (g.items || []).length)} 项</span>${testsBadge}${revBadge}${dupBadge}</div></div>` +
       (acceptAllBtn ? `<div class="row" style="margin-top:8px">${acceptAllBtn}</div>` : '') +
-      `<details style="margin-top:8px"><summary class="muted">Child deliveries (${esc((g.items || []).length)})</summary>${childrenHtml}</details></div>`;
+      `<details style="margin-top:8px"><summary class="muted">子交付明细 (${esc((g.items || []).length)})</summary>${childrenHtml}</details></div>`;
   }).join('');
   const restHtml = items.map(item => {
     if (item.kind === 'issue_gate') {
@@ -401,6 +546,19 @@ function renderNeeds(d) {
         `<span class="badge warn">${esc(item.gate)}</span></div>` +
         `<div class="muted">Stage: ${esc(item.stage)} · Remaining AC: ${esc((item.remaining_ac || []).join(', ') || 'none')}</div></div>`;
     }
+    const km = hitlKindMeta(item);
+    const p = item.payload || null;
+    const detailHtml = renderHitlPayload(item);
+    const rawBodyHtml = p && item.body
+      ? `<details style="margin-top:6px"><summary class="muted">查看原文</summary><pre class="hitl-body">${esc(item.body)}</pre></details>`
+      : '';
+    const effects = (p && p.choice_effects) || null;
+    const effectsHtml = effects && (item.choices || []).length
+      ? `<div class="hitl-effects">${(item.choices || []).filter(ch => effects[ch]).map(ch => {
+          const ef = effects[ch];
+          return `<div class="hitl-effect-row${ef.reversible === false ? ' irrev' : ''}"><strong>${esc(ef.label || hitlChoiceLabel(ch, p))}</strong>：${esc(ef.effect || '')}${ef.reversible === false ? ' <span class="badge bad">不可撤销</span>' : ''}</div>`;
+        }).join('')}</div>`
+      : '';
     const qs = (item.outcome && item.outcome.needs) || [];
     const choiceLabel = {
       'answer and continue': '回答并继续',
@@ -434,27 +592,33 @@ function renderNeeds(d) {
       const ordered = (item.choices || []).slice().sort((a, b) => (a === 'answer and continue' ? -1 : b === 'answer and continue' ? 1 : 0));
       const choices = ordered.map(ch => {
         const cls = ch === 'answer and continue' ? 'primary' : '';
-        return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(choiceLabel[ch] || ch)}</button>`;
+        return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(choiceLabel[ch] || hitlChoiceLabel(ch, p))}</button>`;
       }).join(' ');
       const metaBadges = [
+        `<span class="badge hitl-kind ${km.cls}">${esc(km.label)}</span>`,
         `<span class="badge">${esc(item.id)}</span>`,
         item.branch ? `<span class="badge"><code>${esc(item.branch)}</code></span>` : '',
         `<span class="badge warn">待回答 · ${qs.length} 题</span>`,
       ].filter(Boolean).join('');
-      return `<div class="card" data-card-id="${esc(item.id)}">` +
+      return `<div class="card" data-card-id="${esc(item.id)}" data-hitl-kind="${esc(km.key)}">` +
         `<div class="row between"><div class="card-title">${esc(displayTitle)}</div>` +
         `<div class="row">${metaBadges}</div></div>` +
-        `${summaryHtml}${qHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
+        `${summaryHtml}${qHtml}${effectsHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
     }
+    const qHtml = '';
     const choices = (item.choices || []).map(ch => {
-      const cls = ch === item.recommended ? 'primary' : '';
-      return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}">${esc(ch)}</button>`;
+      const ef = effects && effects[ch];
+      const cls = ch === item.recommended ? 'primary' : (ef && ef.reversible === false ? 'danger' : '');
+      const lbl = hitlChoiceLabel(ch, p);
+      const titleAttr = ef && ef.effect ? ` title="${esc(ef.effect)}"` : '';
+      return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}"${titleAttr}>${esc(lbl)}</button>`;
     }).join(' ');
-    return `<div class="card" data-card-id="${esc(item.id)}">` +
-      `<div class="row between"><div class="card-title">${esc(item.id)} · ${esc(item.title)}</div>` +
+    return `<div class="card" data-card-id="${esc(item.id)}" data-hitl-kind="${esc(km.key)}">` +
+      `<div class="row between"><div class="card-title"><span class="badge hitl-kind ${km.cls}">${esc(km.label)}</span> ${esc(item.id)} · ${esc(item.title)}</div>` +
       `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
-      `<div class="muted">${esc(item.hitl_type)}${item.recommended ? ' · recommended: ' + esc(item.recommended) : ''}</div>` +
-      `<input data-note placeholder="Optional note (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
+      `<div class="hitl-meta"><span>${esc(item.hitl_type)}</span>${item.gate ? `<span>门控 ${esc(item.gate)}</span>` : ''}${item.recommended ? `<span>推荐: ${esc(hitlChoiceLabel(item.recommended, p))}</span>` : ''}</div>` +
+      `${detailHtml}${rawBodyHtml}${qHtml}${effectsHtml}` +
+      `<input data-note placeholder="可选备注 (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
   }).join('');
   el.innerHTML = h4Html + restHtml;
 }

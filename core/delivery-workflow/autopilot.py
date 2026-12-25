@@ -1404,10 +1404,28 @@ class _Items:
         ):
             extra_h6["admission_class"] = "explicit_review"
             extra_h6["human_review_required"] = True
+        h6_payload = {
+            "kind": "h6_run_question",
+            "subtype": "manual_run",
+            "run_id": row["run_id"],
+            "work_item_ref": ref,
+            "code": code,
+            "branch": row.get("branch") or "",
+            "worktree": row.get("worktree") or "",
+            "undelivered_answer": bool(undelivered),
+            "choice_effects": {
+                k: v for k, v in {
+                    "answer and continue": {"label": "回答并继续", "effect": "把你的回答交给 run，它在原来的目录里接着做。", "reversible": True, "next": "下一次 tick 继续执行"},
+                    "keep waiting": {"label": "知道了，先留着", "effect": "只关闭这个问题，保留目录和改动，run 不会自动恢复。", "reversible": True, "next": "无"},
+                    KEEP_FOLDER: {"label": "保留目录", "effect": "关闭这个问题，保留 run 的目录和改动。", "reversible": True, "next": "无"},
+                    SAVE_AND_REMOVE: {"label": "保存后删除目录", "effect": "先将改动保存至本机 refs/loome/saved，核对无误后删除目录。", "reversible": True, "next": "下一次 tick 保存并删除目录"},
+                }.items() if k in choices
+            },
+        }
         return self.open(
             hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head, undelivered),
             choices=choices, recommended=recommended, urgency="normal",
-            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome, **extra_h6)
+            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome, payload=h6_payload, **extra_h6)
 
     def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
@@ -1508,11 +1526,35 @@ class _Items:
         elif human_review_required:
             h4_extra["admission_class"] = "explicit_review"
             h4_extra["human_review_required"] = True
+        h4_payload = {
+            "kind": "h4_branch_ready",
+            "run_id": row["run_id"],
+            "work_item_ref": ref,
+            "repo": repo or "",
+            "branch": row.get("branch") or "",
+            "base": base or "",
+            "targets": [
+                {"repo": str(e.get("repo") or ""), "branch": str(e.get("branch") or row.get("branch") or ""), "base": str(e.get("base") or "")}
+                for e in h4_targets[:20] if isinstance(e, dict)
+            ],
+            "plain_workspace": bool(plain_workspace),
+            "folder_state": gone,
+            "failure_code": fail_code or "",
+            "failure_detail": str(fail_obj.get("detail") or "") if fail_obj is not None else "",
+            "post_merge_sha": str(applied.get("sha") or "") if (applied is not None and applied.get("sha")) else "",
+            "safety_paths": [str(p) for p in (applied.get("safety_paths") or [])[:20]] if applied is not None else [],
+            "auto_continue_stopped": stopped or "",
+            "auto_continue_attempts": attempts,
+            "choice_effects": {
+                "accept": {"label": "接受", "effect": "只关闭这个问题并记下「接受」，不会自动合并、推送或部署分支。", "reversible": True, "next": "仅写 wake 文件"},
+                "rework": {"label": "返工", "effect": "记录「返工」和说明，不会自动重开 run。", "reversible": True, "next": "需手动重试"},
+            },
+        }
         return self.open(
             hitl_type="acceptance_release", title=f"Branch ready for {ref}",
             body=run_outcome.body(outcome or _outcome(self.sr, row), None, details + state),
             choices=["accept", "rework"], urgency="normal", origin=h4_origin, gate="H4",
-            outcome=outcome, **h4_extra)
+            outcome=outcome, payload=h4_payload, **h4_extra)
 
     def gate(self, row: dict, denials: list[dict]) -> dict:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
@@ -1522,11 +1564,33 @@ class _Items:
             lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
                          + (f": {', '.join(parts)}" if parts else ""))
         ref = self.ref(row)
+        structured_denials = [
+            {
+                "tool": str(d.get("tool") or "?"),
+                "class": str(d.get("_class") or ""),
+                "source": str(d.get("source") or "?"),
+                "kind": str(d.get("kind") or ""),
+                "command_prefix": str(d.get("command_prefix") or ""),
+                "path_class": str(d.get("path_class") or ""),
+            }
+            for d in denials[:30]
+        ]
         return self.open(
             hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} denied request(s)",
             body="The host denied these requests and the run must not route around them:\n" + "\n".join(lines),
             choices=["do not"], recommended="do not", default="do not",
             urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True,
+            payload={
+                "kind": "hard_gate",
+                "subtype": "denials",
+                "run_id": row["run_id"],
+                "work_item_ref": ref,
+                "denial_count": len(denials),
+                "denials": structured_denials,
+                "choice_effects": {
+                    "do not": {"label": "不要绕过", "effect": "记录「不要绕过」，保留现有限制，不授权也不重试。", "reversible": True, "next": "无"},
+                },
+            },
             admission_class="hard_gate", work_item_id=row.get("work_item_ref"),
             run_id=row["run_id"], branch_head=_branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")))
 
@@ -1618,9 +1682,26 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
         shown.append(line)
     if len(lines) > len(shown):
         shown.append(f"- ... {len(lines) - len(shown)} more group(s) not listed; each is on its run record")
+    summary_denials = [
+        {
+            "day": day, "run_id": run, "count": n, "tool": tool or "?",
+            "command_prefix": prefix, "path_class": path_class, "kind": kind,
+        }
+        for (day, run, tool, prefix, path_class, kind), n in sorted(groups.items())[:30]
+    ]
     item = items.open(
         hitl_type="permission_admin", title=f"{len(due)} unclassified denied request(s) on {', '.join(days)}",
         body=SUMMARY_HEADER + "\n" + "\n".join(shown),
+        payload={
+            "kind": "hard_gate",
+            "subtype": "denial_summary",
+            "denial_count": len(due),
+            "days": list(days),
+            "denials": summary_denials,
+            "choice_effects": {
+                "noted": {"label": "知道了", "effect": "仅确认已知晓，不改权限，不改 run。", "reversible": True, "next": "无"},
+            },
+        },
         choices=["noted"], recommended="noted", urgency="normal", gate="GATE", hard_gate=False)
     out["items_summary"] = item["id"]
     _write_private(_summary_path(sr), json.dumps([e for e in entries if e not in due]))
@@ -3150,6 +3231,19 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
                      if rec["kind"] == "config" else
                      "It may clear by itself; if it lasts, check the pool's model, login and billing state. ")
                   + "This item closes by itself once the pool works again."),
+            payload={
+                "kind": "h6_run_question",
+                "subtype": "environment",
+                "target_label": label,
+                "scope": scope,
+                "cause": str(rec["cause"]),
+                "since": str(rec["since"]),
+                "failure_count": int(rec["failures"] or 0),
+                "source": str(rec["source"]),
+                "choice_effects": {
+                    "keep waiting": {"label": "知道了，先留着", "effect": "关闭提醒，环境恢复后会自动重试。", "reversible": True, "next": "环境恢复后自动关闭/继续"},
+                },
+            },
             choices=["keep waiting"], recommended="keep waiting", urgency="normal",
             origin={"kind": "record", "record_kind": "environment", "ref": ref}, gate="H6")
 
@@ -6326,6 +6420,17 @@ def _prepare_failed(c: _Ctx, row: dict, item_id: str, code: str) -> None:
             hitl_type="permission_admin", title=f"Item {ref} cannot be prepared ({code})",
             body=(f"Preparing a run directory for item {ref} failed {rec['count']} times in a row "
                   f"(last: {code}). The autopilot stops retrying it until this item is closed."),
+            payload={
+                "kind": "h6_run_question",
+                "subtype": "prepare_failed",
+                "run_id": row["run_id"],
+                "work_item_ref": ref,
+                "code": code,
+                "failure_count": int(rec["count"]),
+                "choice_effects": {
+                    "keep waiting": {"label": "知道了，先留着", "effect": "关闭后 autopilot 清零失败计数，下一次 tick 重新尝试准备。", "reversible": True, "next": "下一次 tick 重新 prepare"},
+                },
+            },
             choices=["keep waiting"], recommended="keep waiting", urgency="normal",
             origin=_item_origin(row["run_id"]), gate="H6")
         rec["hitl"] = item["id"]
@@ -6515,6 +6620,13 @@ def _repo_unresolvable_notice(c: _Ctx, item: dict, unresolved: list[str], count:
             "source": "autopilot:repo_not_resolvable",
             "item": item_id,
             "repos": sorted(str(r) for r in (item.get("repos") or [])),
+        },
+        payload={
+            "kind": "notice",
+            "source": "autopilot:repo_not_resolvable",
+            "work_item_ref": ref,
+            "unresolved_repos": list(unresolved),
+            "count": int(count),
         },
     )
 
@@ -7480,6 +7592,20 @@ def _dedup_notice(items: _Items, deduped: list[dict]) -> dict | None:
         title=title,
         body="\n".join(lines),
         origin={"kind": "notice", "source": "autopilot:dedup"},
+        payload={
+            "kind": "notice",
+            "source": "autopilot:dedup",
+            "count": len(deduped),
+            "items": [
+                {
+                    "ref": str(r.get("ref") or r.get("id") or ""),
+                    "target_ref": str(r.get("target_ref") or r.get("target") or ""),
+                    "match_type": str(r.get("match_type") or "dedup"),
+                    "reason": str(r.get("reason") or "duplicate"),
+                }
+                for r in deduped[:20]
+            ],
+        },
     )
 
 
@@ -7521,6 +7647,14 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
         title=f"Run {ref} finished: nothing to do (cleaned)",
         body="\n\n".join(parts),
         origin={"kind": "notice", "source": "autopilot:nothing_to_do", "run_id": row["run_id"]},
+        payload={
+            "kind": "notice",
+            "source": "autopilot:nothing_to_do",
+            "work_item_ref": ref,
+            "run_id": row["run_id"],
+            "removed_worktree": bool(removed_worktree),
+            "summary": str(outcome.get("summary") or "").strip()[:500],
+        },
     )
 
 
@@ -7929,6 +8063,15 @@ def _repro_notice(items: _Items, run_id: str, ref: str, reason: str) -> str:
         body=(f"{reason} Run {run_id}; the autopilot does not try again by itself. Add what is missing with "
               f"`delivery.py work-item edit {ref} --review --note … --by <who>` to allow one more attempt, "
               f"or record a reproduction yourself with `work-item repro`."),
+        payload={
+            "kind": "repro_notice",
+            "run_id": run_id,
+            "work_item_ref": ref,
+            "reason": reason,
+            "choice_effects": {
+                "noted": {"label": "知道了", "effect": "仅确认已知晓；真正的分拣决定需另做。", "reversible": True, "next": "无"},
+            },
+        },
         choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(run_id), gate="H1")
     return notice["id"]
 
@@ -12009,6 +12152,16 @@ def _emit_cannot_reproduce_notice(
             "run_id": rec.get("run_id"),
             "purpose": "cannot_reproduce_notice",
         },
+        payload={
+            "kind": "notice",
+            "source": "failure_triage:cannot_reproduce",
+            "work_item_ref": wi_ref,
+            "failure_key": rec["failure_key"],
+            "run_id": str(src_run),
+            "confidence": str(diag.get("confidence") or ""),
+            "root_cause": str(diag.get("root_cause") or ""),
+            "evidence": [str(e) for e in (diag.get("evidence") or [])[:5]],
+        },
         now=now,
     )
     try:
@@ -12880,6 +13033,15 @@ def _check_starvation(
             origin={
                 "kind": "notice",
                 "source": "autopilot:queue_starvation",
+            },
+            payload={
+                "kind": "notice",
+                "source": "autopilot:queue_starvation",
+                "ready_count": int(evt["ready_count"]),
+                "duration_min": float(evt["duration_min"]),
+                "threshold_min": float(evt["threshold_min"]),
+                "blocked_by_manual": evt["blocked_by_manual"],
+                "skipped_reasons": dict(evt["skipped_reasons"]) if isinstance(evt.get("skipped_reasons"), dict) else {},
             },
         )
 

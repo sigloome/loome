@@ -629,11 +629,55 @@ def triage(
                         if not has_newer:
                             suppressed = True
             if apply and not already_open and not suppressed and hitl_open is not None:
+                member_entries: list[dict[str, Any]] = []
+                cluster_hosts: list[str] = []
+                for m in members[:50]:
+                    m_meta = parse_signal_header(m)
+                    for h in m_meta["hosts"]:
+                        if h not in cluster_hosts:
+                            cluster_hosts.append(h)
+                    member_entries.append({
+                        "id": m["_id"],
+                        "label": _item_ref_label(m),
+                        "ref": str(m.get("ref") or ""),
+                        "title": str(m.get("title") or "").strip()[:160],
+                        "events": m_meta["event_count"],
+                        "hosts": m_meta["hosts"],
+                    })
+                repos_list = [target_repo] if target_repo and target_repo != "unscoped" else []
+                payload = {
+                    "kind": "telemetry_proposal",
+                    "cluster_key": key,
+                    "cluster_ref": base_cref,
+                    "signal_kind": grp["kind"],
+                    "component": grp["component"],
+                    "target_repo": target_repo,
+                    "repos": repos_list,
+                    "signal_count": len(members),
+                    "total_events": total_events,
+                    "hosts": cluster_hosts,
+                    "members": member_entries,
+                    "choice_effects": {
+                        "accept": {
+                            "label": "接受并立项",
+                            "effect": f"将该聚类创建为 {priority} 级改进工作项（auto_start=True）并归档当前 {len(members)} 条成员信号。",
+                            "reversible": True,
+                            "next": "autopilot 自动拉起分支修复",
+                        },
+                        "decline": {
+                            "label": "拒绝并归档",
+                            "effect": f"拒绝该提案并归档当前 {len(members)} 条成员信号，后续除非出现更新信号否则不再提醒。",
+                            "reversible": False,
+                            "next": "归档成员信号，不创建工作项",
+                        },
+                    },
+                }
                 opened_hitl = hitl_open(
                     hitl_type="triage_decision",
                     title=f"Telemetry proposal: {key} ({len(members)} signal(s))",
                     body=summary,
                     choices=["accept", "decline"],
+                    payload=payload,
                     origin={
                         "kind": "record",
                         "record_kind": "telemetry_cluster",

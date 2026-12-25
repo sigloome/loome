@@ -43,8 +43,9 @@ WORK_ITEMS_PER_STATE = 25
 RUN_KEYS = ("run_id", "kind", "status", "work_item_ref", "host", "pool", "task_type", "worktree", "branch",
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
             "created_at", "updated_at")
-HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at",
-             "outcome", "gate", "hard_gate", "denials", "apply_status", "review", "git_stats")
+HITL_KEYS = ("id", "hitl_type", "title", "body", "urgency", "deadline", "origin", "recommended", "choices",
+             "created_at", "updated_at", "outcome", "payload", "gate", "hard_gate", "denials", "apply_status",
+             "review", "git_stats", "quick_replies", "admission_class", "questions", "binding")
 
 
 def _iso(t: dt.datetime) -> str:

@@ -156,8 +156,10 @@ def _build_needs_and_notices(
                     "id": h["id"],
                     "hitl_type": h.get("hitl_type"),
                     "title": h.get("title"),
+                    "body": h.get("body"),
                     "urgency": h.get("urgency") or "normal",
                     "origin": origin,
+                    "payload": h.get("payload"),
                     "created_at": h.get("created_at"),
                 }
             )
@@ -170,14 +172,22 @@ def _build_needs_and_notices(
             "id": h["id"],
             "hitl_type": h.get("hitl_type"),
             "title": h.get("title"),
+            "body": h.get("body"),
             "urgency": h.get("urgency") or "normal",
             "deadline": h.get("deadline"),
             "choices": list(h.get("choices") or []),
             "recommended": h.get("recommended"),
             "origin": origin,
             "outcome": h.get("outcome"),
+            "payload": h.get("payload"),
             "gate": h.get("gate"),
+            "hard_gate": bool(h.get("hard_gate")),
+            "quick_replies": list(h.get("quick_replies") or []),
+            "admission_class": h.get("admission_class"),
+            "questions": list(h.get("questions") or []),
+            "binding": h.get("binding"),
             "created_at": h.get("created_at"),
+            "updated_at": h.get("updated_at"),
             "open": list((run or {}).get("open") or []),
         }
         if origin.get("run_id"):

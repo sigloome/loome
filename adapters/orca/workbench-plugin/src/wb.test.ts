@@ -3857,3 +3857,90 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.equal(unkCard.querySelector('.wbq-rev-banner'), null, 'unknown review/apply_status must not render blank banner')
   assert.ok(inst9.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'), 'missing batch_eligible must fail closed')
 })
+
+test('questions.js classifies telemetry_proposal and structured payloads with legacy fallback [WI-70ad9db8]', async () => {
+  const { WBQ } = await loadWBQuestions()
+  const data = {
+    questions: [
+      {
+        id: 'H-tel1',
+        status: 'open',
+        hitl_type: 'triage_decision',
+        title: 'Telemetry proposal: permission:bash:loome (2 signal(s))',
+        body: 'Fallback body text',
+        choices: ['accept', 'decline'],
+        origin: {
+          kind: 'record',
+          record_kind: 'telemetry_cluster',
+          ref: 'telemetry-cluster:abc123',
+          cluster_key: 'permission:bash:loome',
+          target_repo: 'loome',
+        },
+        payload: {
+          kind: 'telemetry_proposal',
+          cluster_key: 'permission:bash:loome',
+          target_repo: 'loome',
+          signal_count: 2,
+          total_events: 9,
+          hosts: ['codex'],
+          members: [{ id: 'wi-1', label: 'WI-1', ref: 'fp:1', title: 'perm deny', events: 5 }],
+          choice_effects: {
+            accept: { label: '接受并立项', effect: '创建 P3 修复项', reversible: true },
+            decline: { label: '拒绝并归档', effect: '归档 2 条信号', reversible: false },
+          },
+        },
+        created_at: '2026-12-25T01:00:00Z',
+      },
+      {
+        id: 'H-tel-legacy',
+        status: 'open',
+        hitl_type: 'triage_decision',
+        title: 'Telemetry proposal: nudge:edit:loome (1 signal(s))',
+        body: 'Legacy plain text body',
+        choices: ['accept', 'decline'],
+        origin: {
+          kind: 'record',
+          record_kind: 'telemetry_cluster',
+          ref: 'telemetry-cluster:def456',
+          cluster_key: 'nudge:edit:loome',
+          target_repo: 'loome',
+        },
+        created_at: '2026-12-25T02:00:00Z',
+      },
+      {
+        id: 'H-h6-struct',
+        status: 'open',
+        hitl_type: 'permission_admin',
+        gate: 'H6',
+        title: 'Run WI-1 needs a person',
+        body: '',
+        choices: ['keep waiting'],
+        origin: { kind: 'run', mode: 'question', run_id: 'run-struct' },
+        payload: { kind: 'h6_run_question', subtype: 'prepare_failed', code: 'clone_failed', failure_count: 3 },
+        created_at: '2026-12-25T03:00:00Z',
+      },
+      {
+        id: 'H-unknown',
+        status: 'open',
+        hitl_type: 'triage_decision',
+        title: 'Unknown custom question',
+        body: 'Important fallback body',
+        choices: ['ok'],
+        origin: { kind: 'record', record_kind: 'custom_kind', ref: 'c-1' },
+        created_at: '2026-12-25T04:00:00Z',
+      },
+    ],
+  }
+  const norm = WBQ.normalize(data) as Array<Record<string, unknown>>
+  const byId = new Map(norm.map((q) => [String(q.id), q]))
+  const tel = byId.get('H-tel1')!
+  assert.equal((tel.op as Record<string, unknown>).table, 'telemetry_proposal')
+  assert.equal((tel.op as Record<string, unknown>).key, 'telemetry_proposal')
+  const telLegacy = byId.get('H-tel-legacy')!
+  assert.equal((telLegacy.op as Record<string, unknown>).table, 'telemetry_proposal')
+  const h6 = byId.get('H-h6-struct')!
+  assert.equal((h6.op as Record<string, unknown>).key, 'H6:prepare')
+  assert.equal((h6.op as Record<string, unknown>).code, 'clone_failed')
+  const unk = byId.get('H-unknown')!
+  assert.equal(unk.body, 'Important fallback body')
+})

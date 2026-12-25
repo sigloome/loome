@@ -722,6 +722,22 @@ def record_proposal(
                 origin={"kind": "evolve", "ref": prop_id, "tier": effective_tier, "fingerprint": fp},
                 gate="evolve_safety" if is_hard else "evolve_review",
                 hard_gate=is_hard,
+                payload={
+                    "kind": "evolve_proposal",
+                    "proposal_id": prop_id,
+                    "risk_tier": effective_tier,
+                    "title": _sanitize_text(title.strip()),
+                    "evidence_summary": _sanitize_text(evidence_summary or ""),
+                    "changed_files": files[:30],
+                    "safety_paths": merged_safety[:30],
+                    "pareto": bool(pareto),
+                    "branch": branch or "",
+                    "choice_effects": {
+                        "approve": {"label": "批准", "effect": "记录批准，后续按流程应用该演进提案。", "reversible": True, "next": "进入应用流程"},
+                        "reject": {"label": "拒绝", "effect": "拒绝并关闭该演进提案。", "reversible": False, "next": "不再应用"},
+                        "defer": {"label": "推迟", "effect": "暂不处理，保留后续再议。", "reversible": True, "next": "保持挂起"},
+                    },
+                },
                 now=cur_now,
             )
             hitl_id = hitl_item["id"]

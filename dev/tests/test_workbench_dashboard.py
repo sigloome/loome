@@ -701,3 +701,61 @@ assert.ok(out.includes('data-choice="keep folder">保留目录</button>'));
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
         self.assertIn("OK", proc.stdout)
+
+    def test_dashboard_forwards_hitl_payload_and_body_and_ui_renders_all_kinds(self):  # [WI-70ad9db8]
+        self.seed()
+        created = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Telemetry proposal: permission:bash:loome (2 signal(s))",
+            body="Telemetry policy/permission proposal `permission:bash:loome`",
+            choices=["accept", "decline"],
+            origin={
+                "kind": "record",
+                "record_kind": "telemetry_cluster",
+                "ref": "telemetry-cluster:abc123",
+                "cluster_key": "permission:bash:loome",
+                "target_repo": "loome",
+            },
+            payload={
+                "kind": "telemetry_proposal",
+                "cluster_key": "permission:bash:loome",
+                "cluster_ref": "telemetry-cluster:abc123",
+                "signal_kind": "permission",
+                "component": "bash",
+                "target_repo": "loome",
+                "repos": ["loome"],
+                "signal_count": 2,
+                "total_events": 7,
+                "hosts": ["codex"],
+                "members": [{"id": "wi-1", "label": "WI-1", "ref": "fp:1", "title": "sig 1", "events": 4}],
+                "choice_effects": {
+                    "accept": {"label": "接受并立项", "effect": "创建 P3 工作项", "reversible": True},
+                    "decline": {"label": "拒绝并归档", "effect": "归档信号", "reversible": False},
+                },
+            },
+        )
+        vm = dashboard.build(self.sr, adapters_root=REPO / "adapters")
+        matched = [n for n in vm["needs_me"] if n["id"] == created["id"]]
+        self.assertEqual(len(matched), 1)
+        item = matched[0]
+        self.assertEqual(item["payload"]["kind"], "telemetry_proposal")
+        self.assertEqual(item["payload"]["signal_count"], 2)
+        self.assertEqual(item["payload"]["total_events"], 7)
+        self.assertIn("Telemetry policy/permission proposal", item["body"])
+        self.assertIn("updated_at", item)
+        for marker in (
+            "hitlKindMeta",
+            "renderHitlPayload",
+            "telemetry_proposal",
+            "work_item_triage",
+            "h4_branch_ready",
+            "h6_run_question",
+            "hard_gate",
+            "stop_gate",
+            "evolve_proposal",
+            "failure_escalation",
+            "repro_notice",
+            "hitl-body",
+        ):
+            self.assertIn(marker, workbench_server.INDEX_HTML)
