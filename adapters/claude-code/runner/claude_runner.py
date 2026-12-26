@@ -160,11 +160,7 @@ class ClaudeRunner:
         if request.disable_slash_commands and not request.plugin_dirs and not request.slash_command:
             argv.append("--disable-slash-commands")
         seen_dirs: set[str] = set()
-        validated_ro = (
-            []
-            if getattr(request, "restricted", False)
-            else [p for d in request.read_only_dirs if (p := _safe_read_only_dir(d)) is not None]
-        )
+        validated_ro = [p for d in request.read_only_dirs if (p := _safe_read_only_dir(d)) is not None]
         for directory in (*request.add_dirs, *validated_ro):
             d_str = str(directory)
             if d_str not in seen_dirs:

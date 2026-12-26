@@ -305,11 +305,10 @@ class AgyRunner:
                 if resolved_rule not in deny:
                     deny.append(resolved_rule)
         validated_ro_dirs: list[Path] = []
-        if not request.restricted:
-            for ro_dir in request.read_only_dirs:
-                safe_dir = _safe_read_only_dir(ro_dir, raw_home, resolved_home, denied_targets)
-                if safe_dir is not None and safe_dir not in validated_ro_dirs:
-                    validated_ro_dirs.append(safe_dir)
+        for ro_dir in request.read_only_dirs:
+            safe_dir = _safe_read_only_dir(ro_dir, raw_home, resolved_home, denied_targets)
+            if safe_dir is not None and safe_dir not in validated_ro_dirs:
+                validated_ro_dirs.append(safe_dir)
 
         seen_dirs: set[str] = set()
         for directory in (*request.add_dirs, *validated_ro_dirs):
@@ -321,7 +320,8 @@ class AgyRunner:
         if read_only:
             # `--disable-slash-commands` neutralizes `--mode plan` in agy 1.6.1; omit it here and
             # enforce hard read-only at the engine permission layer via `permissions.allow`
-            # (empty when `restricted`, else only safe `read_file(<abs-path>)` rules) and `permissions.deny`.
+            # (empty when `restricted` with no `read_only_dirs`; validated `read_only_dirs`
+            # append only `read_file(<safe_dir>)`) and `permissions.deny`.
             argv.extend(["--mode", "plan"])
             settings["toolPermission"] = "request-review"
             settings["agentMode"] = "plan"
@@ -330,21 +330,19 @@ class AgyRunner:
                 if rule not in deny:
                     deny.append(rule)
             perms["deny"] = deny
-            if request.restricted:
-                perms["allow"] = []
-            else:
+            allow: list[str] = []
+            if not request.restricted:
                 raw_allow = perms.get("allow")
                 req_allow = [r for r in raw_allow if isinstance(r, str)] if isinstance(raw_allow, list) else []
-                allow: list[str] = []
                 for rule in (*req_allow, *user_perms["allow"]):
                     safe = _safe_read_only_allow_rule(rule, raw_home, resolved_home, denied_targets)
                     if safe and safe not in allow:
                         allow.append(safe)
-                for safe_dir in validated_ro_dirs:
-                    rule = f"read_file({safe_dir})"
-                    if rule not in allow:
-                        allow.append(rule)
-                perms["allow"] = allow
+            for safe_dir in validated_ro_dirs:
+                rule = f"read_file({safe_dir})"
+                if rule not in allow:
+                    allow.append(rule)
+            perms["allow"] = allow
             settings["permissions"] = perms
         else:
             if validated_ro_dirs:

@@ -810,24 +810,13 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         self.assertIn("file-read tool", prep_prompt)
         self.assertEqual(sa_prep["read_only_dirs"], [str(media_mod.attachments_dir_for(self.sr, item_res["alias"]).resolve())])
 
-        # Verify RunnerRequest & all 3 runners handle read_only_dirs cleanly:
-        # - restricted=True (prep) keeps permissions.allow == [] and omits read_only_dirs from --add-dir
-        # - restricted=False read-only grants read_file + --add-dir
-        req_prep = quota_runs._start_request({**sa_prep, "write_access": False}, prep_prompt, None)
-        self.assertEqual(req_prep.read_only_dirs, (Path(sa_prep["read_only_dirs"][0]),))
-        prep_agy_argv = agy_runner.AgyRunner().build_argv(req_prep, binary="/bin/agy")
-        self.assertNotIn("--add-dir", prep_agy_argv)
-        prep_agy_settings = json.loads(prep_agy_argv[prep_agy_argv.index("--settings") + 1])
-        self.assertEqual(prep_agy_settings["permissions"]["allow"], [])
-        prep_claude_argv = claude_runner.ClaudeRunner().build_argv(req_prep, binary="/bin/claude")
-        self.assertNotIn("--add-dir", prep_claude_argv)
-
-        req_ro = RunnerRequest(
-            prompt=prep_prompt, cwd=req_prep.cwd, write_access=False, restricted=False,
-            read_only_dirs=req_prep.read_only_dirs,
-        )
+        # Verify RunnerRequest & all 3 runners mount validated read_only_dirs in live autopilot prep (restricted=True):
+        req_ro = quota_runs._start_request({**sa_prep, "write_access": False}, prep_prompt, None)
+        self.assertTrue(req_ro.restricted)
+        self.assertEqual(req_ro.read_only_dirs, (Path(sa_prep["read_only_dirs"][0]),))
         agy_argv = agy_runner.AgyRunner().build_argv(req_ro, binary="/bin/agy")
         self.assertIn("--add-dir", agy_argv)
+        self.assertEqual(agy_argv[agy_argv.index("--add-dir") + 1], sa_prep["read_only_dirs"][0])
         agy_settings = json.loads(agy_argv[agy_argv.index("--settings") + 1])
         self.assertEqual(agy_settings["permissions"]["allow"], [f"read_file({Path(sa_prep['read_only_dirs'][0]).resolve()})"])
         self.assertIn("command(regex:.*)", agy_settings["permissions"]["deny"])
@@ -905,7 +894,7 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         self.assertNotIn("local_path", ml["attachments"][0])
 
         # AgyRunner and ClaudeRunner must omit rejected/sensitive/ancestor/symlink/non-dir
-        # read_only_dirs from BOTH permissions.allow AND --add-dir even when restricted=False.
+        # read_only_dirs from BOTH permissions.allow AND --add-dir (regardless of restricted).
         secrets_file = self.home / ".loome" / "secrets.env"
         secrets_file.parent.mkdir(parents=True, exist_ok=True)
         secrets_file.write_text("SECRET=1\n", encoding="utf-8")
@@ -916,44 +905,63 @@ class AutopilotAndRunnerMediaTests(unittest.TestCase):
         real_ok.mkdir()
         sym_dir = self.tmp / "sym-dir"
         sym_dir.symlink_to(real_ok)
-        bad_ro_req = RunnerRequest(
-            prompt="p", cwd=self.repo, write_access=False, restricted=False,
-            read_only_dirs=(secrets_file, ssh_dir, loome_dir, sym_dir, self.home, Path("/")),
-        )
-        bad_agy_argv = agy_runner.AgyRunner().build_argv(bad_ro_req, binary="/bin/agy")
-        self.assertNotIn("--add-dir", bad_agy_argv)
-        bad_settings = json.loads(bad_agy_argv[bad_agy_argv.index("--settings") + 1])
-        self.assertEqual(bad_settings["permissions"]["allow"], [])
+        for restr in (False, True):
+            bad_ro_req = RunnerRequest(
+                prompt="p", cwd=self.repo, write_access=False, restricted=restr,
+                read_only_dirs=(secrets_file, ssh_dir, loome_dir, sym_dir, self.home, Path("/")),
+            )
+            bad_agy_argv = agy_runner.AgyRunner().build_argv(bad_ro_req, binary="/bin/agy")
+            self.assertNotIn("--add-dir", bad_agy_argv)
+            bad_settings = json.loads(bad_agy_argv[bad_agy_argv.index("--settings") + 1])
+            self.assertEqual(bad_settings["permissions"]["allow"], [])
 
-        bad_claude_argv = claude_runner.ClaudeRunner().build_argv(bad_ro_req, binary="/bin/claude")
-        self.assertNotIn("--add-dir", bad_claude_argv)
+            bad_claude_argv = claude_runner.ClaudeRunner().build_argv(bad_ro_req, binary="/bin/claude")
+            self.assertNotIn("--add-dir", bad_claude_argv)
 
-        # restricted=True keeps permissions.allow == [] and omits read_only_dirs from --add-dir even for valid dirs.
-        restr_req = RunnerRequest(
+        # restricted=True with read_only_dirs=() (apply_review boundary): permissions.allow == [] and zero --add-dir.
+        restr_empty_req = RunnerRequest(
             prompt="p", cwd=self.repo, write_access=False, restricted=True,
-            read_only_dirs=(real_ok,),
+            read_only_dirs=(),
         )
-        restr_agy_argv = agy_runner.AgyRunner().build_argv(restr_req, binary="/bin/agy")
-        self.assertNotIn("--add-dir", restr_agy_argv)
-        restr_settings = json.loads(restr_agy_argv[restr_agy_argv.index("--settings") + 1])
-        self.assertEqual(restr_settings["permissions"]["allow"], [])
-        restr_claude_argv = claude_runner.ClaudeRunner().build_argv(restr_req, binary="/bin/claude")
-        self.assertNotIn("--add-dir", restr_claude_argv)
+        restr_empty_agy = agy_runner.AgyRunner().build_argv(restr_empty_req, binary="/bin/agy")
+        self.assertNotIn("--add-dir", restr_empty_agy)
+        restr_empty_settings = json.loads(restr_empty_agy[restr_empty_agy.index("--settings") + 1])
+        self.assertEqual(restr_empty_settings["permissions"]["allow"], [])
+        restr_empty_claude = claude_runner.ClaudeRunner().build_argv(restr_empty_req, binary="/bin/claude")
+        self.assertNotIn("--add-dir", restr_empty_claude)
 
-        # write_access=True with read_only_dirs enforces write deny rules on both AgyRunner and ClaudeRunner.
+        # restricted=True with mixed (valid att_dir + rejected secrets_file/ssh/symlink) mounts ONLY valid dir.
+        resolved_ok = real_ok.resolve()
+        restr_mixed_req = RunnerRequest(
+            prompt="p", cwd=self.repo, write_access=False, restricted=True,
+            read_only_dirs=(real_ok, secrets_file, ssh_dir, sym_dir),
+        )
+        mixed_agy = agy_runner.AgyRunner().build_argv(restr_mixed_req, binary="/bin/agy")
+        mixed_add_dirs = [mixed_agy[i + 1] for i, a in enumerate(mixed_agy) if a == "--add-dir"]
+        self.assertEqual(mixed_add_dirs, [str(resolved_ok)])
+        mixed_settings = json.loads(mixed_agy[mixed_agy.index("--settings") + 1])
+        self.assertEqual(mixed_settings["permissions"]["allow"], [f"read_file({resolved_ok})"])
+
+        mixed_claude = claude_runner.ClaudeRunner().build_argv(restr_mixed_req, binary="/bin/claude")
+        mixed_claude_dirs = [mixed_claude[i + 1] for i, a in enumerate(mixed_claude) if a == "--add-dir"]
+        self.assertEqual(mixed_claude_dirs, [str(resolved_ok)])
+
+        # write_access=True with restricted=True (live autopilot repro/implement via _start_request) mounts ONLY
+        # validated read_only_dirs and enforces write-deny rules on both AgyRunner and ClaudeRunner.
         rw_req = RunnerRequest(
-            prompt="p", cwd=self.repo, write_access=True, restricted=False,
-            read_only_dirs=(real_ok,),
+            prompt="p", cwd=self.repo, write_access=True, restricted=True,
+            read_only_dirs=(real_ok, secrets_file),
         )
         rw_agy_argv = agy_runner.AgyRunner().build_argv(rw_req, binary="/bin/agy")
-        self.assertIn("--add-dir", rw_agy_argv)
+        rw_agy_dirs = [rw_agy_argv[i + 1] for i, a in enumerate(rw_agy_argv) if a == "--add-dir"]
+        self.assertEqual(rw_agy_dirs, [str(resolved_ok)])
         rw_settings = json.loads(rw_agy_argv[rw_agy_argv.index("--settings") + 1])
-        resolved_ok = real_ok.resolve()
         self.assertIn(f"write_file({resolved_ok})", rw_settings["permissions"]["deny"])
         self.assertNotIn("allow", rw_settings["permissions"])
 
         rw_claude_argv = claude_runner.ClaudeRunner().build_argv(rw_req, binary="/bin/claude")
-        self.assertIn("--add-dir", rw_claude_argv)
+        rw_claude_dirs = [rw_claude_argv[i + 1] for i, a in enumerate(rw_claude_argv) if a == "--add-dir"]
+        self.assertEqual(rw_claude_dirs, [str(resolved_ok)])
         disallowed = rw_claude_argv[rw_claude_argv.index("--disallowedTools") + 1]
         posix_ok = resolved_ok.as_posix().lstrip("/")
         self.assertIn(f"Edit(/{posix_ok}/**)", disallowed)
