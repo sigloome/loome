@@ -58,22 +58,30 @@ while [ "$#" -gt 0 ]; do
 done
 
 out=$(mktemp "${TMPDIR:-/tmp}/loome-check.XXXXXX")
+printed=0
+child=""
 cleanup() {
   rm -f "$out"
 }
 on_signal() {
   sig_code=$1
-  if [ -n "${out:-}" ] && [ -r "$out" ]; then
+  sig_name=$2
+  if [ -n "${child:-}" ]; then
+    kill -"$sig_name" "$child" 2>/dev/null || true
+    wait "$child" 2>/dev/null || true
+  fi
+  if [ "$printed" -eq 0 ] && [ -n "${out:-}" ] && [ -r "$out" ] && [ -s "$out" ]; then
+    printed=1
     cat "$out" || true
   fi
   cleanup
-  trap - EXIT HUP INT TERM
+  trap - HUP INT TERM EXIT
   exit "$sig_code"
 }
 trap 'cleanup' EXIT
-trap 'on_signal 129' HUP
-trap 'on_signal 130' INT
-trap 'on_signal 143' TERM
+trap 'on_signal 129 HUP' HUP
+trap 'on_signal 130 INT' INT
+trap 'on_signal 143 TERM' TERM
 status=0
 used_runner=0
 if [ -f "$root/dev/run_tests.py" ]; then
@@ -91,12 +99,18 @@ if [ -f "$root/dev/run_tests.py" ]; then
   if [ -n "$escalate_flag" ]; then
     set -- "$@" "$escalate_flag"
   fi
-  "$@" >"$out" 2>&1 || status=$?
+  "$@" >"$out" 2>&1 &
+  child=$!
+  wait "$child" || status=$?
 else
-  python3 -B -m unittest discover -s dev/tests >"$out" 2>&1 || status=$?
+  python3 -B -m unittest discover -s dev/tests >"$out" 2>&1 &
+  child=$!
+  wait "$child" || status=$?
 fi
 
-if [ -r "$out" ]; then
+trap - HUP INT TERM
+if [ "$printed" -eq 0 ] && [ -r "$out" ]; then
+  printed=1
   cat "$out"
 fi
 ran=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "$out" | tail -n 1)

@@ -1606,6 +1606,36 @@ def _git(worktree: str | Path, *args: str, timeout: int = 30) -> subprocess.Comp
         return None
 
 
+_HEX_SHA_RE = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
+
+
+def _read_regular_single_line(path: Path, limit: int = 512) -> tuple[bool, str]:
+    """Safely read a single line from a regular non-symlink file without blocking on FIFOs."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return False, ""
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return False, ""
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return False, ""
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            line = fh.readline(limit)
+            if fh.read(1):
+                return False, ""
+            return True, line.rstrip("\r\n")
+    except (OSError, UnicodeDecodeError):
+        return False, ""
+
+
 def _read_git_head_branch(worktree: Path) -> tuple[bool, str | None]:
     """Read branch from `.git/HEAD` directly without spawning git.
 
@@ -1620,37 +1650,46 @@ def _read_git_head_branch(worktree: Path) -> tuple[bool, str | None]:
     if git_entry.is_dir():
         git_dir = git_entry
     elif git_entry.is_file():
-        try:
-            fd = os.open(str(git_entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, "r", encoding="utf-8") as fh:
-                line = fh.readline().strip()
-        except (OSError, UnicodeDecodeError):
+        ok_git, raw_line = _read_regular_single_line(git_entry)
+        if not ok_git:
             return False, None
+        line = raw_line.strip()
         if not line.startswith("gitdir:"):
             return False, None
         raw_dir = line[len("gitdir:"):].strip()
         if not raw_dir:
             return False, None
         cand = Path(raw_dir)
-        git_dir = cand if cand.is_absolute() else (worktree / cand)
+        if cand.is_absolute():
+            git_dir = cand
+        else:
+            cur = worktree
+            for part in cand.parts:
+                if part in ("", "."):
+                    continue
+                cur = cur / part
+                if cur.is_symlink():
+                    return False, None
+            git_dir = cur
     if git_dir is None or git_dir.is_symlink() or not git_dir.is_dir():
         return False, None
     head_file = git_dir / "HEAD"
-    if head_file.is_symlink():
+    commondir_file = git_dir / "commondir"
+    objects_dir = git_dir / "objects"
+    if head_file.is_symlink() or commondir_file.is_symlink() or objects_dir.is_symlink():
         return False, None
-    try:
-        fd = os.open(str(head_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
-            head_txt = fh.read(512).strip()
-    except (OSError, UnicodeDecodeError):
+    if not (objects_dir.is_dir() or commondir_file.is_file()):
         return False, None
-    if not head_txt:
+    ok_head, head_txt = _read_regular_single_line(head_file)
+    if not ok_head or not head_txt:
         return False, None
     prefix = "ref: refs/heads/"
     if head_txt.startswith(prefix):
         branch = head_txt[len(prefix):].strip()
-        return (True, branch) if branch else (False, None)
-    return True, None
+        if not branch or any(ord(c) < 32 or ord(c) == 127 for c in branch):
+            return False, None
+        return True, branch
+    return (True, None) if _HEX_SHA_RE.match(head_txt.strip()) else (False, None)
 
 
 def _git_branch(worktree: str | None) -> str | None:
@@ -1867,6 +1906,32 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
         out["manual"].append({"run_id": row["run_id"], "code": code})
 
 
+def _total_ahead_for_run(row: dict, ap: dict | None = None) -> int:
+    """Total commits ahead of base across all repo entries for a run."""
+    run_ap = ap if ap is not None else _ap(_sa(row))
+    total_ahead = 0
+    for entry in _repo_entries(row, run_ap):
+        ahead = _ahead_count(entry.get("clone"), entry.get("base"))
+        if ahead is not None and ahead > 0:
+            total_ahead += ahead
+    return total_ahead
+
+
+def _is_truly_empty_worktree(row: dict, ap: dict, report: dict | None, *, wt_missing: bool = False) -> bool:
+    """Return True only when a run has no local commits/files, no commits ahead, and no brought-back SHAs."""
+    if ap.get("brought_back_shas"):
+        return False
+    if wt_missing:
+        return True
+    if report is None:
+        return False
+    return (
+        int(report.get("commits") or 0) == 0
+        and int(report.get("files") or 0) == 0
+        and _total_ahead_for_run(row, ap) == 0
+    )
+
+
 def _handle_manual_timeout_or_runner(
     sr: Path,
     store: RunStore,
@@ -1907,13 +1972,9 @@ def _handle_manual_timeout_or_runner(
         return False
     commits = 0 if wt_missing else int(report.get("commits") or 0)
     files = 0 if wt_missing else int(report.get("files") or 0)
-    total_ahead = 0
-    if not wt_missing:
-        for entry in _repo_entries(row, ap):
-            ahead = _ahead_count(entry.get("clone"), entry.get("base"))
-            if ahead is not None and ahead > 0:
-                total_ahead += ahead
+    total_ahead = 0 if wt_missing else _total_ahead_for_run(row, ap)
     has_brought_back = bool(ap.get("brought_back_shas"))
+    is_empty = _is_truly_empty_worktree(row, ap, report, wt_missing=wt_missing)
     if code == "no_commits":
         silent_empty_outcome = (
             not (isinstance(outcome, dict) and outcome.get("structured"))
@@ -1921,9 +1982,9 @@ def _handle_manual_timeout_or_runner(
             and not str((outcome or {}).get("message") or "").strip()
             and _result_file(sr, row, run_outcome.RESULT_FILE) is None
         )
-        if not (commits == 0 and total_ahead == 0 and files == 0 and not has_brought_back and silent_empty_outcome):
+        if not (is_empty and silent_empty_outcome):
             return False
-    if commits == 0 and total_ahead == 0 and files == 0 and not has_brought_back:
+    if is_empty:
         old_wt = wt
         retries = int(ap.get("auto_empty_retries") or 0)
         max_empty_retries = 1 if code == "no_commits" else 2
@@ -2989,10 +3050,9 @@ def pre_hitl_guard(
         has_hold = bool(row_ap.get("hold_messages")) and not ignore_hold_messages
         if not excluded and not has_hold and not _has_undelivered_answer(sr, row, outcome) and not _queued_messages(sr, row["run_id"]):
             wt = row.get("worktree")
-            if not wt or not Path(wt).exists():
-                return False, "empty_worktree"
-            report = _work_report(row, row_ap)
-            if report is not None and int(report.get("commits") or 0) == 0 and int(report.get("files") or 0) == 0:
+            wt_missing = not wt or not Path(wt).exists()
+            report = None if wt_missing else _work_report(row, row_ap)
+            if _is_truly_empty_worktree(row, row_ap, report, wt_missing=wt_missing):
                 return False, "empty_worktree"
     return True, None
 
@@ -3071,7 +3131,7 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                         wt = row.get("worktree")
                         wt_missing = not wt or not Path(wt).exists()
                         report = None if wt_missing else _work_report(row, ap)
-                        if wt_missing or (report is not None and report["commits"] == 0 and report["files"] == 0):
+                        if _is_truly_empty_worktree(row, ap, report, wt_missing=wt_missing):
                             ap["cleaned"] = True
                             ap["processed"] = "done"
                             if store.transition(
@@ -4819,6 +4879,21 @@ def _merge_read_only_dirs(sa: dict, extra_dirs: list[str]) -> None:
         sa["read_only_dirs"] = merged
 
 
+def _research_read_only_dir(sr: Path) -> list[str]:
+    """Return `[resolved_research_dir]` when `<state-root>/research` is a real directory."""
+    if sr.is_symlink():
+        return []
+    research_dir = sr / "research"
+    if not research_dir.is_symlink() and research_dir.is_dir():
+        try:
+            resolved_research = research_dir.resolve()
+            if resolved_research.parent == sr.resolve():
+                return [str(resolved_research)]
+        except OSError:
+            return []
+    return []
+
+
 def _materialize_item_media(c: _Ctx, item: dict) -> tuple[str, list[str]]:
     """Materialize item attachments into `<state-root>/attachments/` and return `(prompt_block, read_only_dirs)`."""
     links = [str(u).strip() for u in (item.get("links") or ()) if isinstance(u, str) and str(u).strip()]
@@ -4902,14 +4977,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    research_dir = c.sr / "research"
-    if not research_dir.is_symlink() and research_dir.is_dir():
-        try:
-            resolved_research = research_dir.resolve()
-            if resolved_research.parent == c.sr.resolve():
-                extra_dirs = [*extra_dirs, str(resolved_research)]
-        except OSError:
-            pass
+    extra_dirs = [*extra_dirs, *_research_read_only_dir(c.sr)]
     _merge_read_only_dirs(sa, extra_dirs)
     if prep["plain"]:
         summary += (f"Workspace note: this directory is not a git repository; "
@@ -5157,14 +5225,7 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    research_dir = c.sr / "research"
-    if not research_dir.is_symlink() and research_dir.is_dir():
-        try:
-            resolved_research = research_dir.resolve()
-            if resolved_research.parent == c.sr.resolve():
-                extra_dirs = [*extra_dirs, str(resolved_research)]
-        except OSError:
-            pass
+    extra_dirs = [*extra_dirs, *_research_read_only_dir(c.sr)]
     _merge_read_only_dirs(sa, extra_dirs)
     guidance = _pop_repro_guidance(c.sr, item["id"])
     if guidance:
@@ -5262,14 +5323,7 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
-    research_dir = c.sr / "research"
-    if not research_dir.is_symlink() and research_dir.is_dir():
-        try:
-            resolved_research = research_dir.resolve()
-            if resolved_research.parent == c.sr.resolve():
-                extra_dirs = [*extra_dirs, str(resolved_research)]
-        except OSError:
-            pass
+    extra_dirs = [*extra_dirs, *_research_read_only_dir(c.sr)]
     _merge_read_only_dirs(sa, extra_dirs)
     if unresolvable:
         summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
@@ -8190,6 +8244,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                                 start_args=sa,
                                                 exclude_custody=("releasing", "released")):
                             continue
+                        if code == "no_commits":
+                            cur_row = store.get_run(row["run_id"])
+                            if cur_row is not None and _handle_manual_timeout_or_runner(
+                                sr, store, cur_row, sa, ap, code, out, now,
+                            ):
+                                continue
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         guard_row = store.get_run(row["run_id"]) or row
@@ -8324,6 +8384,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                                 start_args=sa,
                                                 exclude_custody=("releasing", "released")):
                             continue
+                        if code == "no_commits":
+                            cur_row = store.get_run(row["run_id"])
+                            if cur_row is not None and _handle_manual_timeout_or_runner(
+                                sr, store, cur_row, sa, ap, code, out, now,
+                            ):
+                                continue
                         final = "manual"
                         out["manual"].append({"run_id": row["run_id"], "code": code})
                         guard_row = store.get_run(row["run_id"]) or row
@@ -9527,8 +9593,7 @@ def _batched_full_suite_phase(
                     })
                 summary["repos"][repo_name] = entry
             else:
-                batched_cfg = rc.get("batched") if isinstance(rc.get("batched"), dict) else {}
-                jobs_cfg = batched_cfg.get("jobs")
+                jobs_cfg = (decision.get("timings") or {}).get("jobs")
                 jobs = jobs_cfg if isinstance(jobs_cfg, int) and not isinstance(jobs_cfg, bool) and jobs_cfg > 0 else None
                 launched = _launch_batched_full_suite_async(
                     sr,
@@ -11113,37 +11178,32 @@ def _check_starvation(
         1 for s in out.get("skipped") or []
         if isinstance(s, dict) and s.get("reason") == "blocked_by_manual_run"
     )
-    unstartable_skips = sum(
-        1 for s in out.get("skipped") or []
-        if isinstance(s, dict) and s.get("reason") in ("repo_not_resolvable",)
-    )
     skipped_reasons: dict[str, int] = {}
     for s in out.get("skipped") or []:
         if isinstance(s, dict) and s.get("reason"):
             reason = str(s["reason"])
             skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
-    effective_ready = max(0, ready_auto_start - unstartable_skips)
-    effective_startable = max(0, effective_ready - blocked_by_manual)
+    is_synthetic_closed = cached_ready is None and running == 0 and not decision.admit
+    effective_blocked = 0 if is_synthetic_closed else blocked_by_manual
+    effective_startable = max(0, ready_auto_start - effective_blocked)
     adm_cfg = cfg.get("admission") or {}
-    if effective_startable <= 0 and running == 0 and not active_maint:
-        starvation.reset(sr)
-        evt = None
-    else:
-        evt = starvation.check(
-            sr,
-            ready_auto_start=effective_ready,
-            admit=bool(decision.admit),
-            running=running,
-            active_maintenance=1 if active_maint else 0,
-            blocked_by_manual=blocked_by_manual,
-            skipped_reasons=skipped_reasons,
-            threshold_min=adm_cfg.get("starvation_threshold_min", starvation.DEFAULT_THRESHOLD_MIN),
-            cooldown_min=adm_cfg.get("starvation_cooldown_min", starvation.DEFAULT_COOLDOWN_MIN),
-            now=now,
-            record=True,
-        )
+    evt = starvation.check(
+        sr,
+        ready_auto_start=ready_auto_start,
+        admit=bool(decision.admit),
+        running=running,
+        active_maintenance=1 if active_maint else 0,
+        blocked_by_manual=effective_blocked,
+        unstartable=0,
+        skipped_reasons=skipped_reasons,
+        threshold_min=adm_cfg.get("starvation_threshold_min", starvation.DEFAULT_THRESHOLD_MIN),
+        cooldown_min=adm_cfg.get("starvation_cooldown_min", starvation.DEFAULT_COOLDOWN_MIN),
+        now=now,
+        record=True,
+    )
     if evt is None:
-        if running > 0 or active_maint or effective_startable <= 0:
+        has_real_ready = not is_synthetic_closed and (cached_ready is not None or running == 0)
+        if running > 0 or active_maint or (has_real_ready and effective_startable <= 0):
             close_reason = "running_active" if running > 0 else ("maintenance_active" if active_maint else "no_startable_items")
             for notice in hitl.list_items(sr, status="open", include_notices=True):
                 origin = notice.get("origin") or {}
@@ -11169,11 +11229,12 @@ def _check_starvation(
             if isinstance(evt.get("skipped_reasons"), dict) and evt["skipped_reasons"]
             else "none"
         )
+        startable = evt.get("startable_count", evt["ready_count"])
         items.open(
             hitl_type="triage_decision",
-            title=f"Queue starvation: {evt['ready_count']} ready item(s) idle for {evt['duration_min']:.0f} min",
+            title=f"Queue starvation: {startable} ready item(s) idle for {evt['duration_min']:.0f} min",
             body=(
-                f"Autopilot observed {evt['ready_count']} ready auto-start item(s) with admission open, "
+                f"Autopilot observed {startable} ready auto-start item(s) with admission open, "
                 f"0 running background runs, and no active maintenance for {evt['duration_min']:.1f} min "
                 f"(threshold {evt['threshold_min']:.0f} min).\n"
                 f"Blocked by manual: {evt['blocked_by_manual']}.\n"

@@ -283,7 +283,7 @@ def effective_timings(batched_cfg: dict[str, Any] | None, state: dict[str, Any] 
             else 0.0
         )
         escalated = max(base_timeout * 1.5, last_dur * 1.5)
-        full_timeout_s = float(min(7200.0, max(base_timeout, math.ceil(escalated))))
+        full_timeout_s = float(max(base_timeout, min(7200.0, math.ceil(escalated))))
     else:
         full_timeout_s = base_timeout
 

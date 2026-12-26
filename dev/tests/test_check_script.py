@@ -121,6 +121,52 @@ class CheckScriptTests(unittest.TestCase):
         self.assertIn("PARTIAL_TEST_OUTPUT_MARKER", stdout)
         self.assertNotIn("No such file or directory", stderr)
 
+    def test_direct_sigterm_to_sh_forwards_to_child_and_prints_once(self):
+        import os
+        import signal
+        import time
+
+        ready = tempfile.NamedTemporaryFile(prefix="loome-direct-sigterm-", delete=False)
+        ready_path = Path(ready.name)
+        ready.close()
+        ready_path.unlink(missing_ok=True)
+        self.addCleanup(ready_path.unlink, True)
+
+        body = (
+            "        import time\n"
+            "        from pathlib import Path\n"
+            "        print('DIRECT_SIGTERM_MARKER', flush=True)\n"
+            f"        Path({str(ready_path)!r}).write_text('ready')\n"
+            "        time.sleep(10)\n"
+        )
+        root = self.tree(body)
+        proc = subprocess.Popen(
+            ["sh", str(root / "dev/check.sh")],
+            cwd=root.parent,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while not ready_path.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertTrue(ready_path.exists(), "test process did not become ready in time")
+            proc.send_signal(signal.SIGTERM)
+            stdout, stderr = proc.communicate(timeout=5)
+        finally:
+            if proc.poll() is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait()
+
+        self.assertEqual(proc.returncode, 143, stdout + stderr)
+        self.assertEqual(stdout.count("DIRECT_SIGTERM_MARKER"), 1)
+        self.assertNotIn("No such file or directory", stderr)
+
 
 class CheckScriptParallelTests(unittest.TestCase):
     """dev/check.sh wired to dev/run_tests.py (--full, --changed, --jobs)."""

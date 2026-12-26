@@ -55,9 +55,15 @@ class AutopilotAnomaliesTests(unittest.TestCase):
         self.home.mkdir()
         self.sr = self.tmp / "state"
         self.sr.mkdir()
+        self.codex_home = self.tmp / "codex_home"
+        self.codex_home.mkdir()
         self._env_patch = mock.patch.dict(
             os.environ,
-            {"HOME": str(self.home), "LOOME_STATE_ROOT": str(self.sr)},
+            {
+                "HOME": str(self.home),
+                "LOOME_STATE_ROOT": str(self.sr),
+                "CODEX_HOME": str(self.codex_home),
+            },
             clear=False,
         )
         self._env_patch.start()
@@ -305,8 +311,37 @@ class AutopilotAnomaliesTests(unittest.TestCase):
         sym_repo = self.tmp / "sym-repo"
         sym_repo.mkdir()
         (sym_repo / ".git").mkdir()
+        (sym_repo / ".git" / "objects").mkdir()
         (sym_repo / ".git" / "HEAD").symlink_to(repo / ".git" / "HEAD")
         handled, _ = autopilot._read_git_head_branch(sym_repo)
+        self.assertFalse(handled)
+
+        # Intermediate symlink in relative gitdir: must refuse direct read.
+        real_gitdir = self.tmp / "real-gitdir"
+        real_gitdir.mkdir()
+        (real_gitdir / "objects").mkdir()
+        (real_gitdir / "HEAD").write_text("ref: refs/heads/feat/sym\n", encoding="utf-8")
+        inter_wt = self.tmp / "inter-wt"
+        inter_wt.mkdir()
+        (inter_wt / "link_sub").symlink_to(real_gitdir)
+        (inter_wt / ".git").write_text("gitdir: link_sub\n", encoding="utf-8")
+        handled, _ = autopilot._read_git_head_branch(inter_wt)
+        self.assertFalse(handled)
+
+        # Multiline HEAD must fall back to git.
+        multi_repo = self.tmp / "multi-repo"
+        multi_repo.mkdir()
+        (multi_repo / ".git" / "objects").mkdir(parents=True)
+        (multi_repo / ".git" / "HEAD").write_text("ref: refs/heads/main\nextra\n", encoding="utf-8")
+        handled, _ = autopilot._read_git_head_branch(multi_repo)
+        self.assertFalse(handled)
+
+        # Non-hex garbage HEAD must fall back to git.
+        garbage_repo = self.tmp / "garbage-repo"
+        garbage_repo.mkdir()
+        (garbage_repo / ".git" / "objects").mkdir(parents=True)
+        (garbage_repo / ".git" / "HEAD").write_text("not-a-valid-sha\n", encoding="utf-8")
+        handled, _ = autopilot._read_git_head_branch(garbage_repo)
         self.assertFalse(handled)
 
     def test_git_retries_once_on_timeout_expired(self):
@@ -411,15 +446,160 @@ class AutopilotAnomaliesTests(unittest.TestCase):
         self.assertEqual(len(open_notices), 1)
         self.assertNotEqual(open_notices[0]["id"], old_notice["id"])
 
-        # When all ready items are repo_not_resolvable, starvation is inactive and auto-closes open notice.
+        # repo_not_resolvable has no HITL card and MUST still count as starvation (WI-55bbcdff).
         out3 = {"skipped": [{"item": "WI-S1", "reason": "repo_not_resolvable"}], "closed_questions": []}
         autopilot._check_starvation(self.sr, store, items, cfg, dec, None, None, None, NOW + dt.timedelta(minutes=1), out3, cached_ready=ready)
+        open_still = [
+            i for i in hitl.list_items(self.sr, status="open", include_notices=True)
+            if (i.get("origin") or {}).get("source") == "autopilot:queue_starvation"
+        ]
+        self.assertEqual(len(open_still), 1)
+        self.assertFalse(any(c["reason"] == "no_startable_items" for c in out3["closed_questions"]))
+
+        # When all ready items are blocked_by_manual_run, starvation clears and auto-closes open notice.
+        out4 = {"skipped": [{"item": "WI-S1", "reason": "blocked_by_manual_run"}], "closed_questions": []}
+        autopilot._check_starvation(self.sr, store, items, cfg, dec, None, None, None, NOW + dt.timedelta(minutes=2), out4, cached_ready=ready)
         open_after = [
             i for i in hitl.list_items(self.sr, status="open", include_notices=True)
             if (i.get("origin") or {}).get("source") == "autopilot:queue_starvation"
         ]
         self.assertEqual(open_after, [])
-        self.assertTrue(any(c["reason"] == "no_startable_items" for c in out3["closed_questions"]))
+        self.assertTrue(any(c["reason"] == "no_startable_items" for c in out4["closed_questions"]))
+
+    def test_check_starvation_preserves_cooldown_and_notice_when_admission_closed(self):
+        store = RunStore(quota_runs.db_path(self.sr))
+        items = autopilot._Items(self.sr, {}, NOW)
+        cfg = {"admission": {"starvation_threshold_min": 10, "starvation_cooldown_min": 60}}
+        dec_open = admission.Decision(admit=True, reasons=[], readings={})
+        dec_closed = admission.Decision(admit=False, reasons=["cpu_high"], readings={})
+        ready = [{"id": "WI-S2", "auto_start": True}]
+
+        # Trigger initial starvation notice at T=0 -> T+15m.
+        autopilot._check_starvation(
+            self.sr, store, items, cfg, dec_open, None, None, None,
+            NOW - dt.timedelta(minutes=15), {"skipped": [], "closed_questions": []}, cached_ready=ready,
+        )
+        autopilot._check_starvation(
+            self.sr, store, items, cfg, dec_open, None, None, None,
+            NOW, {"skipped": [], "closed_questions": []}, cached_ready=ready,
+        )
+
+        # Admission closes and cached_ready is None (even with a blocked_by_manual_run skip):
+        # cooldown and open notice must both be preserved.
+        out_closed = {"skipped": [{"item": "WI-OTHER", "reason": "blocked_by_manual_run"}], "closed_questions": []}
+        autopilot._check_starvation(
+            self.sr, store, items, cfg, dec_closed, None, None, None,
+            NOW + dt.timedelta(minutes=5), out_closed, cached_ready=None,
+        )
+        open_notices = [
+            i for i in hitl.list_items(self.sr, status="open", include_notices=True)
+            if (i.get("origin") or {}).get("source") == "autopilot:queue_starvation"
+        ]
+        self.assertEqual(len(open_notices), 1)
+        self.assertEqual(out_closed["closed_questions"], [])
+        st = json.loads(starvation.state_path(self.sr).read_text(encoding="utf-8"))
+        self.assertIsNotNone(st["last_emitted_t"])
+
+    def test_finished_silent_empty_no_commits_retries_once_then_escalates(self):
+        repo = self.tmp / "repo-fin-nc"
+        _init_repo(repo, branch="main")
+        clone = autopilot.ensure_worktrees_dir(self.sr) / "wt-fin-nc"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "checkout", "-b", "feat/fin-nc")
+        prompt = self.tmp / "prompt-fin-nc.md"
+        prompt.write_text("task\n", encoding="utf-8")
+
+        store = RunStore(quota_runs.db_path(self.sr))
+        sa = {
+            "cwd": str(clone),
+            "directory_id": autopilot._directory_id(clone),
+            "prompt_file": str(prompt),
+            "autopilot": {"item": {"id": "WI-FIN-NC"}, "repo": str(repo), "base": "main"},
+        }
+        store.create_run(
+            "run-fin-nc", kind="background", status="ready",
+            work_item_ref="WI-FIN-NC", worktree=str(clone), branch="feat/fin-nc",
+            start_args=sa,
+        )
+        items = autopilot._Items(self.sr, {}, NOW)
+        out1 = {
+            "cleaned": [], "requeued": [], "manual": [], "warnings": [], "denials": [],
+            "auto_continued": [], "closed_questions": [],
+            "items_opened": [], "t2_exceptions": [], "active_self_applies": [],
+        }
+        with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"):
+            autopilot._finished(self.sr, store, items, out1, now=NOW)
+        self.assertEqual(out1["manual"], [])
+        self.assertEqual(len(out1["requeued"]), 1)
+        self.assertEqual(out1["requeued"][0]["reason"], "empty_no_commits_retry")
+        self.assertEqual(hitl.list_items(self.sr, status="open"), [])
+        self.assertEqual(store.get_run("run-fin-nc")["status"], "queued")
+
+        # 2nd consecutive silent-empty ready run must escalate to manual/H6.
+        clone2 = autopilot.ensure_worktrees_dir(self.sr) / "wt-fin-nc-2"
+        _git(self.tmp, "clone", str(repo), str(clone2))
+        _git(clone2, "checkout", "-b", "feat/fin-nc")
+        store.transition("run-fin-nc", ["queued"], "ready", worktree=str(clone2))
+        out2 = {
+            "cleaned": [], "requeued": [], "manual": [], "warnings": [], "denials": [],
+            "auto_continued": [], "closed_questions": [],
+            "items_opened": [], "t2_exceptions": [], "active_self_applies": [],
+        }
+        with mock.patch.object(autopilot, "_effective_liveness", return_value="exited"):
+            autopilot._finished(self.sr, store, items, out2, now=NOW + dt.timedelta(minutes=5))
+        self.assertEqual(len(out2["manual"]), 1)
+        self.assertEqual(out2["manual"][0]["code"], "no_commits")
+        self.assertEqual(store.get_run("run-fin-nc")["status"], "manual")
+        self.assertTrue(len(hitl.list_items(self.sr, status="open")) >= 1)
+
+    def test_pre_hitl_guard_and_close_obsolete_preserve_brought_back_shas_when_unsaved_zero(self):
+        repo = self.tmp / "repo-bb-guard"
+        _init_repo(repo, branch="main")
+        clone = autopilot.ensure_worktrees_dir(self.sr) / "wt-bb-guard"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "checkout", "-b", "feat/bb-guard")
+        (clone / "a.txt").write_text("work\n", encoding="utf-8")
+        _git(clone, "add", "a.txt")
+        _git(clone, "commit", "-m", "attempt 1")
+        sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "fetch", str(clone), "feat/bb-guard:feat/bb-guard")
+
+        store = RunStore(quota_runs.db_path(self.sr))
+        sa = {
+            "cwd": str(clone),
+            "autopilot": {
+                "item": {"id": "WI-BBG"},
+                "repo": str(repo),
+                "base": "main",
+                "brought_back_shas": {str(repo): sha},
+            },
+        }
+        store.create_run(
+            "run-bbg", kind="background", status="manual",
+            work_item_ref="WI-BBG", worktree=str(clone), branch="feat/bb-guard",
+            error_code="timeout", start_args=sa,
+        )
+        h6 = hitl.open_item(
+            self.sr, now=NOW, hitl_type="triage_decision", title="Timeout", body="timeout",
+            origin={"kind": "notice", "purpose": autopilot.NOTICE, "run_id": "run-bbg"},
+        )
+        row = store.get_run("run-bbg")
+        zero_report = {"commits": 0, "files": 0}
+        with mock.patch.object(autopilot, "_work_report", return_value=zero_report), \
+             mock.patch.object(autopilot, "_ahead_count", return_value=0), \
+             mock.patch.object(autopilot, "_effective_liveness", return_value="exited"):
+            allow, reason = autopilot.pre_hitl_guard(
+                self.sr, store, row=row, work_item_id="WI-BBG", code="timeout",
+            )
+            self.assertTrue(allow)
+            self.assertIsNone(reason)
+
+            out = {"cleaned": [], "closed_questions": []}
+            autopilot._close_obsolete(self.sr, store, out)
+            self.assertEqual(out["cleaned"], [])
+            self.assertEqual(out["closed_questions"], [])
+            self.assertEqual(hitl.get(self.sr, h6["id"])["status"], "open")
+            self.assertTrue(clone.exists())
 
 
 if __name__ == "__main__":
