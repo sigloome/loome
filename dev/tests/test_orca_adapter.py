@@ -391,11 +391,72 @@ const nrRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review')
 assert.ok(nrRevStage.text.includes('存量无 Run 1'));
 nrRevStage.onclick();
 assert.ok(root.byTestId('funnel-preview').text.includes('存量无 Run'));
-// Switch project filter to projA: must NOT leak global review_split (pending_h4: 1) from projB
+// Switch project filter to projA: must NOT leak global review_split (pending_h4: 1) or global runs into projA execDesc
 const projABtn = root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projA');
 projABtn.onclick();
 const projARev = root.all.find(e => e.dataset && e.dataset.stage === 'review');
 assert.ok(projARev.text.includes('待验收 0 · 待合码 0 · 卡住 0 · 存量无 Run 1'));
+const projAExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(!projAExec.text.includes('在跑 1 · 排队 2'), 'project filter without projEntry.runs must not leak global runs');
+assert.ok(projAExec.text.includes('真正在跑 / 等额度'));
+
+// Partial runs shape (running omitted) must not fabricate '在跑 0' or trigger fallbackDoingToReview
+root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'all').onclick();
+watcher({ overview: {
+  captured_at: '2026-12-25 03:10',
+  buckets: { todo: 0, doing: 4, done: 0, future: 0, excluded: 0, work_total: 4, all_total: 4 },
+  funnel: { triage: 0, accepted: 0, doing: 4, done: 0, future: 0, excluded: 0 },
+  runs: { ready: 3, waiting: 1 },
+  repos: [],
+  items: [
+    { ref: 'WI-PARTIAL', pri: 'P2', project: 'projA', title: 'Partial runs item', stage: 'doing' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const partialExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(partialExec.text.includes('4'));
+assert.ok(!partialExec.text.includes('在跑 0'));
+assert.ok(partialExec.text.includes('真正在跑 / 等额度'));
+
+// Label filter with full global runs must not leak global runs into execDesc
+watcher({ overview: {
+  captured_at: '2026-12-25 03:11',
+  buckets: { todo: 0, executing: 2, review: 0, done: 0, future: 0, excluded: 0, work_total: 2, all_total: 2 },
+  funnel: { triage: 0, accepted: 0, executing: 2, review: 0, done: 0, future: 0, excluded: 0 },
+  runs: { running: 2, waiting: 0, queued: 1, ready: 0 },
+  repos: [],
+  items: [
+    { ref: 'WI-L1', pri: 'P2', title: 'L1', stage: 'executing', labels: ['loome'] },
+    { ref: 'WI-L2', pri: 'P2', title: 'L2', stage: 'executing', labels: ['app'] },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === 'app').onclick();
+const labelExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(!labelExec.text.includes('在跑 2'));
+assert.ok(labelExec.text.includes('真正在跑 / 等额度'));
+root.byTestId('label-filter-bar').children.find(e => e.dataset && e.dataset.label === '').onclick();
+
+// Legacy project-filtered snapshot with global runActiveCnt > 0 and no projEntry.runs must not misattribute global runs
+watcher({ overview: {
+  captured_at: '2026-12-25 03:12',
+  buckets: { todo: 0, doing: 3, done: 0, future: 0, excluded: 0, work_total: 3, all_total: 3 },
+  funnel: { triage: 0, accepted: 0, doing: 3, done: 0, future: 0, excluded: 0 },
+  runs: { running: 1, waiting: 0, queued: 2, ready: 1 },
+  projects: [
+    { project: 'projA', buckets: { todo: 0, doing: 2, done: 0, future: 0, excluded: 0, work_total: 2, all_total: 2 }, funnel: { triage: 0, accepted: 0, doing: 2, done: 0, future: 0, excluded: 0 } },
+    { project: 'projB', buckets: { todo: 0, doing: 1, done: 0, future: 0, excluded: 0, work_total: 1, all_total: 1 }, funnel: { triage: 0, accepted: 0, doing: 1, done: 0, future: 0, excluded: 0 } },
+  ],
+  repos: [],
+  items: [
+    { ref: 'WI-PA1', pri: 'P2', project: 'projA', title: 'A1', stage: 'doing' },
+  ],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projA').onclick();
+const legProjAExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(legProjAExec.text.includes('2'));
+assert.ok(!legProjAExec.text.includes('在跑 1'));
 console.log('OK');
 """
         proc = subprocess.run(

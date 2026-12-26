@@ -1182,13 +1182,25 @@
     const workTotal = Number(bucketsRaw.work_total) || 0;
     const allTotal = Number(bucketsRaw.all_total) || workTotal;
     const hasSplitStages = funnel.executing != null || funnel.review != null || bucketsRaw.executing != null || bucketsRaw.review != null;
-    const hasRunCounts = Boolean(runs && typeof runs === 'object' && (runs.running != null || runs.waiting != null));
-    const runRunningCnt = Number(runs.running) || 0;
+    const hasRunCounts = Boolean(runs && typeof runs === 'object' && runs.running != null && runs.waiting != null);
+    const runRunningCnt = hasRunCounts ? (Number(runs.running) || 0) : 0;
     const runWaitingCnt = Number(runs.waiting) || 0;
     const runQueuedCnt = Number(runs.queued) || 0;
-    const runActiveCnt = runRunningCnt + runWaitingCnt;
+    const runActiveCnt = hasRunCounts ? (runRunningCnt + runWaitingCnt) : 0;
+    const projRuns = isProjFiltered
+      ? (projEntry && projEntry.runs && typeof projEntry.runs === 'object' ? projEntry.runs : null)
+      : runs;
+    const scopedHasRunCounts = Boolean(projRuns && projRuns.running != null && projRuns.waiting != null);
+    const scopedRunRunningCnt = scopedHasRunCounts ? (Number(projRuns.running) || 0) : 0;
+    const scopedRunWaitingCnt = scopedHasRunCounts ? (Number(projRuns.waiting) || 0) : 0;
+    const scopedRunQueuedCnt = scopedHasRunCounts ? (Number(projRuns.queued) || 0) : 0;
+    const scopedRunActiveCnt = scopedHasRunCounts ? (scopedRunRunningCnt + scopedRunWaitingCnt) : 0;
     const legacyDoingCnt = Number(funnel.doing) || 0;
-    const fallbackDoingToReview = !hasSplitStages && hasRunCounts && legacyDoingCnt > runActiveCnt;
+    const fallbackDoingToReview = !hasSplitStages && legacyDoingCnt > 0 && (
+      isProjFiltered
+        ? (scopedHasRunCounts ? legacyDoingCnt > scopedRunActiveCnt : (hasRunCounts && runActiveCnt === 0))
+        : (hasRunCounts && legacyDoingCnt > runActiveCnt)
+    );
     const effectiveSplitStages = hasSplitStages || fallbackDoingToReview;
     const availLabels = normalizeLabels(ov.labels, items);
     const activeLabel = state.label && availLabels.some(l => l.name === state.label) ? state.label : '';
@@ -1223,7 +1235,7 @@
     const globalAcceptedCnt = Number(funnel.accepted) || 0;
     const globalExecutingCnt = hasSplitStages
       ? (Number(funnel.executing ?? bucketsRaw.executing) || 0)
-      : (fallbackDoingToReview ? Math.min(legacyDoingCnt, runActiveCnt) : legacyDoingCnt);
+      : (fallbackDoingToReview ? Math.min(legacyDoingCnt, isProjFiltered ? scopedRunActiveCnt : runActiveCnt) : legacyDoingCnt);
     const globalReviewCnt = hasSplitStages
       ? (Number(funnel.review ?? bucketsRaw.review) || 0)
       : (fallbackDoingToReview ? (legacyDoingCnt - globalExecutingCnt) : 0);
@@ -1428,8 +1440,8 @@
     const revDesc = hasRevSplit
       ? ('待验收 ' + revSplit.pending_h4 + ' · 待合码 ' + revSplit.accepted_unmerged + ' · 卡住 ' + revSplit.stalled + (revSplit.no_run > 0 ? ' · 存量无 Run ' + revSplit.no_run : ''))
       : (fallbackDoingToReview ? '旧快照未拆段（含存量/待收尾）' : '待验收 / 待合码');
-    const execDesc = hasRunCounts
-      ? ('在跑 ' + runRunningCnt + (runQueuedCnt > 0 ? ' · 排队 ' + runQueuedCnt : '') + ' · 等额度 ' + runWaitingCnt)
+    const execDesc = (!activeLabel && scopedHasRunCounts)
+      ? ('在跑 ' + scopedRunRunningCnt + (scopedRunQueuedCnt > 0 ? ' · 排队 ' + scopedRunQueuedCnt : '') + ' · 等额度 ' + scopedRunWaitingCnt)
       : '真正在跑 / 等额度';
     const stages = [
       { id: 'triage', label: '1. 待分拣', count: triageCnt, color: 'var(--lin-warn)', desc: (!activeLabel && state.includeTel) ? '含遥测 intake' : '需人工决策 · 与待决策同口径' },
