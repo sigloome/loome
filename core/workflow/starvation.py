@@ -105,6 +105,7 @@ def check(
     running: int,
     active_maintenance: int = 0,
     blocked_by_manual: int = 0,
+    unstartable: int = 0,
     skipped_reasons: dict[str, int] | list[str] | None = None,
     threshold_min: float | None = DEFAULT_THRESHOLD_MIN,
     cooldown_min: float | None = DEFAULT_COOLDOWN_MIN,
@@ -124,15 +125,18 @@ def check(
     state = _load_state(path)
     orig = dict(state)
 
+    effective_startable = max(
+        0, int(ready_auto_start) - max(0, int(blocked_by_manual)) - max(0, int(unstartable))
+    )
     starved = (
-        ready_auto_start > 0
+        effective_startable > 0
         and admit is True
         and running == 0
         and active_maintenance == 0
     )
     if not starved:
         state["since_t"] = None
-        if running > 0 or ready_auto_start <= 0:
+        if running > 0 or effective_startable <= 0:
             state["last_emitted_t"] = None
         if record and state != orig:
             try:
@@ -164,6 +168,7 @@ def check(
                 "duration_min": round(duration_min, 2),
                 "threshold_min": threshold,
                 "ready_count": int(ready_auto_start),
+                "startable_count": effective_startable,
                 "blocked_by_manual": int(blocked_by_manual),
                 "skipped_reasons": skipped_reasons if skipped_reasons is not None else {},
             }

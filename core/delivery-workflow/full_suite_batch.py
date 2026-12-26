@@ -34,6 +34,7 @@ BATCHED_DEFAULTS: dict[str, Any] = {
     "min_max_wait_s": 1800.0,
     "max_max_wait_s": 21600.0,
     "base_full_timeout_s": 1800.0,
+    "jobs": "auto",
     "escalate_on_merge": False,
 }
 
@@ -172,6 +173,16 @@ def _auto_or_pos_float(value: Any, name: str) -> str | float:
     return _pos_float(value, name)
 
 
+def _auto_or_pos_int(value: Any, name: str) -> str | int:
+    if isinstance(value, str):
+        if value == "auto":
+            return "auto"
+        raise ValueError(f"batched.{name} string must be 'auto', got {value!r}")
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"batched.{name} must be 'auto' or a positive integer")
+    return int(value)
+
+
 def validate_batched_config(raw: Any) -> dict[str, Any]:
     """Validate and normalize a repo's optional `batched` configuration."""
     if raw is None:
@@ -208,6 +219,7 @@ def validate_batched_config(raw: Any) -> dict[str, Any]:
 
     merged["quiet_window_s"] = _auto_or_pos_float(merged["quiet_window_s"], "quiet_window_s")
     merged["max_wait_s"] = _auto_or_pos_float(merged["max_wait_s"], "max_wait_s")
+    merged["jobs"] = _auto_or_pos_int(merged["jobs"], "jobs")
     return merged
 
 
@@ -256,10 +268,24 @@ def effective_timings(batched_cfg: dict[str, Any] | None, state: dict[str, Any] 
         max_wait_s = _clamp(_FALLBACK_MAX_WAIT_S, cfg["min_max_wait_s"], cfg["max_max_wait_s"])
         max_wait_src = "default"
 
+    base_timeout = float(cfg["base_full_timeout_s"])
     if adaptive and eff_dur is not None:
-        full_timeout_s = float(max(cfg["base_full_timeout_s"], math.ceil(eff_dur * 2.5)))
+        full_timeout_s = float(max(base_timeout, math.ceil(eff_dur * 2.5)))
+    elif adaptive and eff_dur is None and st.get("last_full_outcome") == "error":
+        # Escalate cold-start timeout after an error/timeout so a fixed base timeout does not deadlock.
+        raw_last = st.get("last_full_duration_s")
+        last_dur = (
+            float(raw_last)
+            if not isinstance(raw_last, bool)
+            and isinstance(raw_last, (int, float))
+            and math.isfinite(raw_last)
+            and float(raw_last) > 0
+            else 0.0
+        )
+        escalated = max(base_timeout * 1.5, last_dur * 1.5)
+        full_timeout_s = float(min(7200.0, max(base_timeout, math.ceil(escalated))))
     else:
-        full_timeout_s = float(cfg["base_full_timeout_s"])
+        full_timeout_s = base_timeout
 
     return {
         "is_small_suite": is_small,
@@ -267,6 +293,7 @@ def effective_timings(batched_cfg: dict[str, Any] | None, state: dict[str, Any] 
         "max_wait_s": max_wait_s,
         "full_timeout_s": full_timeout_s,
         "effective_duration_s": eff_dur,
+        "jobs": cfg["jobs"],
         "adaptive": adaptive,
         "source": {
             "quiet_window_s": quiet_src,
@@ -347,16 +374,16 @@ def record_full_result(
         ts = _iso(_now_utc(now))
         samples = _valid_samples(state)
         if (
-            outcome in ("passed", "failed")
-            and duration_s is not None
+            duration_s is not None
             and not isinstance(duration_s, bool)
             and isinstance(duration_s, (int, float))
             and math.isfinite(duration_s)
             and float(duration_s) > 0
         ):
             dur = float(duration_s)
-            samples = (samples + [dur])[-_MAX_SAMPLES:]
             state["last_full_duration_s"] = dur
+            if outcome in ("passed", "failed"):
+                samples = (samples + [dur])[-_MAX_SAMPLES:]
         state["duration_samples"] = samples
         state["effective_duration_s"] = float(statistics.median(samples)) if samples else None
         state["last_full_at"] = ts

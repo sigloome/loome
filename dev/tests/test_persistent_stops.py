@@ -194,6 +194,32 @@ class WorktreeInspectTests(PersistentStopsCase):
         self.assertEqual(res["error"], "status_failed")
         self.assertIsNone(res["diff_stat_sha"])
 
+    def test_inspect_worktree_state_retries_transient_timeout_and_reports_status_timeout(self):
+        real_run = worktree_state._run_git_bytes
+        calls = {"ls_tree": 0}
+
+        def fake_transient(wt, neutral, git_env, *args, **kw):
+            if args and args[0] == "ls-tree":
+                calls["ls_tree"] += 1
+                if calls["ls_tree"] == 1:
+                    raise subprocess.TimeoutExpired(cmd=["git", "ls-tree"], timeout=60)
+            return real_run(wt, neutral, git_env, *args, **kw)
+
+        with mock.patch.object(worktree_state, "_run_git_bytes", side_effect=fake_transient):
+            res_ok = worktree_state.inspect_worktree_state(self.work)
+        self.assertIsNone(res_ok["error"])
+        self.assertEqual(calls["ls_tree"], 2)
+
+        def fake_persistent(wt, neutral, git_env, *args, **kw):
+            if args and args[0] == "ls-tree":
+                raise subprocess.TimeoutExpired(cmd=["git", "ls-tree"], timeout=60)
+            return real_run(wt, neutral, git_env, *args, **kw)
+
+        with mock.patch.object(worktree_state, "_run_git_bytes", side_effect=fake_persistent):
+            res_to = worktree_state.inspect_worktree_state(self.work)
+        self.assertEqual(res_to["error"], "status_timeout")
+        self.assertIsNone(res_to["diff_stat_sha"])
+
     def test_inspect_worktree_state_never_executes_repo_clean_filter(self):
         marker = self.tmp / "evil-filter-ran"
         _git(self.work, "config", "filter.evil.clean", f"touch {marker} && cat")

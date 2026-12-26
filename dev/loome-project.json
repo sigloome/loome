@@ -417,6 +417,7 @@
           "max_wait_s": "auto",
           "schedule": "daily",
           "adaptive": true,
+          "base_full_timeout_s": 3600,
           "escalate_on_merge": false
         }
       }

@@ -58,7 +58,22 @@ while [ "$#" -gt 0 ]; do
 done
 
 out=$(mktemp "${TMPDIR:-/tmp}/loome-check.XXXXXX")
-trap 'rm -f "$out"' EXIT HUP INT TERM
+cleanup() {
+  rm -f "$out"
+}
+on_signal() {
+  sig_code=$1
+  if [ -n "${out:-}" ] && [ -r "$out" ]; then
+    cat "$out" || true
+  fi
+  cleanup
+  trap - EXIT HUP INT TERM
+  exit "$sig_code"
+}
+trap 'cleanup' EXIT
+trap 'on_signal 129' HUP
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
 status=0
 used_runner=0
 if [ -f "$root/dev/run_tests.py" ]; then
@@ -81,7 +96,9 @@ else
   python3 -B -m unittest discover -s dev/tests >"$out" 2>&1 || status=$?
 fi
 
-cat "$out"
+if [ -r "$out" ]; then
+  cat "$out"
+fi
 ran=$(sed -n 's/^Ran \([0-9][0-9]*\) tests\{0,1\} in .*/\1/p' "$out" | tail -n 1)
 skipped=$(sed -n 's/.*skipped=\([0-9][0-9]*\).*/\1/p' "$out" | tail -n 1)
 label="full suite"

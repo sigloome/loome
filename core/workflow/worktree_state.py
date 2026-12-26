@@ -129,12 +129,14 @@ def _run_git_bytes(
         else:
             kwargs["input"] = input_bytes
         return subprocess.run(["git", "-C", str(wt), *neutral, *args], **kwargs)
+    except subprocess.TimeoutExpired:
+        raise
     except (OSError, subprocess.SubprocessError):
         return None
 
 
-def _inspect_dirty_files(
-    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str], *, timeout: float = 15,
+def _inspect_dirty_files_once(
+    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str], *, timeout: float = 60,
 ) -> tuple[list[str], str | None]:
     """Compute dirty paths via neutralized plumbing (`--no-filters`) without running clean filters."""
     ls_tree = _run_git_bytes(wt, neutral, git_env, "ls-tree", "-r", "-z", "--full-tree", head_sha, timeout=timeout)
@@ -219,6 +221,20 @@ def _inspect_dirty_files(
                 dirty.add(rel)
 
     return sorted(dirty), None
+
+
+def _inspect_dirty_files(
+    wt: Path, head_sha: str, neutral: list[str], git_env: dict[str, str], *, timeout: float = 60,
+) -> tuple[list[str], str | None]:
+    """Compute dirty paths via neutralized plumbing (`--no-filters`), retrying once on transient timeout."""
+    for attempt in range(2):
+        try:
+            return _inspect_dirty_files_once(wt, head_sha, neutral, git_env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if attempt == 0:
+                continue
+            return [], "status_timeout"
+    return [], "status_timeout"
 
 
 def _find_worktree_root(cwd: Path | str) -> Path | None:
@@ -328,8 +344,11 @@ def _dirty_digest(
                     data = (wt / rel).read_bytes()
                 except OSError:
                     return None, "status_failed"
-                h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
-                                   input_bytes=data, timeout=timeout)
+                try:
+                    h = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin",
+                                       input_bytes=data, timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    return None, "status_timeout"
                 if h is None or h.returncode != 0:
                     return None, "status_failed"
                 sha = h.stdout.decode().strip()
@@ -342,8 +361,11 @@ def _dirty_digest(
             entries.append([rel, "other", str(st.st_mode)])
     if regular:
         stdin_b = "".join(f"{rel}\n" for rel, _ in regular).encode("utf-8", "surrogateescape")
-        batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths",
-                               input_bytes=stdin_b, timeout=timeout)
+        try:
+            batch = _run_git_bytes(wt, neutral, git_env, "hash-object", "--no-filters", "--stdin-paths",
+                                   input_bytes=stdin_b, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return None, "status_timeout"
         if batch is None or batch.returncode != 0:
             return None, "status_failed"
         got = batch.stdout.decode().split()
@@ -379,12 +401,19 @@ def inspect_worktree_state(cwd: Path | str | None) -> dict[str, Any] | None:
                 "dirty_files": [], "diff_stat_sha": None, "error": git_err}
     neutral = neutral_git_args()
     git_env = neutral_git_env()
-    head = _run_git_bytes(wt, neutral, git_env, "rev-parse", "--verify", "HEAD", timeout=5)
+    try:
+        head = _run_git_bytes(wt, neutral, git_env, "rev-parse", "--verify", "HEAD", timeout=5)
+    except subprocess.TimeoutExpired:
+        return {"repo": repo_path, "worktree": str(wt), "branch": None, "head_sha": None,
+                "dirty_files": [], "diff_stat_sha": None, "error": "status_timeout"}
     if head is None or head.returncode != 0 or not head.stdout.strip():
         return {"repo": repo_path, "worktree": str(wt), "branch": None, "head_sha": None,
                 "dirty_files": [], "diff_stat_sha": None, "error": "head_unreadable"}
     head_sha = head.stdout.decode("utf-8", "replace").strip()
-    br = _run_git_bytes(wt, neutral, git_env, "symbolic-ref", "--short", "-q", "HEAD", timeout=5)
+    try:
+        br = _run_git_bytes(wt, neutral, git_env, "symbolic-ref", "--short", "-q", "HEAD", timeout=5)
+    except subprocess.TimeoutExpired:
+        br = None
     branch = br.stdout.decode("utf-8", "replace").strip() if br and br.returncode == 0 else None
     branch = branch or None
     dirty_files, dirty_err = _inspect_dirty_files(wt, head_sha, neutral, git_env, timeout=5)

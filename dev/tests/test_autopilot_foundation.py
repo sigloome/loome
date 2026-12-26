@@ -1374,6 +1374,33 @@ class StarvationMonitorTests(TmpCase):
         self.assertIsNotNone(evt)
         self.assertAlmostEqual(evt["duration_min"], 30.0)
 
+    def test_blocked_by_manual_and_unstartable_prevent_false_starvation(self):
+        """[WI-9a2e0099] starvation subtracts blocked_by_manual and unstartable from ready_auto_start."""
+        sr = Path(tempfile.mkdtemp(dir=self.root))
+        t0 = 1_000_000.0
+        # All ready items blocked by manual -> never starved
+        self.assertIsNone(starvation.check(
+            sr, ready_auto_start=2, admit=True, running=0, blocked_by_manual=2, now=t0,
+        ))
+        self.assertIsNone(starvation.check(
+            sr, ready_auto_start=2, admit=True, running=0, blocked_by_manual=2, now=t0 + 40 * 60,
+        ))
+        # Combined blocked_by_manual + unstartable == ready_auto_start -> never starved
+        self.assertIsNone(starvation.check(
+            sr, ready_auto_start=3, admit=True, running=0, blocked_by_manual=1, unstartable=2, now=t0 + 50 * 60,
+        ))
+        # When 1 item remains startable, timer starts and fires after threshold with startable_count
+        self.assertIsNone(starvation.check(
+            sr, ready_auto_start=3, admit=True, running=0, blocked_by_manual=1, unstartable=1, now=t0 + 60 * 60,
+        ))
+        evt = starvation.check(
+            sr, ready_auto_start=3, admit=True, running=0, blocked_by_manual=1, unstartable=1, now=t0 + 90 * 60,
+        )
+        self.assertIsNotNone(evt)
+        self.assertEqual(evt["ready_count"], 3)
+        self.assertEqual(evt["startable_count"], 1)
+        self.assertEqual(evt["blocked_by_manual"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

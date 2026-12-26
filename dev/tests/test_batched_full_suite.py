@@ -33,17 +33,20 @@ class BatchedConfigAndTimingsTests(unittest.TestCase):
         defaulted = full_suite_batch.validate_batched_config(None)
         self.assertEqual(defaulted["quiet_window_s"], "auto")
         self.assertEqual(defaulted["max_wait_s"], "auto")
+        self.assertEqual(defaulted["jobs"], "auto")
         self.assertFalse(defaulted["escalate_on_merge"])
 
         custom = full_suite_batch.validate_batched_config({
             "quiet_window_s": 120,
             "max_wait_s": 3600,
+            "jobs": 4,
             "adaptive": False,
             "escalate_on_merge": True,
             "schedule": "hourly",
         })
         self.assertEqual(custom["quiet_window_s"], 120.0)
         self.assertEqual(custom["max_wait_s"], 3600.0)
+        self.assertEqual(custom["jobs"], 4)
         self.assertFalse(custom["adaptive"])
         self.assertTrue(custom["escalate_on_merge"])
 
@@ -54,6 +57,11 @@ class BatchedConfigAndTimingsTests(unittest.TestCase):
             {"quiet_window_s": 0},
             {"quiet_window_s": -5},
             {"quiet_window_s": True},
+            {"jobs": "manual"},
+            {"jobs": 0},
+            {"jobs": -2},
+            {"jobs": True},
+            {"jobs": 1.5},
             {"max_wait_s": float("nan")},
             {"min_quiet_window_s": 500, "max_quiet_window_s": 100},
             {"min_max_wait_s": 5000, "max_max_wait_s": 1000},
@@ -113,6 +121,26 @@ class BatchedConfigAndTimingsTests(unittest.TestCase):
         self.assertFalse(t_no_adapt["is_small_suite"])
         self.assertEqual(t_no_adapt["quiet_window_s"], 300.0)
         self.assertEqual(t_no_adapt["max_wait_s"], 18000.0)
+
+        # Cold-start error/timeout escalates full_timeout_s above base_full_timeout_s (capped at 7200)
+        t_err_cold = full_suite_batch.effective_timings(
+            None,
+            {"last_full_outcome": "error", "duration_samples": [], "last_full_duration_s": 1800.0},
+        )
+        self.assertEqual(t_err_cold["full_timeout_s"], 2700.0)
+
+        t_err_cap = full_suite_batch.effective_timings(
+            {"base_full_timeout_s": 3600},
+            {"last_full_outcome": "error", "duration_samples": [], "last_full_duration_s": 6000.0},
+        )
+        self.assertEqual(t_err_cap["full_timeout_s"], 7200.0)
+
+        # adaptive=False does not escalate on cold-start error
+        t_err_noadapt = full_suite_batch.effective_timings(
+            {"adaptive": False, "base_full_timeout_s": 1800},
+            {"last_full_outcome": "error", "duration_samples": [], "last_full_duration_s": 1800.0},
+        )
+        self.assertEqual(t_err_noadapt["full_timeout_s"], 1800.0)
 
     def test_should_run_full_suite_triggers_and_waiting(self):
         base_time = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
@@ -227,11 +255,12 @@ class BatchedStatePersistenceTests(unittest.TestCase):
             # Mid-run commit lands while full suite for sha1 is running
             full_suite_batch.record_change(sr, "app", "sha2", now=t0 + dt.timedelta(seconds=30))
 
-            # "error" and "no_tests" must NOT pollute duration_samples
+            # "error" and "no_tests" must NOT pollute duration_samples, but persist last_full_duration_s
             st_err = full_suite_batch.record_full_result(
                 sr, "app", "sha1", duration_s=999.0, outcome="error", now=t0 + dt.timedelta(seconds=40)
             )
             self.assertEqual(st_err["duration_samples"], [])
+            self.assertEqual(st_err["last_full_duration_s"], 999.0)
             st_none = full_suite_batch.record_full_result(
                 sr, "app", "sha1", duration_s=888.0, outcome="no_tests", now=t0 + dt.timedelta(seconds=45)
             )
