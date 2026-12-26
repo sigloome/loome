@@ -1616,24 +1616,25 @@ def _read_regular_single_line(path: Path, limit: int = 512) -> tuple[bool, str]:
         fd = os.open(str(path), flags)
     except OSError:
         return False, ""
+    fh = None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return False, ""
-    except OSError:
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-        return False, ""
-    try:
-        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        fh = os.fdopen(fd, "r", encoding="utf-8")
+        with fh:
             line = fh.readline(limit)
             if fh.read(1):
                 return False, ""
             return True, line.rstrip("\r\n")
     except (OSError, UnicodeDecodeError):
         return False, ""
+    finally:
+        if fh is None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _read_git_head_branch(worktree: Path) -> tuple[bool, str | None]:
@@ -1917,7 +1918,14 @@ def _total_ahead_for_run(row: dict, ap: dict | None = None) -> int:
     return total_ahead
 
 
-def _is_truly_empty_worktree(row: dict, ap: dict, report: dict | None, *, wt_missing: bool = False) -> bool:
+def _is_truly_empty_worktree(
+    row: dict,
+    ap: dict,
+    report: dict | None,
+    *,
+    wt_missing: bool = False,
+    total_ahead: int | None = None,
+) -> bool:
     """Return True only when a run has no local commits/files, no commits ahead, and no brought-back SHAs."""
     if ap.get("brought_back_shas"):
         return False
@@ -1925,10 +1933,11 @@ def _is_truly_empty_worktree(row: dict, ap: dict, report: dict | None, *, wt_mis
         return True
     if report is None:
         return False
+    ahead = _total_ahead_for_run(row, ap) if total_ahead is None else total_ahead
     return (
         int(report.get("commits") or 0) == 0
         and int(report.get("files") or 0) == 0
-        and _total_ahead_for_run(row, ap) == 0
+        and ahead == 0
     )
 
 
@@ -1974,7 +1983,7 @@ def _handle_manual_timeout_or_runner(
     files = 0 if wt_missing else int(report.get("files") or 0)
     total_ahead = 0 if wt_missing else _total_ahead_for_run(row, ap)
     has_brought_back = bool(ap.get("brought_back_shas"))
-    is_empty = _is_truly_empty_worktree(row, ap, report, wt_missing=wt_missing)
+    is_empty = _is_truly_empty_worktree(row, ap, report, wt_missing=wt_missing, total_ahead=total_ahead)
     if code == "no_commits":
         silent_empty_outcome = (
             not (isinstance(outcome, dict) and outcome.get("structured"))

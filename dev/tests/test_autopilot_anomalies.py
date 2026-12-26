@@ -344,6 +344,31 @@ class AutopilotAnomaliesTests(unittest.TestCase):
         handled, _ = autopilot._read_git_head_branch(garbage_repo)
         self.assertFalse(handled)
 
+        # Non-regular file (e.g., directory) must close its fd without leaking.
+        non_reg_dir = self.tmp / "non-reg-dir"
+        non_reg_dir.mkdir()
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def spy_open(path, flags, *args, **kwargs):
+            fd = real_open(path, flags, *args, **kwargs)
+            opened_fds.append(fd)
+            return fd
+
+        def spy_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        with mock.patch("autopilot.os.open", side_effect=spy_open), \
+             mock.patch("autopilot.os.close", side_effect=spy_close):
+            ok, line = autopilot._read_regular_single_line(non_reg_dir)
+        self.assertFalse(ok)
+        self.assertEqual(line, "")
+        self.assertEqual(len(opened_fds), 1)
+        self.assertEqual(closed_fds, opened_fds)
+
     def test_git_retries_once_on_timeout_expired(self):
         ok_proc = subprocess.CompletedProcess(["git"], 0, stdout="ok\n", stderr="")
         with mock.patch("subprocess.run", side_effect=[
