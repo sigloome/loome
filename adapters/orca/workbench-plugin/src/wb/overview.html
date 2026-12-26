@@ -1694,14 +1694,16 @@
     const active = document.activeElement;
     return !!(active && active.isConnected !== false && active.classList && active.classList.contains('ov-qinput'));
   }
-  document.addEventListener('focusout', function () {
-    setTimeout(function () {
-      if (renderPending && !isEditingQuickInput()) {
-        renderPending = false;
-        render();
-      }
-    }, 0);
-  });
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('focusout', function () {
+      setTimeout(function () {
+        if (renderPending && !isEditingQuickInput()) {
+          renderPending = false;
+          render();
+        }
+      }, 0);
+    });
+  }
 
   WBData.watch(function (snapshot) {
     state.snapshot = snapshot;
