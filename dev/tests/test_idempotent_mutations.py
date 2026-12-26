@@ -202,10 +202,33 @@ class TestOrchestrationIdempotency(unittest.TestCase):
             self.assertEqual(rel1.state, "released")
             self.assertTrue(rel2.raw.get("replayed"))
 
+            # failure-and-replay in LocalOrchestrationExecutor
+            with self.assertRaises(OrchestrationError) as fctx1:
+                ex.create_task("run-missing", "spec", request_id="orch-fail-1")
+            self.assertEqual(fctx1.exception.code, "run_not_found")
+            fail_rec = ex.show_request("orch-fail-1")
+            self.assertIsNotNone(fail_rec)
+            self.assertEqual(fail_rec["state"], "failed")
+            self.assertEqual(fail_rec["error"]["code"], "run_not_found")
+            with self.assertRaises(OrchestrationError) as fctx2:
+                ex.create_task("run-missing", "spec", request_id="orch-fail-1")
+            self.assertEqual(fctx2.exception.code, "run_not_found")
+            self.assertTrue(fctx2.exception.detail.get("replayed"))
+
+            # pending -> request_in_progress in LocalOrchestrationExecutor
+            pend_payload = {"objective": "in flight", "environment": "local", "from_handle": None}
+            ex._store().claim_mutation_request(
+                "orch-pend-1", "create_run", request_digest("create_run", pend_payload)
+            )
+            with self.assertRaises(OrchestrationError) as pctx:
+                ex.create_run("in flight", request_id="orch-pend-1")
+            self.assertEqual(pctx.exception.code, "request_in_progress")
+            self.assertTrue(pctx.exception.retryable)
+
     def test_orca_executor_protocol_and_unsupported_request_id(self) -> None:
         orca = OrcaOrchestrationExecutor(orca_bin="/nonexistent/orca")
         self.assertIsInstance(orca, OrchestrationExecutor)
-        self.assertIsInstance(orca, IdempotentOrchestrationExecutor)
+        self.assertNotIsInstance(orca, IdempotentOrchestrationExecutor)
         with self.assertRaises(UnsupportedRequest):
             orca.create_run("obj", request_id="r1")
         with self.assertRaises(UnsupportedRequest):
@@ -220,8 +243,6 @@ class TestOrchestrationIdempotency(unittest.TestCase):
             orca.abandon_worker("d1", request_id="r6")
         with self.assertRaises(UnsupportedRequest):
             orca.release_worker("d1", request_id="r7")
-        with self.assertRaises(UnsupportedRequest):
-            orca.show_request("r1")
 
 
 class TestDeliveryCliIdempotency(unittest.TestCase):
@@ -246,6 +267,20 @@ class TestDeliveryCliIdempotency(unittest.TestCase):
             rc, out = _run_delivery(home, sr, "run", "request-show", "bad id")
             self.assertEqual(rc, 2)
             self.assertEqual(out["error"]["code"], "usage")
+
+            # Empty --retry-request "" on run start / run create -> exit 2 usage, no run created
+            for subcmd in ("start", "create"):
+                rc, out = _run_delivery(
+                    home, sr, "run", subcmd,
+                    "--task-type", "implement",
+                    "--cwd", str(repo),
+                    "--prompt-file", str(prompt),
+                    "--adhoc",
+                    "--retry-request", "",
+                )
+                self.assertEqual(rc, 2, out)
+                self.assertEqual(out["error"]["code"], "usage")
+            self.assertFalse(default_db_path(sr).exists())
 
             # dry-run with --retry-request has zero side effects
             rc, out = _run_delivery(
@@ -347,6 +382,106 @@ class TestDeliveryCliIdempotency(unittest.TestCase):
             rc, p_out = _run_delivery(home, sr, "run", "stop", run_id, "--retry-request", "req-pend-1")
             self.assertEqual(rc, 3)
             self.assertEqual(p_out["error"]["code"], "request_in_progress")
+
+            # Non-dry-run `run start --enqueue --retry-request` first call, replay, and conflict
+            rc, enq1 = _run_delivery(
+                home, sr, "run", "start",
+                "--enqueue",
+                "--task-type", "implement",
+                "--cwd", str(repo),
+                "--prompt-file", str(prompt),
+                "--adhoc",
+                "--retry-request", "req-start-enq-1",
+            )
+            self.assertEqual(rc, 0, enq1)
+            self.assertFalse(enq1["data"]["replayed"])
+            enq_run_id = enq1["data"]["run"]["run_id"]
+            rc, enq2 = _run_delivery(
+                home, sr, "run", "start",
+                "--enqueue",
+                "--task-type", "implement",
+                "--cwd", str(repo),
+                "--prompt-file", str(prompt),
+                "--adhoc",
+                "--retry-request", "req-start-enq-1",
+            )
+            self.assertEqual(rc, 0, enq2)
+            self.assertTrue(enq2["data"]["replayed"])
+            self.assertEqual(enq2["data"]["run"]["run_id"], enq_run_id)
+            rc, enq_c = _run_delivery(
+                home, sr, "run", "start",
+                "--enqueue",
+                "--task-type", "chore",
+                "--cwd", str(repo),
+                "--prompt-file", str(prompt),
+                "--adhoc",
+                "--retry-request", "req-start-enq-1",
+            )
+            self.assertEqual(rc, 3, enq_c)
+            self.assertEqual(enq_c["error"]["code"], "request_conflict")
+
+            # `run retry --retry-request` first call, replay, and conflict
+            rw.set_fields(enq_run_id, status="failed", error_code="test_fail")
+            rc, rt1 = _run_delivery(
+                home, sr, "run", "retry", enq_run_id, "--retry-request", "req-retry-1"
+            )
+            self.assertEqual(rc, 0, rt1)
+            self.assertFalse(rt1["data"]["replayed"])
+            rc, rt2 = _run_delivery(
+                home, sr, "run", "retry", enq_run_id, "--retry-request", "req-retry-1"
+            )
+            self.assertEqual(rc, 0, rt2)
+            self.assertTrue(rt2["data"]["replayed"])
+            self.assertEqual(rt2["data"]["run_id"], rt1["data"]["run_id"])
+            rc, rt_c = _run_delivery(
+                home, sr, "run", "retry", run_id, "--retry-request", "req-retry-1"
+            )
+            self.assertEqual(rc, 3, rt_c)
+            self.assertEqual(rt_c["error"]["code"], "request_conflict")
+
+            # CLI failure-and-replay (state='failed' persisted and replayed; `run_id` is already released)
+            rc, fl1 = _run_delivery(
+                home, sr, "run", "send", run_id,
+                "--text", "hello", "--retry-request", "req-cli-fail-1",
+            )
+            self.assertEqual(rc, 1, fl1)
+            fail_code = fl1["error"]["code"]
+            rc, fl_show = _run_delivery(home, sr, "run", "request-show", "req-cli-fail-1")
+            self.assertEqual(rc, 0, fl_show)
+            self.assertEqual(fl_show["data"]["state"], "failed")
+            self.assertEqual(fl_show["data"]["error"]["code"], fail_code)
+            rc, fl2 = _run_delivery(
+                home, sr, "run", "send", run_id,
+                "--text", "hello", "--retry-request", "req-cli-fail-1",
+            )
+            self.assertEqual(rc, 1, fl2)
+            self.assertEqual(fl2["error"]["code"], fail_code)
+
+            # CLI usage-error releases pending claim so corrected retry with same key succeeds
+            bad_cwd = root / "nonexistent-dir"
+            rc, u1 = _run_delivery(
+                home, sr, "run", "create",
+                "--task-type", "implement",
+                "--cwd", str(bad_cwd),
+                "--prompt-file", str(prompt),
+                "--adhoc",
+                "--retry-request", "req-usage-release-1",
+            )
+            self.assertEqual(rc, 2, u1)
+            self.assertEqual(u1["error"]["code"], "usage")
+            rc, u_show = _run_delivery(home, sr, "run", "request-show", "req-usage-release-1")
+            self.assertEqual(rc, 1, u_show)
+            self.assertEqual(u_show["error"]["code"], "not_found")
+            rc, u2 = _run_delivery(
+                home, sr, "run", "create",
+                "--task-type", "implement",
+                "--cwd", str(repo),
+                "--prompt-file", str(prompt),
+                "--adhoc",
+                "--retry-request", "req-usage-release-1",
+            )
+            self.assertEqual(rc, 0, u2)
+            self.assertFalse(u2["data"]["replayed"])
 
 
 if __name__ == "__main__":

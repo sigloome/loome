@@ -1115,6 +1115,3 @@ class OrcaOrchestrationExecutor:
             raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request_id replay")
         res = self._run_json(["orchestration", "worker-release", "--dispatch", dispatch_id], full=True)
         return _parse_worker_status(res, dispatch_id=dispatch_id)
-
-    def show_request(self, request_id: str) -> dict[str, Any] | None:
-        raise UnsupportedRequest("OrcaOrchestrationExecutor does not yet support request-show")

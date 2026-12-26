@@ -2025,7 +2025,7 @@ def run(a):
         ), warnings
     if a.cmd == "stops":
         return run_stops(a), warnings
-    if a.cmd == "run" and a.rcmd in ("start", "create") and getattr(a, "retry_request", None):
+    if a.cmd == "run" and a.rcmd in ("start", "create") and getattr(a, "retry_request", None) is not None:
         return _run_quota_idempotent(a)
     if a.cmd in ("quota", "run"):
         return quota_runs.dispatch(a, cfg.state_root())
