@@ -1019,6 +1019,7 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
     tt, impl_host = args["task_type"], args.get("impl_host")
     runner = runners.get(sel["host"])
     attempted = set()
+    tried_models: dict[str, set[str]] = {}
     failures = []
     env_on = env_health.settings(cfg)["enabled"]
     env_cause, env_scopes, env_message, env_ran = None, [], "", False  # the latest environment failure of this launch, and the pools recorded for it
@@ -1057,6 +1058,24 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
         if cause:
             env_cause, env_message, env_ran = cause, ran_msg, ran
             env_scopes.append(f"pool:{sel['pool']}")
+            if cause == "model_not_found" and not _quota_gate(args):
+                failed_m = args.get("model") or ""
+                pool_tried = tried_models.setdefault(sel["pool"], set())
+                pool_tried.add(failed_m)
+                _refresh_models_for_pool(runner)
+                alt_model = _alternate_model_for_pool(
+                    cfg, sel["pool"], tt, pool_tried,
+                    state_root=state_root, adapters=adapters,
+                )
+                if alt_model is not None:
+                    failures.append({"pool": sel["pool"], "model": failed_m, "error": cause})
+                    args = {**args, "model": alt_model, "startup_failures": failures}
+                    _fresh_session(runner, args)
+                    if not store.set_guarded(run_id, nonce, model=alt_model or None,
+                                             session_id=args["session_id"], start_args=args, **_identity()):
+                        return {"started": False, "error": "superseded", "run": _summary(store.get_run(run_id))}
+                    plan.update(model=alt_model, startup_failures=failures)
+                    continue
         if not code or args.get("pinned_pool") or not _balancing_on(cfg) or _quota_gate(args):
             if failure and not env_cause:
                 raise failure
@@ -1110,6 +1129,26 @@ def _safe(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except Exception:  # noqa: BLE001
         return None
+
+
+def _refresh_models_for_pool(runner) -> None:
+    """Best-effort hook for runners exposing optional model discovery/refresh on model_not_found."""
+    if runner is None:
+        return
+    for name in ("refresh_models", "list_models"):
+        fn = getattr(runner, name, None)
+        if callable(fn):
+            _safe(fn)
+            break
+
+
+def _alternate_model_for_pool(cfg: dict, pool: str, task_type: str | None, failed_models: set[str],
+                              *, state_root: Path | None = None, adapters: Path | None = None) -> str | None:
+    """Return the next untried candidate model for `pool`, or None when none remain."""
+    cands = scheduling.model_candidates_for_pool(
+        cfg, pool, task_type, state_root=state_root, adapters=adapters, exclude_models=failed_models,
+    )
+    return cands[0] if cands else None
 
 
 def _no_work(res: RunnerResult) -> bool:
@@ -1518,9 +1557,17 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         if switch:
             return _restore_handoff(store, row, nonce, deadline, switch, "environment")
         back_crash()
+        release = False
+        if (prompt is None and cause == "model_not_found" and not _quota_gate(args)
+                and not (row.get("session_id") or args.get("session_id"))
+                and not args.get("pinned_pool") and _balancing_on(cfg)):
+            candidates = {k: v for k, v in cfg["pools"].items() if v["host"] in runners}
+            release = bool(_switch_pool(row, {**cfg, "pools": candidates}, snap, now, retry=True))
+            if release:
+                args["quota_tried"] = list(dict.fromkeys([*(args.get("quota_tried") or []), pool_name]))
         return {"started": False, "run": _environment_wait(
-            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
-            **back)}
+            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause,
+            release_host=release, **back)}
     try:
         if not env_on:
             _checkpoint_phase(store, run_id, nonce, args, "preflight")
@@ -1540,9 +1587,17 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         return _restore_handoff(store, row, nonce, deadline, switch, code or "environment")
     if cause:
         back_crash()
+        release = False
+        if (prompt is None and cause == "model_not_found" and not _quota_gate(args)
+                and not (row.get("session_id") or args.get("session_id"))
+                and not args.get("pinned_pool") and _balancing_on(cfg)):
+            candidates = {k: v for k, v in cfg["pools"].items() if v["host"] in runners}
+            release = bool(_switch_pool(row, {**cfg, "pools": candidates}, snap, now, retry=True))
+            if release:
+                args["quota_tried"] = list(dict.fromkeys([*(args.get("quota_tried") or []), pool_name]))
         return {"started": False, "run": _environment_wait(
-            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause, release_host=False,
-            message=res.error_message, ran=True, **back)}
+            store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause,
+            release_host=release, message=res.error_message, ran=True, **back)}
     _worked(store, run_id, nonce, args)
     summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce, state_root=state_root)
     if res.status == "done" and not res.is_error:  # the pool works again

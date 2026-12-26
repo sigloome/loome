@@ -297,6 +297,40 @@ def model_for_pool(cfg: dict, pool: str | None, task_type: str | None = None,
     return model if isinstance(model, str) else ""
 
 
+def model_candidates_for_pool(cfg: dict, pool: str | None, task_type: str | None = None,
+                              *, state_root: Path | None = None, user_root: Path | None = None,
+                              adapters: Path | None = None,
+                              exclude_models: set[str] | list[str] | tuple[str, ...] = ()) -> list[str]:
+    """Ordered, deduplicated candidate model IDs for `pool` and `task_type`.
+
+    Tries the effective configured model first, then unbinding the auto-refresh layer
+    (`include_auto=False`), then the pool's base `model`, excluding any model in `exclude_models`.
+    """
+    if not pool:
+        return []
+    pcfg = (cfg.get("pools") or {}).get(pool)
+    if not isinstance(pcfg, dict):
+        return []
+    excluded = {m for m in exclude_models if isinstance(m, str)}
+    candidates: list[str] = []
+
+    def _add(val: str | None) -> None:
+        if isinstance(val, str) and val and val not in excluded and val not in candidates:
+            candidates.append(val)
+
+    for include_auto in (True, False):
+        try:
+            _add(model_for_pool(
+                cfg, pool, task_type,
+                state_root=state_root, user_root=user_root, adapters=adapters,
+                include_auto=include_auto, include_user=True,
+            ))
+        except _model_tiers.ModelTierError:
+            continue
+    _add(pcfg.get("model"))
+    return candidates
+
+
 def _parse(ts: str | None) -> datetime.datetime | None:
     if not isinstance(ts, str) or not ts:
         return None

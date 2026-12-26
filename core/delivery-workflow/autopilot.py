@@ -2543,6 +2543,109 @@ def _answered_waits(sr: Path, store: RunStore, out: dict, run_ids: list[str] | s
     return True
 
 
+def _has_alternate_enabled_pool(sr: Path, row: dict, sched_cfg: dict | None, now: dt.datetime) -> bool:
+    """True when at least one enabled, unblocked pool other than the row's current pool is eligible."""
+    if not isinstance(sched_cfg, dict):
+        return False
+    pools = sched_cfg.get("pools")
+    if not isinstance(pools, dict) or not pools:
+        return False
+    sa = _sa(row)
+    old_pool = row.get("pool") or sa.get("pool")
+    tt = row.get("task_type") or sa.get("task_type")
+    tt_map = sched_cfg.get("task_types")
+    if isinstance(tt_map, dict) and tt and tt in tt_map:
+        candidates = [p for p in tt_map[tt] if isinstance(p, str)]
+    else:
+        candidates = list(pools.keys())
+    for name in candidates:
+        if name == old_pool or name not in pools:
+            continue
+        pcfg = pools.get(name)
+        if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
+            continue
+        if env_health.blocked(sr, f"pool:{name}", now) is not None:
+            continue
+        return True
+    return False
+
+
+def _pool_model_retries(
+    sr: Path,
+    store: RunStore,
+    cfg: dict,
+    sched_cfg: dict | None,
+    now: dt.datetime,
+    out: dict,
+) -> None:
+    """Auto-recover `manual` `model_not_found` / `pool_disabled` runs when another enabled pool exists.
+
+    Unbinds stale `host`/`pool`/`model`/`session_id` and re-queues the run for fresh pool selection,
+    preventing the row from permanently locking `_busy()`.
+    """
+    if not isinstance(sched_cfg, dict):
+        return
+    import quota_runs
+    cap = int((cfg.get("resume") or {}).get("max_attempts", 3))
+    for row in _rows(store, "manual"):
+        code = row.get("error_code")
+        if code not in ("model_not_found", "pool_disabled"):
+            continue
+        if row.get("kind") not in ("background", "scheduled"):
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        if (ap.get("diagnose") or ap.get("cleaned")
+                or ap.get("custody") in ("abandoned", "releasing", "released", "stopped")
+                or sa.get("pinned_pool") or quota_runs._quota_gate(sa)):
+            continue
+        n = int(ap.get("pool_recovery_attempts", 0))
+        if n >= cap:
+            continue
+        if not _has_alternate_enabled_pool(sr, row, sched_cfg, now):
+            continue
+        if _head_code(row) is not None:
+            continue
+        old_pool = row.get("pool") or sa.get("pool")
+        if old_pool:
+            tried = list(sa.get("quota_tried") or [])
+            if old_pool not in tried:
+                tried.append(old_pool)
+            sa["quota_tried"] = tried
+        for k in ("host", "pool", "model", "session_id"):
+            sa.pop(k, None)
+        if ap.get("orig_prompt_file") and not sa.get("prompt_file"):
+            sa["prompt_file"] = ap["orig_prompt_file"]
+        ap["pool_recovery_attempts"] = n + 1
+        ap.pop("resume", None)
+        ap.pop("processed", None)
+        ap.pop("hold_messages", None)
+        ap.pop("auto_continue_stopped", None)
+        if store.transition(
+            row["run_id"],
+            ["manual"],
+            "queued",
+            host=None,
+            pool=None,
+            model=None,
+            session_id=None,
+            wait_reason=None,
+            resume_after=None,
+            error_code=None,
+            error_detail=None,
+            start_args=sa,
+            exclude_custody=("abandoned", "releasing", "released", "stopped"),
+        ):
+            out["requeued"].append({
+                "run_id": row["run_id"],
+                "attempt": n + 1,
+                "reason": f"recover_{code}",
+                "old_pool": old_pool,
+            })
+            _log(sr, "pool_model_recovered", run_id=row["run_id"], code=code,
+                 old_pool=old_pool, attempt=n + 1)
+
+
 def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, out: dict) -> None:
     """Retry `manual` background/scheduled runs that failed with `transient_network` up to `resume.max_attempts`."""
     import quota_runs
@@ -11821,6 +11924,31 @@ def _emit_cannot_reproduce_notice(
     return notice
 
 
+def _source_pool_invalid(src_row: dict, rec: dict, sched_cfg: dict | None) -> bool:
+    """True when a triage target's bound pool/model is disabled, mismatched, or rejected with model_not_found."""
+    err_code = str(src_row.get("error_code") or rec.get("error_code") or "")
+    if err_code in ("model_not_found", "pool_disabled"):
+        return True
+    if not isinstance(sched_cfg, dict):
+        return False
+    sa = _sa(src_row)
+    pool = src_row.get("pool") or sa.get("pool")
+    if not pool:
+        return False
+    pools = sched_cfg.get("pools") or {}
+    pcfg = pools.get(pool)
+    if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
+        return True
+    host = src_row.get("host") or sa.get("host")
+    if host and pcfg.get("host") != host:
+        return True
+    tt = src_row.get("task_type") or sa.get("task_type")
+    tt_pools = (sched_cfg.get("task_types") or {}).get(tt)
+    if isinstance(tt_pools, list) and tt_pools and not sa.get("pinned_pool") and pool not in tt_pools:
+        return True
+    return False
+
+
 def _diagnose_finished(
     sr: Path,
     store: RunStore,
@@ -11830,6 +11958,7 @@ def _diagnose_finished(
     now: dt.datetime,
     intake_repro: Callable[[str, dict], Any] | None = None,
     intake_split: Callable[[str, list[dict]], list[dict]] | None = None,
+    sched_cfg: dict | None = None,
 ) -> None:
     """Process completed/failed/interrupted/config-blocked `diagnose` runs with full safety rails."""
     rows_to_check: list[tuple[str, dict]] = []
@@ -11918,19 +12047,50 @@ def _diagnose_finished(
                         if (_head_code(src_row) is None
                                 and _effective_liveness(src_row) == "exited"
                                 and custody not in ("abandoned", "releasing", "released", "stopped")):
-                            use_resume = bool(_session(src_row))
+                            eff_sched = sched_cfg
+                            if eff_sched is None:
+                                try:
+                                    import quota_runs
+                                    eff_sched = quota_runs.load_config()
+                                except Exception:  # noqa: BLE001
+                                    eff_sched = None
+                            reset_pool = _source_pool_invalid(src_row, rec, eff_sched)
+                            use_resume = False if reset_pool else bool(_session(src_row))
                             if use_resume:
                                 prompt_text = _resume_text(src_ap, guidance)
                                 ok_prompt = True
                             else:
                                 try:
-                                    pfile = Path(src_sa["prompt_file"])
-                                    orig_task = pfile.read_text(encoding="utf-8") if pfile.is_file() and not pfile.is_symlink() else ""
+                                    pfile_raw = src_ap.get("orig_prompt_file") or src_sa.get("prompt_file")
+                                    pfile = Path(pfile_raw) if pfile_raw else None
+                                    orig_task = (
+                                        pfile.read_text(encoding="utf-8")
+                                        if pfile is not None and pfile.is_file() and not pfile.is_symlink()
+                                        else ""
+                                    )
                                 except (KeyError, TypeError, OSError, ValueError):
                                     orig_task = ""
                                 ok_prompt = bool(orig_task.strip())
                                 prompt_text = _resume_text(src_ap, RESUME_PREAMBLE, orig_task, guidance) if ok_prompt else ""
                             if ok_prompt:
+                                trans_extra: dict[str, Any] = {}
+                                if reset_pool:
+                                    old_pool = src_row.get("pool") or src_sa.get("pool")
+                                    if old_pool:
+                                        tried = list(src_sa.get("quota_tried") or [])
+                                        if old_pool not in tried:
+                                            tried.append(old_pool)
+                                        src_sa["quota_tried"] = tried
+                                    for k in ("host", "pool", "model", "session_id"):
+                                        src_sa.pop(k, None)
+                                    trans_extra = {
+                                        "host": None,
+                                        "pool": None,
+                                        "model": None,
+                                        "session_id": None,
+                                        "error_code": None,
+                                        "error_detail": None,
+                                    }
                                 src_ap["resume"] = {
                                     "prompt_file": _prompt_file(sr, f"{src_row['run_id']}-replan{new_rc}", prompt_text),
                                     "reason": "diagnose_replan" if use_resume else "restart",
@@ -11943,6 +12103,7 @@ def _diagnose_finished(
                                     "queued",
                                     start_args=src_sa,
                                     exclude_custody=("abandoned", "releasing", "released", "stopped"),
+                                    **trans_extra,
                                 ):
                                     applied_replan = True
                 elif rec.get("source") == "stop_stall" and rec.get("checkpoint_ref"):
@@ -12738,6 +12899,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.quota_cap = quota_cap
             c.ready_items_once = (sizing_snap or {}).get("ready_items")
             c.max_background_slots = decision.max_background_slots
+            _phase(out, sr, "pool_model_retries", _pool_model_retries, sr, store, cfg, sched_cfg, now, out)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
             if intake_only:
@@ -12755,7 +12917,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                {x["id"] for x in items.opened if isinstance(x, dict) and x.get("id")})
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "diagnose_finished", _diagnose_finished, sr, store, items, cfg, out, now,
-               intake_repro, intake_split)
+               intake_repro, intake_split, sched_cfg)
         if not intake_only:
             _phase(out, sr, "sweep_failures", _sweep_unhandled_failures, sr, store, cfg, out, now,
                    intake_prep_pending)
@@ -13082,9 +13244,21 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
             ap["already_linked"] = intake_item.get("status") in ("in_progress", "verifying", "linked")
             extra_fields = {"worktree": None, "branch": None, "session_id": None}
             refreshed = True
+    if (not refreshed and row.get("error_code") in ("model_not_found", "pool_disabled")
+            and not sa.get("pinned_pool")):
+        old_pool = row.get("pool") or sa.get("pool")
+        if old_pool:
+            tried = list(sa.get("quota_tried") or [])
+            if old_pool not in tried:
+                tried.append(old_pool)
+            sa["quota_tried"] = tried
+        for k in ("host", "pool", "model", "session_id"):
+            sa.pop(k, None)
+        ap.pop("resume", None)
+        extra_fields.update(host=None, pool=None, model=None, session_id=None)
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
-    if not refreshed and (row.get("session_id") or sa.get("session_id")):
+    if not refreshed and (row.get("session_id") or sa.get("session_id")) and "session_id" not in extra_fields:
         answered = _take_answer(sr, row)  # an answer no tick has picked up yet goes along
         msgs = _queued_messages(sr, run_id)
         if answered:
