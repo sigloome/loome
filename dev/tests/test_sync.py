@@ -461,6 +461,7 @@ class SafetyTests(SyncTestCase):
                 self.g(self.target, "push", "-q", "origin", "main")
             return res_pull
 
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.run.
         sentinel_state = self.tmp / "sentinel-state-root"
         with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
             with mock.patch.dict(os.environ, env_b, clear=True), \
@@ -655,31 +656,38 @@ class SafetyTests(SyncTestCase):
                 release.wait(10)
             return {"exit_code": 0, "restored": kwargs.get("restore_person")}
 
-        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "records_sync", pause_stop), \
-                ThreadPoolExecutor(max_workers=2) as executor:
-            user = common.user_scope()
-            first = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
-            try:
-                self.assertTrue(entered.wait(3))
-                second = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
-                self.assertEqual(second.result(timeout=3)["skipped"], "debouncer_active")
-                self.assertFalse(sync.debounced_records_sync(user, 0)["restored"])
-            finally:
-                release.set()
-            self.assertTrue(first.result()["restored"])
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into debounced_records_sync.
+        sentinel_state = self.tmp / "sentinel-state-debounce"
+        with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
+            with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "records_sync", pause_stop), \
+                    ThreadPoolExecutor(max_workers=2) as executor:
+                user = common.user_scope()
+                first = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
+                try:
+                    self.assertTrue(entered.wait(3))
+                    second = executor.submit(sync.debounced_records_sync, user, 0, restore_person=True)
+                    self.assertEqual(second.result(timeout=3)["skipped"], "debouncer_active")
+                    self.assertFalse(sync.debounced_records_sync(user, 0)["restored"])
+                finally:
+                    release.set()
+                self.assertTrue(first.result()["restored"])
+        self.assertFalse(sentinel_state.exists(), f"in-process debounced_records_sync leaked into {sentinel_state}")
 
     def test_auto_restore_fails_closed_on_status_error(self):
-        """[IT-5d48a84c.AC3] An unreadable index cannot authorize a config write."""
-        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "_unapplied", return_value=["rule"]), \
-                mock.patch.object(sync, "git", return_value=subprocess.CompletedProcess([], 1, "", "")), \
-                mock.patch("loome_install.restore.apply_person", return_value=(0, [], [])) as apply:
-            user = common.user_scope()
-            result = sync.auto_restore_person(user.root, user, self.env_repo, allow_dirty=False)
-            apply.assert_not_called()
-            self.assertIn("status", str(result["needs"]))
+        """[IT-5d48a84c.AC3] [WI-abba7f7f] An unreadable index cannot authorize a config write."""
+        sentinel_state = self.tmp / "sentinel-state-auto-restore-status"
+        with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
+            with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(sync, "_unapplied", return_value=["rule"]), \
+                    mock.patch.object(sync, "git", return_value=subprocess.CompletedProcess([], 1, "", "")), \
+                    mock.patch("loome_install.restore.apply_person", return_value=(0, [], [])) as apply:
+                user = common.user_scope()
+                result = sync.auto_restore_person(user.root, user, self.env_repo, allow_dirty=False)
+                apply.assert_not_called()
+                self.assertIn("status", str(result["needs"]))
+        self.assertFalse(sentinel_state.exists(), f"in-process auto_restore_person leaked into {sentinel_state}")
 
     def test_auto_restore_rolls_back_host_writes(self):
-        """[IT-5d48a84c.AC3] A late pointer failure must not leave half a host update."""
+        """[IT-5d48a84c.AC3] [WI-abba7f7f] A late pointer failure must not leave half a host update."""
         from loome_install import restore, pointers
 
         new = self.env_repo / "skills/rollback/SKILL.md"
@@ -695,10 +703,15 @@ class SafetyTests(SyncTestCase):
             if rec["kind"] == "symlink" and rec["path"].endswith("/rollback"):
                 raise OSError("simulated host failure")
 
-        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(pointers, "apply", fail_after_write):
-            code, issues, _ = restore.apply_person(common.user_scope(), "local", self.env_repo)
-            self.assertNotEqual(code, 0)
-            self.assertIn("simulated host failure", str(issues))
+        sentinel_state = self.tmp / "sentinel-state-rollback"
+        sentinel_codex = self.tmp / "sentinel-codex-rollback"
+        with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state), "CODEX_HOME": str(sentinel_codex)}, clear=True):
+            with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(pointers, "apply", fail_after_write):
+                code, issues, _ = restore.apply_person(common.user_scope(), "local", self.env_repo)
+                self.assertNotEqual(code, 0)
+                self.assertIn("simulated host failure", str(issues))
+        self.assertFalse(sentinel_state.exists(), f"in-process restore.apply_person leaked into {sentinel_state}")
+        self.assertFalse(sentinel_codex.exists(), f"in-process restore.apply_person leaked into {sentinel_codex}")
         self.assertEqual(metadata.read_bytes(), before)
         self.assertFalse((user / "skills/rollback").exists())
         for host in (".agents", ".claude"):
@@ -1321,6 +1334,7 @@ class CentralRepoTests(SyncTestCase):
         orig = sync._store
         fake_store = lambda u, *a, **k: (1, {"ok": False, "error": {"message": "boom"}}) if a[:1] == ("projects",) \
             else orig(u, *a, **k)  # noqa: E731
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.run.
         sentinel_state = self.tmp / "sentinel-state-root"
         with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
             with mock.patch.dict(os.environ, self.env, clear=True), \
