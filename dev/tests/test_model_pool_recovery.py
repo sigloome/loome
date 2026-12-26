@@ -87,47 +87,95 @@ class ModelCandidatesTests(unittest.TestCase):
             self.assertEqual(cands, ["stale-auto-m", "default-m", "pool-base-m"])
 
 
+    def test_select_pool_honors_exclude_when_balancing_disabled(self):
+        cfg = {
+            "balancing": {"enabled": False},
+            "pools": {
+                "pa": {"host": "hosta", "primary": True, "enabled": True},
+                "pb": {"host": "hostb", "enabled": True},
+            },
+            "task_types": {"implement": ["pa", "pb"]},
+        }
+        sel = scheduling.select_pool("implement", [], cfg, exclude={"pa"})
+        self.assertEqual(sel["pool"], "pb")
+        # Falls back cleanly when every pool is excluded.
+        sel_all = scheduling.select_pool("implement", [], cfg, exclude={"pa", "pb"})
+        self.assertEqual(sel_all["pool"], "pa")
+
+
 class QuotaRunsModelRecoveryTests(preflight_tests.PreflightBase):
-    """WI-8a6d879c: quota_runs tries same-pool alternate model and unbinds on resume model_not_found."""
+    """WI-8a6d879c: quota_runs tries same-pool alternate model and avoids quota_tried pools on adopt."""
 
     def test_launch_first_tries_same_pool_alternate_model_even_when_pinned(self):
         self.cfg["pools"]["pa"]["task_models"] = {"implement": "bad-model"}
         self.cfg["pools"]["pa"]["model"] = "good-fallback"
-        refreshed = []
-
-        class _RefreshRunner:
-            def __init__(self, inner):
-                self._inner = inner
-
-            def __getattr__(self, name):
-                return getattr(self._inner, name)
-
-            def refresh_models(self):
-                refreshed.append(True)
-
-        orig_discover = quota_runs.discover_runners
-
-        def _wrapped_discover(root):
-            rs = orig_discover(root)
-            return {k: _RefreshRunner(v) for k, v in rs.items()}
-
-        with (
-            mock.patch.object(quota_runs, "discover_runners", side_effect=_wrapped_discover),
-            mock.patch.object(
-                quota_runs,
-                "_execute",
-                side_effect=[preflight_tests.rejected(), RunnerResult("ok", session_id="s-alt")],
-            ) as run,
-        ):
+        with mock.patch.object(
+            quota_runs,
+            "_execute",
+            side_effect=[preflight_tests.rejected(), RunnerResult("ok", session_id="s-alt")],
+        ) as run:
             out = self.start(pool="pa")
 
         self.assertEqual(run.call_count, 2)
         self.assertEqual([c.args[1].model for c in run.call_args_list], ["bad-model", "good-fallback"])
-        self.assertTrue(refreshed)
         row = self.row(out)
         self.assertEqual((row["status"], row["pool"], row["model"]), ("ready", "pa", "good-fallback"))
 
-    def test_resume_claimed_keeps_session_on_model_not_found_and_releases_without_session(self):
+    def test_launch_first_exhausts_same_pool_models_then_fails_over_to_other_pool(self):
+        self.cfg["pools"]["pa"]["task_models"] = {"implement": "bad-model"}
+        self.cfg["pools"]["pa"]["model"] = "also-bad"
+        with mock.patch.object(
+            quota_runs,
+            "_execute",
+            side_effect=[
+                preflight_tests.rejected(),
+                preflight_tests.rejected(),
+                RunnerResult("ok", session_id="s-pb"),
+            ],
+        ) as run:
+            out = self.start()
+
+        self.assertEqual(run.call_count, 3)
+        self.assertEqual([c.args[1].model for c in run.call_args_list], ["bad-model", "also-bad", "m-b"])
+        row = self.row(out)
+        self.assertEqual((row["status"], row["pool"], row["host"]), ("ready", "pb", "hostb"))
+
+    def test_start_run_adopts_quota_tried_and_avoids_old_pool_even_when_enabled(self):
+        # Simulate a row unbound by _pool_model_retries / _diagnose_finished / retry with quota_tried=["pa"].
+        self.cfg["pools"]["pa"]["enabled"] = True
+        self.cfg["pools"]["pb"]["enabled"] = True
+        store = self.store()
+        rid = "r-requeue-chain"
+        work = self.work.resolve()
+        branch = autopilot._git_branch(str(work))
+        store.open_background(
+            rid, task_type="implement", status="running",
+            host=None, pool=None, model=None, worktree=str(work), branch=branch,
+            start_args={
+                "cwd": str(work),
+                "directory_id": autopilot._directory_id(work),
+                "plain_directory": not branch,
+                "task_type": "implement",
+                "prompt_file": str(self.prompt),
+                "quota_tried": ["pa"],
+                "autopilot": {"nonce": "n-chain"},
+            },
+        )
+        with mock.patch.object(
+            quota_runs, "_execute", return_value=RunnerResult("ok", session_id="s-chain"),
+        ) as run:
+            out = quota_runs.start_run(
+                self.state, self.cfg,
+                task_type="implement", cwd=str(self.work), prompt_file=str(self.prompt),
+                run_id=rid, nonce="n-chain", now=NOW, root=self.adapters,
+            )
+        self.assertEqual(out["pool"], "pb")
+        self.assertEqual(run.call_count, 1)
+        self.assertEqual(run.call_args_list[0].args[1].model, "m-b")
+        row = store.get_run(rid)
+        self.assertEqual((row["status"], row["pool"], row["host"]), ("ready", "pb", "hostb"))
+
+    def test_resume_claimed_keeps_session_on_model_not_found(self):
         rid = self.stop_for_quota()["run"]["run_id"]
         with mock.patch.object(quota_runs, "_execute", return_value=preflight_tests.rejected(session_id="sess-1")):
             self.resume(NOW + dt.timedelta(hours=3))
@@ -262,6 +310,87 @@ class AutopilotPoolModelRecoveryTests(tick_tests.Base):
         self.assertEqual(src["start_args"]["autopilot"]["resume"]["reason"], "restart")
         self.assertIn("pa", src["start_args"].get("quota_tried") or [])
 
+    def test_pool_model_retries_skips_live_missing_prompt_cap_and_held_messages(self):
+        sched = self._sched_two_pools(pa_enabled=False, pb_enabled=True)
+        pfile = self.tmp / "ok.md"
+        pfile.write_text("Task", encoding="utf-8")
+        self.mk(
+            "r-live", "manual", host="hosta", pool="pa", model="m-a", session_id="s-live",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile)},
+        )
+        self.mk(
+            "r-noprompt", "manual", host="hosta", pool="pa", model="m-a",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(self.tmp / "missing.md")},
+        )
+        self.mk(
+            "r-cap", "manual", host="hosta", pool="pa", model="m-a",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile),
+                        "autopilot": {"pool_recovery_attempts": 3}},
+        )
+        self.mk(
+            "r-held", "manual", host="hosta", pool="pa", model="m-a", session_id="s-held",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile),
+                        "autopilot": {"hold_messages": True}},
+        )
+        out = {"requeued": []}
+
+        def _fake_liveness(r):
+            return "alive" if r["run_id"] == "r-live" else "exited"
+
+        with (
+            mock.patch.object(autopilot, "_head_code", return_value=None),
+            mock.patch.object(autopilot, "_effective_liveness", side_effect=_fake_liveness),
+        ):
+            autopilot._pool_model_retries(self.sr, self.store(), {"resume": {"max_attempts": 3}}, sched, NOW, out)
+        for rid in ("r-live", "r-noprompt", "r-cap", "r-held"):
+            self.assertEqual(self.row(rid)["status"], "manual", rid)
+        self.assertEqual(out["requeued"], [])
+
+    def test_diagnose_finished_respects_pinned_pool(self):
+        sched = self._sched_two_pools(pa_enabled=False, pb_enabled=True)
+        pfile = self.tmp / "orig-pin.md"
+        pfile.write_text("Original pinned task", encoding="utf-8")
+        src_rid = "r-src-pinned"
+        self.mk(
+            src_rid, "manual", host="hosta", pool="pa", model="m-a", session_id="sess-pin",
+            error_code="pool_disabled",
+            start_args={
+                "cwd": str(self.tmp),
+                "task_type": "implement",
+                "prompt_file": str(pfile),
+                "pinned_pool": True,
+                "autopilot": {"custody": "owned"},
+            },
+        )
+        rec = failure_triage.upsert_failure(
+            self.sr, source="run_manual", primary_id=src_rid, run_id=src_rid,
+            work_item="WI-test-pin", error_code="pool_disabled", error_detail="pool disabled", now=NOW,
+        )
+        diag_rid = "r-diag-pin"
+        payload = json.dumps({
+            "action": "replan", "confidence": "high",
+            "root_cause": "Pool disabled", "plan_adjustment": {"new_approach": "Retry"},
+        })
+        self.mk(
+            diag_rid, "ready", host="hostb", pool="pb",
+            start_args={
+                "cwd": str(self.tmp), "task_type": "implement",
+                "last_result": {"text": payload},
+                "autopilot": {"diagnose": {"failure_key": rec["failure_key"], "source_run_id": src_rid}},
+            },
+        )
+        out = {"diagnose_finished": [], "failure_hitl_opened": [], "errors": [], "warnings": []}
+        items = autopilot._Items(self.sr, self.store(), {})
+        with mock.patch.object(autopilot, "_head_code", return_value=None):
+            autopilot._diagnose_finished(self.sr, self.store(), items, {}, out, NOW, sched_cfg=sched)
+        src = self.row(src_rid)
+        self.assertEqual((src["host"], src["pool"], src["session_id"]), ("hosta", "pa", "sess-pin"))
+        self.assertEqual(src["start_args"]["autopilot"]["resume"]["reason"], "diagnose_replan")
+
     def test_manual_retry_clears_stale_pool_on_pool_disabled(self):
         pfile = self.tmp / "retry.md"
         pfile.write_text("Retry task", encoding="utf-8")
@@ -279,6 +408,22 @@ class AutopilotPoolModelRecoveryTests(tick_tests.Base):
         self.assertIsNone(row["model"])
         self.assertIsNone(row["session_id"])
         self.assertIn("pa", row["start_args"].get("quota_tried") or [])
+        rebuilt = Path(row["start_args"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Retry task", rebuilt)
+        self.assertIn(autopilot.RESUME_PREAMBLE[:25], rebuilt)
+
+    def test_manual_retry_respects_pinned_pool(self):
+        pfile = self.tmp / "retry-pin.md"
+        pfile.write_text("Pinned retry task", encoding="utf-8")
+        self.mk(
+            "r-retry-pin", "manual", host="hosta", pool="pa", model="m-a", session_id="sess-pin",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile), "pinned_pool": True},
+        )
+        res = autopilot.retry(self.sr, "r-retry-pin")
+        self.assertTrue(res["resume"])
+        row = self.row("r-retry-pin")
+        self.assertEqual((row["host"], row["pool"], row["session_id"]), ("hosta", "pa", "sess-pin"))
 
 
 if __name__ == "__main__":

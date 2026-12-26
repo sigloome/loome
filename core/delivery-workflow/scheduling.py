@@ -503,9 +503,11 @@ def select_pool(task_type: str, buckets, cfg: dict, impl_host: str | None = None
         return reasons, blocking, wk
 
     if not (cfg.get("balancing") or {}).get("enabled", False):
-        # Balancing is off: no quota-based choice. The primary pool (else the first candidate) is
-        # used; hard caps are only reported, so auto-continue handles a stop as before.
-        best = next((p for p in candidates if pools[p].get("primary")), candidates[0])
+        # Balancing is off: no quota-based choice. Prefer candidates not in `exclude`
+        # (falling back to all enabled candidates only when every pool was excluded),
+        # picking the primary pool else the first candidate.
+        pool_list = [p for p in candidates if p not in exclude] or candidates
+        best = next((p for p in pool_list if pools[p].get("primary")), pool_list[0])
         capped = [{"pool": n, "reason": "; ".join(caps(n)[0])} for n in candidates if caps(n)[0]]
         reason = "balancing disabled" + ("; " + "; ".join(notes) if notes else "")
         return {"pool": best, "host": pools[best].get("host"), "reason": reason,

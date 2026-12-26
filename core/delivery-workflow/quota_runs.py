@@ -800,37 +800,13 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
     direct_commit = None
     if not (branch or run_id or scheduled or work_item or _plain_directory(work)):
         direct_commit = _detached_commit(work)
-    snap = ensure_snapshot(state_root, cfg, now, refresh=not dry_run and _balancing_on(cfg), root=root)
-    if pool:
-        sel = {"pool": pool, "host": pools[pool].get("host"), "reason": "--pool override", "rejected": []}
-    else:
-        sel = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
-                                     errors=(snap or {}).get("errors"))
-        if sel["pool"] is None and not sel.get("rejected"):
-            raise QuotaRunsError(sel["reason"], "invalid")
-    try:
-        model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=root)
-    except ModelTierError as exc:
-        raise QuotaRunsError(str(exc), "invalid") from exc
-    plan = {"task_type": tt, "pool": sel["pool"], "host": sel["host"], "model": model,
-            "reason": sel["reason"], "rejected": sel.get("rejected", []),
-            "would_wait": sel["pool"] is None, "earliest_reset": sel.get("earliest_reset")}
-    if dry_run:
-        return {"dry_run": True, **plan}
-
     adopt = run_id is not None
-    has_binding = bool(work_item)
-    must_bind = bool(require_binding or (cfg.get("worktree_binding") or {}).get("required", False))
-    if not adopt and not scheduled and not has_binding and not adhoc and must_bind:
-        raise _usage("worktree binding required: pass --work-item (or --adhoc for maintenance runs)")
-    binding_warning = (
-        "run has no work-item binding; pass --work-item or --adhoc"
-        if (not adopt and not scheduled and not has_binding and not adhoc) else None
-    )
-    store = RunStore(db_path(state_root))
+    store: RunStore | None = None
+    row: dict | None = None
     prior: dict = {}
     dev = True
-    if adopt:
+    if adopt and not dry_run:
+        store = RunStore(db_path(state_root))
         row = store.get_run(run_id)
         if row is None or row["status"] != "running" or not nonce or _nonce_of(row) != nonce:
             raise _usage(f"--run-id {run_id} is not a row the tick claimed for this launch")
@@ -855,7 +831,40 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
                     "invalid",
                     error_code=head_code,
                 )
+    snap = ensure_snapshot(state_root, cfg, now, refresh=not dry_run and _balancing_on(cfg), root=root)
+    if pool:
+        sel = {"pool": pool, "host": pools[pool].get("host"), "reason": "--pool override", "rejected": []}
     else:
+        tried_exclude = {p for p in (prior.get("quota_tried") or ()) if isinstance(p, str)}
+        sel = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
+                                     errors=(snap or {}).get("errors"), exclude=tried_exclude)
+        if (sel["pool"] is None and tried_exclude
+                and all(r.get("reason") == "already attempted" for r in (sel.get("rejected") or []) if r.get("pool") in tried_exclude)):
+            sel = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
+                                         errors=(snap or {}).get("errors"))
+        if sel["pool"] is None and not sel.get("rejected"):
+            raise QuotaRunsError(sel["reason"], "invalid")
+    try:
+        model = scheduling.model_for_pool(cfg, sel["pool"], tt, state_root=state_root, adapters=root)
+    except ModelTierError as exc:
+        raise QuotaRunsError(str(exc), "invalid") from exc
+    plan = {"task_type": tt, "pool": sel["pool"], "host": sel["host"], "model": model,
+            "reason": sel["reason"], "rejected": sel.get("rejected", []),
+            "would_wait": sel["pool"] is None, "earliest_reset": sel.get("earliest_reset")}
+    if dry_run:
+        return {"dry_run": True, **plan}
+
+    has_binding = bool(work_item)
+    must_bind = bool(require_binding or (cfg.get("worktree_binding") or {}).get("required", False))
+    if not adopt and not scheduled and not has_binding and not adhoc and must_bind:
+        raise _usage("worktree binding required: pass --work-item (or --adhoc for maintenance runs)")
+    binding_warning = (
+        "run has no work-item binding; pass --work-item or --adhoc"
+        if (not adopt and not scheduled and not has_binding and not adhoc) else None
+    )
+    if store is None:
+        store = RunStore(db_path(state_root))
+    if not adopt:
         run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         nonce = uuid.uuid4().hex  # this process owns the row's final writes
     dev_run = bool(dev and write)
@@ -1057,16 +1066,17 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
             code = code or ("environment" if cause else None)
         if cause:
             env_cause, env_message, env_ran = cause, ran_msg, ran
-            env_scopes.append(f"pool:{sel['pool']}")
+            scope = f"pool:{sel['pool']}"
+            if scope not in env_scopes:
+                env_scopes.append(scope)
             if cause == "model_not_found" and not _quota_gate(args):
                 failed_m = args.get("model") or ""
                 pool_tried = tried_models.setdefault(sel["pool"], set())
                 pool_tried.add(failed_m)
-                _refresh_models_for_pool(runner)
-                alt_model = _alternate_model_for_pool(
-                    cfg, sel["pool"], tt, pool_tried,
-                    state_root=state_root, adapters=adapters,
+                cands = scheduling.model_candidates_for_pool(
+                    cfg, sel["pool"], tt, state_root=state_root, adapters=adapters, exclude_models=pool_tried,
                 )
+                alt_model = cands[0] if cands else None
                 if alt_model is not None:
                     failures.append({"pool": sel["pool"], "model": failed_m, "error": cause})
                     args = {**args, "model": alt_model, "startup_failures": failures}
@@ -1080,8 +1090,12 @@ def _launch_first(store, state_root, cfg, run_id, args, runners, sel, plan, prom
             if failure and not env_cause:
                 raise failure
             break
+        prior_tried = {p for p in (args.get("quota_tried") or ()) if isinstance(p, str)}
         choice = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
-                                        errors=(snap or {}).get("errors"), exclude=attempted)
+                                        errors=(snap or {}).get("errors"), exclude=attempted | prior_tried)
+        if not choice["pool"] and prior_tried:
+            choice = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
+                                            errors=(snap or {}).get("errors"), exclude=attempted)
         if not choice["pool"]:
             if failure and not env_cause:
                 raise failure
@@ -1129,26 +1143,6 @@ def _safe(fn, *args, **kwargs):
         return fn(*args, **kwargs)
     except Exception:  # noqa: BLE001
         return None
-
-
-def _refresh_models_for_pool(runner) -> None:
-    """Best-effort hook for runners exposing optional model discovery/refresh on model_not_found."""
-    if runner is None:
-        return
-    for name in ("refresh_models", "list_models"):
-        fn = getattr(runner, name, None)
-        if callable(fn):
-            _safe(fn)
-            break
-
-
-def _alternate_model_for_pool(cfg: dict, pool: str, task_type: str | None, failed_models: set[str],
-                              *, state_root: Path | None = None, adapters: Path | None = None) -> str | None:
-    """Return the next untried candidate model for `pool`, or None when none remain."""
-    cands = scheduling.model_candidates_for_pool(
-        cfg, pool, task_type, state_root=state_root, adapters=adapters, exclude_models=failed_models,
-    )
-    return cands[0] if cands else None
 
 
 def _no_work(res: RunnerResult) -> bool:
@@ -1557,17 +1551,9 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         if switch:
             return _restore_handoff(store, row, nonce, deadline, switch, "environment")
         back_crash()
-        release = False
-        if (prompt is None and cause == "model_not_found" and not _quota_gate(args)
-                and not (row.get("session_id") or args.get("session_id"))
-                and not args.get("pinned_pool") and _balancing_on(cfg)):
-            candidates = {k: v for k, v in cfg["pools"].items() if v["host"] in runners}
-            release = bool(_switch_pool(row, {**cfg, "pools": candidates}, snap, now, retry=True))
-            if release:
-                args["quota_tried"] = list(dict.fromkeys([*(args.get("quota_tried") or []), pool_name]))
         return {"started": False, "run": _environment_wait(
             store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause,
-            release_host=release, **back)}
+            release_host=False, **back)}
     try:
         if not env_on:
             _checkpoint_phase(store, run_id, nonce, args, "preflight")
@@ -1587,17 +1573,9 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
         return _restore_handoff(store, row, nonce, deadline, switch, code or "environment")
     if cause:
         back_crash()
-        release = False
-        if (prompt is None and cause == "model_not_found" and not _quota_gate(args)
-                and not (row.get("session_id") or args.get("session_id"))
-                and not args.get("pinned_pool") and _balancing_on(cfg)):
-            candidates = {k: v for k, v in cfg["pools"].items() if v["host"] in runners}
-            release = bool(_switch_pool(row, {**cfg, "pools": candidates}, snap, now, retry=True))
-            if release:
-                args["quota_tried"] = list(dict.fromkeys([*(args.get("quota_tried") or []), pool_name]))
         return {"started": False, "run": _environment_wait(
             store, state_root, cfg, run_id, nonce, [f"pool:{pool_name}"], now, rng, args, cause,
-            release_host=release, message=res.error_message, ran=True, **back)}
+            release_host=False, message=res.error_message, ran=True, **back)}
     _worked(store, run_id, nonce, args)
     summary = _record_result(store, run_id, res, cfg, snap, now, rng, nonce, state_root=state_root)
     if res.status == "done" and not res.is_error:  # the pool works again

@@ -2543,28 +2543,83 @@ def _answered_waits(sr: Path, store: RunStore, out: dict, run_ids: list[str] | s
     return True
 
 
+def _unbind_pool(row: dict, sa: dict) -> tuple[str | None, dict[str, Any]]:
+    """Record the run's current pool in `start_args['quota_tried']` and clear bound host/pool/model/session."""
+    old_pool = row.get("pool") or sa.get("pool")
+    if old_pool:
+        tried = list(sa.get("quota_tried") or [])
+        if old_pool not in tried:
+            tried.append(old_pool)
+        sa["quota_tried"] = tried
+    for k in ("host", "pool", "model", "session_id"):
+        sa.pop(k, None)
+    return old_pool, {"host": None, "pool": None, "model": None, "session_id": None}
+
+
+def _read_prompt_file(path_raw: Any) -> tuple[Path | None, str]:
+    """Read a non-symlink regular prompt file; returns (Path, text) or (None, '')."""
+    if not isinstance(path_raw, str) or not path_raw:
+        return None, ""
+    try:
+        p = Path(path_raw)
+        if not p.is_file() or p.is_symlink():
+            return None, ""
+        return p, p.read_text(encoding="utf-8")
+    except (OSError, ValueError, TypeError):
+        return None, ""
+
+
+def _build_restart_prompt(sr: Path, row: dict, sa: dict, ap: dict, *, suffix: str,
+                          extra_parts: list[str] = ()) -> str | None:
+    """Build a fresh restart prompt preserving original task, continuation prompts, and extra parts.
+
+    Returns the written prompt file path, or None if the original prompt file is missing/unreadable.
+    """
+    pfile_raw = ap.get("orig_prompt_file") or sa.get("prompt_file")
+    pfile, orig_task = _read_prompt_file(pfile_raw)
+    if pfile is None or not orig_task.strip():
+        return None
+    if "orig_prompt_file" not in ap:
+        ap["orig_prompt_file"] = str(pfile)
+    cont_texts: list[str] = []
+    for cp in sa.get("continuation_prompts") or ():
+        _, ct = _read_prompt_file(cp)
+        if ct.strip():
+            cont_texts.append("Follow-up update:\n" + ct)
+    parts = [RESUME_PREAMBLE, orig_task, *cont_texts, *(p for p in extra_parts if p and p.strip())]
+    return _prompt_file(sr, f"{row['run_id']}-{suffix}", _resume_text(ap, *parts))
+
+
 def _has_alternate_enabled_pool(sr: Path, row: dict, sched_cfg: dict | None, now: dt.datetime) -> bool:
-    """True when at least one enabled, unblocked pool other than the row's current pool is eligible."""
+    """True when at least one enabled, untried, unblocked pool other than the row's current pool is eligible."""
     if not isinstance(sched_cfg, dict):
         return False
+    import scheduling
     pools = sched_cfg.get("pools")
     if not isinstance(pools, dict) or not pools:
         return False
     sa = _sa(row)
     old_pool = row.get("pool") or sa.get("pool")
-    tt = row.get("task_type") or sa.get("task_type")
+    tried = {p for p in (sa.get("quota_tried") or ()) if isinstance(p, str)}
+    if old_pool:
+        tried.add(old_pool)
+    tt = scheduling.task_type_for(sa.get("kind"), row.get("task_type") or sa.get("task_type"), sched_cfg)
     tt_map = sched_cfg.get("task_types")
     if isinstance(tt_map, dict) and tt and tt in tt_map:
         candidates = [p for p in tt_map[tt] if isinstance(p, str)]
     else:
         candidates = list(pools.keys())
     for name in candidates:
-        if name == old_pool or name not in pools:
+        if name in tried or name not in pools:
             continue
         pcfg = pools.get(name)
         if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
             continue
-        if env_health.blocked(sr, f"pool:{name}", now) is not None:
+        try:
+            cand_model = scheduling.model_for_pool(sched_cfg, name, tt, state_root=sr) or None
+        except Exception:  # noqa: BLE001
+            cand_model = pcfg.get("model") or None
+        if env_health.blocked(sr, f"pool:{name}", now, model=cand_model) is not None:
             continue
         return True
     return False
@@ -2581,7 +2636,7 @@ def _pool_model_retries(
     """Auto-recover `manual` `model_not_found` / `pool_disabled` runs when another enabled pool exists.
 
     Unbinds stale `host`/`pool`/`model`/`session_id` and re-queues the run for fresh pool selection,
-    preventing the row from permanently locking `_busy()`.
+    preventing the row from permanently locking `_busy()`. Preserves liveness, prompt, and inbox-answer guards.
     """
     if not isinstance(sched_cfg, dict):
         return
@@ -2599,6 +2654,10 @@ def _pool_model_retries(
                 or ap.get("custody") in ("abandoned", "releasing", "released", "stopped")
                 or sa.get("pinned_pool") or quota_runs._quota_gate(sa)):
             continue
+        if _effective_liveness(row) != "exited":
+            continue
+        if ap.get("hold_messages") or _queued_messages(sr, row["run_id"]) or _pending_h6_answer(sr, row):
+            continue
         n = int(ap.get("pool_recovery_attempts", 0))
         if n >= cap:
             continue
@@ -2606,35 +2665,38 @@ def _pool_model_retries(
             continue
         if _head_code(row) is not None:
             continue
-        old_pool = row.get("pool") or sa.get("pool")
-        if old_pool:
-            tried = list(sa.get("quota_tried") or [])
-            if old_pool not in tried:
-                tried.append(old_pool)
-            sa["quota_tried"] = tried
-        for k in ("host", "pool", "model", "session_id"):
-            sa.pop(k, None)
-        if ap.get("orig_prompt_file") and not sa.get("prompt_file"):
-            sa["prompt_file"] = ap["orig_prompt_file"]
+        cwd = sa.get("cwd")
+        if not cwd or not Path(cwd).is_dir():
+            continue
+        pfile_raw = ap.get("orig_prompt_file") or sa.get("prompt_file")
+        pfile, orig_task = _read_prompt_file(pfile_raw)
+        if pfile is None or not orig_task.strip():
+            continue
+        had_session = bool(row.get("session_id") or sa.get("session_id") or sa.get("continuation_prompts")
+                           or ap.get("orig_prompt_file"))
+        if had_session:
+            restart_prompt = _build_restart_prompt(sr, row, sa, ap, suffix=f"poolrec{n + 1}")
+            if not restart_prompt:
+                continue
+            sa["prompt_file"] = restart_prompt
+        else:
+            sa["prompt_file"] = str(pfile)
+        old_pool, clear_fields = _unbind_pool(row, sa)
         ap["pool_recovery_attempts"] = n + 1
         ap.pop("resume", None)
         ap.pop("processed", None)
-        ap.pop("hold_messages", None)
         ap.pop("auto_continue_stopped", None)
         if store.transition(
             row["run_id"],
             ["manual"],
             "queued",
-            host=None,
-            pool=None,
-            model=None,
-            session_id=None,
             wait_reason=None,
             resume_after=None,
             error_code=None,
             error_detail=None,
             start_args=sa,
             exclude_custody=("abandoned", "releasing", "released", "stopped"),
+            **clear_fields,
         ):
             out["requeued"].append({
                 "run_id": row["run_id"],
@@ -11925,13 +11987,16 @@ def _emit_cannot_reproduce_notice(
 
 
 def _source_pool_invalid(src_row: dict, rec: dict, sched_cfg: dict | None) -> bool:
-    """True when a triage target's bound pool/model is disabled, mismatched, or rejected with model_not_found."""
+    """True when an unpinned triage target's bound pool/model is disabled, mismatched, or rejected with model_not_found."""
+    sa = _sa(src_row)
+    if sa.get("pinned_pool"):
+        return False
     err_code = str(src_row.get("error_code") or rec.get("error_code") or "")
     if err_code in ("model_not_found", "pool_disabled"):
         return True
     if not isinstance(sched_cfg, dict):
         return False
-    sa = _sa(src_row)
+    import scheduling
     pool = src_row.get("pool") or sa.get("pool")
     if not pool:
         return False
@@ -11942,9 +12007,9 @@ def _source_pool_invalid(src_row: dict, rec: dict, sched_cfg: dict | None) -> bo
     host = src_row.get("host") or sa.get("host")
     if host and pcfg.get("host") != host:
         return True
-    tt = src_row.get("task_type") or sa.get("task_type")
+    tt = scheduling.task_type_for(sa.get("kind"), src_row.get("task_type") or sa.get("task_type"), sched_cfg)
     tt_pools = (sched_cfg.get("task_types") or {}).get(tt)
-    if isinstance(tt_pools, list) and tt_pools and not sa.get("pinned_pool") and pool not in tt_pools:
+    if isinstance(tt_pools, list) and tt_pools and pool not in tt_pools:
         return True
     return False
 
@@ -12075,19 +12140,9 @@ def _diagnose_finished(
                             if ok_prompt:
                                 trans_extra: dict[str, Any] = {}
                                 if reset_pool:
-                                    old_pool = src_row.get("pool") or src_sa.get("pool")
-                                    if old_pool:
-                                        tried = list(src_sa.get("quota_tried") or [])
-                                        if old_pool not in tried:
-                                            tried.append(old_pool)
-                                        src_sa["quota_tried"] = tried
-                                    for k in ("host", "pool", "model", "session_id"):
-                                        src_sa.pop(k, None)
+                                    _, clear_fields = _unbind_pool(src_row, src_sa)
                                     trans_extra = {
-                                        "host": None,
-                                        "pool": None,
-                                        "model": None,
-                                        "session_id": None,
+                                        **clear_fields,
                                         "error_code": None,
                                         "error_detail": None,
                                     }
@@ -13246,16 +13301,18 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
             refreshed = True
     if (not refreshed and row.get("error_code") in ("model_not_found", "pool_disabled")
             and not sa.get("pinned_pool")):
-        old_pool = row.get("pool") or sa.get("pool")
-        if old_pool:
-            tried = list(sa.get("quota_tried") or [])
-            if old_pool not in tried:
-                tried.append(old_pool)
-            sa["quota_tried"] = tried
-        for k in ("host", "pool", "model", "session_id"):
-            sa.pop(k, None)
+        answered = _take_answer(sr, row)
+        msgs = _queued_messages(sr, run_id)
+        if answered:
+            hitl.mark_consumed(sr, answered["id"])
+        restart_prompt = _build_restart_prompt(
+            sr, row, sa, ap, suffix="retry-restart", extra_parts=[t for _p, t in msgs],
+        )
+        if restart_prompt:
+            sa["prompt_file"] = restart_prompt
+        _, clear_fields = _unbind_pool(row, sa)
         ap.pop("resume", None)
-        extra_fields.update(host=None, pool=None, model=None, session_id=None)
+        extra_fields.update(clear_fields)
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
     if not refreshed and (row.get("session_id") or sa.get("session_id")) and "session_id" not in extra_fields:

@@ -609,10 +609,7 @@ class TestMultiSlotAutopilot(unittest.TestCase):
 
         self.addCleanup(lambda: [p.kill() for p in procs if p.poll() is None])
 
-        with (
-            mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": ""}),
-            mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn),
-        ):
+        with mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn):
             out = self._tick()
             self.assertEqual(len(procs), 0)
             self.assertTrue(any(s.get("run_id") == "r2" and s.get("reason") == "self_apply_busy" for s in out["skipped"]))
@@ -622,10 +619,7 @@ class TestMultiSlotAutopilot(unittest.TestCase):
 
         # Now test admission pause
         self._add_ready_run("r4", "autopilot/r4", "f4.txt")
-        with (
-            mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": ""}),
-            mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn),
-        ):
+        with mock.patch.object(autopilot.subprocess, "Popen", side_effect=fake_spawn):
             out_paused = self._tick(reader=_StubReader(pressure="critical"))
             self.assertEqual(len(procs), 0)  # no new spawn
             self.assertTrue(any(s.get("run_id") == "r4" and s.get("reason") == "admission_paused" for s in out_paused["skipped"]))
