@@ -1555,9 +1555,6 @@ def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[st
     return results
 
 
-collect_pre_release_for_iterations = collect_pre_release_for_work_items
-
-
 def collect_pre_release_items(db: Data, work_item_ref: str | dict) -> dict:
     """Collect all hard (`blocks_release`) and soft (`warns_release`) work items targeting one work_item."""
     wi = work_item_ref if isinstance(work_item_ref, dict) else db.get(work_item_ref)

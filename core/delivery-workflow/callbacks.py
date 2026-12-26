@@ -1150,15 +1150,13 @@ def _call_prepare_completion(
     parent_rec: dict[str, Any] | None,
     context: dict[str, Any] | None,
 ):
-    """Invoke an adapter `prepare_completion`, passing `parent_rec` or legacy `iteration_rec` per signature."""
+    """Invoke an adapter `prepare_completion` with the canonical `parent_rec` argument."""
     kwargs: dict[str, Any] = {"callback": callback, "item": item, "context": context}
     try:
         params = inspect.signature(prepare_fn).parameters
         accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
         if "parent_rec" in params or accepts_varkw:
             kwargs["parent_rec"] = parent_rec
-        elif "iteration_rec" in params:
-            kwargs["iteration_rec"] = parent_rec
     except (TypeError, ValueError):
         kwargs["parent_rec"] = parent_rec
     return prepare_fn(payload, **kwargs)

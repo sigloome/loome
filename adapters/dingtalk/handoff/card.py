@@ -93,7 +93,7 @@ _REPRO_REASONS = (
     (re.compile(r"^The repro run could not reproduce it, but the item changed since the run started \(or its start state is "
                 r"unknown\), so it was not declined\.(?: It reported: (?P<ev>.*))?$", re.S),
      "复现任务没有复现出来，但运行期间条目有变化（或不清楚开始时的内容），所以没有自动拒绝。"),
-    (re.compile(r"^The result of the repro run could not be recorded \(no (?:work-item|intake) hook\)\.$"), "复现结果无法记录（没有 work-item 钩子）。"),
+    (re.compile(r"^The result of the repro run could not be recorded \(no work-item hook\)\.$"), "复现结果无法记录（没有 work-item 钩子）。"),
     (re.compile(r"^Recording the result of the repro run failed \((?P<code>.*)\)\.$", re.S), "记录复现结果失败（{code}）。"),
 )
 # Codes of a repro run without an answer; run error codes are in REASON_LABEL.
@@ -155,7 +155,7 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
     ),
     "triage_decision": (
         (re.compile(r"^(?P<reason>.+?) Run (?P<run>\S+); the autopilot does not try again by itself\. Add what is missing "
-                    r"with (?P<cmd>`[^`]*`) to allow one more attempt, or record a reproduction yourself with `(?:work-item|intake) repro`\.$", re.S),
+                    r"with (?P<cmd>`[^`]*`) to allow one more attempt, or record a reproduction yourself with `work-item repro`\.$", re.S),
          "{reason} 任务 {run}；自动流程不会自己再试。补充缺少的信息后可再试一次（{cmd}），也可以自己用 `work-item repro` 记录复现。"),
     ),
 }

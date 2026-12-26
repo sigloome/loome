@@ -444,7 +444,6 @@ def _archive_section(snap: dict) -> list[str]:
         out += ["| 事项 | 来源 | 摘要 | 回调状态 | 时间 |", "| --- | --- | --- | --- | --- |"]
         for entry in archive[:TABLE_CAP]:
             item_lbl = (entry.get("work_item_label") or entry.get("work_item_number") or entry.get("work_item_alias")
-                        or entry.get("intake_label") or entry.get("intake_number") or entry.get("intake_alias")
                         or entry.get("archive_id"))
             title = f"{item_lbl} {entry.get('title') or ''}".strip()
             cb_str = ", ".join(

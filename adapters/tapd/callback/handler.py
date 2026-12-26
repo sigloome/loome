@@ -216,9 +216,7 @@ def render_comment(
     """Render the TAPD completion comment body and title."""
     event = str(payload.get("event") or "completed")
     item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else (
-        payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
-    )
+    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else None
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     raw_verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
     verification = [_normalize_home_paths(str(v)) for v in raw_verification]
@@ -314,14 +312,14 @@ def prepare_completion(
     *,
     callback: dict[str, Any] | None = None,
     item: dict[str, Any] | None = None,
-    iteration_rec: dict[str, Any] | None = None,
+    parent_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve TAPD target metadata, evaluate status/owner check, and render a reviewable draft."""
     cb = callback if isinstance(callback, dict) else {}
     src_item = item if isinstance(item, dict) else (payload.get("item") if isinstance(payload.get("item"), dict) else {})
     ctx = context if isinstance(context, dict) else (payload.get("context") if isinstance(payload.get("context"), dict) else {})
-    it_data = iteration_rec.get("data") if isinstance(iteration_rec, dict) and isinstance(iteration_rec.get("data"), dict) else {}
+    it_data = parent_rec.get("data") if isinstance(parent_rec, dict) and isinstance(parent_rec.get("data"), dict) else {}
     ext_refs = list(it_data.get("external_refs") or [])
 
     raw_tm = cb.get("target_meta")

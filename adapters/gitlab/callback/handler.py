@@ -177,9 +177,7 @@ def render_comment(
     """Render the Markdown issue comment and title for a GitLab issue."""
     event = str(payload.get("event") or "completed")
     item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else (
-        payload.get("iteration") if isinstance(payload.get("iteration"), dict) else None
-    )
+    wi_info = payload.get("work_item") if isinstance(payload.get("work_item"), dict) else None
     links = payload.get("links") if isinstance(payload.get("links"), dict) else {}
     verification = payload.get("verification") if isinstance(payload.get("verification"), list) else []
 
@@ -269,7 +267,7 @@ def prepare_completion(
     *,
     callback: dict[str, Any] | None = None,
     item: dict[str, Any] | None = None,
-    iteration_rec: dict[str, Any] | None = None,
+    parent_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Resolve target metadata, evaluate status/assignee check, and render a reviewable GitLab draft."""

@@ -7496,7 +7496,7 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
         ap["repro_option_a_pending"] = True
         _record_repro_failure(sr, row, item, result, source="repro_not_reproduced")
     elif intake_repro is None:
-        reason = "The result of the repro run could not be recorded (no intake hook)."
+        reason = "The result of the repro run could not be recorded (no work-item hook)."
     else:
         try:
             res = intake_repro(item["id"], result) or {}

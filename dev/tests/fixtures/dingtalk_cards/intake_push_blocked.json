@@ -7,7 +7,7 @@
     "deadline": null,
     "urgency": "normal",
     "title": "IN-5 Stats time out",
-    "body": "原建议 接受 P2，现在不能选（还没有复现记录）\n理由：小改可修\n摘要：统计页一次传全部班级\n复现：自动复现做不了，缺少：DEV 数据库。运行记录：桩测试无法产生超时\n补充信息后可再自动复现一次：`delivery.py intake edit IN-5 --review --note \"<new information>\" --by <who>`\n现在不能选：接受（还没有复现记录）、待补充（没有可以询问的人）",
+    "body": "原建议 接受 P2，现在不能选（还没有复现记录）\n理由：小改可修\n摘要：统计页一次传全部班级\n复现：自动复现做不了，缺少：DEV 数据库。运行记录：桩测试无法产生超时\n补充信息后可再自动复现一次：`delivery.py work-item edit IN-5 --review --note \"<new information>\" --by <who>`\n现在不能选：接受（还没有复现记录）、待补充（没有可以询问的人）",
     "quick_replies": [
       {
         "label": "拒绝",
@@ -27,7 +27,7 @@
     "v": 1,
     "category": "待你决定",
     "summary": "IN-5 Stats time out",
-    "body": "原建议 接受 P2，现在不能选（还没有复现记录）\n理由：小改可修\n摘要：统计页一次传全部班级\n复现：自动复现做不了，缺少：DEV 数据库。运行记录：桩测试无法产生超时\n补充信息后可再自动复现一次：`delivery.py intake edit IN-5 --review --note \"<new information>\" --by <who>`\n现在不能选：接受（还没有复现记录）、待补充（没有可以询问的人）",
+    "body": "原建议 接受 P2，现在不能选（还没有复现记录）\n理由：小改可修\n摘要：统计页一次传全部班级\n复现：自动复现做不了，缺少：DEV 数据库。运行记录：桩测试无法产生超时\n补充信息后可再自动复现一次：`delivery.py work-item edit IN-5 --review --note \"<new information>\" --by <who>`\n现在不能选：接受（还没有复现记录）、待补充（没有可以询问的人）",
     "actions": [
       {
         "label": "拒绝",

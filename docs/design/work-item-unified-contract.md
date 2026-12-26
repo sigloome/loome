@@ -36,7 +36,7 @@ This document defines the exact store model, validation invariants, privacy/expo
 | `type` | Normalized | `epic`, `feature`, `bug`, `improvement`, `chore`, `task` | `feature` |
 | `status` | Normalized | `intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`, `released`, `done`, `declined`, `duplicate`, `cancelled`, `archived` | `intake` |
 | `visibility` | Normalized | `private`, `shared` | See §2.2 |
-| `bucket` | Optional | `work`, `telemetry` (`null` clears) | Omitted |
+| `bucket` | Optional | `work`, `telemetry`, `suggestion` (`null` clears); `suggestion` holds low-priority optional improvements/cleanups (`type: improvement`, `priority: P3`, `visibility: private`, `auto_start: false`) | Omitted |
 | `parent` | Optional | Full `work_item` ID (`wi-<uuid>`); `null` clears | Omitted |
 | `phase` | Optional | Engineering 12-phase gate (`prototype`, `selected`, `prepared`, `planned`, `implementing`, `verified`, `mr_ready`, `test_deployed`, `accepted`, `merged`, `released`, `completed`) | Omitted |
 
@@ -48,9 +48,11 @@ When `visibility` is omitted (or `null`) on `model.validate("work_item", data)`:
 
 1. Default to **`"private"`** if **any** of the following hold:
    - `status` is in `PRIVATE_DEFAULT_WORK_ITEM_STATES = ("intake", "needs_info", "deferred", "declined", "duplicate")`;
-   - `bucket == "telemetry"`;
+   - `bucket` is in `("telemetry", "suggestion")`;
    - any key in `PRIVATE_ONLY_WORK_ITEM_FIELDS` is present (non-`null`).
-2. Otherwise (i.e. `status` is in `("ready", "in_progress", "verifying", "released", "done", "cancelled", "archived")`, `bucket != "telemetry"`, and no private-only fields are present), default to **`"shared"`**.
+2. Otherwise (i.e. `status` is in `("ready", "in_progress", "verifying", "released", "done", "cancelled", "archived")`, `bucket` is not in `("telemetry", "suggestion")`, and no private-only fields are present), default to **`"shared"`**.
+
+**CLI default difference (`model.validate` vs `work_items.add`):** `model.validate()` (used directly by `loome data add work_item --status ready`) applies the rule above and defaults to `"shared"` for non-private-default statuses without `telemetry`/`suggestion` bucket or private-only fields. By contrast, `delivery.py work-item add` (`work_items.add()`) intentionally defaults `visibility` to `"private"` unconditionally (even when `--status ready` is passed) so rule auto-accept never silently publishes a work item to the shared project repo; `bucket="suggestion"` items are always forced to `"private"` on `work-item add`.
 
 Because `visibility` is materialized into `data` on creation, subsequent `ops.update()` calls preserve the existing `visibility` unless the caller explicitly sets `visibility`. A private `work_item` created at `status="intake"` will **not** silently become `shared` when updated to `status="ready"` — promotion to `shared` is always explicit.
 
@@ -135,7 +137,7 @@ Export & merge rules for `link_event` records:
 
 `loome data projects` returns only slugs named by records where `part_of == "project"` (private `work_item`s and `feedback` never register project slugs).
 
-### 5.2 Telemetry Locality (`ops.is_local_only_telemetry`)
+### 5.2 Telemetry Locality & `suggestion` Bucket Sync/Isolation (`ops.is_local_only_telemetry`)
 
 ```python
 PROMOTED_WORK_ITEM_STATES = frozenset(("ready", "in_progress", "verifying", "released", "done"))
@@ -145,6 +147,12 @@ A `work_item` with `bucket == "telemetry"` (or legacy `source == "telemetry"`) a
 - `status in PROMOTED_WORK_ITEM_STATES`, or
 - `visibility == "shared"`, or
 - a truthy `regressed_from`.
+
+By contrast, `bucket == "suggestion"` items **sync across the user's machines** in the user part (`loome-env/records.loome.jsonl` via `export --user`), because `is_local_only_telemetry` excludes only `telemetry`. Their lifecycle isolation rules are:
+- default to `type: "improvement"`, `priority: "P3"`, `visibility: "private"`, `auto_start: false`, and initial `status` in `("intake", "needs_info", "deferred")`;
+- skipped by auto-accept rules and `work-item next`, and isolated from default/`triage`/`prep`/`decide` views (inspect via `--view suggestions`);
+- promoted to `bucket: "work"` on `decide --decision accept`;
+- auto-archived after `suggestion_archive_ttl_days` (default `30` days; `null` disables) or via `work-item archive-stale --bucket suggestion` with `reason_code: "stale_suggestion"`.
 
 ### 5.3 Multi-Repo Visibility-Flip Convergence (`install/loome_install/sync.py`)
 

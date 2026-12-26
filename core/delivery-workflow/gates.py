@@ -791,9 +791,6 @@ def valid_work_item_ref(val) -> str | None:
     return None
 
 
-valid_iteration_ref = valid_work_item_ref
-
-
 def evaluate_pre_release_gate(db, evidence_path: str, phase: str, *,
                               work_item: str | None = None,
                               iteration: str | None = None) -> tuple[dict | None, list[str]]:

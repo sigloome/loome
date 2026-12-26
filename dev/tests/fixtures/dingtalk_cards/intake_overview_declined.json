@@ -7,7 +7,7 @@
     "deadline": null,
     "urgency": "normal",
     "title": "待决定 intake：2 条",
-    "body": "无法复现，已自动拒绝：新增 2 条（IN-8、IN-9），共 5 条。查看：`delivery.py intake list --reason-code cannot_reproduce`；重开并再复现一次：`delivery.py intake edit <编号> --review --note \"<新信息>\" --by <谁>`\n等待自动复现，暂不需要你决定：1 条（IN-7）\nIN-3 Fix login — 建议 接受 P2\nIN-5 Stats time out — 原建议 接受 P2，现在不能选（还没有复现记录）",
+    "body": "无法复现，已自动拒绝：新增 2 条（IN-8、IN-9），共 5 条。查看：`delivery.py work-item list --reason-code cannot_reproduce`；重开并再复现一次：`delivery.py work-item edit <编号> --review --note \"<新信息>\" --by <谁>`\n等待自动复现，暂不需要你决定：1 条（IN-7）\nIN-3 Fix login — 建议 接受 P2\nIN-5 Stats time out — 原建议 接受 P2，现在不能选（还没有复现记录）",
     "quick_replies": [
       {
         "label": "✅ 全部按建议（1 条）",
@@ -19,7 +19,7 @@
     "v": 1,
     "category": "待你决定",
     "summary": "待决定 intake：2 条",
-    "body": "无法复现，已自动拒绝：新增 2 条（IN-8、IN-9），共 5 条。查看：`delivery.py intake list --reason-code cannot_reproduce`；重开并再复现一次：`delivery.py intake edit <编号> --review --note \"<新信息>\" --by <谁>`\n等待自动复现，暂不需要你决定：1 条（IN-7）\nIN-3 Fix login — 建议 接受 P2\nIN-5 Stats time out — 原建议 接受 P2，现在不能选（还没有复现记录）",
+    "body": "无法复现，已自动拒绝：新增 2 条（IN-8、IN-9），共 5 条。查看：`delivery.py work-item list --reason-code cannot_reproduce`；重开并再复现一次：`delivery.py work-item edit <编号> --review --note \"<新信息>\" --by <谁>`\n等待自动复现，暂不需要你决定：1 条（IN-7）\nIN-3 Fix login — 建议 接受 P2\nIN-5 Stats time out — 原建议 接受 P2，现在不能选（还没有复现记录）",
     "actions": [
       {
         "label": "✅ 全部按建议（1 条）",
