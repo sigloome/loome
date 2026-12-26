@@ -107,6 +107,7 @@ _SECTION_TYPES = {
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
     "worktree_gc": dict, "telemetry_triage": dict, "evolve": dict,
+}
 
 
 SLOT_AUTO_KEYS = {
