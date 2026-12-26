@@ -558,15 +558,42 @@ class ReposSyncTests(InitTestCase):
         self.assertIn("modules/mixed/skills/team-chat/SKILL.md", files)
         self.assertIn("modules/notes/README.md", files)
 
-    def _run_interactive_init(self, payload: bytes) -> tuple[int, str]:
-        """Run `loome init --to <target> --from <ws>` attached to a PTY and return (rc, output)."""
+    def _run_interactive_init(self, payload: bytes, *, timeout: float = 300.0) -> tuple[int, str]:
+        """Run `loome init --to <target> --from <ws>` interactively and return (rc, output).
+
+        Uses a PTY when available; falls back to a pipe-backed subprocess with a
+        tty-reporting sys.stdin proxy if the host is out of PTY devices.
+        """
         import pty
         import select
         import time
 
-        master, slave = pty.openpty()
-        cmd = [sys.executable, str(self.source / "install/loome.py"),
-               "init", "--to", str(self.target), "--from", str(self.ws)]
+        args = [str(self.source / "install/loome.py"),
+                "init", "--to", str(self.target), "--from", str(self.ws)]
+        try:
+            master, slave = pty.openpty()
+        except OSError:
+            wrapper = (
+                "import runpy, sys\n"
+                "class _TtyStdin:\n"
+                "    def __init__(self, wrapped): self._w = wrapped\n"
+                "    def isatty(self): return True\n"
+                "    def readline(self, *a, **kw): return self._w.readline(*a, **kw)\n"
+                "    def read(self, *a, **kw): return self._w.read(*a, **kw)\n"
+                "    def __iter__(self): return iter(self._w)\n"
+                "    def __getattr__(self, name): return getattr(self._w, name)\n"
+                "sys.stdin = _TtyStdin(sys.stdin)\n"
+                "sys.argv = sys.argv[1:]\n"
+                "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", wrapper, *args],
+                input=payload, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                cwd=self.outside, env=self.env, timeout=timeout,
+            )
+            return proc.returncode, proc.stdout.decode("utf-8", "replace")
+
+        cmd = [sys.executable, *args]
         proc = None
         out_chunks = []
         try:
@@ -575,7 +602,7 @@ class ReposSyncTests(InitTestCase):
             os.close(slave)
             slave = -1
             os.write(master, payload)
-            deadline = time.time() + 30
+            deadline = time.time() + timeout
             while time.time() < deadline:
                 r, _, _ = select.select([master], [], [], 0.2)
                 if r:
@@ -601,6 +628,17 @@ class ReposSyncTests(InitTestCase):
     def test_interactive_init_accepts_recommended_defaults_on_enter(self):
         # Send enough newlines to accept every default prompt (env repo, 2 REVIEWs, scan skip, clone N).
         rc, text = self._run_interactive_init(b"\n\n\n\n\n\n")
+        self.assertEqual(rc, 3, text)
+        self.assertIn("Choice [1]:", text)
+        files = self.tracked()
+        self.assertNotIn("modules/mixed/README.md", files)
+        self.assertIn("modules/mixed/skills/team-chat/SKILL.md", files)
+        self.assertIn("modules/notes/README.md", files)
+
+    def test_interactive_init_falls_back_when_pty_unavailable(self):
+        # [WI-5cd6beb3] Ensure interactive init tests do not crash when host PTYs are exhausted.
+        with mock.patch("pty.openpty", side_effect=OSError("out of pty devices")):
+            rc, text = self._run_interactive_init(b"\n\n\n\n\n\n")
         self.assertEqual(rc, 3, text)
         self.assertIn("Choice [1]:", text)
         files = self.tracked()
