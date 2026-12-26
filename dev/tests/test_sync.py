@@ -461,7 +461,7 @@ class SafetyTests(SyncTestCase):
                 self.g(self.target, "push", "-q", "origin", "main")
             return res_pull
 
-        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.run.
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.central_slugs and sync.unsynced.
         sentinel_state = self.tmp / "sentinel-state-root"
         with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
             with mock.patch.dict(os.environ, env_b, clear=True), \
@@ -681,6 +681,8 @@ class SafetyTests(SyncTestCase):
                     mock.patch.object(sync, "git", return_value=subprocess.CompletedProcess([], 1, "", "")), \
                     mock.patch("loome_install.restore.apply_person", return_value=(0, [], [])) as apply:
                 user = common.user_scope()
+                self.assertNotIn("LOOME_STATE_ROOT", os.environ)
+                self.assertEqual(common.resolve_state_root(user)[0], (self.home / ".loome/local").resolve())
                 result = sync.auto_restore_person(user.root, user, self.env_repo, allow_dirty=False)
                 apply.assert_not_called()
                 self.assertIn("status", str(result["needs"]))
@@ -1334,7 +1336,7 @@ class CentralRepoTests(SyncTestCase):
         orig = sync._store
         fake_store = lambda u, *a, **k: (1, {"ok": False, "error": {"message": "boom"}}) if a[:1] == ("projects",) \
             else orig(u, *a, **k)  # noqa: E731
-        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.run.
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.central_slugs and sync.unsynced.
         sentinel_state = self.tmp / "sentinel-state-root"
         with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
             with mock.patch.dict(os.environ, self.env, clear=True), \
@@ -1729,9 +1731,17 @@ class SandboxDeferralTests(SyncTestCase):
         (self.home / ".loome/config").mkdir(parents=True, exist_ok=True)
         (self.home / ".loome/config/loome.json").write_text("{bad")
         sys.path.insert(0, str(REPO / "core/hooks"))
+        sentinel_state = self.tmp / "sentinel-state-deferred-notice"
+        sentinel_state.mkdir(parents=True, exist_ok=True)
+        (sentinel_state / "records-sync-deferred.json").write_text(
+            json.dumps({"reasons": ["leaked"], "repos": ["env"]})
+        )
         try:
             import session_rules  # noqa: PLC0415
-            self.assertIsNone(session_rules.deferred_sync_notice(self.home / ".loome/core"))
+            # [WI-abba7f7f] Hostile LOOME_STATE_ROOT with a valid marker must not bypass broken loome.json.
+            with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
+                with mock.patch.dict(os.environ, self.env, clear=True):
+                    self.assertIsNone(session_rules.deferred_sync_notice(self.home / ".loome/core"))
         finally:
             sys.path.remove(str(REPO / "core/hooks"))
 
