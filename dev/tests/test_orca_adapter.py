@@ -457,6 +457,91 @@ root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.projec
 const legProjAExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
 assert.ok(legProjAExec.text.includes('2'));
 assert.ok(!legProjAExec.text.includes('在跑 1'));
+
+// 6. Partial runs with waiting omitted must also disable hasRunCounts and fallbackDoingToReview
+root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'all').onclick();
+watcher({ overview: {
+  captured_at: '2026-12-25 03:14',
+  buckets: { todo: 0, doing: 4, done: 0, future: 0, excluded: 0, work_total: 4, all_total: 4 },
+  funnel: { triage: 0, accepted: 0, doing: 4, done: 0, future: 0, excluded: 0 },
+  runs: { running: 0, ready: 3 },
+  repos: [],
+  items: [{ ref: 'WI-NO-WAIT', pri: 'P2', title: 'No waiting key', stage: 'doing' }],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+const noWaitExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(noWaitExec.text.includes('4'));
+assert.ok(!noWaitExec.text.includes('在跑 0'));
+assert.ok(noWaitExec.text.includes('真正在跑 / 等额度'));
+
+// 7. Partial legacy split (0 < runActiveCnt < legacyDoingCnt) and saturated legacy (legacyDoingCnt <= runActiveCnt)
+watcher({ overview: {
+  captured_at: '2026-12-25 03:15',
+  buckets: { todo: 0, doing: 10, done: 0, future: 0, excluded: 0, work_total: 10, all_total: 10 },
+  funnel: { triage: 0, accepted: 0, doing: 10, done: 0, future: 0, excluded: 0 },
+  runs: { running: 2, waiting: 1, queued: 0, ready: 0 },
+  repos: [],
+  items: [{ ref: 'WI-NORUN-DOING', pri: 'P2', title: 'Legacy doing no_run', stage: 'doing', sub_status: 'no_run' }],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'executing').text.includes('3'));
+const splitRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
+assert.ok(splitRevStage.text.includes('7'));
+// Also verifies normStage routes stage='doing', sub_status='no_run' into 'review' under effectiveSplitStages
+splitRevStage.onclick();
+assert.ok(root.byTestId('funnel-preview').text.includes('WI-NORUN-DOING'));
+
+watcher({ overview: {
+  captured_at: '2026-12-25 03:16',
+  buckets: { todo: 0, doing: 2, done: 0, future: 0, excluded: 0, work_total: 2, all_total: 2 },
+  funnel: { triage: 0, accepted: 0, doing: 2, done: 0, future: 0, excluded: 0 },
+  runs: { running: 2, waiting: 1, queued: 0, ready: 0 },
+  repos: [],
+  items: [],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'executing').text.includes('2'));
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('0'));
+
+// 8. Project-filtered legacy snapshot: projA with projEntry.runs/review_split/accepted_split, projB without projEntry.runs when global runActiveCnt === 0
+watcher({ overview: {
+  captured_at: '2026-12-25 03:18',
+  buckets: { todo: 0, doing: 7, done: 0, future: 0, excluded: 0, work_total: 7, all_total: 7 },
+  funnel: { triage: 0, accepted: 3, doing: 7, done: 0, future: 0, excluded: 0 },
+  runs: { running: 0, waiting: 0, queued: 1, ready: 2 },
+  projects: [
+    {
+      project: 'projA',
+      buckets: { todo: 0, doing: 5, done: 0, future: 0, excluded: 0, work_total: 5, all_total: 5 },
+      funnel: { triage: 0, accepted: 3, doing: 5, done: 0, future: 0, excluded: 0 },
+      runs: { running: 1, waiting: 0, queued: 2, ready: 1 },
+      accepted_split: { queued: 2, manual: 1 },
+      review_split: { pending_h4: 1, accepted_unmerged: 1, stalled: 0, no_run: 2 },
+    },
+    {
+      project: 'projB',
+      buckets: { todo: 0, doing: 2, done: 0, future: 0, excluded: 0, work_total: 2, all_total: 2 },
+      funnel: { triage: 0, accepted: 0, doing: 2, done: 0, future: 0, excluded: 0 },
+    },
+  ],
+  repos: [],
+  items: [],
+  series_14d: { days: [], commits: [], deliveries: [] },
+}});
+root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projA').onclick();
+const pAExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
+assert.ok(pAExec.text.includes('1'));
+assert.ok(pAExec.text.includes('在跑 1 · 排队 2 · 等额度 0'));
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('4'));
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('存量无 Run 2'));
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'accepted').text.includes('AI 排队 2 · 手动 1'));
+
+root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projB').onclick();
+const pBKpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
+assert.ok(pBKpiDoing.text.includes('AI 执行中0'));
+assert.ok(pBKpiDoing.text.includes('待验收/待收尾 2'));
+assert.ok(pBKpiDoing.text.includes('项目 projB（旧快照未拆段）'));
+assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('2'));
 console.log('OK');
 """
         proc = subprocess.run(
