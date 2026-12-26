@@ -458,7 +458,9 @@ const legProjAExec = root.all.find(e => e.dataset && e.dataset.stage === 'execut
 assert.ok(legProjAExec.text.includes('2'));
 assert.ok(!legProjAExec.text.includes('在跑 1'));
 
-// 6. Partial runs with waiting omitted must also disable hasRunCounts and fallbackDoingToReview
+const stageNum = (id) => root.all.find(e => e.dataset && e.dataset.stage === id).all.find(e => e.className === 'funnel-num').text;
+
+// 6. Partial runs with waiting omitted must also disable hasRunCounts and fallbackDoingToReview; normStage still routes sub_status='no_run' when effectiveSplitStages is false
 root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'all').onclick();
 watcher({ overview: {
   captured_at: '2026-12-25 03:14',
@@ -466,13 +468,19 @@ watcher({ overview: {
   funnel: { triage: 0, accepted: 0, doing: 4, done: 0, future: 0, excluded: 0 },
   runs: { running: 0, ready: 3 },
   repos: [],
-  items: [{ ref: 'WI-NO-WAIT', pri: 'P2', title: 'No waiting key', stage: 'doing' }],
+  items: [
+    { ref: 'WI-NO-WAIT', pri: 'P2', title: 'No waiting key', stage: 'doing' },
+    { ref: 'WI-NORUN-UNSPLIT', pri: 'P2', title: 'Unsplit doing no_run', stage: 'doing', sub_status: 'no_run' },
+  ],
   series_14d: { days: [], commits: [], deliveries: [] },
 }});
 const noWaitExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
-assert.ok(noWaitExec.text.includes('4'));
+assert.equal(stageNum('executing'), '4');
+assert.equal(stageNum('review'), '0');
 assert.ok(!noWaitExec.text.includes('在跑 0'));
 assert.ok(noWaitExec.text.includes('真正在跑 / 等额度'));
+root.all.find(e => e.dataset && e.dataset.stage === 'review').onclick();
+assert.ok(root.byTestId('funnel-preview').text.includes('WI-NORUN-UNSPLIT'));
 
 // 7. Partial legacy split (0 < runActiveCnt < legacyDoingCnt) and saturated legacy (legacyDoingCnt <= runActiveCnt)
 watcher({ overview: {
@@ -484,10 +492,9 @@ watcher({ overview: {
   items: [{ ref: 'WI-NORUN-DOING', pri: 'P2', title: 'Legacy doing no_run', stage: 'doing', sub_status: 'no_run' }],
   series_14d: { days: [], commits: [], deliveries: [] },
 }});
-assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'executing').text.includes('3'));
+assert.equal(stageNum('executing'), '3');
+assert.equal(stageNum('review'), '7');
 const splitRevStage = root.all.find(e => e.dataset && e.dataset.stage === 'review');
-assert.ok(splitRevStage.text.includes('7'));
-// Also verifies normStage routes stage='doing', sub_status='no_run' into 'review' under effectiveSplitStages
 splitRevStage.onclick();
 assert.ok(root.byTestId('funnel-preview').text.includes('WI-NORUN-DOING'));
 
@@ -500,8 +507,8 @@ watcher({ overview: {
   items: [],
   series_14d: { days: [], commits: [], deliveries: [] },
 }});
-assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'executing').text.includes('2'));
-assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('0'));
+assert.equal(stageNum('executing'), '2');
+assert.equal(stageNum('review'), '0');
 
 // 8. Project-filtered legacy snapshot: projA with projEntry.runs/review_split/accepted_split, projB without projEntry.runs when global runActiveCnt === 0
 watcher({ overview: {
@@ -530,9 +537,9 @@ watcher({ overview: {
 }});
 root.byTestId('project-filter').children.find(e => e.dataset && e.dataset.project === 'projA').onclick();
 const pAExec = root.all.find(e => e.dataset && e.dataset.stage === 'executing');
-assert.ok(pAExec.text.includes('1'));
+assert.equal(stageNum('executing'), '1');
 assert.ok(pAExec.text.includes('在跑 1 · 排队 2 · 等额度 0'));
-assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('4'));
+assert.equal(stageNum('review'), '4');
 assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('存量无 Run 2'));
 assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'accepted').text.includes('AI 排队 2 · 手动 1'));
 
@@ -541,7 +548,7 @@ const pBKpiDoing = root.all.find(e => e.dataset && e.dataset.kpi === 'doing');
 assert.ok(pBKpiDoing.text.includes('AI 执行中0'));
 assert.ok(pBKpiDoing.text.includes('待验收/待收尾 2'));
 assert.ok(pBKpiDoing.text.includes('项目 projB（旧快照未拆段）'));
-assert.ok(root.all.find(e => e.dataset && e.dataset.stage === 'review').text.includes('2'));
+assert.equal(stageNum('review'), '2');
 console.log('OK');
 """
         proc = subprocess.run(
