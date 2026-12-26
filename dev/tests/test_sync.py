@@ -461,7 +461,7 @@ class SafetyTests(SyncTestCase):
                 self.g(self.target, "push", "-q", "origin", "main")
             return res_pull
 
-        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.central_slugs and sync.unsynced.
+        # [WI-abba7f7f] Guard against caller LOOME_STATE_ROOT leaking into in-process sync.run.
         sentinel_state = self.tmp / "sentinel-state-root"
         with mock.patch.dict(os.environ, {**os.environ, "LOOME_STATE_ROOT": str(sentinel_state)}, clear=True):
             with mock.patch.dict(os.environ, env_b, clear=True), \
