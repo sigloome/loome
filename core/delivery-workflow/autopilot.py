@@ -53,6 +53,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -191,6 +192,7 @@ Title: {title}
 Rules for this run:
 - Inspect only the files in this workspace using read/search tools. Do NOT write files, commit, push,
   or invoke shell commands.
+- [PREP-SINGLE-SHOT] (must, always): This is a single-shot headless read-only worker; do NOT call `invoke_subagent`, spawn subagents, or delegate asynchronously. Complete all inspection directly yourself and emit the final fenced JSON block in this single turn.
 - When Attached media or issue links are listed above, inspect EVERY materialized image and video/storyboard with your file-read tool before digesting or proposing a decision.
 - Keep all output concise. Your ENTIRE final response must end with a single fenced JSON block
   (```json ... ```) matching this schema, with nothing after it:
@@ -1375,7 +1377,7 @@ class _Items:
             (code == "fetch_failed" and row.get("status") == "manual" and not is_prep_or_repro)
             or (code not in _H4_RECOVERABLE_CODES
                 and (not is_prep_or_repro or code not in _PREP_TRANSIENT_INTERNAL_CODES)
-                and code not in ("prep_record_failed", "missing_summary", "malformed_json", "not_reproduced"))
+                and code not in ("prep_record_failed", "missing_summary", "malformed_json", "empty_response", "not_reproduced"))
         ):
             extra_h6["admission_class"] = "explicit_review"
             extra_h6["human_review_required"] = True
@@ -1591,17 +1593,76 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
 # -- step helpers ---------------------------------------------------------------------------
 
 
-def _git(worktree: str | Path, *args: str, timeout: int = 20) -> subprocess.CompletedProcess | None:
+def _git(worktree: str | Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess | None:
+    cmd = ["git", "-C", str(worktree), *args]
     try:
-        return subprocess.run(["git", "-C", str(worktree), *args], capture_output=True, text=True, timeout=timeout)
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=max(30, timeout))
+        except (OSError, subprocess.SubprocessError):
+            return None
     except (OSError, subprocess.SubprocessError):
         return None
 
 
+def _read_git_head_branch(worktree: Path) -> tuple[bool, str | None]:
+    """Read branch from `.git/HEAD` directly without spawning git.
+
+    Returns `(handled, branch)`: `handled=True` when `.git` is a regular dir/file at
+    `worktree` and `HEAD` was safely read (with `branch=None` for detached/non-branch refs);
+    `handled=False` when `.git` is absent or non-standard so callers fall back to `git`.
+    """
+    git_entry = worktree / ".git"
+    if git_entry.is_symlink():
+        return False, None
+    git_dir: Path | None = None
+    if git_entry.is_dir():
+        git_dir = git_entry
+    elif git_entry.is_file():
+        try:
+            fd = os.open(str(git_entry), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                line = fh.readline().strip()
+        except (OSError, UnicodeDecodeError):
+            return False, None
+        if not line.startswith("gitdir:"):
+            return False, None
+        raw_dir = line[len("gitdir:"):].strip()
+        if not raw_dir:
+            return False, None
+        cand = Path(raw_dir)
+        git_dir = cand if cand.is_absolute() else (worktree / cand)
+    if git_dir is None or git_dir.is_symlink() or not git_dir.is_dir():
+        return False, None
+    head_file = git_dir / "HEAD"
+    if head_file.is_symlink():
+        return False, None
+    try:
+        fd = os.open(str(head_file), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            head_txt = fh.read(512).strip()
+    except (OSError, UnicodeDecodeError):
+        return False, None
+    if not head_txt:
+        return False, None
+    prefix = "ref: refs/heads/"
+    if head_txt.startswith(prefix):
+        branch = head_txt[len(prefix):].strip()
+        return (True, branch) if branch else (False, None)
+    return True, None
+
+
 def _git_branch(worktree: str | None) -> str | None:
     """Current branch of a worktree, None when it cannot be read (detached HEAD included)."""
-    if not worktree or not Path(worktree).is_dir():
+    if not worktree:
         return None
+    wt = Path(worktree)
+    if not wt.is_dir():
+        return None
+    handled, branch = _read_git_head_branch(wt)
+    if handled:
+        return branch
     proc = _git(worktree, "symbolic-ref", "--short", "-q", "HEAD", timeout=15)
     out = proc.stdout.strip() if proc is not None else ""
     return out if proc is not None and proc.returncode == 0 and out else None
@@ -1821,7 +1882,7 @@ def _handle_manual_timeout_or_runner(
     """Auto-clean empty timeout/runner folders (with retry) and auto-resume timeout runs with commits.
 
     Returns True when the run was handled automatically and no H6 card should be opened."""
-    if code not in ("timeout", "runner"):
+    if code not in ("timeout", "runner", "no_commits"):
         return False
     if ap.get("repro") or ap.get("prep") or ap.get("diagnose"):
         return False
@@ -1846,10 +1907,27 @@ def _handle_manual_timeout_or_runner(
         return False
     commits = 0 if wt_missing else int(report.get("commits") or 0)
     files = 0 if wt_missing else int(report.get("files") or 0)
-    if commits == 0 and files == 0:
+    total_ahead = 0
+    if not wt_missing:
+        for entry in _repo_entries(row, ap):
+            ahead = _ahead_count(entry.get("clone"), entry.get("base"))
+            if ahead is not None and ahead > 0:
+                total_ahead += ahead
+    has_brought_back = bool(ap.get("brought_back_shas"))
+    if code == "no_commits":
+        silent_empty_outcome = (
+            not (isinstance(outcome, dict) and outcome.get("structured"))
+            and not str((outcome or {}).get("summary") or "").strip()
+            and not str((outcome or {}).get("message") or "").strip()
+            and _result_file(sr, row, run_outcome.RESULT_FILE) is None
+        )
+        if not (commits == 0 and total_ahead == 0 and files == 0 and not has_brought_back and silent_empty_outcome):
+            return False
+    if commits == 0 and total_ahead == 0 and files == 0 and not has_brought_back:
         old_wt = wt
         retries = int(ap.get("auto_empty_retries") or 0)
-        if retries < 2 and ap.get("item") and sa.get("prompt_file"):
+        max_empty_retries = 1 if code == "no_commits" else 2
+        if retries < max_empty_retries and ap.get("item") and sa.get("prompt_file"):
             next_sa = copy.deepcopy(sa)
             next_ap = _ap(next_sa)
             next_ap["auto_empty_retries"] = retries + 1
@@ -1879,6 +1957,8 @@ def _handle_manual_timeout_or_runner(
                 out["requeued"].append({"run_id": row["run_id"], "reason": f"empty_{code}_retry",
                                         "attempt": retries + 1})
                 return True
+            return False
+        if code == "no_commits":
             return False
         next_sa = copy.deepcopy(sa)
         next_ap = _ap(next_sa)
@@ -1916,13 +1996,19 @@ def _handle_manual_timeout_or_runner(
             out["cleaned"].append(row["run_id"])
             return True
         return False
-    if code == "timeout" and commits > 0 and _head_code(row) is None:
+    effective_commits = max(commits, total_ahead)
+    if code == "timeout" and (effective_commits > 0 or (has_brought_back and not wt_missing)) and _head_code(row) is None:
         resumes = int(ap.get("auto_timeout_resumes") or 0)
         use_resume = bool(_session(row))
         orig_prompt_path = ap.get("orig_prompt_file") or sa.get("prompt_file")
         if resumes < 2 and (use_resume or orig_prompt_path):
+            commit_desc = (
+                f"{effective_commits} commit(s)"
+                if effective_commits > 0
+                else "existing brought-back work"
+            )
             guidance = (
-                f"Previous run timed out with {commits} commit(s) already saved on the branch "
+                f"Previous run timed out with {commit_desc} already saved on the branch "
                 f"(auto-resume {resumes + 1}/2). Review the current branch state, finish any "
                 "remaining work and tests, commit locally, and finish cleanly."
             )
@@ -4816,6 +4902,14 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
+    research_dir = c.sr / "research"
+    if not research_dir.is_symlink() and research_dir.is_dir():
+        try:
+            resolved_research = research_dir.resolve()
+            if resolved_research.parent == c.sr.resolve():
+                extra_dirs = [*extra_dirs, str(resolved_research)]
+        except OSError:
+            pass
     _merge_read_only_dirs(sa, extra_dirs)
     if prep["plain"]:
         summary += (f"Workspace note: this directory is not a git repository; "
@@ -5063,6 +5157,14 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
+    research_dir = c.sr / "research"
+    if not research_dir.is_symlink() and research_dir.is_dir():
+        try:
+            resolved_research = research_dir.resolve()
+            if resolved_research.parent == c.sr.resolve():
+                extra_dirs = [*extra_dirs, str(resolved_research)]
+        except OSError:
+            pass
     _merge_read_only_dirs(sa, extra_dirs)
     guidance = _pop_repro_guidance(c.sr, item["id"])
     if guidance:
@@ -5160,6 +5262,14 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
     media_text, extra_dirs = _materialize_item_media(c, item)
     if media_text:
         summary += media_text
+    research_dir = c.sr / "research"
+    if not research_dir.is_symlink() and research_dir.is_dir():
+        try:
+            resolved_research = research_dir.resolve()
+            if resolved_research.parent == c.sr.resolve():
+                extra_dirs = [*extra_dirs, str(resolved_research)]
+        except OSError:
+            pass
     _merge_read_only_dirs(sa, extra_dirs)
     if unresolvable:
         summary += f"Unresolvable repos on this host (not cloned): {', '.join(unresolvable)}\n"
@@ -6669,6 +6779,7 @@ _PREP_TRANSIENT_INTERNAL_CODES = failure_triage.TRANSIENT_INTERNAL_ERROR_CODES |
     "prep_record_failed",
     "missing_summary",
     "malformed_json",
+    "empty_response",
 })
 
 
@@ -6769,9 +6880,14 @@ def _prep_finished(sr: Path, row: dict, status: str,
         text = ((sa.get("last_result") or {}).get("text")) or ""
         raw = _parse_prep_payload(text)
         if raw is None:
-            msg = f"{row['run_id']}: prep for {ref} returned malformed or missing JSON"
-            out["warnings"].append(msg)
-            _record_prep_failure(sr, row, item, "malformed_json", msg)
+            if not str(text).strip():
+                msg = f"{row['run_id']}: prep for {ref} returned an empty response"
+                out["warnings"].append(msg)
+                _record_prep_failure(sr, row, item, "empty_response", msg)
+            else:
+                msg = f"{row['run_id']}: prep for {ref} returned malformed or missing JSON"
+                out["warnings"].append(msg)
+                _record_prep_failure(sr, row, item, "malformed_json", msg)
         else:
             safe_ref = _safe_prep_ref_dir(item.get("number") or item.get("alias") or item["id"])
             rel_path = f"research/work-items/{safe_ref}/prep.md"
@@ -8776,6 +8892,22 @@ def _read_clean_repo_head(repo_path: Path) -> str | None:
     return head_sha
 
 
+def _batched_test_jobs(jobs: int | None = None) -> str:
+    """Resolve `LOOME_TEST_JOBS` for the solo batched full-suite worker without inheriting launchd's low cap."""
+    if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0:
+        return str(jobs)
+    env_override = os.environ.get("LOOME_BATCHED_TEST_JOBS", "").strip()
+    if env_override:
+        try:
+            parsed = int(env_override)
+            if parsed > 0:
+                return str(parsed)
+        except ValueError:
+            pass
+    cpus = os.cpu_count() or 4
+    return str(max(1, min(cpus, 8, max(4, cpus // 2))))
+
+
 def _run_batched_full_suite_cmd(
     repo_path: Path,
     head_sha: str,
@@ -8783,6 +8915,7 @@ def _run_batched_full_suite_cmd(
     timeout_s: int,
     *,
     count_pattern: str | None = None,
+    jobs: int | None = None,
 ) -> tuple[str, float, str]:
     tmp = Path(tempfile.mkdtemp(prefix="loome-full-suite-"))
     wt = tmp / "wt"
@@ -8797,11 +8930,37 @@ def _run_batched_full_suite_cmd(
             return "error", 0.001, f"worktree_failed: {detail}"
         wt_created = True
         env = dict(os.environ)
-        if not env.get("LOOME_TEST_JOBS", "").strip():
-            env["LOOME_TEST_JOBS"] = str(max(2, min(8, os.cpu_count() or 4)))
+        env["LOOME_TEST_JOBS"] = _batched_test_jobs(jobs)
+        try:
+            sys.stdout.write(
+                f"[batched-full-suite] start repo={repo_path.name} head={head_sha[:8]} "
+                f"jobs={env['LOOME_TEST_JOBS']} timeout={timeout_s}s cmd={full_cmd}\n"
+            )
+            sys.stdout.flush()
+        except OSError:
+            pass
         t0 = time.monotonic()
         proc: subprocess.Popen | None = None
         timed_out = False
+        chunks: list[str] = []
+
+        def _drain(stream: Any) -> None:
+            if stream is None:
+                return
+            try:
+                while True:
+                    chunk = stream.read(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                    try:
+                        sys.stdout.write(chunk)
+                        sys.stdout.flush()
+                    except OSError:
+                        pass
+            except (OSError, ValueError):
+                pass
+
         try:
             proc = subprocess.Popen(
                 full_cmd,
@@ -8809,27 +8968,37 @@ def _run_batched_full_suite_cmd(
                 cwd=str(wt),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
                 text=True,
                 start_new_session=True,
                 env=env,
             )
+            reader = threading.Thread(target=_drain, args=(proc.stdout,), daemon=True)
+            reader.start()
             try:
-                out_txt, err_txt = proc.communicate(timeout=max(1, int(timeout_s)))
+                proc.wait(timeout=max(1, int(timeout_s)))
             except subprocess.TimeoutExpired:
                 timed_out = True
                 _terminate_pgid(proc.pid, grace_s=2.0, pinned=True)
                 try:
-                    out_txt, err_txt = proc.communicate(timeout=5)
+                    proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     try:
                         os.killpg(proc.pid, signal.SIGKILL)
                     except OSError:
                         pass
-                    out_txt, err_txt = proc.communicate()
+                    proc.wait()
+            reader.join(timeout=2.0)
             duration_s = max(0.001, time.monotonic() - t0)
-            combined = (out_txt or "") + ("\n" + err_txt if err_txt else "")
+            combined = "".join(chunks)
             if timed_out:
+                try:
+                    sys.stdout.write(
+                        f"[batched-full-suite] timeout after {timeout_s}s duration={duration_s:.2f}s\n"
+                    )
+                    sys.stdout.flush()
+                except OSError:
+                    pass
                 return "error", duration_s, f"timed out after {timeout_s}s\n{combined}".strip()[-1000:]
             if count_pattern:
                 import testing as testing_mod
@@ -8837,10 +9006,22 @@ def _run_batched_full_suite_cmd(
                 outcome = testing_mod.outcome_of(proc.returncode or 0, counts, timed_out=False)
             else:
                 outcome = "passed" if proc.returncode == 0 else "failed"
+            try:
+                sys.stdout.write(
+                    f"[batched-full-suite] finish outcome={outcome} rc={proc.returncode} duration={duration_s:.2f}s\n"
+                )
+                sys.stdout.flush()
+            except OSError:
+                pass
             tail = combined.strip()[-1000:]
             return outcome, duration_s, tail
         except OSError as exc:
             duration_s = max(0.001, time.monotonic() - t0)
+            try:
+                sys.stdout.write(f"[batched-full-suite] error {type(exc).__name__}: {exc}\n")
+                sys.stdout.flush()
+            except OSError:
+                pass
             return "error", duration_s, str(exc)
         finally:
             if proc is not None and proc.poll() is None and _is_valid_pid(proc.pid):
@@ -8953,6 +9134,7 @@ def _launch_batched_full_suite_async(
     decision: dict[str, Any],
     state: dict[str, Any],
     now: dt.datetime,
+    jobs: int | None = None,
 ) -> dict[str, Any]:
     """Spawn a detached batched full-suite worker without holding `tick.lock`."""
     import full_suite_batch
@@ -9003,6 +9185,7 @@ def _launch_batched_full_suite_async(
         "started_at": started_at,
         "state_root": str(sr),
         "result_path": str(result_path),
+        **({"jobs": jobs} if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0 else {}),
     }
     _write_private_nofollow(spec_path, json.dumps(spec, ensure_ascii=False))
     cmd = [sys.executable, "-B", str(HERE / "autopilot.py"), "--batched-full-suite-worker", str(spec_path)]
@@ -9076,11 +9259,17 @@ def _run_batched_full_suite_worker(spec_path: str) -> int:
             spec["full_cmd"],
             int(spec["timeout_s"]),
             count_pattern=spec.get("count_pattern"),
+            jobs=spec.get("jobs"),
         )
     except Exception as exc:  # noqa: BLE001
         outcome = "error"
         duration_s = 0.001
         tail = f"{type(exc).__name__}: {exc}"
+        try:
+            sys.stdout.write(f"[batched-full-suite] worker_error {tail}\n")
+            sys.stdout.flush()
+        except OSError:
+            pass
     finally:
         signal.signal(signal.SIGTERM, prev_term)
         signal.signal(signal.SIGINT, prev_int)
@@ -9338,6 +9527,9 @@ def _batched_full_suite_phase(
                     })
                 summary["repos"][repo_name] = entry
             else:
+                batched_cfg = rc.get("batched") if isinstance(rc.get("batched"), dict) else {}
+                jobs_cfg = batched_cfg.get("jobs")
+                jobs = jobs_cfg if isinstance(jobs_cfg, int) and not isinstance(jobs_cfg, bool) and jobs_cfg > 0 else None
                 launched = _launch_batched_full_suite_async(
                     sr,
                     repo_name,
@@ -9349,6 +9541,7 @@ def _batched_full_suite_phase(
                     decision=decision,
                     state=state,
                     now=now,
+                    jobs=jobs,
                 )
                 summary["repos"][repo_name] = {
                     "action": "launched",
@@ -10011,6 +10204,26 @@ def _new_diagnose(c: _Ctx) -> None:
 
             cp = stops.read_checkpoint(c.sr, rec["checkpoint_ref"], fail_open=True) if rec.get("checkpoint_ref") else None
             diag_cwd, cleanup_cwd = _diagnose_cwd(c, rec)
+            diag_cwd = diag_cwd.resolve()
+            import quota_runs
+            branch: str | None = None
+            is_plain = quota_runs._plain_directory(diag_cwd)
+            if not is_plain:
+                branch = _git_branch(str(diag_cwd))
+                if branch is None:
+                    fallback_dir = _private_dir(
+                        ap_dir(c.sr) / "diagnose" / failure_triage.safe_failure_key(rec["failure_key"])
+                    ).resolve()
+                    if quota_runs._plain_directory(fallback_dir):
+                        diag_cwd = fallback_dir
+                        cleanup_cwd = True
+                        is_plain = True
+                    else:
+                        branch = _git_branch(str(fallback_dir))
+                        if branch is not None:
+                            diag_cwd = fallback_dir
+                            cleanup_cwd = True
+            dir_id = _directory_id(diag_cwd)
             wi_data = _load_work_item_context(c, rec)
             prompt_text = failure_triage.build_diagnose_prompt(rec, checkpoint=cp, work_item_data=wi_data)
             prompt_path = _prompt_file(c.sr, f"diag-{rec['failure_key']}", prompt_text)
@@ -10024,6 +10237,8 @@ def _new_diagnose(c: _Ctx) -> None:
             }
             sa = {
                 "cwd": str(diag_cwd),
+                "directory_id": dir_id,
+                **({"plain_directory": True} if is_plain else {}),
                 "prompt_file": prompt_path,
                 "task_type": "research",
                 "write_access": False,
@@ -10036,6 +10251,7 @@ def _new_diagnose(c: _Ctx) -> None:
                 run_id, kind="background", status="queued",
                 work_item_ref=rec.get("work_item"),
                 worktree=str(diag_cwd),
+                branch=branch,
                 task_type="research", start_args=sa,
             )
             res = _launch_row(c, c.store.get_run(run_id))
@@ -10897,29 +11113,57 @@ def _check_starvation(
         1 for s in out.get("skipped") or []
         if isinstance(s, dict) and s.get("reason") == "blocked_by_manual_run"
     )
+    unstartable_skips = sum(
+        1 for s in out.get("skipped") or []
+        if isinstance(s, dict) and s.get("reason") in ("repo_not_resolvable",)
+    )
     skipped_reasons: dict[str, int] = {}
     for s in out.get("skipped") or []:
         if isinstance(s, dict) and s.get("reason"):
             reason = str(s["reason"])
             skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
+    effective_ready = max(0, ready_auto_start - unstartable_skips)
+    effective_startable = max(0, effective_ready - blocked_by_manual)
     adm_cfg = cfg.get("admission") or {}
-    evt = starvation.check(
-        sr,
-        ready_auto_start=ready_auto_start,
-        admit=bool(decision.admit),
-        running=running,
-        active_maintenance=1 if active_maint else 0,
-        blocked_by_manual=blocked_by_manual,
-        skipped_reasons=skipped_reasons,
-        threshold_min=adm_cfg.get("starvation_threshold_min", starvation.DEFAULT_THRESHOLD_MIN),
-        cooldown_min=adm_cfg.get("starvation_cooldown_min", starvation.DEFAULT_COOLDOWN_MIN),
-        now=now,
-        record=True,
-    )
+    if effective_startable <= 0 and running == 0 and not active_maint:
+        starvation.reset(sr)
+        evt = None
+    else:
+        evt = starvation.check(
+            sr,
+            ready_auto_start=effective_ready,
+            admit=bool(decision.admit),
+            running=running,
+            active_maintenance=1 if active_maint else 0,
+            blocked_by_manual=blocked_by_manual,
+            skipped_reasons=skipped_reasons,
+            threshold_min=adm_cfg.get("starvation_threshold_min", starvation.DEFAULT_THRESHOLD_MIN),
+            cooldown_min=adm_cfg.get("starvation_cooldown_min", starvation.DEFAULT_COOLDOWN_MIN),
+            now=now,
+            record=True,
+        )
     if evt is None:
+        if running > 0 or active_maint or effective_startable <= 0:
+            close_reason = "running_active" if running > 0 else ("maintenance_active" if active_maint else "no_startable_items")
+            for notice in hitl.list_items(sr, status="open", include_notices=True):
+                origin = notice.get("origin") or {}
+                if origin.get("kind") == "notice" and origin.get("source") == "autopilot:queue_starvation":
+                    try:
+                        hitl.close_item(sr, notice["id"], reason=close_reason, by="autopilot")
+                    except hitl.HitlError:
+                        continue
+                    out["closed_questions"].append({"id": notice["id"], "reason": close_reason})
         return
     out["starvation"] = evt
     if items is not None:
+        for notice in hitl.list_items(sr, status="open", include_notices=True):
+            origin = notice.get("origin") or {}
+            if origin.get("kind") == "notice" and origin.get("source") == "autopilot:queue_starvation":
+                try:
+                    hitl.close_item(sr, notice["id"], reason="superseded", by="autopilot")
+                except hitl.HitlError:
+                    continue
+                out["closed_questions"].append({"id": notice["id"], "reason": "superseded"})
         skipped_text = (
             ", ".join(f"{k}={v}" for k, v in sorted(evt["skipped_reasons"].items()))
             if isinstance(evt.get("skipped_reasons"), dict) and evt["skipped_reasons"]

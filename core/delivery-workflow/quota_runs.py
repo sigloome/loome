@@ -753,9 +753,10 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
     except QuotaRunsError as exc:
         if run_id and nonce and not dry_run and not getattr(exc, "keep_row", False):  # an adopted row must never be left `running` without a process
             # Guarded by the nonce: a launcher that lost the race must not fail the winner's row.
+            err_code = exc.extra.get("error_code") or f"start_{exc.code}"
             RunStore(db_path(state_root)).transition(run_id, ["running"], "manual", nonce=nonce,
-                                                     error_code=f"start_{exc.code}",
-                                                     error_detail=f"start_{exc.code}")
+                                                     error_code=err_code,
+                                                     error_detail=err_code)
         raise
 
 
@@ -822,11 +823,25 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
             raise _usage(f"--run-id {run_id} is not a row the tick claimed for this launch")
         prior, dev = dict(row.get("start_args") or {}), row["kind"] in ("background", "scheduled")
         if row["kind"] == "background" and row.get("worktree"):
-            if str(work) != row["worktree"] or _workspace_code(row):
+            if str(work) != row["worktree"]:
                 raise _usage("background launch requires its original working directory and branch")
+            ws_code = _workspace_code(row)
+            if ws_code:
+                raise QuotaRunsError(
+                    f"background launch workspace check failed ({ws_code})",
+                    "invalid",
+                    error_code=ws_code,
+                )
         if row["kind"] == "scheduled":
-            if out is not None or str(work.resolve()) != row["worktree"] or autopilot._head_code(row):
+            if out is not None or str(work.resolve()) != row["worktree"]:
                 raise _usage("scheduled launch requires its original working directory, branch and no --out")
+            head_code = autopilot._head_code(row)
+            if head_code:
+                raise QuotaRunsError(
+                    f"scheduled launch workspace check failed ({head_code})",
+                    "invalid",
+                    error_code=head_code,
+                )
     else:
         run_id = f"run-{now.strftime('%Y%m%d%H%M%S')}-{uuid.uuid4().hex[:6]}"
         nonce = uuid.uuid4().hex  # this process owns the row's final writes
