@@ -223,6 +223,12 @@ This is the default action after every requirement is done, carried out on the c
 4. Per [Automatic cleanup of merged worktrees](#automatic-cleanup-of-merged-worktrees), delete the local development branches and worktrees of this requirement that were delivered and passed both checks. Save necessary material and local config first; with uncommitted content, migrate or keep it properly first and never discard it automatically. Remote branches, release branches and other requirements are outside default cleanup.
 5. App-managed worktrees use the host's archive tool; when protection such as a pinned task blocks archiving, do not bypass it, keep the branch and record the condition for later cleanup. The final report states the merged commits, main/remote consistency per repository, verification results, cleaned items and kept items; unfinished cleanup does not change a business delivery status that has already been proven.
 
+## Release and post-deploy tracking
+
+| ID | Check: passes when | When | Level |
+| --- | --- | --- | --- |
+| `DP-10` | When a diff introduces (1) new external domains / outbound hosts, (2) new environment variables or secret keys, (3) new async telemetry / reporting pipelines, (4) cutover DML / data migration scripts, or (5) temporary tables or code paths needing delayed cleanup, classify each item using the hard split rule: if it needs independent scheduling, an external reply, a separate release, or crosses release day, create an independent `work_item` (`blocks_release`, `depends_on` + `blocks_completion`, or `depends_on` + `derived_from` + `unblock_delay`); otherwise declare it in `release-checks.json` (`when: pre_release` or `post_deploy`, `mode: block` or `warn`, with read-only `verify`) via `delivery.py gate checks add`. `blocks_completion` warns on `released` and blocks `completed` until closed. | Any change introducing release or post-deploy follow-ups | Must-fix |
+
 ## Records and sensitive information
 
 - Documents never store passwords, tokens, private keys, cookies, full authentication config or real user data. Record only necessary config item names, controlled file locations and redacted results.

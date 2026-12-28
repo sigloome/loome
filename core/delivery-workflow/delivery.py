@@ -1419,9 +1419,22 @@ def advance(conf, db, a):
                 extra = {"pre_release": pre_release, **({"warnings": pre_warns} if pre_warns else {})}
                 raise gates.GateError("gate", full_block, extra=extra)
             if a.phase in gates.PRE_RELEASE_BLOCK_PHASES:
-                _, rc_warns = gates.evaluate_release_checks_gate(
-                    a.evidence, a.phase, checks_path=getattr(a, "checks", None), db=db,
-                )
+                try:
+                    _, rc_warns = gates.evaluate_release_checks_gate(
+                        a.evidence, a.phase, checks_path=getattr(a, "checks", None), db=db,
+                    )
+                except gates.GateError as exc:
+                    merged_warns = [*pre_warns]
+                    for w in exc.extra.get("warnings") or []:
+                        if w not in merged_warns:
+                            merged_warns.append(w)
+                    sys.stderr.write(f"{exc}\n")
+                    for w in merged_warns:
+                        sys.stderr.write(w + "\n")
+                    extra = dict(exc.extra)
+                    if merged_warns:
+                        extra["warnings"] = merged_warns
+                    raise gates.GateError(exc.code, str(exc), extra=extra) from exc
                 pre_warns.extend(rc_warns)
             for w in pre_warns:
                 sys.stderr.write(w + "\n")
@@ -2066,9 +2079,22 @@ def run(a):
             db, a.evidence, phase, work_item=a.work_item,
         )
         if phase in gates.PRE_RELEASE_BLOCK_PHASES:
-            _, rc_warns = gates.evaluate_release_checks_gate(
-                a.evidence, phase, checks_path=a.checks, db=db,
-            )
+            try:
+                _, rc_warns = gates.evaluate_release_checks_gate(
+                    a.evidence, phase, checks_path=a.checks, db=db,
+                )
+            except gates.GateError as exc:
+                merged_warns = [*pre_warns]
+                for w in exc.extra.get("warnings") or []:
+                    if w not in merged_warns:
+                        merged_warns.append(w)
+                sys.stderr.write(f"{exc}\n")
+                for w in merged_warns:
+                    sys.stderr.write(w + "\n")
+                extra = dict(exc.extra)
+                if merged_warns:
+                    extra["warnings"] = merged_warns
+                raise gates.GateError(exc.code, str(exc), extra=extra) from exc
             pre_warns.extend(rc_warns)
         sys.stderr.write(message + "\n")
         for w in pre_warns:

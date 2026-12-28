@@ -1626,18 +1626,34 @@ def _last_activity_dt(item: dict) -> dt.datetime | None:
 
 _UNBLOCK_DELAY_RE = re.compile(r"^([1-9][0-9]*)([mhdw])$")
 _UNBLOCK_DELAY_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+MAX_UNBLOCK_DELAY_DAYS = 3650  # 10 years upper bound prevents timedelta/datetime overflow
 
 
 def parse_unblock_delay(value: str | None) -> str | None:
-    """Validate structural duration for --unblock-delay (positive int + m|h|d|w, e.g. 30m, 24h, 14d, 2w)."""
+    """Validate structural duration for --unblock-delay (positive int + m|h|d|w, <= 3650d)."""
     if value is None:
         return None
     if not isinstance(value, str) or not value.strip():
         raise WorkItemError("--unblock-delay must be a positive duration such as 30m, 24h, 14d, or 2w", "usage")
     cleaned = value.strip().lower()
-    if not _UNBLOCK_DELAY_RE.fullmatch(cleaned):
+    match = _UNBLOCK_DELAY_RE.fullmatch(cleaned)
+    if not match:
         raise WorkItemError(
             f"invalid --unblock-delay {value!r}; expected positive integer followed by m, h, d, or w (e.g. 14d)",
+            "usage",
+        )
+    amount = int(match.group(1))
+    unit = _UNBLOCK_DELAY_UNITS[match.group(2)]
+    try:
+        delta = dt.timedelta(**{unit: amount})
+    except OverflowError as exc:
+        raise WorkItemError(
+            f"--unblock-delay {value!r} exceeds maximum supported duration ({MAX_UNBLOCK_DELAY_DAYS}d)",
+            "usage",
+        ) from exc
+    if delta > dt.timedelta(days=MAX_UNBLOCK_DELAY_DAYS):
+        raise WorkItemError(
+            f"--unblock-delay {value!r} exceeds maximum supported duration ({MAX_UNBLOCK_DELAY_DAYS}d)",
             "usage",
         )
     return cleaned
@@ -3146,13 +3162,15 @@ class WorkItems:
 
         def fn(item):
             only_fixed_in = bool(fixed_in) and not any(
-                (a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, a.review, parent_val is not None, raw_links, raw_attachments)
+                (a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger,
+                 unblock_delay, clear_unblock_delay, a.review, parent_val is not None, raw_links, raw_attachments)
             )
             in_flight = item["status"] in ("in_progress", "verifying")
             linked_metadata_only = in_flight and not any((
                 a.title is not None, wtype is not None, due is not None, a.assignee is not None,
-                getattr(a, "trigger", None) is not None, bool(clear_trigger), bool(a.review),
-                parent_val is not None,
+                getattr(a, "trigger", None) is not None, bool(clear_trigger),
+                getattr(a, "unblock_delay", None) is not None, bool(clear_unblock_delay),
+                bool(a.review), parent_val is not None,
             ))
             # New information on a bug whose one repro attempt gave no reproduction allows one more attempt,
             # also when it was declined for that.
@@ -3176,6 +3194,9 @@ class WorkItems:
                     item[field] = value
                     if field == "fixed_in":
                         item["fixed_in_at"] = now()
+                    if field == "unblock_delay":
+                        item.pop("unblock_delay_anchor", None)
+                        item.pop("unblock_delay_applied_at", None)
                     changed.append(field)
             if raw_links:
                 cur_links = list(item.get("links") or [])
@@ -3208,6 +3229,8 @@ class WorkItems:
                 changed.append("trigger")
             if clear_unblock_delay and "unblock_delay" in item:
                 item.pop("unblock_delay", None)
+                item.pop("unblock_delay_anchor", None)
+                item.pop("unblock_delay_applied_at", None)
                 changed.append("unblock_delay")
             if a.note:
                 stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
@@ -3436,6 +3459,8 @@ class WorkItems:
                     return {"_unchanged": True}
                 ts = now()
                 cur["unblock_delay"] = delay_val
+                cur.pop("unblock_delay_anchor", None)
+                cur.pop("unblock_delay_applied_at", None)
                 cur["updated_at"] = ts
                 cur["history"].append({"at": ts, "by": "agent", "event": "unblock_delay_set",
                                        "unblock_delay": delay_val, "target": target["id"]})

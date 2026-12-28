@@ -1012,36 +1012,41 @@ def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
         if delay and not item_blockers:
             try:
                 delta = work_items_mod.unblock_delay_timedelta(delay)
-            except work_items_mod.WorkItemError:
-                delta = None
-            if delta is not None:
                 anchor_iso = _delay_anchor_iso(dep_rec_map, dep_by_item.get(item["_id"], []), now_iso)
                 anchor_dt = dt.datetime.fromisoformat(anchor_iso.replace("Z", "+00:00"))
                 target_iso = (anchor_dt + delta).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                if item.get("unblock_delay_anchor") != anchor_iso or not item.get("revisit_at"):
-                    def _apply_delay(cur, _anchor=anchor_iso, _target=target_iso, _delay=delay, _now=now_iso):
-                        if cur.get("unblock_delay_anchor") == _anchor and cur.get("revisit_at"):
-                            return {"_unchanged": True}
-                        cur["revisit_at"] = _target
-                        cur["unblock_delay_anchor"] = _anchor
-                        cur["unblock_delay_applied_at"] = _now
-                        cur["updated_at"] = _now
-                        cur.setdefault("history", []).append({
-                            "at": _now,
-                            "by": "callback:unblock",
-                            "event": "unblock_delay_applied",
-                            "unblock_delay": _delay,
-                            "anchor": _anchor,
-                            "revisit_at": _target,
-                        })
-                        return {}
-                    try:
-                        q.mutate(item["_id"], _apply_delay)
-                        item["revisit_at"] = target_iso
-                        item["unblock_delay_anchor"] = anchor_iso
-                        item["unblock_delay_applied_at"] = now_iso
-                    except (DataError, work_items_mod.WorkItemError):
-                        pass
+            except (work_items_mod.WorkItemError, OverflowError, ValueError) as exc:
+                sys.stderr.write(
+                    f"WARN callback:unblock: cannot compute unblock_delay {delay!r} for {item.get('_id')}: {exc}\n"
+                )
+                continue
+            if item.get("unblock_delay_anchor") != anchor_iso or not item.get("revisit_at"):
+                def _apply_delay(cur, _anchor=anchor_iso, _target=target_iso, _delay=delay, _now=now_iso):
+                    if cur.get("unblock_delay_anchor") == _anchor and cur.get("revisit_at"):
+                        return {"_unchanged": True}
+                    cur["revisit_at"] = _target
+                    cur["unblock_delay_anchor"] = _anchor
+                    cur["unblock_delay_applied_at"] = _now
+                    cur["updated_at"] = _now
+                    cur.setdefault("history", []).append({
+                        "at": _now,
+                        "by": "callback:unblock",
+                        "event": "unblock_delay_applied",
+                        "unblock_delay": _delay,
+                        "anchor": _anchor,
+                        "revisit_at": _target,
+                    })
+                    return {}
+                try:
+                    q.mutate(item["_id"], _apply_delay)
+                    item["revisit_at"] = target_iso
+                    item["unblock_delay_anchor"] = anchor_iso
+                    item["unblock_delay_applied_at"] = now_iso
+                except (DataError, work_items_mod.WorkItemError) as exc:
+                    sys.stderr.write(
+                        f"WARN callback:unblock: failed persisting unblock_delay for {item.get('_id')}: {exc}\n"
+                    )
+                    continue
         if item.get("status") != "ready":
             continue
         pre_out = pre_out_map.get(item["_id"]) or {}

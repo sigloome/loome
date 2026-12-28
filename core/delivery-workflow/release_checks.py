@@ -34,9 +34,11 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import uuid
 from pathlib import Path
 from typing import Any
 
+import data as data_mod
 import gates
 
 SCHEMA_VERSION = 1
@@ -44,7 +46,6 @@ DEFAULT_MANIFEST_NAME = "release-checks.json"
 VALID_WHEN = ("pre_release", "post_deploy")
 VALID_MODE = ("block", "warn")
 VALID_STATUS = ("passed", "failed", "escalated")
-COMPLETION_CLOSED_STATES = ("done", "declined", "duplicate", "cancelled", "archived")
 
 
 class ReleaseCheckError(gates.GateError):
@@ -61,7 +62,10 @@ def _now_iso() -> str:
 def resolve_manifest_path(evidence_path: str | Path | None = None, checks_path: str | Path | None = None) -> Path:
     """Resolve `release-checks.json`: explicit `--checks` wins, else sibling next to `gate-evidence.json`."""
     if checks_path is not None:
-        return Path(checks_path).expanduser()
+        raw = str(checks_path).strip()
+        if not raw:
+            raise ReleaseCheckError("--checks path must be non-empty", "usage")
+        return Path(raw).expanduser()
     if evidence_path is None:
         raise ReleaseCheckError("either --checks or --evidence is required to locate release-checks.json", "usage")
     return Path(evidence_path).expanduser().resolve().parent / DEFAULT_MANIFEST_NAME
@@ -182,19 +186,25 @@ def _outcomes_from_evidence(evidence_data: dict[str, Any] | None) -> dict[str, d
     return {k: v for k, v in rc.items() if isinstance(k, str) and isinstance(v, dict)}
 
 
-def _is_work_item_closed(db, ref: str) -> tuple[bool, str | None]:
+def _is_work_item_closed(db, ref: str, *, allow_released: bool = False) -> tuple[bool, str | None]:
     """Return `(is_closed, status_or_error)` for an escalated work item."""
     if db is None or not ref:
         return False, None
     try:
         rec = db.get(ref)
-    except Exception:  # noqa: BLE001 - treat unreadable/missing escalated item as open (fail-closed)
-        return False, "missing"
+    except data_mod.DataError as exc:
+        return False, exc.code
     if rec.get("kind") != "work_item":
         return False, f"kind:{rec.get('kind')}"
+    import work_items as work_items_mod  # noqa: PLC0415
     data = rec.get("data") or {}
     st = data.get("status") or data.get("state") or "intake"
-    return st in COMPLETION_CLOSED_STATES, st
+    closed_states = (
+        work_items_mod.CLOSED_PRE_RELEASE_STATES
+        if allow_released
+        else work_items_mod.COMPLETION_CLOSED_STATES
+    )
+    return st in closed_states, st
 
 
 def evaluate_checks(
@@ -235,9 +245,10 @@ def evaluate_checks(
 
         if status == "escalated":
             wi_ref = outcome.get("work_item") if outcome else None
-            closed, wi_st = _is_work_item_closed(db, wi_ref) if wi_ref else (False, None)
+            is_pre = chk.get("when") == "pre_release"
+            closed, wi_st = _is_work_item_closed(db, wi_ref, allow_released=is_pre) if wi_ref else (False, None)
             if mode == "block":
-                if phase == "completed" and wi_ref and closed:
+                if wi_ref and closed:
                     continue
                 detail = f"escalated to {wi_ref} ({wi_st or 'open'})" if wi_ref else "escalated without work_item"
                 blocks.append(f"{cid}{title} [{chk['when']}/{mode}]: {detail}")
@@ -428,9 +439,36 @@ def escalate_check(
         summary_parts.append(f"Fallback: {chk['fallback']}")
 
     wi_svc = work_items_mod.WorkItems(db, project, rules, delivery_cfg=delivery_cfg)
+    base_ref = f"release-check:{target['id']}:{check_id}"
+    esc_ref = base_ref
+    # If a previous escalated work item with the deterministic ref is already closed, allocate a
+    # fresh ref so re-escalation creates a new open work item instead of silently resolving.
+    prev_outcome = rc.get(check_id) if isinstance(rc.get(check_id), dict) else None
+    if prev_outcome and prev_outcome.get("work_item"):
+        prev_closed, _ = _is_work_item_closed(
+            db, prev_outcome["work_item"], allow_released=(chk["when"] == "pre_release")
+        )
+        if prev_closed:
+            esc_ref = f"{base_ref}:{uuid.uuid4().hex[:8]}"
+    else:
+        for existing in wi_svc.all():
+            if existing.get("source") == "manual" and existing.get("ref") == base_ref:
+                closed_set = (
+                    work_items_mod.CLOSED_PRE_RELEASE_STATES
+                    if chk["when"] == "pre_release"
+                    else work_items_mod.COMPLETION_CLOSED_STATES
+                )
+                if existing.get("status") in closed_set:
+                    esc_ref = f"{base_ref}:{uuid.uuid4().hex[:8]}"
+                break
+
+    link_rel = None
+    if chk["mode"] == "block":
+        link_rel = "blocks_release" if chk["when"] == "pre_release" else "blocks_completion"
+
     add_ns = argparse.Namespace(
         source="manual",
-        ref=f"release-check:{target['id']}:{check_id}",
+        ref=esc_ref,
         title=wi_title,
         summary="\n".join(summary_parts),
         requester=by,
@@ -449,9 +487,9 @@ def escalate_check(
         trigger=None,
         derived_from=[target["id"]],
         depends_on=[],
-        blocks_release=[],
+        blocks_release=[target["id"]] if link_rel == "blocks_release" else [],
         warns_release=[],
-        blocks_completion=[target["id"]] if chk["mode"] == "block" else [],
+        blocks_completion=[target["id"]] if link_rel == "blocks_completion" else [],
         pre_release=[],
         pre_release_mode=None,
         subject_version=None,
@@ -464,6 +502,9 @@ def escalate_check(
     )
     created = wi_svc.add(add_ns)
     wi_label = data_mod.label(created)
+    # Ensure required blocking link exists even when deduplicating onto an existing open work item.
+    if link_rel is not None:
+        db.link(created["id"], link_rel, target["id"])
 
     entry = {
         "status": "escalated",
@@ -478,7 +519,8 @@ def escalate_check(
         "evidence": str(evidence_path),
         "id": check_id,
         "mode": chk["mode"],
-        "blocks_completion": chk["mode"] == "block",
+        "blocks_release": link_rel == "blocks_release",
+        "blocks_completion": link_rel == "blocks_completion",
         "work_item": created,
         "outcome": entry,
     }

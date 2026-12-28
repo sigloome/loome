@@ -55,7 +55,9 @@ def main(argv=None):
     except gates.GateError as exc:
         msg = str(exc)
         ok, message = False, msg if msg.startswith("BLOCK") else f"BLOCK: {msg}"
-        pre_warns = list(exc.extra.get("warnings") or [])
+        for w in exc.extra.get("warnings") or []:
+            if w not in pre_warns:
+                pre_warns.append(w)
     except Exception as exc:  # noqa: BLE001 - the hook lets a crashed checker pass, so say BLOCK instead
         ok, message = False, f"BLOCK: the gate could not be judged ({type(exc).__name__}: {exc})"
     print(message)
