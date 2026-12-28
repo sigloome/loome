@@ -1173,6 +1173,90 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
         self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
         self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
 
+    def test_wi_035a7a09_extended_header_changes_rejected(self):
+        # Commits with the same text hunk plus a rename, mode change, empty file add,
+        # or regular-file-to-symlink swap must all fail closed with branch_exists.
+        cases = ("rename", "mode", "empty_file", "symlink_swap")
+        for idx, kind in enumerate(cases):
+            with self.subTest(kind=kind):
+                repo = self.tmp / f"repo-rreb-hdr-{kind}"
+                _init_repo(repo)
+                (repo / "keep.txt").write_text("base\n", encoding="utf-8")
+                (repo / "target.txt").write_text("target", encoding="utf-8")
+                _git(repo, "add", "keep.txt", "target.txt")
+                _git(repo, "commit", "-m", "setup")
+                base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+                clone = self.tmp / f"clone-rreb-hdr-{kind}"
+                _git(self.tmp, "clone", str(repo), str(clone))
+                _git(clone, "remote", "remove", "origin")
+                branch = f"fix/rreb-hdr-{kind}"
+                _git(clone, "checkout", "-b", branch)
+                (clone / "feature.txt").write_text("same hunk\n", encoding="utf-8")
+                if kind == "symlink_swap":
+                    (clone / "link_or_file").write_text("target", encoding="utf-8")
+                    _git(clone, "add", "feature.txt", "link_or_file")
+                else:
+                    _git(clone, "add", "feature.txt")
+                _git(clone, "commit", "-m", "feature")
+
+                store = RunStore(quota_runs.db_path(self.sr))
+                run_id = f"run-remed-hdr-{idx}"
+                sa = {
+                    "cwd": str(clone),
+                    "autopilot": {
+                        "base": base_sha,
+                        "base_branch": "main",
+                        "outcome": {"outcome": "done", "needs": [], "left": []},
+                        "repos": [
+                            {
+                                "name": "repo",
+                                "repo": str(repo),
+                                "clone": str(clone),
+                                "branch": branch,
+                                "base": base_sha,
+                                "base_branch": "main",
+                            }
+                        ],
+                    },
+                }
+                store.create_run(
+                    run_id,
+                    kind="background",
+                    status="ready",
+                    work_item_ref="WI-035a7a09",
+                    worktree=str(clone),
+                    branch=branch,
+                    start_args=sa,
+                    session_id=f"sess-hdr-{idx}",
+                )
+                row = store.get_run(run_id)
+                ap = autopilot._ap(autopilot._sa(row))
+                self.assertIsNone(autopilot._bring_back(row, ap))
+
+                (repo / "main_adv.txt").write_text("adv\n", encoding="utf-8")
+                _git(repo, "add", "main_adv.txt")
+                _git(repo, "commit", "-m", "adv")
+                _git(repo, "checkout", "-B", branch, "main")
+                (repo / "feature.txt").write_text("same hunk\n", encoding="utf-8")
+                _git(repo, "add", "feature.txt")
+                if kind == "rename":
+                    _git(repo, "mv", "keep.txt", "renamed.txt")
+                elif kind == "mode":
+                    os.chmod(repo / "keep.txt", 0o755)
+                    _git(repo, "add", "keep.txt")
+                elif kind == "empty_file":
+                    (repo / "empty.txt").write_text("", encoding="utf-8")
+                    _git(repo, "add", "empty.txt")
+                elif kind == "symlink_swap":
+                    os.symlink("target", repo / "link_or_file")
+                    _git(repo, "add", "link_or_file")
+                _git(repo, "commit", "-m", "feature")
+                _git(repo, "checkout", "main")
+
+                self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+                self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+
 
 if __name__ == "__main__":
     unittest.main()

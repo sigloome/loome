@@ -1925,11 +1925,52 @@ def _neutral_git_bytes(repo_dir: str | Path, *args: str,
         return None
 
 
+def _commit_raw_signature(repo_dir: str | Path, commit_sha: str) -> tuple[tuple[str, str, str, str], ...] | None:
+    """Return a sorted structural signature `(old_mode, new_mode, status, path)` per file touched
+    by `commit_sha` via `diff-tree --raw -z --no-renames --ignore-submodules=none`.
+    Omits blob SHAs for regular files so clean rebases stay invariant, while keeping gitlink
+    OIDs when a submodule (`160000`) changes."""
+    raw = _neutral_git_bytes(
+        repo_dir,
+        "diff-tree",
+        "--root",
+        "--no-renames",
+        "--ignore-submodules=none",
+        "--no-commit-id",
+        "-r",
+        "-z",
+        commit_sha,
+    )
+    if raw is None or raw.returncode != 0:
+        return None
+    tokens = raw.stdout.split(b"\0")
+    # Remove trailing empty element after the final NUL byte.
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+    if len(tokens) % 2 != 0:
+        return None
+    entries: list[tuple[str, str, str, str]] = []
+    for i in range(0, len(tokens), 2):
+        meta = tokens[i].decode("ascii", errors="ignore")
+        path = tokens[i + 1].decode("utf-8", errors="surrogateescape")
+        if not meta.startswith(":"):
+            return None
+        parts = meta[1:].split()
+        if len(parts) != 5:
+            return None
+        old_mode, new_mode, old_oid, new_oid, status = parts
+        if old_mode == "160000" or new_mode == "160000":
+            status = f"{status}:{old_oid}->{new_oid}"
+        entries.append((old_mode, new_mode, status, path))
+    return tuple(sorted(entries))
+
+
 def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str,
-                      *, expected_count: int | None = None) -> list[str] | None:
-    """Compute ordered stable verbatim patch-ids for every commit in `start_sha..end_sha`.
-    Fails closed (None) if SHAs are invalid, the range is empty, contains merges,
-    exceeds/misses `expected_count`, or includes any commit with no patch-id."""
+                      *, expected_count: int | None = None
+                      ) -> list[tuple[str, tuple[tuple[str, str, str, str], ...]]] | None:
+    """Compute ordered verbatim patch-ids paired with `--raw -z` structural signatures for every
+    commit in `start_sha..end_sha`. Fails closed (None) if SHAs are invalid, the range is empty,
+    contains merges, misses/exceeds `expected_count`, or includes any commit with no patch-id."""
     if not (_HEX_SHA_RE.match(start_sha) and _HEX_SHA_RE.match(end_sha)):
         return None
     rev_range = f"{start_sha}..{end_sha}"
@@ -1945,21 +1986,25 @@ def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str,
     nm_commits = [line.decode("ascii", errors="ignore").strip() for line in non_merges.stdout.splitlines() if line.strip()]
     if len(nm_commits) != len(all_commits):
         return None
-    # Use `git log --format=commit %H -p` (no message body, no ext-diff, no textconv, no color)
-    # with neutral diff settings and bytes output so repo-local config, commit message
-    # text, or non-UTF-8 content cannot distort patch-ids, run commands, or crash.
+    # Use `git log --format=commit %H -p` (no message body, no renames, no ext-diff,
+    # no textconv, no color, ignore-submodules=none) with neutral diff settings and bytes
+    # output so repo-local config, commit message text, or non-UTF-8 content cannot distort
+    # patch-ids, run commands, or crash.
     log_proc = _neutral_git_bytes(
         repo_dir,
         "-c", "color.ui=false",
         "-c", "diff.noprefix=false",
         "-c", "diff.mnemonicPrefix=false",
         "-c", "diff.algorithm=myers",
-        "-c", "diff.renames=true",
+        "-c", "diff.renames=false",
+        "-c", "diff.ignoreSubmodules=none",
         "log",
         "--no-color",
         "--format=commit %H",
         "-p",
         "--no-merges",
+        "--no-renames",
+        "--ignore-submodules=none",
         "--binary",
         "--no-ext-diff",
         "--no-textconv",
@@ -1983,7 +2028,13 @@ def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str,
         by_commit[commit_sha] = patch_id
     if set(by_commit) != set(nm_commits):
         return None
-    return [by_commit[sha] for sha in nm_commits]
+    result: list[tuple[str, tuple[tuple[str, str, str, str], ...]]] = []
+    for sha in nm_commits:
+        sig = _commit_raw_signature(repo_dir, sha)
+        if sig is None:
+            return None
+        result.append((by_commit[sha], sig))
+    return result
 
 
 def _is_own_rebased_in_repo(repo: str | Path, clone: str | Path, have_sha: str,
