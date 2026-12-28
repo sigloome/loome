@@ -1844,36 +1844,40 @@ def _is_own_brought_rebase(repo: str | Path, have_sha: str, ap: dict) -> bool:
 
 def _repo_fork_point(repo: str | Path, have_sha: str, base: str | None,
                      base_branch: str | None = None) -> str | None:
-    """Return the closest merge-base commit where `have_sha` diverges from `repo`'s base branch
-    (or `base`). When `base_branch` is set, inspect only its local and origin refs so a branch
-    rebased onto a different branch with extra commits cannot pass."""
+    """Return the closest merge-base commit where `have_sha` diverges from `repo`'s single
+    resolved base branch (or `base`). Resolves one branch family strictly: explicit
+    `base_branch`, else `origin/HEAD`, else `main`, else `master`."""
     if not _HEX_SHA_RE.match(have_sha):
         return None
     if base and not _HEX_SHA_RE.match(base):
         return None
+
+    def _existing(refs: tuple[str, ...]) -> list[str]:
+        found: list[str] = []
+        for ref in refs:
+            chk = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+            if chk is not None and chk.returncode == 0:
+                found.append(ref)
+        return found
+
     candidates: list[str] = []
     if base_branch:
-        candidates.extend((f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"))
+        candidates = _existing((f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"))
     else:
         sym = _git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
         if sym is not None and sym.returncode == 0:
             name = sym.stdout.strip()
             if name.startswith("origin/"):
                 short = name[len("origin/"):]
-                for ref in (f"refs/heads/{short}", f"refs/remotes/origin/{short}"):
-                    if ref not in candidates:
-                        candidates.append(ref)
-        for ref in ("refs/heads/main", "refs/heads/master",
-                    "refs/remotes/origin/main", "refs/remotes/origin/master"):
-            if ref not in candidates:
-                candidates.append(ref)
+                candidates = _existing((f"refs/heads/{short}", f"refs/remotes/origin/{short}"))
+        if not candidates:
+            candidates = _existing(("refs/heads/main", "refs/remotes/origin/main"))
+        if not candidates:
+            candidates = _existing(("refs/heads/master", "refs/remotes/origin/master"))
     best_mb: str | None = None
     best_dist: int | None = None
     seen_mbs: set[str] = set()
     for ref in candidates:
-        chk = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
-        if chk is None or chk.returncode != 0:
-            continue
         mb = _git(repo, "merge-base", have_sha, ref)
         if mb is None or mb.returncode != 0:
             continue
@@ -1897,13 +1901,9 @@ def _repo_fork_point(repo: str | Path, have_sha: str, base: str | None,
     if best_mb is not None:
         return best_mb
     if base:
-        mb = _git(repo, "merge-base", have_sha, base)
-        if mb is not None and mb.returncode == 0:
-            mb_sha = mb.stdout.strip()
-            if mb_sha and _HEX_SHA_RE.match(mb_sha):
-                anc = _git(repo, "merge-base", "--is-ancestor", base, mb_sha)
-                if anc is not None and anc.returncode == 0:
-                    return mb_sha
+        anc = _git(repo, "merge-base", "--is-ancestor", base, have_sha)
+        if anc is not None and anc.returncode == 0:
+            return base
     return None
 
 

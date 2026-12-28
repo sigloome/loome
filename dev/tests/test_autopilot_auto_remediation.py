@@ -971,7 +971,7 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
     def test_wi_035a7a09_whitespace_indentation_change_rejected(self):
         # Python indentation change in repo's rebased commit must NOT match (--verbatim).
         repo = self.tmp / "repo-rreb-ws"
-        base_sha = _init_repo(repo)
+        _init_repo(repo)
         (repo / "guard.py").write_text("def run(ok):\n    pass\n", encoding="utf-8")
         _git(repo, "add", "guard.py")
         _git(repo, "commit", "-m", "add guard.py")
@@ -1121,6 +1121,57 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
 
         self.assertEqual(autopilot._branch_ready(row_b, ap_b), "branch_exists")
         self.assertEqual(autopilot._bring_back(row_b, ap_b), "branch_exists")
+
+    def test_wi_035a7a09_unset_base_branch_uses_origin_head_strictly(self):
+        # With base_branch=None and origin/HEAD -> origin/develop:
+        # valid rebase onto develop succeeds, rebase onto main with extra commits fails closed.
+        repo = self.tmp / "repo-rreb-ohead"
+        base_sha = _init_repo(repo, branch="develop")
+        _git(repo, "branch", "main", base_sha)
+        _git(repo, "update-ref", "refs/remotes/origin/develop", base_sha)
+        _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+
+        clone = self.tmp / "clone-rreb-ohead"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb-ohead")
+        (clone / "feature.txt").write_text("feat\n", encoding="utf-8")
+        _git(clone, "add", "feature.txt")
+        _git(clone, "commit", "-m", "feat")
+        old_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb-ohead", base_sha)
+        ap = autopilot._ap(autopilot._sa(row))
+        ap.pop("base_branch", None)
+        ap["repos"][0].pop("base_branch", None)
+        self.assertIsNone(autopilot._bring_back(row, ap))
+
+        # Rebase onto develop -> succeeds.
+        (repo / "dev_adv.txt").write_text("dev adv\n", encoding="utf-8")
+        _git(repo, "add", "dev_adv.txt")
+        _git(repo, "commit", "-m", "dev adv")
+        dev_adv_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "update-ref", "refs/remotes/origin/develop", dev_adv_sha)
+        _git(repo, "rebase", "develop", "fix/rreb-ohead")
+        rebased_dev_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "develop")
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_dev_sha)
+        self.assertEqual(ap["brought_back_clone_shas"][str(repo)], old_sha)
+
+        # Now rebase onto `main` carrying unrelated commit -> must fail closed with branch_exists.
+        _git(repo, "checkout", "main")
+        (repo / "main_extra.txt").write_text("extra\n", encoding="utf-8")
+        _git(repo, "add", "main_extra.txt")
+        _git(repo, "commit", "-m", "main extra")
+        _git(repo, "checkout", "-B", "fix/rreb-ohead", old_sha)
+        _git(repo, "rebase", "main", "fix/rreb-ohead")
+        _git(repo, "checkout", "develop")
+
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
 
 
 if __name__ == "__main__":
