@@ -107,15 +107,15 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertIn("WI-a61cc431", item2["title"])
 
     def test_auto_accept_recovery_handles_recoverable_codes_and_escalates_conflicts(self) -> None:
-        """WI-a61cc431: recoverable review/sync/check codes recover; rebase_conflict & main_not_synced escalate."""
+        """WI-a61cc431 / D-da97443c: recoverable review/sync/check/conflict codes recover; main_not_synced escalates."""
         policy = dict(delivery_config.AUTO_ACCEPT_DEFAULTS)
         policy["enabled"] = True
 
         act_conflict, info_conflict = autopilot._auto_accept_recovery(
             policy, {}, {"ok": False, "code": "rebase_conflict", "detail": "CONFLICT"}, None, NOW,
         )
-        self.assertEqual(act_conflict, "hitl")
-        self.assertEqual(info_conflict["reason"], "non_retryable:rebase_conflict")
+        self.assertEqual(act_conflict, "continue_run")
+        self.assertEqual(info_conflict["reason"], "rebase_conflict")
 
         act_sync, info_sync = autopilot._auto_accept_recovery(
             policy, {}, {"ok": False, "code": "main_not_synced", "detail": "differ"}, None, NOW,
@@ -135,7 +135,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             )
             self.assertEqual(act, "retry_backoff", f"expected retry_backoff for {code}")
 
-        for code in ("check_failed", "review_must_fix"):
+        for code in ("check_failed", "check_timeout", "review_must_fix", "rebase_conflict"):
             act, _ = autopilot._auto_accept_recovery(
                 policy, {}, {"ok": False, "code": code, "detail": code}, None, NOW,
             )
