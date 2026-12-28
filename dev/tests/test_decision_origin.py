@@ -15,6 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "core" / "store"))
@@ -252,6 +253,13 @@ class DecisionOriginCLITests(unittest.TestCase):
         self.assertTrue(any("folded 1 ai_recommended decision(s)" in w for w in scope_env["warnings"]))
         self.assertNotIn(r_ai["alias"], [r["alias"] for r in scope_kept])
 
+        # Decision-only query using --type <decision_type> without --kind decision must also rank and fold.
+        type_env = self.data("q", "--type", "technical", "--limit", "2", "--brief")
+        type_kept = type_env["data"]
+        self.assertEqual([r["alias"] for r in type_kept], [r_override["alias"], r_authored["alias"]])
+        self.assertTrue(any("folded 1 ai_recommended decision(s)" in w for w in type_env["warnings"]))
+        self.assertNotIn(r_ai["alias"], [r["alias"] for r in type_kept])
+
     def test_decisions_record_cli_origin_flag_and_backwards_compatibility(self):
         """[WI-e48ed3e6] Record decisions with --origin and isolate default decided_by."""
         self._write_ledger("cap-1", "No, use SQLite directly instead of Postgres.")
@@ -301,11 +309,15 @@ class DecisionOriginWorkflowTests(TestsTestCase):
         self.state_root = self.tmp / "state-root"
         self.state_root.mkdir()
         self.env["LOOME_STATE_ROOT"] = str(self.state_root)
-        self.db = data_mod.Data(db=self.env["LOOME_DATA_DB"])
+        self.user_root = self.home / ".loome"
+        env_patch = mock.patch.dict(os.environ, self.env, clear=True)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        self.db = data_mod.Data(db=self.env["LOOME_DATA_DB"], home=self.home)
         self.set_pipeline({
             "preset": "full@1",
             "stages": {
-                "checks": {"mode": "suggest", "provider": "loome"},
+                "checks": {"mode": "suggest", "provider": "default"},
                 "review_selection": {"mode": "suggest"},
                 "merge_check": {"mode": "off"},
                 "decisions": {"mode": "suggest"},
@@ -388,7 +400,8 @@ class DecisionOriginWorkflowTests(TestsTestCase):
         self.assertTrue(sel["decisions"][2]["foldable"])
         self.assertFalse(sel["decisions"][0]["foldable"])
 
-        pipe = pipeline_mod.status(self.conf)
+        pipe = pipeline_mod.status(self.conf, user_root=self.user_root)
+        self.assertEqual(pipe["errors"], [])
         stalled = feedback_mod._stalled_chains(self.conf, self.db, pipe, intake_items=[])
         without_checks = stalled["decisions_without_checks"]
         self.assertEqual(
@@ -404,7 +417,10 @@ class DecisionOriginWorkflowTests(TestsTestCase):
         d_override = self._add_decision("User override", origin="user_override")
         d_authored = self._add_decision("User authored", origin="user_authored")
 
-        res = feedback_mod.reconcile(self.conf, self.db, self.state_root)
+        res = feedback_mod.reconcile(
+            self.conf, self.db, self.state_root,
+            user_root=self.user_root, env=self.env,
+        )
         actions = {a["action"]: a for a in res["next_actions"]}
         self.assertIn("add_decision_scopes", actions)
         items = actions["add_decision_scopes"]["items"]
