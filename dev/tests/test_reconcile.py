@@ -552,16 +552,25 @@ class BacklogDigestTests(TestsTestCase):
             "--statement", "passes when clean", "--derived-from", dec1["alias"],
             "--scope", "app:**/*.py", "--oracle-evidence", "examples",
         )
-        # 3. Cleared suspect check (upstream reasons no longer apply).
+        # 3. Cleared suspect check (genuine mechanical suspect whose upstream conflict was later removed).
+        dec_cleared = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Cleared rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/cleared.py"], "project": "demo",
+        }))["record"]
+        dec_conflict = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Temp conflict", "status": "decided", "scope": "project",
+            "scopes": ["app:src/cleared.py"], "project": "demo",
+        }))["record"]
         ck_cleared = self.ok(
             "checks", "add", "--kind", "rubric", "--title", "Cleared suspect check",
-            "--statement", "passes when ok", "--derived-from", dec1["alias"],
+            "--statement", "passes when ok", "--derived-from", dec_cleared["alias"],
             "--oracle-evidence", "examples",
         )
         self.ok("checks", "transition", ck_cleared["alias"], "--status", "active", "--approved-by", "rev-1")
-        self.ok("checks", "transition", ck_cleared["alias"], "--status", "suspect", "--reason", "transient")
-        # Clear suspect_reasons via data update so upstream head matches source_rev with zero live reasons.
-        self.data_cli("update", ck_cleared["id"], "--set", "suspect_reasons=[]")
+        self.data_cli("link", dec_conflict["id"], "conflicts_with", dec_cleared["id"])
+        self.ok("checks", "sync")
+        self.assertEqual(self.data_cli("get", ck_cleared["id"])["data"]["status"], "suspect")
+        self.data_cli("unlink", dec_conflict["id"], "conflicts_with", dec_cleared["id"])
 
         # 4. Suspect check whose upstream revision changed (stays needs_review).
         dec2 = self.data_cli("add", "decision", "--data", json.dumps({
@@ -648,7 +657,7 @@ class BacklogDigestTests(TestsTestCase):
             "title": "Audit rule", "status": "decided", "scope": "project",
             "scopes": ["app:src/audit.py"], "project": "demo",
         }))["record"]
-        # 1. Manually flagged suspect check (upstream unchanged, manual suspect_reason kept).
+        # 1. Manually flagged suspect check with explicit reason (upstream unchanged).
         ck_manual = self.ok(
             "checks", "add", "--kind", "rubric", "--title", "Manual suspect check",
             "--statement", "passes when audited", "--derived-from", dec["alias"],
@@ -657,27 +666,48 @@ class BacklogDigestTests(TestsTestCase):
         self.ok("checks", "transition", ck_manual["alias"], "--status", "active", "--approved-by", "rev-1")
         self.ok("checks", "transition", ck_manual["alias"], "--status", "suspect", "--reason", "manual concern")
 
-        # 2. Cleared suspect check that requires person approval (wider scope).
+        # 2. Manually flagged suspect check WITHOUT --reason (suspect_reasons == [], upstream unchanged).
+        ck_manual_blank = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Manual blank-reason suspect",
+            "--statement", "passes when reviewed", "--derived-from", dec["alias"],
+            "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck_manual_blank["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.ok("checks", "transition", ck_manual_blank["alias"], "--status", "suspect")
+        self.assertEqual(self.data_cli("get", ck_manual_blank["id"])["data"]["suspect_reasons"], [])
+
+        # 3. Cleared mechanical suspect check that requires person approval (wider scope).
+        dec_pa = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "PA rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/pa.py"], "project": "demo",
+        }))["record"]
+        dec_pa_conflict = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "PA conflict", "status": "decided", "scope": "project",
+            "scopes": ["app:src/pa.py"], "project": "demo",
+        }))["record"]
         ck_pa = self.ok(
             "checks", "add", "--kind", "rubric", "--title", "PA cleared suspect check",
-            "--statement", "passes when safe", "--derived-from", dec["alias"],
+            "--statement", "passes when safe", "--derived-from", dec_pa["alias"],
             "--scope", "app:**/*.py", "--oracle-evidence", "examples",
         )
         self.ok("checks", "transition", ck_pa["alias"], "--status", "active",
                 "--approved-by", "owner", "--approval-words", "approved")
-        self.ok("checks", "transition", ck_pa["alias"], "--status", "suspect", "--reason", "transient")
-        self.data_cli("update", ck_pa["id"], "--set", "suspect_reasons=[]")
+        self.data_cli("link", dec_pa_conflict["id"], "conflicts_with", dec_pa["id"])
+        self.ok("checks", "sync")
+        self.assertEqual(self.data_cli("get", ck_pa["id"])["data"]["status"], "suspect")
+        self.data_cli("unlink", dec_pa_conflict["id"], "conflicts_with", dec_pa["id"])
 
         res = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
         self.assertEqual(res["plan_summary"]["suspect_cleared"], 0)
-        self.assertEqual(res["plan_summary"]["suspect_needs_review"], 2)
+        self.assertEqual(res["plan_summary"]["suspect_needs_review"], 3)
         self.assertEqual(res["auto_reconfirmed"], [])
         self.assertEqual(self.data_cli("get", ck_manual["id"])["data"]["status"], "suspect")
+        self.assertEqual(self.data_cli("get", ck_manual_blank["id"])["data"]["status"], "suspect")
         self.assertEqual(self.data_cli("get", ck_pa["id"])["data"]["status"], "suspect")
         self.assertEqual(len(res["enqueued"]), 1)
         self.assertEqual(res["enqueued"][0]["track"], "suspect_checks")
         self.assertEqual(sorted(res["enqueued"][0]["items"]),
-                         sorted([ck_manual["alias"], ck_pa["alias"]]))
+                         sorted([ck_manual["alias"], ck_manual_blank["alias"], ck_pa["alias"]]))
 
     def test_digest_respects_in_progress_verifying_and_wave_suffixes_closed_batches(self):
         dec = self.data_cli("add", "decision", "--data", json.dumps({

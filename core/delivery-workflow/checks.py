@@ -716,9 +716,9 @@ _MECHANICAL_SUSPECT_RE = re.compile(
 
 
 def _is_mechanical_suspect(rec: dict) -> bool:
-    """True when existing suspect_reasons are empty or all match mechanical upstream patterns."""
+    """True when existing suspect_reasons is non-empty and every entry matches a mechanical upstream pattern."""
     reasons = rec["data"].get("suspect_reasons") or []
-    return all(isinstance(r, str) and bool(_MECHANICAL_SUSPECT_RE.match(r)) for r in reasons)
+    return bool(reasons) and all(isinstance(r, str) and bool(_MECHANICAL_SUSPECT_RE.match(r)) for r in reasons)
 
 
 def _has_live_matching_upstream(db, rec: dict) -> bool:
