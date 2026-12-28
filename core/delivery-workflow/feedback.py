@@ -551,8 +551,13 @@ def reconcile(
     now_dt: dt.datetime | None = None,
     since_days: int | None = None,
     prune_triggers: bool = True,
+    dry_run: bool = False,
 ) -> dict:
-    """Run the deterministic half of feedback reconciliation and persist last-reconcile.json."""
+    """Run the deterministic half of feedback reconciliation and persist last-reconcile.json.
+
+    When `dry_run=True`, performs no disk or store mutations (skips trigger GC, event writes/pruning,
+    `groups.json`, intake writes/archiving, `checks.sync` mutations, and `last-reconcile.json`).
+    """
     if isinstance(retention_days, bool) or not isinstance(retention_days, int) or retention_days <= 0:
         raise FeedbackError("retention_days must be a positive integer (PV-4)", "usage")
     if since_days is not None and (isinstance(since_days, bool) or not isinstance(since_days, int) or since_days <= 0):
@@ -568,11 +573,12 @@ def reconcile(
     trigger_tag = hashlib.sha256(proj_key.encode("utf-8")).hexdigest()[:16]
     trigger_pruned = (
         signals_mod.prune_trigger_files(sr, now_dt=now_dt, keep_tags={trigger_tag})
-        if prune_triggers else {"removed_files": 0, "removed_tags": 0, "skipped_locked": 0}
+        if (prune_triggers and not dry_run) else {"removed_files": 0, "removed_tags": 0, "skipped_locked": 0}
     )
     signals_summary = {"mode": stages["signals"]["mode"], "provider": stages["signals"]["provider"],
                        "collected": 0, "appended": 0, "pruned": 0}
     reusable_findings: list[dict] = []
+    pending_new_events: list[dict] = []
     if stages["signals"]["mode"] != "off":
         if stages["signals"]["provider"] != "external":
             new_events: list[dict] = []
@@ -601,14 +607,16 @@ def reconcile(
             new_events.extend(_collect_bot_feedback_events(sr))
 
             signals_summary["collected"] = len(new_events)
-            if new_events:
+            if dry_run:
+                pending_new_events = new_events
+            elif new_events:
                 res = signals_mod.append_events(sr, new_events, retention_days=retention_days, now_dt=now_dt)
                 signals_summary["appended"] = res["appended"]
                 signals_summary["pruned"] = res["pruned"]["removed_events"]
             else:
                 pruned = signals_mod.prune_events(sr, retention_days=retention_days, now_dt=now_dt)
                 signals_summary["pruned"] = pruned["removed_events"]
-        else:
+        elif not dry_run:
             # PS-5: do not collect when external, but still enforce PV-4 90-day retention on local log.
             pruned = signals_mod.prune_events(sr, retention_days=retention_days, now_dt=now_dt)
             signals_summary["pruned"] = pruned["removed_events"]
@@ -618,11 +626,26 @@ def reconcile(
     groups_data: dict = {"groups": [], "crossing": []}
     if stages["grouping"]["mode"] != "off":
         evs = signals_mod.load_events(sr)
+        if dry_run and pending_new_events:
+            seen_keys = {signals_mod._event_dedup_key(e) for e in evs}
+            ref_now = (now_dt or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
+            cutoff = (ref_now - dt.timedelta(days=retention_days)) if retention_days > 0 else None
+            for raw in pending_new_events:
+                try:
+                    ev = signals_mod.validate_event(raw)
+                except signals_mod.SignalError:
+                    continue
+                if cutoff is not None and signals_mod.parse_iso(ev["at"]) < cutoff:
+                    continue
+                key = signals_mod._event_dedup_key(ev)
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    evs.append(ev)
         groups_data = signals_mod.group_events(
             evs,
             thresholds=pipe["thresholds"],
             thresholds_by_kind=pipe.get("thresholds_by_kind") or None,
-            state_root=sr,
+            state_root=None if dry_run else sr,
             now_dt=now_dt,
         )
         grouping_summary["total_groups"] = groups_data["total_groups"]
@@ -680,6 +703,8 @@ def reconcile(
                 f"Detail: {sample}"
             ).strip()
             try:
+                if dry_run:
+                    continue
                 out = intake_q.add(_add_intake_args(
                     "telemetry", ref, title, summary,
                     repos=g.get("repos") or [],
@@ -702,13 +727,14 @@ def reconcile(
 
         # Hygiene pass: auto-archive idle telemetry `intake` items; surface stale `work` items without mutating them.
         hygiene_cfg = pipe.get("hygiene") or pipeline_mod.DEFAULT_HYGIENE
-        stale_res = intake_q.archive_stale(
-            bucket="telemetry",
-            days=int(hygiene_cfg.get("stale_telemetry_days", 30)),
-            by="reconcile",
-            now_dt=now_dt,
-        )
-        archived_telemetry = stale_res.get("archived") or []
+        if not dry_run:
+            stale_res = intake_q.archive_stale(
+                bucket="telemetry",
+                days=int(hygiene_cfg.get("stale_telemetry_days", 30)),
+                by="reconcile",
+                now_dt=now_dt,
+            )
+            archived_telemetry = stale_res.get("archived") or []
 
         existing_intake = intake_q.all()
         existing_by_fp = {
@@ -760,7 +786,7 @@ def reconcile(
     draft_checks: list[dict] = []
     derived_fps: set[str] = set()
     if stages["checks"]["mode"] != "off":
-        checks_sync_res = checks_mod.sync(conf, db, now_dt=now_dt)
+        checks_sync_res = checks_mod.sync(conf, db, dry_run=dry_run, now_dt=now_dt)
         try:
             for ck in db.q(kind="check"):
                 # A retired check derived from fp:<fp> whose `retired_reason` starts with "expected:"
@@ -796,7 +822,8 @@ def reconcile(
     # 6. Stalled chains (§6, §8.3).
     stalled = _stalled_chains(conf, db, pipe, intake_items=existing_intake)
     # Backstop (§8.3): merged work item without merge_check -> open telemetry work item once.
-    if (stalled["merged_without_merge_check"]
+    if (not dry_run
+            and stalled["merged_without_merge_check"]
             and intake_q is not None
             and stages["intake"]["mode"] != "off"
             and stages["intake"]["provider"] != "external"):
@@ -967,40 +994,41 @@ def reconcile(
     }
     result["backlog_digest"] = plan_backlog_digest(result)
 
-    # Persist `<state-root>/feedback/last-reconcile.json` scoped per project (preserving top-level `at` for doctor).
-    proj_entry = {
-        "at": ts,
-        "preset": pipe["preset"]["id"],
-        "enabled_stages": enabled_stages,
-        "pending_review_count": pending_review_count,
-        "trigger_files_pruned": trigger_pruned,
-        "next_actions_summary": [
-            {"action": a["action"], "stage": a["stage"], "count": a["count"]} for a in next_actions
-        ],
-    }
-    rec_path = last_reconcile_path(sr)
-    with signals_mod._feedback_lock(sr):
-        existing_doc: dict = {}
-        if not rec_path.is_symlink() and rec_path.is_file():
-            try:
-                loaded = json.loads(rec_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    existing_doc = loaded
-            except (OSError, ValueError):
-                existing_doc = {}
-        projects = existing_doc.get("projects")
-        if not isinstance(projects, dict):
-            projects = {}
-        projects[proj_key] = proj_entry
-        state_record = {
-            **proj_entry,
-            "projects": projects,
+    if not dry_run:
+        # Persist `<state-root>/feedback/last-reconcile.json` scoped per project (preserving top-level `at` for doctor).
+        proj_entry = {
+            "at": ts,
+            "preset": pipe["preset"]["id"],
+            "enabled_stages": enabled_stages,
+            "pending_review_count": pending_review_count,
+            "trigger_files_pruned": trigger_pruned,
+            "next_actions_summary": [
+                {"action": a["action"], "stage": a["stage"], "count": a["count"]} for a in next_actions
+            ],
         }
-        signals_mod._write_atomic(
-            rec_path,
-            json.dumps(state_record, indent=2, ensure_ascii=False) + "\n",
-            mode=0o600,
-        )
+        rec_path = last_reconcile_path(sr)
+        with signals_mod._feedback_lock(sr):
+            existing_doc: dict = {}
+            if not rec_path.is_symlink() and rec_path.is_file():
+                try:
+                    loaded = json.loads(rec_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        existing_doc = loaded
+                except (OSError, ValueError):
+                    existing_doc = {}
+            projects = existing_doc.get("projects")
+            if not isinstance(projects, dict):
+                projects = {}
+            projects[proj_key] = proj_entry
+            state_record = {
+                **proj_entry,
+                "projects": projects,
+            }
+            signals_mod._write_atomic(
+                rec_path,
+                json.dumps(state_record, indent=2, ensure_ascii=False) + "\n",
+                mode=0o600,
+            )
 
     return result
 
@@ -1064,7 +1092,7 @@ def plan_backlog_digest(reconcile_result: dict, *, batch_size: int = DEFAULT_DIG
         is_orphan = (str(item.get("id") or "") in orphan_ids) or (str(item.get("alias") or "") in orphan_aliases)
         if is_orphan:
             suspect_orphaned.append(item)
-        elif item.get("cleared") is True:
+        elif item.get("cleared") is True and not item.get("needs_person_approval"):
             suspect_cleared.append(item)
         else:
             suspect_review.append(item)
@@ -1103,7 +1131,7 @@ def plan_backlog_digest(reconcile_result: dict, *, batch_size: int = DEFAULT_DIG
     }
 
 
-def _digest_work_item_args(track: str, ref: str, title: str, summary: str, *, by: str = "reconcile"):
+def _digest_work_item_args(ref: str, title: str, summary: str, *, by: str = "reconcile"):
     return SimpleNamespace(
         source="other",
         ref=ref,
@@ -1128,6 +1156,18 @@ def _digest_work_item_args(track: str, ref: str, title: str, summary: str, *, by
     )
 
 
+_OPEN_DIGEST_STATES = (*work_items_mod.OPEN_STATES, "in_progress", "verifying")
+
+
+def _next_digest_wave_ref(base_ref: str, existing_refs: set[str]) -> str:
+    if base_ref not in existing_refs:
+        return base_ref
+    wave = 2
+    while f"{base_ref}:w{wave}" in existing_refs:
+        wave += 1
+    return f"{base_ref}:w{wave}"
+
+
 def digest_backlog(
     conf,
     db,
@@ -1150,7 +1190,7 @@ def digest_backlog(
         raise FeedbackError("max_batches must be a positive integer", "usage")
 
     sr = Path(state_root)
-    rec = reconcile(conf, db, sr, now_dt=now_dt, prune_triggers=prune_triggers)
+    rec = reconcile(conf, db, sr, now_dt=now_dt, prune_triggers=(prune_triggers and apply), dry_run=not apply)
     plan = plan_backlog_digest(rec, batch_size=batch_size)
     out: dict = {
         "at": rec["at"],
@@ -1205,7 +1245,7 @@ def digest_backlog(
         if not isinstance(iref, str) or not iref.startswith(DIGEST_REF_PREFIX):
             continue
         existing_refs.add(iref)
-        if it.get("status") in work_items_mod.OPEN_STATES:
+        if it.get("status") in _OPEN_DIGEST_STATES:
             parts = iref.split(":", 2)
             if len(parts) >= 2:
                 open_tracks.add(parts[1])
@@ -1222,20 +1262,19 @@ def digest_backlog(
         if not candidates:
             continue
         if track in open_tracks:
-            out["skipped_existing_open"].append(track)
+            if track not in out["skipped_existing_open"]:
+                out["skipped_existing_open"].append(track)
             continue
         batches = _batch_items(candidates, batch_size)[:max_batches]
         for batch in batches:
             keys = [_digest_item_key(c) for c in batch]
             digest_hash = hashlib.sha256("|".join(keys).encode("utf-8")).hexdigest()[:12]
-            ref = f"{DIGEST_REF_PREFIX}{track}:{digest_hash}"
-            if ref in existing_refs:
-                out["skipped_existing_open"].append(track)
-                continue
+            base_ref = f"{DIGEST_REF_PREFIX}{track}:{digest_hash}"
+            ref = _next_digest_wave_ref(base_ref, existing_refs)
             bullet_lines = []
             for c in batch:
                 ident = _digest_item_key(c)
-                label = str(c.get("title") or c.get("sample_detail") or ident)[:80]
+                label = str(c.get("title") or c.get("sample_detail") or ident)
                 bullet_lines.append(f"- {ident}: {signals_mod.redact(label, 80)}")
             summary = (
                 f"{heading} ({len(batch)} item(s)).\n"
@@ -1244,7 +1283,7 @@ def digest_backlog(
                 + "\n".join(bullet_lines)
             )
             title = f"[feedback-digest] {track} ({len(batch)})"
-            created = wi_q.add(_digest_work_item_args(track, ref, title, summary))
+            created = wi_q.add(_digest_work_item_args(ref, title, summary))
             if not created.get("duplicate_ref"):
                 out["enqueued"].append({
                     "track": track,

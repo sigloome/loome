@@ -590,9 +590,15 @@ class BacklogDigestTests(TestsTestCase):
         ]
         (bot_dir / "feedback.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
-        # Dry-run digest: classifies correctly, mutates nothing.
+        # Dry-run digest: classifies correctly, mutates nothing (including disk & store).
+        stale = self._add_stale_trigger("bbbbbbbbbbbbbbbb")
         dry = self.ok("feedback", "digest", "--batch-size", "5")
         self.assertFalse(dry["apply"])
+        self.assertEqual(dry["trigger_files_pruned"]["removed_files"], 0)
+        self.assertTrue(stale.exists())
+        self.assertFalse((self.state_root / "feedback" / "groups.json").exists())
+        self.assertFalse((self.state_root / "feedback" / "last-reconcile.json").exists())
+        self.assertEqual(self.data_cli("get", ck_changed["id"])["data"]["status"], "active")
         self.assertEqual(dry["plan_summary"]["draft_auto_reviewable"], 1)
         self.assertEqual(dry["plan_summary"]["draft_needs_person_approval"], 1)
         self.assertEqual(dry["plan_summary"]["suspect_cleared"], 1)
@@ -604,6 +610,9 @@ class BacklogDigestTests(TestsTestCase):
         # Apply digest: reconfirms cleared suspect, enqueues P3 batches, creates no HITL notice.
         applied = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
         self.assertTrue(applied["apply"])
+        self.assertFalse(stale.exists())
+        self.assertTrue((self.state_root / "feedback" / "groups.json").exists())
+        self.assertTrue((self.state_root / "feedback" / "last-reconcile.json").exists())
         self.assertEqual(applied["auto_reconfirmed"], [ck_cleared["alias"]])
         self.assertEqual(self.data_cli("get", ck_cleared["id"])["data"]["status"], "active")
         self.assertEqual(self.data_cli("get", ck_draft_auto["id"])["data"]["status"], "draft")
@@ -633,6 +642,167 @@ class BacklogDigestTests(TestsTestCase):
         self.assertEqual(again["enqueued"], [])
         self.assertEqual(sorted(again["skipped_existing_open"]),
                          ["draft_checks", "harness_signals", "suspect_checks"])
+
+    def test_manual_and_person_approval_suspects_stay_needs_review(self):
+        dec = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Audit rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/audit.py"], "project": "demo",
+        }))["record"]
+        # 1. Manually flagged suspect check (upstream unchanged, manual suspect_reason kept).
+        ck_manual = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Manual suspect check",
+            "--statement", "passes when audited", "--derived-from", dec["alias"],
+            "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck_manual["alias"], "--status", "active", "--approved-by", "rev-1")
+        self.ok("checks", "transition", ck_manual["alias"], "--status", "suspect", "--reason", "manual concern")
+
+        # 2. Cleared suspect check that requires person approval (wider scope).
+        ck_pa = self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "PA cleared suspect check",
+            "--statement", "passes when safe", "--derived-from", dec["alias"],
+            "--scope", "app:**/*.py", "--oracle-evidence", "examples",
+        )
+        self.ok("checks", "transition", ck_pa["alias"], "--status", "active",
+                "--approved-by", "owner", "--approval-words", "approved")
+        self.ok("checks", "transition", ck_pa["alias"], "--status", "suspect", "--reason", "transient")
+        self.data_cli("update", ck_pa["id"], "--set", "suspect_reasons=[]")
+
+        res = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
+        self.assertEqual(res["plan_summary"]["suspect_cleared"], 0)
+        self.assertEqual(res["plan_summary"]["suspect_needs_review"], 2)
+        self.assertEqual(res["auto_reconfirmed"], [])
+        self.assertEqual(self.data_cli("get", ck_manual["id"])["data"]["status"], "suspect")
+        self.assertEqual(self.data_cli("get", ck_pa["id"])["data"]["status"], "suspect")
+        self.assertEqual(len(res["enqueued"]), 1)
+        self.assertEqual(res["enqueued"][0]["track"], "suspect_checks")
+        self.assertEqual(sorted(res["enqueued"][0]["items"]),
+                         sorted([ck_manual["alias"], ck_pa["alias"]]))
+
+    def test_digest_respects_in_progress_verifying_and_wave_suffixes_closed_batches(self):
+        dec = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Batch rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/batch.py"], "project": "demo",
+        }))["record"]
+        self.ok(
+            "checks", "add", "--kind", "rubric", "--title", "Draft one",
+            "--statement", "passes", "--derived-from", dec["alias"],
+            "--oracle-evidence", "examples",
+        )
+        first = self.ok("feedback", "digest", "--batch-size", "1", "--apply")
+        self.assertEqual(len(first["enqueued"]), 1)
+        wi_alias = first["enqueued"][0]["alias"]
+        base_ref = first["enqueued"][0]["ref"]
+
+        # Transition to in_progress: must still block overlapping batch.
+        self.data_cli("update", wi_alias, "--set", 'status="in_progress"')
+        in_prog = self.ok("feedback", "digest", "--batch-size", "1", "--apply")
+        self.assertEqual(in_prog["enqueued"], [])
+        self.assertEqual(in_prog["skipped_existing_open"], ["draft_checks"])
+
+        # Transition to verifying: must still block overlapping batch.
+        self.data_cli("update", wi_alias, "--set", 'status="verifying"')
+        verifying = self.ok("feedback", "digest", "--batch-size", "1", "--apply")
+        self.assertEqual(verifying["enqueued"], [])
+        self.assertEqual(verifying["skipped_existing_open"], ["draft_checks"])
+
+        # Close as done: rerun enqueues a new wave `:w2` ref instead of blocking forever.
+        self.data_cli("update", wi_alias, "--set", 'status="done"')
+        second = self.ok("feedback", "digest", "--batch-size", "1", "--apply")
+        self.assertEqual(second["skipped_existing_open"], [])
+        self.assertEqual(len(second["enqueued"]), 1)
+        self.assertEqual(second["enqueued"][0]["ref"], f"{base_ref}:w2")
+
+    def test_digest_redacts_secrets_spanning_index_80(self):
+        dec = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Secret rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/sec.py"], "project": "demo",
+        }))["record"]
+        # Secret token spans index 80 so slicing raw[:80] before redacting would leak prefix.
+        secret_tok = "ghp_" + "A1B2C3D4" * 5
+        title = ("prefix " * 10) + "tok=" + secret_tok
+        self.ok(
+            "checks", "add", "--kind", "rubric", "--title", title,
+            "--statement", "passes", "--derived-from", dec["alias"],
+            "--oracle-evidence", "examples",
+        )
+        res = self.ok("feedback", "digest", "--batch-size", "5", "--apply")
+        wi = self.ok("work-item", "show", res["enqueued"][0]["alias"])
+        self.assertNotIn("ghp_", wi["summary"])
+        self.assertNotIn(secret_tok[:12], wi["summary"])
+
+    def test_digest_plan_branches_batching_and_cli_validation(self):
+        sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+        import feedback as feedback_mod
+
+        fake_reconcile = {
+            "checks": {"orphans": [{"id": "ck-orp", "alias": "CK-ORP"}]},
+            "next_actions": [
+                {
+                    "action": "review_draft_checks",
+                    "items": [
+                        {"id": "d1", "alias": "CK-D1", "has_oracle_evidence": True},
+                        {"id": "d2", "alias": "CK-D2", "has_oracle_evidence": True},
+                        {"id": "d3", "alias": "CK-D3", "has_oracle_evidence": True},
+                        {"id": "d4", "alias": "CK-D4", "has_oracle_evidence": False},
+                        {"id": "d5", "alias": "CK-D5", "needs_person_approval": True,
+                         "has_oracle_evidence": True},
+                    ],
+                },
+                {
+                    "action": "resolve_suspect_checks",
+                    "items": [
+                        {"id": "ck-orp", "alias": "CK-ORP", "cleared": True},
+                        {"id": "s1", "alias": "CK-S1", "cleared": True, "needs_person_approval": True},
+                        {"id": "s2", "alias": "CK-S2", "cleared": True, "needs_person_approval": False},
+                    ],
+                },
+                {
+                    "action": "draft_harness_issues",
+                    "items": [
+                        {"fingerprint": "fp-hi", "action": "new_issue", "window_count": 5, "window_sessions": 3},
+                        {"fingerprint": "fp-low-cnt", "action": "new_issue", "window_count": 4, "window_sessions": 3},
+                        {"fingerprint": "fp-low-ses", "action": "new_issue", "window_count": 5, "window_sessions": 2},
+                        {"fingerprint": "fp-comment", "action": "comment", "window_count": 10, "window_sessions": 5},
+                    ],
+                },
+            ],
+        }
+        plan = feedback_mod.plan_backlog_digest(fake_reconcile, batch_size=2)
+        self.assertEqual(len(plan["draft_checks"]["auto_reviewable"]), 3)
+        self.assertEqual(plan["draft_checks"]["batches"], 2)
+        self.assertEqual(len(plan["draft_checks"]["missing_oracle"]), 1)
+        self.assertEqual(len(plan["draft_checks"]["needs_person_approval"]), 1)
+        self.assertEqual(len(plan["suspect_checks"]["orphaned"]), 1)
+        self.assertEqual(len(plan["suspect_checks"]["cleared"]), 1)
+        self.assertEqual(len(plan["suspect_checks"]["needs_review"]), 1)
+        self.assertEqual(len(plan["harness_signals"]["high_confidence"]), 1)
+        self.assertEqual(len(plan["harness_signals"]["below_threshold"]), 3)
+
+        # CLI multi-batch slicing and --max-batches capping.
+        dec = self.data_cli("add", "decision", "--data", json.dumps({
+            "title": "Slice rule", "status": "decided", "scope": "project",
+            "scopes": ["app:src/slice.py"], "project": "demo",
+        }))["record"]
+        for i in range(5):
+            self.ok(
+                "checks", "add", "--kind", "rubric", "--title", f"Slice {i}",
+                "--statement", "passes", "--derived-from", dec["alias"],
+                "--oracle-evidence", "examples",
+            )
+        capped = self.ok("feedback", "digest", "--batch-size", "2", "--max-batches", "2", "--apply")
+        draft_batches = [e for e in capped["enqueued"] if e["track"] == "draft_checks"]
+        self.assertEqual(len(draft_batches), 2)
+        self.assertEqual([e["count"] for e in draft_batches], [2, 2])
+
+        # CLI usage rejection (exit code 2 / code=="usage") for invalid --batch-size / --max-batches.
+        for bad_args in (
+            ("feedback", "digest", "--batch-size", "0"),
+            ("feedback", "digest", "--batch-size", "-1"),
+            ("feedback", "digest", "--max-batches", "0"),
+            ("feedback", "digest", "--max-batches", "-2"),
+        ):
+            self.fails(*bad_args, code=2, error="usage")
 
 
 if __name__ == "__main__":

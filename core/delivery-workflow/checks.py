@@ -710,6 +710,37 @@ def evaluate_probation(rec: dict, *, now_dt: dt.datetime | None = None) -> dict 
     }
 
 
+_MECHANICAL_SUSPECT_RE = re.compile(
+    r"^upstream .+ (?:superseded by |revised by |conflicts_with |revision changed \()"
+)
+
+
+def _is_mechanical_suspect(rec: dict) -> bool:
+    """True when existing suspect_reasons are empty or all match mechanical upstream patterns."""
+    reasons = rec["data"].get("suspect_reasons") or []
+    return all(isinstance(r, str) and bool(_MECHANICAL_SUSPECT_RE.match(r)) for r in reasons)
+
+
+def _has_live_matching_upstream(db, rec: dict) -> bool:
+    """True when at least one live non-signal_group upstream matches its recorded source_rev."""
+    d = rec["data"]
+    source_rev = d.get("source_rev") or {}
+    for raw in d.get("derived_from") or []:
+        rtype, base, _ = _parse_derived_ref(raw)
+        if rtype == "signal_group":
+            continue
+        try:
+            up = db.get(base)
+        except DataError as exc:
+            if exc.code == "not_found":
+                continue
+            raise
+        expected_head = source_rev.get(up["id"])
+        if expected_head and up["head"] == expected_head:
+            return True
+    return False
+
+
 def sync(conf, db, *, dry_run: bool = False, now_dt: dt.datetime | None = None) -> dict:
     """Run mechanical lifecycle transitions (active->suspect), orphan detection, and Q1 probation check."""
     try:
@@ -742,16 +773,20 @@ def sync(conf, db, *, dry_run: bool = False, now_dt: dt.datetime | None = None) 
                     db.update(rec["id"], {"status": "suspect", "suspect_reasons": s_reasons},
                               expect_rev=rec["rev"])
                 marked_suspect.append({**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-                                       "title": d.get("title"), "reasons": s_reasons})
+                                       "title": d.get("title"), "reasons": s_reasons,
+                                       "needs_person_approval": bool(d.get("needs_person_approval"))})
             elif st == "suspect":
                 if not dry_run and s_reasons != d.get("suspect_reasons"):
                     db.update(rec["id"], {"suspect_reasons": s_reasons}, expect_rev=rec["rev"])
                 already_suspect.append({**numbers(rec), "id": rec["id"], "alias": rec["alias"],
-                                        "title": d.get("title"), "reasons": s_reasons, "cleared": False})
+                                        "title": d.get("title"), "reasons": s_reasons, "cleared": False,
+                                        "needs_person_approval": bool(d.get("needs_person_approval"))})
         elif st == "suspect":
+            cleared = (not o_reasons) and _is_mechanical_suspect(rec) and _has_live_matching_upstream(db, rec)
             already_suspect.append({**numbers(rec), "id": rec["id"], "alias": rec["alias"],
                                     "title": d.get("title"), "reasons": d.get("suspect_reasons") or [],
-                                    "cleared": True})
+                                    "cleared": cleared,
+                                    "needs_person_approval": bool(d.get("needs_person_approval"))})
         if st == "active" and not s_reasons:
             prop = evaluate_probation(rec, now_dt=now_dt)
             if prop:
