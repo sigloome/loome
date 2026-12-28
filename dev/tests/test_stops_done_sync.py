@@ -14,6 +14,10 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
+sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+
+import data as data_mod  # noqa: E402
+import stops as stops_mod  # noqa: E402
 
 
 class StopsDoneSyncTests(unittest.TestCase):
@@ -177,6 +181,65 @@ class StopsDoneSyncTests(unittest.TestCase):
         self.stops("criteria", "WI-missing", "--met", "AC1")
         out_missing = self.stops("done", "WI-missing")
         self.assertEqual(out_missing["status"], "done")
+
+    def test_sync_done_status_retries_on_conflict_and_sets_updated_at(self):
+        """[WI-4a945910] sync_done_status retries on DataError('conflict') and sets status, done_at, updated_at."""
+        self.delivery("data", "init")
+        rec = self.delivery(
+            "data", "add", "work_item",
+            "--title", "Concurrent item",
+            "--status", "in_progress",
+            "--set", f"type={json.dumps('feature')}",
+        )["record"]
+        ref = rec["alias"]
+        db = data_mod.Data(self.tmp / "test.db")
+        orig_update = db.update
+        bumped = False
+
+        def race_once(target_ref, changes, **kwargs):
+            nonlocal bumped
+            if not bumped:
+                bumped = True
+                orig_update(target_ref, {"title": "Bumped concurrently"})
+            return orig_update(target_ref, changes, **kwargs)
+
+        with mock.patch.object(db, "update", side_effect=race_once):
+            ok = stops_mod.sync_done_status(db, ref)
+        self.assertTrue(ok)
+        stored = db.get(ref)["data"]
+        self.assertEqual(stored["status"], "done")
+        self.assertTrue(stored.get("done_at"))
+        self.assertTrue(stored.get("updated_at"))
+
+    def test_sync_done_status_returns_false_on_non_conflict_error(self):
+        """[WI-4a945910] sync_done_status catches non-conflict DataError and OSError and returns False."""
+        self.delivery("data", "init")
+        ref = self.delivery(
+            "data", "add", "work_item",
+            "--title", "Error item",
+            "--status", "in_progress",
+            "--set", f"type={json.dumps('feature')}",
+        )["record"]["alias"]
+        db = data_mod.Data(self.tmp / "test.db")
+        for exc in (data_mod.DataError("validation", "bad", 2), OSError("disk full")):
+            with self.subTest(exc=type(exc).__name__):
+                with mock.patch.object(db, "update", side_effect=exc):
+                    self.assertFalse(stops_mod.sync_done_status(db, ref))
+        self.assertEqual(db.get(ref)["data"]["status"], "in_progress")
+
+    def test_sync_done_status_skips_cross_project_work_item(self):
+        """[WI-4a945910] sync_done_status skips work items belonging to a different project."""
+        self.delivery("data", "init")
+        ref = self.delivery(
+            "data", "add", "work_item",
+            "--title", "Other project item",
+            "--status", "in_progress",
+            "--set", f"type={json.dumps('feature')}",
+            "--set", f"project={json.dumps('other-proj')}",
+        )["record"]["alias"]
+        db = data_mod.Data(self.tmp / "test.db")
+        self.assertFalse(stops_mod.sync_done_status(db, ref, project="my-proj"))
+        self.assertEqual(db.get(ref)["data"]["status"], "in_progress")
 
 
 if __name__ == "__main__":

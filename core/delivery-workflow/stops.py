@@ -659,23 +659,43 @@ def _done_status_changes(item: dict, *, by: str, reason: str) -> dict:
     return {
         "status": "done",
         "done_at": ts,
+        "updated_at": ts,
         "history": [*existing_history, {"at": ts, "by": by, "state": "done", "reason": reason}],
     }
 
 
-def sync_done_status(db: Data, ref: str, *, by: str = "stops", reason: str = "completed via stops done") -> bool:
+def sync_done_status(
+    db: Data,
+    ref: str,
+    *,
+    by: str = "stops",
+    reason: str = "completed via stops done",
+    project: str | None = None,
+    max_retries: int = 5,
+) -> bool:
     """Sync an open non-epic work item's status to done in the record store, returning True if updated."""
-    try:
-        record = db.get(ref)
-    except (DataError, FileNotFoundError, OSError):
-        return False
-    if record.get("kind") != "work_item" or record.get("conflicts"):
-        return False
-    changes = _done_status_changes(record, by=by, reason=reason)
-    if not changes:
-        return False
-    db.update(record["id"], changes, expect_rev=record["rev"])
-    return True
+    for attempt in range(max_retries):
+        try:
+            record = db.get(ref)
+        except (DataError, FileNotFoundError, OSError):
+            return False
+        if record.get("kind") != "work_item" or record.get("conflicts"):
+            return False
+        if project is not None and record["data"].get("project") not in (None, project):
+            return False
+        changes = _done_status_changes(record, by=by, reason=reason)
+        if not changes:
+            return False
+        try:
+            db.update(record["id"], changes, expect_rev=record["rev"])
+            return True
+        except DataError as exc:
+            if getattr(exc, "code", None) == "conflict" and attempt + 1 < max_retries:
+                continue
+            return False
+        except (FileNotFoundError, OSError):
+            return False
+    return False
 
 
 def _summary(issue):
