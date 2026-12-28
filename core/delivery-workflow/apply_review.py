@@ -145,11 +145,13 @@ def _pick(state_root: Path, now: dt.datetime, *, exclude: tuple[str, ...] = ()) 
         h: r for h, r in discover_runners(ADAPTERS).items()
         if getattr(r, "supports_read_only", False) or getattr(r, "read_only_tools", None)
     }
-    excluded_set = set(exclude)
-    for name, pool in cfg["pools"].items():
-        if name in excluded_set or pool.get("host") not in runners:
+    for pool in cfg["pools"].values():
+        if pool.get("host") not in runners:
             pool["enabled"] = False
     snap = quota_runs.ensure_snapshot(state_root, cfg, now, refresh=quota_runs._balancing_on(cfg))
+    for name in exclude:
+        if name in cfg["pools"]:
+            cfg["pools"][name]["enabled"] = False
     sel = scheduling.select_pool("review", (snap or {}).get("buckets") or [], cfg, None, now,
                                  errors=(snap or {}).get("errors"), exclude=exclude)
     if sel["pool"] is None:

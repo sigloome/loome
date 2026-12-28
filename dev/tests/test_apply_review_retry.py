@@ -249,6 +249,25 @@ class ApplyReviewRetryTests(unittest.TestCase):
         self.assertNotIn("answer", rec)
         self.assertEqual([a["code"] for a in rec["attempts"]], ["empty", "must_fix"])
 
+    def test_wi_4a945910_pick_exclude_keeps_pool_enabled_for_ensure_snapshot(self):
+        """[WI-4a945910] _pick(..., exclude=('pool_a',)) keeps pool_a enabled during ensure_snapshot, then disables it for select_pool."""
+        self.cfg["balancing"] = {"enabled": False}
+        seen_enabled: dict[str, bool] = {}
+
+        def fake_snapshot(_sr, cfg, _now, **_kw):
+            seen_enabled["pool_a"] = cfg["pools"]["pool_a"].get("enabled", True)
+            seen_enabled["pool_b"] = cfg["pools"]["pool_b"].get("enabled", True)
+            return copy.deepcopy(self.snapshot)
+
+        with mock.patch.object(quota_runs, "ensure_snapshot", side_effect=fake_snapshot):
+            runner, pool, _model = apply_review._pick(
+                self.state, dt.datetime.now(dt.timezone.utc), exclude=("pool_a",)
+            )
+        self.assertTrue(seen_enabled["pool_a"])
+        self.assertTrue(seen_enabled["pool_b"])
+        self.assertEqual(pool, "pool_b")
+        self.assertEqual(runner.host, "host_b")
+
 
 if __name__ == "__main__":
     unittest.main()
