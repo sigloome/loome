@@ -248,7 +248,7 @@ class SessionFlowTests(Case):
         self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["stage"], "done")
         stored = self.delivery("data", "get", ref)["data"]
         self.assertEqual(stored["session_progress"]["stage"], "done")
-        self.assertNotIn("proof-", json.dumps(stored["session_progress"]))
+        self.assertNotIn("proof-", json.dumps(stored))
         self.assertNotIn("owner", json.dumps(stored))
         self.assertEqual(stored["status"], "done")
 

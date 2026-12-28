@@ -93,7 +93,9 @@ class StopsDoneSyncTests(unittest.TestCase):
         self.assertTrue(history)
         self.assertEqual(history[-1]["by"], "stops")
         self.assertEqual(history[-1]["state"], "done")
-        self.assertEqual(history[-1]["reason"], "all green")
+        self.assertEqual(history[-1]["reason"], "completed via stops progress --stage done")
+        self.assertNotIn("all green", json.dumps(stored))
+        self.assertNotIn("proof-passed", json.dumps(stored))
 
     def test_progress_done_dry_run_leaves_work_item_in_progress(self):
         """[WI-4a945910] stops progress --stage done --dry-run does not mutate loome.db."""

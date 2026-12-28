@@ -133,6 +133,8 @@
           {"from": "core/hooks/README\\.md", "to": "dev/tests/test_stop_control.py"},
           {"from": "core/workflow/(stops|run_store)\\.py", "to": "dev/tests/test_stop_control.py"},
           {"from": "core/delivery-workflow/(stops|delivery)\\.py", "to": "dev/tests/test_stop_control.py"},
+          {"from": "core/delivery-workflow/(stops|delivery)\\.py", "to": "dev/tests/test_stops_done_sync.py"},
+          {"from": "dev/tests/test_stops_done_sync\\.py", "to": "dev/tests/test_stops_done_sync.py"},
           {"from": "install/(loome\\.py|loome_install/(installer|pointers)\\.py)", "to": "dev/tests/test_install_hooks_only.py"},
           {"from": "adapters/(claude-code/stops|codex|antigravity)/.*", "to": "dev/tests/test_stop_control.py"},
           {"from": "dev/tests/test_stop_control\\.py", "to": "dev/tests/test_stop_control.py"},

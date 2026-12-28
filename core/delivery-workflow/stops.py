@@ -750,7 +750,7 @@ def session_work(sr, db, project, args):
             if summary != item["data"].get("session_progress"):
                 changes["session_progress"] = summary
             if args.stcmd == "progress" and args.stage == "done":
-                changes.update(_done_status_changes(item, by="stops", reason=args.evidence.strip()))
+                changes.update(_done_status_changes(item, by="stops", reason="completed via stops progress --stage done"))
             if changes:
                 db.update(item["id"], changes, expect_rev=item["rev"])
         if not args.dry_run:
