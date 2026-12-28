@@ -743,7 +743,8 @@ def _discover_stock_candidates(
 
     Returns sorted list of `(asset_type, path_or_ref)` pairs without modifying any file.
     """
-    found: set[tuple[str, str]] = set()
+    found_files: dict[str, str] = {}
+    found_checks: set[str] = set()
     root = Path(project_root).resolve()
 
     scan_doc_dirs = list(doc_dirs) if doc_dirs is not None else list(DEFAULT_DOC_DIRS)
@@ -770,7 +771,7 @@ def _discover_stock_candidates(
                     rel = fpath.resolve().relative_to(root).as_posix()
                 except ValueError:
                     continue
-                found.add(("doc", rel))
+                found_files.setdefault(rel, "doc")
 
     scan_rules = list(rule_files) if rule_files is not None else list(DEFAULT_RULE_FILES)
     for rel_rule in scan_rules:
@@ -781,17 +782,20 @@ def _discover_stock_candidates(
         fpath = _safe_child_path(root, canon_rule)
         if fpath is None or not fpath.is_file():
             continue
-        found.add(("rule", canon_rule))
+        # Explicit rule files take precedence over doc directory scans.
+        found_files[canon_rule] = "rule"
 
     if include_checks:
         rec_file = _safe_child_path(root, RECORDS_REL.as_posix())
         if rec_file is not None and rec_file.is_file():
             for ref in _checks_from_export(rec_file):
-                found.add(("check", ref))
+                found_checks.add(ref)
         elif checks_provider is not None:
             for ref in _checks_from_provider(checks_provider):
-                found.add(("check", ref))
+                found_checks.add(ref)
 
+    found = [(asset_type, path) for path, asset_type in found_files.items()]
+    found.extend(("check", ref) for ref in found_checks)
     return sorted(found, key=lambda pair: (pair[0], pair[1]))
 
 

@@ -708,6 +708,22 @@ class AssetsTestCase(unittest.TestCase):
         ]
         self.assertEqual(uninit_checks, [])
 
+    def test_stock_scan_deduplicates_overlapping_doc_and_rule_prefers_rule(self):
+        (self.project / "docs" / "rules.md").write_text("# Doc Rule\n", encoding="utf-8")
+
+        dry = self.cli("scan", "--doc-dir", "docs", "--rule-file", "docs/rules.md")["data"]
+        matches = [c for c in dry["candidates"] if c["path_or_ref"] == "docs/rules.md"]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0]["asset_type"], "rule")
+        self.assertEqual(dry["discovered_count"], len(dry["candidates"]))
+
+        reg = self.cli("scan", "--doc-dir", "docs", "--rule-file", "docs/rules.md", "--register-stock")["data"]
+        self.assertEqual(reg["skipped_count"], 0)
+        self.assertEqual(reg["added_count"], reg["discovered_count"])
+        added_matches = [c for c in reg["added"] if c["path_or_ref"] == "docs/rules.md"]
+        self.assertEqual(len(added_matches), 1)
+        self.assertEqual(added_matches[0]["asset_type"], "rule")
+
 
 if __name__ == "__main__":
     unittest.main()
