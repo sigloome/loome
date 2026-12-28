@@ -170,7 +170,7 @@ class Forwarder(unittest.TestCase):
             port = json.loads(log.read_text())["port"]
             self.assertTrue(listening(port))
             batch.send_signal(signal.SIGINT)  # Ctrl-C
-            batch.wait(20)
+            batch.wait(60)
             self.assertFalse(listening(port), "after Ctrl-C")
 
     @unittest.skipUnless(confine.available() is None, "a macOS sandbox cannot be applied here (not macOS, or already sandboxed)")

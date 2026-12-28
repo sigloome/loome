@@ -290,7 +290,7 @@ class LoomeProjectMappingGuardTests(unittest.TestCase):
     def test_map_rules_compile_and_point_to_existing_tests(self):
         conf = json.loads(PROJECT_CONF.read_text(encoding="utf-8"))
         rc = conf["delivery"]["tests"]["loome"]
-        self.assertEqual(rc["full_suite"], "scheduled")
+        self.assertEqual(rc["full_suite"], "batched")
         self.assertEqual(rc["schedule"], "daily")
         self.assertTrue(rc["map"])
         for rule in rc["map"]:
@@ -325,7 +325,7 @@ class LoomeProjectMappingGuardTests(unittest.TestCase):
 
 class DefaultJobsAndNiceTests(unittest.TestCase):
     def test_default_jobs_honors_and_clamps_loome_test_jobs(self):
-        """[WI-8958909f] Explicit LOOME_TEST_JOBS overrides; unset defaults to min(cpus, 4) without load-dropping below 4."""
+        """[WI-8958909f][WI-7c878b9a] Explicit LOOME_TEST_JOBS overrides; unset uses min(cpus, 8, max(4, cpus // 2)) without load-dropping below 4."""
         from unittest import mock
         with mock.patch.object(run_tests.os, "cpu_count", return_value=18):
             with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": "4"}):
@@ -334,7 +334,7 @@ class DefaultJobsAndNiceTests(unittest.TestCase):
                 self.assertEqual(run_tests.default_jobs(), 18)
             for bad in ("", "0", "-3", "abc"):
                 with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_JOBS": bad}):
-                    self.assertEqual(run_tests.default_jobs(), 4)
+                    self.assertEqual(run_tests.default_jobs(), 8)
         # Even under high ambient load, unset stays at min(cpus, 4) so full-suite self-apply does not time out.
         with mock.patch.object(run_tests.os, "cpu_count", return_value=8), \
                 mock.patch.object(run_tests.os, "getloadavg", return_value=(48.0, 40.0, 30.0)):

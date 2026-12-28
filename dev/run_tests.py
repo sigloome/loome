@@ -273,6 +273,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None, escalate: bool
                 for cand in (
                     "dev/tests/test_testing.py",
                     "dev/tests/test_merge_check.py",
+                    "dev/tests/test_run_tests.py",
                     *_new_project_json_targets(root, resolved_base, test_set),
                 ):
                     if cand in test_set:
@@ -283,6 +284,7 @@ def select_changed(root: Path, tests_dir: Path, base: str | None, escalate: bool
                     "dev/tests/test_testing.py",
                     "dev/tests/test_batched_full_suite.py",
                     "dev/tests/test_merge_check.py",
+                    "dev/tests/test_run_tests.py",
                 ):
                     if cand in test_set:
                         selected.add(cand)
