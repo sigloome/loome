@@ -47,6 +47,8 @@ class AssetsTestCase(unittest.TestCase):
             "GIT_COMMITTER_NAME": "Test User",
             "GIT_COMMITTER_EMAIL": "test@example.com",
         }
+        self.env.pop("LOOME_DATA_DB", None)
+        self.env.pop("LOOME_PROJECT_CONFIG", None)
         self._init_git_repo()
 
     def tearDown(self):
@@ -583,6 +585,105 @@ class AssetsTestCase(unittest.TestCase):
             for dst in dsts
         }
         self.assertEqual(seen_edges, expected_edges)
+
+    def test_checks_from_provider_handles_superseded_by_and_dict_links(self):
+        rows = [
+            {"id": "ck-1", "alias": "CK-1", "number": "CHK-1", "data": {"status": "active"}},
+            {"id": "ck-2", "alias": "CK-2", "number": "CHK-2", "data": {"status": "draft"}},
+            {"id": "ck-3", "alias": "CK-3", "number": "CHK-3", "data": {"status": "retired"}},
+            {"id": "ck-4", "alias": "CK-4", "number": "CHK-4", "data": {"status": "active"}, "superseded_by": ["ck-1"]},
+            {
+                "id": "ck-5", "alias": "CK-5", "number": "CHK-5",
+                "data": {"status": "active"},
+                "links": {"in": [{"rel": "supersedes", "other": "ck-1"}], "out": []},
+            },
+            {
+                "id": "ck-6", "alias": "CK-6", "number": "CHK-6",
+                "data": {"status": "active"},
+                "links": [{"rel": "supersedes", "direction": "in"}],
+            },
+        ]
+        self.assertEqual(assets_mod._checks_from_provider(lambda: rows), ["CHK-1"])
+
+    def test_cli_scan_store_fallback_and_project_scoping(self):
+        # Remove local export file so delivery.py falls back to the SQLite store.
+        rec_file = self.project / ".loome" / "records.loome.jsonl"
+        rec_file.unlink()
+        cfg_file = self.project / ".loome" / "config" / "project.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(json.dumps({"delivery": {"project": "demo"}}), encoding="utf-8")
+
+        data_cli = REPO_ROOT / "core" / "store" / "loome_data.py"
+        db_path = self.tmp / "store.db"
+
+        def store(*args: str, stdin: str | None = None) -> dict:
+            proc = subprocess.run(
+                [sys.executable, "-B", str(data_cli), "--db", str(db_path), *args],
+                input=stdin, capture_output=True, text=True, env=self.env, cwd=self.project,
+            )
+            self.assertEqual(proc.returncode, 0, f"{args}: stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
+            return json.loads(proc.stdout.strip().splitlines()[-1])
+
+        def add_check(project: str, status: str, legacy: str, statement: str) -> str:
+            payload = {
+                "title": statement,
+                "kind": "test",
+                "level": "must-fix",
+                "when": ["D"],
+                "scope": ["repo:*.py"],
+                "statement": statement,
+                "derived_from": ["D-1"],
+                "status": status,
+                "projects": [project],
+                "legacy": [legacy],
+            }
+            res = store("add", "check", "--data", "-", stdin=json.dumps(payload))
+            return res["data"]["record"]["id"]
+
+        store("init")
+        id_active = add_check("demo", "active", "CHK-DEMO-1", "live demo check")
+        add_check("demo", "draft", "CHK-DEMO-2", "draft demo check")
+        add_check("demo", "retired", "CHK-DEMO-3", "retired demo check")
+        id_superseded = add_check("demo", "active", "CHK-DEMO-4", "superseded demo check")
+        store("link", id_active, "supersedes", id_superseded)
+        add_check("other", "active", "CHK-OTHER-1", "other project check")
+
+        # Run WITHOUT --project-root so store-fallback path in delivery.py is exercised.
+        proc = subprocess.run(
+            [
+                sys.executable, "-B", str(DELIVERY_CLI),
+                "--db", str(db_path),
+                "--config", str(cfg_file),
+                "assets", "scan",
+            ],
+            capture_output=True, text=True, env=self.env, cwd=self.project,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
+        res = json.loads(proc.stdout)
+        self.assertTrue(res["ok"])
+        check_refs = sorted(
+            c["path_or_ref"] for c in res["data"]["candidates"] if c["asset_type"] == "check"
+        )
+        self.assertEqual(check_refs, ["CHK-DEMO-1"])
+
+        # Uninitialized store returns ok=True with no check candidates.
+        missing_db = self.tmp / "uninitialized.db"
+        proc_uninit = subprocess.run(
+            [
+                sys.executable, "-B", str(DELIVERY_CLI),
+                "--db", str(missing_db),
+                "--config", str(cfg_file),
+                "assets", "scan",
+            ],
+            capture_output=True, text=True, env=self.env, cwd=self.project,
+        )
+        self.assertEqual(proc_uninit.returncode, 0, f"stdout={proc_uninit.stdout!r}\nstderr={proc_uninit.stderr!r}")
+        res_uninit = json.loads(proc_uninit.stdout)
+        self.assertTrue(res_uninit["ok"])
+        uninit_checks = [
+            c["path_or_ref"] for c in res_uninit["data"]["candidates"] if c["asset_type"] == "check"
+        ]
+        self.assertEqual(uninit_checks, [])
 
 
 if __name__ == "__main__":

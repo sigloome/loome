@@ -327,9 +327,17 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
 
 @contextmanager
 def _registry_lock(reg_file: Path):
-    """Serialize registry read-modify-write without leaving lock files in git-tracked `.loome/`."""
+    """Serialize registry read-modify-write inside a user-owned 0700 lock dir without polluting `.loome/`."""
+    lock_dir = Path(tempfile.gettempdir()) / f"loome-locks-{os.getuid()}"
+    _reject_symlink(lock_dir)
+    lock_dir.mkdir(mode=0o700, exist_ok=True)
+    _reject_symlink(lock_dir)
+    st = os.lstat(lock_dir)
+    if st.st_uid != os.getuid():
+        raise AssetError(f"{lock_dir}: lock directory is not owned by current user", "security")
+    os.chmod(lock_dir, 0o700)
     key = hashlib.sha256(os.path.realpath(str(reg_file)).encode("utf-8")).hexdigest()[:16]
-    lock_file = Path(tempfile.gettempdir()) / f"loome-asset-registry-{key}.lock"
+    lock_file = lock_dir / f"asset-registry-{key}.lock"
     _reject_symlink(lock_file)
     flags = os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW
     try:
@@ -699,8 +707,17 @@ def _checks_from_provider(checks_provider) -> list[str]:
             data = {}
         if data.get("status") in ("retired", "draft"):
             continue
-        links = row.get("links") or []
-        if isinstance(links, list) and any(
+        if row.get("superseded_by"):
+            continue
+        links = row.get("links")
+        if isinstance(links, dict):
+            incoming = links.get("in") or ()
+            if isinstance(incoming, list) and any(
+                isinstance(lk, dict) and lk.get("rel") == "supersedes"
+                for lk in incoming
+            ):
+                continue
+        elif isinstance(links, list) and any(
             isinstance(lk, dict) and lk.get("rel") == "supersedes" and lk.get("direction") == "in"
             for lk in links
         ):

@@ -2301,11 +2301,23 @@ def run(a):
         )
         reg_override = Path(a.registry).expanduser() if a.registry else None
         if a.acmd == "scan":
-            def _store_checks_provider():
-                try:
-                    return Data(no_sync=True).q(kind="check")
-                except DataError:
-                    return []
+            def _make_store_checks_provider():
+                project_slug = cfg.load(a.config, cwd=proj_root).project
+                if not project_slug:
+                    return None
+                def _provider():
+                    try:
+                        return data_mod.Data(a.db, no_sync=True).q(kind="check", project=project_slug)
+                    except data_mod.DataError as exc:
+                        if exc.code == "uninitialized":
+                            return []
+                        raise
+                return _provider
+            checks_provider = (
+                _make_store_checks_provider()
+                if (not a.project_root and not a.no_checks and not (proj_root / assets_mod.RECORDS_REL).is_file())
+                else None
+            )
             return assets_mod.scan_stock(
                 proj_root,
                 registry=reg_override,
@@ -2313,7 +2325,7 @@ def run(a):
                 doc_dirs=a.doc_dir,
                 rule_files=a.rule_file,
                 include_checks=not a.no_checks,
-                checks_provider=_store_checks_provider if (not a.project_root and not a.no_checks) else None,
+                checks_provider=checks_provider,
                 register=a.register_stock,
                 telemetry_enabled_at=a.telemetry_enabled_at,
             ), warnings
