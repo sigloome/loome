@@ -1818,6 +1818,16 @@ def _is_own_brought_ancestor(repo: str | Path, clone: str | Path, have_sha: str,
     return anc is not None and anc.returncode == 0
 
 
+def _is_own_brought_rebase(repo: str | Path, have_sha: str, ap: dict) -> bool:
+    """True when rebase-resolution is active for this run and `repo`'s existing branch ref
+    still points to the exact SHA this run previously brought back."""
+    if not (ap.get("last_continue_reason") == "rebase_conflict" or ap.get("allow_rebase_update") is True):
+        return False
+    brought = ap.get("brought_back_shas")
+    expected = brought.get(str(repo)) if isinstance(brought, dict) else None
+    return bool(expected and have_sha == expected)
+
+
 def _branch_ready(row: dict, ap: dict) -> str | None:
     """None when >= 1 repo clone has commits ahead of its base and 0 clones are moved/unreadable/pushed/conflicting."""
     code = _head_code(row)
@@ -1845,7 +1855,9 @@ def _branch_ready(row: dict, ap: dict) -> str | None:
             have = _git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}")
             if head is not None and head.returncode == 0 and have is not None and have.returncode == 0:
                 have_sha, head_sha = have.stdout.strip(), head.stdout.strip()
-                if have_sha != head_sha and not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap):
+                if (have_sha != head_sha
+                        and not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap)
+                        and not _is_own_brought_rebase(repo, have_sha, ap)):
                     push_or_conflict = "branch_exists"
     if total_ahead < 1:
         return "no_commits"
@@ -3889,17 +3901,30 @@ def _bring_back(row: dict, ap: dict) -> str | None:
         if head is None or head.returncode != 0 or have is None:
             return "fetch_back_failed"
         head_sha = head.stdout.strip()
+        rebase_update = False
         if have.returncode == 0:
             have_sha = have.stdout.strip()
             if have_sha == head_sha:
                 _record_brought_back(ap, repo, head_sha)
                 continue
             if not _is_own_brought_ancestor(repo, clone, have_sha, head_sha, ap):
-                return "branch_exists"
-        got = _git(repo, "fetch", "--quiet", str(clone), f"{branch}:{branch}", timeout=300)
+                if _is_own_brought_rebase(repo, have_sha, ap):
+                    rebase_update = True
+                else:
+                    return "branch_exists"
+        if rebase_update:
+            run_id = str(row.get("run_id") or "run")
+            _git(repo, "update-ref", f"{SAVED_PREFIX}rebase-{run_id}-{have_sha[:8]}", have_sha)
+            refspec = f"+refs/heads/{branch}:refs/heads/{branch}"
+        else:
+            refspec = f"{branch}:{branch}"
+        got = _git(repo, "fetch", "--quiet", str(clone), refspec, timeout=300)
         if got is None or got.returncode != 0:
             return "fetch_back_failed"
         _record_brought_back(ap, repo, head_sha)
+    if ap.get("last_continue_reason") == "rebase_conflict":
+        ap.pop("last_continue_reason", None)
+    ap.pop("allow_rebase_update", None)
     return None
 
 
@@ -7469,9 +7494,13 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
         "acceptance yet because work or automatic verification is still incomplete."
     )
     rules = (
-        "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree. "
-        "Add new commit(s) locally on the branch you are on (do NOT amend or rebase earlier commits), "
-        "and re-run the relevant tests."
+        "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree."
+        if reason == "rebase_conflict"
+        else (
+            "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree. "
+            "Add new commit(s) locally on the branch you are on (do NOT amend or rebase earlier commits), "
+            "and re-run the relevant tests."
+        )
     )
     if reason == "left":
         left_lines = "\n".join(f"- {x}" for x in (outcome.get("left") or []))
@@ -7483,12 +7512,31 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
             "external send) rather than unfinished local work, do NOT perform it — omit it from `left` "
             "(set `left: []` when all local work and tests are complete)."
         )
+    elif reason == "rebase_conflict":
+        shown = hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no conflict detail captured)"
+        body = (
+            "Automatic self-apply rebase conflicted with the latest base branch (`rebase_conflict`):\n"
+            f"{shown}\n\n"
+            "Fetch the latest base branch (`git fetch origin <base>` or local repo main), run `git rebase` onto it, "
+            "resolve all merge conflicts preserving both sides' intent, re-run the affected tests to verify, "
+            "commit cleanly, and report `left: []` when done."
+        )
+    elif reason == "check_timeout":
+        shown = hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no output captured)"
+        body = (
+            "Automatic self-apply check timed out (`check_timeout`):\n"
+            f"{shown}\n\n"
+            "Diagnose WHY the check timed out (e.g., slow/hanging/inappropriate test cases, missing test mapping "
+            "in `dev/loome-project.json`, excessive test scope, or genuine timeout threshold), remediate the root "
+            "cause, re-run the affected tests to verify they pass, commit your changes, and report `left: []` when done."
+        )
     elif reason == "check_failed":
         shown = hitl.redact((detail or "").strip(), AUTO_CONTINUE_MAX_DETAIL) or "(no output captured)"
         body = (
             "Automatic self-apply check (`dev/check.sh --changed`) failed (`check_failed`):\n"
             f"{shown}\n\n"
-            "Diagnose and fix the failing check(s)/test(s), verify them locally, commit your changes, "
+            "Diagnose WHY the check failed (failing tests, missing/broken test mapping, or regression), "
+            "remediate the root cause, verify locally, commit your changes, "
             "and report `left: []` when done."
         )
     elif reason in ("review_must_fix", "accept_review_must_fix"):
@@ -7695,14 +7743,16 @@ def _auto_accept_policy_many(changed: list[dict]) -> dict:
 
 _H4_BACKOFF_RETRY_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"])
 _H4_SYNC_REBASE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["rebase_on"])
-_H4_CONTINUE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["continue_on"])
+_H4_CONTINUE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["continue_on"]) | {
+    "rebase_conflict",
+    "check_timeout",
+}
 _H4_RECOVERABLE_CODES = _H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES | _H4_CONTINUE_CODES
 
 _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
     "main_not_checked_out",
     "main_dirty",
     "main_not_synced",
-    "rebase_conflict",
 })
 
 
@@ -7787,14 +7837,44 @@ def _auto_accept_recovery(
 
 
 def _auto_accept_continue_prompt(failure: dict, attempt: int, limit: int, *, findings: str = "") -> str:
-    """Build the continuation prompt injected when auto-accept resumes a run after check/review failure."""
+    """Build the continuation prompt injected when auto-accept resumes a run after check/review/rebase failure."""
     code = str(failure.get("code") or "failed")
     detail = hitl.redact(str(failure.get("detail") or "").strip(), AUTO_CONTINUE_MAX_DETAIL)
-    if code == "check_failed" and "TimeoutExpired" in detail:
+    if code == "rebase_conflict":
         lines = [
-            f"Auto-accept verification stopped with `check_failed` timeout (attempt {attempt}/{limit}).",
-            "Investigate why the check timed out, reduce unnecessary work or fix the hang, "
-            "re-run the relevant tests, commit locally (do NOT amend or rebase earlier commits), and finish cleanly.",
+            f"Auto-accept verification stopped with `rebase_conflict` (attempt {attempt}/{limit}).",
+            "Fetch the latest base branch (`git fetch origin <base>` or local repo main), run `git rebase` onto it, "
+            "resolve all merge conflicts preserving both sides' intent, re-run the affected tests to verify, "
+            "and commit cleanly.",
+        ]
+        base_sha = str(failure.get("base_sha") or "").strip()
+        rebase_commit = str(failure.get("rebase_commit") or "").strip()
+        conflicted = failure.get("conflicted_files")
+        if base_sha:
+            lines.append(f"Base SHA: {base_sha}")
+        if rebase_commit:
+            lines.append(f"Rebase commit: {rebase_commit}")
+        if isinstance(conflicted, (list, tuple)) and conflicted:
+            lines.append("Conflicted files:")
+            lines.extend(f"- {str(f).strip()}" for f in conflicted if str(f).strip())
+        elif isinstance(conflicted, str) and conflicted.strip():
+            lines.append(f"Conflicted files: {conflicted.strip()}")
+    elif code == "check_timeout" or (code == "check_failed" and "TimeoutExpired" in detail):
+        lines = [
+            f"Auto-accept verification stopped with `{code}` timeout (attempt {attempt}/{limit}).",
+            "Diagnose WHY the check timed out (e.g., slow, hanging, or inappropriate test cases, missing test "
+            "mapping in `dev/loome-project.json`, excessive test scope, or genuine timeout threshold). Remediate "
+            "the root cause (fix hangs, optimize or trim inappropriate slow tests, fix mappings, or adjust timeout "
+            "config as appropriate), re-run the affected tests to verify they pass, commit locally "
+            "(do NOT amend or rebase earlier commits), and finish cleanly.",
+        ]
+    elif code == "check_failed":
+        lines = [
+            f"Auto-accept verification stopped with `check_failed` (attempt {attempt}/{limit}).",
+            "Diagnose WHY the check failed (e.g., failing tests, missing/broken test mapping in "
+            "`dev/loome-project.json`, or regression introduced on this branch), remediate the root cause, "
+            "re-run the affected tests to verify they pass, commit locally "
+            "(do NOT amend or rebase earlier commits), and finish cleanly.",
         ]
     else:
         lines = [
@@ -7941,7 +8021,7 @@ def _settle_self_apply_result(
                 allow_restart=True,
                 resume_reason="auto_accept_continue",
                 review_path=failure_res.get("review"),
-                ap_updates={"auto_accept": aa_candidate},
+                ap_updates={"auto_accept": aa_candidate, "last_continue_reason": aa_code},
                 skip_reason_out=skip_reasons,
             )
             if ac_res == "continued":
@@ -9115,6 +9195,50 @@ def _run_batched_full_suite_cmd(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+_BATCHED_FAIL_LINE_RE = re.compile(r"(?:^|\n)\s*(?:FAIL|ERROR):\s*([^\n]+)")
+
+
+def _batched_failure_fingerprint(repo_name: str, tail: str) -> str:
+    """Stable failure fingerprint from sorted unique FAIL/ERROR test identifiers in `tail`."""
+    matches = sorted({" ".join(m.split()) for m in _BATCHED_FAIL_LINE_RE.findall(tail or "") if m.strip()})
+    if not matches:
+        return f"{repo_name}:generic"
+    digest = hashlib.sha256("\n".join(matches).encode("utf-8")).hexdigest()[:12]
+    return f"{repo_name}:{digest}"
+
+
+def _is_auto_review_repo(conf: Any, repo_name: str) -> bool:
+    """True when `repo_name` is configured for automatic review/acceptance (`review_gate == 'auto'`)."""
+    if conf is None:
+        return False
+    repo_path: str | Path = repo_name
+    try:
+        repo_path = conf.repo(repo_name)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        configured, aa_policy = delivery_config.resolve_repo_auto_accept_explicit(
+            repo_path, conf=conf, name=repo_name,
+        )
+        if configured:
+            return bool(aa_policy.get("enabled"))
+    except Exception:  # noqa: BLE001
+        pass
+    delivery = getattr(conf, "delivery", None) or {}
+    repos_cfg = delivery.get("repositories") if isinstance(delivery, dict) else None
+    if isinstance(repos_cfg, dict):
+        repo_entry = repos_cfg.get(repo_name)
+        if isinstance(repo_entry, dict) and isinstance(repo_entry.get("auto_accept"), dict):
+            return bool(repo_entry["auto_accept"].get("enabled"))
+    policies = delivery.get("policies") or {} if isinstance(delivery, dict) else {}
+    rg_policy = policies.get("review_gate")
+    if isinstance(rg_policy, dict):
+        return rg_policy.get("default") == "auto"
+    if "human_acceptance_before_merge" in policies:
+        return policies.get("human_acceptance_before_merge") is False
+    return False
+
+
 def _open_batched_regression_item(
     conf: Any,
     db: Any,
@@ -9156,9 +9280,59 @@ def _open_batched_regression_item(
         f"Pending commits: {commits_str}. Pending items: {items_str}. "
         f"Command: {full_cmd}. Tail: {tail_clipped}"
     )[:1500]
+    fp = _batched_failure_fingerprint(repo_name, tail)
+    repro_text = (
+        f"Command: {full_cmd}\n"
+        f"Commit: {head_sha}\n"
+        f"Outcome: {outcome}\n"
+        f"Tail:\n{tail_clipped}"
+    )[:1500]
+    is_auto = _is_auto_review_repo(conf, repo_name)
+    ref_prefix = f"batched-full-suite:{repo_name}:"
+    open_statuses = ("intake", "ready", "in_progress", "verifying")
+    candidates = [
+        item for item in q.all()
+        if item.get("status") in open_statuses
+        and str(item.get("ref") or "").startswith(ref_prefix)
+    ]
+    existing = next((c for c in candidates if c.get("batched_fingerprint") == fp), None) or (
+        candidates[0] if candidates else None
+    )
+    if existing is not None:
+        item_id = existing["_id"]
+        ts = work_items_mod.now()
+
+        def _refresh(item: dict) -> dict:
+            item["summary"] = summary
+            item["repro"] = {"evidence": repro_text, "by": "autopilot:batched_full_suite", "at": ts}
+            item["batched_fingerprint"] = fp
+            item["updated_at"] = ts
+            return {"id": item["_id"]}
+
+        q.mutate(item_id, _refresh)
+        if is_auto and existing.get("status") == "intake" and not existing.get("auto_start"):
+            q.decide(SimpleNamespace(
+                id=item_id,
+                decision="accept",
+                priority="P1",
+                auto_start=True,
+                repro=repro_text,
+                reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
+                by="autopilot:batched_full_suite",
+                due=None,
+                revisit_at=None,
+                waiting_on=None,
+                trigger=None,
+                clear_trigger=False,
+                duplicate_of=None,
+                queue_repro=False,
+                fixed_in=None,
+            ))
+        return item_id
+
     res = q.add(SimpleNamespace(
         source="other",
-        ref=f"batched-full-suite:{repo_name}:{head_sha}",
+        ref=f"batched-full-suite:{repo_name}:{fp}:{head_sha[:8]}",
         title=f"[{repo_name}] Batched full-suite regression at {head_sha[:8]} ({reason})",
         summary=summary,
         bucket="work",
@@ -9187,7 +9361,38 @@ def _open_batched_regression_item(
         pre_release=[],
         pre_release_mode=None,
     ))
-    return res.get("id")
+    item_id = res.get("id")
+    if not item_id:
+        return None
+    if is_auto:
+        q.decide(SimpleNamespace(
+            id=item_id,
+            decision="accept",
+            priority="P1",
+            auto_start=True,
+            repro=repro_text,
+            reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
+            by="autopilot:batched_full_suite",
+            due=None,
+            revisit_at=None,
+            waiting_on=None,
+            trigger=None,
+            clear_trigger=False,
+            duplicate_of=None,
+            queue_repro=False,
+            fixed_in=None,
+        ))
+    else:
+        ts = work_items_mod.now()
+
+        def _attach_repro(item: dict) -> dict:
+            item["repro"] = {"evidence": repro_text, "by": "autopilot:batched_full_suite", "at": ts}
+            item["batched_fingerprint"] = fp
+            item["updated_at"] = ts
+            return {"id": item["_id"]}
+
+        q.mutate(item_id, _attach_repro)
+    return item_id
 
 
 def _batched_full_suite_dir(sr: Path) -> Path:
