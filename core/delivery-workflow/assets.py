@@ -1343,7 +1343,7 @@ def _validate_rule_eval_params(
 
 def _validate_rule_metrics(raw: dict | None, label: str = "metrics") -> dict:
     if raw is None:
-        return {}
+        raw = {}
     if not isinstance(raw, dict):
         raise AssetError(f"{label} must be a JSON object", "invalid")
     out: dict = {
@@ -1359,7 +1359,7 @@ def _validate_rule_metrics(raw: dict | None, label: str = "metrics") -> dict:
 
     origin = _as_dict(raw.get("origin_signal"), f"{label}.origin_signal")
     if origin is not None:
-        out["origin_signal"] = {
+        parsed_origin = {
             k: _as_int(origin.get(k), f"{label}.origin_signal.{k}", default=0, min_value=0)
             for k in (
                 "pre_events", "pre_sessions", "post_events", "post_sessions",
@@ -1367,14 +1367,39 @@ def _validate_rule_metrics(raw: dict | None, label: str = "metrics") -> dict:
                 "control_post_events", "control_post_sessions",
             )
         }
+        for ev_key, sess_key in (
+            ("pre_events", "pre_sessions"),
+            ("post_events", "post_sessions"),
+            ("control_pre_events", "control_pre_sessions"),
+            ("control_post_events", "control_post_sessions"),
+        ):
+            if parsed_origin[ev_key] > parsed_origin[sess_key]:
+                raise AssetError(
+                    f"{label}.origin_signal.{ev_key} ({parsed_origin[ev_key]}) cannot exceed {sess_key} ({parsed_origin[sess_key]})",
+                    "invalid",
+                )
+        out["origin_signal"] = parsed_origin
 
     shadow = _as_dict(raw.get("shadow_canary"), f"{label}.shadow_canary")
     if shadow is not None:
+        base_rate = _as_float(shadow.get("baseline_rate"), f"{label}.shadow_canary.baseline_rate", default=0.0, min_value=0.0)
+        if base_rate > 1.0:
+            raise AssetError(
+                f"{label}.shadow_canary.baseline_rate ({base_rate}) must be <= 1.0",
+                "invalid",
+            )
+        s_events = _as_int(shadow.get("shadow_events"), f"{label}.shadow_canary.shadow_events", default=0, min_value=0)
+        s_sessions = _as_int(shadow.get("shadow_sessions"), f"{label}.shadow_canary.shadow_sessions", default=0, min_value=0)
+        if s_events > s_sessions:
+            raise AssetError(
+                f"{label}.shadow_canary.shadow_events ({s_events}) cannot exceed shadow_sessions ({s_sessions})",
+                "invalid",
+            )
         out["shadow_canary"] = {
             "window_days": _as_int(shadow.get("window_days"), f"{label}.shadow_canary.window_days", default=0, min_value=0),
-            "baseline_rate": _as_float(shadow.get("baseline_rate"), f"{label}.shadow_canary.baseline_rate", default=0.0, min_value=0.0),
-            "shadow_events": _as_int(shadow.get("shadow_events"), f"{label}.shadow_canary.shadow_events", default=0, min_value=0),
-            "shadow_sessions": _as_int(shadow.get("shadow_sessions"), f"{label}.shadow_canary.shadow_sessions", default=0, min_value=0),
+            "baseline_rate": base_rate,
+            "shadow_events": s_events,
+            "shadow_sessions": s_sessions,
         }
 
     replay = _as_dict(raw.get("replay_ablation"), f"{label}.replay_ablation")
@@ -1382,16 +1407,36 @@ def _validate_rule_metrics(raw: dict | None, label: str = "metrics") -> dict:
         jc = replay.get("judge_calibrated", False)
         if not isinstance(jc, bool):
             raise AssetError(f"{label}.replay_ablation.judge_calibrated must be a boolean", "invalid")
+        tasks_total = _as_int(replay.get("tasks_total"), f"{label}.replay_ablation.tasks_total", default=0, min_value=0)
+        rule_on_pass = _as_int(replay.get("rule_on_pass"), f"{label}.replay_ablation.rule_on_pass", default=0, min_value=0)
+        rule_off_pass = _as_int(replay.get("rule_off_pass"), f"{label}.replay_ablation.rule_off_pass", default=0, min_value=0)
+        if rule_on_pass > tasks_total:
+            raise AssetError(
+                f"{label}.replay_ablation.rule_on_pass ({rule_on_pass}) cannot exceed tasks_total ({tasks_total})",
+                "invalid",
+            )
+        if rule_off_pass > tasks_total:
+            raise AssetError(
+                f"{label}.replay_ablation.rule_off_pass ({rule_off_pass}) cannot exceed tasks_total ({tasks_total})",
+                "invalid",
+            )
+        sr_caught = _as_int(
+            replay.get("seeded_regressions_caught"), f"{label}.replay_ablation.seeded_regressions_caught", default=0, min_value=0
+        )
+        sr_total = _as_int(
+            replay.get("seeded_regressions_total"), f"{label}.replay_ablation.seeded_regressions_total", default=0, min_value=0
+        )
+        if sr_caught > sr_total:
+            raise AssetError(
+                f"{label}.replay_ablation.seeded_regressions_caught ({sr_caught}) cannot exceed seeded_regressions_total ({sr_total})",
+                "invalid",
+            )
         out["replay_ablation"] = {
-            "tasks_total": _as_int(replay.get("tasks_total"), f"{label}.replay_ablation.tasks_total", default=0, min_value=0),
-            "rule_on_pass": _as_int(replay.get("rule_on_pass"), f"{label}.replay_ablation.rule_on_pass", default=0, min_value=0),
-            "rule_off_pass": _as_int(replay.get("rule_off_pass"), f"{label}.replay_ablation.rule_off_pass", default=0, min_value=0),
-            "seeded_regressions_caught": _as_int(
-                replay.get("seeded_regressions_caught"), f"{label}.replay_ablation.seeded_regressions_caught", default=0, min_value=0
-            ),
-            "seeded_regressions_total": _as_int(
-                replay.get("seeded_regressions_total"), f"{label}.replay_ablation.seeded_regressions_total", default=0, min_value=0
-            ),
+            "tasks_total": tasks_total,
+            "rule_on_pass": rule_on_pass,
+            "rule_off_pass": rule_off_pass,
+            "seeded_regressions_caught": sr_caught,
+            "seeded_regressions_total": sr_total,
             "judge_scores_on": _as_float_list(replay.get("judge_scores_on"), f"{label}.replay_ablation.judge_scores_on"),
             "judge_scores_off": _as_float_list(replay.get("judge_scores_off"), f"{label}.replay_ablation.judge_scores_off"),
             "judge_calibrated": jc,
@@ -1560,6 +1605,9 @@ def _evaluate_replay_signal(
             },
         }
 
+    if not has_tasks and not has_judge:
+        return None
+
     pass_delta = (on_pass - off_pass) / tasks_total if has_tasks else 0.0
     mean_on = sum(scores_on) / len(scores_on) if scores_on else 0.0
     mean_off = sum(scores_off) / len(scores_off) if scores_off else 0.0
@@ -1615,7 +1663,7 @@ def _evaluate_replay_signal(
             "signal": sig_info,
         }
 
-    if (not has_tasks or abs(pass_delta) <= 0.02) and (not has_judge or abs(judge_delta) <= 0.02):
+    if (has_tasks or has_judge) and (not has_tasks or abs(pass_delta) <= 0.02) and (not has_judge or abs(judge_delta) <= 0.02):
         if unused_days >= quiet_days and citations == 0:
             return {
                 "action": "shadow_demote",

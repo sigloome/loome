@@ -59,7 +59,14 @@ class B1BenchmarkTest(unittest.TestCase):
         _, cases = run_bench.load_corpus()
         for case in cases:
             rec, metrics = pipelines_mod._case_to_assets_args(case)
-            ev = assets_mod.evaluate_rule_signals(rec, metrics, mode="v3")
+            ev = assets_mod.evaluate_rule_signals(
+                rec,
+                metrics,
+                budget_pressure=bool(case.get("budget_pressure", False)),
+                chars=int(case.get("chars", 0)),
+                estimated_tokens=int(case.get("estimated_tokens", 0)),
+                mode="v3",
+            )
             wrapped = pipelines_mod.v3_replay_hybrid_judge(case)
             self.assertEqual(wrapped.verdict, pipelines_mod._ACTION_TO_VERDICT[ev["action"]])
 
@@ -217,6 +224,34 @@ class AssetsRuleEvaluationTest(unittest.TestCase):
         )
         self.assertEqual(ev_empty["action"], "hold_insufficient_data")
         self.assertEqual(ev_empty["pipeline"], "V2_did_shadow_canary")
+
+        # metrics=None / omitted must succeed with default citations=0, overrides=0 (no KeyError).
+        ev_none = assets_mod.evaluate_rule_signals(
+            {"asset_id": "A-none", "path_or_ref": "rules/r1.md", "status": "active"},
+        )
+        self.assertEqual(ev_none["action"], "hold_insufficient_data")
+        self.assertEqual(ev_none["signals"]["citations_vs_overrides"], {"citations": 0, "overrides": 0})
+
+        # Uncaught seeded regression with zero tasks and no calibrated judge must NOT trigger
+        # vacuous zero-lift eviction; it falls back to V2 observational DID signals.
+        ev_sr_only = assets_mod.evaluate_rule_signals(
+            {"asset_id": "A-sr", "path_or_ref": "rules/r1.md", "status": "active"},
+            {
+                "origin_signal": {
+                    "pre_events": 18, "pre_sessions": 200,
+                    "post_events": 2, "post_sessions": 200,
+                    "control_pre_events": 16, "control_pre_sessions": 200,
+                    "control_post_events": 15, "control_post_sessions": 200,
+                },
+                "replay_ablation": {
+                    "tasks_total": 0,
+                    "seeded_regressions_total": 1,
+                    "seeded_regressions_caught": 0,
+                },
+            },
+        )
+        self.assertEqual(ev_sr_only["action"], "keep")
+        self.assertEqual(ev_sr_only["pipeline"], "V2_did_shadow_canary")
 
         # shadow_demoted + zero-lift replay MUST still honor live shadow rebound and early window!
         ev_sh_rebound = assets_mod.evaluate_rule_signals(
@@ -392,6 +427,36 @@ class AssetsRuleEvaluationTest(unittest.TestCase):
             assets_mod.evaluate_rules(self.project, metrics_by_ref={"rules/r1.md": {"citations": "two"}})
         with self.assertRaises(assets_mod.AssetError):
             assets_mod.evaluate_rules(self.project, metrics_by_ref={"rules/r1.md": {"replay_ablation": {"judge_scores_on": ["bad"]}}})
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r3.md": {"shadow_canary": {"baseline_rate": 1.5, "shadow_events": 0, "shadow_sessions": 10}}},
+            )
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r3.md": {"shadow_canary": {"baseline_rate": 0.1, "shadow_events": 15, "shadow_sessions": 10}}},
+            )
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r1.md": {"origin_signal": {"pre_events": 50, "pre_sessions": 40}}},
+            )
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r1.md": {"replay_ablation": {"tasks_total": 10, "rule_on_pass": 11, "rule_off_pass": 5}}},
+            )
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r1.md": {"replay_ablation": {"tasks_total": 10, "rule_on_pass": 8, "rule_off_pass": 12}}},
+            )
+        with self.assertRaises(assets_mod.AssetError):
+            assets_mod.evaluate_rules(
+                self.project,
+                metrics_by_ref={"rules/r1.md": {"replay_ablation": {"seeded_regressions_total": 1, "seeded_regressions_caught": 2}}},
+            )
 
         # CLI read-only and --apply.
         mfile = self.tmp / "metrics.json"

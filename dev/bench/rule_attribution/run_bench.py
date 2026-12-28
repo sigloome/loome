@@ -44,7 +44,7 @@ def _norm_cdf(x: float) -> float:
 
 
 def _norm_ppf(p: float) -> float:
-    """Beasley-Springer-Moro approximation for standard normal inverse CDF (stdlib only)."""
+    """Peter Acklam's rational approximation for standard normal inverse CDF (stdlib only)."""
     p = min(max(p, 1e-12), 1.0 - 1e-12)
     a = [-3.969683028665376e01, 2.209460984245205e02, -2.759285104469687e02,
          1.383577518672690e02, -3.066479806614716e01, 2.506628277459239e00]
