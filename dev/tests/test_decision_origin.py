@@ -15,21 +15,25 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "core" / "store"))
 sys.path.insert(0, str(REPO / "core" / "decisions"))
 sys.path.insert(0, str(REPO / "core" / "delivery-workflow"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import model as store_model  # noqa: E402
 import ops as store_ops  # noqa: E402
 import record as decisions_record  # noqa: E402
 import loome_decisions  # noqa: E402
+import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import decision_promote  # noqa: E402
 import checks as checks_mod  # noqa: E402
+import config as config_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
+import pipeline as pipeline_mod  # noqa: E402
+from test_testing import TestsTestCase, write_json  # noqa: E402
 
 DATA_CLI = REPO / "core" / "store" / "loome_data.py"
 DECISIONS_CLI = REPO / "core" / "decisions" / "loome_decisions.py"
@@ -241,6 +245,13 @@ class DecisionOriginCLITests(unittest.TestCase):
         self.assertEqual(len(set(full_aliases)), 4)
         self.assertEqual(page2_aliases[-1], r_ai["alias"])
 
+        # Decision-only query using --scope without --kind decision must also rank and fold.
+        scope_env = self.data("q", "--scope", "loome", "--limit", "2", "--brief")
+        scope_kept = scope_env["data"]
+        self.assertEqual([r["alias"] for r in scope_kept], [r_override["alias"], r_authored["alias"]])
+        self.assertTrue(any("folded 1 ai_recommended decision(s)" in w for w in scope_env["warnings"]))
+        self.assertNotIn(r_ai["alias"], [r["alias"] for r in scope_kept])
+
     def test_decisions_record_cli_origin_flag_and_backwards_compatibility(self):
         """[WI-e48ed3e6] Record decisions with --origin and isolate default decided_by."""
         self._write_ledger("cap-1", "No, use SQLite directly instead of Postgres.")
@@ -282,204 +293,125 @@ class DecisionOriginCLITests(unittest.TestCase):
         self.assertEqual(decisions_record.DECISION_ORIGINS, store_model.DECISION_ORIGINS)
 
 
-class DecisionOriginWorkflowTests(unittest.TestCase):
-    """[WI-e48ed3e6] Workflow propagation and prioritization for decision_origin."""
+class DecisionOriginWorkflowTests(TestsTestCase):
+    """[WI-e48ed3e6] Sociable workflow tests backed by a real SQLite store and project config."""
 
-    def test_promote_and_check_preserve_decision_origin(self):
-        """[WI-e48ed3e6] decision_promote and decision_check preserve and rank decision_origin."""
-        src = {
-            "title": "Use local queue",
-            "status": "decided",
-            "stage": "dev",
-            "type": "technical",
-            "scope": "project",
-            "decided_by": "human:alice",
-            "decision_origin": "user_override",
-            "repos": ["loome:feat/queue"],
-        }
-        promoted = decision_promote.build_online_proposal(src, "main")
-        self.assertEqual(promoted["decision_origin"], "user_override")
-
-        short = decision_check._short({"alias": "D-1", "data": promoted})
-        self.assertEqual(short["decision_origin"], "user_override")
-        self.assertEqual(short["origin_weight"], 3)
-        self.assertFalse(short["foldable"])
-
-        wi = {"id": "wi-1", "alias": "WI-1", "kind": "work_item", "data": {"title": "Test WI"}}
-        d_ai = {
-            "id": "dec-ai",
-            "alias": "D-1",
-            "data": {
-                "title": "AI default",
-                "status": "decided",
-                "decision_origin": "ai_recommended",
-            },
-        }
-        d_override = {
-            "id": "dec-ov",
-            "alias": "D-9",
-            "data": {
-                "title": "User override",
-                "status": "decided",
-                "decision_origin": "user_override",
-            },
-        }
-
-        class FakeCheckDB:
-            def get(self, ref):
-                if ref == "wi-1":
-                    return wi
-                return {"id": ref, "links": {"out": []}}
-
-            def get_many(self, ids):
-                return [{"id": i, "links": {"out": []}} for i in ids]
-
-            def run(self, *args):
-                return [d_ai, d_override]
-
-        res = decision_check.check(FakeCheckDB(), "wi-1")
-        self.assertEqual([d["alias"] for d in res["decisions"]], ["D-9", "D-1"])
-        self.assertTrue(res["decisions"][1]["foldable"])
-        self.assertFalse(res["decisions"][0]["foldable"])
-
-    def test_checks_select_and_feedback_stalled_prioritize_user_origins(self):
-        """[WI-e48ed3e6] checks.select and feedback._stalled_chains prioritize user origins."""
-        records = [
-            {
-                "id": "dec-ai",
-                "alias": "D-1",
-                "data": {
-                    "title": "AI default",
-                    "status": "decided",
-                    "scope": "project",
-                    "scopes": ["loome:core/**"],
-                    "decision_origin": "ai_recommended",
-                },
-            },
-            {
-                "id": "dec-override",
-                "alias": "D-9",
-                "data": {
-                    "title": "User override",
-                    "status": "decided",
-                    "scope": "project",
-                    "scopes": ["loome:core/**"],
-                    "decision_origin": "user_override",
-                },
-            },
-            {
-                "id": "dec-authored",
-                "alias": "D-5",
-                "data": {
-                    "title": "User authored",
-                    "status": "decided",
-                    "scope": "project",
-                    "scopes": ["loome:core/**"],
-                    "decision_origin": "user_authored",
-                },
-            },
-        ]
-
-        class FakeDB:
-            def q(self, kind=None, **_kwargs):
-                if kind == "check":
-                    return []
-                if kind == "decision":
-                    return records
-                return []
-
-            def get_many(self, ids):
-                return []
-
-        pipe = {
+    def setUp(self):
+        super().setUp()
+        self.state_root = self.tmp / "state-root"
+        self.state_root.mkdir()
+        self.env["LOOME_STATE_ROOT"] = str(self.state_root)
+        self.db = data_mod.Data(db=self.env["LOOME_DATA_DB"])
+        self.set_pipeline({
+            "preset": "full@1",
             "stages": {
                 "checks": {"mode": "suggest", "provider": "loome"},
                 "review_selection": {"mode": "suggest"},
                 "merge_check": {"mode": "off"},
                 "decisions": {"mode": "suggest"},
                 "regression": {"mode": "off"},
-            }
+            },
+        })
+        cfg_path = self.repo / ".loome" / "config" / "project.json"
+        self.conf = config_mod.Config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8")), self.repo)
+
+    def set_pipeline(self, pipe: dict) -> None:
+        path = self.repo / ".loome" / "config" / "project.json"
+        conf = json.loads(path.read_text(encoding="utf-8"))
+        conf["delivery"]["pipeline"] = pipe
+        write_json(path, conf)
+
+    def _add_decision(self, title: str, *, origin: str | None = None, stage: str | None = None,
+                      scopes: list[str] | None = None, repos: list[str] | None = None) -> dict:
+        data: dict = {
+            "title": title,
+            "status": "decided",
+            "type": "technical",
+            "scope": "project",
+            "decided_by": "human:alice",
+            "project": "demo",
         }
-        with mock.patch.object(checks_mod.pipeline_mod, "status", return_value=pipe):
-            sel = checks_mod.select(None, FakeDB(), paths=["loome:core/store/model.py"])
-        self.assertEqual([d["alias"] for d in sel["decisions"]], ["D-9", "D-5", "D-1"])
+        if origin is not None:
+            data["decision_origin"] = origin
+        if stage is not None:
+            data["stage"] = stage
+        if scopes is not None:
+            data["scopes"] = scopes
+        if repos is not None:
+            data["repos"] = repos
+        return self.db.add("decision", data)["record"]
+
+    def test_promote_and_check_preserve_decision_origin(self):
+        """[WI-e48ed3e6] decision_promote.promote() and decision_check.check() preserve and rank decision_origin."""
+        wi = self.item("work_item", "Queue rollout")
+        d_ai = self._add_decision("AI default", origin="ai_recommended", stage="dev")
+        d_override = self._add_decision("User override", origin="user_override", stage="dev")
+        self.db.link(d_ai["id"], "decided_in", wi["id"])
+        self.db.link(d_override["id"], "decided_in", wi["id"])
+
+        res_check = decision_check.check(self.db, wi["alias"])
+        self.assertEqual([d["alias"] for d in res_check["decisions"]], [d_override["alias"], d_ai["alias"]])
+        self.assertEqual(res_check["decisions"][0]["decision_origin"], "user_override")
+        self.assertEqual(res_check["decisions"][0]["origin_weight"], 3)
+        self.assertFalse(res_check["decisions"][0]["foldable"])
+        self.assertTrue(res_check["decisions"][1]["foldable"])
+
+        promo, _warnings = decision_promote.promote(
+            self.conf, self.db, wi["alias"], confirm=True, repo_roots={},
+        )
+        self.assertEqual(len(promo["promoted"]), 2)
+        by_src = {p["source"]["alias"]: p for p in promo["promoted"]}
+
+        ov_promo = by_src[d_override["alias"]]
+        self.assertEqual(ov_promo["source"]["decision_origin"], "user_override")
+        self.assertEqual(ov_promo["online"]["decision_origin"], "user_override")
+        persisted_ov = self.db.get(ov_promo["online"]["id"])
+        self.assertEqual(persisted_ov["data"]["decision_origin"], "user_override")
+
+        ai_promo = by_src[d_ai["alias"]]
+        self.assertEqual(ai_promo["source"]["decision_origin"], "ai_recommended")
+        self.assertEqual(ai_promo["online"]["decision_origin"], "ai_recommended")
+        persisted_ai = self.db.get(ai_promo["online"]["id"])
+        self.assertEqual(persisted_ai["data"]["decision_origin"], "ai_recommended")
+
+    def test_checks_select_and_feedback_stalled_prioritize_user_origins(self):
+        """[WI-e48ed3e6] checks.select and feedback._stalled_chains prioritize user origins with real Data."""
+        d_ai = self._add_decision("AI default", origin="ai_recommended", scopes=["loome:core/**"])
+        d_override = self._add_decision("User override", origin="user_override", scopes=["loome:core/**"])
+        d_authored = self._add_decision("User authored", origin="user_authored", scopes=["loome:core/**"])
+
+        sel = checks_mod.select(self.conf, self.db, paths=["loome:core/store/model.py"])
+        self.assertEqual(
+            [d["alias"] for d in sel["decisions"]],
+            [d_override["alias"], d_authored["alias"], d_ai["alias"]],
+        )
         self.assertTrue(sel["decisions"][2]["foldable"])
         self.assertFalse(sel["decisions"][0]["foldable"])
 
-        stalled = feedback_mod._stalled_chains(None, FakeDB(), pipe, intake_items=[])
+        pipe = pipeline_mod.status(self.conf)
+        stalled = feedback_mod._stalled_chains(self.conf, self.db, pipe, intake_items=[])
         without_checks = stalled["decisions_without_checks"]
-        self.assertEqual([d["alias"] for d in without_checks], ["D-9", "D-5", "D-1"])
+        self.assertEqual(
+            [d["alias"] for d in without_checks],
+            [d_override["alias"], d_authored["alias"], d_ai["alias"]],
+        )
         self.assertTrue(without_checks[2]["foldable"])
         self.assertFalse(without_checks[0]["foldable"])
 
     def test_feedback_reconcile_orders_decisions_without_scopes_by_origin(self):
-        """[WI-e48ed3e6] feedback.reconcile sorts decisions_without_scopes by origin weight and foldable flag."""
-        from types import SimpleNamespace  # noqa: PLC0415
+        """[WI-e48ed3e6] feedback.reconcile sorts decisions_without_scopes by origin weight with real Data."""
+        d_ai = self._add_decision("AI default", origin="ai_recommended")
+        d_override = self._add_decision("User override", origin="user_override")
+        d_authored = self._add_decision("User authored", origin="user_authored")
 
-        records = [
-            {
-                "id": "dec-ai",
-                "alias": "D-1",
-                "data": {
-                    "title": "AI default",
-                    "status": "decided",
-                    "scope": "project",
-                    "decision_origin": "ai_recommended",
-                },
-            },
-            {
-                "id": "dec-override",
-                "alias": "D-9",
-                "data": {
-                    "title": "User override",
-                    "status": "decided",
-                    "scope": "project",
-                    "decision_origin": "user_override",
-                },
-            },
-            {
-                "id": "dec-authored",
-                "alias": "D-5",
-                "data": {
-                    "title": "User authored",
-                    "status": "decided",
-                    "scope": "project",
-                    "decision_origin": "user_authored",
-                },
-            },
-        ]
-
-        class FakeReconcileDB:
-            def q(self, kind=None, **_kwargs):
-                if kind == "decision":
-                    return records
-                return []
-
-            def get_many(self, ids):
-                return []
-
-        stages = {
-            name: {"mode": "off", "provider": "loome"}
-            for name in feedback_mod.pipeline_mod.STAGES
-        }
-        stages["decisions"] = {"mode": "suggest", "provider": "loome"}
-        pipe = {
-            "preset": {"id": "minimal@1"},
-            "stages": stages,
-            "thresholds": {"group_count": 2, "group_sessions": 2, "window_days": 14},
-            "sessions": {"effective": False},
-            "warnings": [],
-        }
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state"
-            state.mkdir()
-            conf = SimpleNamespace(root=Path(tmp), state_root=state, project="demo", delivery={})
-            with mock.patch.object(feedback_mod.pipeline_mod, "status", return_value=pipe):
-                res = feedback_mod.reconcile(conf, FakeReconcileDB(), state)
+        res = feedback_mod.reconcile(self.conf, self.db, self.state_root)
         actions = {a["action"]: a for a in res["next_actions"]}
         self.assertIn("add_decision_scopes", actions)
         items = actions["add_decision_scopes"]["items"]
-        self.assertEqual([d["alias"] for d in items], ["D-9", "D-5", "D-1"])
+        self.assertEqual(
+            [d["alias"] for d in items],
+            [d_override["alias"], d_authored["alias"], d_ai["alias"]],
+        )
         self.assertEqual([d["origin_weight"] for d in items], [3, 2, 0])
         self.assertEqual([d["foldable"] for d in items], [False, False, True])
 

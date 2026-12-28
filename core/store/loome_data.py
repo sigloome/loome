@@ -194,7 +194,7 @@ def query_records(db, args, warnings: list[str]):
                     branch=args.branch, visibility=args.visibility, parent=args.parent)
     total = len(out)
     folded_ai: list[dict] = []
-    if args.kind == "decision":
+    if args.kind == "decision" or args.scope is not None or args.origin is not None:
         out = ops.rank_decisions_by_origin(out)
         if args.limit:
             selected = ops.select_decisions_for_context(out[args.offset:], limit=args.limit)
