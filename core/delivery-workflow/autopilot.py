@@ -3108,7 +3108,7 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
     - Empty H6 `timeout`/`runner` cards (0 commits, 0 files, no questions): auto-clean folder and close.
     - Duplicate open H4 items for the same work item (keep only the newest; preserve hard gates).
     - Already-merged open H4 items whose branch is already in its target base branch.
-    - Recoverable open H4 items (`review_malformed`, `review_quota`, `review_unavailable`,
+    - Recoverable open H4 items (`review_malformed`, `review_empty`, `review_quota`, `review_unavailable`,
       `review_timeout`, `review_failed`, `fetch_failed`, `main_moved`, `check_failed`,
       `review_must_fix`): close bogus H4 and re-enter auto-recovery when resumable.
     - Stale `failure_triage` escalations (`not_reproduced`, already `resolved`, or work item progressed;

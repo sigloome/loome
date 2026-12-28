@@ -43,6 +43,8 @@ GIT_TIMEOUT = 120
 MAX_LISTED = 5  # findings named in the H4 body; the kept record has them all
 MAX_RAW = 20000
 KEYS = {"base", "head", "complete", "must_fix", "other"}
+RETRYABLE_POOL_CODES = frozenset({"empty", "malformed", "quota", "timeout", "failed"})
+MAX_POOL_ATTEMPTS = 3
 
 PROMPT = """\
 You are the independent reviewer of one change to loome. You did not write it. If your verdict has no \
@@ -136,7 +138,7 @@ def _materials(repo: Path, base: str, head: str, work: Path, tmp: Path) -> None:
     _git(repo, "log", "--no-color", "--format=commit %H%n%n%B", f"--output={work / 'commits.txt'}", f"{base}..{head}")
 
 
-def _pick(state_root: Path, now: dt.datetime) -> tuple[object, str, str]:
+def _pick(state_root: Path, now: dt.datetime, *, exclude: tuple[str, ...] = ()) -> tuple[object, str, str]:
     """(runner, pool, model): the scheduler's choice for a review among hosts that can hold a run read-only."""
     cfg = copy.deepcopy(quota_runs.load_config())
     runners = {
@@ -148,7 +150,7 @@ def _pick(state_root: Path, now: dt.datetime) -> tuple[object, str, str]:
             pool["enabled"] = False
     snap = quota_runs.ensure_snapshot(state_root, cfg, now, refresh=quota_runs._balancing_on(cfg))
     sel = scheduling.select_pool("review", (snap or {}).get("buckets") or [], cfg, None, now,
-                                 errors=(snap or {}).get("errors"))
+                                 errors=(snap or {}).get("errors"), exclude=exclude)
     if sel["pool"] is None:
         if sel.get("rejected"):
             raise _Stop("quota", f"no reviewer pool has quota left (earliest reset: {sel.get('earliest_reset') or 'unknown'})")
@@ -177,6 +179,8 @@ def _findings(value: object) -> bool:
 def parse(text: str) -> dict:
     """The verdict in the reviewer's final message: the whole message, or its single closing JSON fence."""
     body = text.strip()
+    if not body:
+        raise _Stop("empty", "the reviewer returned an empty answer")
     if body.endswith("```") and "```json\n" in body:
         body = body[body.index("```json\n") + len("```json\n"):-3]
     try:
@@ -219,26 +223,89 @@ def _run(repo: Path, base: str, head: str, state_root: Path, rec: dict, task: st
             (work / "item.md").write_text(task, encoding="utf-8")
             shutil.copytree(quota_runs.LOOME_ROOT / "core" / "skills" / "reviewing-changes",
                             work / "rules" / "reviewing-changes")
-        request = RunnerRequest(prompt=(PROMPT if task is None else ACCEPT_PROMPT).format(base=base, head=head), cwd=work, model=model,
-                                tools=tuple(getattr(runner, "read_only_tools", ()) or ()), write_access=False, restricted=True,
-                                disable_slash_commands=True, timeout=REVIEW_TIMEOUT)
-        try:
-            res = quota_runs._execute(runner, request, lambda _pid: None)
-        except quota_runs.ExecFailure as exc:
-            if exc.code == "timeout":
-                raise _Stop("timeout", f"the reviewer did not finish in {REVIEW_TIMEOUT} s") from exc
-            raise _Stop("failed", f"the reviewer could not be started ({exc.code})") from exc
+        prompt_text = (PROMPT if task is None else ACCEPT_PROMPT).format(base=base, head=head)
+        attempts: list[dict] = []
+        excluded: list[str] = []
+        first_stop: _Stop | None = None
+        first_meta: dict | None = None
+        for _ in range(MAX_POOL_ATTEMPTS):
+            res_session_id = None
+            res_cost_usd = None
+            res_answer = None
+            verdict = None
+            try:
+                request = RunnerRequest(
+                    prompt=prompt_text, cwd=work, model=model,
+                    tools=tuple(getattr(runner, "read_only_tools", ()) or ()),
+                    write_access=False, restricted=True, disable_slash_commands=True, timeout=REVIEW_TIMEOUT,
+                )
+                try:
+                    res = quota_runs._execute(runner, request, lambda _pid: None)
+                except quota_runs.ExecFailure as exc:
+                    if exc.code == "timeout":
+                        raise _Stop("timeout", f"the reviewer did not finish in {REVIEW_TIMEOUT} s") from exc
+                    raise _Stop("failed", f"the reviewer could not be started ({exc.code})") from exc
+                quota_runs._merge_result(state_root, pool, res, now)
+                res_session_id = res.session_id
+                res_cost_usd = res.cost_usd
+                res_answer = (res.text or "")[:MAX_RAW]
+                if res.status == "quota":
+                    raise _Stop("quota", f"the reviewer stopped at a usage limit (resets: {res.resume_after or 'unknown'})")
+                if res.status != "done" or res.is_error:
+                    raise _Stop("failed", f"the reviewer ended {res.status} (exit {res.exit_code})")
+                verdict = parse(res.text or "")
+                _judge(verdict, base, head)
+                rec.update(host=runner.host, pool=pool, model=model,
+                           session_id=res_session_id, cost_usd=res_cost_usd, verdict=verdict)
+                rec.pop("answer", None)
+                if attempts:
+                    attempts.append({
+                        "pool": pool, "host": runner.host, "model": model,
+                        "code": "clean", "detail": "",
+                        "session_id": res_session_id, "cost_usd": res_cost_usd,
+                    })
+                    rec["attempts"] = attempts
+                return
+            except _Stop as exc:
+                attempts.append({
+                    "pool": pool, "host": runner.host, "model": model,
+                    "code": exc.code, "detail": str(exc),
+                    "session_id": res_session_id, "cost_usd": res_cost_usd,
+                })
+                meta: dict = {
+                    "host": runner.host, "pool": pool, "model": model,
+                    "session_id": res_session_id, "cost_usd": res_cost_usd,
+                }
+                if verdict is not None:
+                    meta["verdict"] = verdict
+                elif res_answer is not None:
+                    meta["answer"] = res_answer
+                if exc.code not in RETRYABLE_POOL_CODES:
+                    rec.update(meta)
+                    if verdict is not None:
+                        rec.pop("answer", None)
+                    if len(attempts) > 1:
+                        rec["attempts"] = attempts
+                    raise
+                if first_stop is None:
+                    first_stop = exc
+                    first_meta = meta
+                excluded.append(pool)
+                if len(attempts) < MAX_POOL_ATTEMPTS:
+                    try:
+                        runner, pool, model = _pick(state_root, now, exclude=tuple(excluded))
+                    except _Stop:
+                        rec.update(first_meta)
+                        if len(attempts) > 1:
+                            rec["attempts"] = attempts
+                        raise first_stop
+        assert first_stop is not None and first_meta is not None
+        rec.update(first_meta)
+        if len(attempts) > 1:
+            rec["attempts"] = attempts
+        raise first_stop
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-    quota_runs._merge_result(state_root, pool, res, now)
-    rec.update(session_id=res.session_id, cost_usd=res.cost_usd, answer=(res.text or "")[:MAX_RAW])
-    if res.status == "quota":
-        raise _Stop("quota", f"the reviewer stopped at a usage limit (resets: {res.resume_after or 'unknown'})")
-    if res.status != "done" or res.is_error:
-        raise _Stop("failed", f"the reviewer ended {res.status} (exit {res.exit_code})")
-    rec["verdict"] = parse(res.text or "")
-    del rec["answer"]  # the verdict is the whole answer
-    _judge(rec["verdict"], base, head)
 
 
 def _keep(state_root: Path, rec: dict) -> str:

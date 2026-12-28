@@ -110,6 +110,7 @@
             "fetch_failed",
             "review_quota",
             "review_malformed",
+            "review_empty",
             "review_unavailable",
             "review_timeout",
             "review_failed"

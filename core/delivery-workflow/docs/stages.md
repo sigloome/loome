@@ -75,6 +75,7 @@ AI auto-accept is configured per repository under `delivery.repositories.<repo>.
     "fetch_failed",
     "review_quota",
     "review_malformed",
+    "review_empty",
     "review_unavailable",
     "review_timeout",
     "review_failed"
@@ -87,7 +88,7 @@ AI auto-accept is configured per repository under `delivery.repositories.<repo>.
   - Under `D-66b2d77d`, autopilot runs loome `self-apply` in two stages across up to `self_apply.max_parallel` (default `3`) concurrent slots via direct isolated session workers (`use_pueue: false`, `qos: false` by default): Stage A runs unlocked in isolated worktrees (rebase, `dev/check.sh --changed <base>`, `review_gate`), while Stage B acquires `self-apply.lock` only for final reconciliation, merge, push, reinstall, and sync. If `main` fast-forwarded on disjoint files during Stage A, Stage B fast-rebases onto `cur_main`, re-runs `dev/check.sh --changed cur_main`, reuses the clean review (`review_reused_after_disjoint_rebase`), and merges.
   - `continue_on` (`check_failed`, `check_timeout`, `review_must_fix`, `rebase_conflict`): resumes the run with failure details and review record path (for `rebase_conflict`, fetching the base branch into `refs/loome/rebase-base` in the remoteless worktree), up to `max_retries` (subject to `_maybe_auto_continue` liveness, loop detection, and `auto_continue.enabled`).
   - `rebase_on` (`main_moved`): retries rebase, check and review on the next tick, up to `rebase_retries`.
-  - `backoff_on` (`fetch_failed`, `review_quota`, `review_malformed`, `review_unavailable`, `review_timeout`, `review_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
+  - `backoff_on` (`fetch_failed`, `review_quota`, `review_malformed`, `review_empty`, `review_unavailable`, `review_timeout`, `review_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
 - Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, dirty/unsynced `main`: `main_not_checked_out`, `main_dirty`, `main_not_synced`) and exhausted retry budgets escalate immediately to H4.
 
 ## Checking and advancing

@@ -30,8 +30,8 @@ AUTO_ACCEPT_DEFAULTS: dict[str, Any] = {
     "max_backoff_seconds": 1800,
     "continue_on": ["check_failed", "review_must_fix", "rebase_conflict", "check_timeout"],
     "rebase_on": ["main_moved"],
-    "backoff_on": ["fetch_failed", "review_quota", "review_malformed", "review_unavailable",
-                   "review_timeout", "review_failed"],
+    "backoff_on": ["fetch_failed", "review_quota", "review_malformed", "review_empty",
+                   "review_unavailable", "review_timeout", "review_failed"],
 }
 _AUTO_ACCEPT_KEYS = frozenset(AUTO_ACCEPT_DEFAULTS.keys())
 _AUTO_ACCEPT_INT_KEYS = (

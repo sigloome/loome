@@ -680,7 +680,7 @@ class ReviewTests(Base):
                 ("crash", "sys.exit(3)", "review_failed"),
                 ("clean text but a failed run", "say(verdict(), is_error=True, status='failed')", "review_failed"),
                 ("waiting", "say(verdict(), status='waiting')", "review_failed"),
-                ("empty", 'say("")', "review_malformed"),
+                ("empty", 'say("")', "review_empty"),
                 ("prose", 'say("Looks good to me, no must-fix items.")', "review_malformed"),
                 ("array", "say([verdict()])", "review_malformed"),
                 ("two blocks", 'b = "```json\\n" + json.dumps(verdict()) + "\\n```\\n"; say(b + b)', "review_malformed"),

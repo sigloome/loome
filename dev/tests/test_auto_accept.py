@@ -72,7 +72,8 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(enabled["continue_on"], ["check_failed", "review_must_fix", "rebase_conflict", "check_timeout"])
         self.assertEqual(enabled["rebase_on"], ["main_moved"])
         self.assertEqual(enabled["backoff_on"], ["fetch_failed", "review_quota", "review_malformed",
-                                                 "review_unavailable", "review_timeout", "review_failed"])
+                                                 "review_empty", "review_unavailable", "review_timeout",
+                                                 "review_failed"])
 
     def test_wi_d69febf5_object_override_and_errors(self):
         custom = cfg_mod.validate_auto_accept({

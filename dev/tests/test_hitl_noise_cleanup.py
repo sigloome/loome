@@ -129,7 +129,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         )
         self.assertEqual(act_moved, "retry_rebase")
 
-        for code in ("review_malformed", "review_quota", "review_unavailable",
+        for code in ("review_malformed", "review_empty", "review_quota", "review_unavailable",
                      "review_timeout", "review_failed", "fetch_failed"):
             act, _ = autopilot._auto_accept_recovery(
                 policy, {}, {"ok": False, "code": code, "detail": code}, None, NOW,
