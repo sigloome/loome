@@ -7,6 +7,7 @@ All tests run in isolated temporary directories with fake HOME and LOOME_STATE_R
 from __future__ import annotations
 
 import datetime as dt
+import importlib.util
 import json
 import os
 import subprocess
@@ -20,13 +21,35 @@ DELIVERY_DIR = REPO_ROOT / "core" / "delivery-workflow"
 DELIVERY_CLI = DELIVERY_DIR / "delivery.py"
 BENCH_DIR = REPO_ROOT / "dev" / "bench" / "rule_attribution"
 
-for p in (str(DELIVERY_DIR), str(BENCH_DIR)):
-    if p not in sys.path:
-        sys.path.insert(0, p)
+if str(DELIVERY_DIR) not in sys.path:
+    sys.path.insert(0, str(DELIVERY_DIR))
+
+
+def _load_bench_module(name: str, path: Path):
+    """Load a standalone benchmark module by path without polluting sys.modules."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {name!r} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
 
 import assets as assets_mod  # noqa: E402
-import pipelines as pipelines_mod  # noqa: E402
-import run_bench  # noqa: E402
+
+pipelines_mod = _load_bench_module("b1_rule_attribution_pipelines", BENCH_DIR / "pipelines.py")
+_prev_pipelines = sys.modules.get("pipelines")
+sys.modules["pipelines"] = pipelines_mod
+try:
+    run_bench = _load_bench_module("b1_rule_attribution_run_bench", BENCH_DIR / "run_bench.py")
+finally:
+    if _prev_pipelines is None:
+        sys.modules.pop("pipelines", None)
+    else:
+        sys.modules["pipelines"] = _prev_pipelines
+    if str(BENCH_DIR) in sys.path:
+        sys.path.remove(str(BENCH_DIR))
 
 
 class B1BenchmarkTest(unittest.TestCase):

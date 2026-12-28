@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -11,6 +12,17 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 B3_DIR = REPO / "dev" / "bench" / "doc_read_telemetry"
 B5_DIR = REPO / "dev" / "bench" / "decisions_squash"
+
+
+def _load_module(name: str, path: Path):
+    """Load a standalone benchmark module by path without colliding in sys.modules."""
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load module {name!r} from {path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
 
 
 class TrackBB3DocReadTelemetryTest(unittest.TestCase):
@@ -62,12 +74,7 @@ class TrackBB3DocReadTelemetryTest(unittest.TestCase):
         self.assertGreater(v3["fpr_negatives"], 0.0)
 
     def test_v2_shell_ast_edge_cases_and_dedup(self):
-        sys.path.insert(0, str(B3_DIR))
-        try:
-            import pipelines as b3_pipelines  # noqa: E402
-        finally:
-            if str(B3_DIR) in sys.path:
-                sys.path.remove(str(B3_DIR))
+        b3_pipelines = _load_module("b3_doc_read_telemetry_pipelines", B3_DIR / "pipelines.py")
 
         reg = b3_pipelines.ManagedDocRegistry(
             managed_docs=[
@@ -213,11 +220,16 @@ class TrackBB5DecisionsSquashTest(unittest.TestCase):
         self.assertGreater(v3["remaining_intra_conflicts"], 0)
 
     def test_v2_manual_archive_preserves_originals_and_audit_lineage(self):
-        sys.path.insert(0, str(B5_DIR))
+        b5_algos = _load_module("b5_decisions_squash_algorithms", B5_DIR / "algorithms.py")
+        prev_algorithms = sys.modules.get("algorithms")
+        sys.modules["algorithms"] = b5_algos
         try:
-            import algorithms as b5_algos  # noqa: E402
-            import run_bench as b5_runner  # noqa: E402
+            b5_runner = _load_module("b5_decisions_squash_run_bench", B5_DIR / "run_bench.py")
         finally:
+            if prev_algorithms is None:
+                sys.modules.pop("algorithms", None)
+            else:
+                sys.modules["algorithms"] = prev_algorithms
             if str(B5_DIR) in sys.path:
                 sys.path.remove(str(B5_DIR))
 
