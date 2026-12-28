@@ -633,7 +633,7 @@ def _check_ref_from_data(data: dict, fallback_id: str | None, fallback_alias: st
         first = next((x.strip() for x in legacy if isinstance(x, str) and x.strip()), None)
         if first:
             return first.rsplit("/", 1)[-1] or first
-    for cand in (fallback_id, fallback_alias):
+    for cand in (fallback_alias, fallback_id):
         if isinstance(cand, str) and cand.strip():
             return cand.strip()
     return ""

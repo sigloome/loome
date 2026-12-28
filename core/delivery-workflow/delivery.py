@@ -2302,7 +2302,11 @@ def run(a):
         reg_override = Path(a.registry).expanduser() if a.registry else None
         if a.acmd == "scan":
             def _make_store_checks_provider():
-                project_slug = cfg.load(a.config, cwd=proj_root).project
+                project_slug = cfg.load(
+                    a.config,
+                    cwd=proj_root,
+                    ignore_env=bool(a.project_root and not a.config),
+                ).project
                 if not project_slug:
                     return None
                 def _provider():
@@ -2315,7 +2319,7 @@ def run(a):
                 return _provider
             checks_provider = (
                 _make_store_checks_provider()
-                if (not a.project_root and not a.no_checks and not (proj_root / assets_mod.RECORDS_REL).is_file())
+                if (not a.no_checks and not (proj_root / assets_mod.RECORDS_REL).is_file())
                 else None
             )
             return assets_mod.scan_stock(

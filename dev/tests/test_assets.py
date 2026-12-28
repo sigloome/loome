@@ -415,6 +415,7 @@ class AssetsTestCase(unittest.TestCase):
                 ("chk-0003", "CK-0003", "draft", ["CHK-003"], "draft check"),
                 ("chk-0004", "CK-0004", "active", ["CHK-004"], "superseded check"),
                 ("chk-0005", "CK-0005", "active", ["CHK-005"], "unsuperseded check"),
+                ("ck-0006-uuid", "CK-0006", "active", [], "no legacy check"),
             ], link_events=[
                 {
                     "type": "link_event",
@@ -448,7 +449,7 @@ class AssetsTestCase(unittest.TestCase):
         )
         dry = self.cli("scan")["data"]
         check_refs = sorted(c["path_or_ref"] for c in dry["candidates"] if c["asset_type"] == "check")
-        self.assertEqual(check_refs, ["CHK-001", "CHK-005"])
+        self.assertEqual(check_refs, ["CHK-001", "CHK-005", "CK-0006"])
 
     def test_stock_scan_rejects_symlinked_ancestor(self):
         outside = self.tmp / "outside"
@@ -624,7 +625,7 @@ class AssetsTestCase(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, f"{args}: stdout={proc.stdout!r}\nstderr={proc.stderr!r}")
             return json.loads(proc.stdout.strip().splitlines()[-1])
 
-        def add_check(project: str, status: str, legacy: str, statement: str) -> str:
+        def add_check(project: str, status: str, legacy: str | None, statement: str) -> dict:
             payload = {
                 "title": statement,
                 "kind": "test",
@@ -635,17 +636,19 @@ class AssetsTestCase(unittest.TestCase):
                 "derived_from": ["D-1"],
                 "status": status,
                 "projects": [project],
-                "legacy": [legacy],
             }
+            if legacy is not None:
+                payload["legacy"] = [legacy]
             res = store("add", "check", "--data", "-", stdin=json.dumps(payload))
-            return res["data"]["record"]["id"]
+            return res["data"]["record"]
 
         store("init")
-        id_active = add_check("demo", "active", "CHK-DEMO-1", "live demo check")
+        rec_active = add_check("demo", "active", "CHK-DEMO-1", "live demo check")
+        rec_alias_only = add_check("demo", "active", None, "alias only demo check")
         add_check("demo", "draft", "CHK-DEMO-2", "draft demo check")
         add_check("demo", "retired", "CHK-DEMO-3", "retired demo check")
-        id_superseded = add_check("demo", "active", "CHK-DEMO-4", "superseded demo check")
-        store("link", id_active, "supersedes", id_superseded)
+        rec_superseded = add_check("demo", "active", "CHK-DEMO-4", "superseded demo check")
+        store("link", rec_active["id"], "supersedes", rec_superseded["id"])
         add_check("other", "active", "CHK-OTHER-1", "other project check")
 
         # Run WITHOUT --project-root so store-fallback path in delivery.py is exercised.
@@ -664,7 +667,27 @@ class AssetsTestCase(unittest.TestCase):
         check_refs = sorted(
             c["path_or_ref"] for c in res["data"]["candidates"] if c["asset_type"] == "check"
         )
-        self.assertEqual(check_refs, ["CHK-DEMO-1"])
+        expected_refs = sorted(["CHK-DEMO-1", rec_alias_only["alias"]])
+        self.assertEqual(check_refs, expected_refs)
+
+        # Also works when --project-root is explicitly passed (central-repo workspace mode).
+        proc_with_root = subprocess.run(
+            [
+                sys.executable, "-B", str(DELIVERY_CLI),
+                "--db", str(db_path),
+                "--config", str(cfg_file),
+                "assets", "scan",
+                "--project-root", str(self.project),
+            ],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp,
+        )
+        self.assertEqual(proc_with_root.returncode, 0, f"stdout={proc_with_root.stdout!r}\nstderr={proc_with_root.stderr!r}")
+        res_with_root = json.loads(proc_with_root.stdout)
+        self.assertTrue(res_with_root["ok"])
+        root_check_refs = sorted(
+            c["path_or_ref"] for c in res_with_root["data"]["candidates"] if c["asset_type"] == "check"
+        )
+        self.assertEqual(root_check_refs, expected_refs)
 
         # Uninitialized store returns ok=True with no check candidates.
         missing_db = self.tmp / "uninitialized.db"
