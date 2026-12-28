@@ -658,6 +658,316 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
         loome_q = work_items_mod.WorkItems(db, "loome", None, delivery_cfg=repo_conf.delivery)
         self.assertEqual(loome_q.list(None, None, ready=True, auto_start=True), [])
 
+    # [WI-035a7a09] Repo branch rebased onto newer main with patch-equivalent commits
+    def test_wi_035a7a09_repo_rebased_onto_newer_main_same_patch_succeeds(self):
+        repo = self.tmp / "repo-rreb"
+        base_sha = _init_repo(repo)
+        clone = self.tmp / "clone-rreb"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb")
+        (clone / "feature.txt").write_text("feature line\n", encoding="utf-8")
+        _git(clone, "add", "feature.txt")
+        _git(clone, "commit", "-m", "feature commit")
+        old_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb", base_sha)
+        ap = autopilot._ap(autopilot._sa(row))
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], old_sha)
+
+        # Advance main in repo, then rebase repo's fix/rreb onto new main (clone stays untouched).
+        (repo / "main_update.txt").write_text("main advance\n", encoding="utf-8")
+        _git(repo, "add", "main_update.txt")
+        _git(repo, "commit", "-m", "advance main")
+        _git(repo, "rebase", "main", "fix/rreb")
+        rebased_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+        self.assertNotEqual(rebased_sha, old_sha)
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_sha)
+        self.assertEqual(ap["brought_back_clone_shas"][str(repo)], old_sha)
+        self.assertEqual(
+            _git(repo, "rev-parse", "refs/heads/fix/rreb").stdout.strip(),
+            rebased_sha,
+        )
+
+        # Repeated evaluation (e.g. next tick on self_apply_busy / admission_paused) stays idempotent.
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_sha)
+        self.assertEqual(ap["brought_back_clone_shas"][str(repo)], old_sha)
+
+        # Legacy in-flight run without brought_back_clone_shas migrates cleanly on first call.
+        legacy_ap = dict(ap)
+        legacy_ap["brought_back_shas"] = {str(repo): old_sha}
+        legacy_ap.pop("brought_back_clone_shas", None)
+        self.assertIsNone(autopilot._branch_ready(row, legacy_ap))
+        self.assertIsNone(autopilot._bring_back(row, legacy_ap))
+        self.assertEqual(legacy_ap["brought_back_shas"][str(repo)], rebased_sha)
+        self.assertEqual(legacy_ap["brought_back_clone_shas"][str(repo)], old_sha)
+        self.assertIsNone(autopilot._branch_ready(row, legacy_ap))
+        self.assertIsNone(autopilot._bring_back(row, legacy_ap))
+
+        # Second rebase in repo (rebased_1 -> rebased_2) while clone stays at old_sha also succeeds.
+        (repo / "main_update_2.txt").write_text("main advance 2\n", encoding="utf-8")
+        _git(repo, "add", "main_update_2.txt")
+        _git(repo, "commit", "-m", "advance main 2")
+        _git(repo, "rebase", "main", "fix/rreb")
+        rebased_sha_2 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+        self.assertNotEqual(rebased_sha_2, rebased_sha)
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_sha_2)
+        self.assertEqual(ap["brought_back_clone_shas"][str(repo)], old_sha)
+        self.assertEqual(
+            _git(repo, "rev-parse", "refs/heads/fix/rreb").stdout.strip(),
+            rebased_sha_2,
+        )
+
+    def test_wi_035a7a09_repo_rebased_multi_commit_succeeds(self):
+        repo = self.tmp / "repo-rreb-multi"
+        base_sha = _init_repo(repo)
+        clone = self.tmp / "clone-rreb-multi"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb-multi")
+        (clone / "part1.txt").write_text("one\n", encoding="utf-8")
+        _git(clone, "add", "part1.txt")
+        _git(clone, "commit", "-m", "part 1")
+        (clone / "part2.txt").write_text("two\n", encoding="utf-8")
+        _git(clone, "add", "part2.txt")
+        _git(clone, "commit", "-m", "part 2")
+        old_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb-multi", base_sha)
+        ap = autopilot._ap(autopilot._sa(row))
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], old_sha)
+
+        (repo / "main_update.txt").write_text("main advance\n", encoding="utf-8")
+        _git(repo, "add", "main_update.txt")
+        _git(repo, "commit", "-m", "advance main")
+        _git(repo, "rebase", "main", "fix/rreb-multi")
+        rebased_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+        self.assertNotEqual(rebased_sha, old_sha)
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_sha)
+        self.assertEqual(
+            _git(repo, "rev-parse", "refs/heads/fix/rreb-multi").stdout.strip(),
+            rebased_sha,
+        )
+
+    def test_wi_035a7a09_repo_rebased_genuine_divergence_rejected(self):
+        # Case A: repo branch has different commit patch -> branch_exists.
+        repo_a = self.tmp / "repo-rreb-div-a"
+        base_a = _init_repo(repo_a)
+        clone_a = self.tmp / "clone-rreb-div-a"
+        _git(self.tmp, "clone", str(repo_a), str(clone_a))
+        _git(clone_a, "remote", "remove", "origin")
+        _git(clone_a, "checkout", "-b", "fix/rreb-div-a")
+        (clone_a / "feature.txt").write_text("impl A\n", encoding="utf-8")
+        _git(clone_a, "add", "feature.txt")
+        _git(clone_a, "commit", "-m", "impl A")
+        old_a = _git(clone_a, "rev-parse", "HEAD").stdout.strip()
+
+        _store_a, row_a = self._make_store_and_row(repo_a, clone_a, "fix/rreb-div-a", base_a)
+        ap_a = autopilot._ap(autopilot._sa(row_a))
+        self.assertIsNone(autopilot._bring_back(row_a, ap_a))
+        self.assertEqual(ap_a["brought_back_shas"][str(repo_a)], old_a)
+
+        (repo_a / "main2.txt").write_text("main2\n", encoding="utf-8")
+        _git(repo_a, "add", "main2.txt")
+        _git(repo_a, "commit", "-m", "main2")
+        _git(repo_a, "checkout", "-B", "fix/rreb-div-a", "main")
+        (repo_a / "feature.txt").write_text("impl B different\n", encoding="utf-8")
+        _git(repo_a, "add", "feature.txt")
+        _git(repo_a, "commit", "-m", "impl B")
+        alt_sha = _git(repo_a, "rev-parse", "HEAD").stdout.strip()
+        _git(repo_a, "checkout", "main")
+
+        self.assertEqual(autopilot._branch_ready(row_a, ap_a), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row_a, ap_a), "branch_exists")
+        self.assertEqual(
+            _git(repo_a, "rev-parse", "refs/heads/fix/rreb-div-a").stdout.strip(),
+            alt_sha,
+        )
+
+    def test_wi_035a7a09_clone_new_commit_after_repo_rebase_rejected(self):
+        # Case B: repo branch rebased with same patch, but clone gained a new commit -> branch_exists.
+        repo_b = self.tmp / "repo-rreb-div-b"
+        base_b = _init_repo(repo_b)
+        clone_b = self.tmp / "clone-rreb-div-b"
+        _git(self.tmp, "clone", str(repo_b), str(clone_b))
+        _git(clone_b, "remote", "remove", "origin")
+        _git(clone_b, "checkout", "-b", "fix/rreb-div-b")
+        (clone_b / "feature.txt").write_text("impl 1\n", encoding="utf-8")
+        _git(clone_b, "add", "feature.txt")
+        _git(clone_b, "commit", "-m", "impl 1")
+        _store_b, row_b = self._make_store_and_row(repo_b, clone_b, "fix/rreb-div-b", base_b)
+        ap_b = autopilot._ap(autopilot._sa(row_b))
+        self.assertIsNone(autopilot._bring_back(row_b, ap_b))
+
+        (repo_b / "main2.txt").write_text("main2\n", encoding="utf-8")
+        _git(repo_b, "add", "main2.txt")
+        _git(repo_b, "commit", "-m", "main2")
+        _git(repo_b, "rebase", "main", "fix/rreb-div-b")
+        rebased_b = _git(repo_b, "rev-parse", "HEAD").stdout.strip()
+        _git(repo_b, "checkout", "main")
+
+        (clone_b / "followup.txt").write_text("new work in clone\n", encoding="utf-8")
+        _git(clone_b, "add", "followup.txt")
+        _git(clone_b, "commit", "-m", "new work")
+
+        self.assertEqual(autopilot._branch_ready(row_b, ap_b), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row_b, ap_b), "branch_exists")
+        self.assertEqual(
+            _git(repo_b, "rev-parse", "refs/heads/fix/rreb-div-b").stdout.strip(),
+            rebased_b,
+        )
+
+    def test_wi_035a7a09_empty_commit_in_clone_rejected(self):
+        # Case C: empty commit in clone -> fail closed (branch_exists).
+        repo_c = self.tmp / "repo-rreb-div-c"
+        base_c = _init_repo(repo_c)
+        clone_c = self.tmp / "clone-rreb-div-c"
+        _git(self.tmp, "clone", str(repo_c), str(clone_c))
+        _git(clone_c, "remote", "remove", "origin")
+        _git(clone_c, "checkout", "-b", "fix/rreb-div-c")
+        (clone_c / "feature.txt").write_text("impl 1\n", encoding="utf-8")
+        _git(clone_c, "add", "feature.txt")
+        _git(clone_c, "commit", "-m", "impl 1")
+        _git(clone_c, "commit", "--allow-empty", "-m", "empty marker")
+        _store_c, row_c = self._make_store_and_row(repo_c, clone_c, "fix/rreb-div-c", base_c)
+        ap_c = autopilot._ap(autopilot._sa(row_c))
+        self.assertIsNone(autopilot._bring_back(row_c, ap_c))
+
+        (repo_c / "main2.txt").write_text("main2\n", encoding="utf-8")
+        _git(repo_c, "add", "main2.txt")
+        _git(repo_c, "commit", "-m", "main2")
+        _git(repo_c, "rebase", "main", "fix/rreb-div-c")
+        _git(repo_c, "checkout", "main")
+
+        self.assertEqual(autopilot._branch_ready(row_c, ap_c), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row_c, ap_c), "branch_exists")
+
+    def test_wi_035a7a09_extra_revert_or_merge_commit_in_repo_rejected(self):
+        # Extra external commit on repo branch (without rebase) -> branch_exists.
+        repo = self.tmp / "repo-rreb-extra"
+        base_sha = _init_repo(repo)
+        clone = self.tmp / "clone-rreb-extra"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb-extra")
+        (clone / "feature.txt").write_text("impl 1\n", encoding="utf-8")
+        _git(clone, "add", "feature.txt")
+        _git(clone, "commit", "-m", "impl 1")
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb-extra", base_sha)
+        ap = autopilot._ap(autopilot._sa(row))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+
+        _git(repo, "checkout", "fix/rreb-extra")
+        (repo / "external.txt").write_text("external\n", encoding="utf-8")
+        _git(repo, "add", "external.txt")
+        _git(repo, "commit", "-m", "external extra commit")
+        _git(repo, "checkout", "main")
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+
+        # Revert commit on repo branch -> branch_exists.
+        _git(repo, "checkout", "fix/rreb-extra")
+        _git(repo, "revert", "--no-edit", "HEAD")
+        _git(repo, "checkout", "main")
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+
+        # Merge commit on repo branch -> branch_exists.
+        (repo / "main_m.txt").write_text("main merge\n", encoding="utf-8")
+        _git(repo, "add", "main_m.txt")
+        _git(repo, "commit", "-m", "main merge commit")
+        _git(repo, "checkout", "fix/rreb-extra")
+        _git(repo, "reset", "--hard", ap["brought_back_shas"][str(repo)])
+        _git(repo, "merge", "--no-edit", "main")
+        _git(repo, "checkout", "main")
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+
+    def test_wi_035a7a09_diff_config_skew_and_non_main_base_branch_succeed(self):
+        repo = self.tmp / "repo-rreb-dev"
+        base_sha = _init_repo(repo, branch="develop")
+        clone = self.tmp / "clone-rreb-dev"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb-dev")
+        (clone / "feature.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        _git(clone, "add", "feature.txt")
+        _git(clone, "commit", "-m", "feat dev")
+        old_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb-dev", base_sha)
+        sa = autopilot._sa(row)
+        ap = autopilot._ap(sa)
+        ap["base_branch"] = "develop"
+        ap["repos"][0]["base_branch"] = "develop"
+        self.assertIsNone(autopilot._bring_back(row, ap))
+
+        # Skew repo-local diff settings and add a stale `main` branch pointing at base_sha.
+        _git(repo, "config", "diff.noprefix", "true")
+        _git(repo, "config", "diff.algorithm", "histogram")
+        _git(repo, "branch", "main", base_sha)
+
+        (repo / "develop_adv.txt").write_text("adv\n", encoding="utf-8")
+        _git(repo, "add", "develop_adv.txt")
+        _git(repo, "commit", "-m", "advance develop")
+        _git(repo, "rebase", "develop", "fix/rreb-dev")
+        rebased_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "develop")
+
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], rebased_sha)
+        self.assertEqual(ap["brought_back_clone_shas"][str(repo)], old_sha)
+
+    def test_wi_035a7a09_backward_reset_in_clone_rejected(self):
+        repo = self.tmp / "repo-rreb-reset"
+        base_sha = _init_repo(repo)
+        clone = self.tmp / "clone-rreb-reset"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", "fix/rreb-reset")
+        (clone / "c1.txt").write_text("c1\n", encoding="utf-8")
+        _git(clone, "add", "c1.txt")
+        _git(clone, "commit", "-m", "c1")
+        c1_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+        (clone / "c2.txt").write_text("c2\n", encoding="utf-8")
+        _git(clone, "add", "c2.txt")
+        _git(clone, "commit", "-m", "c2")
+
+        _store, row = self._make_store_and_row(repo, clone, "fix/rreb-reset", base_sha)
+        ap = autopilot._ap(autopilot._sa(row))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+
+        (repo / "main2.txt").write_text("main2\n", encoding="utf-8")
+        _git(repo, "add", "main2.txt")
+        _git(repo, "commit", "-m", "main2")
+        _git(repo, "rebase", "main", "fix/rreb-reset")
+        _git(repo, "checkout", "main")
+
+        _git(clone, "reset", "--hard", c1_sha)
+        self.assertEqual(autopilot._branch_ready(row, ap), "branch_exists")
+        self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
+
 
 if __name__ == "__main__":
     unittest.main()
