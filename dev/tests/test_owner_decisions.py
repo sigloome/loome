@@ -518,11 +518,11 @@ class GateTests(DecisionBase):
                      "not permanently barred", "AR-6"):
             self.assertIn(part, rule)
         self.assertNotIn("work item scope", rule)
-        never_start = rule.index("A decision never settles")
-        other_start = rule.index("Changes to other paths")
-        never_clause = rule[never_start:other_start]
-        other_clause = rule[other_start:rule.index("Nor does it settle anything that loosens Claude's")]
-        self.assertIn("or any change that loosens a safety gate", never_clause)
+        self.assertNotIn("loosens a safety gate", rule)
+        never_start = rule.index("A decision never settles a change to")
+        never_clause = rule[never_start:rule.index("Nor does it settle anything that loosens Claude's")]
+        other_start = rule.index("Subject to those limits, changes to other paths")
+        other_clause = rule[other_start:rule.index("A decision also never settles a defect")]
         self.assertIn("unauthorized weakening", other_clause)
         for core_path in ("apply_review.py", "owner_decisions.py", "dev/check.sh", "dev/run_tests.py"):
             self.assertIn(f"`{core_path}`", never_clause)
