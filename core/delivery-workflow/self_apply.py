@@ -25,6 +25,7 @@ import fnmatch
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,9 @@ from typing import Callable
 
 from apply_review import review as review_gate
 
-CHECK_TIMEOUT = 1800
+CHECK_TIMEOUT = 3600
+CHECK_TIMEOUT_MAX = 7200
+CHECK_SIGTERM_GRACE = 10.0
 STEP_TIMEOUT = 600
 NET_RETRIES = 3
 NET_BACKOFF_S = (2.0, 4.0)
@@ -169,6 +172,196 @@ def _is_transient_git_error(proc: subprocess.CompletedProcess) -> bool:
 def _tail(proc: subprocess.CompletedProcess, n: int = 5) -> str:
     lines = ((proc.stdout or "") + (proc.stderr or "")).strip().splitlines()
     return " | ".join(lines[-n:])
+
+
+def _tail_text(text: str, max_lines: int = 30, max_chars: int = 2500) -> str:
+    """Return up to the last `max_lines` lines (capped at `max_chars`) of output."""
+    lines = text.strip().splitlines()
+    if not lines:
+        return ""
+    tail = "\n".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return tail
+
+
+def _effective_state_root(state_root: Path | None = None) -> Path | None:
+    if state_root is not None:
+        return state_root
+    env_sr = (os.environ.get("LOOME_STATE_ROOT") or "").strip()
+    if env_sr:
+        return Path(env_sr)
+    try:
+        import config as cfg_mod
+        return cfg_mod.state_root()
+    except Exception:
+        return None
+
+
+def _resolve_check_timeout(
+    repo: Path,
+    state_root: Path | None = None,
+    explicit: int | None = None,
+    *,
+    repo_name: str | None = None,
+) -> int:
+    """Resolve the check timeout (seconds) for `dev/check.sh`.
+
+    Priority: explicit positive int -> LOOME_SELF_APPLY_CHECK_TIMEOUT env ->
+    project config `self_apply.check_timeout_s` -> CHECK_TIMEOUT (3600).
+    When not explicitly pinned by `explicit` or env, scales up to `1.5x` of
+    `full_suite_batch` `effective_duration_s` (capped at 7200s) if larger.
+    """
+    if isinstance(explicit, int) and not isinstance(explicit, bool) and explicit > 0:
+        return explicit
+    env_raw = (os.environ.get("LOOME_SELF_APPLY_CHECK_TIMEOUT") or "").strip()
+    if env_raw:
+        try:
+            env_val = int(env_raw)
+        except ValueError:
+            env_val = 0
+        if env_val > 0:
+            return env_val
+
+    base_timeout = CHECK_TIMEOUT
+    try:
+        import config as cfg_mod
+        cfg_val = cfg_mod.resolve_self_apply_check_timeout(repo)
+        if isinstance(cfg_val, int) and not isinstance(cfg_val, bool) and cfg_val > 0:
+            base_timeout = cfg_val
+    except Exception:
+        pass
+
+    effective_sr = _effective_state_root(state_root)
+    if effective_sr is not None:
+        try:
+            import full_suite_batch
+            logical_repo = repo_name or ("loome" if is_loome_checkout(repo) else repo.name)
+            st = full_suite_batch.load_state(effective_sr, logical_repo)
+            eff = st.get("effective_duration_s")
+            if isinstance(eff, (int, float)) and not isinstance(eff, bool) and eff > 0:
+                scaled = min(CHECK_TIMEOUT_MAX, int(eff * 1.5))
+                if scaled > base_timeout:
+                    return scaled
+        except Exception:
+            pass
+    return base_timeout
+
+
+def _run_check(
+    argv: list[str],
+    timeout: int,
+    cwd: Path | None = None,
+    *,
+    grace_s: float = CHECK_SIGTERM_GRACE,
+) -> tuple[int, str, bool]:
+    """Run a check command in its own process group, sending SIGTERM first on timeout.
+
+    Returns `(returncode, combined_output, timed_out)`.
+    """
+    fd, tmp_name = tempfile.mkstemp(prefix="loome-check-run-", suffix=".log")
+    tmp_path = Path(tmp_name)
+    timed_out = False
+    rc = 1
+    try:
+        with os.fdopen(fd, "wb") as log_fh:
+            proc = subprocess.Popen(
+                argv,
+                cwd=str(cwd) if cwd is not None else None,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        try:
+            rc = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                proc.terminate()
+            try:
+                rc = proc.wait(timeout=grace_s)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    proc.kill()
+                rc = proc.wait()
+    except OSError as exc:
+        return 1, f"{type(exc).__name__}: {exc}", False
+    finally:
+        try:
+            output = tmp_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            output = ""
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return rc, output, timed_out
+
+
+def _execute_check(
+    wt: Path,
+    base_sha: str,
+    check_timeout: int,
+    run: Runner,
+    **kept,
+) -> tuple[str | None, dict | None]:
+    """Run `dev/check.sh --changed <base_sha>` and return `(pass_line, None)` or `(None, failure)`."""
+    argv = ["sh", str(wt / "dev" / "check.sh"), "--changed", base_sha]
+    if run is _run:
+        rc, output, timed_out = _run_check(argv, check_timeout, cwd=wt)
+    else:
+        proc = run(argv, check_timeout)
+        output = (proc.stdout or "") + (proc.stderr or "")
+        timed_out = (proc.returncode == 124) or ("TimeoutExpired" in (proc.stderr or ""))
+        rc = proc.returncode
+    if timed_out:
+        tail = _tail_text(output)
+        detail = f"check timed out after {check_timeout}s" + (f"\n{tail}" if tail else "")
+        return None, _fail("check_timeout", detail, timeout_s=check_timeout, **kept)
+    if rc != 0 or PASS_LINE not in output:
+        return None, _fail("check_failed", _tail_text(output), **kept)
+    check_line = next(ln for ln in output.splitlines() if PASS_LINE in ln)
+    return check_line, None
+
+
+def _abort_rebase_and_fail(
+    git: Callable[..., subprocess.CompletedProcess],
+    wt: Path,
+    base_sha: str,
+    rebased: subprocess.CompletedProcess,
+    **extra,
+) -> dict:
+    """Capture conflicted files and REBASE_HEAD before aborting, then return `rebase_conflict`."""
+    diff_u = git("diff", "--name-only", "--diff-filter=U", cwd=wt)
+    conflicted_files = sorted({ln.strip() for ln in (diff_u.stdout or "").splitlines() if ln.strip()})
+    rebase_head = git("log", "-1", "--oneline", "REBASE_HEAD", cwd=wt)
+    rebase_commit = rebase_head.stdout.strip() if rebase_head.returncode == 0 and rebase_head.stdout.strip() else None
+    git("rebase", "--abort", cwd=wt)
+    parts = [f"rebase onto {base_sha[:12]} conflicted"]
+    if conflicted_files:
+        parts.append(f"files: {', '.join(conflicted_files)}")
+    if rebase_commit:
+        parts.append(f"commit: {rebase_commit}")
+    if not conflicted_files and not rebase_commit:
+        tail = _tail(rebased)
+        if tail:
+            parts.append(tail)
+    return _fail(
+        "rebase_conflict",
+        "; ".join(parts),
+        conflicted_files=conflicted_files,
+        base_sha=base_sha,
+        rebase_commit=rebase_commit,
+        **extra,
+    )
 
 
 def _checkout_problem(git: Callable[..., subprocess.CompletedProcess]) -> dict | None:
@@ -324,16 +517,22 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
             if fetched.returncode != 0:
                 return _fail("fetch_failed", _tail(fetched))
             base = git("rev-parse", "main").stdout.strip()
-            if base != git("rev-parse", "FETCH_HEAD").stdout.strip():
-                return _fail("main_not_synced", "main and origin/main differ; sync them first")
+            origin_sha = git("rev-parse", "FETCH_HEAD").stdout.strip()
+            if base != origin_sha:
+                if git("merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD").returncode == 0:
+                    ff_a = git("merge", "--ff-only", "FETCH_HEAD")
+                    if ff_a.returncode != 0:
+                        return _fail("main_not_synced", "main and origin/main differ; sync them first")
+                    base = git("rev-parse", "main").stdout.strip()
+                else:
+                    return _fail("main_not_synced", "main and origin/main differ; sync them first")
             added = git("worktree", "add", "--detach", str(wt), f"refs/heads/{branch}")
             if added.returncode != 0:
                 return _fail("worktree_failed", _tail(added))
         tip = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         rebased = git("rebase", base, cwd=wt, timeout=300)
         if rebased.returncode != 0:
-            git("rebase", "--abort", cwd=wt)
-            return _fail("rebase_conflict", _tail(rebased))
+            return _abort_rebase_and_fail(git, wt, base, rebased)
         # Fixed before the branch's own tests run: what is reviewed and merged is this commit.
         sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
         # No rename detection and NUL-separated: a moved or oddly named file is still named.
@@ -349,10 +548,11 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
                 return _fail("safety_path_requires_human",
                              f"self-proposed upgrade touches safety or grader paths: {', '.join(blocked)}",
                              safety_paths=blocked, origin=origin)
-        check = run(["sh", str(wt / "dev" / "check.sh"), "--changed", base], CHECK_TIMEOUT)
-        if check.returncode != 0 or PASS_LINE not in (check.stdout or ""):
-            return _fail("check_failed", _tail(check))
-        check_line = next(ln for ln in check.stdout.splitlines() if PASS_LINE in ln)
+        check_timeout = _resolve_check_timeout(repo, state_root=state_root, repo_name=repo_name)
+        check_line, check_err = _execute_check(wt, base, check_timeout, run)
+        if check_err is not None:
+            return check_err
+        assert check_line is not None
 
         # Before spending review tokens, verify `main` hasn't moved with overlapping files.
         with _optional_lock(merge_lock_path):
@@ -407,8 +607,7 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
                     return {**err, **kept}
                 rebased2 = git("rebase", "--onto", cur_main, base, cwd=wt, timeout=300)
                 if rebased2.returncode != 0:
-                    git("rebase", "--abort", cwd=wt)
-                    return _fail("rebase_conflict", _tail(rebased2), **kept)
+                    return _abort_rebase_and_fail(git, wt, cur_main, rebased2, **kept)
                 new_sha = git("rev-parse", "HEAD", cwd=wt).stdout.strip()
                 new_changed = git(
                     "diff", "--name-only", "--no-renames", "--ignore-submodules=none", "-z", f"{cur_main}..{new_sha}", cwd=wt
@@ -422,15 +621,16 @@ def apply(repo: str | Path, branch: str, *, origin: str = "accepted",
                         "rebased file scope changed after disjoint rebase; the branch needs a new check and review",
                         **kept,
                     )
-                check2 = run(["sh", str(wt / "dev" / "check.sh"), "--changed", cur_main], CHECK_TIMEOUT)
-                if check2.returncode != 0 or PASS_LINE not in (check2.stdout or ""):
-                    return _fail("check_failed", _tail(check2), **kept)
+                check2_line, check2_err = _execute_check(wt, cur_main, check_timeout, run, **kept)
+                if check2_err is not None:
+                    return check2_err
+                assert check2_line is not None
                 fetched_c = git_retry("fetch", "--quiet", "origin", "main", timeout=STEP_TIMEOUT)
                 if fetched_c.returncode != 0:
                     return _fail("fetch_failed", _tail(fetched_c), **kept)
                 if {git("rev-parse", ref).stdout.strip() for ref in ("main", "FETCH_HEAD")} != {cur_main}:
                     return _fail("main_moved", "main or origin/main moved meanwhile; the branch needs a new check and review", **kept)
-                kept["check"] = next(ln for ln in check2.stdout.splitlines() if PASS_LINE in ln)
+                kept["check"] = check2_line
                 kept["review_reused_after_disjoint_rebase"] = True
                 kept["reviewed_base"] = base
                 kept["reviewed_sha"] = sha

@@ -14,7 +14,7 @@
           "fetch_retries": 3,
           "retry_backoff_seconds": 60,
           "max_backoff_seconds": 1800,
-          "continue_on": ["check_failed", "review_must_fix"],
+          "continue_on": ["check_failed", "review_must_fix", "rebase_conflict", "check_timeout"],
           "rebase_on": ["main_moved"],
           "backoff_on": ["fetch_failed", "review_quota", "review_malformed", "review_unavailable",
                          "review_timeout", "review_failed"]

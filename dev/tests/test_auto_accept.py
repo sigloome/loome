@@ -69,7 +69,7 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(enabled["max_retries"], 3)
         self.assertEqual(enabled["rebase_retries"], 2)
         self.assertEqual(enabled["fetch_retries"], 3)
-        self.assertEqual(enabled["continue_on"], ["check_failed", "review_must_fix"])
+        self.assertEqual(enabled["continue_on"], ["check_failed", "review_must_fix", "rebase_conflict", "check_timeout"])
         self.assertEqual(enabled["rebase_on"], ["main_moved"])
         self.assertEqual(enabled["backoff_on"], ["fetch_failed", "review_quota", "review_malformed",
                                                  "review_unavailable", "review_timeout", "review_failed"])
@@ -479,7 +479,7 @@ class RecoveryDecisionTests(unittest.TestCase):
             ({"ok": False, "code": "main_not_checked_out"}, None, "non_retryable:main_not_checked_out"),
             ({"ok": False, "code": "main_dirty"}, None, "non_retryable:main_dirty"),
             ({"ok": False, "code": "main_not_synced"}, None, "non_retryable:main_not_synced"),
-            ({"ok": False, "code": "rebase_conflict"}, None, "non_retryable:rebase_conflict"),
+            ({"ok": False, "code": "worktree_failed"}, None, "non_recoverable:worktree_failed"),
             ({"ok": False, "code": "check_failed"}, {"outcome": "needs_decision", "needs": [{"question": "Q"}]},
              "outcome_asks:needs_decision"),
             ({"ok": False, "code": "check_failed"}, {"outcome": "blocked", "summary": "blocked"},

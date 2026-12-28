@@ -28,7 +28,7 @@ AUTO_ACCEPT_DEFAULTS: dict[str, Any] = {
     "fetch_retries": 3,
     "retry_backoff_seconds": 60,
     "max_backoff_seconds": 1800,
-    "continue_on": ["check_failed", "review_must_fix"],
+    "continue_on": ["check_failed", "review_must_fix", "rebase_conflict", "check_timeout"],
     "rebase_on": ["main_moved"],
     "backoff_on": ["fetch_failed", "review_quota", "review_malformed", "review_unavailable",
                    "review_timeout", "review_failed"],
@@ -46,6 +46,28 @@ _AUTO_ACCEPT_LIST_KEYS = ("continue_on", "rebase_on", "backoff_on")
 
 class ConfigError(Exception):
     pass
+
+
+_SELF_APPLY_KEYS = frozenset({"check_timeout_s"})
+
+
+def validate_self_apply(value: Any, where: str = "self_apply") -> dict[str, Any]:
+    """Validate optional `self_apply` project config section."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"{where}: must be an object")
+    for key in value:
+        if key not in _SELF_APPLY_KEYS:
+            allowed = ", ".join(sorted(_SELF_APPLY_KEYS))
+            raise ConfigError(f"{where}: unknown key {key!r} (allowed: {allowed})")
+    out: dict[str, Any] = {}
+    if "check_timeout_s" in value and value["check_timeout_s"] is not None:
+        timeout = value["check_timeout_s"]
+        if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
+            raise ConfigError(f"{where}.check_timeout_s: must be a positive integer")
+        out["check_timeout_s"] = timeout
+    return out
 
 
 def validate_auto_accept(value: Any, where: str = "auto_accept") -> dict[str, Any]:
@@ -152,6 +174,7 @@ class Config:
         self.path, self.root, self.central = path, root, central
         self.delivery = data.get("delivery") or {}
         self.paths = data.get("paths") or {}
+        self.self_apply = data.get("self_apply") or {}
 
     @property
     def project(self) -> str | None:
@@ -248,10 +271,14 @@ def load(explicit: str | None = None, cwd: Path | None = None, *, ignore_env: bo
         raise ConfigError(f"{path}: not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: must be a JSON object")
-    for key in ("delivery", "paths"):
+    for key in ("delivery", "paths", "self_apply"):
         if key in data and not isinstance(data[key], dict):
             raise ConfigError(f"{path}: `{key}` must be an object")
+    if "self_apply" in data:
+        validate_self_apply(data["self_apply"], f"{path}: self_apply")
     delivery_obj = data.get("delivery") or {}
+    if "self_apply" in delivery_obj:
+        validate_self_apply(delivery_obj["self_apply"], f"{path}: delivery.self_apply")
     if "repositories" in delivery_obj:
         repos_cfg = delivery_obj["repositories"]
         if not isinstance(repos_cfg, dict):
@@ -325,3 +352,41 @@ def resolve_repo_auto_accept(
     """Resolve the normalized `auto_accept` policy for `repo` (default: disabled)."""
     _configured, policy = resolve_repo_auto_accept_explicit(repo, conf=conf, name=name)
     return policy
+
+
+def resolve_self_apply_check_timeout(repo: str | Path, *, conf: Config | None = None) -> int | None:
+    """Resolve optional `self_apply.check_timeout_s` from project config or `dev/loome-project.json`."""
+    def _extract(cfg_obj: Config) -> int | None:
+        for section, where in (
+            (cfg_obj.delivery.get("self_apply"), f"{cfg_obj.path or 'config'}: delivery.self_apply"),
+            (cfg_obj.self_apply, f"{cfg_obj.path or 'config'}: self_apply"),
+        ):
+            if section:
+                parsed = validate_self_apply(section, where)
+                if "check_timeout_s" in parsed:
+                    return parsed["check_timeout_s"]
+        return None
+
+    if conf is not None:
+        val = _extract(conf)
+        if val is not None:
+            return val
+    repo_path = Path(repo)
+    if repo_path.is_dir():
+        try:
+            loaded = load(cwd=repo_path, ignore_env=True)
+            val = _extract(loaded)
+            if val is not None:
+                return val
+        except ConfigError:
+            return None
+        dev_cfg = repo_path / "dev" / "loome-project.json"
+        if not dev_cfg.parent.is_symlink() and not dev_cfg.is_symlink() and dev_cfg.is_file():
+            try:
+                loaded_dev = load(explicit=str(dev_cfg), cwd=repo_path, ignore_env=True)
+                val = _extract(loaded_dev)
+                if val is not None:
+                    return val
+            except ConfigError:
+                return None
+    return None
