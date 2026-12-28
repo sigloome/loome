@@ -204,6 +204,51 @@ class ApplyReviewRetryTests(unittest.TestCase):
         self.assertEqual(rec["pool"], "pool_b")
         self.assertEqual([a["code"] for a in rec["attempts"]], ["quota", "clean"])
 
+    def test_wi_4a945910_balancing_disabled_single_pool_empty_launches_once(self):
+        """[WI-4a945910] With balancing disabled, single-pool empty launches exactly once and returns review_empty."""
+        self.cfg["balancing"] = {"enabled": False}
+        self.cfg["pools"] = {"pool_a": {"host": "host_a", "primary": True}}
+        self.cfg["task_types"] = {"review": ["pool_a"]}
+        self.stub.behave("stub_a", 'say("")')
+        out = apply_review.review(self.repo, self.base, self.head)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], "review_empty")
+        self.assertEqual(len(self.stub.launches()), 1)
+        rec = self._record(out)
+        self.assertEqual(rec["code"], "empty")
+        self.assertNotIn("attempts", rec)
+
+    def test_wi_4a945910_balancing_disabled_empty_switches_to_secondary_pool(self):
+        """[WI-4a945910] With balancing disabled, empty on primary pool_a switches to pool_b in 2 launches."""
+        self.cfg["balancing"] = {"enabled": False}
+        self.stub.behave("stub_a", 'say("")')
+        self.stub.behave("stub_b", "say(verdict())")
+        out = apply_review.review(self.repo, self.base, self.head)
+        self.assertTrue(out["ok"], out)
+        self.assertEqual(len(self.stub.launches()), 2)
+        self.assertEqual(len(self.stub.launches("stub_a")), 1)
+        self.assertEqual(len(self.stub.launches("stub_b")), 1)
+        rec = self._record(out)
+        self.assertEqual(rec["pool"], "pool_b")
+        self.assertEqual([a["code"] for a in rec["attempts"]], ["empty", "clean"])
+
+    def test_wi_4a945910_empty_then_must_fix_fails_closed_without_third_pool(self):
+        """[WI-4a945910] Attempt 1 empty -> attempt 2 must_fix fails closed with review_must_fix and no 3rd launch."""
+        self.cfg["pools"]["pool_c"] = {"host": "host_b"}
+        self.cfg["task_types"]["review"] = ["pool_a", "pool_b", "pool_c"]
+        self.stub.behave("stub_a", 'say("")')
+        self.stub.behave("stub_b", 'say(verdict(must_fix=[{"location": "b.txt:1", "issue": "bug"}]))')
+        out = apply_review.review(self.repo, self.base, self.head)
+        self.assertFalse(out["ok"])
+        self.assertEqual(out["code"], "review_must_fix")
+        self.assertEqual(len(self.stub.launches()), 2)
+        rec = self._record(out)
+        self.assertEqual(rec["code"], "must_fix")
+        self.assertEqual(rec["pool"], "pool_b")
+        self.assertIn("verdict", rec)
+        self.assertNotIn("answer", rec)
+        self.assertEqual([a["code"] for a in rec["attempts"]], ["empty", "must_fix"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -145,8 +145,9 @@ def _pick(state_root: Path, now: dt.datetime, *, exclude: tuple[str, ...] = ()) 
         h: r for h, r in discover_runners(ADAPTERS).items()
         if getattr(r, "supports_read_only", False) or getattr(r, "read_only_tools", None)
     }
-    for pool in cfg["pools"].values():
-        if pool.get("host") not in runners:
+    excluded_set = set(exclude)
+    for name, pool in cfg["pools"].items():
+        if name in excluded_set or pool.get("host") not in runners:
             pool["enabled"] = False
     snap = quota_runs.ensure_snapshot(state_root, cfg, now, refresh=quota_runs._balancing_on(cfg))
     sel = scheduling.select_pool("review", (snap or {}).get("buckets") or [], cfg, None, now,
@@ -229,6 +230,7 @@ def _run(repo: Path, base: str, head: str, state_root: Path, rec: dict, task: st
         first_stop: _Stop | None = None
         first_meta: dict | None = None
         for _ in range(MAX_POOL_ATTEMPTS):
+            rec.update(host=runner.host, pool=pool, model=model)
             res_session_id = None
             res_cost_usd = None
             res_answer = None
@@ -293,12 +295,17 @@ def _run(repo: Path, base: str, head: str, state_root: Path, rec: dict, task: st
                 excluded.append(pool)
                 if len(attempts) < MAX_POOL_ATTEMPTS:
                     try:
+                        now = dt.datetime.now(dt.timezone.utc)
                         runner, pool, model = _pick(state_root, now, exclude=tuple(excluded))
                     except _Stop:
                         rec.update(first_meta)
                         if len(attempts) > 1:
                             rec["attempts"] = attempts
                         raise first_stop
+            except Exception:
+                if attempts:
+                    rec["attempts"] = attempts
+                raise
         assert first_stop is not None and first_meta is not None
         rec.update(first_meta)
         if len(attempts) > 1:
