@@ -248,6 +248,9 @@ def _resolve_check_timeout(
     return base_timeout
 
 
+_MAX_CHECK_LOG_BYTES = 256 * 1024
+
+
 def _run_check(
     argv: list[str],
     timeout: int,
@@ -263,11 +266,31 @@ def _run_check(
     tmp_path = Path(tmp_name)
     timed_out = False
     rc = 1
+
+    def _kill_pgid(p: subprocess.Popen) -> None:
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except OSError:
+            p.terminate()
+        try:
+            p.wait(timeout=grace_s)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except OSError:
+                p.kill()
+            p.wait()
+
     try:
         with os.fdopen(fd, "wb") as log_fh:
             proc = subprocess.Popen(
                 argv,
                 cwd=str(cwd) if cwd is not None else None,
+                stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
@@ -276,27 +299,24 @@ def _run_check(
             rc = proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            try:
-                os.killpg(proc.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            except OSError:
-                proc.terminate()
-            try:
-                rc = proc.wait(timeout=grace_s)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                except OSError:
-                    proc.kill()
-                rc = proc.wait()
+            _kill_pgid(proc)
+            rc = proc.returncode if proc.returncode is not None else 1
+        except BaseException:
+            if proc.poll() is None:
+                _kill_pgid(proc)
+            raise
     except OSError as exc:
         return 1, f"{type(exc).__name__}: {exc}", False
     finally:
         try:
-            output = tmp_path.read_text(encoding="utf-8", errors="replace")
+            with tmp_path.open("rb") as rf:
+                rf.seek(0, os.SEEK_END)
+                size = rf.tell()
+                if size > _MAX_CHECK_LOG_BYTES:
+                    rf.seek(size - _MAX_CHECK_LOG_BYTES, os.SEEK_SET)
+                else:
+                    rf.seek(0, os.SEEK_SET)
+                output = rf.read().decode("utf-8", errors="replace")
         except OSError:
             output = ""
         try:

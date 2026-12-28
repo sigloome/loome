@@ -182,6 +182,8 @@
           {"from": "core/workflow/autopilot_config\\.py", "to": "dev/tests/test_parallel_self_apply.py"},
           {"from": "dev/tests/test_parallel_self_apply\\.py", "to": "dev/tests/test_parallel_self_apply.py"},
           {"from": "core/delivery-workflow/(config|autopilot|self_apply|acceptance)\\.py", "to": "dev/tests/test_auto_accept.py"},
+          {"from": "core/delivery-workflow/(self_apply|config)\\.py", "to": "dev/tests/test_self_apply_recovery.py"},
+          {"from": "core/delivery-workflow/autopilot\\.py", "to": "dev/tests/test_autopilot_auto_remediation.py"},
           {"from": "dev/tests/test_auto_accept\\.py", "to": "dev/tests/test_auto_accept.py"},
           {"from": "core/delivery-workflow/(config|autopilot|landscape|dashboard|workbench_server|delivery)\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},
           {"from": "core/handoff/hitl\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},

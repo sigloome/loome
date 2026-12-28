@@ -954,6 +954,20 @@ def _launch_self_apply_async(
                 stale.unlink(missing_ok=True)
         except OSError:
             pass
+    import self_apply as self_apply_mod
+    check_timeout = self_apply_mod.CHECK_TIMEOUT
+    try:
+        resolved = self_apply_mod._resolve_check_timeout(
+            Path(repo),
+            state_root=sr,
+            repo_name=repo_name or None,
+        )
+        if isinstance(resolved, int) and not isinstance(resolved, bool) and resolved > 0:
+            check_timeout = resolved
+    except Exception:  # noqa: BLE001
+        pass
+    outer_timeout = max(SELF_APPLY_TIMEOUT, check_timeout * 2 + 1800)
+
     spec = {
         "run_id": run_id,
         "repo": repo,
@@ -969,7 +983,7 @@ def _launch_self_apply_async(
         "staging_path": str(staging_path),
         "result_path": str(result_path),
         "group": SELF_APPLY_GROUP,
-        "timeout": SELF_APPLY_TIMEOUT,
+        "timeout": outer_timeout,
         "max_parallel": max_parallel,
         "use_pueue": use_pueue,
         "qos": qos,
@@ -3913,14 +3927,17 @@ def _bring_back(row: dict, ap: dict) -> str | None:
                 else:
                     return "branch_exists"
         if rebase_update:
-            run_id = str(row.get("run_id") or "run")
-            _git(repo, "update-ref", f"{SAVED_PREFIX}rebase-{run_id}-{have_sha[:8]}", have_sha)
+            run_id = _slug(str(row.get("run_id") or "run"))
+            saved = _git(repo, "update-ref", f"{SAVED_PREFIX}rebase-{run_id}-{have_sha[:8]}", have_sha)
+            if saved is None or saved.returncode != 0:
+                return "fetch_back_failed"
             refspec = f"+refs/heads/{branch}:refs/heads/{branch}"
         else:
             refspec = f"{branch}:{branch}"
         got = _git(repo, "fetch", "--quiet", str(clone), refspec, timeout=300)
         if got is None or got.returncode != 0:
             return "fetch_back_failed"
+        _git(clone, "update-ref", "-d", "refs/loome/rebase-base")
         _record_brought_back(ap, repo, head_sha)
     if ap.get("last_continue_reason") == "rebase_conflict":
         ap.pop("last_continue_reason", None)
@@ -7517,7 +7534,9 @@ def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome:
         body = (
             "Automatic self-apply rebase conflicted with the latest base branch (`rebase_conflict`):\n"
             f"{shown}\n\n"
-            "Fetch the latest base branch (`git fetch origin <base>` or local repo main), run `git rebase` onto it, "
+            "The latest base branch has already been fetched into this remoteless worktree as `refs/loome/rebase-base`. "
+            "Run `git rebase refs/loome/rebase-base` directly inside this worktree (do NOT run `git fetch`, "
+            "do NOT add git remotes, and do NOT create `refs/remotes/*`), "
             "resolve all merge conflicts preserving both sides' intent, re-run the affected tests to verify, "
             "commit cleanly, and report `left: []` when done."
         )
@@ -7843,7 +7862,9 @@ def _auto_accept_continue_prompt(failure: dict, attempt: int, limit: int, *, fin
     if code == "rebase_conflict":
         lines = [
             f"Auto-accept verification stopped with `rebase_conflict` (attempt {attempt}/{limit}).",
-            "Fetch the latest base branch (`git fetch origin <base>` or local repo main), run `git rebase` onto it, "
+            "The latest base branch has already been fetched into this remoteless worktree as `refs/loome/rebase-base`.",
+            "Run `git rebase refs/loome/rebase-base` directly inside this worktree (do NOT run `git fetch`, "
+            "do NOT add git remotes, and do NOT create `refs/remotes/*`), "
             "resolve all merge conflicts preserving both sides' intent, re-run the affected tests to verify, "
             "and commit cleanly.",
         ]
@@ -7893,6 +7914,59 @@ def _auto_accept_continue_prompt(failure: dict, attempt: int, limit: int, *, fin
     if review_path:
         lines.extend(["", f"Review record: {review_path}"])
     return "\n".join(lines)
+
+
+def _prepare_rebase_base_ref(
+    clone: str | Path,
+    repo: str | Path,
+    *,
+    base_sha: str = "",
+    base_branch: str = "",
+) -> str | None:
+    """Fetch the target repo's base ref into `refs/loome/rebase-base` inside a remoteless clone.
+
+    Returns `None` on success, or an error reason string if fetching failed or created `refs/remotes/*`.
+    """
+    if not (clone and repo and Path(clone).is_dir() and Path(repo).is_dir()):
+        return "rebase_base_missing_target"
+    eff_branch = (base_branch or "").strip()
+    if not eff_branch:
+        sym = _git(repo, "symbolic-ref", "--short", "HEAD")
+        if sym is not None and sym.returncode == 0 and sym.stdout.strip():
+            eff_branch = sym.stdout.strip()
+        else:
+            eff_branch = "main"
+    before_remotes_res = _git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes")
+    before_remotes = before_remotes_res.stdout.strip() if before_remotes_res and before_remotes_res.returncode == 0 else ""
+    refspecs: list[str] = []
+    sha_clean = (base_sha or "").strip()
+    if sha_clean and re.fullmatch(r"[0-9a-fA-F]{7,64}", sha_clean):
+        refspecs.append(f"+{sha_clean}:refs/loome/rebase-base")
+    refspecs.append(f"+refs/heads/{eff_branch}:refs/loome/rebase-base")
+    fetched = False
+    for refspec in refspecs:
+        got = _git(
+            clone,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            str(repo),
+            refspec,
+            timeout=120,
+        )
+        if got is not None and got.returncode == 0:
+            fetched = True
+            break
+    if not fetched:
+        return "rebase_base_fetch_failed"
+    check_ref = _git(clone, "rev-parse", "--verify", "-q", "refs/loome/rebase-base")
+    if check_ref is None or check_ref.returncode != 0:
+        return "rebase_base_fetch_failed"
+    remotes = _git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes")
+    if remotes is None or remotes.returncode != 0 or remotes.stdout.strip() != before_remotes:
+        return "rebase_base_created_remotes"
+    return None
 
 
 def _settle_self_apply_result(
@@ -7997,33 +8071,70 @@ def _settle_self_apply_result(
             return True
         if action == "continue_run":
             aa_code = str(failure_res.get("code") or "failed")
-            aa_findings = (
-                _read_review_must_fix(sr, failure_res.get("review"))
-                if aa_code == "review_must_fix" else ""
-            )
-            guidance = _auto_accept_continue_prompt(
-                failure_res, aa_info["attempt"], aa_info["limit"],
-                findings=aa_findings,
-            )
-            skip_reasons: list[str] = []
-            ac_res = _maybe_auto_continue(
-                sr, store, row, sa, ap, cfg, out, cur_now,
-                reason=aa_code,
-                detail=str(failure_res.get("detail") or ""),
-                findings=aa_findings,
-                brought_entries=changed,
-                gate_raised=gate_raised,
-                max_attempts_override=int(aa_policy.get("max_retries") or 0),
-                attempt_count=prior_continue_attempts,
-                attempt_override=aa_info["attempt"],
-                track_attempts=False,
-                prompt_override=guidance,
-                allow_restart=True,
-                resume_reason="auto_accept_continue",
-                review_path=failure_res.get("review"),
-                ap_updates={"auto_accept": aa_candidate, "last_continue_reason": aa_code},
-                skip_reason_out=skip_reasons,
-            )
+            rebase_prep_error: str | None = None
+            if aa_code == "rebase_conflict":
+                target_repo_hint = str(failure_res.get("repo") or "").strip()
+                rebase_targets = [
+                    e for e in changed
+                    if isinstance(e, dict) and e.get("repo") and e.get("clone")
+                ]
+                if target_repo_hint and len(rebase_targets) > 1:
+                    matched = [
+                        e for e in rebase_targets
+                        if str(e.get("repo")) == target_repo_hint or str(e.get("name")) == target_repo_hint
+                    ]
+                    if matched:
+                        rebase_targets = matched
+                if not rebase_targets and target.get("repo") and target.get("clone"):
+                    rebase_targets = [target]
+                if not rebase_targets:
+                    rebase_prep_error = "rebase_base_missing_target"
+                else:
+                    for rt in rebase_targets:
+                        rebase_prep_error = _prepare_rebase_base_ref(
+                            rt["clone"],
+                            rt["repo"],
+                            base_sha=str(failure_res.get("base_sha") or "").strip(),
+                            base_branch=str(
+                                rt.get("base_branch") or target.get("base_branch") or ap.get("base_branch") or ""
+                            ).strip(),
+                        )
+                        if rebase_prep_error is not None:
+                            break
+            if rebase_prep_error is not None:
+                aa_state["last_code"] = aa_code
+                aa_state["escalated_reason"] = rebase_prep_error
+                ap["auto_accept"] = aa_state
+                ac_res = "not_continued"
+                skip_reasons = [rebase_prep_error]
+            else:
+                aa_findings = (
+                    _read_review_must_fix(sr, failure_res.get("review"))
+                    if aa_code == "review_must_fix" else ""
+                )
+                guidance = _auto_accept_continue_prompt(
+                    failure_res, aa_info["attempt"], aa_info["limit"],
+                    findings=aa_findings,
+                )
+                skip_reasons = []
+                ac_res = _maybe_auto_continue(
+                    sr, store, row, sa, ap, cfg, out, cur_now,
+                    reason=aa_code,
+                    detail=str(failure_res.get("detail") or ""),
+                    findings=aa_findings,
+                    brought_entries=changed,
+                    gate_raised=gate_raised,
+                    max_attempts_override=int(aa_policy.get("max_retries") or 0),
+                    attempt_count=prior_continue_attempts,
+                    attempt_override=aa_info["attempt"],
+                    track_attempts=False,
+                    prompt_override=guidance,
+                    allow_restart=True,
+                    resume_reason="auto_accept_continue",
+                    review_path=failure_res.get("review"),
+                    ap_updates={"auto_accept": aa_candidate, "last_continue_reason": aa_code},
+                    skip_reason_out=skip_reasons,
+                )
             if ac_res == "continued":
                 out.setdefault("auto_accept_retries", []).append({
                     "run_id": row["run_id"],
@@ -9207,18 +9318,18 @@ def _batched_failure_fingerprint(repo_name: str, tail: str) -> str:
     return f"{repo_name}:{digest}"
 
 
-def _is_auto_review_repo(conf: Any, repo_name: str) -> bool:
+def _is_auto_review_repo(
+    conf: Any,
+    repo_name: str,
+    repo_path: str | Path | None = None,
+) -> bool:
     """True when `repo_name` is configured for automatic review/acceptance (`review_gate == 'auto'`)."""
     if conf is None:
         return False
-    repo_path: str | Path = repo_name
-    try:
-        repo_path = conf.repo(repo_name)
-    except Exception:  # noqa: BLE001
-        pass
+    effective_path: str | Path = repo_path if repo_path is not None else repo_name
     try:
         configured, aa_policy = delivery_config.resolve_repo_auto_accept_explicit(
-            repo_path, conf=conf, name=repo_name,
+            effective_path, conf=conf, name=repo_name,
         )
         if configured:
             return bool(aa_policy.get("enabled"))
@@ -9228,8 +9339,12 @@ def _is_auto_review_repo(conf: Any, repo_name: str) -> bool:
     repos_cfg = delivery.get("repositories") if isinstance(delivery, dict) else None
     if isinstance(repos_cfg, dict):
         repo_entry = repos_cfg.get(repo_name)
-        if isinstance(repo_entry, dict) and isinstance(repo_entry.get("auto_accept"), dict):
-            return bool(repo_entry["auto_accept"].get("enabled"))
+        if isinstance(repo_entry, dict) and "auto_accept" in repo_entry:
+            aa_val = repo_entry.get("auto_accept")
+            if isinstance(aa_val, bool):
+                return aa_val
+            if isinstance(aa_val, dict):
+                return bool(aa_val.get("enabled"))
     policies = delivery.get("policies") or {} if isinstance(delivery, dict) else {}
     rg_policy = policies.get("review_gate")
     if isinstance(rg_policy, dict):
@@ -9244,6 +9359,7 @@ def _open_batched_regression_item(
     db: Any,
     *,
     repo_name: str,
+    repo_path: str | Path | None = None,
     head_sha: str,
     reason: str,
     outcome: str,
@@ -9287,7 +9403,7 @@ def _open_batched_regression_item(
         f"Outcome: {outcome}\n"
         f"Tail:\n{tail_clipped}"
     )[:1500]
-    is_auto = _is_auto_review_repo(conf, repo_name)
+    is_auto = _is_auto_review_repo(conf, repo_name, repo_path=repo_path)
     ref_prefix = f"batched-full-suite:{repo_name}:"
     open_statuses = ("intake", "ready", "in_progress", "verifying")
     candidates = [
@@ -9295,9 +9411,9 @@ def _open_batched_regression_item(
         if item.get("status") in open_statuses
         and str(item.get("ref") or "").startswith(ref_prefix)
     ]
-    existing = next((c for c in candidates if c.get("batched_fingerprint") == fp), None) or (
-        candidates[0] if candidates else None
-    )
+    existing = next((c for c in candidates if c.get("batched_fingerprint") == fp), None)
+    if existing is None:
+        existing = next((c for c in candidates if not c.get("batched_fingerprint")), None)
     if existing is not None:
         item_id = existing["_id"]
         ts = work_items_mod.now()
@@ -9309,25 +9425,31 @@ def _open_batched_regression_item(
             item["updated_at"] = ts
             return {"id": item["_id"]}
 
-        q.mutate(item_id, _refresh)
+        try:
+            q.mutate(item_id, _refresh)
+        except (work_items_mod.WorkItemError, data_mod.DataError):
+            pass
         if is_auto and existing.get("status") == "intake" and not existing.get("auto_start"):
-            q.decide(SimpleNamespace(
-                id=item_id,
-                decision="accept",
-                priority="P1",
-                auto_start=True,
-                repro=repro_text,
-                reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
-                by="autopilot:batched_full_suite",
-                due=None,
-                revisit_at=None,
-                waiting_on=None,
-                trigger=None,
-                clear_trigger=False,
-                duplicate_of=None,
-                queue_repro=False,
-                fixed_in=None,
-            ))
+            try:
+                q.decide(SimpleNamespace(
+                    id=item_id,
+                    decision="accept",
+                    priority="P1",
+                    auto_start=True,
+                    repro=repro_text,
+                    reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
+                    by="autopilot:batched_full_suite",
+                    due=None,
+                    revisit_at=None,
+                    waiting_on=None,
+                    trigger=None,
+                    clear_trigger=False,
+                    duplicate_of=None,
+                    queue_repro=False,
+                    fixed_in=None,
+                ))
+            except (work_items_mod.WorkItemError, data_mod.DataError):
+                pass
         return item_id
 
     res = q.add(SimpleNamespace(
@@ -9364,34 +9486,41 @@ def _open_batched_regression_item(
     item_id = res.get("id")
     if not item_id:
         return None
-    if is_auto:
-        q.decide(SimpleNamespace(
-            id=item_id,
-            decision="accept",
-            priority="P1",
-            auto_start=True,
-            repro=repro_text,
-            reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
-            by="autopilot:batched_full_suite",
-            due=None,
-            revisit_at=None,
-            waiting_on=None,
-            trigger=None,
-            clear_trigger=False,
-            duplicate_of=None,
-            queue_repro=False,
-            fixed_in=None,
-        ))
-    else:
-        ts = work_items_mod.now()
+    ts = work_items_mod.now()
 
-        def _attach_repro(item: dict) -> dict:
-            item["repro"] = {"evidence": repro_text, "by": "autopilot:batched_full_suite", "at": ts}
-            item["batched_fingerprint"] = fp
-            item["updated_at"] = ts
-            return {"id": item["_id"]}
+    def _attach_repro(item: dict) -> dict:
+        item["repro"] = {"evidence": repro_text, "by": "autopilot:batched_full_suite", "at": ts}
+        item["batched_fingerprint"] = fp
+        item["updated_at"] = ts
+        return {"id": item["_id"]}
 
+    try:
         q.mutate(item_id, _attach_repro)
+    except (work_items_mod.WorkItemError, data_mod.DataError):
+        pass
+    if is_auto:
+        added_item = next((i for i in q.all() if i.get("_id") == item_id), None)
+        if added_item is None or added_item.get("status") == "intake":
+            try:
+                q.decide(SimpleNamespace(
+                    id=item_id,
+                    decision="accept",
+                    priority="P1",
+                    auto_start=True,
+                    repro=repro_text,
+                    reason=f"Auto-accepted batched full-suite regression for {repo_name} ({fp})",
+                    by="autopilot:batched_full_suite",
+                    due=None,
+                    revisit_at=None,
+                    waiting_on=None,
+                    trigger=None,
+                    clear_trigger=False,
+                    duplicate_of=None,
+                    queue_repro=False,
+                    fixed_in=None,
+                ))
+            except (work_items_mod.WorkItemError, data_mod.DataError):
+                pass
     return item_id
 
 
@@ -9679,10 +9808,12 @@ def _poll_batched_full_suite_workers(
         else:
             target_info = targets_by_name.get(repo_name)
             repo_conf = target_info[3] if target_info is not None else None
+            target_repo_path = target_info[1] if target_info is not None else None
             wi_id = _open_batched_regression_item(
                 repo_conf,
                 ready_reconcile_db,
                 repo_name=repo_name,
+                repo_path=target_repo_path,
                 head_sha=head_sha,
                 reason=reason,
                 outcome=outcome,
@@ -9788,6 +9919,7 @@ def _batched_full_suite_phase(
                         repo_conf,
                         ready_reconcile_db,
                         repo_name=repo_name,
+                        repo_path=repo_path,
                         head_sha=head_sha,
                         reason=decision["reason"],
                         outcome=outcome,

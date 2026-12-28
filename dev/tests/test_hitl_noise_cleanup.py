@@ -115,7 +115,8 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             policy, {}, {"ok": False, "code": "rebase_conflict", "detail": "CONFLICT"}, None, NOW,
         )
         self.assertEqual(act_conflict, "continue_run")
-        self.assertEqual(info_conflict["reason"], "rebase_conflict")
+        self.assertEqual(info_conflict["attempt"], 1)
+        self.assertEqual(info_conflict["limit"], policy["max_retries"])
 
         act_sync, info_sync = autopilot._auto_accept_recovery(
             policy, {}, {"ok": False, "code": "main_not_synced", "detail": "differ"}, None, NOW,

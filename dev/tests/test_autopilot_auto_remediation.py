@@ -403,6 +403,217 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
         self.assertFalse(manual_item["auto_start"])
         self.assertIn("pytest -q", manual_item["repro"]["evidence"])
 
+    # 5. End-to-end remoteless clone rebase_conflict -> refs/loome/rebase-base -> rebase -> _branch_ready -> _bring_back
+    def test_remoteless_clone_rebase_conflict_end_to_end(self):
+        repo = self.tmp / "repo-e2e"
+        base_sha = _init_repo(repo)
+        clone = self.tmp / "clone-e2e"
+        _git(self.tmp, "clone", str(repo), str(clone))
+        _git(clone, "remote", "remove", "origin")
+        self.assertEqual(_git(clone, "remote").stdout.strip(), "")
+
+        _git(clone, "checkout", "-b", "fix/e2e")
+        (clone / "README.md").write_text("branch change\n", encoding="utf-8")
+        _git(clone, "add", "README.md")
+        _git(clone, "commit", "-m", "branch work")
+        old_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        store, row = self._make_store_and_row(repo, clone, "fix/e2e", base_sha)
+        sa = autopilot._sa(row)
+        ap = autopilot._ap(sa)
+        self.assertIsNone(autopilot._branch_ready(row, ap))
+        self.assertIsNone(autopilot._bring_back(row, ap))
+
+        # Advance main in repo with a conflicting change on README.md
+        (repo / "README.md").write_text("main conflict\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "main conflict")
+        new_main = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        out: dict = {}
+        changed = [
+            {
+                "name": "repo",
+                "repo": str(repo),
+                "clone": str(clone),
+                "branch": "fix/e2e",
+                "base": base_sha,
+                "base_branch": "main",
+            }
+        ]
+        applied = {
+            "ok": False,
+            "code": "rebase_conflict",
+            "detail": "CONFLICT (content): Merge conflict in README.md",
+            "conflicted_files": ["README.md"],
+            "base_sha": new_main,
+            "rebase_commit": old_sha,
+        }
+        handled = autopilot._settle_self_apply_result(
+            self.sr,
+            store,
+            autopilot._Items(self.sr, {}, NOW),
+            row,
+            sa,
+            ap,
+            {"auto_continue": {"enabled": True, "max_attempts": 3}},
+            out,
+            NOW,
+            None,
+            {"repo": str(repo)},
+            changed,
+            applied,
+            None,
+            [],
+            False,
+        )
+        self.assertTrue(handled)
+        updated = store.get_run("run-remed-1")
+        self.assertEqual(updated["status"], "queued")
+        u_sa = autopilot._sa(updated)
+        u_ap = autopilot._ap(u_sa)
+        prompt_text = Path(u_ap["resume"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("git rebase refs/loome/rebase-base", prompt_text)
+        self.assertNotIn("git fetch origin", prompt_text)
+        self.assertIn("do NOT add git remotes", prompt_text)
+
+        # Verify refs/loome/rebase-base exists in remoteless clone and no refs/remotes/* was created
+        self.assertEqual(_git(clone, "remote").stdout.strip(), "")
+        self.assertEqual(_git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes").stdout.strip(), "")
+        self.assertEqual(_git(clone, "rev-parse", "--verify", "refs/loome/rebase-base").stdout.strip(), new_main)
+
+        # Worker runs `git rebase refs/loome/rebase-base` with ZERO out-of-band test fetches
+        reb = subprocess.run(
+            ["git", "-C", str(clone), "rebase", "refs/loome/rebase-base"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(reb.returncode, 0)
+        (clone / "README.md").write_text("main conflict + branch change\n", encoding="utf-8")
+        _git(clone, "add", "README.md")
+        subprocess.run(
+            ["git", "-C", str(clone), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+             "rebase", "--continue"],
+            env={**os.environ, "GIT_EDITOR": "true"},
+            capture_output=True, text=True, check=True,
+        )
+        new_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        self.assertIsNone(autopilot._branch_ready(updated, u_ap))
+        self.assertIsNone(autopilot._bring_back(updated, u_ap))
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/fix/e2e").stdout.strip(), new_sha)
+        # refs/loome/rebase-base was cleaned up best-effort after _bring_back
+        chk_clean = subprocess.run(
+            ["git", "-C", str(clone), "rev-parse", "--verify", "-q", "refs/loome/rebase-base"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(chk_clean.returncode, 0)
+
+    # 6. _launch_self_apply_async scales outer spec["timeout"] above check_timeout * 2 + 1800
+    def test_launch_self_apply_async_scales_outer_timeout(self):
+        import json
+        import self_apply as self_apply_mod
+
+        repo = self.tmp / "repo-timeout"
+        _init_repo(repo)
+        fake_proc = SimpleNamespace(pid=424242)
+        with (
+            mock.patch.object(self_apply_mod, "_resolve_check_timeout", return_value=5400),
+            mock.patch.object(autopilot, "_read_repo_main_head", return_value="deadbeef" * 5),
+            mock.patch.object(autopilot.subprocess, "Popen", return_value=fake_proc),
+            mock.patch.object(autopilot.liveness, "process_started_at", return_value=1.0),
+            mock.patch.object(autopilot.liveness, "boot_time", return_value=1.0),
+        ):
+            autopilot._launch_self_apply_async(
+                self.sr,
+                "run-timeout-1",
+                str(repo),
+                "fix/timeout",
+                repo_name="loome",
+                now=NOW,
+            )
+        spec_path = autopilot.ap_dir(self.sr) / "maintenance" / "self-apply-run-timeout-1.spec.json"
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(spec["timeout"], 5400 * 2 + 1800)
+
+    # 7. _open_batched_regression_item: fingerprint persistence, no cross-fp clobber, WorkItemError resilience
+    def test_open_batched_regression_item_fingerprint_isolation_and_error_handling(self):
+        dp = self.tmp / "data-fp"
+        db = data_mod.Data(dp, no_sync=True)
+        db.ensure()
+
+        auto_conf = SimpleNamespace(
+            project="loome",
+            delivery={
+                "project": "loome",
+                "repositories": {
+                    "loome": {"auto_accept": True},
+                    "disabled-repo": {"auto_accept": False},
+                },
+            },
+            path_of=lambda k: dp if k == "data" else None,
+        )
+        self.assertTrue(autopilot._is_auto_review_repo(auto_conf, "loome"))
+        self.assertFalse(autopilot._is_auto_review_repo(auto_conf, "disabled-repo"))
+
+        wi_a = autopilot._open_batched_regression_item(
+            auto_conf,
+            db,
+            repo_name="loome",
+            head_sha="aaaa111122223333",
+            reason="quiet_window",
+            outcome="failed",
+            full_cmd="sh dev/check.sh --full",
+            tail="FAIL: test_one (dev.tests.test_a.TestA)\n",
+            state={"last_full_sha": "00001111"},
+            pending_commits=["aaaa1111"],
+            pending_items=[],
+        )
+        wi_b = autopilot._open_batched_regression_item(
+            auto_conf,
+            db,
+            repo_name="loome",
+            head_sha="bbbb111122223333",
+            reason="quiet_window",
+            outcome="failed",
+            full_cmd="sh dev/check.sh --full",
+            tail="FAIL: test_two (dev.tests.test_b.TestB)\n",
+            state={"last_full_sha": "00001111"},
+            pending_commits=["bbbb1111"],
+            pending_items=[],
+        )
+        self.assertIsNotNone(wi_a)
+        self.assertIsNotNone(wi_b)
+        self.assertNotEqual(wi_a, wi_b)
+
+        q = work_items_mod.WorkItems(db, "loome", None, delivery_cfg=auto_conf.delivery)
+        by_id = {i["_id"]: i for i in q.all()}
+        self.assertEqual(by_id[wi_a]["status"], "ready")
+        self.assertTrue(by_id[wi_a]["auto_start"])
+        self.assertTrue(by_id[wi_a].get("batched_fingerprint"))
+        self.assertIn("sh dev/check.sh --full", by_id[wi_a]["repro"]["evidence"])
+        self.assertEqual(by_id[wi_b]["status"], "ready")
+        self.assertTrue(by_id[wi_b]["auto_start"])
+        self.assertTrue(by_id[wi_b].get("batched_fingerprint"))
+        self.assertNotEqual(by_id[wi_a]["batched_fingerprint"], by_id[wi_b]["batched_fingerprint"])
+
+        # Graceful handling when q.decide raises WorkItemError
+        with mock.patch.object(work_items_mod.WorkItems, "decide", side_effect=work_items_mod.WorkItemError("closed")):
+            wi_c = autopilot._open_batched_regression_item(
+                auto_conf,
+                db,
+                repo_name="loome",
+                head_sha="cccc111122223333",
+                reason="quiet_window",
+                outcome="failed",
+                full_cmd="sh dev/check.sh --full",
+                tail="FAIL: test_three (dev.tests.test_c.TestC)\n",
+                state={"last_full_sha": "00001111"},
+                pending_commits=["cccc1111"],
+                pending_items=[],
+            )
+        self.assertIsNotNone(wi_c)
+        self.assertNotIn(wi_c, (wi_a, wi_b))
+
 
 if __name__ == "__main__":
     unittest.main()
