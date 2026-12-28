@@ -614,6 +614,50 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
         self.assertIsNotNone(wi_c)
         self.assertNotIn(wi_c, (wi_a, wi_b))
 
+    # 8. _open_batched_regression_item files under host project_slug when it differs from repo_conf.project
+    def test_open_batched_regression_item_uses_host_project_slug_over_repo_conf(self):
+        dp = self.tmp / "data-host-proj"
+        db = data_mod.Data(dp, no_sync=True)
+        db.ensure()
+
+        repo_conf = SimpleNamespace(
+            project="loome",
+            delivery={
+                "project": "loome",
+                "repositories": {
+                    "loome": {"auto_accept": {"enabled": True}},
+                },
+            },
+            path_of=lambda k: dp if k == "data" else None,
+        )
+        wi_id = autopilot._open_batched_regression_item(
+            repo_conf,
+            db,
+            repo_name="loome",
+            project_slug="workspace-proj",
+            head_sha="dddd111122223333",
+            reason="quiet_window",
+            outcome="failed",
+            full_cmd="sh dev/check.sh --full",
+            tail="FAIL: test_host_proj (dev.tests.test_x.TestX)\n",
+            state={"last_full_sha": "00001111"},
+            pending_commits=["dddd1111"],
+            pending_items=[],
+        )
+        self.assertIsNotNone(wi_id)
+
+        host_q = work_items_mod.WorkItems(db, "workspace-proj", None, delivery_cfg=repo_conf.delivery)
+        ready_items = host_q.list(None, None, ready=True, auto_start=True)
+        self.assertEqual([i["id"] for i in ready_items], [wi_id])
+        self.assertEqual(ready_items[0]["status"], "ready")
+        self.assertTrue(ready_items[0]["auto_start"])
+        stored = [i for i in host_q.all() if i["_id"] == wi_id]
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["project"], "workspace-proj")
+
+        loome_q = work_items_mod.WorkItems(db, "loome", None, delivery_cfg=repo_conf.delivery)
+        self.assertEqual(loome_q.list(None, None, ready=True, auto_start=True), [])
+
 
 if __name__ == "__main__":
     unittest.main()

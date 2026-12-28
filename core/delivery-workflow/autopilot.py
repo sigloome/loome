@@ -9360,6 +9360,7 @@ def _open_batched_regression_item(
     *,
     repo_name: str,
     repo_path: str | Path | None = None,
+    project_slug: str | None = None,
     head_sha: str,
     reason: str,
     outcome: str,
@@ -9380,9 +9381,10 @@ def _open_batched_regression_item(
             target_db = data_mod.Data(dp, no_sync=True)
     if target_db is None:
         return None
+    effective_project = project_slug or (conf.project if conf else None)
     q = work_items_mod.WorkItems(
         target_db,
-        conf.project if conf else None,
+        effective_project,
         None,
         delivery_cfg=conf.delivery if conf else None,
     )
@@ -9707,6 +9709,8 @@ def _poll_batched_full_suite_workers(
     ready_reconcile_db: Any,
     now: dt.datetime,
     summary: dict[str, Any],
+    *,
+    project_slug: str | None = None,
 ) -> set[str]:
     """Poll active detached batched full-suite workers; reap finished ones and return live repo names."""
     import full_suite_batch
@@ -9814,6 +9818,7 @@ def _poll_batched_full_suite_workers(
                 ready_reconcile_db,
                 repo_name=repo_name,
                 repo_path=target_repo_path,
+                project_slug=project_slug,
                 head_sha=head_sha,
                 reason=reason,
                 outcome=outcome,
@@ -9858,10 +9863,21 @@ def _batched_full_suite_phase(
         return
     import full_suite_batch
 
+    raw_proj = project_root() if callable(project_root) else project_root
+    proj_root = Path(raw_proj) if raw_proj else None
+    host_project: str | None = None
+    if proj_root is not None and proj_root.is_dir():
+        try:
+            host_project = delivery_config.load(cwd=proj_root, ignore_env=True).project
+        except delivery_config.ConfigError:
+            host_project = None
+
     targets = _batched_full_suite_repos(resolve_repo, project_root)
     targets_by_name = {entry[0]: entry for entry in targets}
     summary: dict[str, Any] = {"repos": {}, "ran": [], "skipped": [], "failed": []}
-    live_repos = _poll_batched_full_suite_workers(sr, targets_by_name, ready_reconcile_db, now, summary)
+    live_repos = _poll_batched_full_suite_workers(
+        sr, targets_by_name, ready_reconcile_db, now, summary, project_slug=host_project
+    )
     due = _periodic_due(sr, "batched_full_suite", interval_s, now)
     if not due and not summary["ran"] and not summary["failed"]:
         return
@@ -9920,6 +9936,7 @@ def _batched_full_suite_phase(
                         ready_reconcile_db,
                         repo_name=repo_name,
                         repo_path=repo_path,
+                        project_slug=host_project,
                         head_sha=head_sha,
                         reason=decision["reason"],
                         outcome=outcome,
