@@ -344,6 +344,50 @@ class ReleaseFlowWI03bf1747Tests(unittest.TestCase):
         self.assertEqual(self.run_check_gate("--evidence", str(ev_path), "--phase", "completed",
                                              "--work-item", target["alias"]).returncode, 1)
 
+        # Re-escalating WHILE esc_post2 is still open reuses esc_post2 (does NOT revert to closed esc_post)
+        esc_post3 = self.ok(
+            "gate", "checks", "escalate", "--evidence", str(ev_path),
+            "--id", "RC-POST", "--work-item", target["alias"],
+            "--reason", "Still investigating", "--by", "alice",
+        )
+        self.assertEqual(esc_post3["work_item"]["id"], esc_post2["work_item"]["id"])
+        self.assertEqual(self.run_check_gate("--evidence", str(ev_path), "--phase", "completed",
+                                             "--work-item", target["alias"]).returncode, 1)
+
+        # Close esc_post3 so subsequent checks exercise release_checks directly
+        self.db.update(esc_post3["work_item"]["id"], {"status": "done"})
+
+        # gate checks record: empty proof and unknown check id fail cleanly
+        self.fails("gate", "checks", "record", "--evidence", str(ev_path),
+                   "--id", "RC-POST", "--status", "passed", "--proof", "   ", code=2)
+        self.fails("gate", "checks", "record", "--evidence", str(ev_path),
+                   "--id", "RC-UNKNOWN", "--status", "passed", "--proof", "ok", code=1)
+
+        # gate checks record --status failed keeps completed blocked with proof
+        self.ok("gate", "checks", "record", "--evidence", str(ev_path),
+                "--id", "RC-POST", "--status", "failed", "--proof", "row_count=0", "--by", "alice")
+        cg_fail = self.run_check_gate("--evidence", str(ev_path), "--phase", "completed",
+                                      "--work-item", target["alias"])
+        self.assertEqual(cg_fail.returncode, 1)
+        self.assertIn("row_count=0", cg_fail.stdout)
+
+        # gate checks record --status passed unblocks completed (RC-WARN still warns)
+        self.ok("gate", "checks", "record", "--evidence", str(ev_path),
+                "--id", "RC-POST", "--status", "passed", "--proof", "row_count=42", "--by", "alice")
+        cg_pass = self.run_check_gate("--evidence", str(ev_path), "--phase", "completed",
+                                      "--work-item", target["alias"])
+        self.assertEqual(cg_pass.returncode, 0, cg_pass.stdout + cg_pass.stderr)
+        self.assertIn("RC-WARN", cg_pass.stderr)
+
+        # Malformed non-string work_item in gate-evidence.json fails closed cleanly (no TypeError crash)
+        ev_data = json.loads(ev_path.read_text(encoding="utf-8"))
+        ev_data["evidence"]["release_checks"]["RC-POST"] = {"status": "escalated", "work_item": 12345}
+        write_json(ev_path, ev_data)
+        cg_bad_ref = self.run_check_gate("--evidence", str(ev_path), "--phase", "completed",
+                                         "--work-item", target["alias"])
+        self.assertEqual(cg_bad_ref.returncode, 1)
+        self.assertIn("invalid_ref", cg_bad_ref.stdout)
+
         # Duplicate ID rejected in manifest validation
         with self.assertRaises(rc_mod.ReleaseCheckError):
             rc_mod.validate_manifest({
@@ -399,24 +443,26 @@ class ReleaseFlowWI03bf1747Tests(unittest.TestCase):
                          "--unblock-delay", "14d")
         self.assertEqual(linked["unblock_delay"], "14d")
 
-        # Also add a deferred downstream item with unblock_delay
+        # Also add a deferred downstream item and an intake downstream item with unblock_delay
         deferred_wi = self._add_wi("def-1", "Deferred cleanup", "--type", "chore", "--unblock-delay", "14d")
         self.ok("work-item", "decide", deferred_wi["alias"], "--decision", "defer",
                 "--reason", "wait for release", "--by", "alice")
         self.ok("work-item", "link", deferred_wi["alias"], "depends_on", upstream["alias"])
+        intake_wi = self._add_wi("int-1", "Intake delayed cleanup", "--type", "chore",
+                                 "--depends-on", upstream["alias"], "--unblock-delay", "14d")
 
         # Upstream open -> nothing set
         self.assertEqual(callbacks_mod._run_unblock(self.db, [upstream["id"]]), [])
         self.assertIsNone(self.db.get(downstream["id"])["data"].get("revisit_at"))
 
-        # Upstream released recently -> revisit_at set for both ready and deferred items, withheld from unblocked
+        # Upstream released recently -> revisit_at set for ready, deferred, and intake items; withheld from unblocked
         recent = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         self.db.update(upstream["id"], {"status": "released", "released_at": recent})
         self.assertEqual(callbacks_mod._run_unblock(self.db, [upstream["id"]]), [])
         expected_iso = (dt.datetime.fromisoformat(recent.replace("Z", "+00:00")) + dt.timedelta(days=14)).strftime(
             "%Y-%m-%dT%H:%M:%SZ"
         )
-        for wid in (downstream["id"], deferred_wi["id"]):
+        for wid in (downstream["id"], deferred_wi["id"], intake_wi["id"]):
             rec = self.db.get(wid)["data"]
             self.assertEqual(rec["revisit_at"], expected_iso)
             self.assertEqual(rec["unblock_delay_anchor"], recent)

@@ -121,7 +121,7 @@ def validate_manifest(data: Any, path: Path | None = None) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise ReleaseCheckError(f"release checks manifest{where} must be a JSON object", "invalid")
     ver = data.get("schema_version")
-    if ver != SCHEMA_VERSION:
+    if ver != SCHEMA_VERSION or isinstance(ver, bool):
         raise ReleaseCheckError(
             f"release checks manifest{where}: schema_version must be {SCHEMA_VERSION} (got {ver!r})",
             "invalid",
@@ -188,10 +188,13 @@ def _outcomes_from_evidence(evidence_data: dict[str, Any] | None) -> dict[str, d
 
 def _is_work_item_closed(db, ref: str, *, allow_released: bool = False) -> tuple[bool, str | None]:
     """Return `(is_closed, status_or_error)` for an escalated work item."""
-    if db is None or not ref:
+    clean_ref = gates.valid_work_item_ref(ref)
+    if clean_ref is None:
+        return False, "invalid_ref"
+    if db is None:
         return False, None
     try:
-        rec = db.get(ref)
+        rec = db.get(clean_ref)
     except data_mod.DataError as exc:
         return False, exc.code
     if rec.get("kind") != "work_item":
@@ -220,8 +223,11 @@ def evaluate_checks(
     - `released`: checks with `when == "pre_release"`. `post_deploy` checks never block `released`.
     - `completed`: checks with `when in ("pre_release", "post_deploy")`.
       - `mode == "block"`: passes if `status == "passed"` with non-empty `evidence`, or
-        `status == "escalated"` with a linked `work_item` in `COMPLETION_CLOSED_STATES`.
-      - `mode == "warn"`: missing or non-passed emits `WARN` without blocking.
+        `status == "escalated"` with a linked `work_item` closed (`CLOSED_PRE_RELEASE_STATES`
+        including `released` for `when == "pre_release"`; `COMPLETION_CLOSED_STATES` excluding
+        `released` for `when == "post_deploy"`).
+      - `mode == "warn"`: missing or non-passed emits `WARN` without blocking (a closed escalated
+        `work_item` clears the warning).
     """
     if not manifest or phase not in ("released", "completed"):
         return [], []
@@ -246,14 +252,14 @@ def evaluate_checks(
         if status == "escalated":
             wi_ref = outcome.get("work_item") if outcome else None
             is_pre = chk.get("when") == "pre_release"
-            closed, wi_st = _is_work_item_closed(db, wi_ref, allow_released=is_pre) if wi_ref else (False, None)
+            closed, wi_st = _is_work_item_closed(db, wi_ref, allow_released=is_pre) if wi_ref is not None else (False, None)
+            if wi_ref is not None and closed:
+                continue
             if mode == "block":
-                if wi_ref and closed:
-                    continue
-                detail = f"escalated to {wi_ref} ({wi_st or 'open'})" if wi_ref else "escalated without work_item"
+                detail = f"escalated to {wi_ref} ({wi_st or 'open'})" if wi_ref is not None else "escalated without work_item"
                 blocks.append(f"{cid}{title} [{chk['when']}/{mode}]: {detail}")
             else:
-                detail = f"escalated to {wi_ref} ({wi_st or 'open'})" if wi_ref else "escalated"
+                detail = f"escalated to {wi_ref} ({wi_st or 'open'})" if wi_ref is not None else "escalated"
                 warns.append(f"WARN release-check {cid}{title} [{chk['when']}/{mode}]: {detail}")
             continue
 
@@ -400,21 +406,24 @@ def escalate_check(
 ) -> dict[str, Any]:
     """Escalate a release check into an independent work item and record `status: escalated`.
 
-    Links `derived_from` -> target work item. If check `mode == "block"`, also links `blocks_completion`
-    -> target work item so `completed` remains blocked until the escalated work item is closed.
+    Links `derived_from` -> target work item. If check `mode == "block"`, links `blocks_release`
+    for `when == "pre_release"` checks or `blocks_completion` for `when == "post_deploy"` checks.
     """
     reason_clean = (reason or "").strip()
     if not reason_clean:
         raise ReleaseCheckError("escalating a release check requires non-empty --reason", "usage")
+    clean_target_ref = gates.valid_work_item_ref(work_item_ref)
+    if clean_target_ref is None:
+        raise ReleaseCheckError(f"invalid work_item reference: {work_item_ref!r}", "usage")
     mpath = resolve_manifest_path(evidence_path, checks_path)
     manifest = load_manifest(mpath, required=True)
     known = {c["id"]: c for c in manifest.get("checks") or []}
     if check_id not in known:
         raise ReleaseCheckError(f"unknown check id {check_id!r} in {mpath}", "not_found")
     chk = known[check_id]
-    target = db.get(work_item_ref)
+    target = db.get(clean_target_ref)
     if target.get("kind") != "work_item":
-        raise ReleaseCheckError(f"{work_item_ref!r} is a {target.get('kind')}, not a work_item", "usage")
+        raise ReleaseCheckError(f"{clean_target_ref!r} is a {target.get('kind')}, not a work_item", "usage")
 
     data = gates.read_evidence(evidence_path)
     ev = data.setdefault("evidence", {})
@@ -425,7 +434,6 @@ def escalate_check(
         raise ReleaseCheckError(f"evidence {evidence_path}: 'evidence.release_checks' must be a JSON object", "invalid")
 
     import argparse
-    import data as data_mod
     import work_items as work_items_mod
 
     wi_title = (title or "").strip() or f"Follow-up release check {check_id}: {chk.get('title') or chk['verify'][:60]}"
@@ -440,24 +448,34 @@ def escalate_check(
 
     wi_svc = work_items_mod.WorkItems(db, project, rules, delivery_cfg=delivery_cfg)
     base_ref = f"release-check:{target['id']}:{check_id}"
+    allow_released = chk["when"] == "pre_release"
+    closed_set = (
+        work_items_mod.CLOSED_PRE_RELEASE_STATES
+        if allow_released
+        else work_items_mod.COMPLETION_CLOSED_STATES
+    )
     esc_ref = base_ref
-    # If a previous escalated work item with the deterministic ref is already closed, allocate a
-    # fresh ref so re-escalation creates a new open work item instead of silently resolving.
+    # Reuse the currently escalated open work item if one exists; otherwise if base_ref
+    # points to a closed work item, allocate a fresh unique ref so re-escalation opens a new item.
     prev_outcome = rc.get(check_id) if isinstance(rc.get(check_id), dict) else None
-    if prev_outcome and prev_outcome.get("work_item"):
-        prev_closed, _ = _is_work_item_closed(
-            db, prev_outcome["work_item"], allow_released=(chk["when"] == "pre_release")
-        )
-        if prev_closed:
-            esc_ref = f"{base_ref}:{uuid.uuid4().hex[:8]}"
-    else:
+    prev_ref = gates.valid_work_item_ref(prev_outcome.get("work_item")) if prev_outcome else None
+    reused_open = False
+    if prev_ref is not None:
+        try:
+            prev_rec = db.get(prev_ref)
+        except data_mod.DataError:
+            prev_rec = None
+        if prev_rec and prev_rec.get("kind") == "work_item":
+            prev_data = prev_rec.get("data") or {}
+            prev_st = prev_data.get("status") or prev_data.get("state") or "intake"
+            if prev_st not in closed_set and isinstance(prev_data.get("ref"), str) and prev_data["ref"]:
+                esc_ref = prev_data["ref"]
+                reused_open = True
+            elif prev_st in closed_set:
+                esc_ref = f"{base_ref}:{uuid.uuid4().hex[:8]}"
+    if not reused_open and esc_ref == base_ref:
         for existing in wi_svc.all():
             if existing.get("source") == "manual" and existing.get("ref") == base_ref:
-                closed_set = (
-                    work_items_mod.CLOSED_PRE_RELEASE_STATES
-                    if chk["when"] == "pre_release"
-                    else work_items_mod.COMPLETION_CLOSED_STATES
-                )
                 if existing.get("status") in closed_set:
                     esc_ref = f"{base_ref}:{uuid.uuid4().hex[:8]}"
                 break

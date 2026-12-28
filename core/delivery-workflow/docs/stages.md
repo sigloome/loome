@@ -125,7 +125,7 @@ Lightweight checks that do not warrant their own `work_item` live in `release-ch
       "id": "RC-1",
       "when": "pre_release",
       "mode": "block",
-      "verify": "<read-only command, CLS/SQL query, or verification instruction>",
+      "verify": "<read-only command, log/SQL query, or verification instruction>",
       "fallback": "<optional rollback / escalation guidance>",
       "title": "<optional short label>"
     }
@@ -138,7 +138,7 @@ Execution outcomes are stored in `gate-evidence.json` under `evidence.release_ch
 - `delivery.py gate checks add --evidence <gate-evidence.json> --id RC-1 --when pre_release|post_deploy --mode block|warn --verify "<cmd>" [--fallback "<text>"] [--title "<label>"]`
 - `delivery.py gate checks list --evidence <gate-evidence.json>`
 - `delivery.py gate checks record --evidence <gate-evidence.json> --id RC-1 --status passed|failed --proof "<proof>" [--by <who>]`
-- `delivery.py gate checks escalate --evidence <gate-evidence.json> --id RC-1 --work-item <WI-ref> --reason "<why>" [--by <who>]` — creates a follow-up `work_item` (`derived_from` target; if `mode == "block"`, also links `blocks_completion` to target) and records `status: "escalated"` + `work_item`.
+- `delivery.py gate checks escalate --evidence <gate-evidence.json> --id RC-1 --work-item <WI-ref> --reason "<why>" [--by <who>]` — creates a follow-up `work_item` (`derived_from` target; if `mode == "block"`, links `blocks_release` for `when == "pre_release"` or `blocks_completion` for `when == "post_deploy"`) and records `status: "escalated"` + `work_item`.
 
 On `released`, only `when == "pre_release"` checks are enforced (`post_deploy` never blocks `released`). On `completed`, both `pre_release` and `post_deploy` checks are enforced; a `mode == "block"` check passes when `status == "passed"` with non-empty `evidence`, or when `status == "escalated"` and the linked `work_item` is closed. When no `release-checks.json` exists, existing gate flows behave unchanged.
 

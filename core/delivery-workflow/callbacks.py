@@ -965,10 +965,10 @@ def _delay_anchor_iso(rec_map: dict[str, dict], dep_ids: list[str], fallback_iso
 def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
     """Find ready work items depending on `subject_ids` that now have no unresolved blockers.
 
-    For downstream items carrying `unblock_delay` (`ready` or `deferred`), once ALL `depends_on`
-    upstreams are resolved, idempotently compute and persist `revisit_at = anchor + unblock_delay`
-    (where `anchor` is the latest upstream `released_at` / `done_at` / `updated_at` / `now`).
-    While `revisit_at > now`, the item is withheld from `unblocked`.
+    For downstream items carrying `unblock_delay` in any open state (`intake`, `needs_info`, `ready`,
+    `deferred`, etc.), once ALL `depends_on` upstreams are resolved, idempotently compute and persist
+    `revisit_at = anchor + unblock_delay` (where `anchor` is the latest upstream `released_at` /
+    `done_at` / `updated_at` / `now`). While `revisit_at > now`, the item is withheld from `unblocked`.
     """
     candidate_ids: list[str] = []
     for sid in subject_ids:
@@ -990,7 +990,7 @@ def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
         except (DataError, work_items_mod.WorkItemError):
             continue
         st = item.get("status")
-        if st == "ready" or (st == "deferred" and item.get("unblock_delay")):
+        if st == "ready" or (st in work_items_mod.OPEN_STATES and item.get("unblock_delay")):
             loaded.append(item)
     if not loaded:
         return []
