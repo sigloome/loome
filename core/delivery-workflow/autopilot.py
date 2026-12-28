@@ -1845,7 +1845,8 @@ def _is_own_brought_rebase(repo: str | Path, have_sha: str, ap: dict) -> bool:
 def _repo_fork_point(repo: str | Path, have_sha: str, base: str | None,
                      base_branch: str | None = None) -> str | None:
     """Return the closest merge-base commit where `have_sha` diverges from `repo`'s base branch
-    (or `base`). Candidates are ranked by minimum distance (`rev-list --count mb..have_sha`)."""
+    (or `base`). When `base_branch` is set, inspect only its local and origin refs so a branch
+    rebased onto a different branch with extra commits cannot pass."""
     if not _HEX_SHA_RE.match(have_sha):
         return None
     if base and not _HEX_SHA_RE.match(base):
@@ -1853,18 +1854,19 @@ def _repo_fork_point(repo: str | Path, have_sha: str, base: str | None,
     candidates: list[str] = []
     if base_branch:
         candidates.extend((f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"))
-    sym = _git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
-    if sym is not None and sym.returncode == 0:
-        name = sym.stdout.strip()
-        if name.startswith("origin/"):
-            short = name[len("origin/"):]
-            for ref in (f"refs/heads/{short}", f"refs/remotes/origin/{short}"):
-                if ref not in candidates:
-                    candidates.append(ref)
-    for ref in ("refs/heads/main", "refs/heads/master",
-                "refs/remotes/origin/main", "refs/remotes/origin/master"):
-        if ref not in candidates:
-            candidates.append(ref)
+    else:
+        sym = _git(repo, "symbolic-ref", "--short", "-q", "refs/remotes/origin/HEAD")
+        if sym is not None and sym.returncode == 0:
+            name = sym.stdout.strip()
+            if name.startswith("origin/"):
+                short = name[len("origin/"):]
+                for ref in (f"refs/heads/{short}", f"refs/remotes/origin/{short}"):
+                    if ref not in candidates:
+                        candidates.append(ref)
+        for ref in ("refs/heads/main", "refs/heads/master",
+                    "refs/remotes/origin/main", "refs/remotes/origin/master"):
+            if ref not in candidates:
+                candidates.append(ref)
     best_mb: str | None = None
     best_dist: int | None = None
     seen_mbs: set[str] = set()
@@ -1905,37 +1907,56 @@ def _repo_fork_point(repo: str | Path, have_sha: str, base: str | None,
     return None
 
 
-def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str) -> Counter[str] | None:
-    """Compute stable patch-id counts for every commit in `start_sha..end_sha`.
+def _neutral_git_bytes(repo_dir: str | Path, *args: str,
+                       input_bytes: bytes | None = None,
+                       timeout: int = 60) -> subprocess.CompletedProcess | None:
+    """Run git with neutralized config, scrubbed env, and bytes I/O."""
+    cmd = ["git", "-C", str(repo_dir), *_neutral(), *args]
+    try:
+        return subprocess.run(
+            cmd,
+            input=input_bytes,
+            capture_output=True,
+            stdin=None if input_bytes is not None else subprocess.DEVNULL,
+            timeout=timeout,
+            env=_save_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str,
+                      *, expected_count: int | None = None) -> list[str] | None:
+    """Compute ordered stable verbatim patch-ids for every commit in `start_sha..end_sha`.
     Fails closed (None) if SHAs are invalid, the range is empty, contains merges,
-    or includes any commit whose diff yields no patch-id (e.g. an empty commit)."""
+    exceeds/misses `expected_count`, or includes any commit with no patch-id."""
     if not (_HEX_SHA_RE.match(start_sha) and _HEX_SHA_RE.match(end_sha)):
         return None
     rev_range = f"{start_sha}..{end_sha}"
-    revs = _git(repo_dir, "rev-list", "--reverse", rev_range)
+    revs = _neutral_git_bytes(repo_dir, "rev-list", "--reverse", rev_range)
     if revs is None or revs.returncode != 0:
         return None
-    all_commits = [line.strip() for line in revs.stdout.splitlines() if line.strip()]
-    if not all_commits:
+    all_commits = [line.decode("ascii", errors="ignore").strip() for line in revs.stdout.splitlines() if line.strip()]
+    if not all_commits or (expected_count is not None and len(all_commits) != expected_count):
         return None
-    non_merges = _git(repo_dir, "rev-list", "--no-merges", "--reverse", rev_range)
+    non_merges = _neutral_git_bytes(repo_dir, "rev-list", "--no-merges", "--reverse", rev_range)
     if non_merges is None or non_merges.returncode != 0:
         return None
-    nm_commits = [line.strip() for line in non_merges.stdout.splitlines() if line.strip()]
+    nm_commits = [line.decode("ascii", errors="ignore").strip() for line in non_merges.stdout.splitlines() if line.strip()]
     if len(nm_commits) != len(all_commits):
         return None
-    expected_commits = set(nm_commits)
-    # Use `git log --format=commit %H -p` (no message body, no ext-diff, no textconv)
+    # Use `git log --format=commit %H -p` (no message body, no ext-diff, no textconv, no color)
     # with neutral diff settings and bytes output so repo-local config, commit message
     # text, or non-UTF-8 content cannot distort patch-ids, run commands, or crash.
-    log_cmd = [
-        "git", "-C", str(repo_dir),
-        *_neutral(),
+    log_proc = _neutral_git_bytes(
+        repo_dir,
+        "-c", "color.ui=false",
         "-c", "diff.noprefix=false",
         "-c", "diff.mnemonicPrefix=false",
         "-c", "diff.algorithm=myers",
         "-c", "diff.renames=true",
         "log",
+        "--no-color",
         "--format=commit %H",
         "-p",
         "--no-merges",
@@ -1945,51 +1966,33 @@ def _commit_patch_ids(repo_dir: str | Path, start_sha: str, end_sha: str) -> Cou
         "-U3",
         "--reverse",
         rev_range,
-    ]
-    try:
-        log_proc = subprocess.run(
-            log_cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=60, env=_save_env()
-        )
-    except (OSError, subprocess.SubprocessError):
+    )
+    if log_proc is None or log_proc.returncode != 0 or not log_proc.stdout:
         return None
-    if log_proc.returncode != 0 or not log_proc.stdout:
+    pid = _neutral_git_bytes(repo_dir, "patch-id", "--verbatim", input_bytes=log_proc.stdout)
+    if pid is None or pid.returncode != 0:
         return None
-    try:
-        pid = subprocess.run(
-            ["git", "patch-id", "--stable"],
-            input=log_proc.stdout,
-            capture_output=True,
-            timeout=60,
-            env=_save_env(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if pid.returncode != 0:
-        return None
-    counts: Counter[str] = Counter()
-    seen_commits: set[str] = set()
+    by_commit: dict[str, str] = {}
     for raw_line in pid.stdout.splitlines():
         parts = raw_line.decode("ascii", errors="ignore").split()
         if len(parts) < 2:
             continue
         patch_id, commit_sha = parts[0], parts[1]
-        if not _HEX_SHA_RE.match(patch_id):
-            continue
-        counts[patch_id] += 1
-        seen_commits.add(commit_sha)
-    if seen_commits != expected_commits or sum(counts.values()) != len(expected_commits):
+        if not _HEX_SHA_RE.match(patch_id) or commit_sha in by_commit:
+            return None
+        by_commit[commit_sha] = patch_id
+    if set(by_commit) != set(nm_commits):
         return None
-    return counts
+    return [by_commit[sha] for sha in nm_commits]
 
 
 def _is_own_rebased_in_repo(repo: str | Path, clone: str | Path, have_sha: str,
                             head_sha: str, base: str | None, ap: dict,
                             base_branch: str | None = None) -> bool:
-    """True (fail-closed) when `repo`'s branch holds the exact patch-equivalent commit set
-    from `clone` after a rebase in `repo` onto `base` or a descendant of `base`:
+    """True (fail-closed) when `repo`'s branch holds the exact ordered verbatim patch-equivalent
+    commit sequence from `clone` after a rebase in `repo` onto `base` or a descendant of `base`:
     `brought_back_shas[repo]` exists, `clone`'s HEAD exactly matches the brought-back clone
-    SHA, `base` is an ancestor of `repo`'s fork point, and neither side has merges or empty
-    commits."""
+    SHA, and neither side has merges or empty commits."""
     brought = ap.get("brought_back_shas")
     expected = brought.get(str(repo)) if isinstance(brought, dict) else None
     if not expected or not base:
@@ -2010,12 +2013,7 @@ def _is_own_rebased_in_repo(repo: str | Path, clone: str | Path, have_sha: str,
     fork_point = _repo_fork_point(repo, have_sha, base, base_branch=base_branch)
     if not fork_point:
         return False
-    anc = _git(repo, "merge-base", "--is-ancestor", base, fork_point)
-    if anc is None or anc.returncode != 0:
-        return False
-    repo_ids = _commit_patch_ids(repo, fork_point, have_sha)
-    if repo_ids is None:
-        return False
+    repo_ids = _commit_patch_ids(repo, fork_point, have_sha, expected_count=len(clone_ids))
     return repo_ids == clone_ids
 
 
