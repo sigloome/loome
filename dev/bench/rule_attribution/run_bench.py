@@ -180,7 +180,10 @@ def evaluate_pipeline(name: str, fn, cases: list[dict], gates: dict, bench_repea
     drr = sum(dead_flags) / len(dead_flags) if dead_flags else 0.0
     precision = attr_tp / (attr_tp + attr_fp) if (attr_tp + attr_fp) > 0 else 1.0
     seeded_rate = seeded_caught / seeded_total if seeded_total else 1.0
-    exact_acc = sum(1 for v in per_case.values() if v["match"]) / len(cases)
+    denom = len(cases)
+    exact_acc = sum(1 for v in per_case.values() if v["match"]) / denom if denom else 0.0
+    avg_days = total_time_days / denom if denom else 0.0
+    avg_cost = total_cost / denom if denom else 0.0
 
     gate_pass = (
         fer <= gates["max_false_eviction_rate"]
@@ -199,8 +202,8 @@ def evaluate_pipeline(name: str, fn, cases: list[dict], gates: dict, bench_repea
         "exact_verdict_accuracy": round(exact_acc, 4),
         "seeded_regression_catch_rate": round(seeded_rate, 4),
         "premature_shadow_retire": premature_retire,
-        "avg_time_to_verdict_days": round(total_time_days / len(cases), 2),
-        "avg_compute_cost_units": round(total_cost / len(cases), 2),
+        "avg_time_to_verdict_days": round(avg_days, 2),
+        "avg_compute_cost_units": round(avg_cost, 2),
         "ms_per_1k_cases": round(ms_per_1k, 2),
         "gate_pass": gate_pass,
         "failures": failures,

@@ -1260,6 +1260,144 @@ def health_summary(
 
 # --- four-signal prompt rule evaluation (RFC §9.3, B1 winner) -----------------
 
+RULE_EVAL_MODES = ("v2", "v3")
+
+
+def _as_dict(value, field: str) -> dict | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise AssetError(f"{field} must be a JSON object", "invalid")
+    return value
+
+
+def _as_int(value, field: str, *, default: int = 0, min_value: int | None = None) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise AssetError(f"{field} must be an integer", "invalid")
+    if min_value is not None and value < min_value:
+        raise AssetError(f"{field} must be >= {min_value}", "invalid")
+    return value
+
+
+def _as_float(value, field: str, *, default: float = 0.0, min_value: float | None = None) -> float:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise AssetError(f"{field} must be a finite number", "invalid")
+    out = float(value)
+    if not math.isfinite(out):
+        raise AssetError(f"{field} must be a finite number", "invalid")
+    if min_value is not None and out < min_value:
+        raise AssetError(f"{field} must be >= {min_value}", "invalid")
+    return out
+
+
+def _as_float_list(value, field: str) -> list[float]:
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise AssetError(f"{field} must be a list of numbers", "invalid")
+    out: list[float] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise AssetError(f"{field}[{idx}] must be a finite number", "invalid")
+        fv = float(item)
+        if not math.isfinite(fv):
+            raise AssetError(f"{field}[{idx}] must be a finite number", "invalid")
+        out.append(fv)
+    return out
+
+
+def _validate_rule_eval_params(
+    *,
+    budget_chars: int,
+    budget_tokens: int,
+    warning_ratio: float,
+    shadow_min_days: int,
+    shadow_max_days: int,
+    quiet_days: int,
+) -> None:
+    if isinstance(budget_chars, bool) or not isinstance(budget_chars, int) or budget_chars <= 0:
+        raise AssetError(f"budget_chars must be a positive integer (got {budget_chars!r})", "usage")
+    if isinstance(budget_tokens, bool) or not isinstance(budget_tokens, int) or budget_tokens <= 0:
+        raise AssetError(f"budget_tokens must be a positive integer (got {budget_tokens!r})", "usage")
+    if (
+        isinstance(warning_ratio, bool)
+        or not isinstance(warning_ratio, (int, float))
+        or not math.isfinite(float(warning_ratio))
+        or not (0.0 < float(warning_ratio) <= 1.0)
+    ):
+        raise AssetError(f"warning_ratio must be in (0, 1] (got {warning_ratio!r})", "usage")
+    if isinstance(shadow_min_days, bool) or not isinstance(shadow_min_days, int) or shadow_min_days < 1:
+        raise AssetError(f"shadow_min_days must be >= 1 (got {shadow_min_days!r})", "usage")
+    if isinstance(shadow_max_days, bool) or not isinstance(shadow_max_days, int) or shadow_max_days < shadow_min_days:
+        raise AssetError(
+            f"shadow_max_days ({shadow_max_days!r}) must be >= shadow_min_days ({shadow_min_days!r})",
+            "usage",
+        )
+    if isinstance(quiet_days, bool) or not isinstance(quiet_days, int) or quiet_days < 1:
+        raise AssetError(f"quiet_days must be >= 1 (got {quiet_days!r})", "usage")
+
+
+def _validate_rule_metrics(raw: dict | None, label: str = "metrics") -> dict:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise AssetError(f"{label} must be a JSON object", "invalid")
+    out: dict = {
+        "citations": _as_int(raw.get("citations"), f"{label}.citations", default=0, min_value=0),
+        "overrides": _as_int(raw.get("overrides"), f"{label}.overrides", default=0, min_value=0),
+    }
+    if "unused_days" in raw and raw["unused_days"] is not None:
+        out["unused_days"] = _as_int(raw["unused_days"], f"{label}.unused_days", min_value=0)
+    if "chars" in raw and raw["chars"] is not None:
+        out["chars"] = _as_int(raw["chars"], f"{label}.chars", min_value=0)
+    if "estimated_tokens" in raw and raw["estimated_tokens"] is not None:
+        out["estimated_tokens"] = _as_int(raw["estimated_tokens"], f"{label}.estimated_tokens", min_value=0)
+
+    origin = _as_dict(raw.get("origin_signal"), f"{label}.origin_signal")
+    if origin is not None:
+        out["origin_signal"] = {
+            k: _as_int(origin.get(k), f"{label}.origin_signal.{k}", default=0, min_value=0)
+            for k in (
+                "pre_events", "pre_sessions", "post_events", "post_sessions",
+                "control_pre_events", "control_pre_sessions",
+                "control_post_events", "control_post_sessions",
+            )
+        }
+
+    shadow = _as_dict(raw.get("shadow_canary"), f"{label}.shadow_canary")
+    if shadow is not None:
+        out["shadow_canary"] = {
+            "window_days": _as_int(shadow.get("window_days"), f"{label}.shadow_canary.window_days", default=0, min_value=0),
+            "baseline_rate": _as_float(shadow.get("baseline_rate"), f"{label}.shadow_canary.baseline_rate", default=0.0, min_value=0.0),
+            "shadow_events": _as_int(shadow.get("shadow_events"), f"{label}.shadow_canary.shadow_events", default=0, min_value=0),
+            "shadow_sessions": _as_int(shadow.get("shadow_sessions"), f"{label}.shadow_canary.shadow_sessions", default=0, min_value=0),
+        }
+
+    replay = _as_dict(raw.get("replay_ablation"), f"{label}.replay_ablation")
+    if replay is not None:
+        jc = replay.get("judge_calibrated", False)
+        if not isinstance(jc, bool):
+            raise AssetError(f"{label}.replay_ablation.judge_calibrated must be a boolean", "invalid")
+        out["replay_ablation"] = {
+            "tasks_total": _as_int(replay.get("tasks_total"), f"{label}.replay_ablation.tasks_total", default=0, min_value=0),
+            "rule_on_pass": _as_int(replay.get("rule_on_pass"), f"{label}.replay_ablation.rule_on_pass", default=0, min_value=0),
+            "rule_off_pass": _as_int(replay.get("rule_off_pass"), f"{label}.replay_ablation.rule_off_pass", default=0, min_value=0),
+            "seeded_regressions_caught": _as_int(
+                replay.get("seeded_regressions_caught"), f"{label}.replay_ablation.seeded_regressions_caught", default=0, min_value=0
+            ),
+            "seeded_regressions_total": _as_int(
+                replay.get("seeded_regressions_total"), f"{label}.replay_ablation.seeded_regressions_total", default=0, min_value=0
+            ),
+            "judge_scores_on": _as_float_list(replay.get("judge_scores_on"), f"{label}.replay_ablation.judge_scores_on"),
+            "judge_scores_off": _as_float_list(replay.get("judge_scores_off"), f"{label}.replay_ablation.judge_scores_off"),
+            "judge_calibrated": jc,
+        }
+    return out
+
 
 def _estimate_rule_tokens(text: str) -> int:
     """High token estimate matching core/hooks/session_rules.py."""
@@ -1306,9 +1444,9 @@ def _shadow_rebound_z_score(shadow_events: int, shadow_sessions: int, baseline_r
 def _measure_rule_size(project_root: Path, rec: dict, metrics: dict) -> tuple[int, int]:
     """Return `(chars, estimated_tokens)` from explicit metrics override or safe file read."""
     if "chars" in metrics and metrics["chars"] is not None:
-        chars = max(0, int(metrics["chars"]))
+        chars = metrics["chars"]
         if "estimated_tokens" in metrics and metrics["estimated_tokens"] is not None:
-            return chars, max(0, int(metrics["estimated_tokens"]))
+            return chars, metrics["estimated_tokens"]
         return chars, chars // 3 + 1
     fpath = _safe_child_path(project_root, rec["path_or_ref"])
     if fpath is not None and fpath.is_file():
@@ -1317,32 +1455,102 @@ def _measure_rule_size(project_root: Path, rec: dict, metrics: dict) -> tuple[in
     return 0, 0
 
 
+def _evaluate_shadow_canary(
+    shadow: dict,
+    *,
+    shadow_min_days: int,
+    shadow_max_days: int,
+) -> dict:
+    """Evaluate a live `shadow_demoted` canary window with safety-first rollback."""
+    w_days = shadow["window_days"]
+    base_rate = shadow["baseline_rate"]
+    s_events = shadow["shadow_events"]
+    s_sessions = shadow["shadow_sessions"]
+    r_delta, r_z = _shadow_rebound_z_score(s_events, s_sessions, base_rate)
+    sig = {
+        "window_days": w_days,
+        "shadow_events": s_events,
+        "shadow_sessions": s_sessions,
+        "rebound_delta": round(r_delta, 4),
+        "rebound_z": round(r_z, 3),
+    }
+
+    if s_sessions <= 0:
+        return {
+            "action": "hold_shadow",
+            "reason": f"shadow canary has zero observed sessions ({w_days}/{shadow_min_days}d)",
+            "signal": sig,
+        }
+    if s_events > 0 and r_z >= RULE_REBOUND_Z_THRESHOLD:
+        return {
+            "action": "restore_active",
+            "reason": f"origin signal rebounded during shadow canary (day {w_days}, z={r_z:.2f})",
+            "signal": sig,
+        }
+    if w_days < shadow_min_days:
+        return {
+            "action": "hold_shadow",
+            "reason": f"shadow canary in progress ({w_days}/{shadow_min_days}d)",
+            "signal": sig,
+        }
+    if s_events == 0 or r_z < 1.0:
+        return {
+            "action": "propose_retire",
+            "reason": (
+                f"no origin-signal rebound after {min(w_days, shadow_max_days)}d shadow canary "
+                "(requires user --confirm)"
+            ),
+            "signal": sig,
+        }
+    if w_days >= shadow_max_days:
+        return {
+            "action": "restore_active",
+            "reason": f"ambiguous mild rebound persisted through max shadow window ({w_days}/{shadow_max_days}d); restoring conservatively",
+            "signal": sig,
+        }
+    return {
+        "action": "hold_shadow",
+        "reason": f"ambiguous mild rebound during shadow canary ({w_days}/{shadow_max_days}d, z={r_z:.2f})",
+        "signal": sig,
+    }
+
+
 def _evaluate_replay_signal(
     rec: dict,
     metrics: dict,
     replay: dict,
     *,
     shadow_min_days: int,
+    shadow_max_days: int,
     quiet_days: int,
 ) -> dict | None:
-    """Evaluate V3 offline dev/bench/ replay ablation + calibrated hybrid judge signal."""
-    tasks_total = int(replay.get("tasks_total", 0))
-    on_pass = int(replay.get("rule_on_pass", 0))
-    off_pass = int(replay.get("rule_off_pass", 0))
-    sr_caught = int(replay.get("seeded_regressions_caught", 0))
-    sr_total = int(replay.get("seeded_regressions_total", 0))
-    scores_on = [float(x) for x in replay.get("judge_scores_on", ())]
-    scores_off = [float(x) for x in replay.get("judge_scores_off", ())]
-    calibrated = bool(replay.get("judge_calibrated", False))
-    citations = int(metrics.get("citations", 0))
-    overrides = int(metrics.get("overrides", 0))
-    unused_days = int(metrics.get("unused_days", 0))
+    """Evaluate V3 offline dev/bench/ replay ablation + calibrated hybrid judge signal.
+
+    Returns `None` when replay has no tasks, no calibrated judge scores, and no seeded regressions.
+    """
+    tasks_total = replay["tasks_total"]
+    on_pass = replay["rule_on_pass"]
+    off_pass = replay["rule_off_pass"]
+    sr_caught = replay["seeded_regressions_caught"]
+    sr_total = replay["seeded_regressions_total"]
+    scores_on = replay["judge_scores_on"]
+    scores_off = replay["judge_scores_off"]
+    calibrated = replay["judge_calibrated"]
+    citations = metrics["citations"]
+    overrides = metrics["overrides"]
+    unused_days = metrics.get("unused_days", 0)
     shadow = metrics.get("shadow_canary")
     status = rec["status"]
 
+    has_tasks = tasks_total > 0
+    has_judge = calibrated and bool(scores_on) and bool(scores_off)
+    if not has_tasks and not has_judge and sr_total <= 0:
+        return None
+
+    effective_action = "restore_active" if status == "shadow_demoted" else "keep"
     if sr_total > 0 and sr_caught > 0:
         return {
-            "action": "keep",
+            "action": effective_action,
             "reason": f"offline replay caught {sr_caught}/{sr_total} seeded regression(s) under rule-off",
             "pipeline": "V3_replay_hybrid_judge",
             "signal": {
@@ -1352,10 +1560,10 @@ def _evaluate_replay_signal(
             },
         }
 
-    pass_delta = (on_pass - off_pass) / tasks_total if tasks_total > 0 else 0.0
+    pass_delta = (on_pass - off_pass) / tasks_total if has_tasks else 0.0
     mean_on = sum(scores_on) / len(scores_on) if scores_on else 0.0
     mean_off = sum(scores_off) / len(scores_off) if scores_off else 0.0
-    judge_delta = mean_on - mean_off if (calibrated and scores_on and scores_off) else 0.0
+    judge_delta = mean_on - mean_off if has_judge else 0.0
     sig_info = {
         "used_replay": True,
         "pass_delta": round(pass_delta, 4),
@@ -1363,15 +1571,43 @@ def _evaluate_replay_signal(
         "judge_calibrated": calibrated,
     }
 
-    if pass_delta >= 0.15 or (calibrated and judge_delta >= 0.12):
+    if (has_tasks and pass_delta >= 0.15) or (has_judge and judge_delta >= 0.12):
         return {
-            "action": "keep",
+            "action": effective_action,
             "reason": f"replay ablation shows protective lift (pass_delta={pass_delta:+.2f}, judge_delta={judge_delta:+.2f})",
             "pipeline": "V3_replay_hybrid_judge",
             "signal": sig_info,
         }
 
-    if (overrides >= RULE_OVERRIDE_MIN_COUNT and overrides > citations) or pass_delta < -0.02 or judge_delta < -0.02:
+    # For shadow_demoted rules, live shadow-canary rebound / window guards always win
+    # before any zero-lift or negative-lift eviction verdict.
+    if status == "shadow_demoted":
+        if isinstance(shadow, dict):
+            canary = _evaluate_shadow_canary(
+                shadow, shadow_min_days=shadow_min_days, shadow_max_days=shadow_max_days
+            )
+            return {
+                "action": canary["action"],
+                "reason": canary["reason"],
+                "pipeline": "V3_replay_hybrid_judge",
+                "signal": {**sig_info, **canary["signal"]},
+            }
+        return {
+            "action": "hold_insufficient_data",
+            "reason": "shadow_demoted rule lacks canary telemetry for safe eviction",
+            "pipeline": "V3_replay_hybrid_judge",
+            "signal": sig_info,
+        }
+
+    if status != "active":
+        return {
+            "action": "hold_insufficient_data",
+            "reason": f"non-active status ({status}) does not take active-only replay actions",
+            "pipeline": "V3_replay_hybrid_judge",
+            "signal": sig_info,
+        }
+
+    if (overrides >= RULE_OVERRIDE_MIN_COUNT and overrides > citations) or (has_tasks and pass_delta < -0.02) or (has_judge and judge_delta < -0.02):
         return {
             "action": "probation",
             "reason": "replay shows zero/negative lift or user overrides dominate",
@@ -1379,18 +1615,7 @@ def _evaluate_replay_signal(
             "signal": sig_info,
         }
 
-    if status == "shadow_demoted" and isinstance(shadow, dict):
-        w_days = int(shadow.get("window_days", 0))
-        s_events = int(shadow.get("shadow_events", 0))
-        if w_days >= shadow_min_days and s_events == 0 and abs(pass_delta) <= 0.02:
-            return {
-                "action": "propose_retire",
-                "reason": f"zero replay lift and zero rebound after {w_days}d shadow canary (requires user --confirm)",
-                "pipeline": "V3_replay_hybrid_judge",
-                "signal": {**sig_info, "shadow_days": w_days, "shadow_events": s_events},
-            }
-
-    if abs(pass_delta) <= 0.02 and abs(judge_delta) <= 0.02:
+    if (not has_tasks or abs(pass_delta) <= 0.02) and (not has_judge or abs(judge_delta) <= 0.02):
         if unused_days >= quiet_days and citations == 0:
             return {
                 "action": "shadow_demote",
@@ -1405,7 +1630,12 @@ def _evaluate_replay_signal(
             "signal": sig_info,
         }
 
-    return None
+    return {
+        "action": "hold_insufficient_data",
+        "reason": "ambiguous replay ablation",
+        "pipeline": "V3_replay_hybrid_judge",
+        "signal": sig_info,
+    }
 
 
 def evaluate_rule_signals(
@@ -1418,37 +1648,49 @@ def evaluate_rule_signals(
     shadow_min_days: int = DEFAULT_SHADOW_MIN_DAYS,
     shadow_max_days: int = DEFAULT_SHADOW_MAX_DAYS,
     quiet_days: int = DEFAULT_QUIET_DAYS,
+    mode: str = "v3",
 ) -> dict:
     """Evaluate one managed prompt rule across the four RFC §9.3 signals.
 
-    Uses the Track B (B1) winning pipeline: `V3_replay_hybrid_judge` when offline
-    `replay_ablation` data is supplied, falling back conservatively to
-    `V2_did_shadow_canary` otherwise. Never auto-retires (returns `propose_retire`).
+    `mode="v3"` (default, Track B B1 winner) runs `V3_replay_hybrid_judge` when usable
+    offline `replay_ablation` data is supplied and falls back conservatively to
+    `V2_did_shadow_canary`. `mode="v2"` runs only `V2_did_shadow_canary`.
+    Never auto-retires (returns `propose_retire` with `requires_confirm=True`).
     """
-    m = dict(metrics or {})
+    if mode not in RULE_EVAL_MODES:
+        raise AssetError(f"invalid evaluation mode {mode!r} (valid: {', '.join(RULE_EVAL_MODES)})", "usage")
+    _validate_rule_eval_params(
+        budget_chars=DEFAULT_RULE_BUDGET_CHARS,
+        budget_tokens=DEFAULT_RULE_BUDGET_TOKENS,
+        warning_ratio=DEFAULT_BUDGET_WARNING_RATIO,
+        shadow_min_days=shadow_min_days,
+        shadow_max_days=shadow_max_days,
+        quiet_days=quiet_days,
+    )
+    ref_label = str(record.get("path_or_ref") or record.get("asset_id") or "rule")
+    m = _validate_rule_metrics(metrics, label=f"metrics[{ref_label}]")
     status = record["status"]
-    citations = int(m.get("citations", 0))
-    overrides = int(m.get("overrides", 0))
-    unused_days = int(m.get("unused_days", 0))
+    citations = m["citations"]
+    overrides = m["overrides"]
+    unused_days = m.get("unused_days", 0)
     shadow = m.get("shadow_canary")
     replay = m.get("replay_ablation")
     origin_sig = m.get("origin_signal")
 
-    # Compute DID when observational data is present.
     did_val = 0.0
     z_did = 0.0
     has_did = False
     t_post_k = t_post_n = t_pre_k = t_pre_n = 0
     c_post_k = c_post_n = 0
     if isinstance(origin_sig, dict):
-        t_pre_k = int(origin_sig.get("pre_events", 0))
-        t_pre_n = int(origin_sig.get("pre_sessions", 0))
-        t_post_k = int(origin_sig.get("post_events", 0))
-        t_post_n = int(origin_sig.get("post_sessions", 0))
-        c_pre_k = int(origin_sig.get("control_pre_events", 0))
-        c_pre_n = int(origin_sig.get("control_pre_sessions", 0))
-        c_post_k = int(origin_sig.get("control_post_events", 0))
-        c_post_n = int(origin_sig.get("control_post_sessions", 0))
+        t_pre_k = origin_sig["pre_events"]
+        t_pre_n = origin_sig["pre_sessions"]
+        t_post_k = origin_sig["post_events"]
+        t_post_n = origin_sig["post_sessions"]
+        c_pre_k = origin_sig["control_pre_events"]
+        c_pre_n = origin_sig["control_pre_sessions"]
+        c_post_k = origin_sig["control_post_events"]
+        c_post_n = origin_sig["control_post_sessions"]
         if min(t_pre_n, t_post_n, c_pre_n, c_post_n) >= RULE_MIN_SESSIONS:
             did_val, z_did = _did_z_score(t_pre_k, t_pre_n, t_post_k, t_post_n, c_pre_k, c_pre_n, c_post_k, c_post_n)
             has_did = True
@@ -1495,9 +1737,14 @@ def evaluate_rule_signals(
         }
 
     # Winner V3: offline replay ablation + calibrated hybrid rubric judge.
-    if isinstance(replay, dict):
+    if mode == "v3" and isinstance(replay, dict):
         v3 = _evaluate_replay_signal(
-            record, m, replay, shadow_min_days=shadow_min_days, quiet_days=quiet_days
+            record,
+            m,
+            replay,
+            shadow_min_days=shadow_min_days,
+            shadow_max_days=shadow_max_days,
+            quiet_days=quiet_days,
         )
         if v3 is not None:
             signals["shadow_canary_or_replay"].update(v3["signal"])
@@ -1510,44 +1757,33 @@ def evaluate_rule_signals(
             }
 
     # Fallback V2: shadow canary (14-30d) + matched-repo DID + citations/overrides + budget density.
-    if status == "shadow_demoted" and isinstance(shadow, dict):
-        w_days = int(shadow.get("window_days", 0))
-        base_rate = float(shadow.get("baseline_rate", 0.0))
-        s_events = int(shadow.get("shadow_events", 0))
-        s_sessions = int(shadow.get("shadow_sessions", 0))
-        r_delta, r_z = _shadow_rebound_z_score(s_events, s_sessions, base_rate)
-        signals["shadow_canary_or_replay"].update({
-            "window_days": w_days,
-            "shadow_events": s_events,
-            "shadow_sessions": s_sessions,
-            "rebound_delta": round(r_delta, 4),
-            "rebound_z": round(r_z, 3),
-        })
-        if s_events > 0 and r_z >= RULE_REBOUND_Z_THRESHOLD:
+    if status == "shadow_demoted":
+        if isinstance(shadow, dict):
+            canary = _evaluate_shadow_canary(
+                shadow, shadow_min_days=shadow_min_days, shadow_max_days=shadow_max_days
+            )
+            signals["shadow_canary_or_replay"].update(canary["signal"])
             return {
                 **base,
-                "action": "restore_active",
+                "action": canary["action"],
                 "pipeline": "V2_did_shadow_canary",
-                "reason": f"origin signal rebounded during shadow canary (day {w_days}, z={r_z:.2f})",
+                "reason": canary["reason"],
+                "requires_confirm": (canary["action"] == "propose_retire"),
             }
-        if w_days < shadow_min_days:
-            return {
-                **base,
-                "action": "hold_shadow",
-                "pipeline": "V2_did_shadow_canary",
-                "reason": f"shadow canary in progress ({w_days}/{shadow_min_days}d)",
-            }
-        if s_events == 0 or r_z < 1.0:
-            return {
-                **base,
-                "action": "propose_retire",
-                "pipeline": "V2_did_shadow_canary",
-                "reason": (
-                    f"no origin-signal rebound after {min(w_days, shadow_max_days)}d shadow canary "
-                    "(requires user --confirm)"
-                ),
-                "requires_confirm": True,
-            }
+        return {
+            **base,
+            "action": "hold_insufficient_data",
+            "pipeline": "V2_did_shadow_canary",
+            "reason": "shadow_demoted rule lacks canary telemetry for safe eviction",
+        }
+
+    if status != "active":
+        return {
+            **base,
+            "action": "hold_insufficient_data",
+            "pipeline": "V2_did_shadow_canary",
+            "reason": f"non-active status ({status}) is held pending manual transition",
+        }
 
     if overrides >= RULE_OVERRIDE_MIN_COUNT and overrides > citations:
         return {
@@ -1575,8 +1811,7 @@ def evaluate_rule_signals(
         t_post_rate = t_post_k / t_post_n
         c_post_rate = c_post_k / c_post_n
         if (
-            status == "active"
-            and unused_days >= quiet_days
+            unused_days >= quiet_days
             and citations == 0
             and t_post_rate <= 0.06
             and abs(t_post_rate - c_post_rate) <= 0.02
@@ -1588,8 +1823,7 @@ def evaluate_rule_signals(
                 "reason": f"no causal DID effect and unused >= {quiet_days}d with zero citations; enter {shadow_min_days}-{shadow_max_days}d shadow canary",
             }
         if (
-            status == "active"
-            and t_pre_k >= 10
+            t_pre_k >= 10
             and t_post_k >= 10
             and abs(did_val) <= 0.03
             and citations <= 1
@@ -1601,7 +1835,7 @@ def evaluate_rule_signals(
                 "reason": "persistent origin-signal recurrence with zero causal suppression; upgrade to guard/test",
             }
 
-    if status == "active" and budget_pressure and citations == 0 and unused_days >= quiet_days and density < 0.002:
+    if budget_pressure and citations == 0 and unused_days >= quiet_days and density < 0.002:
         return {
             **base,
             "action": "shadow_demote",
@@ -1638,11 +1872,28 @@ def evaluate_rules(
     reversible transitions (`active -> probation`, `active -> shadow_demoted`,
     `shadow_demoted -> active`); retirement always requires explicit user `--confirm`.
     """
+    _validate_rule_eval_params(
+        budget_chars=budget_chars,
+        budget_tokens=budget_tokens,
+        warning_ratio=warning_ratio,
+        shadow_min_days=shadow_min_days,
+        shadow_max_days=shadow_max_days,
+        quiet_days=quiet_days,
+    )
+    if metrics_by_ref is not None and not isinstance(metrics_by_ref, dict):
+        raise AssetError("metrics_by_ref must be a JSON object", "invalid")
+
     root = Path(project_root).resolve()
     reg_file = Path(registry) if registry is not None else registry_path(root)
     records = load_registry(reg_file)
     rule_records = [r for r in records if r["asset_type"] == "rule"]
-    metrics_map = metrics_by_ref or {}
+
+    # Validate every entry in metrics_by_ref up front so bad entries fail loudly.
+    validated_metrics: dict[str, dict] = {}
+    for key, val in (metrics_by_ref or {}).items():
+        if not isinstance(key, str) or not key.strip():
+            raise AssetError("metrics keys must be non-empty strings", "invalid")
+        validated_metrics[key] = _validate_rule_metrics(val, label=f"metrics[{key}]")
 
     # Derive unused_days from telemetry when metrics don't supply it explicitly.
     derived_unused: dict[str, int] = {}
@@ -1658,21 +1909,22 @@ def evaluate_rules(
     total_chars = 0
     total_tokens = 0
     for rec in rule_records:
-        m = metrics_map.get(rec["asset_id"]) or metrics_map.get(rec["path_or_ref"]) or {}
+        m = validated_metrics.get(rec["asset_id"]) or validated_metrics.get(rec["path_or_ref"]) or {}
         chars, tokens = _measure_rule_size(root, rec, m)
         sizes[rec["asset_id"]] = (chars, tokens)
         if rec["status"] == "active":
             total_chars += chars
             total_tokens += tokens
 
-    char_ratio = total_chars / max(budget_chars, 1)
-    token_ratio = total_tokens / max(budget_tokens, 1)
+    char_ratio = total_chars / budget_chars
+    token_ratio = total_tokens / budget_tokens
     budget_pressure = (char_ratio >= warning_ratio) or (token_ratio >= warning_ratio)
+    has_head = bool(_git_head_commit(root)) if apply else False
 
     evaluations: list[dict] = []
     applied: list[dict] = []
     for rec in rule_records:
-        raw_m = metrics_map.get(rec["asset_id"]) or metrics_map.get(rec["path_or_ref"]) or {}
+        raw_m = validated_metrics.get(rec["asset_id"]) or validated_metrics.get(rec["path_or_ref"]) or {}
         m = dict(raw_m)
         if "unused_days" not in m and rec["asset_id"] in derived_unused:
             m["unused_days"] = derived_unused[rec["asset_id"]]
@@ -1686,6 +1938,7 @@ def evaluate_rules(
             shadow_min_days=shadow_min_days,
             shadow_max_days=shadow_max_days,
             quiet_days=quiet_days,
+            mode="v3",
         )
         evaluations.append(ev)
 
@@ -1699,7 +1952,7 @@ def evaluate_rules(
                     registry=reg_file,
                     confirm=False,
                     reason=f"B1 evaluate-rules ({ev['pipeline']}): {ev['reason']}",
-                    refresh_verified=(target == "active"),
+                    refresh_verified=(target == "active" and has_head),
                     now_dt=now_dt,
                 )
                 applied.append({

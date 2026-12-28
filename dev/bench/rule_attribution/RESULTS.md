@@ -55,7 +55,7 @@ Pass gates: `False-Eviction Rate (FER) <= 5.0%` (hard safety ceiling on known-ef
 **Selected pipeline:** **`V3_replay_hybrid_judge`** (with **`V2_did_shadow_canary`** as the zero-cost observational fallback when offline replay data is absent).
 
 ### Deployment Posture (`assets.py` §9.3 Integration)
-- **Read-only by default:** `delivery.py assets evaluate-rules` returns a structured advisory report with all 4 signals (`origin_signal_suppression`, `citations_vs_overrides`, `shadow_canary_or_replay`, `byte_value_density_budget`) without mutating `.loome/asset-registry.jsonl`.
+- **Read-only by default:** `delivery.py assets evaluate-rules` returns a structured advisory report with all 4 signals (`origin_signal_suppression`, `citations_vs_overrides`, `shadow_canary_or_replay`, `byte_value_density`) without mutating `.loome/asset-registry.jsonl`.
 - **Opt-in reversible `--apply`:** when explicitly passed, applies only reversible state transitions (`active -> probation`, `active -> shadow_demoted`, `shadow_demoted -> active`). Never transitions to `retired` automatically; retirement always requires explicit human `--confirm`.
 - **Notice for store decision record (BG-3):** In this isolated worktree, the store record is not written outside the worktree. After merge/sync, record:
   ```text

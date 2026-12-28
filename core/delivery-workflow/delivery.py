@@ -2398,7 +2398,11 @@ def run(a):
                 if not mpath.is_file():
                     raise assets_mod.AssetError(f"metrics file not found: {mpath}", "usage")
                 try:
-                    loaded = json.loads(mpath.read_text(encoding="utf-8"))
+                    raw_text = mpath.read_text(encoding="utf-8")
+                except OSError as exc:
+                    raise assets_mod.AssetError(f"cannot read metrics file {mpath}: {exc}", "invalid") from exc
+                try:
+                    loaded = json.loads(raw_text)
                 except ValueError as exc:
                     raise assets_mod.AssetError(f"invalid JSON in metrics file {mpath}: {exc}", "invalid") from exc
                 if not isinstance(loaded, dict):
