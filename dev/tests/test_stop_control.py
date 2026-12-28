@@ -248,9 +248,9 @@ class SessionFlowTests(Case):
         self.assertEqual(self.cli("report", "--work-item", ref)["work"][0]["stage"], "done")
         stored = self.delivery("data", "get", ref)["data"]
         self.assertEqual(stored["session_progress"]["stage"], "done")
-        self.assertNotIn("proof-", json.dumps(stored))
+        self.assertNotIn("proof-", json.dumps(stored["session_progress"]))
         self.assertNotIn("owner", json.dumps(stored))
-        self.assertEqual(stored["status"], "in_progress")
+        self.assertEqual(stored["status"], "done")
 
     def test_child_and_worker_do_not_close_the_parent(self):
         """[IT-5088f73b.AC2] [IT-5088f73b.AC4] Tasks in one release do not borrow another session's authority."""

@@ -30,7 +30,7 @@ if str(LOOME_ROOT) not in sys.path:
 from core.handoff import hitl  # noqa: E402
 from core.workflow import failure_triage, prose_auditor, stops as store, wake  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
-from data import Data, label  # noqa: E402
+from data import Data, DataError, label  # noqa: E402
 
 StopsError = store.StopsError
 RESUME_CAP = 3           # consecutive resume messages for one session without a criterion newly met
@@ -634,16 +634,48 @@ def declare(sr: Path, key: str, *, adapters_root: Path | None = None, env: dict 
     return res
 
 
-def _work_item(db, ref, project, *, parent=False):
+def _work_item(db, ref, project, *, parent=False, allow_done=False):
     record = db.get(ref)
     fields = record["data"]
     if record["kind"] != "work_item":
         raise StopsError("track a work item (kind=work_item)", "usage")
-    if fields.get("status") in store.CLOSED_STATUSES or record.get("conflicts"):
+    status = fields.get("status")
+    closed = status in store.CLOSED_STATUSES and not (allow_done and status == "done")
+    if closed or record.get("conflicts"):
         raise StopsError(f"{ref} is closed or in conflict; check its current record")
     if project and fields.get("project") not in (None, project):
         raise StopsError(f"{ref} belongs to another project; run from its project directory")
     return record
+
+
+def _done_status_changes(item: dict, *, by: str, reason: str) -> dict:
+    """Return field changes to mark a non-epic open work item done, or {} if already closed/epic."""
+    data = item["data"]
+    if data.get("status") in store.CLOSED_STATUSES or data.get("type") == "epic":
+        return {}
+    ts = store.now_iso()
+    raw_history = data.get("history")
+    existing_history = list(raw_history) if isinstance(raw_history, list) else []
+    return {
+        "status": "done",
+        "done_at": ts,
+        "history": [*existing_history, {"at": ts, "by": by, "state": "done", "reason": reason}],
+    }
+
+
+def sync_done_status(db: Data, ref: str, *, by: str = "stops", reason: str = "completed via stops done") -> bool:
+    """Sync an open non-epic work item's status to done in the record store, returning True if updated."""
+    try:
+        record = db.get(ref)
+    except (DataError, FileNotFoundError, OSError):
+        return False
+    if record.get("kind") != "work_item" or record.get("conflicts"):
+        return False
+    changes = _done_status_changes(record, by=by, reason=reason)
+    if not changes:
+        return False
+    db.update(record["id"], changes, expect_rev=record["rev"])
+    return True
 
 
 def _summary(issue):
@@ -700,7 +732,7 @@ def session_work(sr, db, project, args):
         if store.managed_run(sr, session, held):
             raise StopsError("the scheduler owns this run; use its existing issue")
         if args.stcmd == "progress":
-            item = _work_item(db, args.work_item, project)
+            item = _work_item(db, args.work_item, project, allow_done=(args.stage == "done"))
             _reconcile(issues, item, project, renames=renames)
             if item["data"].get("parent"):
                 _work_item(db, item["data"]["parent"], project, parent=True)
@@ -713,8 +745,14 @@ def session_work(sr, db, project, args):
         if args.stcmd == "track":
             result["next"] = _next_step(issue["work"], args.role)
         summary = _summary(issue)
-        if not args.dry_run and summary != item["data"].get("session_progress"):
-            db.update(item["id"], {"session_progress": summary}, expect_rev=item["rev"])
+        if not args.dry_run:
+            changes = {}
+            if summary != item["data"].get("session_progress"):
+                changes["session_progress"] = summary
+            if args.stcmd == "progress" and args.stage == "done":
+                changes.update(_done_status_changes(item, by="stops", reason=args.evidence.strip()))
+            if changes:
+                db.update(item["id"], changes, expect_rev=item["rev"])
         if not args.dry_run:
             for prev, new_ref in renames:
                 store.rename_checkpoint_and_stall(sr, prev, new_ref)

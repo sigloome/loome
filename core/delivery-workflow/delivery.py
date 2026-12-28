@@ -3848,7 +3848,9 @@ def run_stops(a):
     if a.stcmd == "criteria":
         return st.mark_criteria(sr, a.work_item, met=a.met, unmet=a.unmet)
     if a.stcmd == "done":
-        return st.mark_done(sr, a.work_item)
+        out = st.mark_done(sr, a.work_item)
+        stops_mod.sync_done_status(data_mod.Data(a.db), a.work_item)
+        return out
     if a.stcmd == "pause":
         return st.set_paused(sr, a.work_item, not a.off)
     if a.stcmd == "mode":
