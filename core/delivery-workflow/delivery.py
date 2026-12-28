@@ -2301,6 +2301,11 @@ def run(a):
         )
         reg_override = Path(a.registry).expanduser() if a.registry else None
         if a.acmd == "scan":
+            def _store_checks_provider():
+                try:
+                    return Data(no_sync=True).q(kind="check")
+                except DataError:
+                    return []
             return assets_mod.scan_stock(
                 proj_root,
                 registry=reg_override,
@@ -2308,6 +2313,7 @@ def run(a):
                 doc_dirs=a.doc_dir,
                 rule_files=a.rule_file,
                 include_checks=not a.no_checks,
+                checks_provider=_store_checks_provider if (not a.project_root and not a.no_checks) else None,
                 register=a.register_stock,
                 telemetry_enabled_at=a.telemetry_enabled_at,
             ), warnings

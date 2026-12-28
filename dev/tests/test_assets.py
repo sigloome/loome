@@ -72,12 +72,63 @@ class AssetsTestCase(unittest.TestCase):
         (self.project / "AGENTS.md").write_text("# Repo Rules\n", encoding="utf-8")
         (self.project / "src" / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
         (self.project / ".loome" / "records.loome.jsonl").write_text(
-            json.dumps({"id": "CHK-001", "kind": "check", "title": "lint check"}) + "\n",
+            self._build_store_export([
+                ("chk-0001", "CK-0001", "active", ["CHK-001"], "lint check"),
+                ("chk-0002", "CK-0002", "retired", ["CHK-002"], "old lint check"),
+                ("chk-0003", "CK-0003", "draft", ["CHK-003"], "draft check"),
+                ("chk-0004", "CK-0004", "active", ["CHK-004"], "superseded check"),
+            ], link_events=[
+                {
+                    "type": "link_event",
+                    "event_id": "lnk-sup-1",
+                    "src": "chk-0001",
+                    "rel": "supersedes",
+                    "dst": "chk-0004",
+                    "op": "add",
+                    "removes": [],
+                },
+            ]),
             encoding="utf-8",
         )
         self._git("add", ".")
         self._git("commit", "-m", "initial commit", date="2025-01-01T00:00:00Z")
         self.initial_sha = self._git("rev-parse", "HEAD")
+
+    @staticmethod
+    def _build_store_export(
+        checks: list[tuple[str, str, str, list[str], str]],
+        link_events: list[dict] | None = None,
+    ) -> str:
+        lines: list[dict] = [{"type": "meta", "schema": 1}]
+        for rec_id, alias, status, legacy, title in checks:
+            vhash = f"sha256:{hashlib.sha256(f'{rec_id}:{status}:{title}'.encode()).hexdigest()}"
+            lines.append({
+                "type": "version",
+                "id": rec_id,
+                "kind": "check",
+                "hash": vhash,
+                "rev": 1,
+                "data": {"status": status, "legacy": legacy, "title": title},
+            })
+            lines.append({
+                "type": "head",
+                "id": rec_id,
+                "kind": "check",
+                "alias": alias,
+                "head": vhash,
+            })
+        for ev in (link_events or ()):
+            lines.append(ev)
+        lines.append({
+            "type": "end",
+            "counts": {
+                "version": len(checks),
+                "head": len(checks),
+                "conflict": 0,
+                "link_event": len(link_events or ()),
+            },
+        })
+        return "".join(json.dumps(item) + "\n" for item in lines)
 
     def cli(self, *args: str, expect: int = 0) -> dict:
         proc = subprocess.run(
@@ -345,6 +396,193 @@ class AssetsTestCase(unittest.TestCase):
             assets_mod.get_telemetry_enabled_at(self.state_root),
             "2026-12-24T12:00:00Z",
         )
+
+    def test_default_rule_files_are_tool_neutral(self):
+        self.assertNotIn("CLAUDE.md", assets_mod.DEFAULT_RULE_FILES)
+        (self.project / "CLAUDE.md").write_text("# Host-specific rules\n", encoding="utf-8")
+        dry = self.cli("scan")["data"]
+        paths = {c["path_or_ref"] for c in dry["candidates"]}
+        self.assertNotIn("CLAUDE.md", paths)
+        self.assertIn("AGENTS.md", paths)
+
+    def test_store_export_checks_exclude_retired_draft_and_superseded(self):
+        (self.project / ".loome" / "records.loome.jsonl").write_text(
+            self._build_store_export([
+                ("chk-0001", "CK-0001", "active", ["1.2.0/CHK-001"], "live check"),
+                ("chk-0002", "CK-0002", "retired", ["CHK-002"], "retired check"),
+                ("chk-0003", "CK-0003", "draft", ["CHK-003"], "draft check"),
+                ("chk-0004", "CK-0004", "active", ["CHK-004"], "superseded check"),
+                ("chk-0005", "CK-0005", "active", ["CHK-005"], "unsuperseded check"),
+            ], link_events=[
+                {
+                    "type": "link_event",
+                    "event_id": "lnk-add-sup-4",
+                    "src": "chk-0001",
+                    "rel": "supersedes",
+                    "dst": "chk-0004",
+                    "op": "add",
+                    "removes": [],
+                },
+                {
+                    "type": "link_event",
+                    "event_id": "lnk-add-sup-5",
+                    "src": "chk-0001",
+                    "rel": "supersedes",
+                    "dst": "chk-0005",
+                    "op": "add",
+                    "removes": [],
+                },
+                {
+                    "type": "link_event",
+                    "event_id": "lnk-rm-sup-5",
+                    "src": "chk-0001",
+                    "rel": "supersedes",
+                    "dst": "chk-0005",
+                    "op": "remove",
+                    "removes": ["lnk-add-sup-5"],
+                },
+            ]),
+            encoding="utf-8",
+        )
+        dry = self.cli("scan")["data"]
+        check_refs = sorted(c["path_or_ref"] for c in dry["candidates"] if c["asset_type"] == "check")
+        self.assertEqual(check_refs, ["CHK-001", "CHK-005"])
+
+    def test_stock_scan_rejects_symlinked_ancestor(self):
+        outside = self.tmp / "outside"
+        (outside / "nested").mkdir(parents=True)
+        (outside / "nested" / "secret.md").write_text("# Secret\n", encoding="utf-8")
+        (outside / "rule.md").write_text("# Out-of-repo rule\n", encoding="utf-8")
+        (self.project / "ext").symlink_to(outside)
+
+        dry = self.cli("scan", "--doc-dir", "ext/nested", "--rule-file", "ext/rule.md")["data"]
+        paths = {c["path_or_ref"] for c in dry["candidates"]}
+        self.assertNotIn("ext/nested/secret.md", paths)
+        self.assertNotIn("ext/rule.md", paths)
+        self.assertEqual(paths, {"CHK-001"})
+
+    def test_drift_rejects_invalid_and_flag_like_head_refs(self):
+        self.cli(
+            "register",
+            "--path", "docs/guide.md",
+            "--type", "doc",
+            "--origin", "incremental",
+            "--status", "active",
+            "--anchor", "src/app.py",
+        )
+        # Flag-like --head rejected (no git option injection)
+        flag_res = self.cli("drift", "--head=--output=/tmp/evil", expect=2)
+        self.assertEqual(flag_res["error"]["code"], "usage")
+
+        # Empty/whitespace --head rejected
+        ws_res = self.cli("drift", "--head=HEAD main", expect=2)
+        self.assertEqual(ws_res["error"]["code"], "usage")
+
+        # Unresolvable --head fails instead of returning ok=True / drifted_count=0
+        bad_res = self.cli("drift", "--head", "refs/heads/does-not-exist", expect=1)
+        self.assertEqual(bad_res["error"]["code"], "invalid")
+
+    def test_load_registry_fails_closed_on_malformed_lines(self):
+        self.cli("scan", "--register-stock")
+        reg_file = assets_mod.registry_path(self.project)
+        original = reg_file.read_text(encoding="utf-8")
+        corrupted = original + "<<<<<<< HEAD\n{not json\n"
+        reg_file.write_text(corrupted, encoding="utf-8")
+
+        # Mutating CLI command fails closed and preserves file contents
+        res = self.cli(
+            "register",
+            "--path", "docs/extra.md",
+            "--type", "doc",
+            expect=1,
+        )
+        self.assertEqual(res["error"]["code"], "invalid")
+        self.assertEqual(reg_file.read_text(encoding="utf-8"), corrupted)
+
+        # Invalid schema entry also fails closed
+        bad_schema = original + json.dumps({"asset_type": "bogus", "path_or_ref": "x.md"}) + "\n"
+        reg_file.write_text(bad_schema, encoding="utf-8")
+        res2 = self.cli("list", expect=1)
+        self.assertEqual(res2["error"]["code"], "invalid")
+        self.assertEqual(reg_file.read_text(encoding="utf-8"), bad_schema)
+
+    def test_cli_assets_list_and_filters(self):
+        self.cli("scan", "--register-stock")
+        self.cli(
+            "register",
+            "--path", "docs/draft.md",
+            "--type", "doc",
+            "--origin", "incremental",
+        )
+        self.cli(
+            "register",
+            "--path", "docs/suspect.md",
+            "--type", "doc",
+            "--origin", "incremental",
+            "--status", "suspect",
+        )
+
+        all_res = self.cli("list")["data"]
+        self.assertEqual(all_res["count"], 5)
+
+        by_type = self.cli("list", "--type", "doc")["data"]
+        self.assertEqual({i["path_or_ref"] for i in by_type["items"]}, {"docs/guide.md", "docs/draft.md", "docs/suspect.md"})
+
+        by_origin = self.cli("list", "--origin", "stock")["data"]
+        self.assertEqual({i["path_or_ref"] for i in by_origin["items"]}, {"docs/guide.md", "AGENTS.md", "CHK-001"})
+
+        by_status = self.cli("list", "--status", "draft")["data"]
+        self.assertEqual({i["path_or_ref"] for i in by_status["items"]}, {"docs/draft.md"})
+
+        combined = self.cli("list", "--type", "doc", "--origin", "incremental", "--status", "suspect")["data"]
+        self.assertEqual({i["path_or_ref"] for i in combined["items"]}, {"docs/suspect.md"})
+
+    def test_all_allowed_transitions_and_confirm_gates(self):
+        # Cover every one of the 10 valid transitions in ALLOWED_TRANSITIONS.
+        seen_edges: set[tuple[str, str]] = set()
+
+        def step(aid: str, src: str, dst: str, *, confirm: bool = False):
+            args = ["transition", aid, "--to", dst]
+            if confirm:
+                args.append("--confirm")
+            res = self.cli(*args)
+            self.assertEqual(res["data"]["previous_status"], src)
+            self.assertEqual(res["data"]["record"]["status"], dst)
+            seen_edges.add((src, dst))
+
+        # Path 1: draft -> active -> suspect -> active -> probation -> retired (with --confirm gate)
+        a1 = self.cli("register", "--path", "docs/p1.md", "--type", "doc")["data"]["record"]["asset_id"]
+        step(a1, "draft", "active")
+        step(a1, "active", "suspect")
+        step(a1, "suspect", "active")
+        step(a1, "active", "probation")
+        self.assertEqual(self.cli("transition", a1, "--to", "retired", expect=2)["error"]["code"], "usage")
+        step(a1, "probation", "retired", confirm=True)
+
+        # Path 2: draft -> active -> suspect -> retired (with --confirm gate)
+        a2 = self.cli("register", "--path", "docs/p2.md", "--type", "doc")["data"]["record"]["asset_id"]
+        step(a2, "draft", "active")
+        step(a2, "active", "suspect")
+        self.assertEqual(self.cli("transition", a2, "--to", "retired", expect=2)["error"]["code"], "usage")
+        step(a2, "suspect", "retired", confirm=True)
+
+        # Path 3: draft -> active -> probation -> active -> shadow_demoted -> active -> shadow_demoted -> retired
+        a3 = self.cli("register", "--path", "docs/p3.md", "--type", "doc")["data"]["record"]["asset_id"]
+        step(a3, "draft", "active")
+        step(a3, "active", "probation")
+        step(a3, "probation", "active")
+        step(a3, "active", "shadow_demoted")
+        step(a3, "shadow_demoted", "active")
+        step(a3, "active", "shadow_demoted")
+        self.assertEqual(self.cli("transition", a3, "--to", "retired", expect=2)["error"]["code"], "usage")
+        step(a3, "shadow_demoted", "retired", confirm=True)
+
+        expected_edges = {
+            (src, dst)
+            for src, dsts in assets_mod.ALLOWED_TRANSITIONS.items()
+            for dst in dsts
+        }
+        self.assertEqual(seen_edges, expected_edges)
 
 
 if __name__ == "__main__":

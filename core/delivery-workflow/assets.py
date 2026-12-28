@@ -48,7 +48,7 @@ TELEMETRY_STATE_FILENAME = "asset_health_state.json"
 TELEMETRY_LOCK_FILENAME = ".asset_health.lock"
 
 DEFAULT_DOC_DIRS = ("docs",)
-DEFAULT_RULE_FILES = (".loome/config/rules.md", "AGENTS.md", "CLAUDE.md")
+DEFAULT_RULE_FILES = (".loome/config/rules.md", "AGENTS.md")
 IGNORED_DIR_NAMES = frozenset((".git", "node_modules", ".loome", "__pycache__", ".venv", "venv"))
 
 _HEX_COMMIT_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
@@ -325,8 +325,58 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+@contextmanager
+def _registry_lock(reg_file: Path):
+    """Serialize registry read-modify-write without leaving lock files in git-tracked `.loome/`."""
+    key = hashlib.sha256(os.path.realpath(str(reg_file)).encode("utf-8")).hexdigest()[:16]
+    lock_file = Path(tempfile.gettempdir()) / f"loome-asset-registry-{key}.lock"
+    _reject_symlink(lock_file)
+    flags = os.O_WRONLY | os.O_CREAT | _O_NOFOLLOW
+    try:
+        fd = os.open(str(lock_file), flags, 0o600)
+    except OSError as exc:
+        raise AssetError(f"{lock_file}: cannot open registry lock file ({exc})", "security") from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _safe_child_path(root: Path, rel_posix: str) -> Path | None:
+    """Return `root / rel_posix` if no segment under `root` is a symlink and it resolves inside `root`."""
+    root_res = root.resolve()
+    cur = root_res
+    for part in Path(rel_posix).parts:
+        if part in ("", "."):
+            continue
+        if part == "..":
+            return None
+        cur = cur / part
+        if cur.is_symlink():
+            return None
+    try:
+        cur.resolve().relative_to(root_res)
+    except ValueError:
+        return None
+    return cur
+
+
+def _validate_git_ref(ref: str) -> str:
+    if not isinstance(ref, str) or not ref.strip():
+        raise AssetError(f"invalid git ref: {ref!r}", "usage")
+    s = ref.strip()
+    if s.startswith("-") or any(c.isspace() for c in s) or "\x00" in s:
+        raise AssetError(f"invalid git ref: {ref!r}", "usage")
+    return s
+
+
 def _git_head_commit(repo_root: Path, ref: str = "HEAD") -> str:
-    proc = _git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+    safe_ref = _validate_git_ref(ref)
+    proc = _git(repo_root, "rev-parse", "--verify", f"{safe_ref}^{{commit}}")
     if proc.returncode != 0:
         return ""
     return proc.stdout.strip()
@@ -456,12 +506,32 @@ def validate_asset(record: dict) -> dict:
 
 
 def load_registry(path: Path) -> list[dict]:
+    """Load and validate the shared sidecar registry, failing closed on any malformed entry."""
+    _reject_symlink(path.parent)
+    _reject_symlink(path)
+    if not path.is_file():
+        return []
+    flags = os.O_RDONLY | _O_NOFOLLOW
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        raise AssetError(f"{path}: cannot read asset registry ({exc})", "security") from exc
     items: list[dict] = []
-    for raw in _read_jsonl_nofollow(path):
-        try:
-            items.append(validate_asset(raw))
-        except AssetError:
-            continue
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        for lineno, raw in enumerate(fh, 1):
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError as exc:
+                raise AssetError(f"{path}:{lineno}: malformed JSON in asset registry ({exc})", "invalid") from exc
+            if not isinstance(obj, dict):
+                raise AssetError(f"{path}:{lineno}: asset registry line must be a JSON object", "invalid")
+            try:
+                items.append(validate_asset(obj))
+            except AssetError as exc:
+                raise AssetError(f"{path}:{lineno}: invalid asset record: {exc}", "invalid") from exc
     return items
 
 
@@ -535,16 +605,113 @@ def register_asset(
         "origin_signal_fingerprint": origin_signal_fingerprint,
     })
 
-    records = load_registry(reg_file)
-    for existing in records:
-        if existing["asset_id"] == rec["asset_id"] or existing["path_or_ref"] == rec["path_or_ref"]:
-            raise AssetError(
-                f"asset already registered: {existing['asset_id']} ({existing['path_or_ref']})",
-                "conflict",
-            )
-    records.append(rec)
-    save_registry(reg_file, records)
+    with _registry_lock(reg_file):
+        records = load_registry(reg_file)
+        for existing in records:
+            if existing["asset_id"] == rec["asset_id"] or existing["path_or_ref"] == rec["path_or_ref"]:
+                raise AssetError(
+                    f"asset already registered: {existing['asset_id']} ({existing['path_or_ref']})",
+                    "conflict",
+                )
+        records.append(rec)
+        save_registry(reg_file, records)
     return {"created": True, "registry": str(reg_file), "record": rec}
+
+
+def _check_ref_from_data(data: dict, fallback_id: str | None, fallback_alias: str | None) -> str:
+    """Prefer user-facing number from `legacy`, matching core/store/model.py:user_number."""
+    legacy = data.get("legacy")
+    if isinstance(legacy, list):
+        first = next((x.strip() for x in legacy if isinstance(x, str) and x.strip()), None)
+        if first:
+            return first.rsplit("/", 1)[-1] or first
+    for cand in (fallback_id, fallback_alias):
+        if isinstance(cand, str) and cand.strip():
+            return cand.strip()
+    return ""
+
+
+def _checks_from_export(rec_file: Path) -> list[str]:
+    """Parse real loome store export_lines format (`type='version'|'head'|'link_event'`).
+
+    Excludes retired, draft, and superseded checks, and prefers `data.legacy` user numbers.
+    """
+    versions: dict[str, dict] = {}
+    heads: list[dict] = []
+    link_events: list[dict] = []
+    for obj in _read_jsonl_nofollow(rec_file):
+        t = obj.get("type")
+        if t == "version":
+            h = obj.get("hash")
+            if isinstance(h, str) and h:
+                versions[h] = obj
+        elif t == "head" and obj.get("kind") == "check":
+            heads.append(obj)
+        elif t == "link_event":
+            link_events.append(obj)
+
+    removed_ids = {
+        eid
+        for ev in link_events
+        if ev.get("op") == "remove"
+        for eid in (ev.get("removes") or ())
+        if isinstance(eid, str)
+    }
+    superseded_ids = {
+        ev.get("dst")
+        for ev in link_events
+        if ev.get("op") == "add"
+        and ev.get("event_id") not in removed_ids
+        and ev.get("rel") == "supersedes"
+        and isinstance(ev.get("dst"), str)
+    }
+
+    refs: list[str] = []
+    for head in heads:
+        rec_id = head.get("id")
+        if rec_id in superseded_ids:
+            continue
+        head_hash = head.get("head")
+        ver = versions.get(head_hash) if isinstance(head_hash, str) else None
+        data = (ver.get("data") if isinstance(ver, dict) else None) or {}
+        if not isinstance(data, dict):
+            data = {}
+        status = data.get("status")
+        if status in ("retired", "draft"):
+            continue
+        ref = _check_ref_from_data(data, rec_id, head.get("alias"))
+        if ref:
+            refs.append(ref)
+    return refs
+
+
+def _checks_from_provider(checks_provider) -> list[str]:
+    """Filter live check records returned by a core/store `Data.q(kind='check')`-like provider."""
+    rows = checks_provider()
+    if not isinstance(rows, list):
+        return []
+    refs: list[str] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        data = row.get("data") or {}
+        if not isinstance(data, dict):
+            data = {}
+        if data.get("status") in ("retired", "draft"):
+            continue
+        links = row.get("links") or []
+        if isinstance(links, list) and any(
+            isinstance(lk, dict) and lk.get("rel") == "supersedes" and lk.get("direction") == "in"
+            for lk in links
+        ):
+            continue
+        ref = (
+            row.get("number")
+            or _check_ref_from_data(data, row.get("id"), row.get("alias"))
+        )
+        if isinstance(ref, str) and ref.strip():
+            refs.append(ref.strip())
+    return refs
 
 
 def _discover_stock_candidates(
@@ -553,6 +720,7 @@ def _discover_stock_candidates(
     doc_dirs: list[str] | None = None,
     rule_files: list[str] | None = None,
     include_checks: bool = True,
+    checks_provider=None,
 ) -> list[tuple[str, str]]:
     """Zero-invasion discovery of existing docs, rules, and checks.
 
@@ -567,10 +735,10 @@ def _discover_stock_candidates(
             canon_dir = canonicalize_rel_path(rel_dir, project_root=root, allow_ref=False)
         except AssetError:
             continue
-        target = root / canon_dir
-        if target.is_symlink() or not target.is_dir():
+        target = _safe_child_path(root, canon_dir)
+        if target is None or not target.is_dir():
             continue
-        for dirpath, dirnames, filenames in os.walk(target):
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
             dirnames[:] = sorted(
                 d for d in dirnames
                 if d not in IGNORED_DIR_NAMES and not (Path(dirpath) / d).is_symlink()
@@ -581,7 +749,10 @@ def _discover_stock_candidates(
                 fpath = Path(dirpath) / fname
                 if fpath.is_symlink() or not fpath.is_file():
                     continue
-                rel = fpath.resolve().relative_to(root).as_posix()
+                try:
+                    rel = fpath.resolve().relative_to(root).as_posix()
+                except ValueError:
+                    continue
                 found.add(("doc", rel))
 
     scan_rules = list(rule_files) if rule_files is not None else list(DEFAULT_RULE_FILES)
@@ -590,20 +761,19 @@ def _discover_stock_candidates(
             canon_rule = canonicalize_rel_path(rel_rule, project_root=root, allow_ref=False)
         except AssetError:
             continue
-        fpath = root / canon_rule
-        if fpath.is_symlink() or not fpath.is_file():
+        fpath = _safe_child_path(root, canon_rule)
+        if fpath is None or not fpath.is_file():
             continue
         found.add(("rule", canon_rule))
 
     if include_checks:
-        rec_file = root / RECORDS_REL
-        if rec_file.is_file() and not rec_file.is_symlink():
-            for obj in _read_jsonl_nofollow(rec_file):
-                if obj.get("kind") != "check":
-                    continue
-                ref = obj.get("id") or obj.get("number") or obj.get("alias")
-                if isinstance(ref, str) and ref.strip():
-                    found.add(("check", ref.strip()))
+        rec_file = _safe_child_path(root, RECORDS_REL.as_posix())
+        if rec_file is not None and rec_file.is_file():
+            for ref in _checks_from_export(rec_file):
+                found.add(("check", ref))
+        elif checks_provider is not None:
+            for ref in _checks_from_provider(checks_provider):
+                found.add(("check", ref))
 
     return sorted(found, key=lambda pair: (pair[0], pair[1]))
 
@@ -616,6 +786,7 @@ def scan_stock(
     doc_dirs: list[str] | None = None,
     rule_files: list[str] | None = None,
     include_checks: bool = True,
+    checks_provider=None,
     register: bool = False,
     telemetry_enabled_at: str | None = None,
     now_dt: dt.datetime | None = None,
@@ -641,61 +812,68 @@ def scan_stock(
     else:
         enabled_at = now_str
 
-    existing = load_registry(reg_file)
-    existing_keys = {r["path_or_ref"] for r in existing}
-    candidates = _discover_stock_candidates(
-        root,
-        doc_dirs=doc_dirs,
-        rule_files=rule_files,
-        include_checks=include_checks,
-    )
+    def _run_scan() -> dict:
+        existing = load_registry(reg_file)
+        existing_keys = {r["path_or_ref"] for r in existing}
+        candidates = _discover_stock_candidates(
+            root,
+            doc_dirs=doc_dirs,
+            rule_files=rule_files,
+            include_checks=include_checks,
+            checks_provider=checks_provider,
+        )
 
-    added: list[dict] = []
-    skipped: list[str] = []
-    preview: list[dict] = []
+        added: list[dict] = []
+        skipped: list[str] = []
+        preview: list[dict] = []
 
-    for asset_type, path_or_ref in candidates:
-        if path_or_ref in existing_keys:
-            skipped.append(path_or_ref)
-            continue
-        git_sha, git_ts = ("", "") if asset_type == "check" else _git_last_commit_for_path(root, path_or_ref)
-        baseline_at = git_ts or now_str
-        rec = validate_asset({
-            "path_or_ref": path_or_ref,
-            "asset_type": asset_type,
-            "origin": "stock",
-            "baseline_commit": git_sha,
-            "baseline_at": baseline_at,
-            "verified_commit": git_sha,
-            "verified_at": baseline_at,
-            "anchors": [],
-            "origin_signal_fingerprint": "",
-            "status": "active",
-        })
-        item_info = {
-            **rec,
-            "cold_start_watermark": effective_cold_start_at(rec["baseline_at"], enabled_at),
+        for asset_type, path_or_ref in candidates:
+            if path_or_ref in existing_keys:
+                skipped.append(path_or_ref)
+                continue
+            git_sha, git_ts = ("", "") if asset_type == "check" else _git_last_commit_for_path(root, path_or_ref)
+            baseline_at = git_ts or now_str
+            rec = validate_asset({
+                "path_or_ref": path_or_ref,
+                "asset_type": asset_type,
+                "origin": "stock",
+                "baseline_commit": git_sha,
+                "baseline_at": baseline_at,
+                "verified_commit": git_sha,
+                "verified_at": baseline_at,
+                "anchors": [],
+                "origin_signal_fingerprint": "",
+                "status": "active",
+            })
+            item_info = {
+                **rec,
+                "cold_start_watermark": effective_cold_start_at(rec["baseline_at"], enabled_at),
+            }
+            preview.append(item_info)
+            if register:
+                existing.append(rec)
+                added.append(item_info)
+                existing_keys.add(path_or_ref)
+
+        if register and added:
+            save_registry(reg_file, existing)
+
+        return {
+            "registry": str(reg_file),
+            "registered": register,
+            "telemetry_enabled_at": enabled_at,
+            "discovered_count": len(candidates),
+            "added_count": len(added),
+            "skipped_count": len(skipped),
+            "added": added if register else [],
+            "candidates": preview if not register else [],
+            "skipped": skipped,
         }
-        preview.append(item_info)
-        if register:
-            existing.append(rec)
-            added.append(item_info)
-            existing_keys.add(path_or_ref)
 
-    if register and added:
-        save_registry(reg_file, existing)
-
-    return {
-        "registry": str(reg_file),
-        "registered": register,
-        "telemetry_enabled_at": enabled_at,
-        "discovered_count": len(candidates),
-        "added_count": len(added),
-        "skipped_count": len(skipped),
-        "added": added if register else [],
-        "candidates": preview if not register else [],
-        "skipped": skipped,
-    }
+    if register:
+        with _registry_lock(reg_file):
+            return _run_scan()
+    return _run_scan()
 
 
 def list_assets(
@@ -736,42 +914,44 @@ def transition_asset(
     if target_status not in STATUSES:
         raise AssetError(f"invalid target status {target_status!r} (valid: {', '.join(STATUSES)})", "usage")
     reg_file = Path(registry) if registry is not None else registry_path(project_root)
-    records = load_registry(reg_file)
-    idx = _resolve_asset_index(records, ref)
-    rec = dict(records[idx])
-    prev = rec["status"]
-    allowed = ALLOWED_TRANSITIONS.get(prev, frozenset())
-    if target_status not in allowed:
-        raise AssetError(
-            f"invalid transition {prev!r} -> {target_status!r} "
-            f"(allowed from {prev!r}: {', '.join(sorted(allowed)) or 'none'})",
-            "conflict",
-        )
     if target_status == "retired" and not confirm:
         raise AssetError("retiring an asset requires --confirm (user confirmation)", "usage")
 
-    now_str = iso_now(now_dt)
-    rec["status"] = target_status
-    rec["updated_at"] = now_str
-    if reason:
-        rec["status_reason"] = reason.strip()
+    with _registry_lock(reg_file):
+        records = load_registry(reg_file)
+        idx = _resolve_asset_index(records, ref)
+        rec = dict(records[idx])
+        prev = rec["status"]
+        allowed = ALLOWED_TRANSITIONS.get(prev, frozenset())
+        if target_status not in allowed:
+            raise AssetError(
+                f"invalid transition {prev!r} -> {target_status!r} "
+                f"(allowed from {prev!r}: {', '.join(sorted(allowed)) or 'none'})",
+                "conflict",
+            )
 
-    if verified_commit is not None:
-        vc = verified_commit.strip()
-        if not _HEX_COMMIT_RE.fullmatch(vc):
-            raise AssetError(f"invalid verified_commit: {vc!r}", "usage")
-        rec["verified_commit"] = vc
-        rec["verified_at"] = now_str
-    elif refresh_verified:
-        head = _git_head_commit(project_root)
-        if not head:
-            raise AssetError("cannot resolve HEAD commit to refresh verified_commit", "invalid")
-        rec["verified_commit"] = head
-        rec["verified_at"] = now_str
+        now_str = iso_now(now_dt)
+        rec["status"] = target_status
+        rec["updated_at"] = now_str
+        if reason:
+            rec["status_reason"] = reason.strip()
 
-    rec = validate_asset(rec)
-    records[idx] = rec
-    save_registry(reg_file, records)
+        if verified_commit is not None:
+            vc = verified_commit.strip()
+            if not _HEX_COMMIT_RE.fullmatch(vc):
+                raise AssetError(f"invalid verified_commit: {vc!r}", "usage")
+            rec["verified_commit"] = vc
+            rec["verified_at"] = now_str
+        elif refresh_verified:
+            head = _git_head_commit(project_root)
+            if not head:
+                raise AssetError("cannot resolve HEAD commit to refresh verified_commit", "invalid")
+            rec["verified_commit"] = head
+            rec["verified_at"] = now_str
+
+        rec = validate_asset(rec)
+        records[idx] = rec
+        save_registry(reg_file, records)
     return {
         "registry": str(reg_file),
         "previous_status": prev,
@@ -791,65 +971,74 @@ def check_drift(
     """Host-independent Git anchor drift check (`git diff --stat <verified_commit>..HEAD -- <anchors>`)."""
     root = Path(project_root).resolve()
     reg_file = Path(registry) if registry is not None else registry_path(root)
-    records = load_registry(reg_file)
-    head_commit = _git_head_commit(root, head_ref)
+    safe_head_ref = _validate_git_ref(head_ref)
+    head_commit = _git_head_commit(root, safe_head_ref)
+    if not head_commit:
+        raise AssetError(f"cannot resolve git ref to a commit: {head_ref!r}", "invalid")
     filter_ids = set(asset_ids or ())
     now_str = iso_now(now_dt)
 
-    results: list[dict] = []
-    drifted_count = 0
-    marked_count = 0
-    changed = False
+    def _run_drift() -> dict:
+        records = load_registry(reg_file)
+        results: list[dict] = []
+        drifted_count = 0
+        marked_count = 0
+        changed = False
 
-    for idx, rec in enumerate(records):
-        if filter_ids and rec["asset_id"] not in filter_ids and rec["path_or_ref"] not in filter_ids:
-            continue
-        if rec["status"] == "retired":
-            continue
-        if not rec["verified_commit"] or not rec["anchors"]:
-            continue
-        drifted, stat_text, changed_files, err = _git_diff_anchors(
-            root, rec["verified_commit"], head_ref, rec["anchors"]
-        )
-        entry: dict = {
-            "asset_id": rec["asset_id"],
-            "path_or_ref": rec["path_or_ref"],
-            "asset_type": rec["asset_type"],
-            "status": rec["status"],
-            "verified_commit": rec["verified_commit"],
+        for idx, rec in enumerate(records):
+            if filter_ids and rec["asset_id"] not in filter_ids and rec["path_or_ref"] not in filter_ids:
+                continue
+            if rec["status"] == "retired":
+                continue
+            if not rec["verified_commit"] or not rec["anchors"]:
+                continue
+            drifted, stat_text, changed_files, err = _git_diff_anchors(
+                root, rec["verified_commit"], head_commit, rec["anchors"]
+            )
+            entry: dict = {
+                "asset_id": rec["asset_id"],
+                "path_or_ref": rec["path_or_ref"],
+                "asset_type": rec["asset_type"],
+                "status": rec["status"],
+                "verified_commit": rec["verified_commit"],
+                "head_commit": head_commit,
+                "anchors": rec["anchors"],
+                "drifted": drifted,
+                "stat": stat_text,
+                "changed_files": changed_files,
+            }
+            if err:
+                entry["error"] = err
+            if drifted:
+                drifted_count += 1
+                if mark_suspect and rec["status"] == "active":
+                    updated = dict(rec)
+                    updated["status"] = "suspect"
+                    updated["updated_at"] = now_str
+                    updated["status_reason"] = f"anchor drift detected against {head_commit[:12]}"
+                    records[idx] = updated
+                    entry["status"] = "suspect"
+                    entry["marked_suspect"] = True
+                    marked_count += 1
+                    changed = True
+            results.append(entry)
+
+        if changed:
+            save_registry(reg_file, records)
+
+        return {
+            "registry": str(reg_file),
             "head_commit": head_commit,
-            "anchors": rec["anchors"],
-            "drifted": drifted,
-            "stat": stat_text,
-            "changed_files": changed_files,
+            "checked_count": len(results),
+            "drifted_count": drifted_count,
+            "marked_suspect_count": marked_count,
+            "results": results,
         }
-        if err:
-            entry["error"] = err
-        if drifted:
-            drifted_count += 1
-            if mark_suspect and rec["status"] == "active":
-                updated = dict(rec)
-                updated["status"] = "suspect"
-                updated["updated_at"] = now_str
-                updated["status_reason"] = f"anchor drift detected against {head_commit[:12] or head_ref}"
-                records[idx] = updated
-                entry["status"] = "suspect"
-                entry["marked_suspect"] = True
-                marked_count += 1
-                changed = True
-        results.append(entry)
 
-    if changed:
-        save_registry(reg_file, records)
-
-    return {
-        "registry": str(reg_file),
-        "head_commit": head_commit,
-        "checked_count": len(results),
-        "drifted_count": drifted_count,
-        "marked_suspect_count": marked_count,
-        "results": results,
-    }
+    if mark_suspect:
+        with _registry_lock(reg_file):
+            return _run_drift()
+    return _run_drift()
 
 
 def record_read(
