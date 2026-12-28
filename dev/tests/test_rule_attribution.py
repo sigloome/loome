@@ -26,20 +26,26 @@ if str(DELIVERY_DIR) not in sys.path:
 
 
 def _load_bench_module(name: str, path: Path):
-    """Load a standalone benchmark module by path without polluting sys.modules."""
+    """Load a standalone benchmark module by path without colliding in sys.modules."""
     spec = importlib.util.spec_from_file_location(name, path)
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load module {name!r} from {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
 import assets as assets_mod  # noqa: E402
 
+# run_bench.py imports its sibling `pipelines` module and inserts HERE into sys.path.
 pipelines_mod = _load_bench_module("b1_rule_attribution_pipelines", BENCH_DIR / "pipelines.py")
 _prev_pipelines = sys.modules.get("pipelines")
+_had_bench_dir = str(BENCH_DIR) in sys.path
 sys.modules["pipelines"] = pipelines_mod
 try:
     run_bench = _load_bench_module("b1_rule_attribution_run_bench", BENCH_DIR / "run_bench.py")
@@ -48,7 +54,7 @@ finally:
         sys.modules.pop("pipelines", None)
     else:
         sys.modules["pipelines"] = _prev_pipelines
-    if str(BENCH_DIR) in sys.path:
+    if not _had_bench_dir and str(BENCH_DIR) in sys.path:
         sys.path.remove(str(BENCH_DIR))
 
 

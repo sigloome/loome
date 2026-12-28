@@ -21,7 +21,11 @@ def _load_module(name: str, path: Path):
         raise ImportError(f"Cannot load module {name!r} from {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
-    spec.loader.exec_module(mod)
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -220,8 +224,10 @@ class TrackBB5DecisionsSquashTest(unittest.TestCase):
         self.assertGreater(v3["remaining_intra_conflicts"], 0)
 
     def test_v2_manual_archive_preserves_originals_and_audit_lineage(self):
+        # run_bench.py imports its sibling `algorithms` module and inserts HERE into sys.path.
         b5_algos = _load_module("b5_decisions_squash_algorithms", B5_DIR / "algorithms.py")
         prev_algorithms = sys.modules.get("algorithms")
+        had_b5_dir = str(B5_DIR) in sys.path
         sys.modules["algorithms"] = b5_algos
         try:
             b5_runner = _load_module("b5_decisions_squash_run_bench", B5_DIR / "run_bench.py")
@@ -230,7 +236,7 @@ class TrackBB5DecisionsSquashTest(unittest.TestCase):
                 sys.modules.pop("algorithms", None)
             else:
                 sys.modules["algorithms"] = prev_algorithms
-            if str(B5_DIR) in sys.path:
+            if not had_b5_dir and str(B5_DIR) in sys.path:
                 sys.path.remove(str(B5_DIR))
 
         _, scenarios = b5_runner.load_corpus()
@@ -259,6 +265,67 @@ class TrackBB5DecisionsSquashTest(unittest.TestCase):
         self.assertIn("V2_madr_lineage_fold", results_md)
         self.assertIn("V1_latest_wins", results_md)
         self.assertIn("V3_conservative_append_only", results_md)
+
+
+class TrackBBenchmarkImportIsolationTest(unittest.TestCase):
+    def test_shared_process_import_isolation_with_rule_attribution(self):
+        """[WI-23ece5f6] Regression test: loading B1 test_rule_attribution and B3/B5 loaders
+        in the same Python process must not collide on or leak generic module names
+        (`pipelines`, `run_bench`, `algorithms`), and must restore pre-existing entries.
+        """
+        probe = """
+import sys, types, unittest
+from pathlib import Path
+
+repo = Path(sys.argv[1])
+sys.path.insert(0, str(repo))
+
+# Pre-seed sentinels to verify restoration of pre-existing sys.modules entries.
+p_sentinel = types.ModuleType("pipelines")
+a_sentinel = types.ModuleType("algorithms")
+sys.modules["pipelines"] = p_sentinel
+sys.modules["algorithms"] = a_sentinel
+
+import dev.tests.test_rule_attribution as b1_test
+import dev.tests.test_track_b_benchmarks as tb_test
+
+assert sys.modules.get("pipelines") is p_sentinel, "pipelines sentinel clobbered by B1"
+assert sys.modules.get("algorithms") is a_sentinel, "algorithms sentinel clobbered by B1"
+assert "run_bench" not in sys.modules, "run_bench leaked into sys.modules by B1"
+assert str(b1_test.BENCH_DIR) not in sys.path, "B1 BENCH_DIR leaked into sys.path"
+
+suite = unittest.TestSuite([
+    tb_test.TrackBB3DocReadTelemetryTest("test_v2_shell_ast_edge_cases_and_dedup"),
+    tb_test.TrackBB5DecisionsSquashTest("test_v2_manual_archive_preserves_originals_and_audit_lineage"),
+])
+res = unittest.TextTestRunner(verbosity=0).run(suite)
+assert res.wasSuccessful(), f"B3/B5 failed with B1 loaded: {res.errors} {res.failures}"
+
+assert sys.modules.get("pipelines") is p_sentinel, "pipelines sentinel clobbered by B3/B5"
+assert sys.modules.get("algorithms") is a_sentinel, "algorithms sentinel clobbered by B3/B5"
+assert "run_bench" not in sys.modules, "run_bench leaked into sys.modules by B3/B5"
+assert str(tb_test.B3_DIR) not in sys.path, "B3_DIR leaked into sys.path"
+assert str(tb_test.B5_DIR) not in sys.path, "B5_DIR leaked into sys.path"
+
+# Also verify clean state when no sentinels were pre-seeded.
+del sys.modules["pipelines"]
+del sys.modules["algorithms"]
+del sys.modules["dev.tests.test_rule_attribution"]
+del sys.modules["b1_rule_attribution_pipelines"]
+del sys.modules["b1_rule_attribution_run_bench"]
+import dev.tests.test_rule_attribution as b1_clean
+assert "pipelines" not in sys.modules, "pipelines leaked into sys.modules"
+assert "run_bench" not in sys.modules, "run_bench leaked into sys.modules"
+assert "algorithms" not in sys.modules, "algorithms leaked into sys.modules"
+assert str(b1_clean.BENCH_DIR) not in sys.path, "B1 BENCH_DIR leaked into sys.path"
+"""
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", probe, str(REPO)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
 
 if __name__ == "__main__":
