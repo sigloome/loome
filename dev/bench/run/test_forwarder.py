@@ -160,9 +160,14 @@ class Forwarder(unittest.TestCase):
             self.assertTrue(rm.run_group(cmd, 3, log))
             self.assertFalse(listening(json.loads(log.read_text())["port"]), "after a timeout")
             log = Path(t) / "interrupt.log"
-            batch = subprocess.Popen([sys.executable, "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
-                                      "import run_matrix as rm; rm.run_group(sys.argv[3:], 60, sys.argv[2])",
+            # [WI-07f11d35] Restore default SIGINT handler (background/non-interactive shells may leave SIG_IGN)
+            # and keep run_group timeout well above batch.wait so a timeout exit cannot masquerade as SIGINT.
+            batch = subprocess.Popen([sys.executable, "-B", "-c", "import signal, sys; "
+                                      "signal.signal(signal.SIGINT, signal.default_int_handler); "
+                                      "sys.path.insert(0, sys.argv[1]); "
+                                      "import run_matrix as rm; rm.run_group(sys.argv[3:], 180, sys.argv[2])",
                                       str(HERE), str(log), *cmd], stderr=subprocess.DEVNULL)
+            self.addCleanup(lambda: (batch.kill(), batch.wait()) if batch.poll() is None else None)
             for _ in range(100):
                 if log.exists() and log.read_text().endswith("\n"):
                     break
@@ -170,7 +175,8 @@ class Forwarder(unittest.TestCase):
             port = json.loads(log.read_text())["port"]
             self.assertTrue(listening(port))
             batch.send_signal(signal.SIGINT)  # Ctrl-C
-            batch.wait(60)
+            batch.wait(20)
+            self.assertNotEqual(batch.returncode, 0, "expected SIGINT interruption, not clean timeout exit")
             self.assertFalse(listening(port), "after Ctrl-C")
 
     @unittest.skipUnless(confine.available() is None, "a macOS sandbox cannot be applied here (not macOS, or already sandboxed)")
