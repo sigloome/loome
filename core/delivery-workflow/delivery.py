@@ -41,6 +41,7 @@ import evolve as evolve_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
 import gates  # noqa: E402
 import inputs as inputs_mod  # noqa: E402
+import release_checks as release_checks_mod  # noqa: E402
 import work_items  # noqa: E402
 import work_item_sync  # noqa: E402
 import landscape  # noqa: E402
@@ -129,6 +130,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="parent/epic work_item whose release this item hard-blocks until resolved (repeatable)")
     s.add_argument("--warns-release", action="append", metavar="WORK_ITEM",
                    help="parent/epic work_item where this item emits a soft release reminder until resolved (repeatable)")
+    s.add_argument("--blocks-completion", action="append", metavar="WORK_ITEM",
+                   help="parent/epic work_item whose completed phase this item blocks until closed (does not block released; repeatable)")
+    s.add_argument("--unblock-delay", metavar="DURATION",
+                   help="delay before revisit_at after depends_on upstreams resolve (e.g. 30m, 24h, 14d, 2w)")
     s.add_argument("--pre-release", action="append", metavar="WORK_ITEM",
                    help="parent/epic work_item this pre-release item applies to; mode chosen by --pre-release-mode (repeatable)")
     s.add_argument("--pre-release-mode", choices=work_items.PRE_RELEASE_MODES, default=None,
@@ -200,6 +205,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--assignee", help="username of who should handle it")
     s.add_argument("--trigger", help="set or replace the non-date trigger condition")
     s.add_argument("--clear-trigger", action="store_true", help="clear an existing trigger condition")
+    s.add_argument("--unblock-delay", metavar="DURATION",
+                   help="set or replace unblock delay duration (e.g. 30m, 24h, 14d, 2w)")
+    s.add_argument("--clear-unblock-delay", action="store_true", help="clear an existing unblock_delay")
     s.add_argument("--note", help="appended to the summary with a time and source stamp")
     s.add_argument("--link", action="append", help="add URL link(s) to the work item (repeatable)")
     s.add_argument("--attachment", action="append", help="attach local image or video file path (repeatable)")
@@ -233,6 +241,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("id")
     s.add_argument("rel", choices=work_items.LINK_RELS)
     s.add_argument("target", help="target work_item or decision reference")
+    s.add_argument("--unblock-delay", metavar="DURATION",
+                   help="with depends_on: delay before revisit_at after upstreams resolve (e.g. 14d, 24h)")
 
     s = _wi_sub("unlink", help="remove a relationship from a work item")
     s.add_argument("id")
@@ -508,6 +518,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--evidence", required=True)
     s.add_argument("--phase", help="phase to enter (default: the file's phase)")
     s.add_argument("--work-item", help="work_item reference for pre-release gate checks (default: evidence requirement_id)")
+    s.add_argument("--checks", help="optional path to release-checks.json (default: sibling next to --evidence)")
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
                                   "the test run with (default: the current directory); `<repo>=<checkout>` per "
                                   "repo, repeatable")
@@ -515,6 +526,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("work_item")
     s.add_argument("--phase", required=True, choices=gates.PHASES)
     s.add_argument("--evidence", help="gate-evidence.json (not needed for rework)")
+    s.add_argument("--checks", help="optional path to release-checks.json (default: sibling next to --evidence)")
     s.add_argument("--by", required=True)
     s.add_argument("--rework-reason")
     s.add_argument("--root", action="append", help="checkout of the repository the tests ran in, to compare "
@@ -522,6 +534,37 @@ def build_parser() -> argparse.ArgumentParser:
                                   "repo, repeatable")
     s = gsub.add_parser("pre-release", help="list hard and soft pre-release work items for a target work item; writes nothing")
     s.add_argument("work_item", help="work_item reference (number, alias or ID)")
+    gcp = gsub.add_parser("checks", help="declarative release-checks.json: add, list, record, escalate")
+    gcsub = gcp.add_subparsers(dest="gccmd", required=True)
+    s = gcsub.add_parser("add", help="add or update a check in release-checks.json")
+    s.add_argument("--evidence", help="gate-evidence.json (used to locate sibling release-checks.json)")
+    s.add_argument("--checks", help="explicit path to release-checks.json")
+    s.add_argument("--id", required=True, dest="check_id", help="unique check id (e.g. RC-1)")
+    s.add_argument("--when", required=True, choices=release_checks_mod.VALID_WHEN)
+    s.add_argument("--mode", required=True, choices=release_checks_mod.VALID_MODE)
+    s.add_argument("--verify", required=True, help="read-only command, query, or verification instruction")
+    s.add_argument("--fallback", default="", help="rollback or escalation guidance on failure")
+    s.add_argument("--title", help="optional short label")
+    s.add_argument("--requirement-id", help="optional requirement id stored in the manifest")
+    s = gcsub.add_parser("list", help="list declared checks and their status from gate-evidence.json")
+    s.add_argument("--evidence", help="gate-evidence.json (also locates sibling release-checks.json)")
+    s.add_argument("--checks", help="explicit path to release-checks.json")
+    s = gcsub.add_parser("record", help="record a passed or failed check outcome in gate-evidence.json")
+    s.add_argument("--evidence", required=True, help="gate-evidence.json")
+    s.add_argument("--checks", help="explicit path to release-checks.json")
+    s.add_argument("--id", required=True, dest="check_id")
+    s.add_argument("--status", required=True, choices=("passed", "failed"))
+    s.add_argument("--proof", required=True, help="verification output or proof summary")
+    s.add_argument("--by", default="agent")
+    s = gcsub.add_parser("escalate", help="escalate a check to an independent work_item and mark status escalated")
+    s.add_argument("--evidence", required=True, help="gate-evidence.json")
+    s.add_argument("--checks", help="explicit path to release-checks.json")
+    s.add_argument("--id", required=True, dest="check_id")
+    s.add_argument("--work-item", required=True, help="target work_item reference")
+    s.add_argument("--reason", required=True, help="why the check is escalated")
+    s.add_argument("--title", help="optional title for the created follow-up work_item")
+    s.add_argument("--priority", choices=work_items.PRIORITIES)
+    s.add_argument("--by", default="agent")
 
     s = sub.add_parser("tasks", help="the child work items of a parent work item")
     s.add_argument("work_item")
@@ -1375,6 +1418,11 @@ def advance(conf, db, a):
                     sys.stderr.write(w + "\n")
                 extra = {"pre_release": pre_release, **({"warnings": pre_warns} if pre_warns else {})}
                 raise gates.GateError("gate", full_block, extra=extra)
+            if a.phase in gates.PRE_RELEASE_BLOCK_PHASES:
+                _, rc_warns = gates.evaluate_release_checks_gate(
+                    a.evidence, a.phase, checks_path=getattr(a, "checks", None), db=db,
+                )
+                pre_warns.extend(rc_warns)
             for w in pre_warns:
                 sys.stderr.write(w + "\n")
     status, stage = gates.STATUS[a.phase]
@@ -1385,13 +1433,15 @@ def advance(conf, db, a):
         entry["rework_reason"] = a.rework_reason
     changes = {"phase": a.phase, "status": status, "verifying_stage": stage,
                "phase_history": list(d.get("phase_history", [])) + [entry]}
+    if a.phase == "released" and not d.get("released_at"):
+        changes["released_at"] = entry["at"]
     out = db.update(store["id"], changes, expect_rev=store["rev"])
     rec = out["record"]
     res = {**data_mod.numbers(rec), "id": rec["id"], "alias": rec["alias"], "phase": a.phase,
            "status": status, "verifying_stage": stage, "check": message}
     if pre_warns:
         res["notes"] = pre_warns
-    if pre_release and (pre_release["hard"] or pre_release["soft"]):
+    if pre_release and (pre_release["hard"] or pre_release["soft"] or pre_release.get("completion")):
         res["pre_release"] = pre_release
     ev_name = f"work_item.{a.phase}"
     sr = cfg.state_root()
@@ -1955,8 +2005,54 @@ def run(a):
                 "soft_open": len(pre["open_soft"]),
                 "unconfirmed": len(pre["unconfirmed"]),
                 "release_blocked": bool(pre["open_hard"]),
+                "completion_total": len(pre.get("completion") or []),
+                "completion_open": len(pre.get("open_completion") or []),
+                "completion_blocked": bool(pre.get("open_completion")),
             },
         }, warnings
+    if a.cmd == "gate" and a.gcmd == "checks":
+        if a.gccmd == "add":
+            mpath = release_checks_mod.resolve_manifest_path(a.evidence, a.checks)
+            return release_checks_mod.add_check(
+                mpath,
+                check_id=a.check_id,
+                when=a.when,
+                mode=a.mode,
+                verify=a.verify,
+                fallback=a.fallback,
+                title=a.title,
+                requirement_id=a.requirement_id,
+            ), warnings
+        if a.gccmd == "list":
+            mpath = release_checks_mod.resolve_manifest_path(a.evidence, a.checks)
+            return release_checks_mod.list_checks(mpath, a.evidence), warnings
+        if a.gccmd == "record":
+            return release_checks_mod.record_check(
+                a.evidence,
+                check_id=a.check_id,
+                status=a.status,
+                proof=a.proof,
+                by=a.by,
+                checks_path=a.checks,
+            ), warnings
+        if a.gccmd == "escalate":
+            conf = cfg.load(a.config)
+            db = data_mod.Data(a.db)
+            rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+            return release_checks_mod.escalate_check(
+                db,
+                a.evidence,
+                check_id=a.check_id,
+                work_item_ref=a.work_item,
+                reason=a.reason,
+                by=a.by,
+                checks_path=a.checks,
+                title=a.title,
+                priority=a.priority,
+                rules=rules,
+                project=conf.project,
+                delivery_cfg=conf.delivery,
+            ), warnings
     if a.cmd == "gate" and a.gcmd == "check":
         if a.work_item is not None and gates.valid_work_item_ref(a.work_item) is None:
             raise gates.GateError("usage", f"invalid --work-item reference: {a.work_item!r}")
@@ -1965,9 +2061,15 @@ def run(a):
         if not ok:
             sys.stderr.write(message + "\n")
             raise gates.GateError("gate", message)
+        db = data_mod.Data(a.db)
         pre_release, pre_warns = _check_gate_pre_release(
-            data_mod.Data(a.db), a.evidence, phase, work_item=a.work_item,
+            db, a.evidence, phase, work_item=a.work_item,
         )
+        if phase in gates.PRE_RELEASE_BLOCK_PHASES:
+            _, rc_warns = gates.evaluate_release_checks_gate(
+                a.evidence, phase, checks_path=a.checks, db=db,
+            )
+            pre_warns.extend(rc_warns)
         sys.stderr.write(message + "\n")
         for w in pre_warns:
             sys.stderr.write(w + "\n")
@@ -1975,7 +2077,7 @@ def run(a):
         out = {"pass": True, "message": message}
         if pre_warns:
             out["notes"] = pre_warns
-        if pre_release and (pre_release["hard"] or pre_release["soft"]):
+        if pre_release and (pre_release["hard"] or pre_release["soft"] or pre_release.get("completion")):
             out["pre_release"] = pre_release
         return out, warnings
     if a.cmd == "personal-main":
@@ -3027,7 +3129,7 @@ def _linked_requirement_branches_for(conf, db_conn, rec: dict | None,
         except data_mod.DataError:
             pass
     for edge in out_edges:
-        if edge.get("rel") not in ("blocks_release", "warns_release", "relates", "derived_from", "depends_on"):
+        if edge.get("rel") not in ("blocks_release", "warns_release", "blocks_completion", "relates", "derived_from", "depends_on"):
             continue
         try:
             target = db_conn.get(edge["dst"])

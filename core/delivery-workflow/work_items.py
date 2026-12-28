@@ -102,13 +102,16 @@ LINK_TARGETS = {
     "relates": ("work_item", "decision"),
     "blocks_release": ("work_item",),
     "warns_release": ("work_item",),
+    "blocks_completion": ("work_item",),
 }
 LINK_RELS = tuple(LINK_TARGETS)
 PRE_RELEASE_RELS = ("blocks_release", "warns_release")
+BLOCKS_COMPLETION_REL = "blocks_completion"
 PRE_RELEASE_MODES = ("auto", "hard", "soft")
 MODE_TO_REL = {"hard": "blocks_release", "soft": "warns_release"}
 REL_TO_MODE = {"blocks_release": "hard", "warns_release": "soft"}
 CLOSED_PRE_RELEASE_STATES = ("done", "released", "declined", "duplicate", "cancelled", "archived")
+COMPLETION_CLOSED_STATES = ("done", "declined", "duplicate", "cancelled", "archived")
 RESOLVED_WORK_STATES = ("released", "done")
 # Legacy state mappings for inputs/migration compatibility.
 LEGACY_STATE = {"new": "intake", "accepted": "ready", "linked": "in_progress", "started": "in_progress", "draft": "ready"}
@@ -125,8 +128,8 @@ PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "ques
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
-               "blocks_release", "warns_release", "type", "kind", "priority", "decision", "reason")
-DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on", "blocks_release", "warns_release")
+               "blocks_release", "warns_release", "blocks_completion", "type", "kind", "priority", "decision", "reason")
+DIGEST_REF_LISTS = ("relates", "derived_from", "depends_on", "blocks_release", "warns_release", "blocks_completion")
 # `delivery.intake_processor`: defaults when absent.
 PUSH_DEFAULTS = {"times": ["09:30", "13:30"], "weekdays_only": True}
 PREP_PATH_PREFIX = "research/work-items/"
@@ -1287,8 +1290,8 @@ def brief(item: dict) -> dict:
     }
     for key in ("parent", "project", "phase", "priority", "auto_start", "source", "ref", "title",
                 "requester", "assignee", "received_at", "updated_at", "due", "revisit_at",
-                "waiting_on", "trigger", "triggers", "blocked_by", "blocks_release", "warns_release",
-                "repos", "rule_match", "done_at",
+                "waiting_on", "trigger", "triggers", "unblock_delay", "blocked_by", "blocks_release", "warns_release",
+                "blocks_completion", "repos", "rule_match", "released_at", "done_at",
                 "result", "fixed_in", "archived_at", "archived_reason", "reason_code"):
         if item.get(key) not in (None, [], ""):
             out[key] = item[key]
@@ -1452,21 +1455,31 @@ def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[st
     full_wis = [fetched_wis.get(r["id"], r) if "links" not in r else r for r in wi_recs]
 
     per_wi_edges: dict[str, dict[str, str]] = {}
+    per_wi_completion: dict[str, list[str]] = {}
     all_src_ids: list[str] = []
     for wi in full_wis:
         if "error" in wi:
             continue
         # If both rels somehow exist on the same (src, dst), hard (blocks_release) wins.
         src_rel: dict[str, str] = {}
+        comp_srcs: list[str] = []
         for edge in wi.get("links", {}).get("in", []):
             rel = edge.get("rel")
             src = edge.get("src")
-            if rel not in PRE_RELEASE_RELS or not src:
+            if not src:
+                continue
+            if rel == BLOCKS_COMPLETION_REL:
+                if src not in comp_srcs:
+                    comp_srcs.append(src)
+                continue
+            if rel not in PRE_RELEASE_RELS:
                 continue
             if src not in src_rel or rel == "blocks_release":
                 src_rel[src] = rel
         per_wi_edges[wi["id"]] = src_rel
+        per_wi_completion[wi["id"]] = comp_srcs
         all_src_ids.extend(src_rel)
+        all_src_ids.extend(comp_srcs)
 
     src_map = _fetch_records(db, all_src_ids)
     results: dict[str, dict] = {}
@@ -1475,6 +1488,7 @@ def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[st
             continue
         hard_pairs: list[tuple[tuple, dict]] = []
         soft_pairs: list[tuple[tuple, dict]] = []
+        comp_pairs: list[tuple[tuple, dict]] = []
         for src_id, rel in per_wi_edges.get(wi["id"], {}).items():
             rec = src_map.get(src_id)
             if not rec or "error" in rec or rec.get("kind") != "work_item":
@@ -1501,10 +1515,30 @@ def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[st
                 entry["mode_reason"] = mode_reason
             order = (0 if is_open else 1, sort_key(item))
             (hard_pairs if rel == "blocks_release" else soft_pairs).append((order, entry))
+        for src_id in per_wi_completion.get(wi["id"], []):
+            rec = src_map.get(src_id)
+            if not rec or "error" in rec or rec.get("kind") != "work_item":
+                continue
+            item, _ = normalize(rec)
+            is_open = item["status"] not in COMPLETION_CLOSED_STATES
+            entry = {
+                **ident(item),
+                "title": item.get("title"),
+                "type": item.get("type"),
+                "status": item["status"],
+                "rel": BLOCKS_COMPLETION_REL,
+                "open": is_open,
+            }
+            for k in ("priority", "trigger"):
+                if item.get(k) not in (None, [], ""):
+                    entry[k] = item[k]
+            comp_pairs.append(((0 if is_open else 1, sort_key(item)), entry))
         hard = [e for _, e in sorted(hard_pairs, key=lambda x: x[0])]
         soft = [e for _, e in sorted(soft_pairs, key=lambda x: x[0])]
+        completion = [e for _, e in sorted(comp_pairs, key=lambda x: x[0])]
         open_hard = [e for e in hard if e["open"]]
         open_soft = [e for e in soft if e["open"]]
+        open_completion = [e for e in completion if e["open"]]
         unconfirmed = [e for e in (*open_hard, *open_soft) if not e["confirmed"]]
         wi_summary = {**numbers(wi), "id": wi["id"], "alias": wi["alias"],
                       "title": (wi.get("data") or {}).get("title")}
@@ -1515,6 +1549,8 @@ def collect_pre_release_for_work_items(db: Data, wi_recs: list[dict]) -> dict[st
             "open_hard": open_hard,
             "open_soft": open_soft,
             "unconfirmed": unconfirmed,
+            "completion": completion,
+            "open_completion": open_completion,
         }
     return results
 
@@ -1586,6 +1622,35 @@ def _last_activity_dt(item: dict) -> dt.datetime | None:
             candidates.append(entry["at"])
     parsed = [t for t in (_parse_iso_dt(c) for c in candidates) if t is not None]
     return max(parsed) if parsed else None
+
+
+_UNBLOCK_DELAY_RE = re.compile(r"^([1-9][0-9]*)([mhdw])$")
+_UNBLOCK_DELAY_UNITS = {"m": "minutes", "h": "hours", "d": "days", "w": "weeks"}
+
+
+def parse_unblock_delay(value: str | None) -> str | None:
+    """Validate structural duration for --unblock-delay (positive int + m|h|d|w, e.g. 30m, 24h, 14d, 2w)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise WorkItemError("--unblock-delay must be a positive duration such as 30m, 24h, 14d, or 2w", "usage")
+    cleaned = value.strip().lower()
+    if not _UNBLOCK_DELAY_RE.fullmatch(cleaned):
+        raise WorkItemError(
+            f"invalid --unblock-delay {value!r}; expected positive integer followed by m, h, d, or w (e.g. 14d)",
+            "usage",
+        )
+    return cleaned
+
+
+def unblock_delay_timedelta(value: str) -> dt.timedelta:
+    """Convert a validated unblock_delay string into a `datetime.timedelta`."""
+    cleaned = parse_unblock_delay(value)
+    match = _UNBLOCK_DELAY_RE.fullmatch(cleaned or "")
+    assert match is not None
+    amount = int(match.group(1))
+    unit = _UNBLOCK_DELAY_UNITS[match.group(2)]
+    return dt.timedelta(**{unit: amount})
 
 
 def parse_trigger(value: str | None) -> str | None:
@@ -2111,9 +2176,11 @@ class WorkItems:
         received = iso_time(a.received_at, "--received-at") if a.received_at else None
         due = iso_time(a.due, "--due", end_of_day=True) if a.due else None
         trigger = parse_trigger(getattr(a, "trigger", None))
+        unblock_delay = parse_unblock_delay(getattr(a, "unblock_delay", None))
         subject_version = getattr(a, "subject_version", None)
         raw_blocks = getattr(a, "blocks_release", None) or []
         raw_warns = getattr(a, "warns_release", None) or []
+        raw_blocks_completion = getattr(a, "blocks_completion", None) or []
         raw_pre = getattr(a, "pre_release", None) or []
         raw_pre_mode = getattr(a, "pre_release_mode", None)
         if raw_pre_mode is not None and not raw_pre:
@@ -2145,6 +2212,10 @@ class WorkItems:
             t["id"]: t for r in raw_warns
             for t in (self._validate_target("warns_release", r),)
         }
+        completion_targets = list({
+            t["id"]: t for r in raw_blocks_completion
+            for t in (self._validate_target(BLOCKS_COMPLETION_REL, r),)
+        }.values())
         overlap = sorted(set(hard_map) & set(soft_map))
         if overlap:
             names = ", ".join(label(hard_map[i]) for i in overlap)
@@ -2181,6 +2252,7 @@ class WorkItems:
             "bucket": bucket, "ref": a.ref, "requester": eff_requester, "assignee": a.assignee,
             "type": wtype, "repos": a.repo or [], "priority": priority, "links": a.link or [],
             "received_at": ts, "created_at": ts, "due": due, "trigger": trigger,
+            **({"unblock_delay": unblock_delay} if unblock_delay else {}),
             "updated_at": ts, "status": initial_status, "visibility": visibility,
             "auto_start": False,
             "history": [{"at": ts, "by": a.by, "state": initial_status}],
@@ -2310,11 +2382,14 @@ class WorkItems:
             self.data.link(rec["id"], "blocks_release", t["id"])
         for t in soft_targets:
             self.data.link(rec["id"], "warns_release", t["id"])
+        for t in completion_targets:
+            self.data.link(rec["id"], BLOCKS_COMPLETION_REL, t["id"])
         res = {**numbers(rec), "id": rec["id"], "alias": rec["alias"],
                "type": rec["data"].get("type", wtype),
                "visibility": rec["data"].get("visibility", visibility),
                "status": rec["data"]["status"], "bucket": rec["data"].get("bucket", bucket), "rule": matched,
                **({"parent": parent_id} if parent_id else {}),
+               **({"unblock_delay": unblock_delay} if unblock_delay else {}),
                **({"rule_match": sidecar_data["rule_match"]} if sidecar_data.get("rule_match") else {})}
         if derived_targets:
             res["derived_from"] = [ref_summary(t) for t in derived_targets]
@@ -2324,6 +2399,8 @@ class WorkItems:
             res["blocks_release"] = [ref_summary(t) for t in hard_targets]
         if soft_targets:
             res["warns_release"] = [ref_summary(t) for t in soft_targets]
+        if completion_targets:
+            res["blocks_completion"] = [ref_summary(t) for t in completion_targets]
         if auto_targets and auto_mode and auto_rel:
             other_rel = "warns_release" if auto_rel == "blocks_release" else "blocks_release"
             other_mode = REL_TO_MODE[other_rel]
@@ -3030,6 +3107,10 @@ class WorkItems:
         clear_trigger = bool(getattr(a, "clear_trigger", False))
         if trigger and clear_trigger:
             raise WorkItemError("cannot combine --trigger and --clear-trigger", "usage")
+        unblock_delay = parse_unblock_delay(getattr(a, "unblock_delay", None))
+        clear_unblock_delay = bool(getattr(a, "clear_unblock_delay", False))
+        if unblock_delay and clear_unblock_delay:
+            raise WorkItemError("cannot combine --unblock-delay and --clear-unblock-delay", "usage")
         raw_fixed = getattr(a, "fixed_in", None)
         if raw_fixed is not None and not str(raw_fixed).strip():
             raise WorkItemError("--fixed-in must be non-empty", "usage")
@@ -3057,9 +3138,11 @@ class WorkItems:
         local_att_paths, dict_att_entries = self._validate_attachments_input(raw_attachments)
         if local_att_paths and self._state_root() is None:
             raise WorkItemError("cannot store local attachments without state_root", "usage")
-        if not any((a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger, fixed_in, parent_val is not None, raw_links, raw_attachments)):
+        if not any((a.title, wtype, a.repo, branch, due, a.assignee, a.note, trigger, clear_trigger,
+                    unblock_delay, clear_unblock_delay, fixed_in, parent_val is not None, raw_links, raw_attachments)):
             raise WorkItemError("edit needs at least one of --title, --type, --repo, --branch, --due, --assignee, --note, "
-                                "--link, --attachment, --trigger, --clear-trigger, --parent or --fixed-in", "usage")
+                                "--link, --attachment, --trigger, --clear-trigger, --unblock-delay, --clear-unblock-delay, "
+                                "--parent or --fixed-in", "usage")
 
         def fn(item):
             only_fixed_in = bool(fixed_in) and not any(
@@ -3087,7 +3170,8 @@ class WorkItems:
             ref = a.source_ref or "manual"
             changed = []
             for field, value in (("title", a.title), ("type", wtype), ("repos", a.repo), ("branch", branch),
-                                 ("due", due), ("assignee", a.assignee), ("trigger", trigger), ("fixed_in", fixed_in)):
+                                 ("due", due), ("assignee", a.assignee), ("trigger", trigger),
+                                 ("unblock_delay", unblock_delay), ("fixed_in", fixed_in)):
                 if value and item.get(field) != value:
                     item[field] = value
                     if field == "fixed_in":
@@ -3122,6 +3206,9 @@ class WorkItems:
             if clear_trigger and "trigger" in item:
                 item.pop("trigger", None)
                 changed.append("trigger")
+            if clear_unblock_delay and "unblock_delay" in item:
+                item.pop("unblock_delay", None)
+                changed.append("unblock_delay")
             if a.note:
                 stamp = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M")
                 item["summary"] = f"{item.get('summary') or ''}\n\nAdded ({stamp}, {ref}): {a.note}".lstrip("\n")
@@ -3325,6 +3412,10 @@ class WorkItems:
                                     "invalid")
         if not remove and a.rel == "blocks_release":
             self._check_no_release_self_deadlock(src, src_rec, target)
+        raw_delay = getattr(a, "unblock_delay", None)
+        delay_val = parse_unblock_delay(raw_delay) if raw_delay is not None else None
+        if delay_val is not None and (remove or a.rel != "depends_on"):
+            raise WorkItemError("--unblock-delay is only supported when adding a depends_on link", "usage")
         if remove:
             res = self.data.unlink(src["_id"], a.rel, target["id"])
             if a.rel in PRE_RELEASE_RELS:
@@ -3339,6 +3430,18 @@ class WorkItems:
                 if self.data.unlink(src["_id"], opposite, target["id"]).get("changed"):
                     replaced_rel = opposite
         out = {**ident(src), "rel": a.rel, "target": ref_summary(target), "changed": res["changed"]}
+        if delay_val is not None:
+            def delay_fn(cur):
+                if cur.get("unblock_delay") == delay_val:
+                    return {"_unchanged": True}
+                ts = now()
+                cur["unblock_delay"] = delay_val
+                cur["updated_at"] = ts
+                cur["history"].append({"at": ts, "by": "agent", "event": "unblock_delay_set",
+                                       "unblock_delay": delay_val, "target": target["id"]})
+                return {}
+            self.mutate(src["_id"], delay_fn)
+            out["unblock_delay"] = delay_val
         if a.rel in PRE_RELEASE_RELS:
             existing_pre_dsts = [e["dst"] for e in out_edges if e["rel"] in PRE_RELEASE_RELS]
 

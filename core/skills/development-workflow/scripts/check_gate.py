@@ -25,6 +25,8 @@ def main(argv=None):
     parser.add_argument("--phase")
     parser.add_argument("--work-item",
                         help="work item reference for pre-release gate checks (default: evidence requirement_id)")
+    parser.add_argument("--checks",
+                        help="optional path to release-checks.json (default: sibling next to --evidence)")
     parser.add_argument("--commit-time", action="store_true",
                         help="the commit hook's mode: a test run in the branch's history counts")
     parser.add_argument("--root", action="append",
@@ -41,9 +43,15 @@ def main(argv=None):
             runs=runs, fresh="ancestor" if args.commit_time else "strict", here=args.root,
         )
         if ok and phase in gates.PRE_RELEASE_PHASES:
+            db = data_mod.Data(no_sync=True)
             _, pre_warns = gates.evaluate_pre_release_gate(
-                data_mod.Data(no_sync=True), args.evidence, phase, work_item=args.work_item,
+                db, args.evidence, phase, work_item=args.work_item,
             )
+            if phase in gates.PRE_RELEASE_BLOCK_PHASES:
+                _, rc_warns = gates.evaluate_release_checks_gate(
+                    args.evidence, phase, checks_path=args.checks, db=db,
+                )
+                pre_warns.extend(rc_warns)
     except gates.GateError as exc:
         msg = str(exc)
         ok, message = False, msg if msg.startswith("BLOCK") else f"BLOCK: {msg}"

@@ -31,8 +31,8 @@ flowchart TD
 | `test_deployed` | the above plus `design_check`, `proposals`, `test_deploy`: actual test version, entry, pipeline, business scenario | `verifying` (testing) |
 | `accepted` | the above plus the acceptance the [review gate](#review-gate-who-accepts) asks for: `human_acceptance` (`person`, `confirmed_at`, the version) or `agent_acceptance` (`verifier`, `confirmed_at`, the version) | `verifying` (awaiting release) |
 | `merged` | the above plus `merge`: the actual merge and its authorization, with `commit` (what landed on the target); "mergeable" does not count. Open pre-release intake items (`blocks_release` and `warns_release`) emit `WARN` reminders without blocking | `verifying` (awaiting release) |
-| `released` | `production`: actual production version, release authorization and check. Open `blocks_release` intake items **block** release (`BLOCK released`); open `warns_release` items emit `WARN` reminders without blocking | `released` |
-| `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done. Open `blocks_release` intake items also block `completed` | `done` |
+| `released` | `production`: actual production version, release authorization and check. Open `blocks_release` intake items **block** release (`BLOCK released`); open `warns_release` and `blocks_completion` items emit `WARN` reminders without blocking. Declared `pre_release` entries in `release-checks.json` are enforced (`post_deploy` entries never block `released`). Records `released_at` on the work item if not already set | `released` |
+| `completed` | `production`, `documents_delivered`, `requirements_synced`; nothing unsynced may be reported as done. Open `blocks_release` and `blocks_completion` items **block** `completed`; both `pre_release` and `post_deploy` entries in `release-checks.json` are enforced | `done` |
 
 The `tests` evidence is the item's own tests passing ([tests.md](tests.md)): list the passing runs' `TR-…` aliases in its `runs`; the gate reads those records and accepts nothing typed by hand. Before a merge into a main branch, the repo's full-suite policy applies. The reviewer applies [test-rubric.md](test-rubric.md).
 
@@ -103,13 +103,44 @@ python3 -B <loome>/core/delivery-workflow/delivery.py gate pre-release <WI-ref>
 
 `check` writes nothing and prints `PASS …` or `BLOCK …` (what is missing), plus any `WARN pre-release …` lines on `merged`/`released`/`completed`. `pre-release` is read-only and lists all `blocks_release` (hard) and `warns_release` (soft) intake items linked to `<iteration>` with open/closed and confirmation status. `advance` first checks that the file's `requirement_id` is the iteration (its requirement ID, alias or ID), runs the same check, then records `phase`, the work-item `status`, `verifying_stage` and a `phase_history` entry on the iteration. Phases advance one at a time; going back to `implementing` from later needs `--rework-reason` and no evidence. Advance only on `PASS`.
 
-### Pre-release gates (`blocks_release` and `warns_release`)
+### Pre-release and completion gates (`blocks_release`, `warns_release`, `blocks_completion`)
 
-Private `intake` items can attach to an iteration as hard blockers (`blocks_release`) or soft reminders (`warns_release`; see [intake.md](intake.md#relationships)):
+Private `intake` items can attach to an iteration as hard pre-release blockers (`blocks_release`), soft reminders (`warns_release`), or post-release completion blockers (`blocks_completion`; see [intake.md](intake.md#relationships)):
 
-- **`merged`:** never blocks on pre-release items, but prints `WARN` reminders (stderr, JSON `warnings`, `notes`, and `pre_release` payload) for every open `blocks_release` and `warns_release` item so the agent sees them before merging.
-- **`released` and `completed`:** any open `blocks_release` item blocks the gate (`BLOCK released` / `BLOCK completed`, exit 1, with `error.pre_release` details); open `warns_release` items emit `WARN` reminders without blocking. Any open item whose mode is unconfirmed (`pre_release_mode_confirmed: false` from `--pre-release-mode auto`) also emits a reminder to confirm hard vs soft mode.
-- **Open vs closed:** closed when the work item's status is `done`, `released`, `declined`, `duplicate`, `cancelled`, or `archived` (or `in_progress` with all child/linked work items in `released`/`done`); open otherwise (`intake`, `needs_info`, `deferred`, `ready`, `in_progress`, `verifying`). `delivery.py status` also surfaces open pre-release counts and items on each open work item.
+- **`merged`:** never blocks on pre-release or completion items, but prints `WARN` reminders (stderr, JSON `warnings`, `notes`, and `pre_release` payload) for every open `blocks_release` and `warns_release` item so the agent sees them before merging.
+- **`released`:** any open `blocks_release` item blocks the gate (`BLOCK released`, exit 1, with `error.pre_release` details); open `warns_release` and `blocks_completion` items emit `WARN` reminders without blocking (so post-deploy items never deadlock release). Any open item whose mode is unconfirmed (`pre_release_mode_confirmed: false` from `--pre-release-mode auto`) also emits a reminder to confirm hard vs soft mode.
+- **`completed`:** any open `blocks_release` or `blocks_completion` item blocks the gate (`BLOCK completed`, exit 1). Open `warns_release` items emit `WARN` reminders without blocking.
+- **Open vs closed:** `blocks_release`/`warns_release` are closed when the work item's status is `done`, `released`, `declined`, `duplicate`, `cancelled`, or `archived`. `blocks_completion` is closed only when `done`, `declined`, `duplicate`, `cancelled`, or `archived` (`released` stays open until the post-deploy check finishes). `delivery.py status` also surfaces open pre-release counts and items on each open work item.
+
+### Declarative release checks (`release-checks.json`)
+
+Lightweight checks that do not warrant their own `work_item` live in `release-checks.json` (by default a sibling of `gate-evidence.json`, overridable via `--checks <path>`):
+
+```json
+{
+  "schema_version": 1,
+  "requirement_id": "WI-...",
+  "checks": [
+    {
+      "id": "RC-1",
+      "when": "pre_release",
+      "mode": "block",
+      "verify": "<read-only command, CLS/SQL query, or verification instruction>",
+      "fallback": "<optional rollback / escalation guidance>",
+      "title": "<optional short label>"
+    }
+  ]
+}
+```
+
+Execution outcomes are stored in `gate-evidence.json` under `evidence.release_checks.<id>` (`status`: `"passed" | "failed" | "escalated"`, `evidence`, `checked_at`, `checked_by`, and `work_item` when escalated):
+
+- `delivery.py gate checks add --evidence <gate-evidence.json> --id RC-1 --when pre_release|post_deploy --mode block|warn --verify "<cmd>" [--fallback "<text>"] [--title "<label>"]`
+- `delivery.py gate checks list --evidence <gate-evidence.json>`
+- `delivery.py gate checks record --evidence <gate-evidence.json> --id RC-1 --status passed|failed --proof "<proof>" [--by <who>]`
+- `delivery.py gate checks escalate --evidence <gate-evidence.json> --id RC-1 --work-item <WI-ref> --reason "<why>" [--by <who>]` — creates a follow-up `work_item` (`derived_from` target; if `mode == "block"`, also links `blocks_completion` to target) and records `status: "escalated"` + `work_item`.
+
+On `released`, only `when == "pre_release"` checks are enforced (`post_deploy` never blocks `released`). On `completed`, both `pre_release` and `post_deploy` checks are enforced; a `mode == "block"` check passes when `status == "passed"` with non-empty `evidence`, or when `status == "escalated"` and the linked `work_item` is closed. When no `release-checks.json` exists, existing gate flows behave unchanged.
 
 The evidence file `gate-evidence.json` is `{"requirement_id", "scope", "phase", "kind", "branches": [business repo branch names], "evidence": {key: item}}`. **One branch belongs to exactly one evidence file:**
 

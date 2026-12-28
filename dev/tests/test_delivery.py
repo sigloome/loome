@@ -1960,6 +1960,7 @@ class PreReleaseGatesTests(DeliveryTestCase):
         self.assertEqual(inspect["summary"], {
             "hard_total": 2, "hard_open": 1, "soft_total": 1, "soft_open": 1,
             "unconfirmed": 1, "release_blocked": True,
+            "completion_total": 0, "completion_open": 0, "completion_blocked": False,
         })
         self.assertEqual([i["alias"] for i in inspect["open_hard"]], [open_hard["alias"]])
         self.assertEqual([i["alias"] for i in inspect["open_soft"]], [open_soft["alias"]])

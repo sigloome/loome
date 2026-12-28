@@ -702,11 +702,13 @@ def _format_pre_release_item(item: dict) -> str:
 
 
 def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None, list[str]]:
-    """Evaluate pre-release intake gates for `phase` against `collect_pre_release_items` output.
+    """Evaluate pre-release and completion-blocker gates for `phase` against `collect_pre_release_items` output.
 
     Returns `(block_message_or_None, warn_lines)`:
-    - `released` / `completed`: open `blocks_release` (hard) items block; open `warns_release` (soft)
-      items emit warnings without blocking.
+    - `released`: open `blocks_release` (hard) items block; open `warns_release` (soft) and
+      open `blocks_completion` items emit warnings without blocking.
+    - `completed`: open `blocks_release` (hard) AND open `blocks_completion` items block;
+      open `warns_release` (soft) items emit warnings without blocking.
     - `merged`: neither blocks, but BOTH open hard and open soft items emit prominent warnings so the
       agent sees them before merging.
     - Any open item whose mode is still unconfirmed (`confirmed == False`) also emits a warning.
@@ -715,14 +717,24 @@ def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None,
         return None, []
     open_hard = pre_release.get("open_hard") or []
     open_soft = pre_release.get("open_soft") or []
+    open_completion = pre_release.get("open_completion") or []
     unconfirmed = pre_release.get("unconfirmed") or []
     warns: list[str] = []
-    block_msg: str | None = None
+    block_parts: list[str] = []
 
     if phase in PRE_RELEASE_BLOCK_PHASES:
         if open_hard:
             details = "; ".join(_format_pre_release_item(i) for i in open_hard)
-            block_msg = f"open hard pre-release blocker(s) (blocks_release): {details}"
+            block_parts.append(f"open hard pre-release blocker(s) (blocks_release): {details}")
+        if phase == "completed" and open_completion:
+            details = "; ".join(_format_pre_release_item(i) for i in open_completion)
+            block_parts.append(f"open post-release completion blocker(s) (blocks_completion): {details}")
+        elif phase == "released":
+            for item in open_completion:
+                warns.append(
+                    f"WARN completion blocker (blocks_completion — will block completed): "
+                    f"{_format_pre_release_item(item)}"
+                )
         for item in open_soft:
             warns.append(f"WARN pre-release (soft/warns_release): {_format_pre_release_item(item)}")
     elif phase in PRE_RELEASE_WARN_PHASES:
@@ -741,7 +753,33 @@ def check_pre_release(phase: str, pre_release: dict | None) -> tuple[str | None,
             f"(currently {item.get('mode')}/{item.get('rel')}): confirm hard vs soft via "
             f"`delivery.py work-item link {item_ref} blocks_release|warns_release {wi_ref}`"
         )
-    return block_msg, warns
+    return ("; ".join(block_parts) if block_parts else None), warns
+
+
+def evaluate_release_checks_gate(evidence_path: str, phase: str, *,
+                                 checks_path: str | None = None,
+                                 db=None) -> tuple[list[str], list[str]]:
+    """Evaluate declarative `release-checks.json` (if present) for `released` or `completed`.
+
+    When no `release-checks.json` exists and `--checks` was not passed, returns `([], [])`
+    so existing flows remain unchanged. When `--checks` is passed explicitly, the manifest must exist.
+    """
+    if phase not in PRE_RELEASE_BLOCK_PHASES:
+        return [], []
+    import release_checks as rc_mod  # noqa: PLC0415 - lazy import keeps gates.py lightweight
+
+    mpath = rc_mod.resolve_manifest_path(evidence_path, checks_path)
+    manifest = rc_mod.load_manifest(mpath, required=checks_path is not None)
+    if manifest is None:
+        return [], []
+    evidence_data = read_evidence(evidence_path)
+    blocks, warns = rc_mod.evaluate_checks(phase, manifest, evidence_data, db=db)
+    if blocks:
+        full_block = f"BLOCK {phase}: open release check(s): " + "; ".join(blocks)
+        extra = {"release_checks": {"path": str(mpath), "blocked": blocks},
+                 **({"warnings": warns} if warns else {})}
+        raise GateError("gate", full_block, extra=extra)
+    return blocks, warns
 
 
 def valid_work_item_ref(val) -> str | None:

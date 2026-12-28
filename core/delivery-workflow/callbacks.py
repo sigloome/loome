@@ -938,8 +938,38 @@ def _render_notify_body(
     return title, "\n".join(lines)
 
 
+def _delay_anchor_iso(rec_map: dict[str, dict], dep_ids: list[str], fallback_iso: str) -> str:
+    """Return latest upstream `released_at` (fallback `done_at`, `updated_at`, then `fallback_iso`)."""
+    best_dt: dt.datetime | None = None
+    best_iso: str | None = None
+    for did in dep_ids:
+        rec = rec_map.get(did)
+        if not rec or "error" in rec:
+            continue
+        data = rec.get("data") or {}
+        raw = data.get("released_at") or data.get("done_at") or data.get("updated_at")
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            parsed = dt.datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        if best_dt is None or parsed > best_dt:
+            best_dt = parsed
+            best_iso = parsed.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return best_iso or fallback_iso
+
+
 def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
-    """Find ready work items depending on `subject_ids` that now have no unresolved blockers."""
+    """Find ready work items depending on `subject_ids` that now have no unresolved blockers.
+
+    For downstream items carrying `unblock_delay` (`ready` or `deferred`), once ALL `depends_on`
+    upstreams are resolved, idempotently compute and persist `revisit_at = anchor + unblock_delay`
+    (where `anchor` is the latest upstream `released_at` / `done_at` / `updated_at` / `now`).
+    While `revisit_at > now`, the item is withheld from `unblocked`.
+    """
     candidate_ids: list[str] = []
     for sid in subject_ids:
         try:
@@ -959,18 +989,64 @@ def _run_unblock(db, subject_ids: list[str]) -> list[dict[str, Any]]:
             item, _ = q.load(cid)
         except (DataError, work_items_mod.WorkItemError):
             continue
-        if item.get("status") == "ready":
+        st = item.get("status")
+        if st == "ready" or (st == "deferred" and item.get("unblock_delay")):
             loaded.append(item)
     if not loaded:
         return []
     rec_map, blockers = q._enrich_links(loaded)
     pre_out_map = q._pre_release_links_from(rec_map, loaded)
+    dep_ids_all: list[str] = []
+    dep_by_item: dict[str, list[str]] = {}
+    for item in loaded:
+        rec = rec_map.get(item["_id"]) or {}
+        d_ids = [e["dst"] for e in (rec.get("links") or {}).get("out", []) if e.get("rel") == "depends_on" and e.get("dst")]
+        dep_by_item[item["_id"]] = d_ids
+        dep_ids_all.extend(d_ids)
+    dep_rec_map = q._fetch_map(dep_ids_all) if dep_ids_all else {}
     now_iso = work_items_mod.now()
     unblocked = []
     for item in loaded:
+        delay = item.get("unblock_delay")
+        item_blockers = blockers.get(item["_id"], [])
+        if delay and not item_blockers:
+            try:
+                delta = work_items_mod.unblock_delay_timedelta(delay)
+            except work_items_mod.WorkItemError:
+                delta = None
+            if delta is not None:
+                anchor_iso = _delay_anchor_iso(dep_rec_map, dep_by_item.get(item["_id"], []), now_iso)
+                anchor_dt = dt.datetime.fromisoformat(anchor_iso.replace("Z", "+00:00"))
+                target_iso = (anchor_dt + delta).astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                if item.get("unblock_delay_anchor") != anchor_iso or not item.get("revisit_at"):
+                    def _apply_delay(cur, _anchor=anchor_iso, _target=target_iso, _delay=delay, _now=now_iso):
+                        if cur.get("unblock_delay_anchor") == _anchor and cur.get("revisit_at"):
+                            return {"_unchanged": True}
+                        cur["revisit_at"] = _target
+                        cur["unblock_delay_anchor"] = _anchor
+                        cur["unblock_delay_applied_at"] = _now
+                        cur["updated_at"] = _now
+                        cur.setdefault("history", []).append({
+                            "at": _now,
+                            "by": "callback:unblock",
+                            "event": "unblock_delay_applied",
+                            "unblock_delay": _delay,
+                            "anchor": _anchor,
+                            "revisit_at": _target,
+                        })
+                        return {}
+                    try:
+                        q.mutate(item["_id"], _apply_delay)
+                        item["revisit_at"] = target_iso
+                        item["unblock_delay_anchor"] = anchor_iso
+                        item["unblock_delay_applied_at"] = now_iso
+                    except (DataError, work_items_mod.WorkItemError):
+                        pass
+        if item.get("status") != "ready":
+            continue
         pre_out = pre_out_map.get(item["_id"]) or {}
         pre_links = [*pre_out.get("blocks_release", ()), *pre_out.get("warns_release", ())]
-        if work_items_mod.is_ready(item, blockers.get(item["_id"], []), pre_links, now_iso=now_iso):
+        if work_items_mod.is_ready(item, item_blockers, pre_links, now_iso=now_iso):
             unblocked.append({**item.get("_numbers", {}), "id": item["_id"], "alias": item["_alias"], "title": item.get("title")})
     return unblocked
 
