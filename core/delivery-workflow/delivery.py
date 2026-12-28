@@ -1046,6 +1046,24 @@ def build_parser() -> argparse.ArgumentParser:
     _add_asset_root_args(s)
     s.add_argument("--telemetry-enabled-at", help="optional ISO-8601 UTC override for cold-start watermark")
 
+    s = asub.add_parser(
+        "evaluate-rules",
+        help="evaluate managed prompt rules using the four-signal B1 attribution pipeline (read-only by default)",
+    )
+    _add_asset_root_args(s)
+    s.add_argument("--metrics", help="optional JSON file mapping asset_id or path_or_ref to rule lifecycle metrics")
+    s.add_argument("--budget-chars", type=int, default=assets_mod.DEFAULT_RULE_BUDGET_CHARS)
+    s.add_argument("--budget-tokens", type=int, default=assets_mod.DEFAULT_RULE_BUDGET_TOKENS)
+    s.add_argument("--warning-ratio", type=float, default=assets_mod.DEFAULT_BUDGET_WARNING_RATIO)
+    s.add_argument("--shadow-min-days", type=int, default=assets_mod.DEFAULT_SHADOW_MIN_DAYS)
+    s.add_argument("--shadow-max-days", type=int, default=assets_mod.DEFAULT_SHADOW_MAX_DAYS)
+    s.add_argument("--quiet-days", type=int, default=assets_mod.DEFAULT_QUIET_DAYS)
+    s.add_argument(
+        "--apply",
+        action="store_true",
+        help="opt-in: apply only reversible transitions (never retires automatically)",
+    )
+
     cp = sub.add_parser("checks", help="derived checks: add, transition, sync, select, record, verify")
     csub = cp.add_subparsers(dest="ccmd", required=True)
 
@@ -2372,6 +2390,32 @@ def run(a):
                 asset_ids=a.asset,
                 head_ref=a.head,
                 mark_suspect=a.mark_suspect,
+            ), warnings
+        if a.acmd == "evaluate-rules":
+            metrics_by_ref = None
+            if a.metrics:
+                mpath = Path(a.metrics).expanduser()
+                if not mpath.is_file():
+                    raise assets_mod.AssetError(f"metrics file not found: {mpath}", "usage")
+                try:
+                    loaded = json.loads(mpath.read_text(encoding="utf-8"))
+                except ValueError as exc:
+                    raise assets_mod.AssetError(f"invalid JSON in metrics file {mpath}: {exc}", "invalid") from exc
+                if not isinstance(loaded, dict):
+                    raise assets_mod.AssetError("metrics file must be a JSON object", "invalid")
+                metrics_by_ref = loaded
+            return assets_mod.evaluate_rules(
+                proj_root,
+                state_root=cfg.state_root(),
+                registry=reg_override,
+                metrics_by_ref=metrics_by_ref,
+                budget_chars=a.budget_chars,
+                budget_tokens=a.budget_tokens,
+                warning_ratio=a.warning_ratio,
+                shadow_min_days=a.shadow_min_days,
+                shadow_max_days=a.shadow_max_days,
+                quiet_days=a.quiet_days,
+                apply=a.apply,
             ), warnings
         sr = cfg.state_root()
         if sr is None:
