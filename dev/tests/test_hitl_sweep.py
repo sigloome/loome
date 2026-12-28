@@ -95,8 +95,10 @@ class HitlSweepTest(unittest.TestCase):
             self.assertEqual(ans["item"]["close_reason"], "answered")
 
     def test_sweep_dry_run_and_apply_preserves_hard_gates_and_structured_decisions(self):
-        old_ts = NOW - 10 * DAY
-        fresh_ts = NOW - 1 * DAY
+        # The CLI subcommand evaluates `--older-than-days` against real wall-clock time.
+        cli_now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+        old_ts = cli_now - 10 * DAY
+        fresh_ts = cli_now - 1 * DAY
 
         n_old = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Old daily digest",
