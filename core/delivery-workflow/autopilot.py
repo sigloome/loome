@@ -3449,10 +3449,6 @@ def _is_h4_hitl_item(item: dict) -> bool:
     return not gate and item.get("hitl_type") == "acceptance_release"
 
 
-def _h4_items(sr: Path) -> dict[str, dict]:
-    return {i["id"]: i for i in hitl.list_items(sr, status=None) if _is_h4_hitl_item(i)}
-
-
 def _unconsumed_h4_reworks_for_run(sr: Path, run_id: str) -> list[dict]:
     """Return closed, unconsumed non-protected H4 items answered `rework` for `run_id` (oldest first)."""
     out = [
@@ -5567,10 +5563,56 @@ def _reconcile_historical_stalls(
     ]
     all_open_h4 = [i for i in all_h4 if i.get("status") == "open"]
     open_h4_run_ids = {str((i.get("origin") or {}).get("run_id") or "") for i in all_open_h4}
-    open_h4_wis = {
-        str((i.get("binding") or {}).get("work_item_id") or (i.get("origin") or {}).get("work_item") or "")
-        for i in all_open_h4
-    } - {""}
+    _run_wi_cache: dict[str, str | None] = {}
+
+    def _h4_wi(item: dict) -> str | None:
+        h_wi = (item.get("binding") or {}).get("work_item_id") or (item.get("origin") or {}).get("work_item")
+        if h_wi:
+            return str(h_wi)
+        origin = item.get("origin") or {}
+        if origin.get("kind") == "run" and origin.get("run_id"):
+            hrid = str(origin["run_id"])
+            if hrid not in _run_wi_cache:
+                r = store.get_run(hrid)
+                _run_wi_cache[hrid] = str(r["work_item_ref"]) if r and r.get("work_item_ref") else None
+            return _run_wi_cache[hrid]
+        return None
+
+    open_h4_wis = {w for i in all_open_h4 if (w := _h4_wi(i))}
+
+    def _try_heal_main_not_synced(
+        row: dict,
+        sa: dict,
+        ap: dict,
+        targets: list[dict],
+        *,
+        cur_head: str,
+    ) -> bool:
+        rid_h = row["run_id"]
+        main_shas = ",".join(_branch_head_sha(t.get("repo"), "main") or "" for t in targets)
+        fail_marker = f"{cur_head}|{main_shas}"
+        if (ap.get("reconciler_attempts") or {}).get("main_not_synced_failed") == fail_marker:
+            return False
+        for t in targets:
+            res = _auto_heal_main_not_synced(t["repo"], sr=sr)
+            if not res.get("ok"):
+                out["warnings"].append(
+                    f"{rid_h}: main_not_synced auto-heal skipped ({res.get('code')}: {res.get('detail')})"
+                )
+                if res.get("code") in (
+                    "main_ahead_requires_human",
+                    "main_diverged_requires_human",
+                    "main_dirty",
+                    "main_not_checked_out",
+                ):
+                    next_sa_fail = copy.deepcopy(sa)
+                    next_ap_fail = _ap(next_sa_fail)
+                    attempts = dict(next_ap_fail.get("reconciler_attempts") or {})
+                    attempts["main_not_synced_failed"] = fail_marker
+                    next_ap_fail["reconciler_attempts"] = attempts
+                    store.set_fields_if_custody_not(rid_h, row["status"], excluded_custody, start_args=next_sa_fail)
+                return False
+        return True
 
     def _requeue_rebase_conflict(
         row: dict,
@@ -5756,27 +5798,7 @@ def _reconcile_historical_stalls(
                 detail=str(item.get("body") or ""), h4_to_close=item,
             )
         elif rec_code == "main_not_synced":
-            main_shas = ",".join(_branch_head_sha(t.get("repo"), "main") or "" for t in targets)
-            fail_marker = f"{cur_head}|{main_shas}"
-            if (ap.get("reconciler_attempts") or {}).get("main_not_synced_failed") == fail_marker:
-                continue
-            healed_all = True
-            for t in targets:
-                res = _auto_heal_main_not_synced(t["repo"], sr=sr)
-                if not res.get("ok"):
-                    healed_all = False
-                    out["warnings"].append(
-                        f"{rid}: main_not_synced auto-heal skipped ({res.get('code')}: {res.get('detail')})"
-                    )
-                    if res.get("code") in ("main_ahead_requires_human", "main_diverged_requires_human"):
-                        next_sa_fail = copy.deepcopy(sa)
-                        next_ap_fail = _ap(next_sa_fail)
-                        attempts = dict(next_ap_fail.get("reconciler_attempts") or {})
-                        attempts["main_not_synced_failed"] = fail_marker
-                        next_ap_fail["reconciler_attempts"] = attempts
-                        store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa_fail)
-                    break
-            if healed_all:
+            if _try_heal_main_not_synced(row, sa, ap, targets, cur_head=cur_head):
                 _requeue_ready_eval(
                     row, sa, ap, attempt_key=rec_code, cur_head=cur_head, h4_to_close=item,
                 )
@@ -5799,9 +5821,9 @@ def _reconcile_historical_stalls(
         origin = h.get("origin") or {}
         if origin.get("kind") == "run" and origin.get("run_id"):
             h4_by_run.setdefault(str(origin["run_id"]), []).append(h)
-        h_wi = (h.get("binding") or {}).get("work_item_id") or origin.get("work_item")
+        h_wi = _h4_wi(h)
         if h_wi:
-            h4_by_wi.setdefault(str(h_wi), []).append(h)
+            h4_by_wi.setdefault(h_wi, []).append(h)
 
     def _h4_sort_key(h: dict) -> tuple[str, str, str]:
         return (str(h.get("created_at") or ""), str(h.get("updated_at") or ""), str(h.get("id") or ""))
@@ -5902,7 +5924,7 @@ def _reconcile_historical_stalls(
                 detail=str(sup_item.get("body") or ""), h4_to_close=None,
             )
         elif rec_code == "main_not_synced":
-            if all(_auto_heal_main_not_synced(t["repo"], sr=sr).get("ok") for t in targets):
+            if _try_heal_main_not_synced(row, sa, ap, targets, cur_head=cur_head):
                 _requeue_ready_eval(
                     row, sa, ap, attempt_key="superseded_orphan", cur_head=cur_head, h4_to_close=None,
                 )

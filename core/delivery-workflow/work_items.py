@@ -2581,7 +2581,11 @@ class WorkItems:
                         )
                     target_map[tid] = target
         for existing in self.all():
-            if existing.get("source") == norm_source and existing.get("ref") == a.ref:
+            if (
+                existing.get("project") in (None, self.project)
+                and existing.get("source") == norm_source
+                and existing.get("ref") == a.ref
+            ):
                 seen_res = self._seen(existing["_id"], a.summary, subject_version=subject_version,
                                       event_at=received, by=a.by)
                 if raw_attachments:
@@ -2610,7 +2614,12 @@ class WorkItems:
         except DataError as exc:
             if exc.code != "conflict":
                 raise
-            found = [i for i in self.all() if i.get("source") == norm_source and i.get("ref") == a.ref]
+            found = [
+                i for i in self.all()
+                if i.get("project") in (None, self.project)
+                and i.get("source") == norm_source
+                and i.get("ref") == a.ref
+            ]
             if not found:
                 raise
             seen_res = self._seen(found[0]["_id"], a.summary, subject_version=subject_version,

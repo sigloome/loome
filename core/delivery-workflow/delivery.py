@@ -3569,6 +3569,12 @@ def _derive_hitl_scope(
             if isinstance(entry, dict):
                 _add_repo(entry.get("name") or entry.get("repo"))
     _add_repo(origin.get("repo"))
+    target_repo = origin.get("target_repo")
+    if isinstance(target_repo, str) and target_repo.strip():
+        for part in target_repo.split("+"):
+            part_s = part.strip()
+            if part_s and part_s.lower() != "unscoped":
+                _add_repo(part_s)
     if not repos and run_ap.get("repo"):
         _add_repo(run_ap["repo"])
 
@@ -3614,7 +3620,8 @@ def _derive_hitl_scope(
                 if isinstance(k, str) and k.strip():
                     aliases.add(k.strip().lower())
         elif repos:
-            scope = repos[0]
+            non_loome = [r for r in repos if r.lower() not in ("loome", "loome-workspace")]
+            scope = non_loome[0] if non_loome else repos[0]
         elif wi_project:
             scope = wi_project
         else:

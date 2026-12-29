@@ -1233,6 +1233,75 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
                 old_rid,
             )
 
+    def test_pass2_superseded_orphan_main_not_synced_failure_records_marker_and_warns_once(self) -> None:
+        """Pass 2 `superseded` orphan recovery with `main_not_synced` warns and records
+        `reconciler_attempts['main_not_synced_failed']` when heal fails, preventing repeated fetches."""
+        repo, _bare, base_sha = _init_repo_with_origin(self.tmp, name="loome-p2-mns")
+        branch = "autopilot/WI-p2-mns"
+        tip = _create_feature_branch(repo, branch, filename="p2mns.txt")
+        # Make local main strictly ahead of origin/main so auto-heal fails closed
+        (repo / "ahead.txt").write_text("local ahead\n", encoding="utf-8")
+        _git(repo, "add", "ahead.txt")
+        _git(repo, "commit", "-q", "-m", "local ahead commit")
+
+        self.store.create_run(
+            "run-p2-mns",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-p2-mns",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "gone-p2-mns"),
+            branch=branch,
+            start_args={
+                "autopilot": {
+                    "item": {"id": "WI-p2-mns", "alias": "WI-p2-mns", "title": "P2 mns", "repos": ["loome"]},
+                    "repo": str(repo),
+                    "base": base_sha,
+                    "base_branch": "main",
+                    "branch": branch,
+                    "processed": "ready",
+                    "cleaned": True,
+                    "brought_back_shas": {str(repo): tip},
+                },
+            },
+        )
+        h_sup = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Branch ready for WI-p2-mns",
+            body="It was not applied automatically: main_not_synced",
+            choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-p2-mns", "failure_code": "main_not_synced"},
+            gate="H4",
+            human_review_required=True,
+            work_item_id="WI-p2-mns",
+            run_id="run-p2-mns",
+            now=NOW - dt.timedelta(hours=2),
+        )
+        hitl.close_item(self.sr, h_sup["id"], reason="superseded", by="autopilot", now=NOW - dt.timedelta(hours=1))
+
+        out1 = {"requeued": [], "reconciled": [], "closed_questions": [], "warnings": []}
+        autopilot._reconcile_historical_stalls(
+            self.sr, self.store, SCHED, out1, NOW,
+            resolve_repo=lambda name: repo if name == "loome" else None,
+        )
+        self.assertEqual(out1["requeued"], [])
+        self.assertTrue(
+            any("main_ahead_requires_human" in w for w in out1["warnings"]),
+            out1["warnings"],
+        )
+        attempts = (self.store.get_run("run-p2-mns")["start_args"]["autopilot"].get("reconciler_attempts") or {})
+        self.assertIn("main_not_synced_failed", attempts)
+
+        # Second pass with unchanged heads must skip without calling _auto_heal_main_not_synced again
+        out2 = {"requeued": [], "reconciled": [], "closed_questions": [], "warnings": []}
+        with mock.patch.object(autopilot, "_auto_heal_main_not_synced", side_effect=AssertionError("should not retry")):
+            autopilot._reconcile_historical_stalls(
+                self.sr, self.store, SCHED, out2, NOW + dt.timedelta(minutes=5),
+                resolve_repo=lambda name: repo if name == "loome" else None,
+            )
+        self.assertEqual(out2["requeued"], [])
+        self.assertEqual(out2["warnings"], [])
+
 
 class CrossProjectWorkItemsTests(BaseIsolatedTest):
     """[D-953158a0] Fix cross-project scheduler blindspot in WorkItems.all()."""
@@ -1289,6 +1358,38 @@ class CrossProjectWorkItemsTests(BaseIsolatedTest):
         self.assertIn(id_extra, cfg_ids)
         self.assertIn(id_loome, cfg_ids)
         self.assertNotIn(id_other, cfg_ids)
+
+    def test_cross_project_add_does_not_deduplicate_same_source_ref_across_projects(self) -> None:
+        """Adding the same (source, ref) in `demo-workspace` when a `loome` item already exists
+        creates a separate workspace item matching `det_key`, rather than mutating the `loome` item."""
+        db = data_mod.Data(self.db_path, no_sync=True)
+        q_loome = work_items_mod.WorkItems(db, "loome", None)
+        q_ws = work_items_mod.WorkItems(db, "demo-workspace", None)
+
+        def _make_args(ref: str, title: str, repos: list[str]):
+            return SimpleNamespace(
+                source="manual", ref=ref, title=title, summary="test",
+                bucket="work", type="improvement", kind="improvement", repo=repos,
+                priority="P2", requester="owner", assignee=None, link=[],
+                received_at=None, due=None, trigger=None, by="tester",
+                status="intake", visibility="private", parent=None,
+                channel_origin=None, callback=[], input_id=None,
+                subject_version=None, derived_from=[], depends_on=[],
+                blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+            )
+
+        res_loome = q_loome.add(_make_args("shared-ref-1", "Loome item", ["loome"]))
+        res_ws = q_ws.add(_make_args("shared-ref-1", "Workspace item", ["demo_service"]))
+        self.assertNotEqual(res_loome["id"], res_ws["id"])
+
+        wi_loome, _ = q_loome.load(res_loome["id"])
+        wi_ws, _ = q_ws.load(res_ws["id"])
+        self.assertEqual(wi_loome.get("project"), "loome")
+        self.assertEqual(wi_ws.get("project"), "demo-workspace")
+
+        # Re-adding the same (source, ref) within the SAME project still deduplicates
+        res_ws_dup = q_ws.add(_make_args("shared-ref-1", "Workspace item again", ["demo_service"]))
+        self.assertEqual(res_ws_dup["id"], res_ws["id"])
 
 
 class HitlBatchRecommendCliTests(BaseIsolatedTest):
@@ -1798,7 +1899,45 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
                 "record_kind": "telemetry_cluster",
                 "ref": "cluster-br-1",
                 "cluster_key": "cluster-br-1",
-                "repo": "loome",
+                "target_repo": "loome",
+                "member_ids": [tel_res["id"]],
+                "count": 1,
+            },
+            now=NOW,
+        )
+
+        # 3b. Multi-repo and unscoped telemetry_cluster proposals -> excluded from `--scope loome`
+        h_tel_multi = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Telemetry cluster: cross-repo noise",
+            body="Cross-repo cluster proposal",
+            choices=["accept", "decline"],
+            recommended="decline",
+            origin={
+                "kind": "record",
+                "record_kind": "telemetry_cluster",
+                "ref": "cluster-br-multi",
+                "cluster_key": "cluster-br-multi",
+                "target_repo": "loome+demo_service",
+                "member_ids": [tel_res["id"]],
+                "count": 1,
+            },
+            now=NOW,
+        )
+        h_tel_unscoped = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Telemetry cluster: unscoped noise",
+            body="Unscoped cluster proposal",
+            choices=["accept", "decline"],
+            recommended="decline",
+            origin={
+                "kind": "record",
+                "record_kind": "telemetry_cluster",
+                "ref": "cluster-br-unscoped",
+                "cluster_key": "cluster-br-unscoped",
+                "target_repo": "unscoped",
                 "member_ids": [tel_res["id"]],
                 "count": 1,
             },
@@ -1893,7 +2032,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertEqual(tel_after["status"], "archived")
         self.assertIn("batch_recommend", hitl.get(self.sr, h_tel["id"])["answer_meta"])
 
-        for refused_id in (h_wi_blocked["id"], h_wi_inputs["id"], h_h4["id"], h_chat["id"], h_fe["id"], h_unknown_rec["id"], h_deferred["id"]):
+        for refused_id in (
+            h_wi_blocked["id"], h_wi_inputs["id"], h_h4["id"], h_chat["id"], h_fe["id"],
+            h_unknown_rec["id"], h_deferred["id"], h_tel_multi["id"], h_tel_unscoped["id"],
+        ):
             self.assertEqual(hitl.get(self.sr, refused_id)["status"], "open", refused_id)
 
 
