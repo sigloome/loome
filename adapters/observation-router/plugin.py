@@ -118,7 +118,7 @@ class ObservationRouterPlugin:
 
         if pending and len(findings) < max_findings:
             findings.append(ScanFinding(
-                fingerprint=_fp(f"pending_batch:{len(pending)}"),
+                fingerprint=_fp("pending_batch"),
                 plugin_id=PLUGIN_ID,
                 title=f"{len(pending)} pending observation(s) awaiting routing",
                 summary="Review pending staging observations for cross-target deduplication and promotion.",

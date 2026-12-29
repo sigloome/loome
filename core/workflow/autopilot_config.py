@@ -121,9 +121,7 @@ DEFAULTS: dict[str, Any] = {
     "tick_sync_budget_sec": 45,
     "maintenance": {
         "enabled": True,
-        "interval_s": 3600,
         "digest_cap": 5,
-        "suppress_days": 30,
         "max_per_tick": 1,
         "yield_when_busy": True,
     },
@@ -429,13 +427,7 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'maintenance.{bool_key}' must be bool"
                 )
-        if "interval_s" in mt:
-            iv = mt["interval_s"]
-            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
-                raise AutopilotConfigError(
-                    f"autopilot config {path}: 'maintenance.interval_s' must be a finite non-negative number"
-                )
-        for int_key, min_val in (("digest_cap", 1), ("max_per_tick", 0), ("suppress_days", 0)):
+        for int_key, min_val in (("digest_cap", 1), ("max_per_tick", 0)):
             if int_key in mt:
                 val = mt[int_key]
                 if isinstance(val, bool) or not isinstance(val, int) or val < min_val:

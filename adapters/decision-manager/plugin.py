@@ -58,10 +58,32 @@ class DecisionManagerPlugin:
             description="Audit decision records for duplicate questions, missing labels or missing user_words",
         )
 
+    def _load_decisions(self, ctx: Any, extra: dict[str, Any]) -> list[dict[str, Any]]:
+        if "decisions" in extra:
+            return list(extra.get("decisions") or ())
+        proj = extra.get("project_root") or getattr(ctx, "project_root", None)
+        if not proj:
+            return []
+        import json as _json
+        rec_path = Path(proj) / ".loome" / "records.loome.jsonl"
+        if rec_path.parent.is_symlink() or rec_path.is_symlink() or not rec_path.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        for line in rec_path.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            try:
+                rec = _json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(rec, dict) and rec.get("kind") == "decision":
+                rows.append(rec)
+        return rows
+
     def scan(self, ctx: Any) -> list[ScanFinding]:
         extra = _extra(ctx)
         pcfg = _plugin_cfg(ctx)
-        decisions = list(extra.get("decisions") or ())
+        decisions = self._load_decisions(ctx, extra)
         max_findings = int(extra.get("max_findings") or pcfg.get("max_findings") or DEFAULT_MAX_FINDINGS)
         findings: list[ScanFinding] = []
         by_question: dict[str, list[str]] = {}
@@ -87,6 +109,8 @@ class DecisionManagerPlugin:
                     evidence={"ref": ref, "missing": missing},
                     needs_agent=False,
                 ))
+                if len(findings) >= max_findings:
+                    return findings
             if not str(data.get("user_words") or "").strip():
                 findings.append(ScanFinding(
                     fingerprint=_fp(f"user_words:{ref}"),
@@ -98,11 +122,11 @@ class DecisionManagerPlugin:
                     evidence={"ref": ref},
                     needs_agent=True,
                 ))
+                if len(findings) >= max_findings:
+                    return findings
             q = _norm(data.get("question"))
             if q:
                 by_question.setdefault(q, []).append(ref)
-            if len(findings) >= max_findings:
-                return findings
 
         for q, refs in by_question.items():
             if len(refs) > 1:

@@ -645,7 +645,7 @@ def run_maintenance_cycle(
                 })
                 continue
 
-            if not force and max_per_tick > 0 and ran_count >= max_per_tick:
+            if not force and max_per_tick >= 0 and ran_count >= max_per_tick:
                 summary["skipped"].append({"plugin_id": plugin_id, "reason": "max_per_tick"})
                 continue
 
@@ -681,6 +681,13 @@ def run_maintenance_cycle(
 
             active_findings: list[ScanFinding] = []
             for f in raw_findings:
+                if not isinstance(f, ScanFinding):
+                    summary["errors"].append({
+                        "plugin_id": plugin_id,
+                        "phase": "scan",
+                        "error": f"TypeError: expected ScanFinding, got {type(f).__name__}",
+                    })
+                    continue
                 if is_suppressed(suppressed, f.fingerprint, cur_now):
                     summary["suppressed_filtered"] += 1
                     continue
@@ -691,6 +698,8 @@ def run_maintenance_cycle(
             status = "scanned"
             try:
                 task = provider.build_deferred_task(ctx, active_findings)
+                if task is not None and not isinstance(task, DeferredTask):
+                    raise TypeError(f"expected DeferredTask, got {type(task).__name__}")
             except Exception as exc:  # noqa: BLE001 - isolate broken plugin
                 task = None
                 summary["errors"].append({
@@ -700,7 +709,6 @@ def run_maintenance_cycle(
                 })
 
             if task is not None:
-                req = task.to_runner_request()
                 if not can_run_deferred:
                     reason = (
                         "admission_closed" if not admitted
@@ -722,6 +730,7 @@ def run_maintenance_cycle(
                     status = "deferred"
                 else:
                     try:
+                        req = task.to_runner_request()
                         runner_result = runner(req)
                         status = "ran_with_runner"
                     except Exception as exc:  # noqa: BLE001 - isolate runner failure
@@ -744,12 +753,23 @@ def run_maintenance_cycle(
 
             added = 0
             for prop in emitted:
+                if not isinstance(prop, Proposal):
+                    summary["errors"].append({
+                        "plugin_id": plugin_id,
+                        "phase": "collect_proposals",
+                        "error": f"TypeError: expected Proposal, got {type(prop).__name__}",
+                    })
+                    continue
                 if is_suppressed(suppressed, prop.fingerprint, cur_now):
                     summary["suppressed_filtered"] += 1
                     continue
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
                 if existing and existing.get("status") in ("approved", "applied"):
+                    continue
+                if existing and existing.get("status") == "pending":
+                    rec["created_at"] = existing.get("created_at", ts)
+                    proposals[rec["id"]] = rec
                     continue
                 proposals[rec["id"]] = rec
                 added += 1

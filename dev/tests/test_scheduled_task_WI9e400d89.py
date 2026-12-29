@@ -228,11 +228,34 @@ class SchedulerTests(unittest.TestCase):
             scheduled_task.reject_proposal(self.sr, pid, by="owner", suppress_days=True)
         self.assertEqual(cm.exception.code, "usage")
 
-        # Cannot reject an applied proposal or approve a rejected proposal.
+        # Cannot approve a rejected proposal (and cannot reject an applied proposal below).
         scheduled_task.reject_proposal(self.sr, pid, by="owner", suppress_days=30, now=self.now)
         with self.assertRaises(scheduled_task.ScheduledTaskError) as cm2:
             scheduled_task.approve_proposal(self.sr, pid, by="owner", now=self.now)
         self.assertEqual(cm2.exception.code, "invalid_state")
+
+        # max_per_tick=0 runs zero plugins.
+        zero = scheduled_task.run_maintenance_cycle(
+            self.sr, [("doc-gardening", p)], now=self.now, max_per_tick=0
+        )
+        self.assertEqual(zero["ran"], [])
+
+        # Malformed ScanFinding / Proposal from one plugin does not abort healthy sibling plugins.
+        class _BrokenTypesPlugin(_StubPlugin):
+            def scan(self, ctx):
+                return ["not-a-finding"]
+            def collect_proposals(self, ctx, findings, runner_result=None):
+                return [12345]
+
+        healthy_prop = scheduled_task.Proposal("fp-healthy", "skill-manager", "Healthy proposal")
+        isolated = scheduled_task.run_maintenance_cycle(
+            self.sr,
+            [("broken-types", _BrokenTypesPlugin("broken-types")), ("skill-manager", _StubPlugin("skill-manager", proposals=[healthy_prop]))],
+            now=self.now,
+            force=True,
+        )
+        self.assertTrue(any(e["plugin_id"] == "broken-types" for e in isolated["errors"]))
+        self.assertTrue(any(r["plugin_id"] == "skill-manager" for r in isolated["ran"]))
 
         # Symlinked maintenance parent dir is refused by load_digest().
         with tempfile.TemporaryDirectory(prefix="loome-maint-sym-") as td2:
@@ -423,8 +446,6 @@ class AutopilotMaintenancePhaseTests(unittest.TestCase):
                     {"yield_when_busy": "no"},
                     {"digest_cap": 0},
                     {"max_per_tick": -1},
-                    {"suppress_days": True},
-                    {"interval_s": -5},
                 ):
                     cfg_path.write_text(json.dumps({"maintenance": bad}), encoding="utf-8")
                     with self.assertRaises(autopilot_config.AutopilotConfigError, msg=bad):

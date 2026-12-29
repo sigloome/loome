@@ -110,6 +110,8 @@ class DocGardeningPlugin:
                     evidence={"path": str(md), "lines": line_count, "limit": max_lines},
                     needs_agent=True,
                 ))
+                if len(findings) >= max_findings:
+                    return findings
             for raw_target in _LINK_RE.findall(text):
                 if "://" in raw_target or raw_target.startswith(("mailto:", "/")):
                     continue
