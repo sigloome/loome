@@ -24,7 +24,7 @@ if str(LOOME_ROOT) not in sys.path:
 
 from core.handoff.drafts import HandoffError  # noqa: E402
 
-_HOME_UNIX_RE = re.compile(r"/(?:Users|home)/[^/\s\"']+")
+_HOME_UNIX_RE = re.compile(r"(?<![A-Za-z0-9._:-])/(?:Users|home)/[^/\s\"'`),;\]]+")
 
 
 def _normalize_home_paths(text: Any) -> str:

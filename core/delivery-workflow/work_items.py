@@ -158,7 +158,16 @@ BLOCKED_LABELS = {"state": "当前状态不允许", "needs_repro": "还没有复
 CANNOT_REPRODUCE = "cannot_reproduce"
 STALE_SUGGESTION = "stale_suggestion"
 ALREADY_IMPLEMENTED = "already_implemented"
-REASON_CODES = (CANNOT_REPRODUCE, STALE_SUGGESTION, ALREADY_IMPLEMENTED)
+REMOTE_CLOSED = "remote_closed"
+REMOTE_REASSIGNED = "remote_reassigned"
+REMOTE_LABEL = "remote_label"
+REMOTE_RECONCILE_REASON_CODES = (REMOTE_CLOSED, REMOTE_REASSIGNED, REMOTE_LABEL)
+REASON_CODES = (
+    CANNOT_REPRODUCE,
+    STALE_SUGGESTION,
+    ALREADY_IMPLEMENTED,
+    *REMOTE_RECONCILE_REASON_CODES,
+)
 # How the one automatic repro run of a bug ended. Only `not_reproduced` declines the item.
 REPRO_OUTCOMES = ("reproduced", "not_reproduced", "blocked", "failed")
 REPRO_WAITING = "waiting"  # the autopilot still has to reproduce it: not put to the owner yet
@@ -5204,24 +5213,61 @@ class WorkItems:
                 src_summary["collected"] += 1
 
                 cur = existing_by_ref.get((src_name, cand_ref))
+                can_reopen = (
+                    cur is not None
+                    and cur.get("status") == "archived"
+                    and cur.get("reason_code") in REMOTE_RECONCILE_REASON_CODES
+                )
                 if dry_run:
-                    is_dup = cur is not None
-                    if is_dup:
+                    if can_reopen:
+                        src_summary["reopened"] = src_summary.get("reopened", 0) + 1
+                        action = "reopen"
+                    elif cur is not None:
                         src_summary["deduped"] += 1
+                        action = "dedupe"
                     else:
                         src_summary["added"] += 1
                         existing_by_ref[(src_name, cand_ref)] = cand
+                        action = "add"
                     results_items.append({
                         "source": src_name,
                         "ref": cand_ref,
                         "title": cand_title,
                         "kind": cand.get("kind"),
                         "priority": cand.get("priority"),
-                        "action": "dedupe" if is_dup else "add",
+                        "action": action,
                     })
                     continue
 
                 if cur is not None:
+                    if can_reopen:
+                        ts = now()
+                        actor = by or f"collector:{src_name}"
+                        def _reopen(item: dict, _ts=ts, _actor=actor, _src=src_name) -> dict:
+                            if item.get("status") != "archived" or item.get("reason_code") not in REMOTE_RECONCILE_REASON_CODES:
+                                return {**ident(item), "status": item["status"], "duplicate_ref": True}
+                            item["status"] = "intake"
+                            item["auto_start"] = False
+                            for key in ("archived_at", "archived_reason", "decided_at", "reason_code"):
+                                item.pop(key, None)
+                            item["history"].append({
+                                "at": _ts,
+                                "by": _actor,
+                                "state": "intake",
+                                "event": "reopened_from_archive",
+                                "from": "archived",
+                                "reason": f"reappeared as active in {_src}",
+                            })
+                            return {**ident(item), "status": "intake", "duplicate_ref": True, "reopened": True}
+                        reopen_res = self.mutate(cur["_id"], _reopen)
+                        if reopen_res.get("reopened"):
+                            src_summary["reopened"] = src_summary.get("reopened", 0) + 1
+                            cur["status"] = "intake"
+                            cur.pop("reason_code", None)
+                        else:
+                            src_summary["deduped"] += 1
+                        results_items.append({**reopen_res, "source": src_name, "ref": cand_ref})
+                        continue
                     src_summary["deduped"] += 1
                     results_items.append({
                         "id": cur["_id"],

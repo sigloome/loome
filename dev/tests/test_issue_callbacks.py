@@ -382,6 +382,33 @@ class TestGitLabCompletionCallbacks(IssueCallbackTestBase):
         self.assertEqual([c[0] for c in comment_only_calls], ["create_issue_note"])
         self.assertIsNone(res_co["update_result"])
 
+    def test_normalize_home_paths_preserves_urls_relative_and_backticks_and_dedups_evidence(self) -> None:
+        self.assertEqual(
+            gitlab_handler._normalize_home_paths("https://example.com/home/dashboard"),
+            "https://example.com/home/dashboard",
+        )
+        self.assertEqual(
+            gitlab_handler._normalize_home_paths("src/pages/home/index.tsx"),
+            "src/pages/home/index.tsx",
+        )
+        self.assertEqual(
+            gitlab_handler._normalize_home_paths("path `/Users/alice/work` done"),
+            "path `~/work` done",
+        )
+        _title, body = gitlab_handler.render_comment(
+            {
+                "event": "verified",
+                "item": {"label": "WI-1", "title": "Test"},
+                "summary": "Verified.",
+                "verification": ["log: /Users/alice/build.log"],
+                "context": {"evidence": "/Users/alice/build.log"},
+            },
+            {"current_status": "opened", "suggested_status": "opened"},
+            {"project": "group/proj", "iid": 1},
+        )
+        self.assertEqual(body.count("~/build.log"), 1)
+        self.assertNotIn("- **Evidence**:", body)
+
 
 class TestTapdCompletionCallbacks(IssueCallbackTestBase):
     """[IN-54235bd0] TAPD bug/story/task auto-attach, status/owner evaluation, and confirmed delivery."""

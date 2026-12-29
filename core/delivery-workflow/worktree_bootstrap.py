@@ -1,13 +1,10 @@
-"""Per-repo worktree bootstrap helper (shared symlinks and optional setup commands).
+"""Per-repo worktree bootstrap helper (validated shared symlinks).
 
 Reads `delivery.repositories.<repo>.worktree_bootstrap` from project config:
 - `symlinks`: list of relative paths inside the source checkout to symlink into the new worktree
-  (for example `["node_modules"]`). Validated to prevent path traversal or `.git` tampering, and
-  recorded in the worktree's `info/exclude` so `git status` stays clean.
-- `commands`: optional list of argv lists executed in the worktree (with `shell=False` and
-  `stdin=subprocess.DEVNULL`) after symlinks are created, with a bounded timeout.
-- `env`: optional mapping of extra environment variables for bootstrap commands.
-- `timeout`: optional per-command timeout in seconds (default 120).
+  (for example `["node_modules"]`). Validated to prevent path traversal, control/newline injection,
+  or `.git` tampering, and recorded in the worktree's `info/exclude` (rejecting symlinked ancestors
+  and opening with `O_NOFOLLOW`) so `git status` stays clean.
 
 Python standard library only. Platform- and tool-agnostic.
 """
@@ -19,15 +16,14 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-DEFAULT_TIMEOUT_S = 120
-MAX_TIMEOUT_S = 600
-
 
 def _validate_rel_path(raw: Any) -> Path | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip().rstrip("/")
-    if not cleaned or "\0" in cleaned or cleaned.startswith(("/", "\\")):
+    if not cleaned or cleaned.startswith(("/", "\\")):
+        return None
+    if any(ord(ch) < 32 or ch == "\x7f" for ch in cleaned):
         return None
     rel = Path(cleaned)
     if rel.is_absolute() or not rel.parts:
@@ -37,61 +33,81 @@ def _validate_rel_path(raw: Any) -> Path | None:
     return rel
 
 
-def _append_git_exclude(worktree: Path, rel_paths: list[str]) -> None:
+def _has_symlink_component(root: Path, target: Path) -> bool:
+    """Return True if `target` or any component between `root` and `target` is a symlink."""
+    cur = target
+    try:
+        rel = target.relative_to(root)
+    except ValueError:
+        return target.is_symlink()
+    probe = root
+    for part in rel.parts:
+        probe = probe / part
+        if os.path.islink(probe):
+            return True
+    return os.path.islink(cur)
+
+
+def _append_git_exclude(worktree: Path, rel_paths: list[str]) -> list[str]:
+    warnings: list[str] = []
     if not rel_paths:
-        return
+        return warnings
     try:
         proc = subprocess.run(
-            ["git", "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
+            ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+             "-C", str(worktree), "rev-parse", "--git-path", "info/exclude"],
             capture_output=True,
             text=True,
             check=False,
+            stdin=subprocess.DEVNULL,
             timeout=10,
         )
-    except (OSError, subprocess.SubprocessError):
-        return
+    except (OSError, subprocess.SubprocessError) as exc:
+        warnings.append(f"worktree_bootstrap: git rev-parse info/exclude failed: {exc}")
+        return warnings
     if proc.returncode != 0 or not proc.stdout.strip():
-        return
+        warnings.append(f"worktree_bootstrap: could not resolve info/exclude (exit {proc.returncode})")
+        return warnings
     raw_excl = Path(proc.stdout.strip())
     excl_path = raw_excl if raw_excl.is_absolute() else (worktree / raw_excl)
+    if _has_symlink_component(worktree, excl_path):
+        warnings.append(f"worktree_bootstrap: refused symlinked info/exclude path {excl_path}")
+        return warnings
     try:
-        if excl_path.is_symlink():
-            return
         excl_path.parent.mkdir(parents=True, exist_ok=True)
-        existing = excl_path.read_text(encoding="utf-8") if excl_path.is_file() else ""
-        lines = existing.splitlines()
-        line_set = set(lines)
-        added = False
-        for rp in rel_paths:
-            pattern = "/" + rp.replace("\\", "/").lstrip("/")
-            if pattern not in line_set:
-                lines.append(pattern)
-                line_set.add(pattern)
-                added = True
-        if added:
-            excl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    except OSError:
-        return
-
-
-def _resolve_timeout(cfg: dict[str, Any]) -> int:
-    raw = cfg.get("timeout")
-    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
-        return min(int(raw), MAX_TIMEOUT_S)
-    return DEFAULT_TIMEOUT_S
+        flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(str(excl_path), flags, 0o644)
+        try:
+            with os.fdopen(fd, "r+", encoding="utf-8") as fh:
+                existing = fh.read()
+                lines = existing.splitlines()
+                line_set = set(lines)
+                added = False
+                for rp in rel_paths:
+                    pattern = "/" + rp.replace("\\", "/").lstrip("/")
+                    if pattern not in line_set:
+                        lines.append(pattern)
+                        line_set.add(pattern)
+                        added = True
+                if added:
+                    fh.seek(0)
+                    fh.write("\n".join(lines) + "\n")
+                    fh.truncate()
+        except Exception:
+            raise
+    except OSError as exc:
+        warnings.append(f"worktree_bootstrap: failed updating info/exclude: {exc}")
+    return warnings
 
 
 def apply_repo_bootstrap(
     source_repo: Path,
     worktree: Path,
     bootstrap_cfg: dict[str, Any] | None,
-    *,
-    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Apply configured `worktree_bootstrap` steps from `source_repo` into `worktree`."""
+    """Apply configured `worktree_bootstrap` symlinks from `source_repo` into `worktree`."""
     result: dict[str, Any] = {
         "symlinks": [],
-        "commands": [],
         "warnings": [],
     }
     if not isinstance(bootstrap_cfg, dict) or not bootstrap_cfg:
@@ -103,7 +119,6 @@ def apply_repo_bootstrap(
         result["warnings"].append("worktree_bootstrap skipped: missing source or worktree directory")
         return result
 
-    # 1. Shared symlinks (e.g., node_modules)
     raw_symlinks = bootstrap_cfg.get("symlinks")
     excluded_patterns: list[str] = []
     if isinstance(raw_symlinks, list):
@@ -140,51 +155,6 @@ def apply_repo_bootstrap(
             excluded_patterns.append(rel_posix)
 
     if excluded_patterns:
-        _append_git_exclude(wt_root, excluded_patterns)
-
-    # 2. Optional setup commands
-    raw_commands = bootstrap_cfg.get("commands")
-    if isinstance(raw_commands, list) and raw_commands:
-        timeout = _resolve_timeout(bootstrap_cfg)
-        cmd_env = dict(os.environ if env is None else env)
-        extra_env = bootstrap_cfg.get("env")
-        if isinstance(extra_env, dict):
-            for k, v in extra_env.items():
-                if isinstance(k, str) and k.strip() and isinstance(v, (str, int, float)) and not isinstance(v, bool):
-                    cmd_env[k.strip()] = str(v)
-        for cmd in raw_commands:
-            if isinstance(cmd, list) and cmd and all(isinstance(part, str) for part in cmd):
-                label = " ".join(cmd)
-            else:
-                result["warnings"].append(f"worktree_bootstrap: rejected non-argv command entry {cmd!r}")
-                continue
-            try:
-                proc = subprocess.run(
-                    cmd,
-                    cwd=str(wt_root),
-                    env=cmd_env,
-                    shell=False,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=timeout,
-                )
-            except subprocess.TimeoutExpired:
-                result["warnings"].append(f"worktree_bootstrap: command timed out after {timeout}s: {label}")
-                result["commands"].append({"command": label, "ok": False, "error": "timeout"})
-                continue
-            except OSError as exc:
-                result["warnings"].append(f"worktree_bootstrap: command failed to start ({exc}): {label}")
-                result["commands"].append({"command": label, "ok": False, "error": str(exc)})
-                continue
-            ok = proc.returncode == 0
-            entry: dict[str, Any] = {"command": label, "ok": ok, "returncode": proc.returncode}
-            if not ok:
-                tail = (proc.stderr or proc.stdout or "").strip()[-200:]
-                if tail:
-                    entry["error"] = tail
-                result["warnings"].append(f"worktree_bootstrap: command exited {proc.returncode}: {label}")
-            result["commands"].append(entry)
+        result["warnings"].extend(_append_git_exclude(wt_root, excluded_patterns))
 
     return result

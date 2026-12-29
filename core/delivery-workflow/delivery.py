@@ -14,7 +14,6 @@ import datetime as dt
 import fnmatch
 import hashlib
 import json
-import importlib.util
 import os
 import shlex
 import sqlite3

@@ -976,6 +976,38 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         self.assertEqual(closed_card["status"], "closed")
         self.assertEqual(closed_card["close_reason"], "reconciled:remote_label")
 
+        # 3. Filterable by structured reason_code via CLI.
+        listed = self.run_delivery("work-item", "list", "--status", "archived", "--reason-code", "remote_label")["data"]
+        self.assertTrue(any(i["id"] == item_id for i in listed))
+
+        # 4. If the issue reappears as active (reopened / QA bounced), collect() reopens it to intake.
+        glab_path.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "endpoint = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "if endpoint.startswith('issues?'):\n"
+            "    sys.stdout.write(json.dumps([{\n"
+            "        'title': 'Reopened QA bounce',\n"
+            "        'labels': ['bug'],\n"
+            "        'assignees': [{'username': 'alice'}],\n"
+            "        'state': 'opened',\n"
+            "        'references': {'full': 'group/proj#262'},\n"
+            "        'web_url': 'https://gitlab.example.com/group/proj/-/issues/262',\n"
+            "    }]))\n"
+            "else:\n"
+            "    sys.exit(1)\n",
+            encoding="utf-8",
+        )
+        os.chmod(glab_path, os.stat(glab_path).st_mode | stat.S_IXUSR)
+        reopened = self.run_delivery(
+            "work-item", "collect", "--source", "gitlab", "--no-sync",
+            env_override=env_with_glab,
+        )["data"]
+        self.assertTrue(any(i.get("reopened") and i.get("id") == item_id for i in reopened.get("items", [])))
+        shown_reopened = self.run_delivery("work-item", "show", item_id)["data"]
+        self.assertEqual(shown_reopened["status"], "intake")
+        self.assertIsNone(shown_reopened.get("reason_code"))
+
 
 if __name__ == "__main__":
     unittest.main()
