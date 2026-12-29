@@ -408,8 +408,9 @@ def _project_configs(scope: Scope) -> list[Path]:
     return [cfg_path for cfg_path, _ in _project_config_entries(scope)]
 
 
-_INTAKE_CONDITIONS = frozenset({"source", "requester", "assignee", "kind", "project", "text_any"})
+_INTAKE_CONDITIONS = frozenset({"source", "requester", "assignee", "type", "kind", "space", "project", "repo", "lane", "text_any"})
 _INTAKE_PRIORITIES = frozenset({"P0", "P1", "P2", "P3"})
+_INTAKE_RULE_ACTIONS = frozenset({"accept", "triage", "block_auto_start"})
 _CALLBACK_EVENTS = frozenset({
     "work_item.created", "work_item.needs_info", "work_item.ready", "work_item.in_progress",
     "work_item.verifying", "work_item.declined", "work_item.duplicate", "work_item.cancelled",
@@ -450,6 +451,12 @@ def _validate_intake_rule(rule: object, label: str) -> list[str]:
             prio = then.get("priority")
             if prio is not None and (not isinstance(prio, str) or prio not in _INTAKE_PRIORITIES):
                 errors.append(f"{label} rule {rid_lbl!r}: invalid priority {prio!r}")
+            action = then.get("action")
+            if action is not None and (not isinstance(action, str) or action not in _INTAKE_RULE_ACTIONS):
+                errors.append(
+                    f"{label} rule {rid_lbl!r}: invalid action {action!r} "
+                    f"(expected one of {', '.join(sorted(_INTAKE_RULE_ACTIONS))})"
+                )
             if "auto_start" in then and not isinstance(then["auto_start"], bool):
                 errors.append(f"{label} rule {rid_lbl!r}: 'auto_start' must be true or false")
     return errors
@@ -756,9 +763,18 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                         )
                     else:
                         sv = ir_data.get("schema_version")
-                        if type(sv) is not int or sv != 1:
+                        if type(sv) is not int or sv not in (1, 2):
                             problems.append(
-                                f"workflow ({ir_path}): unsupported schema_version {sv!r} (expected 1)"
+                                f"workflow ({ir_path}): unsupported schema_version {sv!r} (expected 1 or 2)"
+                            )
+                    if "actor_aliases" in ir_data and ir_data["actor_aliases"] is not None:
+                        aa = ir_data["actor_aliases"]
+                        if not isinstance(aa, dict) or not all(
+                            isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                            for k, v in aa.items()
+                        ):
+                            problems.append(
+                                f"workflow ({ir_path}): actor_aliases must be an object of non-empty string pairs"
                             )
                     raw_owner = ir_data.get("owner")
                     ir_owner: str | None = None

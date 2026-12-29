@@ -589,6 +589,66 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
             self.assertTrue(stops_mod.sync_done_status(db, mp["id"], project="space-a"))
             self.assertEqual(db.get(mp["id"])["data"]["status"], "done")
 
+    def test_doctor_accepts_rules_v2_and_validate_rejects_falsy_non_dict_then(self):
+        install_dir = str(ROOT / "install")
+        if install_dir not in sys.path:
+            sys.path.insert(0, install_dir)
+        from loome_install import doctor as doctor_mod
+        from loome_install.common import Scope
+
+        example_path = ROOT / "core" / "delivery-workflow" / "config" / "intake-rules.example.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg_dir = root / ".loome" / "config"
+            cfg_dir.mkdir(parents=True)
+            cfg_path = cfg_dir / "project.json"
+            cfg_path.write_text(json.dumps({
+                "paths": {"intake_rules": str(example_path)},
+                "delivery": {"project": "space-a", "roles": {"owner": "alice"}},
+            }), encoding="utf-8")
+            scope = Scope(kind="repo", host=root, root=root)
+            problems, _warnings = doctor_mod.workflow_checks(scope)
+            self.assertFalse(
+                [p for p in problems if "schema_version" in p or "unknown condition" in p or "actor_aliases" in p or "invalid action" in p],
+                f"unexpected doctor problems for intake-rules.example.json: {problems}",
+            )
+
+            # Invalid action and actor_aliases are flagged by doctor.
+            bad_rules = root / "bad-v2.json"
+            bad_rules.write_text(json.dumps({
+                "schema_version": 2,
+                "owner": "alice",
+                "actor_aliases": {"": "alice"},
+                "rules": [{"id": "bad", "when": {"lane": ["prototype"]}, "then": {"action": "explode"}}],
+            }), encoding="utf-8")
+            cfg_path.write_text(json.dumps({
+                "paths": {"intake_rules": str(bad_rules)},
+                "delivery": {"project": "space-a", "roles": {"owner": "alice"}},
+            }), encoding="utf-8")
+            bad_problems, _ = doctor_mod.workflow_checks(scope)
+            self.assertTrue(any("actor_aliases" in p for p in bad_problems), bad_problems)
+            self.assertTrue(any("invalid action" in p for p in bad_problems), bad_problems)
+
+            # _validate_rule_list accepts `"then": null` cleanly (apply_rules handles it), rejects falsy non-dict.
+            null_then = root / "null-then.json"
+            null_then.write_text(json.dumps({
+                "schema_version": 2,
+                "owner": "alice",
+                "rules": [{"id": "n", "when": {"requester": ["alice"]}, "then": None}],
+            }), encoding="utf-8")
+            loaded = work_items.load_rules(null_then)
+            item = {"title": "T", "status": "intake", "requester": "alice", "history": []}
+            self.assertEqual(work_items.apply_rules(item, loaded), "n")
+            for bad_then in ([], "", 0, False):
+                p = root / "bad-then.json"
+                p.write_text(json.dumps({
+                    "schema_version": 2,
+                    "owner": "alice",
+                    "rules": [{"id": "b", "when": {"requester": ["alice"]}, "then": bad_then}],
+                }), encoding="utf-8")
+                with self.assertRaises(work_items.WorkItemError):
+                    work_items.load_rules(p)
+
 
 if __name__ == "__main__":
     unittest.main()

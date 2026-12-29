@@ -541,8 +541,12 @@ def _validate_rule_list(raw_rules, path: Path | str, *, layer: str = "project") 
                 raise WorkItemError(f"rule {r['id']}: unknown condition {key!r}")
             if not isinstance(wanted, list) or not wanted or not all(isinstance(w, str) and w for w in wanted):
                 raise WorkItemError(f"rule {r['id']}: condition {key!r} must be a non-empty list of strings")
-        then = r.get("then") or {}
-        if not isinstance(then, dict):
+        raw_then = r.get("then")
+        if raw_then is None:
+            then = {}
+        elif isinstance(raw_then, dict):
+            then = raw_then
+        else:
             raise WorkItemError(f"rule {r['id']}: 'then' must be a JSON object")
         p = then.get("priority")
         if p is not None and p not in PRIORITIES:
@@ -793,7 +797,7 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     for rule in ordered:
         if not rule_matches(rule, item, owner, trusted_requesters=trusted, schema_version=sv, aliases=aliases):
             continue
-        then = rule.get("then", {})
+        then = rule.get("then") or {}
         action = then.get("action")
         if action == "triage":
             pending = {"rule": rule["id"], "action": "triage", "auto_start": False}
