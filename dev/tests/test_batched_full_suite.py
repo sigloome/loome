@@ -638,7 +638,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             t_change = dt.datetime.fromisoformat(state_after_merge["last_change_at"].replace("Z", "+00:00"))
             t_drain = t_change + dt.timedelta(seconds=90)
 
-            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}}
+            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}, "maintenance_qos": False}
             store = autopilot.RunStore(autopilot.default_db_path(sr))
 
             # 1) Failing run opens a single deduped regression work item
@@ -755,7 +755,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
                 ["git", "-C", str(proj), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
             ).stdout.strip()
 
-            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}}
+            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}, "maintenance_qos": False}
             store = autopilot.RunStore(autopilot.default_db_path(sr))
             t0 = dt.datetime(2026, 12, 25, 10, 0, 0, tzinfo=dt.timezone.utc)
 

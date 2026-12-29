@@ -1257,7 +1257,7 @@ def gc(
     cfg = _load_cfg(sr, config)
     global _USE_MAINTENANCE_QOS
     prev_qos = _USE_MAINTENANCE_QOS
-    _USE_MAINTENANCE_QOS = bool(cfg.get("maintenance_qos", True))
+    _USE_MAINTENANCE_QOS = bool(cfg.get("maintenance_qos", False)) if isinstance(config, dict) else False
     try:
         return _gc_inner(
             sr, ts=ts, cfg=cfg, db=db, apply=apply, roots=roots,
