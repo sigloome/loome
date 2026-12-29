@@ -146,9 +146,9 @@
     if (!q) return 'owner';
     if (q.op && q.op.notice) return 'info';
     if (q.answerable === false) return 'info';
-    if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane;
     const triQ = q.triage?.queue || q.context?.triage?.queue;
     if (triQ === 'internal' || triQ === 'restricted') return 'info';
+    if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane;
     if (triQ === 'ops') return 'ops';
     const rev = reviewOf(q);
     if (rev && rev.status === 'ops_error') return 'ops';
@@ -170,14 +170,16 @@
     if (!Array.isArray(gs) || !gs.length) return [];
     return gs.map(item => {
       if (!item || typeof item !== 'object') return null;
+      const ahead = item.commits_ahead ?? item.ahead;
+      const hasCounts = item.files_changed != null || item.insertions != null || item.deletions != null;
       const parts = [
         item.repo || item.name || null,
         item.commit ? String(item.commit).slice(0, 7) : null,
         item.files_changed != null ? item.files_changed + ' 个文件' : null,
         item.insertions != null ? '+' + item.insertions : null,
         item.deletions != null ? '-' + item.deletions : null,
-        item.ahead != null ? item.ahead + ' 提交' : null,
-        item.shortstat || null,
+        ahead != null ? ahead + ' 提交' : null,
+        (!hasCounts && item.shortstat) ? item.shortstat : null,
       ].filter(Boolean);
       return parts.length ? parts.join(' · ') : null;
     }).filter(Boolean);
@@ -658,7 +660,12 @@
         rec: rc ? { choice: rc, why } : null,
         answerable: true,
         triage: null,
-        lane: 'owner',
+        lane: rawItem.lane || 'owner',
+        scope: rawItem.scope,
+        labels: Array.isArray(rawItem.labels) ? rawItem.labels.slice() : undefined,
+        batch_eligible: rawItem.batch_eligible,
+        batch_block_reason: rawItem.batch_block_reason,
+        hard_gate: !!rawItem.hard_gate,
         managed: false,
       };
       q.scope = scopeOf(q);
@@ -786,6 +793,7 @@
     if (!q || !q.answerable || laneOf(q) !== 'owner') return false;
     if (q.hard_gate || q.op.table === 'H4') return false;
     if (q.batch_eligible === false) return false;
+    if (q.parsed && Array.isArray(q.parsed.asks) && q.parsed.asks.length > 0) return false;
     return hasSafeRecommendation(q);
   }
   function batchBlockReason(q) {
@@ -1284,7 +1292,7 @@
     }
     // Only a deliberately opened, single-record panel can act on a managed item.
     laneBaseQs(lane) {
-      if (lane === 'ops') return ALL.filter(q => laneOf(q) === 'ops' && matches(this.filter, q));
+      if (lane === 'ops') return ALL.filter(q => !q.managed && laneOf(q) === 'ops' && matches(this.filter, q));
       if (lane !== 'owner') return [];
       return ALL.filter(q => q.answerable && matches(this.filter, q) &&
         (this.o.managedId
@@ -1373,7 +1381,7 @@
     }
     laneCount(lane) {
       if (lane === 'owner') return ALL.filter(q => q.answerable && !q.managed && laneOf(q) === 'owner').length;
-      if (lane === 'ops') return ALL.filter(q => laneOf(q) === 'ops').length;
+      if (lane === 'ops') return ALL.filter(q => !q.managed && laneOf(q) === 'ops').length;
       if (lane === 'archive') {
         const archLen = Array.isArray(lastData?.archive) ? lastData.archive.length : 0;
         const histLen = Array.isArray(lastData?.triage?.history) ? lastData.triage.history.length : 0;

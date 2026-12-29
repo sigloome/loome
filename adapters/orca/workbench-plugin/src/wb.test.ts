@@ -3554,7 +3554,7 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
         origin: { kind: 'run', mode: 'question', run_id: 'r-3', failure_code: 'review_malformed' },
         review: { status: 'ops_error', code: 'malformed', reason: '评审器输出格式异常（未返回合法 JSON 结论）', must_fix_count: 0, must_fix_summary: [] },
         apply_status: { state: 'warning', code: 'review_malformed', reason: '评审器输出格式异常（未返回合法 JSON 结论）' },
-        git_stats: [{ repo: 'loome', commit: '6b24fe41234', files_changed: 3, insertions: 42, deletions: 7 }],
+        git_stats: [{ repo: 'loome', commit: '6b24fe41234', files_changed: 3, insertions: 42, deletions: 7, commits_ahead: 2 }],
         outcome: {
           structured: true,
           outcome: 'done',
@@ -3669,6 +3669,7 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.ok(opsCard.textContent.includes('评审器输出格式异常'), 'ops_error reason must be visible')
   assert.ok(opsCard.textContent.includes('代码变更统计'), 'missing_fields hint must be visible')
   assert.ok(opsCard.textContent.includes('6b24fe4'), 'structured git_stats commit must be visible')
+  assert.ok(opsCard.textContent.includes('2 提交'), 'structured git_stats commits_ahead must be visible')
 
   // 6. Switch to archive lane -> renders real data.archive with inline ref_map chip
   inst.head.querySelector('.wbq-lane-btn[data-lane="archive"]')!.click()
@@ -3727,4 +3728,29 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   body.append(c5)
   const inst5 = WBQ.mount(c5, dataUnsafeRec, { mode: 'inline', outline: false, keyboard: false })
   assert.ok(inst5.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
+  // Unpushed work_item_triage preserves batch_eligible/hard_gate/scope/labels and rejects unanswered prep.questions
+  const dataUnpushedGuard = Object.assign({}, data, {
+    questions: [
+      { id: 'H-m1', status: 'open', lane: 'ops', choices: ['accept'], context: { triage: { queue: 'internal' } } }
+    ],
+    work_item_triage: [
+      {
+        id: 'wi-blocked-1', alias: 'WI-BLK', status: 'intake', title: 'Blocked triage',
+        scope: { id: 'repo:loome', label: 'loome', kind: 'repo' }, labels: ['loome'],
+        batch_eligible: false, batch_block_reason: '需要人工确认优先级',
+        prep: { digest: { decision: 'accept' } }
+      },
+      {
+        id: 'wi-asks-1', alias: 'WI-ASK', status: 'intake', title: 'Has open prep questions',
+        prep: { digest: { decision: 'accept' }, questions: ['请选择默认策略？'] }
+      }
+    ]
+  })
+  assert.equal(WBQ.count(dataUnpushedGuard), 2)
+  const c6 = makeEl('div')
+  body.append(c6)
+  const inst6 = WBQ.mount(c6, dataUnpushedGuard, { mode: 'inline', outline: false, keyboard: false })
+  assert.ok(inst6.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
+  assert.ok(inst6.head.querySelector('.wbq-lane-btn[data-lane="ops"]')!.textContent.includes('0'))
+  assert.ok(inst6.head.querySelector('.wbq-lane-btn[data-lane="info"]')!.textContent.includes('1'))
 })

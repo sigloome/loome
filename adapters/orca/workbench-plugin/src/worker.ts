@@ -364,6 +364,25 @@ export function formatWbStatusBar(data: unknown): {
     if (origin && origin.record_kind === 'work_item' && typeof origin.ref === 'string' && origin.ref) {
       coveredWorkItemRefs.add(origin.ref)
     }
+    const ctx = qr.context && typeof qr.context === 'object' ? (qr.context as Record<string, unknown>) : null
+    const tri = ctx && ctx.triage && typeof ctx.triage === 'object' ? (ctx.triage as Record<string, unknown>) : null
+    const triQ = typeof tri?.queue === 'string' ? tri.queue : ''
+    if (triQ === 'internal' || triQ === 'restricted' || triQ === 'ops') {
+      return false
+    }
+    if (typeof qr.lane === 'string' && qr.lane) {
+      return qr.lane === 'owner'
+    }
+    const rev = qr.review && typeof qr.review === 'object' ? (qr.review as Record<string, unknown>) : null
+    const ctxRev = ctx && ctx.review && typeof ctx.review === 'object' ? (ctx.review as Record<string, unknown>) : null
+    const run = ctx && ctx.run && typeof ctx.run === 'object' ? (ctx.run as Record<string, unknown>) : null
+    const runRev = run && run.review && typeof run.review === 'object' ? (run.review as Record<string, unknown>) : null
+    if (rev?.status === 'ops_error' || ctxRev?.status === 'ops_error' || runRev?.status === 'ops_error') {
+      return false
+    }
+    if (origin?.failure_code === 'review_malformed') {
+      return false
+    }
     return true
   }).length
   const isAutoHandledWorkItem = (ir: Record<string, unknown>): boolean => {

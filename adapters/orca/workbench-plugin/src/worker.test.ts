@@ -105,6 +105,23 @@ test('formatWbStatusBar summarizes open questions and running sessions', () => {
   const idleBar = formatWbStatusBar({ questions: [], sessions: [] })
   assert.equal(idleBar.text, 'loome: idle')
   assert.equal(idleBar.tone, 'neutral')
+
+  const laneBar = formatWbStatusBar({
+    questions: [
+      { id: 'H-owner', status: 'open', lane: 'owner', choices: ['accept'] },
+      { id: 'H-ops', status: 'open', lane: 'ops', choices: ['accept', 'rework'] },
+      { id: 'H-ops-err', status: 'open', choices: ['accept'], review: { status: 'ops_error' } },
+      { id: 'H-malformed', status: 'open', choices: ['accept'], origin: { failure_code: 'review_malformed', record_kind: 'work_item', ref: 'wi-covered' } },
+      { id: 'H-managed', status: 'open', lane: 'owner', choices: ['accept'], context: { triage: { queue: 'internal' } } },
+      { id: 'H-info', status: 'open', lane: 'info', choices: ['noted'] }
+    ],
+    work_item_triage: [
+      { id: 'wi-covered', status: 'intake' }
+    ],
+    sessions: []
+  })
+  assert.equal(laneBar.text, 'loome: 1 待决策')
+  assert.equal(laneBar.tone, 'warning')
 })
 
 test('worker mounts cleanly and handles wb.fetch forbidden path via host', async () => {
