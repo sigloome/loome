@@ -373,11 +373,15 @@ def route_observations(
 
     # Partition target index strictly by ownership tier (zero cross-tier leakage).
     by_owner: dict[str, list[dict]] = {o: [] for o in OWNERS}
+    fp_by_owner: dict[str, dict[str, str]] = {o: {} for o in OWNERS}
     for t in target_index:
         t_owner = t.get("owner") or "project"
         if t_owner not in by_owner:
             t_owner = "project"
         by_owner[t_owner].append(t)
+        t_fp = str(t.get("fingerprint") or "").strip()
+        if t_fp and t_fp not in fp_by_owner[t_owner]:
+            fp_by_owner[t_owner][t_fp] = str(t.get("id") or "")
     indexes = {o: BM25Index(items) for o, items in by_owner.items()}
 
     routed: list[dict] = []
@@ -429,7 +433,27 @@ def route_observations(
             })
             continue
 
-        # Pass 2: Tier-scoped BM25 retrieve + target-scoped dedup verdict.
+        # Pass 2a: Exact same-tier fingerprint pre-dedup before BM25 top_k / judge.
+        exact_target_id = fp_by_owner.get(owner, {}).get(fp) if fp else None
+        if exact_target_id:
+            routed.append({
+                "id": obs.get("id"),
+                "fingerprint": fp,
+                "kind": obs.get("kind"),
+                "severity": obs.get("severity") or "medium",
+                "summary": obs.get("summary") or "",
+                "owner": owner,
+                "form": form,
+                "action": "drop_duplicate",
+                "target_id": exact_target_id,
+                "trust_zone": zone,
+                "reason": "exact_fingerprint_match",
+                "candidates": [exact_target_id],
+                "router_variant": SELECTED_VARIANT,
+            })
+            continue
+
+        # Pass 2b: Tier-scoped BM25 retrieve + target-scoped dedup verdict.
         tier_index = indexes.get(owner)
         retrieved = tier_index.query(obs, top_k=top_k) if tier_index else []
         reranked = sorted(
@@ -443,6 +467,9 @@ def route_observations(
             p2 = pass2_judge(obs, owner, form, cand_objs) or {}
             action = p2.get("action") if p2.get("action") in ACTIONS else "create"
             target_id = p2.get("target_id") if p2.get("target_id") in cand_ids else None
+            # Reject non-create actions without a validated same-tier target_id.
+            if action != "create" and target_id is None:
+                action = "create"
             reason = str(p2.get("reason") or "pass2_llm_judge")
         else:
             action, target_id, reason = _default_pass2_dedup(obs, reranked, form)

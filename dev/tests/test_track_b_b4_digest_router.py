@@ -244,8 +244,50 @@ class DigestRouterModuleTest(unittest.TestCase):
         }
         self.assertEqual(routed["o-sup"]["form"], "drop")
         self.assertEqual(routed["o-sup"]["reason"], "suppression_ledger_hit")
-        self.assertEqual(routed["o-upd"]["action"], "update")
+        self.assertEqual(routed["o-upd"]["action"], "create")
         self.assertIsNone(routed["o-upd"]["target_id"])
+
+        # Same guard applies to drop_duplicate with an unknown target_id.
+        routed_dup = digest_router.route_observations(
+            [obs[1]], targets,
+            pass2_judge=lambda _o, _ow, _f, _c: {"action": "drop_duplicate", "target_id": "CROSS-TIER"},
+        )
+        self.assertEqual(routed_dup[0]["action"], "create")
+        self.assertIsNone(routed_dup[0]["target_id"])
+
+        # Exact same-tier fingerprint pre-dedup runs BEFORE BM25 top_k and pass2_judge
+        # even when lexical/scope/repo overlap is zero.
+        judge_called = False
+
+        def fail_if_called(_o, _ow, _f, _c):
+            nonlocal judge_called
+            judge_called = True
+            return {"action": "create", "target_id": None}
+
+        zero_overlap_targets = [{
+            "id": "DOC-FP",
+            "owner": "project",
+            "form": "doc",
+            "repos": ["other-repo"],
+            "scopes": ["other:docs/x.md"],
+            "title": "Unrelated topic alpha",
+            "summary": "Nothing in common",
+            "fingerprint": "fp-exact-zero",
+        }]
+        obs_exact = [{
+            "id": "o-exact",
+            "kind": "pitfall",
+            "summary": "Completely disjoint phrasing beta",
+            "repos": ["api"],
+            "scopes": ["api:src/z.py"],
+            "suggested_owner": "project",
+            "fingerprint": "fp-exact-zero",
+        }]
+        exact_res = digest_router.route_observations(obs_exact, zero_overlap_targets, pass2_judge=fail_if_called)
+        self.assertFalse(judge_called)
+        self.assertEqual(exact_res[0]["action"], "drop_duplicate")
+        self.assertEqual(exact_res[0]["target_id"], "DOC-FP")
+        self.assertEqual(exact_res[0]["reason"], "exact_fingerprint_match")
 
     def test_build_digest_writes_private_file_and_rejects_symlink(self):
         obs_mod.add_observation(

@@ -203,7 +203,7 @@ def run_benchmark(corpus_path: Path = CORPUS_PATH, *, bench_repeats: int = 20) -
         evaluate_variant(name, fn, corpus, bench_repeats=bench_repeats)
         for name, fn in VARIANTS.items()
     ]
-    # Pick winner among gate-passing variants by (form_accuracy + dedup_f1, -avg_prompt_tokens).
+    # Pick winner among gate-passing variants by (owner_accuracy, form_accuracy, dedup_f1, -avg_prompt_tokens).
     passing = [r for r in results if r["passed_gates"]]
     winner_rec = (
         max(passing, key=lambda r: (r["owner_accuracy"], r["form_accuracy"], r["dedup_f1"], -r["avg_prompt_tokens"]))
