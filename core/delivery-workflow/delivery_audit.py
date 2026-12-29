@@ -364,6 +364,28 @@ def _classify_run_record(
         or pending_msgs > 0
         or ap.get("self_apply_pending")
     )
+    # Match ready_reconcile's `no_distinct_repo` guard so clones without a distinct surviving
+    # parent repo are never classified as `auto_archive_safe`.
+    if info["multi"]:
+        no_distinct_repo = bool(
+            (info.get("wt_exists") and not all_repos_resolved)
+            or any(
+                ri.get("clone_exists") and (
+                    ri.get("repo") is None
+                    or (ri.get("clone_path") is not None and ri["repo"].resolve() == ri["clone_path"].resolve())
+                )
+                for ri in repo_infos
+            )
+        )
+    else:
+        wt_path = info.get("wt_path")
+        repo = info.get("repo")
+        no_distinct_repo = bool(
+            info.get("wt_exists")
+            and wt_path is not None
+            and not info.get("wt_is_main")
+            and (repo is None or repo.resolve() == wt_path.resolve())
+        )
     latest_h4 = _latest_h4(run_hitl)
     valid_heads = _valid_branch_heads(info)
     h4_summary: dict[str, Any] | None = None
@@ -456,7 +478,7 @@ def _classify_run_record(
             tier = TIER_1_ARCHIVE
             recommended_action = "backup_and_archive"
     elif primary == DRIFT_WORK_ITEM_SETTLED_LEFTOVER:
-        if archive_blocked_by_state or open_hitl:
+        if archive_blocked_by_state or open_hitl or no_distinct_repo:
             tier = TIER_3_OWNER
             recommended_action = "owner_review_blocked_archive"
         else:
@@ -479,7 +501,7 @@ def _classify_run_record(
             and not unknown_targets
             and not has_clone_unmerged
             and not archive_blocked_by_state
-            and not open_non_h4
+            and not open_hitl
         ):
             tier = TIER_1_ARCHIVE
             recommended_action = "archive_accepted"

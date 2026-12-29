@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import datetime as dt
 import hashlib
 import json
 import os
@@ -652,6 +651,59 @@ class DeliveryAuditTests(unittest.TestCase):
         empty_gd.mkdir()
         (empty_gd / ".git").write_text("gitdir:\n", encoding="utf-8")
 
+        # 11. Settled work item with standalone clone and no distinct repo -> Tier 3 (no_distinct_repo).
+        wi_settled_nd = self._add_work_item("settled-nd", status="done")
+        self_clone = self.tmp / "settled-self-clone"
+        self_clone.mkdir()
+        (self_clone / ".git").mkdir()
+        self._add_run(
+            "run-settled-no-distinct-repo",
+            branch="autopilot/WI-nd",
+            worktree=str(self_clone),
+            work_item_ref=wi_settled_nd,
+            ap={"repo": str(self_clone)},
+        )
+
+        # 12. Settled work item blocked by open HITL -> Tier 3.
+        wi_settled_hitl = self._add_work_item("settled-hitl", status="done")
+        self._add_run(
+            "run-settled-hitl",
+            branch="autopilot/WI-sh",
+            work_item_ref=wi_settled_hitl,
+            ap={"repo": str(repo)},
+        )
+        hitl.open_item(
+            self.sr,
+            hitl_type="clarification",
+            title="Blocked settled",
+            body="Open question",
+            origin={"kind": "autopilot", "run_id": "run-settled-hitl"},
+            gate="H6",
+            questions=[{"id": "q1", "text": "Wait?"}],
+            run_id="run-settled-hitl",
+        )
+
+        # 13. Valid accepted H4 with branch_absent and no worktree -> Tier 1 archive_accepted.
+        self._add_run("run-acc-absent-clean", branch="autopilot/WI-acc-gone", ap={"repo": str(repo)})
+        self._add_h4("run-acc-absent-clean", answer="accept", consumed=False)
+
+        # 14. Accepted H4 with branch_absent and an older open H4 -> Tier 3 (must not archive_accepted).
+        self._add_run("run-acc-open-h4", branch="autopilot/WI-acc-open-h4", ap={"repo": str(repo)})
+        hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Older open H4",
+            body="Still open",
+            origin={"kind": "autopilot", "run_id": "run-acc-open-h4"},
+            gate="H4",
+            human_review_required=True,
+            run_id="run-acc-open-h4",
+        )
+        self._add_h4("run-acc-open-h4", answer="accept", consumed=False)
+
+        # 15. Ghost run blocked by self_apply_pending -> Tier 3 (not Tier 1).
+        self._add_run("run-ghost-sap", branch="autopilot/WI-ghost-sap", ap={"repo": str(repo), "self_apply_pending": True})
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -670,6 +722,17 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-applied"]["tier"], "auto_archive_safe")
         self.assertNotEqual(by_run["run-acc-wt-exists"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-undecided"]["primary_drift"], "UNDECIDED")
+        self.assertEqual(by_run["run-settled-no-distinct-repo"]["primary_drift"], "WORK_ITEM_SETTLED_LEFTOVER")
+        self.assertEqual(by_run["run-settled-no-distinct-repo"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-settled-no-distinct-repo"]["recommended_action"], "owner_review_blocked_archive")
+        self.assertEqual(by_run["run-settled-hitl"]["primary_drift"], "WORK_ITEM_SETTLED_LEFTOVER")
+        self.assertEqual(by_run["run-settled-hitl"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-acc-absent-clean"]["primary_drift"], "GHOST_OR_EMPTY")
+        self.assertEqual(by_run["run-acc-absent-clean"]["tier"], "auto_archive_safe")
+        self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
+        self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
+        self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")
+        self.assertEqual(by_run["run-ghost-sap"]["tier"], "owner_batch_decision")
         self.assertEqual(report["summary"]["unbound_worktrees"]["broken_gitdir_count"], 1)
 
         # Boundary CLI flags: --limit 0 and --stale-behind -1 exit 2.
