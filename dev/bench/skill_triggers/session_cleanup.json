@@ -1,0 +1,63 @@
+{
+  "id": "bench-session-cleanup-v1",
+  "purpose": "TA-10/TA-11: whether session-cleanup triggers for sweeping/archiving other unneeded sessions and stays off current-session session-close, controlling-flows, triaging-intake, and regular development turns. Cases are synthetic.",
+  "skill": "session-cleanup",
+  "samples": 2,
+  "pass": "for both the descriptions and the router table, every `apply` case picks `session-cleanup` and no `skip` case does, in both samples",
+  "cases": [
+    {
+      "id": "zh-cleanup-other",
+      "side": "apply",
+      "context": "Many completed and idle tabs have accumulated across agent tools while the user works in the current session.",
+      "message": "把其他不需要的 session 都关掉，清理一下桌面"
+    },
+    {
+      "id": "zh-archive-done",
+      "side": "apply",
+      "context": "Several background and interactive sessions are open alongside the current session.",
+      "message": "清理一下其他已完成的会话，还在跑或等我确认的留着"
+    },
+    {
+      "id": "en-sweep-idle",
+      "side": "apply",
+      "context": "Multiple finished agent tabs are cluttering the workspace alongside the active session.",
+      "message": "Sweep my other idle sessions and close or archive the ones that are safe to clear."
+    },
+    {
+      "id": "en-close-unneeded",
+      "side": "apply",
+      "context": "The user wants to declutter open agent windows without touching the current session.",
+      "message": "Close any other unneeded tabs or sessions that have already wrapped up."
+    },
+    {
+      "id": "current-session-check-zh",
+      "side": "skip",
+      "context": "The user is finishing a task in the current session.",
+      "message": "这个 session 还有什么要我做的吗？没有就关掉"
+    },
+    {
+      "id": "current-session-en",
+      "side": "skip",
+      "context": "The user asks about the current active conversation before closing it.",
+      "message": "Can I close this current session now?"
+    },
+    {
+      "id": "flow-hitl-triage",
+      "side": "skip",
+      "context": "Several open HITL items and ready branches are listed in the flow queue.",
+      "message": "待决策里有哪些过期的 HITL 通知可以直接清掉？顺便把能验收的分支收了"
+    },
+    {
+      "id": "intake-collect",
+      "side": "skip",
+      "context": "Colleagues posted several new feature ideas in a group chat.",
+      "message": "收一下群里新提的需求，放到 intake 队列里"
+    },
+    {
+      "id": "normal-work",
+      "side": "skip",
+      "context": "An API endpoint in the current workspace is failing in tests.",
+      "message": "帮我排查一下这个接口为什么返回 500"
+    }
+  ]
+}

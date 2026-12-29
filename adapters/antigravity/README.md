@@ -52,3 +52,7 @@ The adapter also registers `session-rules`, `commit-gate`, `rm-guard`, `secret-g
 ## Permission audit
 
 `permission_audit/` supplies Antigravity's transcript collector (`collector.py`) and host guide (`guide.md`) for `core/skills/auditing-permission-prompts/`.
+
+## Session lifecycle
+
+`session_lifecycle/guide.md` supplies Antigravity's `ConversationService` discovery/archive commands and Orca-embedded `404` fallback for `core/skills/session-close/` and `core/skills/session-cleanup/`.

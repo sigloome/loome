@@ -74,3 +74,7 @@ Migration (`migrate_read`, used by `loome migrate config`): reads `.codex/config
 ## Permission audit
 
 `permission_audit/` supplies Codex's rollout collector (`collector.py`) and host guide (`guide.md`) for `core/skills/auditing-permission-prompts/`.
+
+## Session lifecycle
+
+`session_lifecycle/guide.md` supplies Codex's rollout discovery and reversible `codex archive` / `unarchive` commands for `core/skills/session-close/` and `core/skills/session-cleanup/`.

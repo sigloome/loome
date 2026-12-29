@@ -47,4 +47,4 @@ curl -sS -w '\nHTTP_STATUS:%{http_code}\n' -X POST \
 ## Forbidden actions
 
 - Never call `ConversationService/DeleteConversation`.
-- Never delete `~/.gemini/antigravity/brain/<id>` or `~/.gemini/antigravity-cli/brain/<id>`.
+- Never delete `~/.gemini/antigravity/brain/<id>`, `~/.gemini/antigravity-cli/brain/<id>`, or Orca-hosted Antigravity brains (`~/Library/Application Support/orca/agy-sessions/<provider>/brain/<id>`).

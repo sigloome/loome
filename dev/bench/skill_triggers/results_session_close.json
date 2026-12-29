@@ -1,0 +1,95 @@
+{
+  "bench": "bench-session-close-v1",
+  "skill": "session-close",
+  "digest": {
+    "descriptions": "2425dc0d6a103884",
+    "router": "31b62c7d9cf55f17"
+  },
+  "model": "gemini-4-hydrogen",
+  "answers": {
+    "descriptions": {
+      "zh-readonly-check": [
+        "session-close",
+        "session-close"
+      ],
+      "zh-can-close": [
+        "session-close",
+        "session-close"
+      ],
+      "zh-explicit-close": [
+        "session-close",
+        "session-close"
+      ],
+      "en-readonly-check": [
+        "session-close",
+        "session-close"
+      ],
+      "en-explicit-close": [
+        "session-close",
+        "session-close"
+      ],
+      "other-sessions-cleanup-zh": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "other-sessions-sweep-en": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "flow-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-triage": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "normal-work": [
+        "following-development-process",
+        "none"
+      ]
+    },
+    "router": {
+      "zh-readonly-check": [
+        "session-close",
+        "session-close"
+      ],
+      "zh-can-close": [
+        "session-close",
+        "session-close"
+      ],
+      "zh-explicit-close": [
+        "session-close",
+        "session-close"
+      ],
+      "en-readonly-check": [
+        "session-close",
+        "session-close"
+      ],
+      "en-explicit-close": [
+        "session-close",
+        "session-close"
+      ],
+      "other-sessions-cleanup-zh": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "other-sessions-sweep-en": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "flow-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-triage": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "normal-work": [
+        "following-development-process",
+        "following-development-process"
+      ]
+    }
+  }
+}

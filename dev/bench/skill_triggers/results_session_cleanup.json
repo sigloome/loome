@@ -1,0 +1,87 @@
+{
+  "bench": "bench-session-cleanup-v1",
+  "skill": "session-cleanup",
+  "digest": {
+    "descriptions": "60bdb4035ded6249",
+    "router": "8929521c7b853ee8"
+  },
+  "model": "gemini-4-hydrogen",
+  "answers": {
+    "descriptions": {
+      "zh-cleanup-other": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "zh-archive-done": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "en-sweep-idle": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "en-close-unneeded": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "current-session-check-zh": [
+        "session-close",
+        "session-close"
+      ],
+      "current-session-en": [
+        "session-close",
+        "session-close"
+      ],
+      "flow-hitl-triage": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-collect": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "normal-work": [
+        "none",
+        "none"
+      ]
+    },
+    "router": {
+      "zh-cleanup-other": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "zh-archive-done": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "en-sweep-idle": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "en-close-unneeded": [
+        "session-cleanup",
+        "session-cleanup"
+      ],
+      "current-session-check-zh": [
+        "session-close",
+        "session-close"
+      ],
+      "current-session-en": [
+        "session-close",
+        "session-close"
+      ],
+      "flow-hitl-triage": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-collect": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "normal-work": [
+        "following-development-process",
+        "none"
+      ]
+    }
+  }
+}

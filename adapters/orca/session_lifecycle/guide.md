@@ -23,10 +23,11 @@ Host-specific details for `core/skills/session-close/` and `core/skills/session-
 
 ## Close and release actions (verified)
 
-Verify exit code `0` and JSON success before reporting any session as closed or released.
+Verify exit code `0` and JSON success before reporting any other session or worker as closed or released.
 
 - **Terminal session (`kind == "terminal"` or `$ORCA_TERMINAL_HANDLE` set)**:
   - Check `orca terminal list --include-visual-layouts --json` to see if other live panes share the same tab.
+  - **Self-close warning**: invoking `orca terminal close --terminal "$ORCA_TERMINAL_HANDLE"` terminates the current terminal process immediately, so emit your clean summary **before** running self-close on `$ORCA_TERMINAL_HANDLE` and do not rely on post-close exit-code reporting for self-close.
   - No other live pane shares the tab:
     ```bash
     orca terminal close --terminal <handle> --tab --json

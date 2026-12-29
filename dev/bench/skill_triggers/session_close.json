@@ -1,0 +1,69 @@
+{
+  "id": "bench-session-close-v1",
+  "purpose": "TA-10/TA-11: whether session-close triggers for current-session readiness checks and explicit close/archive turns, and stays off session-cleanup, controlling-flows, triaging-intake, and regular development turns. Cases are synthetic.",
+  "skill": "session-close",
+  "samples": 2,
+  "pass": "for both the descriptions and the router table, every `apply` case picks `session-close` and no `skip` case does, in both samples",
+  "cases": [
+    {
+      "id": "zh-readonly-check",
+      "side": "apply",
+      "context": "The user has been working with the agent in this session and asks before leaving.",
+      "message": "这个 session 还有什么要我做的吗？"
+    },
+    {
+      "id": "zh-can-close",
+      "side": "apply",
+      "context": "The agent finished implementing a small patch in this session.",
+      "message": "这个会话现在可以关了吗？"
+    },
+    {
+      "id": "zh-explicit-close",
+      "side": "apply",
+      "context": "A task in the current session appears finished; the user wants to close it if nothing remains.",
+      "message": "如果没有要我做的，就直接把这个会话关掉并归档"
+    },
+    {
+      "id": "en-readonly-check",
+      "side": "apply",
+      "context": "The user is checking whether the current session still has pending approvals or background work.",
+      "message": "Is there anything left for me to do here, or can I close this session?"
+    },
+    {
+      "id": "en-explicit-close",
+      "side": "apply",
+      "context": "The user wants the current session closed if no work or HITL remains.",
+      "message": "Archive and close this session if everything is clean."
+    },
+    {
+      "id": "other-sessions-cleanup-zh",
+      "side": "skip",
+      "context": "Multiple finished tabs are open alongside the current session.",
+      "message": "把其他已经完成的闲置 session 都清理归档掉，当前这个留着"
+    },
+    {
+      "id": "other-sessions-sweep-en",
+      "side": "skip",
+      "context": "The user wants to declutter open agent windows while keeping the current session.",
+      "message": "Sweep my other idle sessions and archive the ones that are done."
+    },
+    {
+      "id": "flow-status",
+      "side": "skip",
+      "context": "Several background runs and HITL items exist across projects.",
+      "message": "现在有哪些 run 在跑？哪些 HITL 在等我回答？"
+    },
+    {
+      "id": "intake-triage",
+      "side": "skip",
+      "context": "Incoming requests have accumulated in the intake queue.",
+      "message": "看看 intake 里还有什么待办需要我排优先级"
+    },
+    {
+      "id": "normal-work",
+      "side": "skip",
+      "context": "A feature branch has a newly added helper function.",
+      "message": "把刚才那个函数的边界测试补齐并跑一下"
+    }
+  ]
+}

@@ -9,16 +9,8 @@ Host-specific details for `core/skills/session-close/` and `core/skills/session-
 
 ## Discovery (read-only)
 
-- List and inspect Codex threads using bounded search without dumping raw rollout files:
-  - When the `cross-agent-session-handoff` skill is installed, run:
-    ```bash
-    python3 -B <loome>/user/skills/cross-agent-session-handoff/scripts/find_sessions.py search --host codex --days 14 --limit 20
-    ```
-    and for unclear idle threads, inspect only a short digest:
-    ```bash
-    python3 -B <loome>/user/skills/cross-agent-session-handoff/scripts/find_sessions.py digest --host codex --session-id <id> --max-turns 4
-    ```
-  - Otherwise inspect bounded metadata/tail entries under `$CODEX_HOME/sessions/**/rollout-*.jsonl` (default `~/.codex`).
+- List and inspect Codex threads without dumping raw multi-MB rollout files:
+  - Inspect recent thread metadata and bounded tail turns under `$CODEX_HOME/sessions/**/rollout-*.jsonl` and `$CODEX_HOME/archived_sessions/` (default `~/.codex`), or reuse loome's `<loome>/adapters/codex/transcripts/` (`transcripts.py`) to locate/describe rollouts in bounded form.
 
 ## Archive and close actions
 

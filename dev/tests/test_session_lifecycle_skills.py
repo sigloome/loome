@@ -6,8 +6,10 @@ the real home directory.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -17,7 +19,7 @@ from test_install import LoomeTestCase  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 SKILLS = ("session-close", "session-cleanup")
-HOST_NAMES_RE = re.compile(r"\b(orca|claude|codex|antigravity|gemini)\b", re.I)
+HOST_NAMES_RE = re.compile(r"\b(orca|claude|codex|antigravity|gemini|agy)\b", re.I)
 HOSTS = ("orca", "antigravity", "claude-code", "codex")
 
 
@@ -53,6 +55,13 @@ class SessionLifecycleSkillsTests(unittest.TestCase):
             row = next(line for line in router.splitlines() if f"| `{name}` |" in line)
             self.assertIsNone(HOST_NAMES_RE.search(row), f"router row for {name} leaks host name: {row}")
 
+        close_text = (REPO / "core/skills/session-close/SKILL.md").read_text(encoding="utf-8")
+        for token in ("Clean & Authorized", 'stage != "done"', "pending_dispatch", "hitl list", "git -C <path> log"):
+            self.assertIn(token, close_text)
+        cleanup_text = (REPO / "core/skills/session-cleanup/SKILL.md").read_text(encoding="utf-8")
+        for token in ('stage != "done"', "pending_dispatch", "hitl list"):
+            self.assertIn(token, cleanup_text)
+
     def test_core_skills_are_host_neutral(self):
         for name in SKILLS:
             skill_dir = REPO / "core/skills" / name
@@ -77,6 +86,7 @@ class SessionLifecycleSkillsTests(unittest.TestCase):
                 "mainAgentState",
                 "orca terminal list --include-visual-layouts --json",
                 "orca terminal close",
+                "Self-close warning",
                 "orca orchestration worker-list --json",
                 "reclaimable",
                 "orca orchestration worker-release --dispatch",
@@ -96,6 +106,7 @@ class SessionLifecycleSkillsTests(unittest.TestCase):
                 "HTTP_STATUS",
                 "404",
                 "DeleteConversation",
+                "agy-sessions",
             ),
             "claude-code": (
                 "claude agents --json",
@@ -105,7 +116,8 @@ class SessionLifecycleSkillsTests(unittest.TestCase):
             ),
             "codex": (
                 "$CODEX_THREAD_ID",
-                "find_sessions.py search --host codex",
+                "rollout-*.jsonl",
+                "adapters/codex/transcripts",
                 "codex archive",
                 "codex unarchive",
                 "codex delete",
@@ -118,6 +130,33 @@ class SessionLifecycleSkillsTests(unittest.TestCase):
             for token in required_tokens[host]:
                 with self.subTest(host=host, token=token):
                     self.assertIn(token, text)
+
+    def test_session_lifecycle_trigger_benches_pass(self):
+        """TA-10/TA-11: rerun dev/bench/skill_triggers when skill descriptions or router rows change."""
+        bench = REPO / "dev/bench/skill_triggers"
+        for corpus_name, results_name in (
+            ("session_close.json", "results_session_close.json"),
+            ("session_cleanup.json", "results_session_cleanup.json"),
+        ):
+            with self.subTest(corpus=corpus_name):
+                proc = subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        str(bench / "run_bench.py"),
+                        "--corpus",
+                        str(bench / corpus_name),
+                        "--results",
+                        str(bench / results_name),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                report = json.loads(proc.stdout)
+                self.assertEqual(report["failures"], [])
+                self.assertTrue(report["current"], f"{corpus_name} bench results stale; rerun run_bench.py")
+                self.assertTrue(report["pass"])
+                self.assertEqual(proc.returncode, 0)
 
 
 class SessionLifecycleInstallTests(LoomeTestCase):

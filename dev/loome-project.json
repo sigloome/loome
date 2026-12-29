@@ -387,6 +387,7 @@
           {"from": "dev/bench/test_selection/.*", "to": "dev/tests/test_testing.py"},
           {"from": "dev/bench/test_coverage_rubric/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/skill_triggers/.*", "to": "dev/tests/test_skills.py"},
+          {"from": "dev/bench/skill_triggers/(results_)?session_(close|cleanup)\\.json", "to": "dev/tests/test_session_lifecycle_skills.py"},
           {"from": "dev/bench/hitl_no_piggyback/.*", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/gate_bench\\.py", "to": "dev/tests/test_skills.py"},
           {"from": "dev/bench/model_tiers/.*", "to": "dev/tests/test_skills.py"},
