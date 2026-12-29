@@ -2412,6 +2412,21 @@ test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries,
   assert.ok(!allWiIds.includes('wi-intake'))
   assert.ok(allWiIds.includes('wi-alias') && allWiIds.includes('wi-num'))
   assert.deepEqual(Array.from(allSoloKeys), ['run:r-orphan'])
+
+  // 7. Triage and future modes group accurately and exclude standalone sessions
+  wis.push({ id: 'wi-future', alias: 'WI-FUT', number: '5', status: 'deferred', project: 'projA', title: 'Future item' })
+  wis[0].project = 'projA'
+  ;(ctx.ui as { mode: string }).mode = 'triage'
+  const triageGroups = computeGroups()
+  assert.equal(triageGroups.length, 1)
+  assert.equal(triageGroups[0].key, 'wi-g:projA')
+  assert.deepEqual(Array.from(triageGroups[0].items, (i) => i.data.id), ['wi-intake'])
+
+  ;(ctx.ui as { mode: string }).mode = 'future'
+  const futureGroups = computeGroups()
+  assert.equal(futureGroups.length, 1)
+  assert.equal(futureGroups[0].key, 'wi-g:deferred')
+  assert.deepEqual(Array.from(futureGroups[0].items, (i) => i.data.id), ['wi-future'])
 })
 
 test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObserver, polling, and g-key navigation', async () => {
@@ -2556,4 +2571,197 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
   assert.equal(setFilterCalls.length, 2)
   assert.deepEqual(Array.from(setFilterCalls[1].ids), ['Q-1', 'Q-2', 'Q-3'])
   assert.equal(qHost.dataset.key, 'wi:WI-1:Q-1,Q-2,Q-3')
+})
+
+test('WI-5b8b1c2d: renderCards(), activeScrollEl(), OL.onPick(), and spy() target #cards in card layout', async () => {
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const rcStart = wiHtml.indexOf('function renderCards()')
+  const rcEnd = wiHtml.indexOf('function ensureGraphFrame()', rcStart)
+  const navStart = wiHtml.indexOf('function activeScrollEl()')
+  const navEnd = wiHtml.indexOf('function glyph(', navStart)
+  assert.ok(rcStart > 0 && rcEnd > rcStart && navStart > 0 && navEnd > navStart)
+
+  const makeBox = (id: string, top: number) => {
+    const scrolled: Array<{ top: number; behavior?: string }> = []
+    const listeners: Record<string, Array<() => void>> = {}
+    const children: Array<Record<string, unknown>> = []
+    const box = {
+      id,
+      scrollTop: 0,
+      children,
+      scrolled,
+      listeners,
+      replaceChildren(...nodes: Array<Record<string, unknown>>) {
+        this.children = nodes.flatMap((n) => (n && Array.isArray(n.children) ? (n.children as Array<Record<string, unknown>>) : [n]))
+      },
+      addEventListener(ev: string, fn: () => void) {
+        listeners[ev] = listeners[ev] || []
+        listeners[ev].push(fn)
+      },
+      getBoundingClientRect() {
+        return { top }
+      },
+      scrollTo(opts: { top: number; behavior?: string }) {
+        scrolled.push(opts)
+      },
+      querySelector(sel: string) {
+        const m = /data-gk="([^"]+)"/.exec(sel)
+        if (!m) return null
+        return this.children.find((c) => c.attrs && (c.attrs as Record<string, string>)['data-gk'] === m[1]) || null
+      },
+      querySelectorAll() {
+        return this.children.filter((c) => c.attrs && (c.attrs as Record<string, string>)['data-gk'])
+      }
+    }
+    return box
+  }
+
+  const listBox = makeBox('list', 0)
+  const cardsBox = makeBox('cards', 10)
+  let outlineItems: Array<{ key: string; label: string; count: number }> = []
+  let activeOutlineKey: string | null = null
+  let onPickFn: ((k: string) => void) | null = null
+  let spyCalls = 0
+  let sectionIdx = 0
+
+  const ctx: Record<string, unknown> = {
+    ui: { layout: 'card', collapsed: {} as Record<string, boolean> },
+    spyRaf: 0,
+    CSS: { escape: (s: string) => s },
+    cancelAnimationFrame() {},
+    requestAnimationFrame: (fn: () => void) => { fn(); return 1 },
+    save() {},
+    renderContent() {},
+    computeGroups: () => [
+      { key: 'wi-s:needs', label: '等输入的任务', cls: 'g-needs', items: [{ kind: 'wi', data: { id: 'w1' } }] },
+      { key: 'wi-s:running', label: '运行中', cls: '', items: [{ kind: 'wi', data: { id: 'w2' } }] }
+    ],
+    renderCardTile: (it: { data: { id: string } }) => ({ tile: it.data.id }),
+    h: (tag: string, props: Record<string, unknown> | null, ...kids: unknown[]) => {
+      const idx = tag === 'section' ? sectionIdx++ : 0
+      return {
+        tag,
+        attrs: props || {},
+        dataset: { gk: props && props['data-gk'] ? String(props['data-gk']) : '' },
+        classList: { contains: () => false },
+        children: kids,
+        append(...n: unknown[]) { this.children.push(...n) },
+        getBoundingClientRect() { return { top: idx === 0 ? 20 : 220 } }
+      }
+    },
+    OL: {
+      set(items: Array<{ key: string; label: string; count: number }>) { outlineItems = items },
+      onPick(fn: (k: string) => void) { onPickFn = fn },
+      current(k: string) { activeOutlineKey = k; spyCalls += 1 }
+    },
+    document: {
+      createDocumentFragment: () => {
+        const frag = { children: [] as unknown[], append(...n: unknown[]) { frag.children.push(...n) } }
+        return frag
+      },
+      getElementById: (id: string) => (id === 'cards' ? cardsBox : id === 'list' ? listBox : null)
+    }
+  }
+
+  vm.runInNewContext(wiHtml.slice(rcStart, rcEnd) + '\n' + wiHtml.slice(navStart, navEnd), ctx)
+  ;(ctx.renderCards as () => void)()
+
+  assert.equal(outlineItems.length, 2)
+  assert.equal(outlineItems[0].key, 'wi-s:needs')
+  assert.equal(activeOutlineKey, 'wi-s:needs', 'renderCards() must run spy() to highlight current group')
+  assert.equal(spyCalls, 1)
+  assert.equal((cardsBox.listeners.scroll || []).length, 1, '#cards must register passive scroll listener')
+  assert.equal((ctx.activeScrollEl as () => { id: string })().id, 'cards')
+
+  assert.ok(onPickFn)
+  onPickFn!('wi-s:running')
+  assert.equal(cardsBox.scrolled.length, 1, 'OL.onPick() must scroll #cards in card layout')
+  assert.equal(listBox.scrolled.length, 0, 'OL.onPick() must not scroll hidden #list in card layout')
+  assert.equal(cardsBox.scrolled[0].top, 210)
+})
+
+test('WI-5b8b1c2d: graph.html ?embed=1 handles wb-graph-ready handshake, wb-graph-sync, and embedFilter filtering', async () => {
+  const graphHtml = await readFile(path.join('src', 'wb', 'graph.html'), 'utf8')
+  const viewStart = graphHtml.indexOf('function view()')
+  const viewEnd = graphHtml.indexOf('if (!opts.live) {', viewStart)
+  const viewClose = graphHtml.indexOf('\n  }', viewEnd) + 4
+  assert.ok(viewStart > 0 && viewEnd > viewStart)
+  const viewFnBody = graphHtml.slice(viewStart, viewClose) + '\n  return inc;\n}'
+
+  const parentWi = { raw: { id: 'p-1' }, parentNode: null }
+  const wiKeep = { type: 'work_item', raw: { id: 'w-keep' }, parentNode: parentWi }
+  const wiDrop = { type: 'work_item', raw: { id: 'w-drop' }, parentNode: null }
+  const agentKeep = { ent: 'run:r-1', wi: wiKeep, live: true }
+  const agentDrop = { ent: 'run:r-2', wi: wiDrop, live: true }
+  const hitlKeep = { raw: { id: 'h-keep' }, parent: wiKeep }
+  const hitlDrop = { raw: { id: 'h-drop' }, parent: null }
+
+  const vCtx: Record<string, unknown> = {
+    M: {
+      parents: new Map([['p-1', parentWi]]),
+      workItems: new Map([['p-1', parentWi], ['w-keep', wiKeep], ['w-drop', wiDrop]]),
+      agents: new Map([['run:r-1', agentKeep], ['run:r-2', agentDrop]]),
+      hitls: [hitlKeep, hitlDrop]
+    },
+    opts: { live: true },
+    embedFilter: {
+      wiIds: new Set(['w-keep']),
+      agentEnts: new Set(['run:r-1']),
+      hitlIds: new Set(['h-keep'])
+    },
+    Set
+  }
+  vm.runInNewContext(viewFnBody, vCtx)
+  const inc = (vCtx.view as () => { agents: Set<{ ent: string }>; wis: Set<{ raw: { id: string } }>; parents: Set<{ raw: { id: string } }>; hitls: Set<{ raw: { id: string } }> })()
+  assert.deepEqual(Array.from(inc.wis, (w) => w.raw.id), ['w-keep'])
+  assert.deepEqual(Array.from(inc.parents, (p) => p.raw.id), ['p-1'])
+  assert.deepEqual(Array.from(inc.agents, (a) => a.ent), ['run:r-1'])
+  assert.deepEqual(Array.from(inc.hitls, (h) => h.raw.id), ['h-keep'])
+
+  // Verify embed handshake posts wb-graph-ready and reacts to wb-graph-sync
+  const embedStart = graphHtml.indexOf('if (isEmbed) {')
+  const embedEnd = graphHtml.indexOf('setInterval(tickUpdated, 1000);', embedStart)
+  assert.ok(embedStart > 0 && embedEnd > embedStart)
+  const posted: Array<{ msg: unknown; origin: string }> = []
+  const msgListeners: Array<(ev: { source: unknown; data: unknown }) => void> = []
+  let loadedSnap: unknown = null
+  const parentObj = {
+    postMessage(msg: unknown, origin: string) { posted.push({ msg, origin }) }
+  }
+  const hCtx: Record<string, unknown> = {
+    isEmbed: true,
+    opts: { live: true },
+    embedFilter: null as null | { wiIds: Set<string>; agentEnts: Set<string>; hitlIds: Set<string> },
+    M: null,
+    Set,
+    Array,
+    location: { origin: 'http://127.0.0.1:4176' },
+    window: {
+      parent: parentObj,
+      addEventListener(ev: string, fn: (e: { source: unknown; data: unknown }) => void) {
+        if (ev === 'message') msgListeners.push(fn)
+      }
+    },
+    load(s: unknown) { loadedSnap = s },
+    render() {},
+    WBData: { watch() { throw new Error('embed must not call WBData.watch') } }
+  }
+  vm.runInNewContext(graphHtml.slice(embedStart, embedEnd), hCtx)
+  assert.equal(posted.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(posted[0].msg)), { type: 'wb-graph-ready' })
+  assert.equal(posted[0].origin, 'http://127.0.0.1:4176')
+
+  // Ignore messages from wrong source
+  msgListeners[0]({ source: {}, data: { type: 'wb-graph-sync', snapshot: { bad: true }, filter: { live: false, wiIds: ['x'] } } })
+  assert.equal(loadedSnap, null)
+  assert.equal(hCtx.embedFilter, null)
+
+  // Accept wb-graph-sync from window.parent
+  msgListeners[0]({
+    source: parentObj,
+    data: { type: 'wb-graph-sync', snapshot: { ok: true }, filter: { live: false, wiIds: ['w-1'], agentEnts: ['run:r-1'], hitlIds: ['h-1'] } }
+  })
+  assert.deepEqual(loadedSnap, { ok: true })
+  assert.equal((hCtx.opts as { live: boolean }).live, false)
+  assert.deepEqual(Array.from((hCtx.embedFilter as { wiIds: Set<string> }).wiIds), ['w-1'])
 })
