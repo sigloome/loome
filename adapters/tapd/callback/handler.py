@@ -457,6 +457,7 @@ def _resolve_and_upload_media(
                 isinstance(html_code, str)
                 and html_code.strip().lower().startswith("<img ")
                 and "<script" not in html_code.lower()
+                and not re.search(r"(?i)\bon[a-z]+\s*=|javascript:", html_code)
             ):
                 html_tags.append(html_code.strip())
                 uploaded.append(name)

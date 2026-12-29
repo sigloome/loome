@@ -48,6 +48,7 @@ import work_items  # noqa: E402
 import work_item_sync  # noqa: E402
 import landscape  # noqa: E402
 import leases  # noqa: E402
+import media as media_mod  # noqa: E402
 import observations as observations_mod  # noqa: E402
 import personal_main  # noqa: E402
 import pipeline as pipeline_mod  # noqa: E402
@@ -3812,7 +3813,7 @@ def autopilot_hooks(a) -> dict:
         p = project()
         db_cb = data_mod.Data(a.db, no_sync=True)
         eff_ctx = dict(ctx) if isinstance(ctx, dict) else {}
-        vshots = eff_ctx.get("verification_screenshots")
+        vshots = eff_ctx.pop("verification_screenshots", None)
         if isinstance(vshots, list) and vshots:
             item_cur, _ = p["q"].load(item_id)
             item_ref = item_cur.get("_alias") or item_cur["_id"]
@@ -3826,9 +3827,23 @@ def autopilot_hooks(a) -> dict:
                 def _persist_vshots(cur):
                     cur_raw = list(cur.get("attachments") or [])
                     cur_clean = media_mod.strip_uncontained_paths(sr_cb, item_ref, cur_raw)
-                    cur["attachments"] = media_mod.merge_attachments(cur_clean, valid_vshots)
+                    input_shas = {
+                        str(a.get("sha256")).strip().lower()
+                        for a in cur_clean
+                        if isinstance(a, dict)
+                        and str(a.get("role") or "input").strip().lower() != "verification"
+                        and isinstance(a.get("sha256"), str)
+                        and a.get("sha256").strip()
+                    }
+                    safe_vshots = [
+                        s for s in valid_vshots
+                        if not (isinstance(s.get("sha256"), str) and s["sha256"].strip().lower() in input_shas)
+                    ]
+                    if not safe_vshots:
+                        return {"count": 0}
+                    cur["attachments"] = media_mod.merge_attachments(cur_clean, safe_vshots)
                     cur["updated_at"] = work_items.now()
-                    return {"count": len(valid_vshots)}
+                    return {"count": len(safe_vshots)}
                 p["q"].mutate(item_id, _persist_vshots)
         item, _ = p["q"].load(item_id)
         parent_rec = None

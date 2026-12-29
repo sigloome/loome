@@ -631,6 +631,150 @@ class TestCallbackMedia(unittest.TestCase):
         self.assertNotIn("<script>", etp.comments[0])
         self.assertIn("&lt;img onerror=1&gt;.png", etp.comments[0])
 
+        # Also reject <img onerror=...> and javascript: src
+        class _HandlerTapdClient:
+            def __init__(self, code: str):
+                self._code = code
+                self.comments = []
+
+            def upload_image(self, *, workspace_id, options):
+                return {"status": 1, "data": {"html_code": self._code}}
+
+            def create_comments(self, *, workspace_id, options):
+                self.comments.append(options["description"])
+                return {"id": "c1"}
+
+        for evil_html in ('<img src="x" onerror="alert(1)" />', '<img src="javascript:alert(1)" />'):
+            htp = _HandlerTapdClient(evil_html)
+            res_ev = tapd_handler.deliver(
+                {"target": "123:bug:1", "body": "Done", "media": [desc],
+                 "metadata": {"target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "1"}}},
+                client=htp, state_root=self.sr,
+            )
+            self.assertEqual(res_ev["media_failed"], ["ok.png"])
+            self.assertNotIn(evil_html, htp.comments[0])
+
+    def test_delivery_on_completed_persists_and_strips_verification_screenshots(self) -> None:
+        import delivery as delivery_mod
+
+        item_ref = "WI-oncomp1"
+        inp = self._store_img(item_ref, "bug-in.png", VALID_PNG, role="input")
+        ver = self._store_img(item_ref, "verify-01.png", VALID_PNG_2, role="verification", alt="After fix")
+
+        stored = {"id": item_ref, "_id": item_ref, "_alias": item_ref, "attachments": [inp], "parent": None}
+
+        class _FakeQ:
+            def load(self, ref):
+                return dict(stored), None
+
+            def mutate(self, ref, fn):
+                return fn(stored)
+
+        captured: dict = {}
+
+        def _fake_emit(conf, db, sr, event_name, *, work_item=None, parent_rec=None, context=None):
+            captured["event"] = event_name
+            captured["context"] = context
+            captured["payload"] = callbacks_mod.build_completion_payload(
+                event_name, work_item, parent_rec, context, state_root=sr,
+            )
+            return {"fired": []}
+
+        class _FakeCfgMod:
+            def state_root(self_inner):
+                return self.sr
+
+            def load(self_inner, path):
+                return mock.MagicMock(project="proj", rules_path=None, delivery={})
+
+        fake_args = mock.MagicMock()
+        fake_args.config = None
+        fake_args.db = str(self.tmp / "fake.db")
+        with mock.patch.object(delivery_mod, "cfg", _FakeCfgMod()), \
+             mock.patch.object(delivery_mod.work_items, "WorkItems", return_value=_FakeQ()), \
+             mock.patch.object(delivery_mod, "data_mod") as mock_data, \
+             mock.patch.object(callbacks_mod, "emit_event", side_effect=_fake_emit):
+            mock_data.Data.return_value = mock.MagicMock()
+            mock_data.DataError = ValueError
+            hooks = delivery_mod.autopilot_hooks(fake_args)
+            # Passing both a verification screenshot AND an input-sha duplicate:
+            # only the genuine verification screenshot persists; raw local_path stripped from ctx.
+            hooks["on_completed"](item_ref, "work_item.accepted", {
+                "summary": "Done",
+                "verification_screenshots": [ver, {**inp, "role": "verification"}],
+            })
+
+        self.assertNotIn("verification_screenshots", captured["context"])
+        self.assertEqual(len(stored["attachments"]), 2)
+        media_list = captured["payload"]["media"]
+        self.assertEqual(len(media_list), 1)
+        self.assertEqual(media_list[0]["name"], "verify-01.png")
+        self.assertNotIn("local_path", media_list[0])
+
+    def test_records_sync_no_push_skips_fetch_and_phase_b_retries_lease(self) -> None:
+        remote = _make_git_repo(self.tmp / "remote-r2.git", bare=True)
+        repo_a = _make_git_repo(self.tmp / "r2-a")
+        (repo_a / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_a), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "commit", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "push", "-u", "origin", "main"], check=True)
+
+        repo_b = self.tmp / "r2-b"
+        subprocess.run(["git", "clone", str(remote), str(repo_b)], check=True, capture_output=True)
+
+        sr_a = self.tmp / "sr-r2-a"
+        sr_b = self.tmp / "sr-r2-b"
+        for sr_x, rid, data in ((sr_a, "cr-r2hosta1", VALID_PNG), (sr_b, "cr-r2hostb2", VALID_PNG_2)):
+            cb = sr_x / "callbacks"
+            cb.mkdir(parents=True)
+            (cb / "relay_queue.jsonl").write_text(json.dumps({"relay_id": rid}) + "\n", encoding="utf-8")
+            d = cb / "relay_media" / rid
+            d.mkdir(parents=True)
+            (d / "verify.png").write_bytes(data)
+
+        scope_a = _FakeScope(self.tmp / "r2ra", sr_a)
+        scope_b = _FakeScope(self.tmp / "r2rb", sr_b)
+        with mock.patch.object(sync_mod, "resolve_state_root", side_effect=lambda u: (u.state_root, False)):
+            # 1. Host B pushes first so remote moves ahead of repo_a's stale fetched_oid (None).
+            _nb, eb = sync_mod._sync_relay_media(scope_b, repo_b, export=True, pull=True, push=True)
+            self.assertEqual(eb, [])
+
+            # 2. Host A runs Phase B (pull=False, push=True) with stale remote_ref:
+            #    initial --force-with-lease fails, retry refetches, merges both, and succeeds!
+            _na, ea = sync_mod._sync_relay_media(scope_a, repo_a, export=True, pull=False, push=True)
+            self.assertEqual(ea, [])
+            blobs = sync_mod._list_tree_blobs(remote, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}")
+            self.assertIn("cr-r2hosta1/verify.png", blobs)
+            self.assertIn("cr-r2hostb2/verify.png", blobs)
+
+        # 3. records_sync(..., no_push=True) passes pull=False, push=False to _sync_person_callbacks
+        seen_cb_kwargs: list[dict] = []
+
+        def _spy_cb(user, repo, **kw):
+            seen_cb_kwargs.append(kw)
+            return False, [], []
+
+        fake_env_root = self.tmp / "r2-env-root"
+        fake_env_root.mkdir(parents=True)
+        fake_scope = _FakeScope(fake_env_root, sr_a)
+        with mock.patch.object(sync_mod, "resolve_state_root", side_effect=lambda u: (u.state_root, False)), \
+             mock.patch.object(sync_mod, "env_repo", return_value=repo_a), \
+             mock.patch.object(sync_mod, "central_repo", return_value=None), \
+             mock.patch.object(sync_mod, "extensions") as mock_ext, \
+             mock.patch.object(sync_mod, "settings", return_value={"auto": True, "push": True, "pull_ttl_seconds": 0, "push_debounce_seconds": 0}), \
+             mock.patch.object(sync_mod, "sync_lock", return_value=mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: None)), \
+             mock.patch.object(sync_mod, "_store", return_value=(0, {"ok": True})), \
+             mock.patch.object(sync_mod, "_records_core", return_value=(False, [], [])), \
+             mock.patch.object(sync_mod, "_sync_person_callbacks", side_effect=_spy_cb):
+            mock_ext.environment.return_value = {"env": "local"}
+            sync_mod.records_sync(fake_scope, pull_only=False, no_push=True)
+
+        self.assertTrue(len(seen_cb_kwargs) >= 1)
+        for kw in seen_cb_kwargs:
+            self.assertFalse(kw.get("pull"))
+            self.assertFalse(kw.get("push"))
+
 
 if __name__ == "__main__":
     unittest.main()

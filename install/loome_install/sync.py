@@ -810,11 +810,16 @@ def _sync_relay_media(
                 rel = f"{rid_dir.name}/{fpath.name}"
                 if _safe_relay_media_rel(rel) is None:
                     continue
-                if _read_local_relay_file(fpath) is None:
+                data = _read_local_relay_file(fpath)
+                if data is None:
                     continue
-                hp = _relay_git(repo, "hash-object", "-w", str(fpath))
-                if hp.returncode == 0 and hp.stdout.strip():
-                    local_blobs[rel] = hp.stdout.strip()
+                hp = subprocess.run(
+                    ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                    input=data, capture_output=True, check=False,
+                    env=_relay_git_env(),
+                )
+                if hp.returncode == 0 and hp.stdout:
+                    local_blobs[rel] = hp.stdout.decode("ascii", errors="ignore").strip()
 
     def _merge_desired(base_remote: dict[str, str]) -> dict[str, str]:
         merged = dict(local_blobs)
@@ -851,7 +856,7 @@ def _sync_relay_media(
         if push_res.returncode == 0:
             notes.append(f"pushed {len(desired_blobs)} relay media file(s) to {RELAY_MEDIA_BRANCH}")
             break
-        if attempt == 0 and pull:
+        if attempt == 0 and (pull or push):
             refetch = _relay_git(
                 repo, "fetch", "--no-tags", "origin",
                 f"+refs/heads/{RELAY_MEDIA_BRANCH}:{remote_ref}",
@@ -860,6 +865,8 @@ def _sync_relay_media(
                 fetched_oid = _git_ref_oid(repo, remote_ref)
                 new_remote = _list_tree_blobs(repo, remote_ref)
                 desired_blobs = _merge_desired(new_remote)
+                if desired_blobs == new_remote:
+                    break
                 commit_sha, build_err = _build_orphan_relay_commit(repo, desired_blobs, local_ref)
                 if build_err is not None or commit_sha is None:
                     if build_err:
@@ -2369,7 +2376,9 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
             def _person_core(*, merge: bool = True, export: bool = True) -> tuple[bool, list[str], list[str]]:
                 ch, n, e = _records_core(user, person, "user", export=export, merge=merge)
                 cb_ch, cb_n, cb_e = _sync_person_callbacks(
-                    user, person, export=export, pull=(not export), push=(export and not pull_only and not no_push and cfg["push"]),
+                    user, person, export=export,
+                    pull=(not export and (pull_only or not no_push)),
+                    push=(export and not pull_only and not no_push and cfg["push"]),
                 ) if (merge or export) else (False, [], [])
                 return (ch or cb_ch), (n + cb_n), (e + cb_e)
 
