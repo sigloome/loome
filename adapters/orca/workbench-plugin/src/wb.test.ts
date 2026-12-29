@@ -1411,15 +1411,6 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
       dispatch(ev: string) {
         for (const fn of this.listeners[ev] || []) fn({})
       },
-      replaceWith(next: El) {
-        if (!el.parentNode) return
-        const idx = el.parentNode.children.indexOf(el)
-        if (idx >= 0) {
-          next.parentNode = el.parentNode
-          el.parentNode.children[idx] = next
-        }
-        el.parentNode = null
-      },
       remove() {}
     })
     return el
@@ -1768,15 +1759,6 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
         this.value = val
         const ev = { target: this, stopPropagation() {} }
         for (const fn of this.listeners.input || []) fn(ev)
-      },
-      replaceWith(next: El) {
-        if (!el.parentNode) return
-        const idx = el.parentNode.children.indexOf(el)
-        if (idx >= 0) {
-          next.parentNode = el.parentNode
-          el.parentNode.children[idx] = next
-        }
-        el.parentNode = null
       },
       remove() {}
     })
@@ -3807,4 +3789,34 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   cpCard.querySelector('.wbq-fill-rec')!.click()
   const cpCardAfter = inst7.list.querySelector('.wbq-card[data-id="H-cp-1"]')!
   assert.equal(cpCardAfter.querySelector('.wbq-qa-prog')!.textContent, '已答 1 / 1')
+
+  // 9. reviewOf/applyStatusOf/gitStatsOf fall through legacy/empty objects to run.*
+  const dataFallback = Object.assign({}, data, {
+    questions: [
+      {
+        id: 'H-fb-ops', status: 'open', gate: 'H4', choices: ['accept', 'rework'],
+        title: 'Fallback ops review', body: '', git_stats: [],
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-fb' },
+        context: {
+          review: { category: 'review', title: 'legacy note' },
+          apply_status: {},
+          run: {
+            run_id: 'r-fb', status: 'manual',
+            review: { status: 'ops_error', code: 'malformed', reason: 'run 评审输出异常' },
+            git_stats: [{ repo: 'loome', commit: 'abc1234', commits_ahead: 1 }]
+          }
+        }
+      }
+    ]
+  })
+  assert.equal(WBQ.count(dataFallback), 0, 'legacy context.review must not mask run.review ops_error')
+  const c8 = makeEl('div')
+  body.append(c8)
+  const inst8 = WBQ.mount(c8, dataFallback, { mode: 'inline', outline: false, keyboard: false })
+  inst8.head.querySelector('.wbq-lane-btn[data-lane="ops"]')!.click()
+  const fbCard = inst8.list.querySelector('.wbq-card[data-id="H-fb-ops"]')!
+  assert.ok(fbCard.textContent.includes('run 评审输出异常'))
+  assert.ok(fbCard.textContent.includes('abc1234'))
+  assert.ok(fbCard.textContent.includes('1 提交'))
 })

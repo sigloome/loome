@@ -127,19 +127,29 @@
     return frag;
   }
   function reviewOf(q) {
-    const r = (q && q.review) || (q && q.context && q.context.review) || (q && q.context && q.context.run && q.context.run.review) || null;
-    if (r && typeof r === 'object' && (r.status || r.reason || r.code || (Array.isArray(r.must_fix_summary) && r.must_fix_summary.length))) return r;
+    const candidates = [q && q.review, q && q.context && q.context.review, q && q.context && q.context.run && q.context.run.review];
+    for (const r of candidates) {
+      if (r && typeof r === 'object' && (r.status || r.reason || r.code || (Array.isArray(r.must_fix_summary) && r.must_fix_summary.length))) {
+        return r;
+      }
+    }
     return null;
   }
   function applyStatusOf(q) {
-    const a = (q && q.apply_status) || (q && q.context && q.context.apply_status) || (q && q.context && q.context.run && q.context.run.apply_status) || null;
-    return (a && typeof a === 'object') ? a : null;
+    const candidates = [q && q.apply_status, q && q.context && q.context.apply_status, q && q.context && q.context.run && q.context.run.apply_status];
+    for (const a of candidates) {
+      if (a && typeof a === 'object' && (a.state || a.status || a.reason || a.code || a.detail || (Array.isArray(a.reasons) && a.reasons.length))) {
+        return a;
+      }
+    }
+    return null;
   }
   function gitStatsOf(q) {
-    const g = (q && q.git_stats) || (q && q.context && q.context.git_stats) || (q && q.context && q.context.run && q.context.run.git_stats) || null;
-    if (!g) return null;
-    if (Array.isArray(g)) return g.length ? g : null;
-    if (typeof g === 'object' && Object.keys(g).length) return [g];
+    const candidates = [q && q.git_stats, q && q.context && q.context.git_stats, q && q.context && q.context.run && q.context.run.git_stats];
+    for (const g of candidates) {
+      if (Array.isArray(g) && g.length) return g;
+      if (g && typeof g === 'object' && !Array.isArray(g) && Object.keys(g).length) return [g];
+    }
     return null;
   }
   function laneOf(q) {
