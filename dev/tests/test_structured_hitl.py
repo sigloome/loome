@@ -41,6 +41,55 @@ class StructuredHitlTests(unittest.TestCase):
         self.assertEqual(len(many["reasons"]), 10)
         self.assertEqual(many["reasons"][0], "review_must_fix")
 
+        # Mixed/uppercase code & reasons deduplicate and map properly
+        upper = structured_hitl.normalize_apply_status({"code": "REVIEW_MUST_FIX", "reasons": ["REVIEW_MUST_FIX"]}, r)
+        self.assertEqual(upper["code"], "review_must_fix")
+        self.assertEqual(upper["reasons"], ["review_must_fix"])
+        self.assertTrue(upper["review_must_fix"])
+        self.assertEqual(upper["state"], "not_applied")
+
+        # Success codes, self_apply refusal codes, warning codes, raw_state override, reasons-only
+        for ok_code in ("ok", "applied", "clean"):
+            self.assertEqual(structured_hitl.normalize_apply_status({"code": ok_code}, r)["state"], "applied")
+        for ref_code in ("safety_path_requires_human", "check_failed", "check_timeout"):
+            st = structured_hitl.normalize_apply_status({"code": ref_code}, r)
+            self.assertEqual(st["state"], "not_applied")
+            self.assertTrue(st["not_applied"])
+        for warn_code in ("safety_paths", "rebase_conflict", "main_not_synced"):
+            self.assertEqual(structured_hitl.normalize_apply_status({"code": warn_code}, r)["state"], "warning")
+        self.assertEqual(structured_hitl.normalize_apply_status({"code": "clean", "state": "warning"}, r)["state"], "warning")
+        ro = structured_hitl.normalize_apply_status({"reasons": ["safety_paths"]}, r)
+        self.assertTrue(ro["safety_paths"])
+        self.assertEqual(ro["state"], "warning")
+
+        # normalize_denials preserves kind & path_class, drops missing tool, caps at 50
+        den = structured_hitl.normalize_denials([
+            {"tool": "Bash", "kind": "permission", "path_class": "outside-path", "source": "hook"},
+            {"kind": "missing_tool"},
+            "not-a-dict",
+            *[{"tool": f"T{i}"} for i in range(60)],
+        ], r)
+        self.assertEqual(len(den), 50)
+        self.assertEqual(den[0]["kind"], "permission")
+        self.assertEqual(den[0]["path_class"], "outside-path")
+        self.assertEqual(structured_hitl.normalize_denials("bad", r), [])
+
+        # normalize_git_stats validates commits_ahead, drops missing repo, caps at 20
+        gs = structured_hitl.normalize_git_stats([
+            {"repo": "loome", "commits_ahead": 3, "files_changed": 2, "insertions": 10, "deletions": 1},
+            {"repo": "loome-b", "commits_ahead": True},
+            {"repo": "loome-c", "commits_ahead": float("nan")},
+            {"repo": "loome-d", "commits_ahead": -4},
+            {"files_changed": 9},
+            *[{"repo": f"r{i}"} for i in range(25)],
+        ], r)
+        self.assertEqual(len(gs), 20)
+        self.assertEqual(gs[0]["commits_ahead"], 3)
+        self.assertNotIn("commits_ahead", gs[1])
+        self.assertNotIn("commits_ahead", gs[2])
+        self.assertEqual(gs[3]["commits_ahead"], 0)
+        self.assertEqual(structured_hitl.normalize_git_stats("bad", r), [])
+
         # Empty / invalid
         self.assertIsNone(structured_hitl.normalize_apply_status({}, r))
         self.assertIsNone(structured_hitl.normalize_apply_status("bad", r))

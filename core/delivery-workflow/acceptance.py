@@ -369,15 +369,6 @@ def _read_review_verdict(state_root: Path | str | None, rel_path: str | None) ->
     return data if isinstance(data, dict) else None
 
 
-def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
-    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
-    data = _read_review_verdict(state_root, rel_path)
-    if not data:
-        return None
-    code = data.get("code")
-    return str(code).strip().lower() if isinstance(code, str) and code.strip() else None
-
-
 def _autopilot_of_run(run: dict | None) -> dict:
     if not isinstance(run, dict):
         return {}
@@ -436,8 +427,9 @@ def _extract_review_detail(run: dict | None, state_root: Path | str | None = Non
     if not ap:
         return empty_res
     rev_path = ap.get("review")
-    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
-        return empty_res
+    if isinstance(rev_path, str) and rev_path.strip():
+        if not _is_relative_safe(rev_path) or (state_root is not None and not _is_review_path_safe(state_root, rev_path)):
+            return empty_res
     verdict = _read_review_verdict(state_root, rev_path)
     code = None
     detail = ""

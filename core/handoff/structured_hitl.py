@@ -87,14 +87,16 @@ def normalize_denials(value: Any, redact: Callable[[Any, int], str]) -> list[dic
     if not isinstance(value, list):
         return []
     out: list[dict[str, Any]] = []
-    for entry in value[:50]:
+    for entry in value:
+        if len(out) >= 50:
+            break
         if not isinstance(entry, dict):
             continue
         tool = _clean_str(entry.get("tool"), redact, 100)
         if not tool:
             continue
         item: dict[str, Any] = {"tool": tool}
-        for key in ("denial_class", "class", "source", "command_prefix", "path", "url", "pattern", "target", "detail"):
+        for key in ("kind", "path_class", "denial_class", "class", "source", "command_prefix", "path", "url", "pattern", "target", "detail"):
             cleaned = _clean_str(entry.get(key), redact, 300)
             if cleaned:
                 item[key] = cleaned
@@ -110,14 +112,26 @@ def normalize_apply_status(value: Any, redact: Callable[[Any, int], str]) -> dic
     reason = _clean_str(value.get("reason"), redact, 300)
     detail = _clean_str(value.get("detail"), redact, 400)
     raw_state = _clean_str(value.get("state"), redact, 40).lower()
-    reasons = _clean_str_list(value.get("reasons"), redact, max_items=10, limit=100)
+    reasons = [s.lower() for s in _clean_str_list(value.get("reasons"), redact, max_items=10, limit=100)]
     review_must_fix = bool(value.get("review_must_fix")) or code == "review_must_fix" or "review_must_fix" in reasons
-    safety_paths = bool(value.get("safety_paths")) or code == "safety_paths" or "safety_paths" in reasons
-    not_applied = bool(value.get("not_applied")) or raw_state == "not_applied" or review_must_fix
+    safety_paths = (
+        bool(value.get("safety_paths"))
+        or code in ("safety_paths", "safety_path_requires_human")
+        or "safety_paths" in reasons
+        or "safety_path_requires_human" in reasons
+    )
+    not_applied = (
+        bool(value.get("not_applied"))
+        or raw_state == "not_applied"
+        or review_must_fix
+        or code in ("safety_path_requires_human", "check_failed", "check_timeout")
+    )
     if raw_state in APPLY_STATES:
         state = raw_state
     elif not_applied:
         state = "not_applied"
+    elif code in ("ok", "applied", "clean"):
+        state = "applied"
     elif safety_paths or code in OPS_ERROR_CODES or code in ("rebase_conflict", "main_not_synced"):
         state = "warning"
     else:
@@ -171,7 +185,9 @@ def normalize_git_stats(value: Any, redact: Callable[[Any, int], str]) -> list[d
     if not isinstance(value, list):
         return []
     out: list[dict[str, Any]] = []
-    for entry in value[:20]:
+    for entry in value:
+        if len(out) >= 20:
+            break
         if not isinstance(entry, dict):
             continue
         repo = _clean_str(entry.get("repo"), redact, 120)
