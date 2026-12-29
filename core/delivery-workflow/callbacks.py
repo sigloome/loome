@@ -611,11 +611,23 @@ def build_completion_payload(
     item: dict[str, Any],
     parent_rec: dict[str, Any] | None = None,
     context: dict[str, Any] | None = None,
+    *,
+    state_root: Path | None = None,
 ) -> dict[str, Any]:
     """Build a platform-agnostic structured completion payload for adapter callback handlers."""
+    import media as media_mod  # noqa: PLC0415
+
     ctx = dict(context) if isinstance(context, dict) else {}
     item_id = item.get("_id") or item.get("id")
     item_alias = item.get("_alias") or item.get("alias")
+    item_ref = str(item_alias or item_id or "")
+    raw_attachments = item.get("attachments") or []
+    verification_media = (
+        media_mod.list_verification_images(state_root, item_ref, raw_attachments)
+        if state_root is not None and item_ref
+        else []
+    )
+    had_input_imgs = media_mod.had_input_images(raw_attachments)
     item_label = label({**item.get("_numbers", {}), "id": item_id, "alias": item_alias})
     item_type = _item_type(item)
 
@@ -700,6 +712,8 @@ def build_completion_payload(
         "work_item": parent_info,
         "summary": str(summary).strip(),
         "verification": verification,
+        "media": verification_media,
+        "had_input_images": had_input_imgs,
         "links": {k: v for k, v in links_info.items() if v not in (None, [], "")},
         "context": ctx,
         "status_check": {
@@ -1539,6 +1553,7 @@ def _dispatch_notify(
     channel_origin: dict[str, Any] | None,
     hitl_type: str | None = None,
     draft_meta: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
     status_check: dict[str, Any] | None = None,
     handler: Any = None,
     handoff_cfg: dict[str, Any] | None = None,
@@ -1589,6 +1604,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
+            media=media,
             work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
@@ -1647,6 +1663,7 @@ def _dispatch_notify(
                     confirmed_by="policy:auto",
                     idempotency_key=idem,
                     metadata=draft_meta,
+                    media=media,
                     repos=repos,
                     handoff_cfg=handoff_cfg,
                     now_dt=now_dt,
@@ -1753,6 +1770,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
+            media=media,
             work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
@@ -1798,6 +1816,7 @@ def _dispatch_notify(
             trust_zone=trust_zone,
             mention=mentions,
             metadata=draft_meta,
+            media=media,
             work_item_id=wi_id,
             callback_id=cb_id,
             event_name=event_name,
@@ -1827,6 +1846,8 @@ def _dispatch_notify(
         }
         if draft_meta:
             draft_shape["metadata"] = draft_meta
+        if media:
+            draft_shape["media"] = media
         sha = handoff_drafts.payload_hash(draft_shape)
         send_exc: Exception | None = None
         try:
@@ -1898,6 +1919,7 @@ def _dispatch_notify(
         confirmed_by="policy:auto",
         idempotency_key=idem,
         metadata=draft_meta,
+        media=media,
         repos=repos,
         handoff_cfg=handoff_cfg,
         now_dt=now_dt,
@@ -2058,7 +2080,7 @@ def emit_event(
                         prepare_fn = getattr(handler, "prepare_completion", None) if handler is not None else None
                         if not callable(prepare_fn):
                             continue
-                        payload = build_completion_payload(event_name, item, parent_rec, payload_ctx)
+                        payload = build_completion_payload(event_name, item, parent_rec, payload_ctx, state_root=sr)
                         prepared = _call_prepare_completion(
                             prepare_fn,
                             payload,
@@ -2081,6 +2103,7 @@ def emit_event(
                             loome_root=loome_root, force_draft=force_draft,
                         )
                         trust_zone = prepared.get("trust_zone") or cb.get("trust_zone") or "internal_git"
+                        outbound_media = [] if trust_zone == "public_oss" else (payload.get("media") or [])
                         status_check = prepared.get("status_check") if isinstance(prepared.get("status_check"), dict) else {}
                         norm_cp = prepared.get("completion_payload") if isinstance(prepared.get("completion_payload"), dict) else {}
                         draft_meta: dict[str, Any] = {
@@ -2115,6 +2138,7 @@ def emit_event(
                             mentions=prepared.get("mention") if cb.get("mention", True) else [],
                             channel_origin=verified_origin,
                             draft_meta=draft_meta,
+                            media=outbound_media or None,
                             status_check=status_check,
                             handler=handler,
                             handoff_cfg=handoff_cfg,
@@ -2136,6 +2160,9 @@ def emit_event(
                     title, body = _render_notify_body(
                         event_name, item, parent_rec, payload_ctx, template=cb.get("template"),
                     )
+                    origin_tz = cb.get("trust_zone") or "internal_im"
+                    origin_payload = build_completion_payload(event_name, item, parent_rec, payload_ctx, state_root=sr)
+                    origin_media = [] if origin_tz == "public_oss" else (origin_payload.get("media") or [])
                     for dest in destinations:
                         idem = f"{event_name}:{scope_id}:{cb_id}:{dest['adapter']}:{dest['target']}"
                         if idem in existing_keys:
@@ -2158,11 +2185,12 @@ def emit_event(
                             target_val=dest["target"],
                             title=title,
                             body=body,
-                            trust_zone=cb.get("trust_zone") or "internal_im",
+                            trust_zone=origin_tz,
                             mentions=dest["mentions"] if cb.get("mention", True) else [],
                             channel_origin=dest.get("channel_origin"),
                             hitl_type=dest.get("hitl_type"),
                             draft_meta=None,
+                            media=origin_media or None,
                             handoff_cfg=handoff_cfg,
                             delivery_cfg=delivery_cfg,
                             loome_root=loome_root,

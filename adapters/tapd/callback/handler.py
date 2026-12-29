@@ -410,6 +410,57 @@ def _invoke_client(client: Any, tool_name: str, arguments: dict[str, Any]) -> An
     raise HandoffError(f"TAPD client does not support `{tool_name}`", "client_invalid")
 
 
+def _resolve_and_upload_media(
+    draft: dict[str, Any],
+    ws_int: int,
+    client: Any,
+    *,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve and upload verification screenshots via TAPD MCP `upload_image`.
+
+    Returns `(html_tags, uploaded_names, failed_names)`. Never raises on per-image failure.
+    """
+    raw_media = draft.get("media")
+    if not isinstance(raw_media, list) or not raw_media:
+        return [], [], []
+    dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
+    if dw_dir not in sys.path:
+        sys.path.append(dw_dir)
+    import media as media_mod  # noqa: PLC0415
+
+    html_tags: list[str] = []
+    uploaded: list[str] = []
+    failed: list[str] = []
+    eff_relay_id = relay_id or draft.get("relay_id")
+    for desc in raw_media[:media_mod.MAX_CALLBACK_MEDIA_COUNT]:
+        if not isinstance(desc, dict):
+            continue
+        name = str(desc.get("name") or "image")
+        path = media_mod.resolve_media_file(state_root, desc, relay_id=eff_relay_id)
+        if path is None:
+            failed.append(name)
+            continue
+        try:
+            res = _invoke_client(client, "upload_image", {
+                "workspace_id": ws_int,
+                "options": {"file_path": str(path)},
+            })
+        except Exception:  # noqa: BLE001 - per-image failure degrades gracefully
+            failed.append(name)
+            continue
+        if isinstance(res, dict) and str(res.get("status")) == "1":
+            data = res.get("data")
+            html_code = data.get("html_code") if isinstance(data, dict) else None
+            if isinstance(html_code, str) and html_code.strip():
+                html_tags.append(html_code.strip())
+                uploaded.append(name)
+                continue
+        failed.append(name)
+    return html_tags, uploaded, failed
+
+
 def deliver(
     draft: dict[str, Any],
     *,
@@ -418,6 +469,8 @@ def deliver(
     apply_updates: bool | None = None,
     workspace_id: str | int | None = None,
     author: str | None = None,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
 ) -> dict[str, Any]:
     """Deliver a human-confirmed TAPD completion draft (comment + optional status/owner update)."""
     body = str(draft.get("body") or "").strip()
@@ -533,6 +586,17 @@ def deliver(
     # Preflight-validate all required tools before executing any external write.
     _validate_client_tools(client, operations)
 
+    media_html, media_uploaded, media_failed = _resolve_and_upload_media(
+        draft, ws_int, client, state_root=state_root, relay_id=relay_id,
+    )
+    if media_html or media_failed:
+        extra_parts = ["<p><b>Verification Screenshots</b></p>"]
+        extra_parts.extend(media_html)
+        if media_failed:
+            extra_parts.append(f"<p><i>Failed to attach screenshot(s): {', '.join(media_failed)}</i></p>")
+        body = f"{body}\n\n" + "\n".join(extra_parts)
+        comment_options["description"] = body
+
     comment_res = _invoke_client(client, "create_comments", comment_args)
     update_res = (
         _invoke_client(client, update_tool, update_args)
@@ -546,7 +610,7 @@ def deliver(
         if external_ref is not None:
             external_ref = str(external_ref)
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "dry_run": False,
         "adapter": "tapd",
@@ -556,3 +620,7 @@ def deliver(
         "update_result": update_res,
         "external_ref": external_ref or target_str,
     }
+    if media_uploaded or media_failed:
+        out["media_sent"] = media_uploaded
+        out["media_failed"] = media_failed
+    return out

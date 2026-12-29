@@ -221,6 +221,69 @@ class GitLabRestClient:
         iid = urllib.parse.quote(str(issue_iid), safe="")
         return self._request("POST", f"/projects/{proj}/issues/{iid}/notes", {"body": body})
 
+    def upload_file(self, *, project_id: str, file_path: str | Path) -> dict[str, Any]:
+        """Upload a local image file to GitLab (`POST /projects/:id/uploads`) via stdlib multipart/form-data."""
+        import mimetypes  # noqa: PLC0415
+        import uuid  # noqa: PLC0415
+
+        path = Path(file_path)
+        if path.is_symlink() or not path.is_file():
+            raise HandoffError(f"GitLab upload refused: {path.name} is missing or a symlink", "send_failed")
+        data = path.read_bytes()
+        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+        safe_name = path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+        boundary = f"----loome-{uuid.uuid4().hex}"
+        parts = [
+            f"--{boundary}\r\n".encode("ascii"),
+            f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'.encode("utf-8"),
+            f"Content-Type: {mime}\r\n\r\n".encode("ascii"),
+            data,
+            f"\r\n--{boundary}--\r\n".encode("ascii"),
+        ]
+        body = b"".join(parts)
+        proj = urllib.parse.quote(str(project_id), safe="")
+        req_path = f"/projects/{proj}/uploads"
+        url = f"{self.api_base}{req_path}"
+        headers = {
+            "PRIVATE-TOKEN": self._token,
+            "Content-Type": f"multipart/form-data; boundary={boundary}",
+            "Accept": "application/json",
+        }
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with self._urlopen(req, timeout=self.timeout) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read().decode("utf-8", errors="replace").strip()
+            except Exception:  # noqa: BLE001
+                detail = str(exc.reason)
+            detail = self._scrub(detail)[:300]
+            raise HandoffError(
+                f"GitLab REST POST {req_path} failed (HTTP {exc.code}): {detail}",
+                "send_failed",
+            ) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            detail = self._scrub(str(exc))
+            raise HandoffError(
+                f"GitLab REST POST {req_path} connection failed: {detail}",
+                "send_failed",
+            ) from None
+        text = raw.decode("utf-8", errors="replace").strip() if isinstance(raw, (bytes, bytearray)) else str(raw).strip()
+        try:
+            parsed = json.loads(text) if text else {}
+        except ValueError as exc:
+            raise HandoffError(f"GitLab upload returned non-JSON response: {exc}", "send_failed") from None
+        if not isinstance(parsed, dict) or not (parsed.get("markdown") or parsed.get("url")):
+            raise HandoffError("GitLab upload response missing markdown/url", "send_failed")
+        return {
+            "markdown": parsed.get("markdown"),
+            "url": parsed.get("url"),
+            "full_path": parsed.get("full_path"),
+            "alt": parsed.get("alt") or safe_name,
+        }
+
     def update_issue(self, *, project_id: str, issue_iid: str, **fields: Any) -> dict[str, Any]:
         proj = urllib.parse.quote(str(project_id), safe="")
         iid = urllib.parse.quote(str(issue_iid), safe="")
@@ -260,6 +323,8 @@ def send(
     secrets_lookup: Callable[[str], str | None] | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
     timeout: int = DEFAULT_TIMEOUT,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
 ) -> dict[str, Any]:
     """Deliver (or dry-run) a GitLab issue callback draft via injected client or live REST API."""
     eff_client = client
@@ -272,4 +337,11 @@ def send(
             urlopen_fn=urlopen_fn,
             timeout=timeout,
         )
-    return _load_handler().deliver(draft, client=eff_client, dry_run=dry_run, apply_updates=apply_updates)
+    return _load_handler().deliver(
+        draft,
+        client=eff_client,
+        dry_run=dry_run,
+        apply_updates=apply_updates,
+        state_root=state_root,
+        relay_id=relay_id,
+    )

@@ -42,6 +42,7 @@ NEED_KINDS = ("decision", "info", "access", "permission")
 ANSWER_AND_CONTINUE = "answer and continue"
 MAX_NEEDS, MAX_OPTIONS, MAX_LINES = 6, 6, 12
 MAX_SUMMARY, MAX_QUESTION, MAX_LINE, MAX_OPTION = 600, 500, 300, 160
+MAX_SCREENSHOTS = 10
 MAX_MESSAGE = 4000
 MAX_ERROR = 600
 DETAILS = "Run details:"                        # starts the mechanics at the end of a question body
@@ -92,6 +93,7 @@ RULES = """\
   {{"outcome": "done" | "blocked" | "needs_decision" | "nothing_to_do",
    "summary": "<one or two sentences: where this stands and, if it stopped, the actual problem>",
    "done": ["<what is finished>"], "left": ["<what is not>"], "evidence": "<for nothing_to_do: what shows it>",
+   "screenshots": ["<relative path to post-fix verification screenshot, if captured>"],
    "needs": [{{"kind": "decision" | "info" | "access" | "permission", "question": "<one question>",
               "why": "<what depends on it>", "options": ["<answer>"], "recommended": "<one of the options>"}}]}}
   The owner reads only this and answers each question right there, so write it in the language of the item
@@ -154,6 +156,29 @@ def _need(value: Any) -> dict | None:
             "why": _line(value.get("why"), MAX_LINE), "options": options, "recommended": recommended}
 
 
+def _screenshots(value: Any) -> list[str]:
+    """Keep bounded, sanitized relative screenshot path strings from agent output."""
+    if not isinstance(value, list):
+        return []
+    out: list[str] = []
+    for raw in value[:MAX_SCREENSHOTS * 4]:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip().replace("\\", "/")
+        if not cleaned or "\x00" in cleaned or len(cleaned) > MAX_LINE:
+            continue
+        if cleaned.startswith("/") or cleaned.startswith("~"):
+            continue
+        parts = cleaned.split("/")
+        if any(p in ("", "..") for p in parts):
+            continue
+        if cleaned not in out:
+            out.append(cleaned)
+        if len(out) >= MAX_SCREENSHOTS:
+            break
+    return out
+
+
 def clean(data: Any) -> dict | None:
     """The bounded record of a result file; None when its outcome or summary is missing or invalid."""
     if not isinstance(data, dict) or not isinstance(data.get("outcome"), str) or data["outcome"] not in OUTCOMES:
@@ -166,6 +191,7 @@ def clean(data: Any) -> dict | None:
     return {"structured": True, "outcome": data["outcome"], "summary": summary,
             "done": _lines(data.get("done"), MAX_LINES, MAX_LINE), "left": _lines(data.get("left"), MAX_LINES, MAX_LINE),
             "evidence": _line(data.get("evidence"), MAX_SUMMARY),
+            "screenshots": _screenshots(data.get("screenshots")),
             "needs": [{"id": f"q{i}", **n} for i, n in enumerate(needs, 1)], "message": "", "error": None}
 
 
@@ -183,7 +209,7 @@ def build(file_data: Any, last: Any) -> dict:
     out = clean(file_data)
     if out is None:
         out = {"structured": False, "outcome": None, "summary": "", "done": [], "left": [], "evidence": "",
-               "needs": [], "message": str(last.get("text") or "")[:MAX_MESSAGE], "error": None}
+               "screenshots": [], "needs": [], "message": str(last.get("text") or "")[:MAX_MESSAGE], "error": None}
     error = last.get("error")
     if isinstance(error, dict):
         out["error"] = {"code": error.get("code"), "message": str(error.get("message") or "")[:MAX_ERROR],

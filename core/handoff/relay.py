@@ -230,6 +230,7 @@ def _compute_payload_sha(
     mentions: list[Any],
     trust_zone: str,
     metadata: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
 ) -> str:
     draft_shape: dict[str, Any] = {
         "adapter": adapter,
@@ -242,7 +243,36 @@ def _compute_payload_sha(
     }
     if metadata:
         draft_shape["metadata"] = metadata
+    if media:
+        draft_shape["media"] = media
     return handoff_drafts.payload_hash(draft_shape)
+
+
+def prune_relay_media(state_root: Path, relay_id: str) -> bool:
+    """Remove `<state-root>/callbacks/relay_media/<safe-relay-id>/` if present and non-symlinked."""
+    import shutil  # noqa: PLC0415
+
+    if not isinstance(relay_id, str) or not _SAFE_ID_RE.fullmatch(relay_id.strip()):
+        return False
+    rid = relay_id.strip()
+    if rid.startswith(".") or "/" in rid or "\\" in rid or ".." in rid:
+        return False
+    cdir = callbacks_dir(state_root)
+    if cdir.is_symlink():
+        return False
+    rm_root = cdir / "relay_media"
+    if rm_root.is_symlink():
+        return False
+    target = rm_root / rid
+    if target.is_symlink() or not target.is_dir():
+        return False
+    try:
+        if target.resolve(strict=True).parent != rm_root.resolve(strict=True):
+            return False
+        shutil.rmtree(target)
+        return True
+    except OSError:
+        return False
 
 
 def find_by_idempotency_key(state_root: Path, idempotency_key: str | None) -> dict[str, Any] | None:
@@ -280,6 +310,7 @@ def enqueue(
     confirmed_by: str = "policy:auto",
     idempotency_key: str | None = None,
     metadata: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
     repos: list[str] | None = None,
     handoff_cfg: dict[str, Any] | None = None,
     now_dt: dt.datetime | None = None,
@@ -311,11 +342,19 @@ def enqueue(
     norm_mentions = list(mentions) if isinstance(mentions, list) else []
     norm_repos = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
     norm_meta = dict(metadata) if isinstance(metadata, dict) and metadata else None
+    norm_media = handoff_drafts._normalize_media_descriptors(media)
     norm_title = str(title or "")
     norm_body = str(body)
 
+    if trust_zone == "public_oss" and norm_media:
+        raise RelayError(
+            "G1 trust-zone violation (public_oss): public_oss_media_forbidden",
+            "trust_zone_violation",
+            extra={"findings": ["public_oss_media_forbidden"], "trust_zone": trust_zone},
+        )
+
     # G1: Trust-zone secret/PII & public_oss blocklist check (fail closed).
-    combined = handoff_drafts.combined_g1_text(norm_title, norm_body, norm_mentions, norm_meta)
+    combined = handoff_drafts.combined_g1_text(norm_title, norm_body, norm_mentions, norm_meta, norm_media)
     g1 = handoff_drafts.scan_trust_zone(
         combined, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos,
     )
@@ -352,6 +391,16 @@ def enqueue(
             "receipt": prior_sent,
         }
 
+    staged_media: list[dict[str, Any]] = []
+    skipped_media: list[str] = []
+    if norm_media:
+        dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
+        if dw_dir not in sys.path:
+            sys.path.append(dw_dir)
+        import media as media_mod  # noqa: PLC0415
+
+        staged_media, skipped_media = media_mod.stage_relay_media(sr, relay_id, norm_media)
+
     sha = _compute_payload_sha(
         adapter=adapter,
         target_kind=target_kind,
@@ -361,6 +410,7 @@ def enqueue(
         mentions=norm_mentions,
         trust_zone=trust_zone,
         metadata=norm_meta,
+        media=staged_media or None,
     )
     ts = _iso_now(now_dt)
 
@@ -370,6 +420,8 @@ def enqueue(
         sent_r, sent_i, failed_r = _fold_receipts(receipts, [])
         for existing in queue:
             if existing.get("idempotency_key") == idem:
+                if staged_media:
+                    prune_relay_media(sr, relay_id)
                 folded = _with_status(existing, sent_r, sent_i, failed_r)
                 out = {**folded, "reused": True}
                 if folded.get("status") == "sent":
@@ -402,6 +454,10 @@ def enqueue(
             record["callback_id"] = callback_id
         if norm_meta is not None:
             record["metadata"] = norm_meta
+        if staged_media:
+            record["media"] = staged_media
+        if skipped_media:
+            record["media_skipped"] = skipped_media
         _append_jsonl_nofollow(relay_queue_path(sr), record)
         return record
 
@@ -579,6 +635,7 @@ def ack_relay(
         relay_id=rid,
         now_dt=now_dt,
     )
+    prune_relay_media(sr, rid)
     return {
         "relay_id": rid,
         "idempotency_key": idem,

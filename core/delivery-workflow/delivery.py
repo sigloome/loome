@@ -374,6 +374,16 @@ def build_parser() -> argparse.ArgumentParser:
         ms.add_argument("id")
         ms.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
                         help="skip automatic cross-machine records sync")
+    ms_attach = msub.add_parser("attach", help="attach local image/video files to a work item (input or verification)")
+    ms_attach.add_argument("id")
+    ms_attach.add_argument("--file", dest="files", action="append", required=True,
+                           help="local image or video file path to attach (repeatable)")
+    ms_attach.add_argument("--role", choices=("input", "verification"), default="input",
+                           help="attachment role: input (bug/req) or verification (post-fix callback screenshot)")
+    ms_attach.add_argument("--alt", help="short alt text / caption for verification screenshot")
+    ms_attach.add_argument("--origin", default="local", help="origin label (default: local)")
+    ms_attach.add_argument("--no-sync", action="store_true", default=argparse.SUPPRESS,
+                           help="skip automatic cross-machine records sync")
 
     inpp = sub.add_parser("inputs", help="Tier-1 private input ledger: add, q, promote, prune")
     inpsub = inpp.add_subparsers(dest="inpcmd", required=True)
@@ -3104,6 +3114,11 @@ def run(a):
             warnings.extend(sync_warn)
         if a.mcmd == "list":
             return q.media_list(a.id), warnings
+        if a.mcmd == "attach":
+            res = q.media_attach(a.id, list(a.files or []), role=a.role, alt=a.alt, origin=a.origin)
+            if do_sync:
+                warnings.extend(work_item_sync.after_write(a.db))
+            return res, warnings
         res = q.media_fetch(a.id)
         persisted = bool(res.pop("_persisted", False))
         warnings.extend(res.get("warnings") or ())

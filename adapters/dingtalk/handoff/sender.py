@@ -244,6 +244,8 @@ def send(
     robot_code: str | None = None,
     timeout: int = DEFAULT_TIMEOUT,
     sleep: Callable[[float], Any] = time.sleep,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
 ) -> dict[str, Any]:
     """Send (or dry-run) a confirmed handoff draft to DingTalk via `dws`."""
     raw_body = str(draft.get("body") or "").strip()
@@ -308,7 +310,59 @@ def send(
             or parsed.get("id")
         )
 
-    return {
+    # Follow-up verification image attachments: bot mode ONLY (never send images as user per D-0c8cdf87).
+    media_sent: list[str] = []
+    media_failed: list[str] = []
+    raw_media = draft.get("media")
+    if isinstance(raw_media, list) and raw_media and eff_mode == "bot" and eff_robot:
+        import media as media_mod  # noqa: PLC0415
+
+        target_kind = draft.get("target_kind")
+        target = str(draft.get("target") or "").strip()
+        dest = {"group": f"--group={target}", "dm": f"--users={target}"}.get(target_kind)
+        mode_flag = "--dry-run" if dry_run else "--yes"
+        eff_relay_id = relay_id or draft.get("relay_id")
+        if dest is not None:
+            for desc in raw_media[:media_mod.MAX_CALLBACK_MEDIA_COUNT]:
+                if not isinstance(desc, dict):
+                    continue
+                name = str(desc.get("name") or "image")
+                path = media_mod.resolve_media_file(state_root, desc, relay_id=eff_relay_id)
+                if path is None:
+                    media_failed.append(name)
+                    continue
+                file_cmd = [
+                    bin_name, "chat", "+messages-send", "--as=bot",
+                    f"--robot-code={eff_robot}", dest,
+                    "--msg-type=file", f"--file=./{path.name}", mode_flag,
+                ]
+                try:
+                    fproc = run_cmd(file_cmd, capture_output=True, text=True, timeout=timeout, cwd=str(path.parent))
+                    frc = getattr(fproc, "returncode", 1)
+                    fout = (getattr(fproc, "stdout", None) or "").strip()
+                    fparsed = None
+                    if fout:
+                        try:
+                            obj = json.loads(fout)
+                            if isinstance(obj, dict):
+                                fparsed = obj
+                        except ValueError:
+                            fparsed = None
+                    if frc != 0 or (
+                        fparsed is not None and (
+                            fparsed.get("ok") is False
+                            or fparsed.get("success") is False
+                            or fparsed.get("errcode") not in (None, 0)
+                            or fparsed.get("failedCount") not in (None, 0)
+                        )
+                    ):
+                        media_failed.append(name)
+                    else:
+                        media_sent.append(name)
+                except (subprocess.TimeoutExpired, OSError):
+                    media_failed.append(name)
+
+    res: dict[str, Any] = {
         "ok": True,
         "dry_run": dry_run,
         "command": cmd,
@@ -317,3 +371,7 @@ def send(
         "external_ref": external_ref,
         "stdout": stdout,
     }
+    if media_sent or media_failed:
+        res["media_sent"] = media_sent
+        res["media_failed"] = media_failed
+    return res

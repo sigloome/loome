@@ -199,6 +199,33 @@ def _validate_draft_id(draft_id: str) -> str:
     return draft_id.strip()
 
 
+def _normalize_media_descriptors(media: Any) -> list[dict[str, Any]]:
+    """Keep only portable verification-image descriptor fields (never raw local paths)."""
+    if not isinstance(media, list) or not media:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in media[:10]:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or "").strip()
+        if not name:
+            continue
+        desc: dict[str, Any] = {
+            "item_ref": str(raw.get("item_ref") or "").strip(),
+            "name": name,
+            "role": str(raw.get("role") or "verification").strip().lower(),
+        }
+        for k in ("sha256", "mime", "alt"):
+            v = raw.get(k)
+            if isinstance(v, str) and v.strip():
+                desc[k] = v.strip()
+        b = raw.get("bytes")
+        if isinstance(b, int) and not isinstance(b, bool) and b >= 0:
+            desc["bytes"] = b
+        out.append(desc)
+    return out
+
+
 def payload_hash(draft: dict[str, Any]) -> str:
     """Canonical SHA-256 over every field delivered externally."""
     canonical: dict[str, Any] = {
@@ -212,6 +239,8 @@ def payload_hash(draft: dict[str, Any]) -> str:
     }
     if isinstance(draft.get("metadata"), dict) and draft["metadata"]:
         canonical["metadata"] = draft["metadata"]
+    if isinstance(draft.get("media"), list) and draft["media"]:
+        canonical["media"] = draft["media"]
     blob = json.dumps(canonical, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
 
@@ -247,6 +276,7 @@ def _g1_text(
     body: str | None,
     mention: list[Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
 ) -> str:
     """Combine every externally delivered text field for G1 trust-zone scanning."""
     parts: list[str] = []
@@ -258,6 +288,12 @@ def _g1_text(
         _collect_strings(m, parts)
     if isinstance(metadata, dict) and metadata:
         _collect_strings(metadata, parts)
+    for item in media or []:
+        if isinstance(item, dict):
+            if item.get("name"):
+                parts.append(str(item["name"]))
+            if item.get("alt"):
+                parts.append(str(item["alt"]))
     return "\n".join(parts)
 
 
@@ -266,9 +302,10 @@ def combined_g1_text(
     body: str | None,
     mention: list[Any] | None = None,
     metadata: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
 ) -> str:
     """Combine every externally delivered text field for G1 trust-zone scanning."""
-    return _g1_text(title, body, mention, metadata)
+    return _g1_text(title, body, mention, metadata, media)
 
 
 # -- G1: Trust-zone scanner --------------------------------------------------
@@ -487,6 +524,7 @@ def create_draft(
     title: str = "",
     mention: list[dict[str, Any]] | list[str] | None = None,
     metadata: dict[str, Any] | None = None,
+    media: list[dict[str, Any]] | None = None,
     work_item_id: str | None = None,
     callback_id: str | None = None,
     event_name: str | None = None,
@@ -517,6 +555,7 @@ def create_draft(
     ts = _iso_now(now_dt)
     norm_mention = list(mention) if isinstance(mention, list) else []
     norm_meta = dict(metadata) if isinstance(metadata, dict) and metadata else None
+    norm_media = _normalize_media_descriptors(media)
     idem = idempotency_key.strip() if isinstance(idempotency_key, str) and idempotency_key.strip() else None
 
     suppression_keys: set[str] = set()
@@ -540,8 +579,12 @@ def create_draft(
                     return {**existing, "reused": True}
 
         norm_repos = [r.strip() for r in (repos or []) if isinstance(r, str) and r.strip()]
-        combined_text = _g1_text(title, body, norm_mention, norm_meta)
+        combined_text = _g1_text(title, body, norm_mention, norm_meta, norm_media)
         g1 = scan_trust_zone(combined_text, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos)
+        if trust_zone == "public_oss" and norm_media:
+            g1["clean"] = False
+            if "public_oss_media_forbidden" not in g1["findings"]:
+                g1["findings"].append("public_oss_media_forbidden")
         g2 = check_allowlist(
             adapter, target_kind, target,
             handoff_cfg=handoff_cfg, channel_origin=channel_origin, trust_zone=trust_zone,
@@ -572,6 +615,8 @@ def create_draft(
         }
         if norm_meta is not None:
             draft["metadata"] = norm_meta
+        if norm_media:
+            draft["media"] = norm_media
         draft["payload_sha256"] = payload_hash(draft)
         _save_draft_unlocked(state_root, draft)
         return draft
@@ -913,6 +958,7 @@ def _enqueue_via_relay(
             confirmed_by=confirmed_by,
             idempotency_key=draft.get("idempotency_key") or f"draft:{draft['id']}",
             metadata=draft.get("metadata"),
+            media=draft.get("media"),
             repos=draft.get("repos") or [],
             handoff_cfg=handoff_cfg,
             now_dt=now_dt,
@@ -990,12 +1036,19 @@ def send_draft(
                 extra={"receipt": prior},
             )
 
-        # Re-verify G1 trust-zone scan on live content (including title, body, mention, metadata, and stored repos).
+        # Re-verify G1 trust-zone scan on live content (including title, body, mention, metadata, media, and stored repos).
         eff_repos = repos if repos is not None else draft.get("repos")
-        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"))
+        draft_media = draft.get("media") if isinstance(draft.get("media"), list) else []
+        combined = _g1_text(
+            draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"), draft_media,
+        )
         g1 = scan_trust_zone(
             combined, draft.get("trust_zone") or "internal_im", handoff_cfg=handoff_cfg, repos=eff_repos,
         )
+        if (draft.get("trust_zone") or "internal_im") == "public_oss" and draft_media:
+            g1["clean"] = False
+            if "public_oss_media_forbidden" not in g1["findings"]:
+                g1["findings"].append("public_oss_media_forbidden")
         if not g1["clean"]:
             raise HandoffError(
                 f"G1 trust-zone violation ({g1['trust_zone']}): {', '.join(g1['findings'])}",

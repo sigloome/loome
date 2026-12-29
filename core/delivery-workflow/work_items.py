@@ -4139,6 +4139,49 @@ class WorkItems:
             "attachments": out_atts,
         }
 
+    def media_attach(
+        self,
+        ref: str,
+        files: list[str],
+        *,
+        role: str = "input",
+        alt: str | None = None,
+        origin: str = "local",
+    ) -> dict:
+        """Validate and attach local image/video files to `ref` with role (`input` | `verification`)."""
+        sr = self._state_root()
+        if sr is None:
+            raise WorkItemError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
+        norm_role = (role or "input").strip().lower()
+        if norm_role not in media_mod.ATTACHMENT_ROLES:
+            raise WorkItemError(
+                f"attachment role must be one of {', '.join(media_mod.ATTACHMENT_ROLES)}, got {role!r}",
+                "usage",
+            )
+        if not files:
+            raise WorkItemError("at least one --file is required", "usage")
+        item, _ = self.load(ref)
+        item_ref = item.get("_alias") or item["_id"]
+        ingested = media_mod.ingest_local_attachments(
+            sr, item_ref, files, origin=origin, role=norm_role, alt=alt,
+        )
+
+        def _save(cur):
+            cur_raw = list(cur.get("attachments") or [])
+            cur_clean = media_mod.strip_uncontained_paths(sr, item_ref, cur_raw)
+            merged = media_mod.merge_attachments(cur_clean, ingested)
+            cur["attachments"] = merged
+            cur["updated_at"] = now()
+            return {"attachments": merged, "added": ingested}
+
+        res = self.mutate(ref, _save)
+        return {
+            **ident(item),
+            "attachments_dir": str(media_mod.attachments_dir_for(sr, item_ref)),
+            "added": res.get("added") if isinstance(res, dict) else ingested,
+            "attachments": res.get("attachments") if isinstance(res, dict) else ingested,
+        }
+
     def media_fetch(self, ref: str, *, timeout: int = 30) -> dict:
         """Materialize all local & remote attachments for `ref` into `<state-root>/attachments/<ref>/`."""
         sr = self._state_root()

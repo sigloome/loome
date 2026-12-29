@@ -27,6 +27,13 @@ LOOME_ROOT = HERE.parents[1]
 MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_VIDEO_BYTES = 100 * 1024 * 1024
 FFMPEG_TIMEOUT_S = 15
+ATTACHMENT_ROLES = ("input", "verification")
+CALLBACK_MEDIA_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+MAX_CALLBACK_MEDIA_COUNT = 5
+MAX_CALLBACK_MEDIA_BYTES = 10 * 1024 * 1024
+RELAY_MEDIA_DIRNAME = "relay_media"
+MAX_RELAY_MEDIA_COUNT = 3
+MAX_RELAY_MEDIA_BYTES = 1 * 1024 * 1024
 
 IMAGE_EXT_MIME: dict[str, str] = {
     ".png": "image/png",
@@ -393,11 +400,19 @@ def store_attachment_bytes(
     data: bytes,
     *,
     origin: str = "local",
+    role: str = "input",
+    alt: str | None = None,
     source_url: str | None = None,
     project_path: str | None = None,
     secret: str | None = None,
 ) -> dict[str, Any]:
     """Validate and store `data` atomically in `<state-root>/attachments/<safe-item-ref>/`."""
+    norm_role = (role or "input").strip().lower()
+    if norm_role not in ATTACHMENT_ROLES:
+        raise MediaError(
+            f"attachment role must be one of {', '.join(ATTACHMENT_ROLES)}, got {role!r}",
+            "usage",
+        )
     safe_name = sanitize_filename(name)
     ext = os.path.splitext(safe_name)[1].lower()
     kind, mime = validate_media_bytes(data, ext)
@@ -446,6 +461,8 @@ def store_attachment_bytes(
         "project_path": project_path,
         "secret": secret,
         "origin": origin or "local",
+        "role": norm_role,
+        "alt": alt.strip() if isinstance(alt, str) and alt.strip() else None,
     }
     return {k: v for k, v in record.items() if v is not None}
 
@@ -506,6 +523,8 @@ def ingest_local_attachments(
     paths: Iterable[str | Path],
     *,
     origin: str = "local",
+    role: str = "input",
+    alt: str | None = None,
 ) -> list[dict[str, Any]]:
     """Validate local image/video files (`O_NOFOLLOW`, size, magic bytes) and copy atomically to state root."""
     out: list[dict[str, Any]] = []
@@ -514,7 +533,9 @@ def ingest_local_attachments(
         if path is None or not str(path).strip():
             raise MediaError("attachment path must be non-empty", "usage")
         data = _read_regular_file_limited(path)
-        rec = store_attachment_bytes(state_root, item_ref, path.name, data, origin=origin)
+        rec = store_attachment_bytes(
+            state_root, item_ref, path.name, data, origin=origin, role=role, alt=alt,
+        )
         out.append(rec)
     return merge_attachments([], out)
 
@@ -531,7 +552,7 @@ def normalize_attachment_entry(entry: Any) -> dict[str, Any]:
         raise MediaError(f"attachment kind must be 'image' or 'video', got {kind!r}", "usage")
     allowed = (
         "name", "kind", "mime", "sha256", "bytes", "local_path",
-        "preview_path", "source_url", "project_path", "secret", "origin",
+        "preview_path", "source_url", "project_path", "secret", "origin", "role", "alt",
     )
     out: dict[str, Any] = {}
     for k in allowed:
@@ -543,6 +564,14 @@ def normalize_attachment_entry(entry: Any) -> dict[str, Any]:
                 raise MediaError("attachment 'bytes' must be a non-negative integer", "usage")
         elif not isinstance(val, str):
             raise MediaError(f"attachment {k!r} must be a string", "usage")
+        elif k == "role":
+            norm_role = val.strip().lower()
+            if norm_role not in ATTACHMENT_ROLES:
+                raise MediaError(
+                    f"attachment role must be one of {', '.join(ATTACHMENT_ROLES)}, got {val!r}",
+                    "usage",
+                )
+            val = norm_role
         out[k] = val
     return out
 
@@ -565,13 +594,16 @@ def _attachment_keys(entry: dict[str, Any]) -> list[tuple[Any, ...]]:
 def _merge_two_records(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, Any]:
     merged = dict(cur)
     for k in ("mime", "sha256", "bytes", "local_path", "preview_path",
-              "source_url", "project_path", "secret", "origin", "name", "kind"):
+              "source_url", "project_path", "secret", "origin", "name", "kind", "role", "alt"):
         inc_val = inc.get(k)
         cur_val = merged.get(k)
         if inc_val in (None, ""):
             continue
         if k in ("local_path", "preview_path", "sha256", "bytes", "mime"):
             if cur_val in (None, "") or (k in ("local_path", "preview_path") and not Path(str(cur_val)).is_file()):
+                merged[k] = inc_val
+        elif k == "role":
+            if cur_val in (None, ""):
                 merged[k] = inc_val
         elif cur_val in (None, ""):
             merged[k] = inc_val
@@ -812,4 +844,372 @@ def format_media_prompt(
             lines.append(f"- {w[:300]}")
         if len(warn_list) > 5:
             lines.append(f"- ... ({len(warn_list) - 5} more warning(s))")
+    if any(a.get("kind") == "image" and a.get("role", "input") != "verification" for a in items):
+        lines.append(
+            "Verification screenshots: this item includes input screenshot(s). "
+            "After completing your fix, capture post-fix verification screenshot(s) when UI verification "
+            "is possible and list their relative paths in `.loome-result.json`'s `screenshots` array "
+            "so completion callbacks can attach them (never re-attach input screenshots)."
+        )
     return "\n".join(lines) + "\n"
+
+
+def _is_safe_basename(name: str | None) -> bool:
+    """True when `name` is a single non-hidden filename with no path traversal or separators."""
+    if not isinstance(name, str) or not name or "\x00" in name:
+        return False
+    if name.startswith(".") or "/" in name or "\\" in name or ".." in name:
+        return False
+    return Path(name).name == name
+
+
+def _safe_relay_id(relay_id: str | None) -> str | None:
+    if not isinstance(relay_id, str):
+        return None
+    cleaned = relay_id.strip()
+    if not cleaned or cleaned.startswith(".") or "/" in cleaned or "\\" in cleaned or ".." in cleaned:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{4,80}", cleaned):
+        return None
+    return cleaned
+
+
+def relay_media_root(state_root: str | Path) -> Path:
+    """Return `<state-root>/callbacks/relay_media/` without creating it."""
+    sr = Path(state_root).expanduser()
+    if sr.is_symlink():
+        raise MediaError(f"{sr}: refusing symlinked state_root", "security")
+    return sr.resolve() / "callbacks" / RELAY_MEDIA_DIRNAME
+
+
+def relay_media_dir_for(state_root: str | Path, relay_id: str) -> Path:
+    """Return `<state-root>/callbacks/relay_media/<safe-relay-id>/` without creating it."""
+    rid = _safe_relay_id(relay_id)
+    if rid is None:
+        raise MediaError(f"invalid relay_id for relay media directory: {relay_id!r}", "usage")
+    return relay_media_root(state_root) / rid
+
+
+def had_input_images(attachments: Iterable[dict[str, Any]] | None) -> bool:
+    """True when any attachment is an input image (`role != 'verification'` and `kind == 'image'`)."""
+    for entry in attachments or ():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("kind") != "image":
+            continue
+        role = str(entry.get("role") or "input").strip().lower()
+        if role != "verification":
+            return True
+    return False
+
+
+def _read_verified_image_bytes(path: Path, max_bytes: int) -> tuple[bytes, str] | None:
+    """Read a regular non-symlink image file strictly bounded by `max_bytes`, checking magic bytes."""
+    if path.is_symlink():
+        return None
+    ext = path.suffix.lower()
+    if ext not in CALLBACK_MEDIA_EXTENSIONS:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > max_bytes:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(max_bytes + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not data or len(data) > max_bytes:
+        return None
+    mime = sniff_image_bytes(data)
+    if mime is None:
+        return None
+    return data, mime
+
+
+def list_verification_images(
+    state_root: str | Path | None,
+    item_ref: str,
+    attachments: Iterable[dict[str, Any]] | None,
+    *,
+    max_count: int = MAX_CALLBACK_MEDIA_COUNT,
+    max_bytes: int = MAX_CALLBACK_MEDIA_BYTES,
+) -> list[dict[str, Any]]:
+    """Return portable descriptors ONLY for `role == 'verification'` image attachments on disk."""
+    if state_root is None or not attachments:
+        return []
+    try:
+        safe_ref = safe_item_ref(item_ref)
+        item_dir = attachments_dir_for(state_root, safe_ref)
+    except MediaError:
+        return []
+    if item_dir.parent.is_symlink() or item_dir.is_symlink() or not item_dir.is_dir():
+        return []
+
+    out: list[dict[str, Any]] = []
+    seen_hashes: set[str] = set()
+    for entry in attachments:
+        if len(out) >= max_count:
+            break
+        if not isinstance(entry, dict):
+            continue
+        if str(entry.get("role") or "input").strip().lower() != "verification":
+            continue
+        if entry.get("kind") != "image":
+            continue
+        name = entry.get("name")
+        if not _is_safe_basename(name):
+            continue
+        ext = os.path.splitext(name)[1].lower()
+        if ext not in CALLBACK_MEDIA_EXTENSIONS:
+            continue
+        candidate = item_dir / name
+        if not is_contained_attachment_path(state_root, safe_ref, candidate):
+            continue
+        read_res = _read_verified_image_bytes(candidate, max_bytes)
+        if read_res is None:
+            continue
+        data, mime = read_res
+        digest = hashlib.sha256(data).hexdigest()
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        alt = entry.get("alt")
+        alt_str = str(alt).strip()[:160] if isinstance(alt, str) and alt.strip() else "Verification screenshot"
+        out.append({
+            "item_ref": safe_ref,
+            "name": name,
+            "sha256": digest,
+            "mime": mime,
+            "bytes": len(data),
+            "role": "verification",
+            "alt": alt_str,
+        })
+    return out
+
+
+def _is_contained_file(base_dir: Path, filename: str) -> Path | None:
+    if not _is_safe_basename(filename):
+        return None
+    if base_dir.is_symlink() or not base_dir.is_dir():
+        return None
+    # Reject symlinked callbacks / attachments parent dirs as well.
+    if base_dir.parent.is_symlink():
+        return None
+    cand = base_dir / filename
+    if cand.is_symlink():
+        return None
+    try:
+        resolved_base = base_dir.resolve(strict=True)
+        resolved_cand = cand.resolve(strict=True)
+    except OSError:
+        return None
+    if resolved_cand == resolved_base or resolved_cand.parent != resolved_base:
+        return None
+    try:
+        st = os.lstat(cand)
+    except OSError:
+        return None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return None
+    return resolved_cand
+
+
+def resolve_media_file(
+    state_root: str | Path | None,
+    descriptor: dict[str, Any],
+    *,
+    relay_id: str | None = None,
+    max_bytes: int = MAX_CALLBACK_MEDIA_BYTES,
+) -> Path | None:
+    """Resolve a portable media descriptor to a verified local image file path, or None.
+
+    Lookup order:
+      1. `<state-root>/callbacks/relay_media/<safe-relay-id>/<name>` (when `relay_id` is given)
+      2. `<state-root>/attachments/<safe-item-ref>/<name>` (when `descriptor['item_ref']` is given)
+    Verifies safe basename, no symlinks, image magic bytes, size cap, and optional `sha256`.
+    """
+    if state_root is None or not isinstance(descriptor, dict):
+        return None
+    if str(descriptor.get("role") or "input").strip().lower() != "verification":
+        return None
+    name = descriptor.get("name")
+    if not _is_safe_basename(name):
+        return None
+    ext = os.path.splitext(name)[1].lower()
+    if ext not in CALLBACK_MEDIA_EXTENSIONS:
+        return None
+    expected_sha = descriptor.get("sha256")
+    if expected_sha is not None and not isinstance(expected_sha, str):
+        return None
+    expected_sha_clean = expected_sha.strip().lower() if isinstance(expected_sha, str) and expected_sha.strip() else None
+
+    candidates: list[Path] = []
+    if relay_id:
+        try:
+            rm_dir = relay_media_dir_for(state_root, relay_id)
+            if not rm_dir.parent.is_symlink() and not rm_dir.parent.parent.is_symlink():
+                found = _is_contained_file(rm_dir, name)
+                if found is not None:
+                    candidates.append(found)
+        except MediaError:
+            pass
+    item_ref = descriptor.get("item_ref")
+    if isinstance(item_ref, str) and item_ref.strip():
+        try:
+            att_dir = attachments_dir_for(state_root, item_ref)
+            found = _is_contained_file(att_dir, name)
+            if found is not None:
+                candidates.append(found)
+        except MediaError:
+            pass
+
+    for path in candidates:
+        read_res = _read_verified_image_bytes(path, max_bytes)
+        if read_res is None:
+            continue
+        data, _mime = read_res
+        if expected_sha_clean is not None:
+            if hashlib.sha256(data).hexdigest().lower() != expected_sha_clean:
+                continue
+        return path
+    return None
+
+
+def _compress_image_to_limit(src_path: Path, data: bytes, max_bytes: int) -> tuple[bytes, str, str] | None:
+    """Return `(bytes, ext, mime)` within `max_bytes`, compressing via Pillow or macOS `sips` if needed."""
+    ext = src_path.suffix.lower()
+    mime = sniff_image_bytes(data)
+    if mime is None:
+        return None
+    if len(data) <= max_bytes:
+        return data, ext, mime
+
+    # Attempt 1: Pillow (optional dependency)
+    try:
+        import io
+        from PIL import Image  # type: ignore[import-not-found]
+
+        with Image.open(io.BytesIO(data)) as img:
+            if img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            for max_dim in (1600, 1280, 1024, 800):
+                work = img.copy()
+                work.thumbnail((max_dim, max_dim))
+                for quality in (80, 65, 50, 35):
+                    buf = io.BytesIO()
+                    work.save(buf, format="JPEG", quality=quality, optimize=True)
+                    out = buf.getvalue()
+                    if 0 < len(out) <= max_bytes and sniff_image_bytes(out) == "image/jpeg":
+                        return out, ".jpg", "image/jpeg"
+    except Exception:  # noqa: BLE001 - optional Pillow not installed or corrupt image
+        pass
+
+    # Attempt 2: macOS `sips` CLI (no external dependencies)
+    sips_bin = shutil.which("sips")
+    if sips_bin:
+        with tempfile.TemporaryDirectory(prefix="loome-sips-") as td:
+            out_path = Path(td) / "compressed.jpg"
+            for max_dim, quality in ((1600, 75), (1280, 65), (1024, 55), (800, 45)):
+                try:
+                    proc = subprocess.run(
+                        [
+                            sips_bin,
+                            "-s", "format", "jpeg",
+                            "-s", "formatOptions", str(quality),
+                            "-Z", str(max_dim),
+                            str(src_path),
+                            "--out", str(out_path),
+                        ],
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        check=False,
+                        timeout=15,
+                    )
+                except (OSError, subprocess.SubprocessError):
+                    break
+                if proc.returncode == 0 and out_path.is_file():
+                    try:
+                        out = out_path.read_bytes()
+                    except OSError:
+                        continue
+                    if 0 < len(out) <= max_bytes and sniff_image_bytes(out) == "image/jpeg":
+                        return out, ".jpg", "image/jpeg"
+    return None
+
+
+def stage_relay_media(
+    state_root: str | Path,
+    relay_id: str,
+    descriptors: Iterable[dict[str, Any]],
+    *,
+    max_count: int = MAX_RELAY_MEDIA_COUNT,
+    max_bytes: int = MAX_RELAY_MEDIA_BYTES,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Stage up to `max_count` verification images (≤ `max_bytes` each) into `callbacks/relay_media/<relay_id>/`."""
+    dest_dir = relay_media_dir_for(state_root, relay_id)
+    staged: list[dict[str, Any]] = []
+    skipped: list[str] = []
+    seen_hashes: set[str] = set()
+
+    for idx, desc in enumerate(descriptors or ()):
+        if not isinstance(desc, dict):
+            continue
+        raw_name = str(desc.get("name") or f"image-{idx + 1}")
+        if str(desc.get("role") or "input").strip().lower() != "verification":
+            skipped.append(f"{raw_name}: skipped (role is not verification)")
+            continue
+        if len(staged) >= max_count:
+            skipped.append(f"{raw_name}: skipped (exceeds relay limit of {max_count} images)")
+            continue
+        src = resolve_media_file(state_root, desc, max_bytes=MAX_CALLBACK_MEDIA_BYTES)
+        if src is None:
+            skipped.append(f"{raw_name}: skipped (file missing or failed validation)")
+            continue
+        try:
+            raw_data = src.read_bytes()
+        except OSError:
+            skipped.append(f"{raw_name}: skipped (unreadable)")
+            continue
+        compressed = _compress_image_to_limit(src, raw_data, max_bytes)
+        if compressed is None:
+            skipped.append(f"{raw_name}: skipped (exceeds {max_bytes} bytes and could not be compressed)")
+            continue
+        out_bytes, out_ext, out_mime = compressed
+        digest = hashlib.sha256(out_bytes).hexdigest()
+        if digest in seen_hashes:
+            continue
+        seen_hashes.add(digest)
+        stem = os.path.splitext(sanitize_filename(raw_name))[0]
+        out_name = f"{stem}{out_ext}"
+        if not _is_safe_basename(out_name):
+            out_name = f"verify-{len(staged) + 1}{out_ext}"
+        _ensure_private_dir(dest_dir.parent.parent)
+        _ensure_private_dir(dest_dir.parent)
+        _ensure_private_dir(dest_dir)
+        target = dest_dir / out_name
+        if target.exists() and not target.is_symlink():
+            existing_hash = hashlib.sha256(target.read_bytes()).hexdigest()
+            if existing_hash != digest:
+                out_name = f"{stem[:64]}-{digest[:8]}{out_ext}"
+                target = dest_dir / out_name
+        _write_atomic_bytes(target, out_bytes)
+        staged_desc: dict[str, Any] = {
+            "item_ref": desc.get("item_ref") or "",
+            "name": out_name,
+            "sha256": digest,
+            "mime": out_mime,
+            "bytes": len(out_bytes),
+            "role": "verification",
+            "alt": str(desc.get("alt") or "Verification screenshot").strip()[:160],
+        }
+        staged.append(staged_desc)
+    return staged, skipped

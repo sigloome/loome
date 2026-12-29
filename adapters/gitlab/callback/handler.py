@@ -379,12 +379,71 @@ def _build_mcp_update_args(project: str, iid: int, proposed: dict[str, Any]) -> 
     return args if len(args) > 2 else None
 
 
+def _resolve_and_upload_media(
+    draft: dict[str, Any],
+    project: str,
+    client: Any,
+    *,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
+) -> tuple[list[str], list[str], list[str]]:
+    """Resolve and upload verification screenshots for a GitLab note.
+
+    Returns `(markdown_lines, uploaded_names, failed_names)`. Never raises on per-image failure.
+    """
+    raw_media = draft.get("media")
+    if not isinstance(raw_media, list) or not raw_media:
+        return [], [], []
+    dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
+    if dw_dir not in sys.path:
+        sys.path.append(dw_dir)
+    import media as media_mod  # noqa: PLC0415
+
+    md_lines: list[str] = []
+    uploaded: list[str] = []
+    failed: list[str] = []
+    eff_relay_id = relay_id or draft.get("relay_id")
+    for desc in raw_media[:media_mod.MAX_CALLBACK_MEDIA_COUNT]:
+        if not isinstance(desc, dict):
+            continue
+        name = str(desc.get("name") or "image")
+        path = media_mod.resolve_media_file(state_root, desc, relay_id=eff_relay_id)
+        if path is None:
+            failed.append(name)
+            continue
+        try:
+            if callable(getattr(client, "upload_markdown", None)):
+                res = client.upload_markdown(project_id=project, file_path=str(path))
+            elif callable(getattr(client, "upload_file", None)):
+                res = client.upload_file(project_id=project, file_path=str(path))
+            elif callable(client):
+                res = client("upload_file", {"project_id": project, "file_path": str(path)})
+            else:
+                failed.append(name)
+                continue
+        except Exception:  # noqa: BLE001 - per-image failure degrades gracefully
+            failed.append(name)
+            continue
+        md = res.get("markdown") if isinstance(res, dict) else (res if isinstance(res, str) else None)
+        if not md and isinstance(res, dict) and res.get("url"):
+            alt = str(desc.get("alt") or name)
+            md = f"![{alt}]({res['url']})"
+        if isinstance(md, str) and md.strip():
+            md_lines.append(md.strip())
+            uploaded.append(name)
+        else:
+            failed.append(name)
+    return md_lines, uploaded, failed
+
+
 def deliver(
     draft: dict[str, Any],
     *,
     client: Any = None,
     dry_run: bool = False,
     apply_updates: bool | None = None,
+    state_root: str | Path | None = None,
+    relay_id: str | None = None,
 ) -> dict[str, Any]:
     """Deliver a human-confirmed GitLab completion draft (comment + optional schema-supported issue update)."""
     body = str(draft.get("body") or "").strip()
@@ -446,6 +505,17 @@ def deliver(
     # Preflight-validate all required tools before executing any external write.
     _validate_client_tools(client, operations)
 
+    media_md, media_uploaded, media_failed = _resolve_and_upload_media(
+        draft, project, client, state_root=state_root, relay_id=relay_id,
+    )
+    if media_md or media_failed:
+        extra_lines = ["", "#### Verification Screenshots"]
+        extra_lines.extend(media_md)
+        if media_failed:
+            extra_lines.append(f"_Failed to attach screenshot(s): {', '.join(media_failed)}_")
+        body = f"{body}\n" + "\n".join(extra_lines)
+        comment_args["body"] = body
+
     comment_res = _invoke_client(client, "create_issue_note", comment_args)
     update_res = _invoke_client(client, "update_issue", update_args) if update_args is not None else None
 
@@ -455,7 +525,7 @@ def deliver(
         if external_ref is not None:
             external_ref = str(external_ref)
 
-    return {
+    out: dict[str, Any] = {
         "ok": True,
         "dry_run": False,
         "adapter": "gitlab",
@@ -465,3 +535,7 @@ def deliver(
         "update_result": update_res,
         "external_ref": external_ref or target_str,
     }
+    if media_uploaded or media_failed:
+        out["media_sent"] = media_uploaded
+        out["media_failed"] = media_failed
+    return out

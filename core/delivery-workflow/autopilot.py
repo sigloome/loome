@@ -131,6 +131,7 @@ Rules for this run:
   work and say so in your final report.
 - Lateral sibling survey (mandatory): before finishing, check the same module, other clients/ends, related interfaces, and (when read-only access is available in this session) the configured external task platform for sibling or duplicate issues. Inspect and fix clearly confirmed same-cause siblings together when they are in scope (and note deduplicated/related refs in the report without creating duplicate items); leave unrelated changes untouched. If you discover uncertain or ambiguous candidate sibling issues or duplicates, do not silently ignore them or open new tickets: set `outcome` to `needs_decision` and add each as a clear question in `needs` of the result file so it reaches the owner via HITL.
 - Match verification to the input issue/requirement surface (D-42c54d5c): issues raised on or specifying a UI/user-visible surface require real-UI verification with proof even when the fix is backend-only, config-only, or a DB/data migration; if this headless worktree cannot run the real UI, record the unexecutable UI verification gap in `summary` and the final report without claiming the UI issue verified, keeping `left: []` once all local code and tests are complete (use `outcome: "blocked"` with `needs` only if missing UI verification blocks handoff).
+- Verification screenshots (D-abeab6d2): when this item includes input screenshot(s) or involves UI changes and you capture post-fix verification screenshot(s), list their relative path(s) inside this worktree in `.loome-result.json`'s `screenshots` array so completion callbacks can attach them automatically (never re-list input screenshots).
 - Finish with a short report: what changed, which tests ran, what is left (including sibling survey findings).
 """ + run_outcome.RULES.replace("{", "{{").replace("}", "}}")
 
@@ -5126,6 +5127,70 @@ def _work_report(row: dict, ap: dict) -> dict | None:
             shutil.rmtree(scratch, ignore_errors=True)
 
 
+def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> list[dict]:
+    """Ingest post-fix verification screenshots declared in `.loome-result.json` before worktree removal."""
+    if ap.get("verification_screenshots_ingested"):
+        return list(ap.get("verification_screenshots") or [])
+    outcome = ap.get("outcome") if isinstance(ap.get("outcome"), dict) else {}
+    raw_shots = outcome.get("screenshots")
+    if not isinstance(raw_shots, list) or not raw_shots:
+        return []
+    item_info = ap.get("item") if isinstance(ap.get("item"), dict) else {}
+    item_ref = str(item_info.get("alias") or item_info.get("id") or row.get("work_item_ref") or "").strip()
+    if not item_ref:
+        return []
+    wt_raw = row.get("worktree")
+    wt_root = Path(wt_raw).resolve() if isinstance(wt_raw, str) and wt_raw.strip() and Path(wt_raw).exists() else None
+    ingested: list[dict] = []
+    for rel in raw_shots[:10]:
+        if not isinstance(rel, str) or not rel.strip():
+            continue
+        cleaned = rel.strip().replace("\\", "/")
+        if cleaned.startswith("/") or cleaned.startswith("~") or "\x00" in cleaned:
+            continue
+        parts = cleaned.split("/")
+        if any(p in ("", "..") for p in parts):
+            continue
+        resolved_src: Path | None = None
+        if wt_root is not None:
+            cand = wt_root.joinpath(*parts)
+            try:
+                if not cand.is_symlink() and cand.is_file():
+                    res = cand.resolve(strict=True)
+                    if res.is_relative_to(wt_root) and all(
+                        not wt_root.joinpath(*parts[:i + 1]).is_symlink() for i in range(len(parts))
+                    ):
+                        resolved_src = res
+            except OSError:
+                resolved_src = None
+        if resolved_src is None:
+            try:
+                att_dir = media_mod.attachments_dir_for(sr, item_ref)
+                cand = att_dir / Path(cleaned).name
+                if media_mod.is_contained_attachment_path(sr, item_ref, cand):
+                    resolved_src = cand.resolve(strict=True)
+            except (OSError, media_mod.MediaError):
+                resolved_src = None
+        if resolved_src is None:
+            continue
+        try:
+            recs = media_mod.ingest_local_attachments(
+                sr, item_ref, [resolved_src], origin="post_fix", role="verification",
+                alt="Verification screenshot",
+            )
+            ingested.extend(recs)
+        except media_mod.MediaError as exc:
+            out.setdefault("warnings", []).append(
+                f"{row.get('run_id')}: verification screenshot skipped ({exc})"
+            )
+    ap["verification_screenshots_ingested"] = True
+    if ingested:
+        ap["verification_screenshots"] = ingested
+        _log(sr, "verification_screenshots_ingested", run_id=row.get("run_id"),
+             item=item_ref, count=len(ingested))
+    return ingested
+
+
 def _remove_clone(sr: Path, row: dict, ap: dict, out: dict, persist: Callable[[], None],
                   episode: str | None = None, brought_back: bool | set[str] = False) -> bool:
     """Save the run folder's work, then delete the folder. True when it is gone. A failed save keeps
@@ -5133,6 +5198,7 @@ def _remove_clone(sr: Path, row: dict, ap: dict, out: dict, persist: Callable[[]
     to the run row; it runs once the save is recorded and before anything is deleted, so a crash
     in between never loses where the work went. A folder that is already gone has nothing to save.
     `episode` names the question this answers; a record made for another one is never trusted."""
+    _ingest_outcome_screenshots(sr, row, ap, out)
     save = ap.get("save") or {}
     if save.get("episode") != episode:
         save = {}
