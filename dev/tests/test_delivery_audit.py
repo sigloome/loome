@@ -704,6 +704,31 @@ class DeliveryAuditTests(unittest.TestCase):
         # 15. Ghost run blocked by self_apply_pending -> Tier 3 (not Tier 1).
         self._add_run("run-ghost-sap", branch="autopilot/WI-ghost-sap", ap={"repo": str(repo), "self_apply_pending": True})
 
+        # 16. Self-referential `parent_repo` binding detected via worktree_gc._is_binding_self_ref.
+        parent_self_clone = self.tmp / "parent-self-clone"
+        parent_self_clone.mkdir()
+        (parent_self_clone / ".git").mkdir()
+        bpath = worktree_bind._bindings_path(self.sr)  # noqa: SLF001
+        bpath.parent.mkdir(parents=True, exist_ok=True)
+        bpath.write_text(
+            json.dumps({
+                "schema": 1,
+                "bindings": {
+                    str(parent_self_clone): {
+                        "path": str(parent_self_clone),
+                        "parent_repo": str(parent_self_clone),
+                        "work_item_ref": "WI-parent-self",
+                        "branch": "autopilot/WI-parent-self",
+                    },
+                },
+            }),
+            encoding="utf-8",
+        )
+
+        # 17. Env-blocked accepted H4 with absent branch must NOT hit Tier 1 archive_accepted.
+        self._add_run("run-acc-env-absent", status="manual", branch="autopilot/WI-acc-env-gone", error_code="fetch_failed", ap={"repo": str(repo)})
+        self._add_h4("run-acc-env-absent", answer="accept", consumed=False)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -727,12 +752,16 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-settled-no-distinct-repo"]["recommended_action"], "owner_review_blocked_archive")
         self.assertEqual(by_run["run-settled-hitl"]["primary_drift"], "WORK_ITEM_SETTLED_LEFTOVER")
         self.assertEqual(by_run["run-settled-hitl"]["tier"], "owner_batch_decision")
-        self.assertEqual(by_run["run-acc-absent-clean"]["primary_drift"], "GHOST_OR_EMPTY")
+        self.assertEqual(by_run["run-acc-absent-clean"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertEqual(by_run["run-acc-absent-clean"]["tier"], "auto_archive_safe")
+        self.assertEqual(by_run["run-acc-absent-clean"]["recommended_action"], "archive_accepted")
+        self.assertEqual(by_run["run-acc-env-absent"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
+        self.assertNotEqual(by_run["run-acc-env-absent"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")
         self.assertEqual(by_run["run-ghost-sap"]["tier"], "owner_batch_decision")
+        self.assertEqual(report["summary"]["bindings"]["self_referential"], 1)
         self.assertEqual(report["summary"]["unbound_worktrees"]["broken_gitdir_count"], 1)
 
         # Boundary CLI flags: --limit 0 and --stale-behind -1 exit 2.

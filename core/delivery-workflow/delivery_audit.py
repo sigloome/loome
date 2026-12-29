@@ -453,13 +453,13 @@ def _classify_run_record(
         drift_codes.append(DRIFT_ALL_TARGETS_LANDED)
     if work_settled:
         drift_codes.append(DRIFT_WORK_ITEM_SETTLED_LEFTOVER)
-    if is_ghost and not open_hitl:
-        drift_codes.append(DRIFT_GHOST_OR_EMPTY)
     if unconsumed_h4_entry is not None:
         if unconsumed_h4_entry["answer"] == "accept":
             drift_codes.append(DRIFT_H4_ACCEPTED_UNCONSUMED)
         elif unconsumed_h4_entry["answer"] == "rework":
             drift_codes.append(DRIFT_H4_REWORK_UNCONSUMED)
+    if is_ghost and not open_hitl:
+        drift_codes.append(DRIFT_GHOST_OR_EMPTY)
     if superseded_entry is not None:
         drift_codes.append(DRIFT_HEAD_CHANGED_ORPHAN)
     if env_code is not None and not all_landed:
@@ -471,7 +471,7 @@ def _classify_run_record(
 
     primary = drift_codes[0]
     if primary == DRIFT_ALL_TARGETS_LANDED:
-        if archive_blocked_by_state or open_non_h4:
+        if archive_blocked_by_state or open_non_h4 or no_distinct_repo:
             tier = TIER_3_OWNER
             recommended_action = "owner_review_blocked_archive"
         else:
@@ -485,7 +485,7 @@ def _classify_run_record(
             tier = TIER_1_ARCHIVE
             recommended_action = "backup_and_archive"
     elif primary == DRIFT_GHOST_OR_EMPTY:
-        if archive_blocked_by_state or open_hitl:
+        if archive_blocked_by_state:
             tier = TIER_3_OWNER
             recommended_action = "owner_review_blocked_archive"
         else:
@@ -497,6 +497,7 @@ def _classify_run_record(
             not present_targets
             and not info.get("wt_exists")
             and head_matches
+            and env_code is None
             and all_repos_resolved
             and not unknown_targets
             and not has_clone_unmerged
@@ -592,12 +593,11 @@ def _audit_bindings(sr: Path, runs_by_id: dict[str, dict[str, Any]]) -> tuple[di
         wt_path = Path(wt_path_str).expanduser()
         missing = not wt_path.is_dir()
 
-        self_ref = False
-        if repo_str and wt_path_str:
-            try:
-                self_ref = Path(repo_str).expanduser().resolve() == wt_path.resolve()
-            except OSError:
-                self_ref = repo_str == wt_path_str
+        try:
+            wt_res = str(wt_path.resolve())
+        except OSError:
+            wt_res = wt_path_str
+        self_ref = worktree_gc._is_binding_self_ref(entry, wt_res)  # noqa: SLF001
 
         run_id = entry.get("run_id")
         ephemeral = False
@@ -739,14 +739,13 @@ def _audit_unbound_worktrees(
 
     # Never treat self-referential autopilot clone paths as main repos when scanning roots.
     for path_key, entry in bindings.items():
-        repo_str = entry.get("repo")
         wt_str = entry.get("path") if isinstance(entry.get("path"), str) else path_key
-        if isinstance(repo_str, str) and repo_str and wt_str:
-            try:
-                if Path(repo_str).expanduser().resolve() == Path(wt_str).expanduser().resolve():
-                    main_repo_roots.discard(str(Path(wt_str).expanduser().resolve()))
-            except OSError:
-                pass
+        try:
+            wt_res = str(Path(wt_str).expanduser().resolve())
+        except OSError:
+            continue
+        if worktree_gc._is_binding_self_ref(entry, wt_res):  # noqa: SLF001
+            main_repo_roots.discard(wt_res)
 
     bound_resolved: set[str] = set()
     for path_key, entry in bindings.items():
