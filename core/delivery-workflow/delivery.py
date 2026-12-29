@@ -14,7 +14,9 @@ import datetime as dt
 import hashlib
 import json
 import os
+import shlex
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -512,6 +514,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--rules", help="work item: rules file (default: config paths.intake_rules)")
     s.add_argument("--by", required=True, help="who answers")
     s.add_argument("--confirm", action="store_true", help="G3 confirmation for a reply into a non-owner thread")
+    s.add_argument("--no-auto-rework", action="store_true",
+                   help="for H4 rework: record the rework answer only without queueing automatic rework")
+    s = hitlsub.add_parser(
+        "batch-recommend",
+        help="preview or apply safe recommended answers to open HITL items (dry-run by default)",
+        epilog="Exit codes: 0 ok (including dry-run and safely skipped items), 1 error, 2 usage, 3 partial success or CAS conflict.",
+    )
+    s.add_argument("--scope", help="filter open HITL items by scope (e.g. loome, loome-workspace, or project/epic ref)")
+    br_mode = s.add_mutually_exclusive_group()
+    br_mode.add_argument("--dry-run", action="store_true",
+                         help="preview eligible and skipped items without mutating anything (default)")
+    br_mode.add_argument("--apply", action="store_true",
+                         help="submit eligible recommended answers with per-item CAS and audit logging (requires --by)")
+    s.add_argument("--by", help="who approves the batch apply (required with --apply)")
+    s.add_argument("--limit", type=int, help="maximum number of eligible items to include")
+    s.add_argument("--json", action="store_true", help="accepted for symmetry; output is always the JSON envelope")
     s = hitlsub.add_parser("sweep", help="sweep stale HITL notices and obsolete run items")
     s.add_argument("--older-than-days", type=float, default=7,
                    help="only sweep items at least N days old (default: 7; 0 includes today's)")
@@ -1710,7 +1728,7 @@ def open_intake_hitl(sr) -> dict[str, tuple]:
             and (h.get("origin") or {}).get("record_kind") == "work_item"}
 
 
-def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
+def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx, *, extra_meta: dict | None = None) -> dict:
     """`hitl answer` on a telemetry_cluster proposal: close the HITL item and promote or dismiss signals."""
     item = hitl_items.get(sr, a.item_id)
     origin = item.get("origin") or {}
@@ -1728,7 +1746,7 @@ def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
     was_open = item.get("status") == "open"
     if was_open:
         eff_priority = (a.priority or tt_cfg["priority"]) if a.choice == "accept" else a.priority
-        meta = {"priority": eff_priority, "reason": a.reason or a.text}
+        meta = {"priority": eff_priority, "reason": a.reason or a.text, **(extra_meta or {})}
     else:
         meta = item.get("answer_meta")
         if meta is not None and ((a.priority and a.priority != meta.get("priority"))
@@ -1763,7 +1781,7 @@ def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
     return {**answered, "telemetry_cluster": applied, "warnings": warnings}
 
 
-def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
+def hitl_answer_intake(a, conf, db, sr, ctx, *, extra_meta: dict | None = None) -> dict:
     """`hitl answer` on a work_item: validate the application, close the HITL item, then apply it."""
     item = hitl_items.get(sr, a.item_id)
     origin = item.get("origin") or {}
@@ -1778,7 +1796,7 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
                                  expect_prep_hash=origin.get("prep_hash"), dry_run=True)
     if was_open:
         eff = q.prep_apply(apply_args)["effective"]
-        meta = {"priority": eff["priority"], "reason": eff["reason"]}
+        meta = {"priority": eff["priority"], "reason": eff["reason"], **(extra_meta or {})}
     else:
         meta = item.get("answer_meta")
         if meta is not None and ((a.priority and a.priority != meta.get("priority"))
@@ -2346,7 +2364,7 @@ def run(a):
         return quota_runs.dispatch(a, cfg.state_root())
     if a.cmd == "lease":
         return leases.run(lease_dir(a), a.lcmd, a), warnings
-    if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer", "sweep"):
+    if a.cmd == "hitl" and a.hitlcmd in ("list", "flush", "show", "answer", "sweep", "batch-recommend"):
         return run_hitl(a, warnings=warnings), warnings
     if a.cmd == "observe":
         sr = cfg.state_root()
@@ -3385,12 +3403,634 @@ def _close_superseded_h4(sr: Path, superseded_ids: list[str], by: str) -> list[s
     return closed
 
 
+def _build_h4_rework_payload(
+    sr: Path,
+    item: dict,
+    *,
+    text: str | None,
+    by: str,
+    auto_rework: bool,
+) -> dict:
+    """Build structured `rework_requested` metadata from the run's kept review JSON (no prose regex)."""
+    origin = item.get("origin") or {}
+    run_id = origin.get("run_id")
+    review_path: str | None = None
+    if run_id:
+        db_path = autopilot_mod.default_db_path(sr)
+        if db_path.is_file():
+            try:
+                row = autopilot_mod.RunStore(db_path, read_only=True).get_run(str(run_id))
+                ap = ((row or {}).get("start_args") or {}).get("autopilot") or {}
+                if isinstance(ap, dict):
+                    rev = ap.get("review")
+                    if isinstance(rev, str) and rev.strip():
+                        review_path = rev.strip()
+                    elif isinstance(ap.get("reviews"), list) and ap["reviews"]:
+                        last_rev = ap["reviews"][-1]
+                        if isinstance(last_rev, str) and last_rev.strip():
+                            review_path = last_rev.strip()
+            except (OSError, sqlite3.Error):
+                pass
+    must_fix = autopilot_mod.read_review_must_fix_items(sr, review_path)
+    return {
+        "auto_rework": bool(auto_rework),
+        "hitl_id": item["id"],
+        "run_id": run_id,
+        "requested_by": by,
+        "answer_text": (text or "").strip(),
+        "review_path": review_path,
+        "must_fix": must_fix,
+    }
+
+
+def _persist_run_rework_requested(sr: Path, run_id: str | None, rework_payload: dict) -> bool:
+    """Persist structured `rework_requested` on the run row when auto-rework is enabled."""
+    if not run_id or not rework_payload.get("auto_rework"):
+        return False
+    db_path = autopilot_mod.default_db_path(sr)
+    if not db_path.is_file():
+        return False
+    try:
+        store = autopilot_mod.RunStore(db_path)
+        row = store.get_run(str(run_id))
+        if row is None or row.get("status") not in ("ready", "done"):
+            return False
+        sa = dict(row.get("start_args") or {})
+        ap = dict(sa.get("autopilot") or {})
+        ap["rework_requested"] = rework_payload
+        sa["autopilot"] = ap
+        return bool(store.set_fields_if_custody_not(
+            str(run_id),
+            row["status"],
+            ("abandoned", "releasing", "released", "stopped"),
+            start_args=sa,
+        ))
+    except (OSError, sqlite3.Error):
+        return False
+
+
+_BATCH_HIGH_RISKS = frozenset({"high", "critical", "irreversible", "destructive"})
+_BATCH_MANUAL_NEED_KINDS = frozenset({"permission", "access"})
+_BATCH_AUDIT_FILENAME = "batch-recommend-audit.jsonl"
+
+
+def _append_batch_recommend_audit(sr: Path, entry: dict) -> Path:
+    """Append one structured audit JSONL line under `<state-root>/hitl/` (0600, O_NOFOLLOW, regular single-link)."""
+    hdir = hitl_items.hitl_dir(sr)
+    if hdir.is_symlink():
+        raise hitl_items.HitlError(f"{hdir}: refusing to write under symlink", "security")
+    hdir.mkdir(parents=True, exist_ok=True)
+    os.chmod(hdir, 0o700)
+    audit_path = hdir / _BATCH_AUDIT_FILENAME
+    if audit_path.is_symlink():
+        raise hitl_items.HitlError(f"{audit_path}: refusing to write symlink", "security")
+    fd = os.open(
+        str(audit_path),
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0),
+        0o600,
+    )
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+        os.close(fd)
+        raise hitl_items.HitlError(f"{audit_path}: refusing non-regular or hardlinked audit log", "security")
+    with os.fdopen(fd, "a", encoding="utf-8") as fh:
+        os.fchmod(fh.fileno(), 0o600)
+        fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    return audit_path
+
+
+def _load_batch_context(sr: Path, db_arg: str | None, *, warnings: list[str] | None = None) -> tuple[dict[str, dict], dict[str, dict]]:
+    """Best-effort read-only load of runs and work items for scope resolution."""
+    runs_by_id: dict[str, dict] = {}
+    db_path = autopilot_mod.default_db_path(sr)
+    if db_path.is_file():
+        try:
+            store = autopilot_mod.RunStore(db_path, read_only=True)
+            for row in store.list_runs(limit=autopilot_mod.BIG):
+                runs_by_id[str(row["run_id"])] = row
+        except (OSError, sqlite3.Error) as exc:
+            if warnings is not None:
+                warnings.append(f"failed to read run store for batch-recommend: {exc}")
+    wi_by_ref: dict[str, dict] = {}
+    try:
+        db_client = data_mod.Data(db_arg, no_sync=True)
+        for rec in db_client.q(kind="work_item", limit=10000) or []:
+            if not isinstance(rec, dict):
+                continue
+            for key in (rec.get("id"), rec.get("alias"), rec.get("number"), rec.get("full_number")):
+                if isinstance(key, str) and key:
+                    wi_by_ref[key] = rec
+    except data_mod.DataError as exc:
+        no_store = exc.code == "uninitialized" or (
+            db_arg is None and exc.code == "usage" and "no loome install found" in str(exc)
+        )
+        if not no_store and warnings is not None:
+            warnings.append(f"failed to read work items for batch-recommend: {exc}")
+    return runs_by_id, wi_by_ref
+
+
+def _derive_hitl_scope(
+    item: dict,
+    runs_by_id: dict[str, dict],
+    wi_by_ref: dict[str, dict],
+) -> tuple[str, set[str], str | None, list[str]]:
+    """Deterministically derive `(scope, scope_aliases_lower, work_item_ref, repos)` from structured fields."""
+    origin = item.get("origin") or {}
+    binding = item.get("binding") or {}
+    run_id = binding.get("run_id") or origin.get("run_id")
+    run_row = runs_by_id.get(str(run_id)) if run_id else None
+    run_ap = ((run_row or {}).get("start_args") or {}).get("autopilot") or {}
+    if not isinstance(run_ap, dict):
+        run_ap = {}
+
+    wi_ref = (
+        binding.get("work_item_id")
+        or origin.get("work_item")
+        or (origin.get("ref") if origin.get("record_kind") == "work_item" else None)
+        or (run_row.get("work_item_ref") if run_row else None)
+    )
+    wi_rec = wi_by_ref.get(str(wi_ref)) if wi_ref else None
+    wi_data = (wi_rec.get("data") or {}) if isinstance(wi_rec, dict) else {}
+
+    repos: list[str] = []
+
+    def _add_repo(val) -> None:
+        if isinstance(val, str) and val.strip():
+            name = Path(val.strip()).name if "/" in val.strip() else val.strip()
+            if name and name not in repos:
+                repos.append(name)
+
+    for src in (wi_data.get("repos"), (run_ap.get("item") or {}).get("repos"), origin.get("repos")):
+        if isinstance(src, list):
+            for r in src:
+                _add_repo(r)
+    if isinstance(run_ap.get("repos"), list):
+        for entry in run_ap["repos"]:
+            if isinstance(entry, dict):
+                _add_repo(entry.get("name") or entry.get("repo"))
+    _add_repo(origin.get("repo"))
+    if not repos and run_ap.get("repo"):
+        _add_repo(run_ap["repo"])
+
+    aliases: set[str] = set()
+    explicit_scope = item.get("scope")
+    if isinstance(explicit_scope, str) and explicit_scope.strip():
+        sc = explicit_scope.strip()
+        aliases.add(sc.lower())
+        return sc, aliases, str(wi_ref) if wi_ref else None, repos
+
+    wi_project = wi_data.get("project") if isinstance(wi_data.get("project"), str) else None
+    wi_lane = wi_data.get("lane") if isinstance(wi_data.get("lane"), str) else None
+    repos_set = set(repos)
+    if (
+        wi_project == "loome"
+        or wi_lane == "harness"
+        or (repos_set and repos_set <= {"loome"})
+        or ("loome" in repos_set and repos_set <= {"loome", "loome-workspace"})
+    ):
+        scope = "loome"
+    elif repos_set == {"loome-workspace"}:
+        scope = "loome-workspace"
+    else:
+        # Walk parent chain to root epic work_item if present.
+        root_epic = None
+        cur = wi_rec
+        seen: set[str] = set()
+        while isinstance(cur, dict) and cur.get("id") and cur["id"] not in seen:
+            seen.add(cur["id"])
+            parent_id = (cur.get("data") or {}).get("parent")
+            if not parent_id:
+                break
+            nxt = wi_by_ref.get(str(parent_id))
+            if nxt is None:
+                break
+            cur = nxt
+            if (cur.get("data") or {}).get("type") == "epic" or not (cur.get("data") or {}).get("parent"):
+                root_epic = cur
+        if root_epic is not None:
+            rd = root_epic.get("data") or {}
+            scope = str(root_epic.get("alias") or root_epic.get("number") or rd.get("title") or root_epic["id"])
+            for k in (root_epic.get("id"), root_epic.get("alias"), root_epic.get("number"), rd.get("title")):
+                if isinstance(k, str) and k.strip():
+                    aliases.add(k.strip().lower())
+        elif repos:
+            scope = repos[0]
+        elif wi_project:
+            scope = wi_project
+        else:
+            scope = "unscoped"
+
+    aliases.add(scope.lower())
+    for r in repos:
+        rl = r.lower()
+        # Do not attach `loome` alias to a multi-repo business item whose resolved scope is not `loome`.
+        if rl == "loome" and scope.lower() != "loome":
+            continue
+        aliases.add(rl)
+    if wi_project:
+        aliases.add(wi_project.lower())
+    return scope, aliases, str(wi_ref) if wi_ref else None, repos
+
+
+def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | None, dict | None]:
+    """Strict structural safety guard for `hitl batch-recommend` (zero regex on free-text prose).
+
+    Returns `(eligible, block_reason, plan)`.
+    Refuses: `hard_gate`, `explicit_review`/`human_review_required`, `failure_escalation`,
+    `acceptance_release` (H4), destructive choices (e.g. `save and remove`), structured
+    irreversible/destructive/permission/access markers, explicit `batch_eligible=False`,
+    external chat replies, missing/invalid `recommended`, or insufficient/unstructured context.
+    """
+    origin = item.get("origin") or {}
+    if (
+        item.get("hard_gate") is True
+        or item.get("admission_class") == "hard_gate"
+        or item.get("gate") == "GATE"
+        or bool(origin.get("post_merge_sha"))
+    ):
+        return False, "hard_gate", None
+
+    if item.get("batch_eligible") is False:
+        reason = str(item.get("batch_block_reason") or "batch_ineligible").strip() or "batch_ineligible"
+        return False, reason, None
+
+    if (
+        item.get("irreversible") is True
+        or item.get("destructive") is True
+        or origin.get("irreversible") is True
+        or origin.get("destructive") is True
+        or str(item.get("risk_tier") or "").lower() in _BATCH_HIGH_RISKS
+        or str(item.get("risk") or "").lower() in _BATCH_HIGH_RISKS
+    ):
+        return False, "irreversible", None
+
+    if item.get("human_review_required") is True or item.get("admission_class") == "explicit_review":
+        return False, "human_review_required", None
+
+    if origin.get("purpose") == "failure_escalation":
+        return False, "failure_escalation", None
+
+    if acceptance.is_h4_item(item) or item.get("hitl_type") == "acceptance_release":
+        return False, "acceptance_requires_human", None
+
+    if origin.get("kind") == hitl_items.ORIGIN_CHAT:
+        return False, "external_outbound_reply", None
+
+    if item.get("context_sufficient") is False or (item.get("context_audit") or {}).get("sufficient") is False:
+        return False, "insufficient_context", None
+    if not str(item.get("title") or "").strip():
+        return False, "insufficient_context", None
+
+    outcome = item.get("outcome") if isinstance(item.get("outcome"), dict) else None
+    needs = list((outcome or {}).get("needs") or [])
+    questions = list(item.get("questions") or [])
+    for entry in (*needs, *questions):
+        if not isinstance(entry, dict):
+            continue
+        if (
+            entry.get("irreversible") is True
+            or entry.get("destructive") is True
+            or entry.get("hard_gate") is True
+            or str(entry.get("risk") or "").lower() in _BATCH_HIGH_RISKS
+        ):
+            return False, "irreversible", None
+        if str(entry.get("kind") or "").lower() in _BATCH_MANUAL_NEED_KINDS:
+            return False, "irreversible_permission_or_access", None
+
+    rec_choice = item.get("recommended")
+    if not isinstance(rec_choice, str) or not rec_choice.strip():
+        return False, "missing_recommended", None
+    rec_choice = rec_choice.strip()
+    if rec_choice == autopilot_mod.SAVE_AND_REMOVE:
+        return False, "irreversible", None
+    choices = list(item.get("choices") or [])
+    if choices and rec_choice not in choices:
+        return False, "invalid_recommended", None
+
+    if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
+        if rec_choice not in work_items.DECISIONS:
+            return False, "invalid_recommended", None
+        blocked = origin.get("blocked")
+        if isinstance(blocked, dict) and rec_choice in blocked:
+            return False, f"decision_blocked:{blocked[rec_choice]}", None
+        return True, None, {"kind": "work_item", "choice": rec_choice, "answers": []}
+
+    if origin.get("kind") == "record" and origin.get("record_kind") == "telemetry_cluster":
+        if rec_choice not in ("accept", "decline"):
+            return False, "invalid_recommended", None
+        return True, None, {"kind": "telemetry_cluster", "choice": rec_choice, "answers": []}
+
+    if item.get("gate") == "H6":
+        if rec_choice != run_outcome.ANSWER_AND_CONTINUE:
+            return False, "h6_manual_action", None
+        if outcome is None or outcome.get("structured") is not True or not needs:
+            return False, "insufficient_context", None
+        pairs: list[str] = []
+        structured_answers: list[dict[str, str]] = []
+        for need in needs:
+            if not isinstance(need, dict) or not need.get("id"):
+                return False, "insufficient_context", None
+            n_rec = need.get("recommended")
+            if not isinstance(n_rec, str) or not n_rec.strip():
+                return False, "missing_recommended", None
+            n_rec = n_rec.strip()
+            opts = list(need.get("options") or [])
+            if opts and n_rec not in opts:
+                return False, "invalid_recommended", None
+            pairs.append(f"{need['id']}={n_rec}")
+            structured_answers.append({"id": str(need["id"]), "answer": n_rec})
+        try:
+            autopilot_mod.check_answerable(sr, item)
+        except (hitl_items.HitlError, autopilot_mod.AutopilotError):
+            return False, "run_not_answerable", None
+        return True, None, {
+            "kind": "h6_needs",
+            "choice": rec_choice,
+            "pairs": pairs,
+            "answers": structured_answers,
+        }
+
+    return True, None, {"kind": "generic", "choice": rec_choice, "answers": []}
+
+
+def _run_hitl_batch_recommend(a, sr: Path, ctx: dict, *, warnings: list[str] | None = None) -> dict:
+    """`delivery.py hitl batch-recommend`: safe preview or per-item CAS apply with audit trail."""
+    apply_mode = bool(getattr(a, "apply", False)) and not bool(getattr(a, "dry_run", False))
+    by = (getattr(a, "by", None) or "").strip()
+    if apply_mode and not by:
+        raise hitl_items.HitlError("batch-recommend --apply requires --by", "usage")
+    limit = getattr(a, "limit", None)
+    if limit is not None and limit < 1:
+        raise hitl_items.HitlError("--limit must be a positive integer", "usage")
+    scope_filter = (getattr(a, "scope", None) or "").strip() or None
+    scope_filter_low = scope_filter.lower() if scope_filter else None
+
+    runs_by_id, wi_by_ref = _load_batch_context(sr, getattr(a, "db", None), warnings=warnings)
+    open_items = hitl_items.list_items(sr, status="open", include_notices=False)
+
+    candidates: list[dict] = []
+    skipped: list[dict] = []
+    scanned = 0
+    for item in open_items:
+        scope, aliases, wi_ref, repos = _derive_hitl_scope(item, runs_by_id, wi_by_ref)
+        if scope_filter_low is not None and scope_filter_low not in aliases:
+            continue
+        scanned += 1
+        eligible, block_reason, plan = _evaluate_batch_recommend_item(sr, item)
+        base_entry = {
+            "id": item["id"],
+            "title": item.get("title"),
+            "scope": scope,
+            "work_item_ref": wi_ref,
+            "repos": repos,
+            "gate": item.get("gate"),
+            "recommended": item.get("recommended"),
+        }
+        if not eligible or plan is None:
+            skipped.append({
+                **base_entry,
+                "reason": block_reason or "manual_review_required",
+                "manual_review_required": True,
+            })
+            continue
+        candidates.append({
+            **base_entry,
+            "expected_updated_at": item.get("updated_at"),
+            "choice": plan["choice"],
+            "answers": plan["answers"],
+            "_plan": plan,
+        })
+
+    total_eligible = len(candidates)
+    truncated = False
+    if limit is not None and len(candidates) > limit:
+        candidates = candidates[:limit]
+        truncated = True
+
+    def _public_cand(c: dict) -> dict:
+        return {k: v for k, v in c.items() if k != "_plan"}
+
+    scope_flag = f" --scope {shlex.quote(scope_filter)}" if scope_filter else ""
+    next_cmd = f"delivery.py hitl batch-recommend{scope_flag} --apply --by <user>"
+    if not apply_mode:
+        return {
+            "dry_run": True,
+            "scope": scope_filter,
+            "batch_id": None,
+            "audit_log": None,
+            "truncated": truncated,
+            "skipped_label": "skipped (manual review required)",
+            "candidates": [_public_cand(c) for c in candidates],
+            "applied": [],
+            "skipped": skipped,
+            "conflicts": [],
+            "errors": [],
+            "counts": {
+                "scanned": scanned,
+                "eligible": total_eligible,
+                "selected": len(candidates),
+                "applied": 0,
+                "skipped": len(skipped),
+                "conflicts": 0,
+                "errors": 0,
+            },
+            "next_command": next_cmd if candidates else None,
+        }
+
+    batch_id = f"br-{hashlib.sha256(f'{dt.datetime.now(dt.timezone.utc).isoformat()}:{os.getpid()}:{by}'.encode()).hexdigest()[:10]}"
+    applied: list[dict] = []
+    conflicts: list[dict] = []
+    errors: list[dict] = []
+    audit_path: Path | None = None
+
+    for cand in candidates:
+        cid = cand["id"]
+        expected_updated_at = cand["expected_updated_at"]
+        now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        try:
+            cur = hitl_items.get(sr, cid)
+        except hitl_items.HitlError as exc:
+            redacted_err = hitl_items.redact(str(exc), 500)
+            errors.append({"id": cid, "error": redacted_err, "code": exc.code})
+            audit_path = _append_batch_recommend_audit(sr, {
+                "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                "expected_updated_at": expected_updated_at, "status": "error", "error": redacted_err,
+            })
+            continue
+
+        # Per-item CAS verification before applying
+        if (
+            cur.get("status") != "open"
+            or cur.get("updated_at") != expected_updated_at
+            or cur.get("recommended") != cand["recommended"]
+        ):
+            conflict_rec = {
+                "id": cid,
+                "title": cand["title"],
+                "reason": "cas_conflict",
+                "expected_updated_at": expected_updated_at,
+                "actual_updated_at": cur.get("updated_at"),
+                "actual_status": cur.get("status"),
+            }
+            conflicts.append(conflict_rec)
+            audit_path = _append_batch_recommend_audit(sr, {
+                "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                "expected_updated_at": expected_updated_at, "actual_updated_at": cur.get("updated_at"),
+                "actual_status": cur.get("status"), "status": "cas_conflict",
+            })
+            continue
+
+        # Re-run safety guard on fresh item (defense in depth)
+        still_ok, block_reason, fresh_plan = _evaluate_batch_recommend_item(sr, cur)
+        if not still_ok or fresh_plan is None:
+            skipped.append({
+                "id": cid, "title": cur.get("title"), "scope": cand["scope"],
+                "work_item_ref": cand["work_item_ref"], "repos": cand["repos"],
+                "gate": cur.get("gate"), "recommended": cur.get("recommended"),
+                "reason": block_reason or "manual_review_required", "manual_review_required": True,
+            })
+            audit_path = _append_batch_recommend_audit(sr, {
+                "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                "expected_updated_at": expected_updated_at, "status": "skipped", "reason": block_reason,
+            })
+            continue
+
+        batch_audit_meta = {
+            "batch_id": batch_id,
+            "by": by,
+            "at": now_iso,
+            "scope": cand["scope"],
+            "expected_updated_at": expected_updated_at,
+        }
+        try:
+            kind = fresh_plan["kind"]
+            if kind == "work_item":
+                sub_a = SimpleNamespace(
+                    item_id=cid, choice=fresh_plan["choice"], priority=None, reason=None,
+                    text=None, rules=None, by=by, confirm=False, db=getattr(a, "db", None),
+                )
+                hitl_answer_intake(
+                    sub_a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx,
+                    extra_meta={"batch_recommend": batch_audit_meta},
+                )
+            elif kind == "telemetry_cluster":
+                sub_a = SimpleNamespace(
+                    item_id=cid, choice=fresh_plan["choice"], priority=None, reason=None,
+                    text=None, rules=None, by=by, confirm=False, db=getattr(a, "db", None),
+                )
+                hitl_answer_telemetry_cluster(
+                    sub_a, cfg.load(a.config), data_mod.Data(a.db), sr, ctx,
+                    extra_meta={"batch_recommend": batch_audit_meta},
+                )
+            elif kind == "h6_needs":
+                meta = run_outcome.check_answers(cur, fresh_plan["choice"], fresh_plan["pairs"], None) or {}
+                meta = {**meta, "batch_recommend": batch_audit_meta}
+                hitl_items.answer(sr, cid, fresh_plan["choice"], text=None, by=by, confirmed=False, meta=meta, **ctx)
+            else:
+                meta = {"batch_recommend": batch_audit_meta}
+                hitl_items.answer(sr, cid, fresh_plan["choice"], text=None, by=by, confirmed=False, meta=meta, **ctx)
+        except hitl_items.HitlError as exc:
+            if exc.code == "conflict":
+                conflicts.append({
+                    "id": cid,
+                    "title": cand["title"],
+                    "reason": "cas_conflict",
+                    "expected_updated_at": expected_updated_at,
+                    "detail": hitl_items.redact(str(exc), 500),
+                })
+                audit_path = _append_batch_recommend_audit(sr, {
+                    "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                    "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                    "expected_updated_at": expected_updated_at, "applied_choice": fresh_plan["choice"],
+                    "status": "cas_conflict", "detail": hitl_items.redact(str(exc), 500),
+                })
+                continue
+            redacted_err = hitl_items.redact(str(exc), 500)
+            errors.append({"id": cid, "error": redacted_err, "code": exc.code})
+            audit_path = _append_batch_recommend_audit(sr, {
+                "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                "expected_updated_at": expected_updated_at, "applied_choice": fresh_plan["choice"],
+                "status": "error", "error": redacted_err,
+            })
+            continue
+        except Exception as exc:  # noqa: BLE001 - isolate per-item failure
+            err_code = getattr(exc, "code", type(exc).__name__)
+            redacted_err = hitl_items.redact(str(exc), 500)
+            errors.append({"id": cid, "error": redacted_err, "code": err_code})
+            audit_path = _append_batch_recommend_audit(sr, {
+                "batch_id": batch_id, "at": now_iso, "by": by, "scope": cand["scope"],
+                "item_id": cid, "work_item_ref": cand["work_item_ref"],
+                "expected_updated_at": expected_updated_at, "applied_choice": fresh_plan["choice"],
+                "status": "error", "error": redacted_err,
+            })
+            continue
+
+        audit_path = _append_batch_recommend_audit(sr, {
+            "batch_id": batch_id,
+            "at": now_iso,
+            "by": by,
+            "scope": cand["scope"],
+            "item_id": cid,
+            "work_item_ref": cand["work_item_ref"],
+            "expected_updated_at": expected_updated_at,
+            "applied_choice": fresh_plan["choice"],
+            "answers": fresh_plan["answers"],
+            "status": "applied",
+        })
+        applied.append({
+            "id": cid,
+            "title": cand["title"],
+            "scope": cand["scope"],
+            "work_item_ref": cand["work_item_ref"],
+            "choice": fresh_plan["choice"],
+            "answers": fresh_plan["answers"],
+        })
+
+    result = {
+        "dry_run": False,
+        "scope": scope_filter,
+        "batch_id": batch_id,
+        "audit_log": str(audit_path) if audit_path is not None else None,
+        "truncated": truncated,
+        "skipped_label": "skipped (manual review required)",
+        "candidates": [_public_cand(c) for c in candidates],
+        "applied": applied,
+        "skipped": skipped,
+        "conflicts": conflicts,
+        "errors": errors,
+        "counts": {
+            "scanned": scanned,
+            "eligible": total_eligible,
+            "selected": len(candidates),
+            "applied": len(applied),
+            "skipped": len(skipped),
+            "conflicts": len(conflicts),
+            "errors": len(errors),
+        },
+        "next_command": None,
+    }
+    if conflicts or errors:
+        code = "partial_conflict" if (conflicts or applied) else "batch_error"
+        raise hitl_items.HitlError(
+            f"batch-recommend completed with {len(applied)} applied, {len(conflicts)} conflict(s), {len(errors)} error(s)",
+            code,
+            extra=result,
+        )
+    return result
+
+
 def run_hitl(a, *, warnings: list[str] | None = None):
-    """`hitl list|flush|show|answer|sweep`: the private HITL item store (core/handoff/hitl.py)."""
+    """`hitl list|flush|show|answer|sweep|batch-recommend`: the private HITL item store (core/handoff/hitl.py)."""
     sr = cfg.state_root()
     if sr is None:
         raise hitl_items.HitlError("no state root found (set LOOME_STATE_ROOT or install loome)", "usage")
     ctx = _hitl_ctx(a)
+    if a.hitlcmd == "batch-recommend":
+        return _run_hitl_batch_recommend(a, sr, ctx, warnings=warnings)
     if a.hitlcmd == "show":
         return hitl_items.get(sr, a.item_id)
     if a.hitlcmd == "answer":
@@ -3414,12 +4054,24 @@ def run_hitl(a, *, warnings: list[str] | None = None):
             answered: list[dict] = []
             superseded_closed: list[str] = []
             errors: list[dict] = []
+            auto_rework = not bool(getattr(a, "no_auto_rework", False))
             for child in grp["items"]:
                 cid = child["item_id"]
                 try:
+                    child_item = hitl_items.get(sr, cid)
+                    child_meta = None
+                    rw_payload = None
+                    if a.choice == "rework" and acceptance.is_h4_item(child_item) and child_item.get("status") == "open":
+                        rw_payload = _build_h4_rework_payload(
+                            sr, child_item, text=a.text, by=a.by, auto_rework=auto_rework,
+                        )
+                        child_meta = {"rework_requested": rw_payload}
                     res = hitl_items.answer(
-                        sr, cid, a.choice, text=a.text, by=a.by, confirmed=a.confirm, **ctx
+                        sr, cid, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=child_meta, **ctx
                     )
+                    if rw_payload is not None:
+                        _persist_run_rework_requested(sr, rw_payload.get("run_id"), rw_payload)
+                        res["rework_requested"] = rw_payload
                     answered.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "result": res})
                     if a.choice in ("accept", "rework") and child.get("superseded_ids"):
                         superseded_closed.extend(_close_superseded_h4(sr, child.get("superseded_ids") or [], a.by))
@@ -3462,6 +4114,7 @@ def run_hitl(a, *, warnings: list[str] | None = None):
             autopilot_mod.check_answerable(sr, item)
         superseded_for_child: list[str] = []
         choice_norm = (a.choice or "").strip()
+        rw_payload: dict | None = None
         if choice_norm in ("accept", "rework") and acceptance.is_h4_item(item) and item.get("status") == "open":
             open_items = hitl_items.list_items(sr, status="open")
             groups = _load_h4_groups(sr, getattr(a, "db", None), open_items, strict=True)
@@ -3469,8 +4122,17 @@ def run_hitl(a, *, warnings: list[str] | None = None):
                 for child in grp["items"]:
                     if child["item_id"] == item["id"]:
                         superseded_for_child = list(child.get("superseded_ids") or [])
+            if choice_norm == "rework":
+                rw_payload = _build_h4_rework_payload(
+                    sr, item, text=a.text, by=a.by,
+                    auto_rework=not bool(getattr(a, "no_auto_rework", False)),
+                )
+                meta = {**(meta or {}), "rework_requested": rw_payload}
         result = hitl_items.answer(
             sr, a.item_id, a.choice, text=a.text, by=a.by, confirmed=a.confirm, meta=meta, **ctx)
+        if rw_payload is not None:
+            _persist_run_rework_requested(sr, rw_payload.get("run_id"), rw_payload)
+            result["rework_requested"] = rw_payload
         if superseded_for_child:
             result["superseded_closed"] = _close_superseded_h4(sr, superseded_for_child, a.by)
         return result
@@ -4766,7 +5428,7 @@ def main(argv=None) -> int:
             delivery_audit_mod.DeliveryAuditError) as exc:
         extra = getattr(exc, "extra", None) or {}
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **extra}})
-        if exc.code in ("lease_held", "lease_needed", "request_conflict", "request_in_progress"):
+        if exc.code in ("lease_held", "lease_needed", "request_conflict", "request_in_progress", "partial_conflict"):
             return EXIT_CONFLICT
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except (work_items.WorkItemError, gates.GateError, cfg.ConfigError, decision_check.DecisionCheckError,

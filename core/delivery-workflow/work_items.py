@@ -2172,6 +2172,20 @@ class WorkItems:
                             out[edge["dst"]] = fb_data
         return out
 
+    def _visible_projects(self) -> set[str | None] | None:
+        """Projects visible to this queue: current project, shared `loome` harness, and any configured extras."""
+        if not self.project:
+            return None
+        allowed: set[str | None] = {None, self.project, "loome"}
+        if isinstance(self.delivery_cfg, dict):
+            for key in ("projects", "harness_projects"):
+                extra = self.delivery_cfg.get(key)
+                if isinstance(extra, list):
+                    for proj in extra:
+                        if isinstance(proj, str) and proj.strip():
+                            allowed.add(proj.strip())
+        return allowed
+
     # -- reads
     def all(self) -> list[dict]:
         try:
@@ -2182,8 +2196,16 @@ class WorkItems:
             raise
         fb_map = self._feedback_map()
         items = [normalize(r, fb_map.get(r["id"]))[0] for r in recs]
-        if self.project:
-            items = [i for i in items if store_model.matches_project(i, self.project, allow_unscoped=True)]
+        visible = self._visible_projects()
+        if visible is not None:
+            items = [
+                i for i in items
+                if any(
+                    store_model.matches_project(i, proj, allow_unscoped=(proj == self.project))
+                    for proj in visible
+                    if proj is not None
+                )
+            ]
         return items
 
     def load(self, ref: str) -> tuple[dict, int]:

@@ -1426,6 +1426,61 @@ def _item_origin(run_id: str, mode: str = "question") -> dict:
 # -- HITL items opened by the tick -----------------------------------------------------------
 
 
+def _collect_h4_git_stats(
+    targets: list[dict],
+    *,
+    default_branch: str | None = None,
+    default_base: str | None = None,
+) -> list[dict[str, Any]]:
+    """Collect structured per-repo git diff stats from target repo refs so H4 never depends on live worktrees."""
+    out: list[dict[str, Any]] = []
+    for t in targets:
+        if not isinstance(t, dict):
+            continue
+        repo_p = t.get("repo")
+        branch = t.get("branch") or default_branch
+        if not (repo_p and branch):
+            continue
+        tip = _branch_head_sha(repo_p, branch)
+        if not tip:
+            continue
+        base_ref = t.get("base") or default_base
+        files_changed = 0
+        insertions = 0
+        deletions = 0
+        commits_ahead: int | None = None
+        if isinstance(base_ref, str) and base_ref.strip():
+            base_s = base_ref.strip()
+            numstat = _git(repo_p, "diff", "--numstat", f"{base_s}..{tip}", timeout=15)
+            if numstat is not None and numstat.returncode == 0:
+                for ln in numstat.stdout.splitlines():
+                    parts = ln.split("\t")
+                    if len(parts) < 3:
+                        continue
+                    files_changed += 1
+                    if parts[0].isdigit():
+                        insertions += int(parts[0])
+                    if parts[1].isdigit():
+                        deletions += int(parts[1])
+            ahead_res = _git(repo_p, "rev-list", "--count", f"{base_s}..{tip}", timeout=15)
+            if ahead_res is not None and ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit():
+                commits_ahead = int(ahead_res.stdout.strip())
+        entry: dict[str, Any] = {
+            "repo": str(t.get("name") or Path(str(repo_p)).name or repo_p),
+            "branch": str(branch),
+            "commit": tip,
+            "files_changed": files_changed,
+            "insertions": insertions,
+            "deletions": deletions,
+        }
+        if isinstance(base_ref, str) and base_ref.strip():
+            entry["base_ref"] = base_ref.strip()
+        if commits_ahead is not None:
+            entry["commits_ahead"] = commits_ahead
+        out.append(entry)
+    return out
+
+
 class _Items:
     """Opens HITL items and hands them to `hitl.notify` (queued; `hitl.flush` sends them together), unless `notify=False` is passed to record a silent local item."""
 
@@ -1727,14 +1782,68 @@ class _Items:
         h4_targets = (
             list(changed)
             if changed
-            else ([{"repo": repo, "branch": row.get("branch")}] if repo else [])
+            else ([{"repo": repo, "branch": row.get("branch"), "base": base}] if repo else [])
         )
         fail_code = str(fail_obj["code"]).strip() if (fail_obj is not None and fail_obj.get("code")) else None
         wi_ref = str(row.get("work_item_ref") or row["run_id"])
         bhead = _branch_heads_binding(h4_targets)
         rev_status = str(review_info["review_status"]) if isinstance(review_info, dict) and review_info.get("review_status") else None
-        rev_path = str(review_info["review_path"]) if isinstance(review_info, dict) and review_info.get("review_path") else None
+        rev_path = (
+            (str(review_info["review_path"]) if isinstance(review_info, dict) and review_info.get("review_path") else None)
+            or (str(fail_obj["review"]) if isinstance(fail_obj, dict) and fail_obj.get("review") else None)
+            or (str(accepted["review"]) if isinstance(accepted, dict) and accepted.get("review") else None)
+            or (_ap(_sa(row)).get("review") if isinstance(_ap(_sa(row)).get("review"), str) else None)
+        )
         body_text = run_outcome.body(outcome or _outcome(self.sr, row), None, details + state)
+        h4_structured: dict[str, Any] = {}
+        if fail_obj is not None:
+            h4_structured["apply_status"] = {
+                "code": fail_code or "",
+                "detail": str(fail_obj.get("detail") or ""),
+                "safety_paths": bool(fail_obj.get("safety_paths") or fail_code == "safety_path_requires_human"),
+                "not_applied": not bool(fail_obj.get("sha")),
+                "review_must_fix": fail_code == "review_must_fix",
+            }
+        elif accepted is not None and accepted.get("pre_review") and accepted.get("ok") is True:
+            h4_structured["apply_status"] = {
+                "state": "not_applied",
+                "code": "pre_review_clean",
+                "reason": "waiting for human acceptance",
+                "not_applied": True,
+            }
+        fail_is_review = bool(
+            fail_code and (
+                fail_code.startswith("review_")
+                or fail_code in ("must_fix", "malformed", "empty", "quota", "timeout", "unavailable")
+            )
+        )
+        rev_code = (
+            fail_code
+            if fail_is_review
+            else (
+                rev_status
+                or ("clean" if (isinstance(accepted, dict) and accepted.get("pre_review") and accepted.get("ok") is True) else None)
+            )
+        )
+        mf_items = read_review_must_fix_items(self.sr, rev_path) if isinstance(rev_path, str) and rev_path else []
+        if rev_code or mf_items:
+            mf_summary = [
+                (f"{m['location']}: {m['issue']}" if m.get("location") else m.get("issue", ""))
+                for m in mf_items[:3]
+                if m.get("location") or m.get("issue")
+            ]
+            h4_structured["review"] = {
+                **({"code": str(rev_code)} if rev_code else {}),
+                "must_fix_count": len(mf_items),
+                "must_fix_summary": mf_summary,
+                **({"detail": str(fail_obj.get("detail") or "")} if fail_is_review and isinstance(fail_obj, dict) and fail_obj.get("detail") else {}),
+            }
+        if not plain_workspace and h4_targets:
+            h4_git_stats = _collect_h4_git_stats(
+                h4_targets, default_branch=row.get("branch"), default_base=base,
+            )
+            if h4_git_stats:
+                h4_structured["git_stats"] = h4_git_stats
         h4_payload = {
             "kind": "h4_branch_ready",
             "run_id": row["run_id"],
@@ -1776,6 +1885,7 @@ class _Items:
                 error_code=fail_code,
                 review_status=rev_status,
                 review_path=rev_path,
+                **h4_structured,
             )
         norm_rs = (rev_status or "").strip().lower()
         rev_cls = structured_hitl.classify_review_code(rev_status)
@@ -1819,6 +1929,7 @@ class _Items:
                 branch_head=bhead,
                 review_status=rev_status,
                 review_path=rev_path,
+                **h4_structured,
             )
         return self.request_acceptance(
             work_item_id=wi_ref,
@@ -1835,15 +1946,27 @@ class _Items:
             payload=h4_payload,
             review_status=rev_status,
             review_path=rev_path,
+            **h4_structured,
         )
 
     def gate(self, row: dict, denials: list[dict]) -> dict:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
         lines = []
+        structured_denials: list[dict[str, Any]] = []
         for d in denials:
             parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("kind", "command_prefix", "path_class") if d.get(k)]
             lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
                          + (f": {', '.join(parts)}" if parts else ""))
+            structured_denials.append({
+                "tool": str(d.get("tool") or "?"),
+                **({"class": str(d["_class"])} if d.get("_class") else {}),
+                **({"source": str(d["source"])} if d.get("source") else {}),
+                **{
+                    k: str(d[k])
+                    for k in ("kind", "command_prefix", "path_class", "path", "url", "pattern", "target", "detail")
+                    if d.get(k)
+                },
+            })
         ref = self.ref(row)
         structured_denials = [
             {
@@ -1875,7 +1998,8 @@ class _Items:
                     "do not": {"label": "不要绕过", "effect": "记录「不要绕过」，保留现有限制，不授权也不重试。", "reversible": True, "next": "无"},
                 },
             },
-            run_id=row["run_id"], branch_head=_branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")))
+            run_id=row["run_id"], branch_head=_branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")),
+            denials=structured_denials)
 
 
 GATED_KINDS = ("outside-path", "network", "push", "credential")  # structural `kind`s the owner must hear about
@@ -3314,6 +3438,546 @@ def _take_answer(sr: Path, row: dict) -> dict | None:
     return item
 
 
+def _is_h4_hitl_item(item: dict) -> bool:
+    """True for H4 acceptance items (including legacy ones without explicit `gate='H4'`)."""
+    gate = item.get("gate")
+    if gate == "H4":
+        return True
+    return not gate and item.get("hitl_type") == "acceptance_release"
+
+
+def _h4_items(sr: Path) -> dict[str, dict]:
+    return {i["id"]: i for i in hitl.list_items(sr, status=None) if _is_h4_hitl_item(i)}
+
+
+def _unconsumed_h4_reworks_for_run(sr: Path, run_id: str) -> list[dict]:
+    """Return closed, unconsumed non-protected H4 items answered `rework` for `run_id` (oldest first)."""
+    out = [
+        i for i in hitl.list_items(sr, status="closed")
+        if _is_h4_hitl_item(i)
+        and not _is_protected_h4(i)
+        and i.get("answer") == "rework"
+        and not i.get("consumed")
+        and (i.get("origin") or {}).get("kind") == "run"
+        and (i.get("origin") or {}).get("run_id") == run_id
+    ]
+    out.sort(key=lambda i: (i.get("updated_at") or "", i.get("created_at") or "", i["id"]))
+    return out
+
+
+def _has_pending_h4_rework(sr: Path, row: dict) -> bool:
+    """True when `row` has an unconsumed H4 `rework` answer that has not opted out of auto-rework."""
+    items = _unconsumed_h4_reworks_for_run(sr, row["run_id"])
+    if items:
+        latest = items[-1]
+        rw_meta = (latest.get("answer_meta") or {}).get("rework_requested")
+        if isinstance(rw_meta, dict) and rw_meta.get("auto_rework") is False:
+            return False
+        return True
+    rw_ap = _ap(_sa(row)).get("rework_requested")
+    return isinstance(rw_ap, dict) and rw_ap.get("auto_rework", True) is not False
+
+
+def _recreate_branch_workspace(
+    sr: Path,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    targets: list[dict],
+    *,
+    tag: str = "rw",
+) -> tuple[str, list[dict]] | None:
+    """Recreate a clean, remoteless clone workspace from existing local branch ref(s) in target repo(s).
+
+    Records `brought_back_shas` for each target so subsequent commits or rebases bring back cleanly
+    without false `branch_exists` conflicts. Returns `(worktree_path, cloned_entries)` or `None`.
+    """
+    if not targets:
+        return None
+    resolved_targets: list[tuple[dict, str]] = []
+    for t in targets:
+        repo = t.get("repo")
+        branch = t.get("branch") or row.get("branch")
+        if not (repo and branch and Path(repo).is_dir()):
+            return None
+        if not is_safe_branch_name(str(branch)) or str(branch) == "main":
+            return None
+        tip_sha = _branch_head_sha(repo, branch)
+        if not tip_sha:
+            return None
+        resolved_targets.append(({**t, "repo": str(repo), "branch": str(branch)}, tip_sha))
+
+    wt_root = ensure_worktrees_dir(sr)
+    item = ap.get("item") if isinstance(ap.get("item"), dict) else {}
+    key = _slug(str(item.get("alias") or item.get("id") or row.get("work_item_ref") or row["run_id"]))
+    suffix = uuid.uuid4().hex[:6]
+
+    def _checkout_target(repo_path: Path, clone_dir: Path, branch: str, tip_sha: str) -> bool:
+        _clone_local_no_hardlinks(repo_path, clone_dir)
+        _git(clone_dir, "remote", "remove", "origin")
+        made = _git(clone_dir, "checkout", "-q", "-B", branch, tip_sha, timeout=300)
+        if made is None or made.returncode != 0:
+            return False
+        remotes = _git(clone_dir, "for-each-ref", "--format=%(refname)", "refs/remotes")
+        if remotes is None or remotes.returncode != 0 or remotes.stdout.strip():
+            return False
+        _ignore_result(clone_dir)
+        return True
+
+    def _resolve_entry_base(repo_path: Path, target: dict, tip_sha: str) -> str:
+        existing_base = target.get("base") or ap.get("base")
+        if isinstance(existing_base, str) and existing_base.strip():
+            chk = _git(repo_path, "cat-file", "-e", f"{existing_base.strip()}^{{commit}}")
+            if chk is not None and chk.returncode == 0:
+                return existing_base.strip()
+        base_branch = str(target.get("base_branch") or ap.get("base_branch") or "main").strip() or "main"
+        for cand in (f"refs/heads/{base_branch}", "refs/heads/main", "refs/heads/master"):
+            mb = _git(repo_path, "merge-base", cand, tip_sha)
+            if mb is not None and mb.returncode == 0 and mb.stdout.strip():
+                return mb.stdout.strip()
+        return tip_sha
+
+    if len(resolved_targets) == 1:
+        target, tip_sha = resolved_targets[0]
+        repo_path = Path(target["repo"])
+        repo_label = target.get("name") or repo_path.name or "repo"
+        wt_dir = wt_root / f"{_slug(str(repo_label))}-{key}-{tag}-{suffix}"
+        try:
+            if not _checkout_target(repo_path, wt_dir, target["branch"], tip_sha):
+                shutil.rmtree(wt_dir, ignore_errors=True)
+                return None
+            dir_id = _directory_id(wt_dir)
+            if not dir_id:
+                shutil.rmtree(wt_dir, ignore_errors=True)
+                return None
+        except Exception:  # noqa: BLE001
+            shutil.rmtree(wt_dir, ignore_errors=True)
+            return None
+        base_sha = _resolve_entry_base(repo_path, target, tip_sha)
+        cloned_entry = {
+            "name": target.get("name") or repo_path.name,
+            "repo": str(repo_path),
+            "clone": str(wt_dir),
+            "branch": target["branch"],
+            "base": base_sha,
+            **({"base_branch": target["base_branch"]} if target.get("base_branch") else {}),
+        }
+        sa["cwd"] = str(wt_dir)
+        sa["directory_id"] = dir_id
+        sa["write_access"] = True
+        sa["dev_run"] = True
+        sa.setdefault("task_type", "implement")
+        sa.setdefault("timeout", DEV_TIMEOUT)
+        ap["repo"] = str(repo_path)
+        ap["clone"] = str(wt_dir)
+        ap["base"] = base_sha
+        if target.get("base_branch"):
+            ap["base_branch"] = target["base_branch"]
+        if isinstance(ap.get("repos"), list):
+            ap["repos"] = [cloned_entry]
+        _record_brought_back(ap, str(repo_path), tip_sha, clone_sha=tip_sha)
+        return str(wt_dir), [cloned_entry]
+
+    wt_dir = wt_root / f"multi-{key}-{tag}-{suffix}"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    cloned_entries: list[dict] = []
+    used_slugs: set[str] = set()
+    try:
+        for target, tip_sha in resolved_targets:
+            repo_path = Path(target["repo"])
+            repo_label = str(target.get("name") or repo_path.name or "repo")
+            clone_dir = wt_dir / _unique_slug(repo_label, used_slugs)
+            if not _checkout_target(repo_path, clone_dir, target["branch"], tip_sha):
+                raise AutopilotError("branch checkout failed", "clone_failed")
+            base_sha = _resolve_entry_base(repo_path, target, tip_sha)
+            cloned_entries.append({
+                "name": repo_label,
+                "repo": str(repo_path),
+                "clone": str(clone_dir),
+                "branch": target["branch"],
+                "base": base_sha,
+                **({"base_branch": target["base_branch"]} if target.get("base_branch") else {}),
+            })
+            _record_brought_back(ap, str(repo_path), tip_sha, clone_sha=tip_sha)
+        dir_id = _directory_id(wt_dir)
+        if not dir_id:
+            raise AutopilotError("cannot identify recreated worktree", "head_unreadable")
+    except Exception:  # noqa: BLE001
+        shutil.rmtree(wt_dir, ignore_errors=True)
+        return None
+    sa["cwd"] = str(wt_dir)
+    sa["directory_id"] = dir_id
+    sa["write_access"] = True
+    sa["dev_run"] = True
+    sa.setdefault("task_type", "implement")
+    sa.setdefault("timeout", DEV_TIMEOUT)
+    ap["repos"] = cloned_entries
+    return str(wt_dir), cloned_entries
+
+
+def _ensure_branch_workspace(
+    sr: Path,
+    row: dict,
+    sa: dict,
+    ap: dict,
+    targets: list[dict],
+    *,
+    tag: str = "rw",
+) -> tuple[str, list[dict], bool] | None:
+    """Reuse an intact, clean, remoteless, up-to-date worktree matching `targets`, or recreate from branch."""
+    if _head_code(row) is None:
+        existing_entries = _repo_entries(row, ap)
+        expected_pairs = {
+            (str(Path(t["repo"]).resolve()), str(t.get("branch") or row.get("branch") or ""))
+            for t in targets
+            if t.get("repo") and (t.get("branch") or row.get("branch"))
+        }
+        actual_pairs = {
+            (str(Path(e["repo"]).resolve()), str(e.get("branch") or ""))
+            for e in existing_entries
+            if e.get("repo") and e.get("branch")
+        }
+        if existing_entries and len(existing_entries) == len(targets) and actual_pairs == expected_pairs:
+            all_synced = True
+            for e in existing_entries:
+                repo_p, clone_p, br = e.get("repo"), e.get("clone"), e.get("branch")
+                if not (repo_p and clone_p and br and Path(clone_p).is_dir()):
+                    all_synced = False
+                    break
+                repo_tip = _branch_head_sha(repo_p, br)
+                clone_head = _git(clone_p, "rev-parse", "HEAD")
+                clone_status = _git(clone_p, "status", "--porcelain")
+                clone_remotes = _git(clone_p, "for-each-ref", "--format=%(refname)", "refs/remotes")
+                if (
+                    not repo_tip
+                    or clone_head is None or clone_head.returncode != 0 or clone_head.stdout.strip() != repo_tip
+                    or clone_status is None or clone_status.returncode != 0 or bool(clone_status.stdout.strip())
+                    or clone_remotes is None or clone_remotes.returncode != 0 or bool(clone_remotes.stdout.strip())
+                ):
+                    all_synced = False
+                    break
+            if all_synced:
+                for e in existing_entries:
+                    tip = _branch_head_sha(e["repo"], e["branch"])
+                    if tip:
+                        _record_brought_back(ap, str(e["repo"]), tip, clone_sha=tip)
+                return str(row["worktree"]), existing_entries, False
+    recreated = _recreate_branch_workspace(sr, row, sa, ap, targets, tag=tag)
+    if recreated is None:
+        return None
+    wt_path, entries = recreated
+    return wt_path, entries, True
+
+
+def _original_task_prompt(sa: dict, ap: dict, row: dict) -> str:
+    """Recover the original task prompt from disk, or synthesize a structured brief from `ap['item']`."""
+    for key_path in (ap.get("orig_prompt_file"), sa.get("prompt_file")):
+        if not key_path:
+            continue
+        try:
+            pf = Path(key_path)
+            if pf.is_file() and not pf.is_symlink():
+                content = pf.read_text(encoding="utf-8").strip()
+                if content:
+                    return content
+        except (OSError, TypeError, ValueError):
+            continue
+    item = ap.get("item") if isinstance(ap.get("item"), dict) else {}
+    ref = str(item.get("alias") or item.get("id") or row.get("work_item_ref") or row["run_id"])
+    item_type = _item_type(item) or "work"
+    title = str(item.get("title") or ref)
+    summary = f"Summary: {item['summary']}\n" if item.get("summary") else ""
+    return BACKGROUND_PROMPT.format(ref=ref, type=item_type, title=title, summary=summary)
+
+
+def _format_must_fix_items(must_fix_items: list[dict[str, str]]) -> str:
+    lines: list[str] = []
+    for item in must_fix_items[:20]:
+        if not isinstance(item, dict):
+            continue
+        loc = str(item.get("location") or "").strip()[:200]
+        issue = str(item.get("issue") or "").strip()[:600]
+        if loc or issue:
+            lines.append(f"- {loc}: {issue}" if loc else f"- {issue}")
+    text = "\n".join(lines)
+    return hitl.redact(text, AUTO_CONTINUE_MAX_DETAIL) if text else ""
+
+
+def _h4_rework_prompt(
+    rework_payload: dict,
+    must_fix_items: list[dict[str, str]],
+    *,
+    failure_code: str | None = None,
+    review_path: str | None = None,
+) -> str:
+    """Build the structured worker prompt for an H4 `rework` continuation."""
+    lines = [
+        "Owner requested rework on H4 acceptance (`rework_requested`).",
+        "Address every item below on the existing branch, run the relevant tests to verify, "
+        "commit your changes locally, and finish cleanly with `left: []`.",
+    ]
+    if failure_code == "rebase_conflict":
+        lines.extend([
+            "",
+            "The branch also needs a clean rebase onto the latest base branch (`refs/loome/rebase-base` has been prepared).",
+            "Run `git rebase refs/loome/rebase-base` directly inside this worktree (do NOT run `git fetch`, "
+            "do NOT add git remotes, and do NOT create `refs/remotes/*`), resolve conflicts preserving both sides' intent, "
+            "and verify tests pass.",
+        ])
+    answer_text = hitl.redact(str(rework_payload.get("answer_text") or "").strip(), AUTO_CONTINUE_MAX_DETAIL)
+    if answer_text:
+        lines.extend(["", "Owner rework instructions:", answer_text])
+    findings_text = _format_must_fix_items(must_fix_items)
+    if findings_text:
+        lines.extend(["", "Structured review must-fix items:", findings_text])
+    if review_path:
+        lines.extend(["", f"Review record: {review_path}"])
+    lines.extend([
+        "",
+        "Rules stay the same: do not push, merge, deploy, or send anything outside this worktree.",
+    ])
+    return "\n".join(lines)
+
+
+def _answered_h4_rework(
+    sr: Path,
+    store: RunStore,
+    cfg: dict | None,
+    out: dict,
+    now: dt.datetime,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+    run_ids: list[str] | set[str] | None = None,
+) -> bool:
+    """Consume H4 `rework` answers (`rework_requested`) by recreating a clean worktree from the
+    existing branch if needed, injecting structured feedback + review must-fix items, and queueing
+    the rework run so it flows back through tests, independent review, and `self-apply`."""
+    allowed_ids = set(run_ids) if run_ids is not None else None
+    by_run: dict[str, list[dict]] = {}
+    for item in hitl.list_items(sr, status="closed"):
+        if (
+            not _is_h4_hitl_item(item)
+            or _is_protected_h4(item)
+            or item.get("answer") != "rework"
+            or item.get("consumed")
+        ):
+            continue
+        origin = item.get("origin") or {}
+        if origin.get("kind") != "run" or not origin.get("run_id"):
+            continue
+        rid = str(origin["run_id"])
+        if allowed_ids is not None and rid not in allowed_ids:
+            continue
+        by_run.setdefault(rid, []).append(item)
+
+    # Also catch any run carrying an explicit structured `rework_requested` state on the row itself.
+    for st in ("ready", "done"):
+        for row in _target_rows(store, st, run_ids):
+            rw_ap = _ap(_sa(row)).get("rework_requested")
+            if isinstance(rw_ap, dict) and row["run_id"] not in by_run:
+                by_run[row["run_id"]] = []
+
+    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+    for rid, h4_list in by_run.items():
+        h4_list.sort(key=lambda i: (i.get("updated_at") or "", i.get("created_at") or "", i["id"]))
+        latest_h4 = h4_list[-1] if h4_list else None
+        row = store.get_run(rid)
+        if row is None:
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        if row.get("status") not in ("ready", "done"):
+            continue
+        if ap.get("custody") in excluded_custody or ap.get("self_apply_pending") or _effective_liveness(row) != "exited":
+            continue
+
+        rw_from_meta = (
+            (latest_h4.get("answer_meta") or {}).get("rework_requested")
+            if isinstance(latest_h4, dict) else None
+        )
+        rw_from_ap = ap.get("rework_requested")
+        rw_payload = dict(
+            rw_from_meta if isinstance(rw_from_meta, dict)
+            else (rw_from_ap if isinstance(rw_from_ap, dict) else {})
+        )
+        if latest_h4 is not None and not rw_payload.get("answer_text"):
+            rw_payload["answer_text"] = str(latest_h4.get("answer_text") or "").strip()
+        if latest_h4 is not None and not rw_payload.get("hitl_id"):
+            rw_payload["hitl_id"] = latest_h4["id"]
+
+        # Honor explicit opt-out (`--no-auto-rework`): mark consumed without queueing a rework run.
+        if rw_payload.get("auto_rework") is False:
+            if isinstance(ap.get("rework_requested"), dict):
+                next_sa = copy.deepcopy(sa)
+                _ap(next_sa).pop("rework_requested", None)
+                store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa)
+            for h in h4_list:
+                hitl.mark_consumed(sr, h["id"])
+            out.setdefault("rework_skipped", []).append({
+                "run_id": rid,
+                "hitl_id": latest_h4["id"] if latest_h4 else None,
+                "reason": "opt_out",
+            })
+            continue
+
+        targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
+        if not targets:
+            out["warnings"].append(f"{rid}: h4 rework skipped (no target repository/branch)")
+            continue
+        if _all_branches_merged_into_base(targets):
+            if isinstance(ap.get("rework_requested"), dict):
+                next_sa = copy.deepcopy(sa)
+                _ap(next_sa).pop("rework_requested", None)
+                store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa)
+            for h in h4_list:
+                hitl.mark_consumed(sr, h["id"])
+            out.setdefault("rework_skipped", []).append({
+                "run_id": rid,
+                "hitl_id": latest_h4["id"] if latest_h4 else None,
+                "reason": "already_merged",
+            })
+            continue
+        if not all(_branch_head_sha(t.get("repo"), t.get("branch")) is not None for t in targets):
+            if isinstance(ap.get("rework_requested"), dict):
+                next_sa_clr = copy.deepcopy(sa)
+                _ap(next_sa_clr).pop("rework_requested", None)
+                store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa_clr)
+            for h in h4_list:
+                hitl.mark_consumed(sr, h["id"])
+            try:
+                hitl.record_ops_recovery(
+                    sr,
+                    code="rework_branch_missing",
+                    title=f"H4 rework skipped: branch missing for {row.get('work_item_ref') or rid}",
+                    detail="One or more target branches no longer exist in their repository.",
+                    source="h4_rework",
+                    action="manual_recovery",
+                    work_item_id=row.get("work_item_ref"),
+                    run_id=rid,
+                    now=now,
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            out.setdefault("rework_skipped", []).append({
+                "run_id": rid,
+                "hitl_id": latest_h4["id"] if latest_h4 else None,
+                "reason": "branch_missing",
+            })
+            out["warnings"].append(f"{rid}: h4 rework skipped (branch missing in target repository)")
+            continue
+
+        next_sa = copy.deepcopy(sa)
+        next_ap = _ap(next_sa)
+        ensured = _ensure_branch_workspace(sr, row, next_sa, next_ap, targets, tag="rw")
+        if ensured is None:
+            out["warnings"].append(f"{rid}: h4 rework failed to prepare workspace from branch")
+            continue
+        new_wt, cloned_entries, recreated = ensured
+
+        failure_code = _h4_failure_code(latest_h4) if latest_h4 is not None else None
+        if failure_code == "rebase_conflict":
+            rebase_err: str | None = None
+            for entry in cloned_entries:
+                rebase_err = _prepare_rebase_base_ref(
+                    entry["clone"],
+                    entry["repo"],
+                    base_branch=str(entry.get("base_branch") or next_ap.get("base_branch") or "").strip(),
+                )
+                if rebase_err is not None:
+                    break
+            if rebase_err is not None:
+                if recreated and _inside(sr, new_wt):
+                    shutil.rmtree(new_wt, ignore_errors=True)
+                out["warnings"].append(f"{rid}: h4 rework rebase base prep failed ({rebase_err})")
+                continue
+            next_ap["last_continue_reason"] = "rebase_conflict"
+            next_ap["allow_rebase_update"] = True
+
+        review_path = rw_payload.get("review_path") or ap.get("review")
+        if not review_path and isinstance(ap.get("reviews"), list) and ap["reviews"]:
+            review_path = ap["reviews"][-1]
+        raw_mf = rw_payload.get("must_fix")
+        must_fix_items = (
+            [m for m in raw_mf if isinstance(m, dict)]
+            if isinstance(raw_mf, list) and raw_mf
+            else read_review_must_fix_items(sr, review_path)
+        )
+        rework_body = _h4_rework_prompt(
+            rw_payload, must_fix_items, failure_code=failure_code, review_path=review_path,
+        )
+        use_resume = (not recreated) and bool(_session(row))
+        if use_resume:
+            prompt_text = _resume_text(next_ap, rework_body)
+            resume_reason = "h4_rework"
+            new_session_id = row.get("session_id")
+        else:
+            orig_task = _original_task_prompt(sa, ap, row)
+            if sa.get("prompt_file") and "orig_prompt_file" not in next_ap:
+                next_ap["orig_prompt_file"] = sa["prompt_file"]
+            prompt_text = _resume_text(next_ap, RESUME_PREAMBLE, orig_task, rework_body)
+            resume_reason = "restart"
+            new_session_id = None
+            next_sa.pop("session_id", None)
+
+        rework_num = int(ap.get("rework_count") or 0) + 1
+        prompt_path = _prompt_file(sr, f"{rid}-rework{rework_num}", prompt_text)
+        next_sa["sandbox"] = bool((cfg or {}).get("sandbox", False))
+        next_ap["rework_count"] = rework_num
+        next_ap["last_rework"] = {
+            "hitl_id": latest_h4["id"] if latest_h4 else None,
+            "at": _iso(now),
+            "must_fix_count": len(must_fix_items),
+            "worktree_recreated": recreated,
+        }
+        next_ap["resume"] = {
+            "prompt_file": prompt_path,
+            "reason": resume_reason,
+            **({"auto_continue": True} if resume_reason == "restart" else {}),
+        }
+        for stale_key in (
+            "processed", "accepted", "pre_review", "review", "reviews", "safety_paths", "auto_accept",
+            "auto_continue_stopped", "auto_continue_blocked_reason", "auto_continue_not_resumable",
+            "auto_continue_history", "h4_recovery_requeued", "cleaned", "save", "hold_messages",
+            "denials_gate_raised", "rework_requested", "reconciler_attempts",
+        ):
+            next_ap.pop(stale_key, None)
+
+        transitioned = store.transition(
+            rid,
+            [row["status"]],
+            "queued",
+            worktree=new_wt,
+            session_id=new_session_id,
+            error_code=None,
+            error_detail=None,
+            wait_reason=None,
+            resume_after=None,
+            start_args=next_sa,
+            exclude_custody=excluded_custody,
+        )
+        if not transitioned:
+            if recreated and _inside(sr, new_wt):
+                shutil.rmtree(new_wt, ignore_errors=True)
+            continue
+
+        for h in h4_list:
+            hitl.mark_consumed(sr, h["id"])
+        wake.drop(sr, f"h4-rework-{rid}")
+        _log(
+            sr, "h4_rework_queued", run_id=rid,
+            hitl_id=latest_h4["id"] if latest_h4 else None,
+            worktree_recreated=recreated, must_fix_count=len(must_fix_items),
+        )
+        out["requeued"].append({
+            "run_id": rid,
+            "reason": "h4_rework",
+            "hitl_id": latest_h4["id"] if latest_h4 else None,
+            "worktree_recreated": recreated,
+        })
+        if h4_list:
+            out["answered"].append({"run_id": rid, "items": [h["id"] for h in h4_list]})
+    return True
+
+
 def _h6_items(sr: Path) -> dict[str, dict]:
     return {i["id"]: i for i in hitl.list_items(sr, status=None) if i.get("gate") == "H6"}
 
@@ -4723,6 +5387,517 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                     hitl.resolve_ops_recovery(sr, rec["id"], reason=resolve_reason, by="autopilot")
                 except Exception:  # noqa: BLE001
                     pass
+
+
+_RECONCILABLE_STALE_CODES = frozenset({"rebase_conflict", "review_malformed", "main_not_synced"})
+
+
+_PROTECTED_ESCALATION_PREFIXES = (
+    "hard_gate:",
+    "post_merge_sha",
+    "outcome_asks:",
+    "gate_raised",
+    "safety_path",
+)
+
+
+def _is_protected_escalated_reason(escalated_reason: Any) -> bool:
+    if not escalated_reason:
+        return False
+    return str(escalated_reason).strip().startswith(_PROTECTED_ESCALATION_PREFIXES)
+
+
+def _is_stale_escalated_reason(escalated_reason: str | None, rec_code: str | None) -> bool:
+    """True when a historical `escalated_reason` on `rec_code` was superseded by newer self-healing rules.
+
+    Never returns True for genuine hard gates, post-merge failures, or explicit human questions."""
+    if not rec_code or rec_code not in _RECONCILABLE_STALE_CODES:
+        return False
+    if rec_code in failure_triage.HARD_GATE_ERROR_CODES:
+        return False
+    if not escalated_reason:
+        return True
+    reason = str(escalated_reason).strip()
+    if _is_protected_escalated_reason(reason):
+        return False
+    if reason in (f"non_retryable:{rec_code}", f"non_recoverable:{rec_code}"):
+        return True
+    if rec_code == "review_malformed" and reason == "fetch_retries_exhausted":
+        return True
+    if rec_code == "rebase_conflict" and reason in (
+        "rebase_base_missing_target",
+        "head_code:head_unreadable",
+        "missing_session",
+        "cwd_unreadable",
+        "cwd_mismatch",
+        "auto_continue_blocked",
+    ):
+        return True
+    return False
+
+
+def _auto_heal_main_not_synced(
+    repo: str | Path,
+    *,
+    sr: Path | None = None,
+    repo_name: str | None = None,
+    allow_push: bool | None = None,
+) -> dict[str, Any]:
+    """Safely reconcile local `main` with `origin/main` when the checkout is on `main` and clean.
+
+    - Behind `origin/main`: `git merge --ff-only FETCH_HEAD`.
+    - Ahead of `origin/main` (only when push is authorized: loome checkout or auto_accept enabled):
+      `git push origin main:refs/heads/main`.
+    - Diverged cleanly (only when push is authorized): rebase in a temporary detached worktree,
+      verify `HEAD == "main"` + clean checkout + unchanged `main` under `self-apply.lock`,
+      save a backup ref (fail-closed), push, re-verify clean `HEAD == "main"`, then reset `main`.
+    Never touches dirty checkouts or non-`main` HEADs; never force-pushes.
+    """
+    import self_apply as self_apply_mod
+
+    repo_path = Path(repo)
+    if not repo_path.is_dir():
+        return {"ok": False, "code": "repo_missing", "detail": f"missing repo {repo_path}"}
+
+    if allow_push is not None:
+        can_push = bool(allow_push)
+    else:
+        can_push = bool(
+            self_apply_mod.is_loome_checkout(repo_path)
+            or _auto_accept_policy({"repo": str(repo_path), "name": repo_name}).get("enabled")
+        )
+    lock_path = (Path(sr) / "autopilot" / "self-apply.lock") if sr is not None else None
+
+    def _verify_clean_main(expected_sha: str | None = None) -> dict[str, Any] | None:
+        head = _git(repo_path, "symbolic-ref", "--short", "-q", "HEAD")
+        if head is None or head.returncode != 0 or head.stdout.strip() != "main":
+            return {"ok": False, "code": "main_not_checked_out", "detail": "checkout is not on main"}
+        status = _git(repo_path, "status", "--porcelain")
+        if status is None or status.returncode != 0 or status.stdout.strip():
+            return {"ok": False, "code": "main_dirty", "detail": "checkout has uncommitted or untracked files"}
+        if expected_sha is not None:
+            cur = _git(repo_path, "rev-parse", "refs/heads/main")
+            if cur is None or cur.returncode != 0 or cur.stdout.strip() != expected_sha:
+                return {"ok": False, "code": "main_moved", "detail": "local main changed while reconciling"}
+        return None
+
+    with self_apply_mod._optional_lock(lock_path):
+        problem = _verify_clean_main()
+        if problem is not None:
+            return problem
+        fetched = _git(repo_path, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", "main", timeout=120)
+        if fetched is None or fetched.returncode != 0:
+            detail = (fetched.stderr or fetched.stdout or "fetch failed").strip()[:200] if fetched else "fetch failed"
+            return {"ok": False, "code": "fetch_failed", "detail": detail}
+        main_res = _git(repo_path, "rev-parse", "refs/heads/main")
+        orig_res = _git(repo_path, "rev-parse", "FETCH_HEAD")
+        if main_res is None or main_res.returncode != 0 or orig_res is None or orig_res.returncode != 0:
+            return {"ok": False, "code": "main_not_synced", "detail": "cannot resolve main or FETCH_HEAD"}
+        main_sha = main_res.stdout.strip()
+        origin_sha = orig_res.stdout.strip()
+        if main_sha == origin_sha:
+            return {"ok": True, "action": "already_synced", "sha": main_sha}
+        behind = _git(repo_path, "merge-base", "--is-ancestor", main_sha, origin_sha)
+        if behind is not None and behind.returncode == 0:
+            ff = _git(repo_path, "merge", "--ff-only", origin_sha)
+            if ff is None or ff.returncode != 0:
+                return {"ok": False, "code": "main_not_synced", "detail": "ff-only sync failed"}
+            return {"ok": True, "action": "ff_only", "sha": origin_sha}
+        if not can_push:
+            return {
+                "ok": False,
+                "code": "push_not_authorized",
+                "detail": "auto-heal push requires loome checkout or auto_accept enabled",
+            }
+        ahead = _git(repo_path, "merge-base", "--is-ancestor", origin_sha, main_sha)
+        if ahead is not None and ahead.returncode == 0:
+            pushed = _git(repo_path, "push", "origin", f"{main_sha}:refs/heads/main", timeout=120)
+            if pushed is None or pushed.returncode != 0:
+                detail = (pushed.stderr or pushed.stdout or "push failed").strip()[:200] if pushed else "push failed"
+                return {"ok": False, "code": "push_failed", "detail": detail}
+            return {"ok": True, "action": "pushed_ahead", "sha": main_sha}
+
+    # Diverged: rebase in a temporary detached worktree, then serialize backup-ref + push + reset under lock.
+    tmp = Path(tempfile.mkdtemp(prefix="loome-main-sync-"))
+    wt = tmp / "wt"
+    try:
+        added = _git(repo_path, "worktree", "add", "--detach", str(wt), main_sha, timeout=120)
+        if added is None or added.returncode != 0:
+            return {"ok": False, "code": "worktree_failed", "detail": "cannot create temporary rebase worktree"}
+        rebased = _git(wt, "rebase", origin_sha, timeout=180)
+        if rebased is None or rebased.returncode != 0:
+            _git(wt, "rebase", "--abort")
+            return {"ok": False, "code": "rebase_conflict", "detail": "main diverged from origin/main with conflicts"}
+        new_res = _git(wt, "rev-parse", "HEAD")
+        if new_res is None or new_res.returncode != 0 or not new_res.stdout.strip():
+            return {"ok": False, "code": "main_not_synced", "detail": "cannot resolve rebased main HEAD"}
+        new_sha = new_res.stdout.strip()
+        with self_apply_mod._optional_lock(lock_path):
+            problem = _verify_clean_main(expected_sha=main_sha)
+            if problem is not None:
+                return problem
+            ts = _utcnow().strftime("%Y%m%dT%H%M%SZ")
+            saved_ref = f"{SAVED_PREFIX}main-sync-{ts}-{main_sha[:8]}"
+            ref_res = _git(repo_path, "update-ref", saved_ref, main_sha)
+            if ref_res is None or ref_res.returncode != 0:
+                return {"ok": False, "code": "backup_ref_failed", "detail": "failed to save pre-rebase main backup ref"}
+            pushed = _git(repo_path, "push", "origin", f"{new_sha}:refs/heads/main", timeout=120)
+            if pushed is None or pushed.returncode != 0:
+                detail = (pushed.stderr or pushed.stdout or "push failed").strip()[:200] if pushed else "push failed"
+                return {"ok": False, "code": "push_failed", "detail": detail}
+            # Re-verify HEAD == "main", clean status, and unchanged main_sha right before reset --hard.
+            problem = _verify_clean_main(expected_sha=main_sha)
+            if problem is not None:
+                return problem
+            reset = _git(repo_path, "reset", "--hard", new_sha)
+            if reset is None or reset.returncode != 0:
+                return {"ok": False, "code": "main_not_synced", "detail": "failed to update local main after push"}
+            return {"ok": True, "action": "rebased_and_pushed", "sha": new_sha, "previous_sha": main_sha, "saved_ref": saved_ref}
+    finally:
+        if wt.exists():
+            _git(repo_path, "worktree", "remove", "--force", str(wt))
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _reconcile_historical_stalls(
+    sr: Path,
+    store: RunStore,
+    cfg: dict | None,
+    out: dict,
+    now: dt.datetime,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+    just_opened: set[str] | None = None,
+) -> None:
+    """Deterministic reconciler for historical stalled runs and orphaned `superseded` H4 items.
+
+    1. Re-evaluates open non-hard-gate H4 items with stale `escalated_reason` (`rebase_conflict`,
+       `review_malformed`, `main_not_synced`) against current auto-recovery rules, recreating a clean
+       worktree from the branch if needed (bounded to 1 reconciliation per `(code, branch_head)`).
+    2. Catches closed `superseded` H4 items that have no open H4 and no active/newer successor run
+       while their unmerged branch is still live, re-entering evaluation cleanly.
+    NEVER auto-approves, closes, or bypasses `hard_gate` or post-merge H4 items.
+    """
+    opened_this_tick = set(just_opened or ())
+    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+    all_h4 = [
+        i for i in hitl.list_items(sr, status=None, include_notices=False)
+        if _is_h4_hitl_item(i)
+    ]
+    all_open_h4 = [i for i in all_h4 if i.get("status") == "open"]
+    open_h4_run_ids = {str((i.get("origin") or {}).get("run_id") or "") for i in all_open_h4}
+    open_h4_wis = {
+        str((i.get("binding") or {}).get("work_item_id") or (i.get("origin") or {}).get("work_item") or "")
+        for i in all_open_h4
+    } - {""}
+
+    def _requeue_rebase_conflict(
+        row: dict,
+        sa: dict,
+        ap: dict,
+        targets: list[dict],
+        *,
+        attempt_key: str,
+        cur_head: str,
+        detail: str,
+        h4_to_close: dict | None,
+    ) -> bool:
+        next_sa = copy.deepcopy(sa)
+        next_ap = _ap(next_sa)
+        ensured = _ensure_branch_workspace(sr, row, next_sa, next_ap, targets, tag="rc")
+        if ensured is None:
+            return False
+        new_wt, cloned_entries, recreated = ensured
+        for entry in cloned_entries:
+            prep_err = _prepare_rebase_base_ref(
+                entry["clone"],
+                entry["repo"],
+                base_branch=str(entry.get("base_branch") or next_ap.get("base_branch") or "").strip(),
+            )
+            if prep_err is not None:
+                if recreated and _inside(sr, new_wt):
+                    shutil.rmtree(new_wt, ignore_errors=True)
+                return False
+        guidance = _auto_accept_continue_prompt(
+            {"code": "rebase_conflict", "detail": detail}, 1, 3,
+        )
+        orig_task = _original_task_prompt(sa, ap, row)
+        if sa.get("prompt_file") and "orig_prompt_file" not in next_ap:
+            next_ap["orig_prompt_file"] = sa["prompt_file"]
+        prompt_text = _resume_text(next_ap, RESUME_PREAMBLE, orig_task, guidance)
+        prompt_path = _prompt_file(sr, f"{row['run_id']}-reconcile-rc", prompt_text)
+        next_sa["sandbox"] = bool((cfg or {}).get("sandbox", False))
+        next_sa.pop("session_id", None)
+        attempts = dict(ap.get("reconciler_attempts") or {})
+        attempts[attempt_key] = cur_head
+        next_ap["reconciler_attempts"] = attempts
+        next_ap["last_continue_reason"] = "rebase_conflict"
+        next_ap["allow_rebase_update"] = True
+        next_ap["resume"] = {"prompt_file": prompt_path, "reason": "restart", "auto_continue": True}
+        for stale_key in (
+            "processed", "accepted", "pre_review", "review", "reviews", "safety_paths", "auto_accept",
+            "auto_continue_stopped", "auto_continue_blocked_reason", "auto_continue_not_resumable",
+            "auto_continue_history", "h4_recovery_requeued", "cleaned", "save", "hold_messages",
+        ):
+            next_ap.pop(stale_key, None)
+        ok = store.transition(
+            row["run_id"],
+            [row["status"]],
+            "queued",
+            worktree=new_wt,
+            session_id=None,
+            error_code=None,
+            error_detail=None,
+            wait_reason=None,
+            resume_after=None,
+            start_args=next_sa,
+            exclude_custody=excluded_custody,
+        )
+        if not ok:
+            if recreated and _inside(sr, new_wt):
+                shutil.rmtree(new_wt, ignore_errors=True)
+            return False
+        if h4_to_close is not None:
+            try:
+                hitl.close_item(sr, h4_to_close["id"], reason="requeued_auto_recovery", by="autopilot", now=now)
+                out["closed_questions"].append({
+                    "id": h4_to_close["id"],
+                    "run_id": row["run_id"],
+                    "reason": "requeued_auto_recovery",
+                })
+            except hitl.HitlError:
+                pass
+        wake.drop(sr, f"reconcile-{row['run_id']}")
+        out["reconciled"].append({
+            "run_id": row["run_id"],
+            "reason": attempt_key,
+            "action": "requeued_rebase_conflict",
+            "worktree_recreated": recreated,
+        })
+        out["requeued"].append({"run_id": row["run_id"], "reason": f"reconcile:{attempt_key}"})
+        return True
+
+    def _requeue_ready_eval(
+        row: dict,
+        sa: dict,
+        ap: dict,
+        *,
+        attempt_key: str,
+        cur_head: str,
+        h4_to_close: dict | None,
+    ) -> bool:
+        next_sa = copy.deepcopy(sa)
+        next_ap = _ap(next_sa)
+        attempts = dict(ap.get("reconciler_attempts") or {})
+        attempts[attempt_key] = cur_head
+        next_ap["reconciler_attempts"] = attempts
+        next_ap["h4_recovery_requeued"] = True
+        for stale_key in (
+            "processed", "accepted", "pre_review", "review", "reviews", "safety_paths", "auto_accept",
+            "auto_continue_not_resumable", "auto_continue_blocked_reason",
+        ):
+            next_ap.pop(stale_key, None)
+        if row["status"] != "ready":
+            ok = store.transition(
+                row["run_id"],
+                [row["status"]],
+                "ready",
+                error_code=None,
+                error_detail=None,
+                start_args=next_sa,
+                exclude_custody=excluded_custody,
+            )
+        else:
+            ok = store.set_fields_if_custody_not(
+                row["run_id"], "ready", excluded_custody, start_args=next_sa,
+            )
+        if not ok:
+            return False
+        if h4_to_close is not None:
+            try:
+                hitl.close_item(sr, h4_to_close["id"], reason="requeued_auto_recovery", by="autopilot", now=now)
+                out["closed_questions"].append({
+                    "id": h4_to_close["id"],
+                    "run_id": row["run_id"],
+                    "reason": "requeued_auto_recovery",
+                })
+            except hitl.HitlError:
+                pass
+        wake.drop(sr, f"reconcile-{row['run_id']}")
+        out["reconciled"].append({
+            "run_id": row["run_id"],
+            "reason": attempt_key,
+            "action": "requeued_ready",
+        })
+        out["requeued"].append({"run_id": row["run_id"], "reason": f"reconcile:{attempt_key}"})
+        return True
+
+    # Pass 1: Re-evaluate open non-protected H4 items with stale escalated_reason or missing worktree.
+    for item in all_open_h4:
+        if item["id"] in opened_this_tick or _is_protected_h4(item):
+            continue
+        origin = item.get("origin") or {}
+        rid = origin.get("run_id")
+        if not rid:
+            continue
+        row = store.get_run(rid)
+        if row is None or row.get("status") not in ("ready", "done"):
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        if (ap.get("custody") in excluded_custody
+                or ap.get("self_apply_pending")
+                or ap.get("denials_gate_raised")
+                or _effective_liveness(row) != "exited"):
+            continue
+        rec_code = _h4_failure_code(item)
+        if rec_code not in _RECONCILABLE_STALE_CODES:
+            continue
+        escalated_reason = (ap.get("auto_accept") or {}).get("escalated_reason")
+        if not _is_stale_escalated_reason(escalated_reason, rec_code):
+            continue
+        targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
+        if not targets or _all_branches_merged_into_base(targets):
+            continue
+        if not all(_branch_head_sha(t.get("repo"), t.get("branch")) is not None for t in targets):
+            continue
+        cur_head = _branch_heads_binding(targets) or ""
+        if (ap.get("reconciler_attempts") or {}).get(rec_code) == cur_head:
+            continue
+        if rec_code == "rebase_conflict":
+            _requeue_rebase_conflict(
+                row, sa, ap, targets,
+                attempt_key=rec_code, cur_head=cur_head,
+                detail=str(item.get("body") or ""), h4_to_close=item,
+            )
+        elif rec_code == "main_not_synced":
+            healed_all = True
+            for t in targets:
+                res = _auto_heal_main_not_synced(t["repo"], sr=sr, repo_name=t.get("name"))
+                if not res.get("ok"):
+                    healed_all = False
+                    out["warnings"].append(
+                        f"{rid}: main_not_synced auto-heal skipped ({res.get('code')}: {res.get('detail')})"
+                    )
+                    break
+            if healed_all:
+                _requeue_ready_eval(
+                    row, sa, ap, attempt_key=rec_code, cur_head=cur_head, h4_to_close=item,
+                )
+        elif rec_code == "review_malformed":
+            _requeue_ready_eval(
+                row, sa, ap, attempt_key=rec_code, cur_head=cur_head, h4_to_close=item,
+            )
+
+    # Pass 2: Catch closed `superseded` H4 items with no active/newer successor run and a live unmerged branch.
+    all_runs_by_wi: dict[str, list[dict]] = {}
+    for st in ("queued", "running", "ready", "manual", "waiting", "interrupted", "done"):
+        for r in _rows(store, st):
+            wi = r.get("work_item_ref")
+            if wi:
+                all_runs_by_wi.setdefault(wi, []).append(r)
+
+    h4_by_run: dict[str, list[dict]] = {}
+    h4_by_wi: dict[str, list[dict]] = {}
+    for h in all_h4:
+        origin = h.get("origin") or {}
+        if origin.get("kind") == "run" and origin.get("run_id"):
+            h4_by_run.setdefault(str(origin["run_id"]), []).append(h)
+        h_wi = (h.get("binding") or {}).get("work_item_id") or origin.get("work_item")
+        if h_wi:
+            h4_by_wi.setdefault(str(h_wi), []).append(h)
+
+    def _h4_sort_key(h: dict) -> tuple[str, str, str]:
+        return (str(h.get("created_at") or ""), str(h.get("updated_at") or ""), str(h.get("id") or ""))
+
+    for rid, run_h4s in h4_by_run.items():
+        if rid in open_h4_run_ids:
+            continue
+        if any(_is_protected_h4(h) for h in run_h4s):
+            continue
+        # Never resurrect a run that already has a non-superseded closed H4 (e.g. answered accept/rework or already_merged).
+        if any(h.get("status") == "closed" and h.get("close_reason") != "superseded" for h in run_h4s):
+            continue
+        run_h4s_sorted = sorted(run_h4s, key=_h4_sort_key)
+        sup_item = run_h4s_sorted[-1]
+        if sup_item.get("status") != "closed" or sup_item.get("close_reason") != "superseded":
+            continue
+        row = store.get_run(rid)
+        if row is None or row.get("status") != "ready":
+            continue
+        sa = _sa(row)
+        ap = _ap(sa)
+        if (ap.get("processed") != "ready"
+                or ap.get("custody") in excluded_custody
+                or ap.get("self_apply_pending")
+                or ap.get("applied")
+                or ap.get("accepted")
+                or ap.get("denials_gate_raised")
+                or _is_protected_escalated_reason((ap.get("auto_accept") or {}).get("escalated_reason"))
+                or _effective_liveness(row) != "exited"):
+            continue
+        if _has_pending_h4_rework(sr, row):
+            continue
+        wi = row.get("work_item_ref")
+        if wi and wi in open_h4_wis:
+            continue
+        if wi:
+            sup_key = _h4_sort_key(sup_item)
+            # If another H4 for the same work_item was answered or settled at/after this superseded card, skip.
+            if any(
+                _is_protected_h4(h)
+                or (
+                    h.get("status") == "closed"
+                    and h.get("close_reason") in ("answered", "already_merged")
+                    and _h4_sort_key(h) >= sup_key
+                )
+                for h in h4_by_wi.get(str(wi), ())
+            ):
+                continue
+            src_created = str(row.get("created_at") or "")
+            has_successor = False
+            for other in all_runs_by_wi.get(wi, ()):
+                if other["run_id"] == rid:
+                    continue
+                o_ap = _ap(_sa(other))
+                if o_ap.get("prep") or o_ap.get("repro") or o_ap.get("diagnose"):
+                    continue
+                if other.get("status") in ("queued", "running", "waiting", "interrupted"):
+                    has_successor = True
+                    break
+                if o_ap.get("applied") or o_ap.get("accepted"):
+                    has_successor = True
+                    break
+                if src_created and _is_progressed_sibling(
+                    other, src_run_id=rid, src_created=src_created, src_status="ready",
+                ):
+                    has_successor = True
+                    break
+            if has_successor:
+                continue
+        targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
+        if not targets or _all_branches_merged_into_base(targets):
+            continue
+        if not all(_branch_head_sha(t.get("repo"), t.get("branch")) is not None for t in targets):
+            continue
+        cur_head = _branch_heads_binding(targets) or ""
+        if (ap.get("reconciler_attempts") or {}).get("superseded_orphan") == cur_head:
+            continue
+        rec_code = _h4_failure_code(sup_item)
+        if rec_code == "rebase_conflict":
+            _requeue_rebase_conflict(
+                row, sa, ap, targets,
+                attempt_key="superseded_orphan", cur_head=cur_head,
+                detail=str(sup_item.get("body") or ""), h4_to_close=None,
+            )
+        elif rec_code == "main_not_synced":
+            if all(_auto_heal_main_not_synced(t["repo"], sr=sr, repo_name=t.get("name")).get("ok") for t in targets):
+                _requeue_ready_eval(
+                    row, sa, ap, attempt_key="superseded_orphan", cur_head=cur_head, h4_to_close=None,
+                )
+        else:
+            _requeue_ready_eval(
+                row, sa, ap, attempt_key="superseded_orphan", cur_head=cur_head, h4_to_close=None,
+            )
 
 
 def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
@@ -9196,46 +10371,50 @@ def _auto_continue_head_sha(row: dict, ap: dict, entries: list[dict] | None = No
     return "|".join(parts)
 
 
-def _read_review_must_fix(sr: Path, rel_path: str | None) -> str:
-    """Safely read bounded, redacted `must_fix` findings from a kept review JSON under `sr`."""
+def read_review_must_fix_items(sr: Path, rel_path: str | None) -> list[dict[str, str]]:
+    """Safely read bounded, redacted structured `must_fix` dicts from a kept review JSON under `sr`."""
     if not isinstance(rel_path, str) or not rel_path.strip() or Path(rel_path).is_absolute():
-        return ""
+        return []
     base = Path(sr).resolve()
     raw_target = base / rel_path
     try:
         wake.check_no_symlinks_under(base, raw_target)
     except OSError:
-        return ""
+        return []
     target = raw_target.resolve()
     if base not in target.parents:
-        return ""
+        return []
     try:
         fd = os.open(str(raw_target), os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
             os.close(fd)
-            return ""
+            return []
         with os.fdopen(fd, "rb") as fh:
             raw = fh.read(AUTO_CONTINUE_MAX_REVIEW_BYTES + 1)
         if len(raw) > AUTO_CONTINUE_MAX_REVIEW_BYTES:
-            return ""
+            return []
         data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
-        return ""
+        return []
     verdict = data.get("verdict") if isinstance(data, dict) else None
     found = verdict.get("must_fix") if isinstance(verdict, dict) else None
     if not isinstance(found, list) or not found:
-        return ""
-    lines = []
+        return []
+    out: list[dict[str, str]] = []
     for item in found[:20]:
         if not isinstance(item, dict):
             continue
-        loc = str(item.get("location") or "").strip()[:200]
-        issue = str(item.get("issue") or "").strip()[:600]
+        loc = hitl.redact(str(item.get("location") or "").strip(), 200)
+        issue = hitl.redact(str(item.get("issue") or "").strip(), 600)
         if loc or issue:
-            lines.append(f"- {loc}: {issue}" if loc else f"- {issue}")
-    text = "\n".join(lines)
-    return hitl.redact(text, AUTO_CONTINUE_MAX_DETAIL) if text else ""
+            out.append({"location": loc, "issue": issue})
+    return out
+
+
+def _read_review_must_fix(sr: Path, rel_path: str | None) -> str:
+    """Safely read bounded, redacted `must_fix` findings from a kept review JSON under `sr`."""
+    return _format_must_fix_items(read_review_must_fix_items(sr, rel_path))
 
 
 def _auto_continue_prompt(reason: str, attempt: int, max_attempts: int, outcome: dict,
@@ -9840,7 +11019,7 @@ def _auto_accept_recovery(
             }
         aa_state["last_code"] = code
         return "hitl", {"reason": "fetch_retries_exhausted"}
-    if code in (policy.get("rebase_on") or ()):
+    if code in (policy.get("rebase_on") or ()) or code == "main_not_synced":
         used = int(aa_state.get("rebase_attempts") or 0)
         limit = int(policy.get("rebase_retries") or 0)
         if used < limit:
@@ -10110,21 +11289,31 @@ def _settle_self_apply_result(
             )
             return True
         if action in ("retry_backoff", "retry_rebase"):
-            aa_candidate["last_generation"] = current_gen
-            ap["auto_accept"] = aa_candidate
-            ap.pop("processed", None)
-            ap["items"] = [*ap.get("items", []), *opened]
-            ap["denials_gate_raised"] = gate_raised
-            out.setdefault("auto_accept_retries", []).append({
-                "run_id": row["run_id"],
-                "action": action,
-                "code": failure_res.get("code"),
-                **aa_info,
-            })
-            store.set_fields_if_custody_not(
-                row["run_id"], "ready", ("abandoned", "releasing", "released", "stopped"), start_args=sa,
-            )
-            return True
+            heal_failed: dict | None = None
+            if failure_res.get("code") == "main_not_synced" and target.get("repo"):
+                heal = _auto_heal_main_not_synced(target["repo"], sr=sr, repo_name=target.get("name"))
+                if not heal.get("ok"):
+                    heal_failed = heal
+            if heal_failed is not None:
+                aa_candidate["escalated_reason"] = f"main_sync_failed:{heal_failed.get('code') or 'error'}"
+                aa_candidate["last_generation"] = current_gen
+                ap["auto_accept"] = aa_candidate
+            else:
+                aa_candidate["last_generation"] = current_gen
+                ap["auto_accept"] = aa_candidate
+                ap.pop("processed", None)
+                ap["items"] = [*ap.get("items", []), *opened]
+                ap["denials_gate_raised"] = gate_raised
+                out.setdefault("auto_accept_retries", []).append({
+                    "run_id": row["run_id"],
+                    "action": action,
+                    "code": failure_res.get("code"),
+                    **aa_info,
+                })
+                store.set_fields_if_custody_not(
+                    row["run_id"], "ready", ("abandoned", "releasing", "released", "stopped"), start_args=sa,
+                )
+                return True
         if action == "continue_run":
             aa_code = str(failure_res.get("code") or "failed")
             rebase_prep_error: str | None = None
@@ -14383,6 +15572,8 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
         or _latest_h6_unconsumed(sr, row, RESOLVE_AND_MERGE) is not None
     ):
         return True
+    if row["status"] in ("ready", "done") and _has_pending_h4_rework(sr, row):
+        return True
     return False
 
 
@@ -14559,7 +15750,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_mark_stale_decision=None, intake_reconcile_merged=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
-        "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
+        "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "reconciled": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "auto_closed": [], "cleanup_followups": [], "stale_decisions": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [], "ops_recovery_opened": [],
@@ -14632,9 +15823,10 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
     if out["enabled"]:
         ok_answers = _phase(out, sr, "answers", _answered_waits, sr, store, out, keyed_ids)
         ok_questions = _phase(out, sr, "questions", _answered_questions, sr, store, items, out, keyed_ids)
+        ok_rework = _phase(out, sr, "h4_rework", _answered_h4_rework, sr, store, cfg, out, now, resolve_repo, keyed_ids)
         ok_messages = _phase(out, sr, "messages", _messages, sr, store, out, keyed_ids)
         ok_interrupted = _phase(out, sr, "interrupted", _interrupted, sr, store, items, cfg, out, sched_cfg, now)
-        if keyed_runs and ok_answers and ok_questions and ok_messages and ok_interrupted:
+        if keyed_runs and ok_answers and ok_questions and ok_rework and ok_messages and ok_interrupted:
             _phase(out, sr, "consume_wake_runs", _consume_handled_wakes, sr, store, keyed_runs)
         _phase(out, sr, "transient_retries", _transient_retries, sr, store, cfg, now, out)
         if not intake_only:
@@ -14725,8 +15917,10 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
-        _phase(out, sr, "obsolete", _close_obsolete, sr, store, out, resolve_repo,
-               {x["id"] for x in items.opened if isinstance(x, dict) and x.get("id")})
+        opened_ids_this_tick = {x["id"] for x in items.opened if isinstance(x, dict) and x.get("id")}
+        _phase(out, sr, "obsolete", _close_obsolete, sr, store, out, resolve_repo, opened_ids_this_tick)
+        _phase(out, sr, "reconcile_stalls", _reconcile_historical_stalls, sr, store, cfg, out, now,
+               resolve_repo, opened_ids_this_tick)
         _phase(out, sr, "cleanup", _cleanup, sr, store, out)
         _phase(out, sr, "diagnose_finished", _diagnose_finished, sr, store, items, cfg, out, now,
                intake_repro, intake_split, sched_cfg)
