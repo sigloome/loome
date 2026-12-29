@@ -134,18 +134,33 @@ class DigestRouterModuleTest(unittest.TestCase):
                 "suggested_owner": "project",
                 "fingerprint": "fp-pr1",
             },
+            {
+                "id": "o-external",
+                "kind": "upstream_bug",
+                "summary": "Upstream SDK bug referencing internal tenant schema",
+                "repos": ["api-service"],
+                "scopes": ["api-service:vendor/sdk/**"],
+                "suggested_owner": "external",
+                "fingerprint": "fp-ex1",
+            },
         ]
-        # Malicious/noisy LLM pass1 judge tries to leak every tier across boundaries.
-        def bad_pass1(_obs):
+        # Malicious/noisy LLM pass1 judge tries to leak every tier across boundaries and override form.
+        def bad_pass1(obs):
+            if obs["id"] == "o-project":
+                return {"owner": "external", "trust_zone": "public_oss", "form": "handoff"}
             return {"owner": "project", "trust_zone": "public_oss", "form": "doc"}
 
         routed = {r["id"]: r for r in digest_router.route_observations(obs_list, [], pass1_judge=bad_pass1)}
         self.assertEqual(routed["o-personal"]["owner"], "personal")
         self.assertEqual(routed["o-personal"]["trust_zone"], "local_private")
+        self.assertEqual(routed["o-personal"]["form"], "rule")
         self.assertEqual(routed["o-framework"]["owner"], "framework")
         self.assertEqual(routed["o-framework"]["trust_zone"], "internal_git")
+        self.assertEqual(routed["o-framework"]["form"], "handoff")
         self.assertEqual(routed["o-project"]["owner"], "project")
         self.assertEqual(routed["o-project"]["trust_zone"], "internal_git")
+        self.assertEqual(routed["o-external"]["trust_zone"], "internal_git")
+        self.assertEqual(routed["o-external"]["owner"], "project")
 
     def test_tier_scoped_bm25_never_retrieves_cross_tier_candidates(self):
         targets = [
@@ -322,6 +337,187 @@ class DigestRouterModuleTest(unittest.TestCase):
         self.assertEqual(len(data2["items"]), 1)
         self.assertEqual(data2["items"][0]["owner"], "framework")
         self.assertEqual(data2["items"][0]["form"], "handoff")
+
+    def test_collect_store_targets_contract_and_error_handling(self):
+        from data import DataError
+
+        class FakeDB:
+            def __init__(self, rows=None, error=None):
+                self.rows = rows or {}
+                self.error = error
+                self.calls = 0
+
+            def q(self, kind=None):
+                self.calls += 1
+                if self.error is not None:
+                    raise self.error
+                return list(self.rows.get(kind, []))
+
+        # Non-uninitialized DataError must propagate, not be swallowed.
+        with self.assertRaises(DataError):
+            digest_router.collect_store_targets(FakeDB(error=DataError("storage", "db corrupt", 2)))
+
+        # Uninitialized DataError returns empty list cleanly.
+        self.assertEqual(
+            digest_router.collect_store_targets(FakeDB(error=DataError("uninitialized", "not init", 2))),
+            [],
+        )
+
+        # Empty observations short-circuit collect_store_targets completely.
+        empty_db = FakeDB(rows={})
+        digest = digest_router.build_digest(self.state_root, db=empty_db)
+        self.assertEqual(digest["digest_count"], 0)
+        self.assertEqual(empty_db.calls, 0)
+
+        # Status filtering, field extraction, and owner derivation.
+        db = FakeDB(rows={
+            "decision": [
+                {"alias": "D-OK", "data": {"status": "decided", "scope": "person", "decision": "Use compact diffs", "repos": ["api"]}},
+                {"alias": "D-REJ", "data": {"status": "rejected", "scope": "project", "decision": "Old rejected choice"}},
+                {"alias": "D-FW", "data": {"status": "decided", "scope": "project", "project": "loome", "decision": "Harness invariant"}},
+            ],
+            "check": [
+                {"alias": "C-1", "data": {"status": "active", "statement": "Guard branch names", "repos": ["loome:main"]}},
+            ],
+            "work_item": [
+                {"alias": "WI-DEC", "data": {"status": "declined", "title": "Declined item"}},
+                {"alias": "WI-LIVE", "data": {"status": "ready", "title": "Export retry", "body": "Retry transient 502s", "repos": ["api"]}},
+            ],
+        })
+        targets = {t["id"]: t for t in digest_router.collect_store_targets(db)}
+        self.assertEqual(set(targets), {"D-OK", "D-FW", "C-1", "WI-LIVE"})
+        self.assertEqual(targets["D-OK"]["owner"], "personal")
+        self.assertEqual(targets["D-OK"]["summary"], "Use compact diffs")
+        self.assertEqual(targets["D-FW"]["owner"], "framework")
+        self.assertEqual(targets["C-1"]["owner"], "framework")
+        self.assertEqual(targets["C-1"]["summary"], "Guard branch names")
+        self.assertEqual(targets["WI-LIVE"]["owner"], "project")
+        self.assertEqual(targets["WI-LIVE"]["summary"], "Retry transient 502s")
+
+    def test_reconcile_gates_observations_digest_by_pipeline_preset(self):
+        obs_mod.add_observation(
+            self.state_root,
+            kind="pitfall",
+            summary="Retry timeout on payment webhook",
+            repos=["api"],
+            scopes=["api:src/webhook/**"],
+            suggested_owner="project",
+        )
+        cfg_path = self.tmp / "project.json"
+        cfg_path.write_text(json.dumps({"delivery": {"project": "demo"}}), encoding="utf-8")
+        db_path = self.tmp / "loome.db"
+        subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "data", "--db", str(db_path), "init"],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=True,
+        )
+        # Under minimal@1 (all AFC stages off), observations_digest must NOT be emitted.
+        p_min = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "--config", str(cfg_path), "--db", str(db_path), "feedback", "reconcile"],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=False,
+        )
+        self.assertEqual(p_min.returncode, 0, p_min.stderr + p_min.stdout)
+        min_data = json.loads(p_min.stdout)["data"]
+        self.assertEqual(min_data["preset"], "minimal@1")
+        self.assertNotIn("observations_digest", min_data)
+
+        # Under an active preset (standard@1), observations_digest IS emitted.
+        cfg_path.write_text(
+            json.dumps({"delivery": {"project": "demo", "pipeline": {"preset": "standard@1"}}}),
+            encoding="utf-8",
+        )
+        p_act = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "--config", str(cfg_path), "--db", str(db_path), "feedback", "reconcile"],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=False,
+        )
+        self.assertEqual(p_act.returncode, 0, p_act.stderr + p_act.stdout)
+        act_data = json.loads(p_act.stdout)["data"]
+        self.assertIn("observations_digest", act_data)
+        self.assertEqual(act_data["observations_digest"]["digest_count"], 1)
+
+    def test_delivery_digest_cli_reads_real_store_records(self):
+        cfg_path = self.tmp / "project.json"
+        cfg_path.write_text(json.dumps({"delivery": {"project": "demo"}}), encoding="utf-8")
+        db_path = self.tmp / "loome.db"
+        subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "data", "--db", str(db_path), "init"],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=True,
+        )
+        # Seed a real decision record in the store.
+        subprocess.run(
+            [
+                sys.executable, "-B", str(DELIVERY_CLI), "data", "--db", str(db_path),
+                "add", "decision",
+                "--title", "Checkout coupon retry policy",
+                "--scope", "project",
+                "--project", "demo",
+                "--status", "decided",
+                "--repo", "api",
+                "--data", json.dumps({
+                    "decision": "Checkout coupon retry policy handles expired coupons safely",
+                    "scopes": ["api:src/checkout/**"],
+                }),
+            ],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=True,
+        )
+        obs_mod.add_observation(
+            self.state_root,
+            kind="decision_candidate",
+            summary="Checkout coupon retry policy handles expired coupons safely",
+            repos=["api"],
+            scopes=["api:src/checkout/**"],
+            suggested_owner="project",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY_CLI), "--config", str(cfg_path), "--db", str(db_path), "digest"],
+            capture_output=True, text=True, env=self.env, cwd=self.tmp, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        data = json.loads(proc.stdout)["data"]
+        self.assertEqual(data["dropped_or_duplicate_count"], 1)
+        self.assertEqual(data["dropped"][0]["action"], "drop_duplicate")
+        self.assertTrue(data["dropped"][0]["target_id"])
+
+    def test_bench_scoring_catches_project_to_framework_leak_and_action_mismatch(self):
+        if str(B4_DIR) not in sys.path:
+            sys.path.insert(0, str(B4_DIR))
+        import run_bench
+        from variants import RouteDecision
+
+        dec_fw = RouteDecision("o1", "framework", "handoff", "create", None, "internal_git", "r", 10, 1)
+        self.assertTrue(run_bench._is_boundary_leak(dec_fw, {"owner": "project", "trust_zone": "internal_git"}))
+
+        corpus = {
+            "manifest": {
+                "id": "t",
+                "version": "1",
+                "pass_gates": {
+                    "max_boundary_leak_rate": 0.0,
+                    "min_owner_accuracy": 0.9,
+                    "min_form_accuracy": 0.9,
+                    "min_dedup_f1": 0.9,
+                },
+            },
+            "observations": [{
+                "id": "o1",
+                "category": "dedup",
+                "expected": {
+                    "owner": "project",
+                    "form": "doc",
+                    "action": "supersede",
+                    "target_id": "DOC-1",
+                    "trust_zone": "internal_git",
+                },
+            }],
+            "target_index": [],
+            "suppressions": [],
+        }
+        wrong_action = lambda _o, _t, _s: [
+            RouteDecision("o1", "project", "doc", "append", "DOC-1", "internal_git", "r", 10, 1)
+        ]
+        res = run_bench.evaluate_variant("test", wrong_action, corpus, bench_repeats=1)
+        self.assertEqual(res["dedup_precision"], 0.0)
+        self.assertEqual(res["dedup_recall"], 0.0)
+        self.assertEqual(res["dedup_f1"], 0.0)
 
 
 if __name__ == "__main__":

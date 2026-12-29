@@ -979,18 +979,21 @@ def reconcile(
     ]
 
     # Observations digest (Track B4 winning V3 split two-pass router).
-    observations_digest = digest_router_mod.build_digest(
-        sr, db=db, write=False, now_dt=now_dt,
-    )
-    obs_digest_summary = {
-        "router_variant": observations_digest["router_variant"],
-        "total_staged": observations_digest["total_staged"],
-        "digest_count": observations_digest["digest_count"],
-        "dropped_or_duplicate_count": observations_digest["dropped_or_duplicate_count"],
-        "by_owner": observations_digest["by_owner"],
-        "by_form": observations_digest["by_form"],
-        "by_action": observations_digest["by_action"],
-    }
+    # Only run when at least one pipeline stage is enabled (keep minimal@1 clean).
+    obs_digest_summary = None
+    if enabled_stages:
+        observations_digest = digest_router_mod.build_digest(
+            sr, db=db, write=False, now_dt=now_dt,
+        )
+        obs_digest_summary = {
+            "router_variant": observations_digest["router_variant"],
+            "total_staged": observations_digest["total_staged"],
+            "digest_count": observations_digest["digest_count"],
+            "dropped_or_duplicate_count": observations_digest["dropped_or_duplicate_count"],
+            "by_owner": observations_digest["by_owner"],
+            "by_form": observations_digest["by_form"],
+            "by_action": observations_digest["by_action"],
+        }
 
     result = {
         "at": ts,
@@ -1015,7 +1018,7 @@ def reconcile(
             "orphans": checks_sync_res["orphans"],
             "probation_proposals": checks_sync_res["probation_proposals"],
         },
-        "observations_digest": obs_digest_summary,
+        **({"observations_digest": obs_digest_summary} if obs_digest_summary is not None else {}),
         "stalled": stalled,
         "report_candidates": report_candidates,
         "pending_handoffs": pending_drafts,

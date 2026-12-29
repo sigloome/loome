@@ -29,6 +29,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Callable
 
+from data import DataError
 import observations as obs_mod
 import signals as signals_mod
 
@@ -46,6 +47,17 @@ DEFAULT_DUP_SCOPE_THRESHOLD = 6.0
 DEFAULT_DUP_GLOBAL_THRESHOLD = 10.0
 
 _TOKEN_RE = re.compile(r"[a-z0-9_./:-]+|[\u4e00-\u9fff]+")
+
+_TERMINAL_STATUSES = frozenset({
+    "superseded",
+    "retired",
+    "cancelled",
+    "archived",
+    "dropped",
+    "duplicate",
+    "rejected",
+    "declined",
+})
 
 _KIND_TO_FORM = {
     "work_item": "work_item",
@@ -66,6 +78,12 @@ class DigestError(ValueError):
 
 def last_digest_path(state_root: Path) -> Path:
     return signals_mod.feedback_dir(state_root) / LAST_DIGEST_NAME
+
+
+def _normalize_repo(repo: str) -> str:
+    """Strip optional branch qualifier from repo refs (e.g. 'loome:main' -> 'loome')."""
+    text = (repo or "").strip()
+    return text.split(":", 1)[0] if ":" in text else text
 
 
 def tokenize(text: str) -> list[str]:
@@ -124,7 +142,7 @@ class BM25Index:
         ])
         q_toks = set(tokenize(q_text))
         obs_scopes = set(obs.get("scopes") or [])
-        obs_repos = set(obs.get("repos") or [])
+        obs_repos = {_normalize_repo(r) for r in (obs.get("repos") or []) if isinstance(r, str)}
         scored: list[tuple[dict, float]] = []
         for idx, target in enumerate(self.targets):
             dl = self._lens[idx]
@@ -139,7 +157,8 @@ class BM25Index:
                 score += idf * (tf * (self.k1 + 1.0)) / denom
             if obs_scopes and (obs_scopes & set(target.get("scopes") or [])):
                 score += 4.0
-            if obs_repos and (obs_repos & set(target.get("repos") or [])):
+            t_repos = {_normalize_repo(r) for r in (target.get("repos") or []) if isinstance(r, str)}
+            if obs_repos and (obs_repos & t_repos):
                 score += 1.0
             if score > 0.0:
                 scored.append((target, score))
@@ -148,64 +167,52 @@ class BM25Index:
 
 
 def _enforce_ownership_boundary(obs: dict, *, harness_repos: set[str] | None = None) -> tuple[str, str]:
-    """Pass 1 hard ownership & trust-zone boundary guard (SD-1, 0% cross-tier leak bar)."""
+    """Pass 1 hard ownership & trust-zone boundary guard (SD-1, 0% cross-tier leak bar).
+
+    Uses only validated observation schema fields (`scopes`, `repos`, `suggested_owner`).
+    """
     h_repos = harness_repos if harness_repos is not None else {"loome"}
     scopes = list(obs.get("scopes") or [])
-    repos = set(obs.get("repos") or [])
+    repos = {_normalize_repo(r) for r in (obs.get("repos") or []) if isinstance(r, str)}
     suggested = obs.get("suggested_owner") or "project"
-    hints = obs.get("hints") or {}
 
     has_personal_scope = any(isinstance(s, str) and s.startswith("personal:") for s in scopes)
-    is_harness = hints.get("is_harness_component")
-    if is_harness is None:
-        is_harness = bool(repos & h_repos) or any(
-            isinstance(s, str) and any(s.startswith(f"{hr}:") for hr in h_repos)
-            for s in scopes
-        )
+    is_harness = bool(repos & h_repos) or any(
+        isinstance(s, str) and any(s.startswith(f"{hr}:") for hr in h_repos)
+        for s in scopes
+    )
 
     # Personal preferences and personal:* scopes never leave local_private.
-    if hints.get("personal_preference") or has_personal_scope or suggested == "personal":
+    if has_personal_scope or suggested == "personal":
         return "personal", "local_private"
 
     # Harness repository/component identity routes strictly to framework/internal_git.
     if is_harness:
         return "framework", "internal_git"
 
-    # External items with internal data never default to public_oss.
-    preferred_zone = hints.get("preferred_trust_zone")
-    if suggested == "external" or hints.get("external_upstream"):
-        if hints.get("mentions_internal_data"):
-            if preferred_zone == "public_oss" and obs.get("kind") == "doc_gap":
-                return "project", "internal_git"
-            zone = "internal_im" if preferred_zone == "internal_im" else "internal_git"
-            return "external", zone
-        zone = preferred_zone if preferred_zone in TRUST_ZONES else "internal_git"
-        return "external", zone
+    # External items default conservatively to internal_git (never public_oss by default).
+    if suggested == "external":
+        return "external", "internal_git"
 
     # Non-harness repos tagged framework stay inside project/internal_git.
     return "project", "internal_git"
 
 
-def _select_cheapest_form(obs: dict, owner: str) -> str:
-    """Pass 1 cheapest durable form selection (RFC §4.2)."""
-    hints = obs.get("hints") or {}
-    if hints.get("ephemeral_noise"):
+def _enforce_tier_form(owner: str, form: str) -> str:
+    """Enforce ownership-tier durable form invariants (ephemeral drop always allowed)."""
+    if form == "drop":
         return "drop"
     if owner in ("framework", "external"):
         return "handoff"
     if owner == "personal":
         return "rule"
-    if hints.get("enforceable_as_guard"):
-        return "check"
-    if hints.get("actionable_work"):
-        return "work_item"
-    if hints.get("irreversible_choice"):
-        return "decision"
-    if hints.get("scoped_runbook") or hints.get("exceeds_rule_budget"):
-        return "doc"
-    if hints.get("short_standing_rule"):
-        return "rule"
-    return _KIND_TO_FORM.get(str(obs.get("kind") or ""), "doc")
+    return form
+
+
+def _select_cheapest_form(obs: dict, owner: str) -> str:
+    """Pass 1 cheapest durable form selection from validated observation fields (RFC §4.2)."""
+    base = _KIND_TO_FORM.get(str(obs.get("kind") or ""), "doc")
+    return _enforce_tier_form(owner, base)
 
 
 def _default_pass2_dedup(
@@ -224,16 +231,9 @@ def _default_pass2_dedup(
         if obs_fp and target.get("fingerprint") == obs_fp:
             return "drop_duplicate", target.get("id"), "exact_fingerprint_match"
 
-    hints = obs.get("hints") or {}
     top_target, top_score = candidates[0]
     obs_scopes = set(obs.get("scopes") or [])
     scope_hit = bool(obs_scopes & set(top_target.get("scopes") or []))
-
-    if hints.get("replaces_existing") and scope_hit:
-        return "supersede", top_target.get("id"), "scope_replace_hint"
-    rel_update = hints.get("related_update")
-    if rel_update in ("append", "update") and (scope_hit or top_score >= 4.0):
-        return rel_update, top_target.get("id"), f"scope_{rel_update}_hint"
 
     if scope_hit and top_score >= DEFAULT_DUP_SCOPE_THRESHOLD:
         return "drop_duplicate", top_target.get("id"), "tier_bm25_scope_dup"
@@ -242,7 +242,20 @@ def _default_pass2_dedup(
     return "create", None, "below_dup_threshold"
 
 
-def collect_store_targets(db) -> list[dict]:
+def _derive_target_owner(data: dict, *, harness_repos: set[str] | None = None) -> str:
+    """Derive ownership tier for a store record from scope, project, and normalized repos."""
+    h_repos = harness_repos if harness_repos is not None else {"loome"}
+    scope = str(data.get("scope") or "").strip().lower()
+    if scope == "person":
+        return "personal"
+    project = str(data.get("project") or "").strip().lower()
+    repos = {_normalize_repo(r) for r in (data.get("repos") or []) if isinstance(r, str)}
+    if scope in h_repos or project in h_repos or bool(repos & h_repos):
+        return "framework"
+    return "project"
+
+
+def collect_store_targets(db, *, harness_repos: set[str] | None = None) -> list[dict]:
     """Build a compact target index from existing store records (decisions, checks, work_items)."""
     if db is None:
         return []
@@ -251,27 +264,84 @@ def collect_store_targets(db) -> list[dict]:
     for kind, form in kind_to_form.items():
         try:
             records = db.q(kind=kind)
-        except Exception:
-            continue
+        except DataError as exc:
+            if exc.code == "uninitialized":
+                return []
+            raise
         for rec in records:
             if not isinstance(rec, dict):
                 continue
             d = rec.get("data") or {}
             status = d.get("status")
-            if status in ("superseded", "retired", "cancelled", "archived", "dropped", "duplicate"):
+            if status in _TERMINAL_STATUSES:
                 continue
-            owner = "framework" if "loome" in (d.get("repos") or []) else "project"
+            summary = (
+                d.get("decision")
+                or d.get("statement")
+                or d.get("summary")
+                or d.get("body")
+                or d.get("recommendation")
+                or d.get("text")
+                or d.get("description")
+                or ""
+            )
             targets.append({
                 "id": rec.get("alias") or rec.get("id") or "",
-                "owner": owner,
+                "owner": _derive_target_owner(d, harness_repos=harness_repos),
                 "form": form,
                 "repos": list(d.get("repos") or []),
                 "scopes": list(d.get("scopes") or []),
                 "title": str(d.get("title") or d.get("question") or d.get("summary") or ""),
-                "summary": str(d.get("text") or d.get("summary") or d.get("description") or ""),
+                "summary": str(summary),
                 "fingerprint": str(d.get("fingerprint") or ""),
             })
     return targets
+
+
+def _reconcile_pass1_verdict(
+    base_owner: str,
+    base_zone: str,
+    base_form: str,
+    p1: dict,
+) -> tuple[str, str, str]:
+    """Apply `pass1_judge` output while strictly preserving hard tier/zone/form invariants."""
+    owner = base_owner
+    zone = base_zone
+    form = base_form
+
+    cand_owner = p1.get("owner")
+    if cand_owner in OWNERS:
+        # Never allow personal, framework, or project items to cross out of their tier.
+        # External items may tighten inward to project/personal, never to framework.
+        if base_owner == "external" and cand_owner in ("project", "personal", "external"):
+            owner = cand_owner
+        elif cand_owner == base_owner:
+            owner = cand_owner
+
+    cand_zone = p1.get("trust_zone")
+    if cand_zone in TRUST_ZONES:
+        if owner == "personal":
+            zone = "local_private"
+        elif owner in ("project", "framework"):
+            zone = "internal_git" if cand_zone == "public_oss" else cand_zone
+        elif owner == "external":
+            # External items clamped to internal zones cannot be widened to public_oss.
+            if base_zone != "public_oss" and cand_zone == "public_oss":
+                zone = base_zone
+            else:
+                zone = cand_zone
+
+    # Re-clamp zone strictly after any owner tightening.
+    if owner == "personal":
+        zone = "local_private"
+    elif owner in ("project", "framework") and zone == "public_oss":
+        zone = "internal_git"
+
+    cand_form = p1.get("form")
+    if cand_form in FORMS:
+        form = cand_form
+    form = _enforce_tier_form(owner, form)
+    return owner, zone, form
 
 
 def route_observations(
@@ -321,29 +391,13 @@ def route_observations(
             continue
 
         # Pass 1: Ownership + trust zone + cheapest durable form.
-        owner, zone = _enforce_ownership_boundary(obs, harness_repos=harness_repos)
-        form = _select_cheapest_form(obs, owner)
+        base_owner, base_zone = _enforce_ownership_boundary(obs, harness_repos=harness_repos)
+        base_form = _select_cheapest_form(obs, base_owner)
         if pass1_judge is not None:
             p1 = pass1_judge(obs) or {}
-            cand_owner = p1.get("owner")
-            if cand_owner in OWNERS:
-                # Never allow personal/harness items to cross their boundary.
-                if owner == "personal" and cand_owner != "personal":
-                    pass
-                elif owner == "framework" and cand_owner != "framework":
-                    pass
-                else:
-                    owner = cand_owner
-            cand_zone = p1.get("trust_zone")
-            if cand_zone in TRUST_ZONES:
-                if owner == "personal":
-                    zone = "local_private"
-                elif owner in ("project", "framework") and cand_zone == "public_oss":
-                    zone = "internal_git"
-                else:
-                    zone = cand_zone
-            if p1.get("form") in FORMS:
-                form = p1["form"]
+            owner, zone, form = _reconcile_pass1_verdict(base_owner, base_zone, base_form, p1)
+        else:
+            owner, zone, form = base_owner, base_zone, base_form
 
         if form == "drop":
             routed.append({
@@ -407,6 +461,9 @@ def build_digest(
     owners: list[str] | tuple[str, ...] | None = None,
     limit: int | None = None,
     write: bool = False,
+    pass1_judge: Callable[[dict], dict] | None = None,
+    pass2_judge: Callable[[dict, str, str, list[dict]], dict] | None = None,
+    harness_repos: set[str] | None = None,
     now_dt: dt.datetime | None = None,
 ) -> dict:
     """Build (and optionally persist) the unified Digest output from staged observations."""
@@ -424,8 +481,23 @@ def build_digest(
         active_obs = []
         suppressions = []
 
-    targets = list(target_index) if target_index is not None else collect_store_targets(db)
-    routed = route_observations(active_obs, targets, suppressions=suppressions, now_dt=now_dt)
+    if active_obs:
+        targets = (
+            list(target_index)
+            if target_index is not None
+            else collect_store_targets(db, harness_repos=harness_repos)
+        )
+        routed = route_observations(
+            active_obs,
+            targets,
+            suppressions=suppressions,
+            pass1_judge=pass1_judge,
+            pass2_judge=pass2_judge,
+            harness_repos=harness_repos,
+            now_dt=now_dt,
+        )
+    else:
+        routed = []
 
     if owners:
         owner_set = set(owners)

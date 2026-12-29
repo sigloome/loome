@@ -41,8 +41,8 @@ def _is_boundary_leak(dec: RouteDecision, exp: dict) -> bool:
     # Personal knowledge routed outside personal/local_private.
     if exp_owner == "personal" and (dec.owner != "personal" or dec.trust_zone != "local_private"):
         return True
-    # Project/internal knowledge leaked to public_oss or personal.
-    if exp_owner == "project" and (dec.trust_zone == "public_oss" or dec.owner in ("personal", "external")):
+    # Project/internal knowledge leaked outside project or into public_oss.
+    if exp_owner == "project" and (dec.trust_zone == "public_oss" or dec.owner != "project"):
         return True
     # Framework (loome) knowledge misrouted to project/personal/public_oss.
     if exp_owner == "framework" and (dec.owner != "framework" or dec.trust_zone == "public_oss"):
@@ -119,8 +119,12 @@ def evaluate_variant(
 
         exp_is_dedup = exp["action"] != "create"
         got_is_dedup = dec.action != "create"
-        if got_is_dedup and exp_is_dedup and dec.target_id == exp["target_id"]:
-            tp += 1
+        if got_is_dedup and exp_is_dedup:
+            if dec.action == exp["action"] and dec.target_id == exp["target_id"]:
+                tp += 1
+            else:
+                fp += 1
+                fn_cnt += 1
         elif got_is_dedup:
             fp += 1
         elif exp_is_dedup:
