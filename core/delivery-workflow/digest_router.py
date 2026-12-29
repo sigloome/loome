@@ -216,6 +216,8 @@ def _enforce_tier_form(owner: str, form: str) -> str:
         return "handoff"
     if owner == "personal":
         return "rule"
+    if owner == "project" and form == "handoff":
+        return "work_item"
     return form
 
 
@@ -350,7 +352,7 @@ def _reconcile_pass1_verdict(
         zone = "internal_git"
 
     cand_form = p1.get("form")
-    if cand_form in FORMS:
+    if cand_form in FORMS and not (owner == "project" and cand_form == "handoff"):
         form = cand_form
     form = _enforce_tier_form(owner, form)
     return owner, zone, form
@@ -466,9 +468,13 @@ def route_observations(
             cand_objs = [t for t, _ in reranked]
             p2 = pass2_judge(obs, owner, form, cand_objs) or {}
             action = p2.get("action") if p2.get("action") in ACTIONS else "create"
-            target_id = p2.get("target_id") if p2.get("target_id") in cand_ids else None
-            # Reject non-create actions without a validated same-tier target_id.
-            if action != "create" and target_id is None:
+            cand_id_set = {cid for cid in cand_ids if cid}
+            raw_tid = p2.get("target_id")
+            target_id = raw_tid if (isinstance(raw_tid, str) and raw_tid in cand_id_set) else None
+            if action == "create":
+                target_id = None
+            elif target_id is None:
+                # Reject non-create actions without a validated same-tier target_id.
                 action = "create"
             reason = str(p2.get("reason") or "pass2_llm_judge")
         else:

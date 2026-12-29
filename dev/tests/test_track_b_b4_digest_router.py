@@ -159,6 +159,7 @@ class DigestRouterModuleTest(unittest.TestCase):
         self.assertEqual(routed["o-framework"]["form"], "handoff")
         self.assertEqual(routed["o-project"]["owner"], "project")
         self.assertEqual(routed["o-project"]["trust_zone"], "internal_git")
+        self.assertEqual(routed["o-project"]["form"], "doc")
         self.assertEqual(routed["o-external"]["trust_zone"], "internal_git")
         self.assertEqual(routed["o-external"]["owner"], "project")
 
