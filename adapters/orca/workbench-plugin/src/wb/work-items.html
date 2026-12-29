@@ -913,8 +913,9 @@ function attachAgentsToWorkItems(wis, agents) {
       standalone.push(a);
     }
   }
+  const PRIMARY_AGENT_ORDER = ['needs', 'running', 'ready', 'failed', 'queued', 'notice', 'idle', 'done'];
   for (const wi of wis) {
-    wi.agents.sort((x, y) => ORDER.indexOf(x.state) - ORDER.indexOf(y.state) || y.t - x.t);
+    wi.agents.sort((x, y) => PRIMARY_AGENT_ORDER.indexOf(x.state) - PRIMARY_AGENT_ORDER.indexOf(y.state) || y.t - x.t);
     wi.primaryAgent = wi.agents[0] || null;
   }
   return standalone;

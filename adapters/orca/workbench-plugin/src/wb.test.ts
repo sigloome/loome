@@ -2433,6 +2433,22 @@ test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries,
   assert.equal(effState({ id: 'wi-tel', status: 'intake', bucket: 'telemetry' }), 'idle')
   ;(ctx.window as { WBQuestions: { isAutoHandledWorkItem: (wi: Record<string, unknown>) => boolean } }).WBQuestions.isAutoHandledWorkItem = (wi) => wi.id === 'wi-auto'
   assert.equal(effState({ id: 'wi-auto', status: 'intake' }), 'queued')
+
+  // 9. primaryAgent prefers active/failed runs over inactive notice/idle runs
+  const wiMixed = [{ id: 'wi-mix', alias: 'WI-MIX', number: '9', status: 'done', title: 'Mixed runs' }]
+  attach(wiMixed, [
+    { key: 'run:r-notice', state: 'notice', host: 'C', t: 500, run: { run_id: 'r-notice' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+    { key: 'run:r-idle', state: 'idle', host: 'C', t: 400, run: { run_id: 'r-idle' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+    { key: 'run:r-failed', state: 'failed', host: 'X', t: 200, run: { run_id: 'r-failed' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] }
+  ])
+  assert.equal((wiMixed[0] as unknown as { primaryAgent: { key: string } }).primaryAgent.key, 'run:r-failed')
+  assert.equal(effState(wiMixed[0]), 'failed')
+  attach(wiMixed, [
+    { key: 'run:r-notice', state: 'notice', host: 'C', t: 500, run: { run_id: 'r-notice' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+    { key: 'run:r-running', state: 'running', host: 'A', t: 100, run: { run_id: 'r-running' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] }
+  ])
+  assert.equal((wiMixed[0] as unknown as { primaryAgent: { key: string } }).primaryAgent.key, 'run:r-running')
+  assert.equal(effState(wiMixed[0]), 'running')
 })
 
 test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObserver, polling, and g-key navigation', async () => {

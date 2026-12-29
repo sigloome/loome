@@ -1174,6 +1174,15 @@ assert.equal(ctx.wiMatches(wis[1]), true);
 assert.equal(ctx.wiEffectiveState({ id: 'wi-tel', status: 'intake', bucket: 'telemetry' }), 'idle');
 ctx.window.WBQuestions.isAutoHandledWorkItem = (wi) => wi.id === 'wi-auto';
 assert.equal(ctx.wiEffectiveState({ id: 'wi-auto', status: 'intake' }), 'queued');
+// primaryAgent prioritizes running/failed ahead of notice/idle
+const wiMix = [{ id: 'wi-mix', alias: 'WI-MIX', status: 'done' }];
+ctx.attachAgentsToWorkItems(wiMix, [
+  { key: 'run:r-notice', state: 'notice', t: 500, run: { run_id: 'r-notice' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+  { key: 'run:r-idle', state: 'idle', t: 400, run: { run_id: 'r-idle' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+  { key: 'run:r-failed', state: 'failed', t: 100, run: { run_id: 'r-failed' }, work_item: { id: 'wi-mix' }, hitl: [], ask: [] },
+]);
+assert.equal(wiMix[0].primaryAgent.key, 'run:r-failed');
+assert.equal(ctx.wiEffectiveState(wiMix[0]), 'failed');
 assert.ok(wi.includes('padding: 0 16px 48px;'));
 assert.ok(wi.includes('top: 0; margin: 0 -16px 10px;'));
 
