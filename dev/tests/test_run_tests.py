@@ -427,6 +427,31 @@ class DefaultJobsAndNiceTests(unittest.TestCase):
         self.assertFalse(Path(w1["home"]).exists())
         self.assertFalse(Path(w2["home"]).exists())
 
+    def test_respawned_worker_gets_fresh_home_and_cleans_up(self):
+        """[WI-abed7d02] After a worker crashes, its replacement receives a new isolated HOME and both are cleaned up."""
+        import os
+        out_dir = Path(tempfile.mkdtemp(prefix="loome-worker-respawn-")).resolve()
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        root = ParallelRunnerTests.make_tree(self, {
+            "dev/tests/test_respawn.py": (
+                "import json, os, pathlib, unittest\n"
+                f"OUT = pathlib.Path({str(out_dir)!r})\n"
+                "class R(unittest.TestCase):\n"
+                "    def test_a_crash(self):\n"
+                "        (OUT / 'first.json').write_text(json.dumps({'home': os.environ.get('HOME')}))\n"
+                "        os._exit(7)\n"
+                "    def test_b_after(self):\n"
+                "        (OUT / 'second.json').write_text(json.dumps({'home': os.environ.get('HOME')}))\n"
+            ),
+        })
+        r = ParallelRunnerTests.run_runner(self, root, "--jobs", "1", env=dict(os.environ))
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        first = json.loads((out_dir / "first.json").read_text(encoding="utf-8"))
+        second = json.loads((out_dir / "second.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(first["home"], second["home"])
+        self.assertFalse(Path(first["home"]).exists())
+        self.assertFalse(Path(second["home"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()
