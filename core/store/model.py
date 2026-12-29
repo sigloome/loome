@@ -64,6 +64,7 @@ PRIVATE_ONLY_WORK_ITEM_FIELDS = (
     "callbacks",
     "rule_match",
     "repro_attempt",
+    "attachments",
 )
 STATES = {
     "work_item": WORK_ITEM_STATES,
