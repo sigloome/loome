@@ -64,6 +64,17 @@
     if (h > 0) document.documentElement.style.setProperty('--wbnav-h', h + 'px');
   }
   syncNavHeight();
+  let latest, pending, revision = 0;
+  let consume;
+  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('loome-workbench-writes') : null;
+  if (isEmbed) {
+    window.WBData = {
+      changed(broadcast = true) { if (broadcast) channel?.postMessage('changed'); return Promise.resolve(latest); },
+      poll() { return Promise.resolve(latest); },
+      watch(fn) { consume = fn; if (latest) consume(latest); },
+    };
+    return;
+  }
   if (typeof ResizeObserver === 'function') new ResizeObserver(syncNavHeight).observe(bar);
   window.addEventListener('resize', syncNavHeight);
 
@@ -116,9 +127,6 @@
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
   }
-  let latest, pending, revision = 0;
-  let consume;
-  const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('loome-workbench-writes') : null;
   async function fetchSnapshot(version) {
     try {
       const r = await fetch('data.json?t=' + Date.now(), { cache: 'no-store' });
@@ -186,13 +194,5 @@
       gAt = 0; bar.classList.remove('armed');
     }
   }, true);
-  if (isEmbed) {
-    window.WBData = {
-      changed(broadcast = true) { if (broadcast) channel?.postMessage('changed'); return Promise.resolve(latest); },
-      poll() { return Promise.resolve(latest); },
-      watch(fn) { consume = fn; if (latest) consume(latest); },
-    };
-    return;
-  }
   poll(); setInterval(poll, 15000);
 })();

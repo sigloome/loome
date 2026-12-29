@@ -1120,6 +1120,91 @@ assert.equal(win.WBActions.isUnreproducedBug({ type: 'feature' }), false);
         proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
+    def test_wi_5b8b1c2d_tab_merge_behaviors(self):
+        """[WI-5b8b1c2d] Verify unified work-items tab fixes: triage isolation, unmatched fallback, nav embed, and QHOST key."""
+        if not shutil.which("node"):
+            self.skipTest("node is required for workbench JS vm test")
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        wi_html = (wb_dir / "work-items.html").read_text(encoding="utf-8")
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        graph_html = (wb_dir / "graph.html").read_text(encoding="utf-8")
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const wi = process.env.WI_HTML;
+const nav = process.env.NAV_JS;
+const graph = process.env.GRAPH_HTML;
+
+// 1. attachAgentsToWorkItems + isWorkItemActive + wiMatches + standaloneMatches
+const code = [
+  wi.slice(wi.indexOf('const ORDER ='), wi.indexOf('const STATE =')),
+  wi.slice(wi.indexOf('const WI_STATUS_ZH ='), wi.indexOf('const STUCK =')),
+  wi.slice(wi.indexOf('function ts(v)'), wi.indexOf('function rel(t)')),
+  wi.slice(wi.indexOf('function wiGatingReasons(wi)'), wi.indexOf('/* ---------- toolbar ---------- */', wi.indexOf('function wiGatingReasons(wi)'))),
+  wi.slice(wi.indexOf('function activeN()'), wi.indexOf('/* ---------- header strip ---------- */', wi.indexOf('function activeN()'))),
+  wi.slice(wi.indexOf('function wiMatches(wi)'), wi.indexOf('function cleanNavSearch(', wi.indexOf('function wiMatches(wi)'))),
+].join('\n');
+assert.ok(code.includes('function attachAgentsToWorkItems('), 'attachAgentsToWorkItems missing from vm slice');
+const ctx = {
+  ORDER: ['needs', 'notice', 'running', 'ready', 'queued', 'idle', 'failed', 'done'],
+  ui: { mode: 'active', f: { hosts: [], repo: 'all', done: false, q: '', project: 'all', types: ['bug'], mine: true } },
+  SEARCH: { value: '' },
+  save() {}, renderBar() {}, renderContent() {},
+  window: { WBQuestions: { isAutoHandledWorkItem: () => false } },
+  Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp,
+};
+vm.runInNewContext(code, ctx);
+const wis = [
+  { id: 'wi-1', alias: 'IN-1', number: '1', status: 'intake' },
+  { id: 'wi-2', alias: 'WI-2', number: '22', status: 'ready' },
+];
+const solo = ctx.attachAgentsToWorkItems(wis, [
+  { key: 'h:WORK_ITEM:wi-1', state: 'needs', work_item: { id: 'wi-1' }, hitl: [{ id: 'q1' }], ask: [{ id: 'q1' }] },
+  { key: 'run:r-2', state: 'running', run: { run_id: 'r-2' }, work_item: { id: 'stale', alias: 'WI-2' }, hitl: [], ask: [] },
+  { key: 'run:r-orphan', state: 'needs', run: { run_id: 'r-orphan' }, work_item: { id: 'missing' }, hitl: [{ id: 'q2' }], ask: [{ id: 'q2' }] },
+]);
+assert.equal(wis[0].agents.length, 0);
+assert.equal(ctx.isWorkItemActive(wis[0]), false);
+assert.equal(wis[0].askHitl.length, 1);
+assert.equal(wis[1].agents.length, 1);
+assert.deepEqual(Array.from(solo, a => a.key), ['run:r-orphan']);
+assert.equal(ctx.activeN(), 0);
+assert.equal(ctx.wiMatches(wis[1]), true);
+
+// 2. nav.js ?embed=1 returns early before BroadcastChannel.onmessage / ResizeObserver / keydown
+let fetched = 0, ro = 0, kd = 0, bc = null;
+class FakeBC { constructor() { bc = this; this.onmessage = null; } postMessage() {} }
+class FakeRO { observe() { ro += 1; } }
+const win = { addEventListener() {} };
+vm.runInNewContext(nav, {
+  window: win,
+  BroadcastChannel: FakeBC,
+  ResizeObserver: FakeRO,
+  URLSearchParams,
+  location: { pathname: '/graph.html', search: '?embed=1', href: '' },
+  document: {
+    activeElement: null,
+    documentElement: { classList: { add() {}, toggle() {} }, style: { setProperty() {} } },
+    body: { prepend() { throw new Error('unexpected prepend'); } },
+    createElement: () => ({ setAttribute() {}, append() {}, getBoundingClientRect: () => ({ height: 40 }) }),
+    addEventListener() { kd += 1; },
+  },
+  fetch: () => { fetched += 1; throw new Error('unexpected fetch'); },
+  setInterval: () => 0, setTimeout, Date,
+});
+assert.equal(fetched, 0);
+assert.equal(ro, 0);
+assert.equal(kd, 0);
+assert.equal(bc.onmessage, null);
+
+// 3. graph.html embed guards
+assert.ok(graph.includes("if (e.key === '/' && !typing && !isEmbed)"));
+assert.ok(graph.includes('if (firstRender && cy && cy.elements().length)'));
+"""
+        env = dict(os.environ, WI_HTML=wi_html, NAV_JS=nav_js, GRAPH_HTML=graph_html)
+        proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

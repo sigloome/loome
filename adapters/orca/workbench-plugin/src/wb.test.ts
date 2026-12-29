@@ -2257,3 +2257,303 @@ test('WI-74b49af0: work-items.html agents view keeps real work_item.title and su
   assert.equal(a2.name, '仅在无工作项标题时兜底', 'fallback triage.task still used when work_item.title is absent')
   assert.equal(a2.summary.text, '待回答 2 个问题', 'empty outcome.summary with needs falls back to 待回答 N 个问题 instead of 背景资料核查中')
 })
+
+test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries, preserves unmatched agents, and matches id/alias/number', async () => {
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const start = wiHtml.indexOf('function wiGatingReasons(wi)')
+  const end = wiHtml.indexOf('/* ---------- toolbar ---------- */', start)
+  assert.ok(start > 0 && end > start, 'unable to extract work-items.html model helpers')
+
+  const matchStart = wiHtml.indexOf('function wiMatches(wi)')
+  const matchEnd = wiHtml.indexOf('function cleanNavSearch(', matchStart)
+  const grpStart = wiHtml.indexOf('function computeGroups()')
+  const grpEnd = wiHtml.indexOf('function renderWorkItemList()', grpStart)
+  assert.ok(matchStart > 0 && matchEnd > matchStart && grpStart > 0 && grpEnd > grpStart)
+
+  const filterStart = wiHtml.indexOf('function activeN()')
+  const filterEnd = wiHtml.indexOf('/* ---------- header strip ---------- */', filterStart)
+  assert.ok(filterStart > 0 && filterEnd > filterStart)
+
+  const script =
+    wiHtml.slice(wiHtml.indexOf('const ORDER ='), wiHtml.indexOf('const STATE =')) +
+    '\n' +
+    wiHtml.slice(wiHtml.indexOf('const STATE ='), wiHtml.indexOf('const HOSTS =')) +
+    '\n' +
+    wiHtml.slice(wiHtml.indexOf('const WI_STATUS_ZH ='), wiHtml.indexOf('const STUCK =')) +
+    '\n' +
+    wiHtml.slice(wiHtml.indexOf('function ts(v)'), wiHtml.indexOf('function rel(t)')) +
+    '\n' +
+    wiHtml.slice(start, end) +
+    '\n' +
+    wiHtml.slice(filterStart, filterEnd) +
+    '\n' +
+    wiHtml.slice(matchStart, matchEnd) +
+    '\n' +
+    wiHtml.slice(grpStart, grpEnd)
+
+  const ctx: Record<string, unknown> = {
+    ORDER: ['needs', 'notice', 'running', 'ready', 'queued', 'idle', 'failed', 'done'],
+    WORK_ITEMS: [],
+    STANDALONE: [],
+    VISIBLE_WI: [],
+    VISIBLE_STANDALONE: [],
+    ui: { mode: 'active', f: { hosts: [], repo: 'all', done: false, q: '', project: 'all', types: ['bug'], mine: true } },
+    SEARCH: { value: '' },
+    save() {},
+    renderBar() {},
+    renderContent() {},
+    window: { WBQuestions: { isAutoHandledWorkItem: () => false } },
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp
+  }
+  vm.runInNewContext(script, ctx)
+
+  const attach = ctx.attachAgentsToWorkItems as (
+    wis: Array<Record<string, unknown>>,
+    agents: Array<Record<string, unknown>>
+  ) => Array<Record<string, unknown>>
+  const isActive = ctx.isWorkItemActive as (wi: Record<string, unknown>) => boolean
+  const wiMatches = ctx.wiMatches as (wi: Record<string, unknown>) => boolean
+  const standaloneMatches = ctx.standaloneMatches as (a: Record<string, unknown>) => boolean
+  const activeN = ctx.activeN as () => number
+  const computeGroups = ctx.computeGroups as () => Array<{ key: string; items: Array<{ kind: string; data: Record<string, unknown> }> }>
+
+  const wis: Array<Record<string, unknown>> = [
+    { id: 'wi-intake', alias: 'IN-1', number: '1', status: 'intake', title: 'Untriaged item' },
+    { id: 'wi-alias', alias: 'WI-ALIAS', number: '2', status: 'ready', title: 'Matched by alias' },
+    { id: 'wi-num', alias: 'WI-NUM', number: '300', status: 'ready', title: 'Matched by number' },
+    { id: 'wi-done', alias: 'WI-DONE', number: '4', status: 'done', title: 'Completed item' }
+  ]
+  const agents: Array<Record<string, unknown>> = [
+    // Synthetic h: triage question must NOT push into wi.agents or make wi active
+    {
+      key: 'h:WORK_ITEM:wi-intake',
+      state: 'needs',
+      host: 'L',
+      t: 100,
+      work_item: { id: 'wi-intake', alias: 'IN-1' },
+      hitl: [{ id: 'WORK_ITEM:wi-intake', title: 'Triage IN-1' }],
+      ask: [{ id: 'WORK_ITEM:wi-intake', title: 'Triage IN-1' }]
+    },
+    // Real run whose work_item.id is missing from wiIdx, but alias matches
+    {
+      key: 'run:r-alias',
+      state: 'running',
+      host: 'C',
+      t: 200,
+      run: { run_id: 'r-alias', status: 'running' },
+      work_item: { id: 'stale-id', alias: 'WI-ALIAS', number: null },
+      hitl: [],
+      ask: []
+    },
+    // Real run matched only by number
+    {
+      key: 'run:r-num',
+      state: 'ready',
+      host: 'X',
+      t: 150,
+      run: { run_id: 'r-num', status: 'ready' },
+      work_item: { id: 'missing-id', alias: 'missing-alias', number: '300' },
+      hitl: [],
+      ask: []
+    },
+    // Lingering active run for archived/missing work_item must fall back to standalone (not dropped)
+    {
+      key: 'run:r-orphan',
+      state: 'needs',
+      host: 'A',
+      t: 300,
+      run: { run_id: 'r-orphan', status: 'manual' },
+      work_item: { id: 'wi-archived', alias: null, number: null },
+      hitl: [{ id: 'H-orphan', title: 'Orphan question' }],
+      ask: [{ id: 'H-orphan', title: 'Orphan question' }]
+    },
+    // Completed standalone session
+    { key: 's:done-1', state: 'done', host: 'C', t: 50, hitl: [], ask: [] }
+  ]
+
+  const standalone = attach(wis, agents)
+  ctx.WORK_ITEMS = wis
+  ctx.STANDALONE = standalone
+
+  // 1. Synthetic h: entry attached HITL/ask without leaking into wi.agents / isWorkItemActive
+  assert.equal((wis[0].agents as unknown[]).length, 0, 'synthetic h: triage must not be added to wi.agents')
+  assert.equal(wis[0].primaryAgent, null, 'synthetic h: triage must not become primaryAgent')
+  assert.equal((wis[0].allHitl as unknown[]).length, 1, 'triage HITL still attaches to wi.allHitl')
+  assert.equal((wis[0].askHitl as unknown[]).length, 1, 'triage ask still attaches to wi.askHitl')
+  assert.equal(isActive(wis[0]), false, 'untriaged intake work item must not appear in active mode')
+
+  // 2. Alias and number fallback lookup worked
+  assert.equal((wis[1].agents as Array<{ key: string }>).map((a) => a.key).join(','), 'run:r-alias')
+  assert.equal((wis[2].agents as Array<{ key: string }>).map((a) => a.key).join(','), 'run:r-num')
+
+  // 3. Unmatched work_item fell back to standalone instead of being silently dropped
+  assert.deepEqual(Array.from(standalone, (a) => a.key), ['run:r-orphan', 's:done-1'])
+
+  // 4. Dead ui.f.types / ui.f.mine do NOT inflate activeN() or silently hide non-needs items
+  assert.equal(activeN(), 0, 'legacy persisted ui.f.types and ui.f.mine must not inflate activeN()')
+  assert.equal(wiMatches(wis[1]), true, 'legacy ui.f.mine must not hide running work items')
+  assert.equal(standaloneMatches(standalone[0]), true, 'orphan needs run must be visible in active mode')
+  assert.equal(standaloneMatches(standalone[1]), false, 'done standalone session hidden in active mode')
+
+  // 5. ui.f.done controls completed items in all mode
+  ;(ctx.ui as { mode: string; f: { done: boolean } }).mode = 'all'
+  ;(ctx.ui as { mode: string; f: { done: boolean } }).f.done = false
+  assert.equal(wiMatches(wis[3]), false)
+  assert.equal(standaloneMatches(standalone[1]), false)
+  ;(ctx.ui as { mode: string; f: { done: boolean } }).f.done = true
+  assert.equal(wiMatches(wis[3]), true)
+  assert.equal(standaloneMatches(standalone[1]), true)
+
+  // 6. Active mode groups exclude untriaged intake and include orphan standalone run
+  ;(ctx.ui as { mode: string; f: { done: boolean } }).mode = 'active'
+  const groups = computeGroups()
+  const allWiIds = groups.flatMap((g) => g.items.filter((i) => i.kind === 'wi').map((i) => i.data.id))
+  const allSoloKeys = groups.flatMap((g) => g.items.filter((i) => i.kind === 'agent').map((i) => i.data.key))
+  assert.ok(!allWiIds.includes('wi-intake'))
+  assert.ok(allWiIds.includes('wi-alias') && allWiIds.includes('wi-num'))
+  assert.deepEqual(Array.from(allSoloKeys), ['run:r-orphan'])
+})
+
+test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObserver, polling, and g-key navigation', async () => {
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  let fetchCalls = 0
+  let resizeObserved = 0
+  let keyListenerCount = 0
+  let intervalCount = 0
+  const posted: string[] = []
+  let channelInstance: { onmessage: unknown; postMessage: (msg: string) => void } | null = null
+
+  class FakeBroadcastChannel {
+    onmessage: unknown = null
+    constructor() {
+      channelInstance = this
+    }
+    postMessage(msg: string) {
+      posted.push(msg)
+    }
+  }
+  class FakeResizeObserver {
+    observe() {
+      resizeObserved += 1
+    }
+  }
+  const makeEl = (tag: string) => ({
+    tagName: tag.toUpperCase(),
+    className: '',
+    hidden: false,
+    style: {},
+    setAttribute() {},
+    append() {},
+    getBoundingClientRect() {
+      return { height: 40 }
+    }
+  })
+  const mockWindow: Record<string, unknown> = { addEventListener() {} }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    BroadcastChannel: FakeBroadcastChannel,
+    ResizeObserver: FakeResizeObserver,
+    URLSearchParams,
+    document: {
+      activeElement: null,
+      documentElement: { classList: { add() {}, toggle() {} }, style: { setProperty() {} } },
+      body: { prepend() { throw new Error('isEmbed must not prepend nav bar') } },
+      createElement: makeEl,
+      addEventListener() { keyListenerCount += 1 }
+    },
+    location: { pathname: '/graph.html', search: '?embed=1', href: '' },
+    fetch: () => { fetchCalls += 1; throw new Error('isEmbed must not fetch data.json') },
+    setInterval: () => { intervalCount += 1; return 1 },
+    setTimeout,
+    Date
+  }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' })
+
+  assert.equal(fetchCalls, 0)
+  assert.equal(intervalCount, 0)
+  assert.equal(resizeObserved, 0, 'isEmbed must not attach ResizeObserver to unmounted bar')
+  assert.equal(keyListenerCount, 0, 'isEmbed must not register g-key navigation listener')
+  assert.ok(channelInstance, 'BroadcastChannel should still be available for outgoing writes')
+  assert.equal(channelInstance!.onmessage, null, 'isEmbed must not attach channel.onmessage')
+
+  const wbData = mockWindow.WBData as { changed: (b?: boolean) => Promise<unknown>; poll: () => Promise<unknown> }
+  await wbData.poll()
+  assert.equal(fetchCalls, 0)
+  await wbData.changed(true)
+  assert.deepEqual(posted, ['changed'])
+  assert.equal(fetchCalls, 0)
+})
+
+test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHOST filter key, and shared agent helpers', async () => {
+  const wiHtml = await readFile(path.join('src', 'wb', 'work-items.html'), 'utf8')
+  const readme = await readFile(path.join('README.md'), 'utf8')
+
+  // Narrow viewport card layout rules + overflow guard
+  assert.match(wiHtml, /\.cgrid\s*\{[^}]*minmax\(min\(300px,\s*100%\),\s*1fr\)/)
+  assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.main\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
+  assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.detail\s*\{\s*width:\s*100%/)
+
+  // Dead CSS/JS removed
+  assert.equal(wiHtml.includes('.bar.decide .agent-only'), false)
+  assert.equal(wiHtml.includes('SUB_ORDER'), false)
+  assert.equal(wiHtml.includes('olInit'), false)
+  assert.equal(wiHtml.includes('ui.f.mine'), false)
+  assert.equal(wiHtml.includes('ui.f.types'), false)
+  assert.equal(wiHtml.includes("e.key === 'm'"), false)
+
+  // WBOutline targets #cards in card layout and attaches scroll listener + calls spy()
+  assert.ok(wiHtml.includes("document.getElementById(ui.layout === 'card' ? 'cards' : 'list')"))
+  assert.ok(wiHtml.includes("document.getElementById('cards').addEventListener('scroll', spy"))
+  assert.match(wiHtml, /function renderCards\(\)[\s\S]*?OL\.set\(outline\);\s*spy\(\);/)
+
+  // QHOST filter key includes sorted question IDs
+  assert.ok(wiHtml.includes("const filterKey = scopeKey + ':' + ids.slice().sort().join(',');"))
+
+  // Shared agent card helpers extracted and reused
+  for (const fn of ['buildTodosCard', 'buildActivityCard', 'buildGitCard', 'buildAgentActionsCard', 'mountAskPanel']) {
+    assert.ok(wiHtml.includes(`function ${fn}(`), `missing shared helper ${fn}`)
+  }
+
+  // README reflects 3-tab navigation
+  assert.ok(readme.includes('3-tab navigation'))
+
+  // Behavioral test for mountAskPanel updating filter when a new question ID arrives
+  const start = wiHtml.indexOf('function mountAskPanel(')
+  const end = wiHtml.indexOf('function renderAgentExecCards(', start)
+  assert.ok(start > 0 && end > start)
+  const setFilterCalls: Array<{ ids: string[] }> = []
+  let mountCalls = 0
+  const qHost = { dataset: {} as Record<string, string> }
+  const ctx: Record<string, unknown> = {
+    QHOST: qHost,
+    QINST: null,
+    DATA: {},
+    WBQuestions: {
+      mount(_host: unknown, _data: unknown, opts: { filter: { ids: string[] } }) {
+        mountCalls += 1
+        setFilterCalls.push(opts.filter)
+        return {
+          setFilter(f: { ids: string[] }) {
+            setFilterCalls.push(f)
+          }
+        }
+      }
+    },
+    card: (_title: string, right: string, body: unknown) => ({ right, body })
+  }
+  vm.runInNewContext(wiHtml.slice(start, end), ctx)
+  const mountAskPanel = ctx.mountAskPanel as (k: string, ask: Array<{ id: string }>) => unknown
+
+  mountAskPanel('wi:WI-1', [{ id: 'Q-2' }, { id: 'Q-1' }])
+  assert.equal(mountCalls, 1)
+  assert.equal(qHost.dataset.key, 'wi:WI-1:Q-1,Q-2')
+  // Same set in different order -> no redundant setFilter
+  mountAskPanel('wi:WI-1', [{ id: 'Q-1' }, { id: 'Q-2' }])
+  assert.equal(setFilterCalls.length, 1)
+  // New question ID arrives -> MUST call setFilter immediately
+  mountAskPanel('wi:WI-1', [{ id: 'Q-1' }, { id: 'Q-2' }, { id: 'Q-3' }])
+  assert.equal(setFilterCalls.length, 2)
+  assert.deepEqual(Array.from(setFilterCalls[1].ids), ['Q-1', 'Q-2', 'Q-3'])
+  assert.equal(qHost.dataset.key, 'wi:WI-1:Q-1,Q-2,Q-3')
+})

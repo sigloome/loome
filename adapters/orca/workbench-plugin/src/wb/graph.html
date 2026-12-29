@@ -1617,7 +1617,8 @@ function load(snapshot) {
     $('#decN').textContent = String(WBQuestions.count(d));
     lastOk = Date.now(); lastErr = null;
     render(firstRender);
-    if (firstRender) { firstRender = false; fitWidth(); updateCols(); }
+    if (firstRender && cy && cy.elements().length) { firstRender = false; fitWidth(); updateCols(); }
+    else if (cy) { updateCols(); }
   } catch (e) {
     lastErr = String(e && e.message || e);
   }
@@ -1727,7 +1728,7 @@ function init() {
   });
   document.addEventListener('keydown', (e) => {
     const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName);
-    if (e.key === '/' && !typing) { e.preventDefault(); q.focus(); q.select(); }
+    if (e.key === '/' && !typing && !isEmbed) { e.preventDefault(); q.focus(); q.select(); }
     else if (e.key === 'Escape' && !typing) { if (searchState.ids.length || searchState.pred) clearSearch(); else if (selected) closePanel(); }
     else if ((e.key === 'f' || e.key === 'F') && !typing && !e.metaKey && !e.ctrlKey) fitAll();
     else if (e.key === '0' && !typing && !e.metaKey && !e.ctrlKey) $('#fitw').click();
@@ -1762,7 +1763,8 @@ function init() {
       else if (M) render(true);
     });
     if (window.parent && window.parent !== window) {
-      window.parent.postMessage({ type: 'wb-graph-ready' }, '*');
+      const origin = location.origin && location.origin !== 'null' ? location.origin : '*';
+      window.parent.postMessage({ type: 'wb-graph-ready' }, origin);
     }
   } else {
     WBData.watch(load);

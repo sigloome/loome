@@ -96,7 +96,6 @@ button, select, input { font: inherit; color: inherit; }
 .bar, .bar * { white-space: nowrap; }
 .bar > *, .bar .dc > *, .bar .grp { flex: none; }
 .bar .dc { display: contents; }
-.bar.decide .agent-only { display: none; }
 .bar .grp { display: inline-flex; align-items: center; gap: 6px; }
 .bar .sep { height: 16px; }
 .bar select { max-width: 200px; }
@@ -146,7 +145,7 @@ button, select, input { font: inherit; color: inherit; }
 .card-group { margin-bottom: 18px; }
 .card-group > .ghead { position: sticky; top: -12px; margin: -12px -16px 10px; padding: 0 16px; border-radius: 0; }
 .card-group.collapsed .cgrid { display: none; }
-.cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 10px; align-items: start; }
+.cgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(300px, 100%), 1fr)); gap: 10px; align-items: start; }
 .tile { position: relative; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 1px 2px rgba(15,23,42,.03); padding: 9px 11px 9px 14px; cursor: pointer; outline: none; transition: border-color .15s, box-shadow .15s, background .15s; min-width: 0; }
 .tile:hover { border-color: var(--border-2); box-shadow: 0 4px 12px rgba(15,23,42,.07); }
 .tile.sel { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-bg); }
@@ -195,8 +194,8 @@ button, select, input { font: inherit; color: inherit; }
   .app.detail-open .detail { display: block; }
 }
 @media (max-width: 680px) {
-  .main { grid-template-columns: minmax(0, 1fr); }
-  .detail { width: 100%; border-left: 0; }
+  .main, .app.layout-card .main { grid-template-columns: minmax(0, 1fr); }
+  .detail, .app.layout-card .detail { width: 100%; border-left: 0; }
   .top { padding: 6px 10px; gap: 8px; height: auto; flex-wrap: wrap; }
   .top .quotas { display: none; }
   .bar { padding: 6px 10px; gap: 5px 6px; overflow-x: auto; max-width: 100%; }
@@ -418,15 +417,18 @@ const FUTURE_WHY_ZH = { pre_release: '发版前门控', blocked: '依赖阻塞',
 const CLOSED_OR_ACTIVE_WI = new Set(['in_progress', 'verifying', 'released', 'done', 'declined', 'duplicate', 'cancelled', 'archived']);
 const STUCK = { runner: '运行器异常', no_session: '没有会话', no_commits: '没有提交' };
 const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
-const SUB_ORDER = ['triage', 'accept', 'stuck/runner', 'stuck/no_session', 'stuck/no_commits', 'stuck/x', 'denied', 'bug', 'other'];
 const HITL_RANK = { acceptance_release: 0, triage_decision: 1, permission_admin: 2 };
 
-let DATA = null, AGENTS = [], WORK_ITEMS = [], STANDALONE = [], VISIBLE = [], VISIBLE_WI = [], VISIBLE_STANDALONE = [], lastOk = 0, fetchErr = null;
+let DATA = null, AGENTS = [], WORK_ITEMS = [], STANDALONE = [], VISIBLE_WI = [], VISIBLE_STANDALONE = [], lastOk = 0, fetchErr = null;
 const ui = load() || {};
-ui.f = Object.assign({ mine: false, hosts: [], repo: 'all', types: [], done: false, q: '', project: 'all' }, ui.f || {});
-if (!Array.isArray(ui.f.hosts)) ui.f.hosts = [];
-if (!Array.isArray(ui.f.types)) ui.f.types = [];
-ui.sub = ['type', 'repo', 'none'].includes(ui.sub) ? ui.sub : 'type';
+const loadedF = ui.f || {};
+ui.f = {
+  hosts: Array.isArray(loadedF.hosts) ? loadedF.hosts : [],
+  repo: typeof loadedF.repo === 'string' && loadedF.repo ? loadedF.repo : 'all',
+  done: Boolean(loadedF.done),
+  q: typeof loadedF.q === 'string' ? loadedF.q : '',
+  project: typeof loadedF.project === 'string' && loadedF.project ? loadedF.project : 'all',
+};
 ui.collapsed = ui.collapsed || {};
 ui.sel = ui.sel || null; ui.open = !!ui.open;
 ui.mode = ['active', 'triage', 'future', 'all'].includes(ui.mode) ? ui.mode : 'active';
@@ -463,7 +465,7 @@ const choiceSel = {}; const expanded = {};
 let graphFrame = null, graphReady = false;
 
 function load() { try { return JSON.parse(localStorage.getItem('wb-work-items') || 'null'); } catch (e) { return null; } }
-function save() { try { localStorage.setItem('wb-work-items', JSON.stringify({ sub: ui.sub, f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode, layout: ui.layout })); } catch (e) {} }
+function save() { try { localStorage.setItem('wb-work-items', JSON.stringify({ f: ui.f, collapsed: ui.collapsed, sel: ui.sel, open: ui.open, mode: ui.mode, layout: ui.layout })); } catch (e) {} }
 
 /* ---------- DOM helpers (never innerHTML with data) ---------- */
 function h(tag, props, ...kids) {
@@ -754,19 +756,8 @@ function summarize(a) {
 }
 
 /* ---------- filters ---------- */
-function match(a, skip) {
-  const f = ui.f, q = f.q.trim().toLowerCase();
-  if (f.mine && a.state !== 'needs') return false;
-  if (!f.done && a.state === 'done') return false;
-  if (skip !== 'hosts' && f.hosts.length && !f.hosts.includes(a.host)) return false;
-  if (skip !== 'repo' && f.repo !== 'all' && (a.repo || '—') !== f.repo) return false;
-  if (skip !== 'types' && f.types.length && !(a.kind && f.types.includes(a.kind.cat))) return false;
-  if (q && !a.search.includes(q)) return false;
-  return true;
-}
-function visible() { return AGENTS.filter(a => match(a)); }
-function activeN() { const f = ui.f; return (f.q.trim() ? 1 : 0) + (f.hosts.length ? 1 : 0) + (f.repo !== 'all' ? 1 : 0) + (f.project !== 'all' ? 1 : 0) + (f.types.length ? 1 : 0) + (f.mine ? 1 : 0); }
-function clearFilters() { Object.assign(ui.f, { q: '', hosts: [], repo: 'all', types: [], mine: false, project: 'all' }); SEARCH.value = ''; save(); renderBar(); renderContent(); }
+function activeN() { const f = ui.f; return (f.q.trim() ? 1 : 0) + (f.hosts.length ? 1 : 0) + (f.repo !== 'all' ? 1 : 0) + (f.project !== 'all' ? 1 : 0); }
+function clearFilters() { Object.assign(ui.f, { q: '', hosts: [], repo: 'all', project: 'all' }); SEARCH.value = ''; save(); renderBar(); renderContent(); }
 
 /* ---------- header strip ---------- */
 function renderTop() {
@@ -888,6 +879,9 @@ function wiFutureReason(wi) {
   if (wi && (wi.status === 'deferred' || wi.status === 'needs_info')) return wi.status;
   return 'deferred';
 }
+function isSyntheticHitlAgent(a) {
+  return !!(a && !a.run && !a.session && !a.act && String(a.key || '').startsWith('h:'));
+}
 function attachAgentsToWorkItems(wis, agents) {
   const wiIdx = new Map();
   for (const wi of wis) {
@@ -898,15 +892,24 @@ function attachAgentsToWorkItems(wis, agents) {
     if (wi.alias) wiIdx.set(wi.alias, wi);
     if (wi.number) wiIdx.set(wi.number, wi);
   }
+  const pushUniqueQ = (arr, q) => {
+    if (!q) return;
+    if (q.id && arr.some(x => x && x.id === q.id)) return;
+    arr.push(q);
+  };
   const standalone = [];
   for (const a of agents) {
-    const ref = a.work_item && (a.work_item.id || a.work_item.alias || a.work_item.number);
-    const wi = ref ? wiIdx.get(ref) : null;
+    let wi = null;
+    if (a.work_item) {
+      for (const k of [a.work_item.id, a.work_item.alias, a.work_item.number]) {
+        if (k && wiIdx.has(k)) { wi = wiIdx.get(k); break; }
+      }
+    }
     if (wi) {
-      wi.agents.push(a);
-      for (const q of a.hitl || []) wi.allHitl.push(q);
-      for (const q of a.ask || []) wi.askHitl.push(q);
-    } else if (!a.work_item && !a.parent_wi) {
+      for (const q of a.hitl || []) pushUniqueQ(wi.allHitl, q);
+      for (const q of a.ask || []) pushUniqueQ(wi.askHitl, q);
+      if (!isSyntheticHitlAgent(a)) wi.agents.push(a);
+    } else {
       standalone.push(a);
     }
   }
@@ -978,7 +981,7 @@ function renderBar() {
     h('option', { value: 'all', text: '全部仓库' }),
     [...allRepos].sort().map(r => h('option', { value: r, text: r === '—' ? '无仓库' : r }))) : null;
   if (rsel) rsel.value = allRepos.has(f.repo) || f.repo === 'all' ? f.repo : 'all';
-  const done = (ui.mode === 'all' || ui.mode === 'active') ? h('span', { class: 'chip' + (f.done ? ' on' : ''), title: '含已完成（d）', onclick: () => setF('done', !f.done) }, '含已完成') : null;
+  const done = ui.mode === 'all' ? h('span', { class: 'chip' + (f.done ? ' on' : ''), title: '含已完成（d）', onclick: () => setF('done', !f.done) }, '含已完成') : null;
   const n = activeN();
   const fx = n ? h('span', { class: 'fx' }, '有效筛选 ' + n, h('button', { title: '清除所有筛选', onclick: clearFilters }, '清除')) : null;
   document.getElementById('barA').replaceChildren(modeSeg, h('span', { class: 'sep' }), layoutSeg);
@@ -1011,14 +1014,13 @@ function setF(k, v) { ui.f[k] = v; save(); renderBar(); renderContent(); }
 
 /* ---------- list ---------- */
 const OL = WBOutline.mount(document.querySelector('.main'), { id: 'work-items', title: '分组' });
-let olInit = false, spyRaf = 0;
+let spyRaf = 0;
 function wiMatches(wi) {
   const eff = wiEffectiveState(wi);
   if (ui.mode === 'active' && !isWorkItemActive(wi)) return false;
   if (ui.mode === 'triage' && !isWorkItemTriage(wi)) return false;
   if (ui.mode === 'future' && !isWorkItemFuture(wi)) return false;
   if (ui.mode === 'all' && !ui.f.done && eff === 'done') return false;
-  if (ui.f.mine && eff !== 'needs') return false;
   if (ui.f.project !== 'all' && (wi.project || '') !== ui.f.project) return false;
   if (ui.f.hosts.length && !ui.f.hosts.includes(wiEffectiveHost(wi))) return false;
   if (ui.f.repo !== 'all' && wiEffectiveRepo(wi) !== ui.f.repo) return false;
@@ -1035,12 +1037,20 @@ function standaloneMatches(a) {
   if (ui.mode === 'triage' || ui.mode === 'future') return false;
   if (ui.mode === 'active' && !['needs', 'running', 'ready', 'queued', 'failed'].includes(a.state)) return false;
   if (ui.mode === 'all' && !ui.f.done && a.state === 'done') return false;
-  if (ui.f.mine && a.state !== 'needs') return false;
   if (ui.f.hosts.length && !ui.f.hosts.includes(a.host)) return false;
   if (ui.f.repo !== 'all' && (a.repo || '—') !== ui.f.repo) return false;
   const q = ui.f.q.trim().toLowerCase();
   if (q && !(a.search || '').includes(q)) return false;
   return true;
+}
+function cleanNavSearch(extra) {
+  const p = new URLSearchParams(location.search);
+  p.delete('mode');
+  p.delete('layout');
+  p.delete('embed');
+  if (extra) for (const [k, v] of Object.entries(extra)) p.set(k, v);
+  const s = p.toString();
+  return s ? '?' + s : '';
 }
 function wiQuickActions(wi, opts) {
   if (!isWorkItemTriage(wi)) return null;
@@ -1054,7 +1064,7 @@ function wiQuickActions(wi, opts) {
     showPriority: !compact,
     showNeedsInfo: !compact,
     decideLabel: compact ? '待决策' : '在待决策中处理 →',
-    onNavigateDecide: () => { location.href = 'decide.html' + location.search; },
+    onNavigateDecide: () => { location.href = 'decide.html' + cleanNavSearch(); },
     onNotify: msg => toast(msg),
   });
   return res ? res.wrap : null;
@@ -1215,7 +1225,7 @@ function renderCardTile(it) {
     h('div', { class: 'thd' },
       glyph(st),
       h('span', { class: 'tnm', title }, ref ? h('span', { class: 'ref', text: ref }) : null, title),
-      h('span', { class: 'hb ' + host, title: a ? HOSTS[host] : '工作项', text: a ? host : (wi && wi.type ? wi.type[0].toUpperCase() : 'L') })),
+      h('span', { class: 'hb ' + host, title: a ? HOSTS[host] : '工作项', text: a ? host : ((wi && (wi.type || wi.kind)) ? (wi.type || wi.kind)[0].toUpperCase() : 'L') })),
     sum.text ? h('div', { class: 'tnow', title: sum.text },
       h('span', { class: 'tk', text: STATE[st] ? STATE[st].label : '' }),
       h('span', { class: 'tv' },
@@ -1257,11 +1267,12 @@ function renderCards() {
   box.replaceChildren(frag);
   box.scrollTop = scroll;
   OL.set(outline);
+  spy();
 }
 function ensureGraphFrame() {
   if (graphFrame) return graphFrame;
   const pane = document.getElementById('graphPane');
-  graphFrame = h('iframe', { id: 'graphFrame', src: 'graph.html?embed=1', title: '工作项关系图' });
+  graphFrame = h('iframe', { id: 'graphFrame', src: 'graph.html' + cleanNavSearch({ embed: '1' }), title: '工作项关系图' });
   window.addEventListener('message', ev => {
     if (ev.source !== graphFrame.contentWindow) return;
     if (ev.data && ev.data.type === 'wb-graph-ready') {
@@ -1291,6 +1302,7 @@ function syncGraph() {
     if (ent) agentEnts.push(ent);
     for (const q of a.hitl || []) if (q.id) hitlIds.push(q.id);
   }
+  const targetOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
   graphFrame.contentWindow.postMessage({
     type: 'wb-graph-sync',
     snapshot: DATA,
@@ -1300,7 +1312,7 @@ function syncGraph() {
       agentEnts: [...new Set(agentEnts)],
       hitlIds: [...new Set(hitlIds)],
     },
-  }, '*');
+  }, targetOrigin);
 }
 function renderContent() {
   applyLayoutClasses();
@@ -1308,29 +1320,35 @@ function renderContent() {
   if (ui.layout === 'graph') { syncGraph(); return; }
   renderWorkItemList();
 }
-function renderList() { renderContent(); }
+function activeScrollEl() {
+  return document.getElementById(ui.layout === 'card' ? 'cards' : 'list');
+}
 OL.onPick(key => {
-  const list = document.getElementById('list');
-  const find = () => list.querySelector(`[data-gk="${CSS.escape(key)}"]`);
+  const scroller = activeScrollEl();
+  if (!scroller) return;
+  const find = () => scroller.querySelector(`[data-gk="${CSS.escape(key)}"]`);
   let el = find(), changed = false;
   const par = el && el.dataset.parent;
   if (par && ui.collapsed[par]) { ui.collapsed[par] = false; changed = true; }
   if (ui.collapsed[key]) { ui.collapsed[key] = false; changed = true; }
-  if (changed) { save(); renderList(); el = find(); }
+  if (changed) { save(); renderContent(); el = find(); }
   if (!el) return;
   const off = el.classList.contains('sub') ? 32 : 0;
-  list.scrollTo({ top: list.scrollTop + el.getBoundingClientRect().top - list.getBoundingClientRect().top - off, behavior: 'smooth' });
+  scroller.scrollTo({ top: scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - off, behavior: 'smooth' });
 });
 function spy() {
   cancelAnimationFrame(spyRaf);
   spyRaf = requestAnimationFrame(() => {
-    const list = document.getElementById('list'), top = list.getBoundingClientRect().top + 36;
+    const scroller = activeScrollEl();
+    if (!scroller) return;
+    const top = scroller.getBoundingClientRect().top + 36;
     let cur = null;
-    for (const el of list.querySelectorAll('[data-gk]')) { if (el.getBoundingClientRect().top <= top) cur = el; else break; }
+    for (const el of scroller.querySelectorAll('[data-gk]')) { if (el.getBoundingClientRect().top <= top) cur = el; else break; }
     if (cur) OL.current(cur.dataset.parent || cur.dataset.gk);
   });
 }
 document.getElementById('list').addEventListener('scroll', spy, { passive: true });
+document.getElementById('cards').addEventListener('scroll', spy, { passive: true });
 function glyph(state) { return h('span', { class: 'glyph ' + state, title: STATE[state].label, text: STATE[state].glyph }); }
 function row(a) {
   const el = h('div', { class: 'row' + (ui.sel === a.key ? ' sel' : ''), 'data-key': a.key, onclick: () => select(a.key, true) },
@@ -1357,6 +1375,65 @@ function select(key, open) {
 let toastT; function toast(msg) { const t = document.getElementById('toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('show'), 1200); }
 function card(title, right, ...body) { return h('section', { class: 'card' }, h('div', { class: 'ch' }, title, right != null ? h('span', { class: 'r' }, right) : null), h('div', { class: 'cb' }, body)); }
 
+function buildTodosCard(ac) {
+  if (!ac || !ac.todos || !ac.todos.length) return null;
+  const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
+  const G = { completed: '✓', in_progress: '●', pending: '○', canceled: '–' };
+  return card('计划', h('span', { class: 'prog' }, h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })), `${done}/${n}`),
+    h('ul', { class: 'steps' }, ac.todos.map(t => h('li', { class: t.status }, h('span', { class: 'sg', text: G[t.status] || '○' }), h('span', { class: 'st', text: t.content })))));
+}
+function buildActivityCard(a, ac, opts) {
+  if (!a || !a.act) return null;
+  const showEmpty = !!(opts && opts.showEmpty);
+  const parts = [];
+  if (ac.last_tool) parts.push(h('div', { class: 'kv' }, h('span', { class: 'k', text: '最后工具' }), h('div', { class: 'v tool' }, h('span', { class: 'tn', text: ac.last_tool.name }), h('span', { class: 'tt', text: ac.last_tool.target || '' }))));
+  const prompt = ac.last_prompt || ac.first_prompt;
+  if (prompt) parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: ac.last_prompt ? '最后提问' : '首条提问' }), h('div', { class: 'v quote', text: clip(prompt, 500) })));
+  if (ac.last_assistant_text) {
+    const k = a.key + ':at';
+    const long = ac.last_assistant_text.length > 280;
+    const t = h('div', { class: 'atext' + (expanded[k] ? ' open' : long ? ' clamp' : ''), text: ac.last_assistant_text });
+    const more = long ? h('button', { class: 'linkbtn', text: expanded[k] ? '收起' : '展开全部', onclick: () => { expanded[k] = !expanded[k]; renderDetail(false); } }) : null;
+    parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: '最后回复' }), h('div', { class: 'v' }, t, more)));
+  }
+  if (!parts.length && !showEmpty) return null;
+  const meta = [];
+  if (ac.assistant_turns != null) meta.push(ac.assistant_turns + ' 轮');
+  if (ac.tool_calls != null) meta.push(ac.tool_calls + ' 次工具');
+  if (ac.last_event_at) meta.push(rel(ts(ac.last_event_at)));
+  return card('最近活动', meta.join(' · '), parts.length ? parts : h('span', { class: 'faint', text: '无记录' }));
+}
+function buildGitCard(r, opts) {
+  const git = r && r.git;
+  if (!r || (!r.branch && !git)) return null;
+  const ss = git && shortstat(git.shortstat);
+  const kv = h('div', { class: 'kv' });
+  const add = (k, v) => kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
+  if (r.branch) add('分支', h('span', { class: 'mono', text: r.branch }));
+  if (git && git.commits_ahead != null) add('领先', `${git.commits_ahead} 个提交` + (git.base_ref ? `（相对 ${git.base_ref}）` : ''));
+  if (ss) add('改动', h('span', { class: 'diffstat' }, `${ss.files} 文件  `, h('span', { class: 'add', text: '+' + ss.add }), ' ', h('span', { class: 'del', text: '−' + ss.del })));
+  else if (git && git.shortstat) add('改动', h('span', { class: 'mono', text: git.shortstat }));
+  if (git && git.last_commit_at) add('最后提交', h('span', { title: abs(ts(git.last_commit_at)), text: rel(ts(git.last_commit_at)) }));
+  if (r.worktree) add('worktree', h('span', { class: 'mono', style: 'color:var(--muted)', text: r.worktree }));
+  const body = [kv];
+  if (git && git.log && git.log.length) body.push(h('div', { style: 'margin-top:8px' }, h('div', { class: 'faint', style: 'font-size:11.5px', text: '最近提交' }),
+    h('ul', { class: 'commits' }, git.log.slice(0, 6).map(l => { const i = String(l).indexOf(' '); return h('li', null, h('span', { class: 'sha', text: i > 0 ? l.slice(0, i) : l }), h('span', { class: 'msg', title: l, text: i > 0 ? l.slice(i + 1) : '' })); }))));
+  if (!git && opts && opts.showEmptyNote) body.push(h('div', { class: 'faint', style: 'margin-top:8px;font-size:12px', text: '此 run 没有 git 快照' }));
+  return card('Git', null, body);
+}
+function buildAgentActionsCard(a, title, includeWorkItem) {
+  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
+  const abox = WBActions.buttons(null, includeWorkItem ? { run: a.run, session: ses, work_item: a.work_item } : { run: a.run, session: ses });
+  return abox.querySelector('button') ? card(title, null, abox) : null;
+}
+function mountAskPanel(scopeKey, ask) {
+  const ids = ask.map(q => q.id);
+  const filterKey = scopeKey + ':' + ids.slice().sort().join(',');
+  if (!QINST) QINST = WBQuestions.mount(QHOST, DATA, { mode: 'panel', keyboard: false, filter: { ids } });
+  else if (QHOST.dataset.key !== filterKey) QINST.setFilter({ ids });
+  QHOST.dataset.key = filterKey;
+  return card('待你回答', ask.length + ' 个', QHOST);
+}
 function renderAgentExecCards(w, a) {
   const r = a.run, ac = a.act || {};
   const head = h('div', { class: 'exec-head' },
@@ -1366,49 +1443,14 @@ function renderAgentExecCards(w, a) {
     r ? h('span', { class: 'exec-sub', text: r.run_id }) : null,
     a.sid ? h('span', { class: 'exec-sub', text: clip(a.sid, 18) }) : null);
   w.append(head);
-  if (ac.todos && ac.todos.length) {
-    const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
-    const G = { completed: '✓', in_progress: '●', pending: '○', canceled: '–' };
-    w.append(card('计划', h('span', { class: 'prog' }, h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })), `${done}/${n}`),
-      h('ul', { class: 'steps' }, ac.todos.map(t => h('li', { class: t.status }, h('span', { class: 'sg', text: G[t.status] || '○' }), h('span', { class: 'st', text: t.content }))))));
-  }
-  if (a.act) {
-    const parts = [];
-    if (ac.last_tool) parts.push(h('div', { class: 'kv' }, h('span', { class: 'k', text: '最后工具' }), h('div', { class: 'v tool' }, h('span', { class: 'tn', text: ac.last_tool.name }), h('span', { class: 'tt', text: ac.last_tool.target || '' }))));
-    const prompt = ac.last_prompt || ac.first_prompt;
-    if (prompt) parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: ac.last_prompt ? '最后提问' : '首条提问' }), h('div', { class: 'v quote', text: clip(prompt, 400) })));
-    if (ac.last_assistant_text) {
-      const k = a.key + ':at';
-      const long = ac.last_assistant_text.length > 260;
-      const t = h('div', { class: 'atext' + (expanded[k] ? ' open' : long ? ' clamp' : ''), text: ac.last_assistant_text });
-      const more = long ? h('button', { class: 'linkbtn', text: expanded[k] ? '收起' : '展开全部', onclick: () => { expanded[k] = !expanded[k]; renderDetail(false); } }) : null;
-      parts.push(h('div', { class: 'kv', style: 'margin-top:8px' }, h('span', { class: 'k', text: '最后回复' }), h('div', { class: 'v' }, t, more)));
-    }
-    const meta = [];
-    if (ac.assistant_turns != null) meta.push(ac.assistant_turns + ' 轮');
-    if (ac.tool_calls != null) meta.push(ac.tool_calls + ' 次工具');
-    if (ac.last_event_at) meta.push(rel(ts(ac.last_event_at)));
-    if (parts.length) w.append(card('最近活动', meta.join(' · '), parts));
-  }
-  const git = r && r.git;
-  if (r && (r.branch || git)) {
-    const ss = git && shortstat(git.shortstat);
-    const kv = h('div', { class: 'kv' });
-    const add = (k, v) => kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
-    if (r.branch) add('分支', h('span', { class: 'mono', text: r.branch }));
-    if (git && git.commits_ahead != null) add('领先', `${git.commits_ahead} 个提交` + (git.base_ref ? `（相对 ${git.base_ref}）` : ''));
-    if (ss) add('改动', h('span', { class: 'diffstat' }, `${ss.files} 文件  `, h('span', { class: 'add', text: '+' + ss.add }), ' ', h('span', { class: 'del', text: '−' + ss.del })));
-    else if (git && git.shortstat) add('改动', h('span', { class: 'mono', text: git.shortstat }));
-    if (git && git.last_commit_at) add('最后提交', h('span', { title: abs(ts(git.last_commit_at)), text: rel(ts(git.last_commit_at)) }));
-    if (r.worktree) add('worktree', h('span', { class: 'mono', style: 'color:var(--muted)', text: r.worktree }));
-    const body = [kv];
-    if (git && git.log && git.log.length) body.push(h('div', { style: 'margin-top:8px' }, h('div', { class: 'faint', style: 'font-size:11.5px', text: '最近提交' }),
-      h('ul', { class: 'commits' }, git.log.slice(0, 6).map(l => { const i = String(l).indexOf(' '); return h('li', null, h('span', { class: 'sha', text: i > 0 ? l.slice(0, i) : l }), h('span', { class: 'msg', title: l, text: i > 0 ? l.slice(i + 1) : '' })); }))));
-    w.append(card('Git', null, body));
-  }
-  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
-  const abox = WBActions.buttons(null, { run: r, session: ses, work_item: a.work_item });
-  if (abox.querySelector('button')) w.append(card('执行操作', null, abox));
+  const todosCard = buildTodosCard(ac);
+  if (todosCard) w.append(todosCard);
+  const actCard = buildActivityCard(a, ac, { showEmpty: false });
+  if (actCard) w.append(actCard);
+  const gitCard = buildGitCard(r, { showEmptyNote: false });
+  if (gitCard) w.append(gitCard);
+  const actBtns = buildAgentActionsCard(a, '执行操作', false);
+  if (actBtns) w.append(actBtns);
 }
 function renderWorkItemDetail(box, wi) {
   const prevKey = box.dataset.key, scroll = box.scrollTop;
@@ -1430,13 +1472,7 @@ function renderWorkItemDetail(box, wi) {
   w.append(h('h1', { class: 'dtitle' }, wi.title || ref));
   const ask = wi.askHitl || [];
   const notes = (wi.allHitl || []).filter(q => !ask.includes(q));
-  if (ask.length) {
-    const ids = ask.map(q => q.id);
-    if (!QINST) QINST = WBQuestions.mount(QHOST, DATA, { mode: 'panel', keyboard: false, filter: { ids } });
-    else if (QHOST.dataset.key !== 'wi:' + wi.id) QINST.setFilter({ ids });
-    QHOST.dataset.key = 'wi:' + wi.id;
-    w.append(card('待你回答', ask.length + ' 个', QHOST));
-  }
+  if (ask.length) w.append(mountAskPanel('wi:' + wi.id, ask));
   if (notes.length) w.append(card('通知', notes.length + ' 条（无需回答）', notes.map(q => h('div', { class: 'q' },
     h('div', { class: 'qt', text: qPlain(q, wi.primaryAgent || { ref }) }),
     h('div', { class: 'qm' }, h('span', { class: 'mono', text: q.id }), h('span', { text: HITL_TYPE[q.hitl_type] || q.hitl_type }),
@@ -1506,13 +1542,7 @@ function renderDetail(reset) {
 
   // open questions first (that's what needs you)
   const ask = a.ask || a.hitl.filter(q => q.choices && q.choices.length), notes = a.hitl.filter(q => !ask.includes(q));
-  if (ask.length) {
-    const ids = ask.map(q => q.id);
-    if (!QINST) QINST = WBQuestions.mount(QHOST, DATA, { mode: 'panel', keyboard: false, filter: { ids } });
-    else if (QHOST.dataset.key !== a.key) QINST.setFilter({ ids });
-    QHOST.dataset.key = a.key;
-    w.append(card('待你回答', ask.length + ' 个', QHOST));
-  }
+  if (ask.length) w.append(mountAskPanel(a.key, ask));
   if (notes.length) w.append(card('通知', notes.length + ' 条（无需回答）', notes.map(q => h('div', { class: 'q' },
     h('div', { class: 'qt', text: qPlain(q, a) }),
     h('div', { class: 'qm' }, h('span', { class: 'mono', text: q.id }), h('span', { text: HITL_TYPE[q.hitl_type] || q.hitl_type }),
@@ -1536,51 +1566,16 @@ function renderDetail(reset) {
   }
 
   // plan (todos)
-  if (ac.todos && ac.todos.length) {
-    const done = ac.todos.filter(t => t.status === 'completed').length, n = ac.todos.length;
-    const G = { completed: '✓', in_progress: '●', pending: '○', canceled: '–' };
-    w.append(card('计划', h('span', { class: 'prog' }, h('span', { class: 'track' }, h('span', { style: `width:${(done / n * 100).toFixed(0)}%` })), `${done}/${n}`),
-      h('ul', { class: 'steps' }, ac.todos.map(t => h('li', { class: t.status }, h('span', { class: 'sg', text: G[t.status] || '○' }), h('span', { class: 'st', text: t.content }))))));
-  }
+  const todosCard = buildTodosCard(ac);
+  if (todosCard) w.append(todosCard);
 
   // activity
-  if (a.act) {
-    const parts = [];
-    if (ac.last_tool) parts.push(h('div', { class: 'kv' }, h('span', { class: 'k', text: '最后工具' }), h('div', { class: 'v tool' }, h('span', { class: 'tn', text: ac.last_tool.name }), h('span', { class: 'tt', text: ac.last_tool.target || '' }))));
-    const prompt = ac.last_prompt || ac.first_prompt;
-    if (prompt) parts.push(h('div', { class: 'kv', style: 'margin-top:10px' }, h('span', { class: 'k', text: ac.last_prompt ? '最后提问' : '首条提问' }), h('div', { class: 'v quote', text: clip(prompt, 600) })));
-    if (ac.last_assistant_text) {
-      const k = a.key + ':at';
-      const long = ac.last_assistant_text.length > 280;
-      const t = h('div', { class: 'atext' + (expanded[k] ? ' open' : long ? ' clamp' : ''), text: ac.last_assistant_text });
-      const more = long ? h('button', { class: 'linkbtn', text: expanded[k] ? '收起' : '展开全部', onclick: () => { expanded[k] = !expanded[k]; renderDetail(); } }) : null;
-      parts.push(h('div', { class: 'kv', style: 'margin-top:10px' }, h('span', { class: 'k', text: '最后回复' }), h('div', { class: 'v' }, t, more)));
-    }
-    const meta = [];
-    if (ac.assistant_turns != null) meta.push(ac.assistant_turns + ' 轮');
-    if (ac.tool_calls != null) meta.push(ac.tool_calls + ' 次工具');
-    if (ac.last_event_at) meta.push(rel(ts(ac.last_event_at)));
-    w.append(card('最近活动', meta.join(' · '), parts.length ? parts : h('span', { class: 'faint', text: '无记录' })));
-  }
+  const actCard = buildActivityCard(a, ac, { showEmpty: true });
+  if (actCard) w.append(actCard);
 
   // git
-  const git = r && r.git;
-  if (r && (r.branch || git)) {
-    const ss = git && shortstat(git.shortstat);
-    const kv = h('div', { class: 'kv' });
-    const add = (k, v) => kv.append(h('span', { class: 'k', text: k }), h('div', { class: 'v' }, v));
-    if (r.branch) add('分支', h('span', { class: 'mono', text: r.branch }));
-    if (git && git.commits_ahead != null) add('领先', `${git.commits_ahead} 个提交` + (git.base_ref ? `（相对 ${git.base_ref}）` : ''));
-    if (ss) add('改动', h('span', { class: 'diffstat' }, `${ss.files} 文件  `, h('span', { class: 'add', text: '+' + ss.add }), ' ', h('span', { class: 'del', text: '−' + ss.del })));
-    else if (git && git.shortstat) add('改动', h('span', { class: 'mono', text: git.shortstat }));
-    if (git && git.last_commit_at) add('最后提交', h('span', { title: abs(ts(git.last_commit_at)), text: rel(ts(git.last_commit_at)) }));
-    if (r.worktree) add('worktree', h('span', { class: 'mono', style: 'color:var(--muted)', text: r.worktree }));
-    const body = [kv];
-    if (git && git.log && git.log.length) body.push(h('div', { style: 'margin-top:10px' }, h('div', { class: 'faint', style: 'font-size:11.5px', text: '最近提交' }),
-      h('ul', { class: 'commits' }, git.log.slice(0, 6).map(l => { const i = String(l).indexOf(' '); return h('li', null, h('span', { class: 'sha', text: i > 0 ? l.slice(0, i) : l }), h('span', { class: 'msg', title: l, text: i > 0 ? l.slice(i + 1) : '' })); }))));
-    if (!git) body.push(h('div', { class: 'faint', style: 'margin-top:8px;font-size:12px', text: '此 run 没有 git 快照' }));
-    w.append(card('Git', null, body));
-  }
+  const gitCard = buildGitCard(r, { showEmptyNote: true });
+  if (gitCard) w.append(gitCard);
 
   // run facts
   if (r) {
@@ -1598,9 +1593,8 @@ function renderDetail(reset) {
   }
 
   // actions (buttons; the server performs them through loome's CLI / the agent host)
-  const ses = a.sid && a.host === 'C' ? { sessionId: a.sid, status: a.session && a.session.status } : null;
-  const abox = WBActions.buttons(null, { run: r, session: ses, work_item: a.work_item });
-  if (abox.querySelector('button')) w.append(card('操作', null, abox));
+  const actBtns = buildAgentActionsCard(a, '操作', true);
+  if (actBtns) w.append(actBtns);
 
   box.replaceChildren(w);
   box.dataset.key = a.key;
@@ -1627,8 +1621,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'Enter') { if (ui.sel) { ui.open = true; save(); renderDetail(true); } else if (rows[0]) select(rows[0].dataset.key, true); e.preventDefault(); }
   else if (e.key === 'Escape') { if (ui.f.q) { SEARCH.value = ''; ui.f.q = ''; save(); renderBar(); renderContent(); } else closeDetail(); e.preventDefault(); }
   else if (e.key === '/') { SEARCH.focus(); SEARCH.select(); e.preventDefault(); }
-  else if (e.key === 'm') setF('mine', !ui.f.mine);
-  else if (e.key === 'd') setF('done', !ui.f.done);
+  else if (e.key === 'd' && ui.mode === 'all') setF('done', !ui.f.done);
 });
 
 /* ---------- polling ---------- */
@@ -1650,7 +1643,7 @@ function poll(snapshot) {
   }
 }
 setInterval(tickUpdated, 1000);
-setInterval(() => { for (const el of document.querySelectorAll('.row [data-t]')) { const t = +el.dataset.t; if (!t) continue; el.textContent = el.textContent.startsWith('等 ') ? '等 ' + rel(t).replace(/前$/, '') : rel(t); } }, 30000);
+setInterval(() => { for (const el of document.querySelectorAll('.row [data-t], .tile [data-t]')) { const t = +el.dataset.t; if (!t) continue; el.textContent = el.textContent.startsWith('等 ') ? '等 ' + rel(t).replace(/前$/, '') : rel(t); } }, 30000);
 
 WBData.watch(poll); 
 </script>
