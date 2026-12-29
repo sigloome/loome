@@ -844,6 +844,33 @@ class DeliveryAuditTests(unittest.TestCase):
             },
         )
 
+        # 27. Dirty worktree demotes Tier-2 paths (`worktree_dirty`, H4 `accept`, H4 `rework`) to Tier 3.
+        dirty_t2_wt = self.tmp / "dirty-t2-wt"
+        self.git(repo, "worktree", "add", str(dirty_t2_wt), "autopilot/WI-fresh-rw")
+        (dirty_t2_wt / "untracked.txt").write_text("wip\n", encoding="utf-8")
+        self._add_run(
+            "run-dirty-env",
+            status="manual",
+            branch="autopilot/WI-fresh-rw",
+            worktree=str(dirty_t2_wt),
+            error_code="worktree_dirty",
+            ap={"repo": str(repo)},
+        )
+        self._add_run(
+            "run-dirty-h4-accept",
+            branch="autopilot/WI-fresh-rw",
+            worktree=str(dirty_t2_wt),
+            ap={"repo": str(repo)},
+        )
+        self._add_h4("run-dirty-h4-accept", answer="accept", branch_head=sha_frw, consumed=False)
+        self._add_run(
+            "run-dirty-h4-rework",
+            branch="autopilot/WI-fresh-rw",
+            worktree=str(dirty_t2_wt),
+            ap={"repo": str(repo)},
+        )
+        self._add_h4("run-dirty-h4-rework", answer="rework", branch_head=sha_frw, consumed=False)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -901,6 +928,9 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-landed-rework"]["recommended_action"], "owner_review_blocked_archive")
         self.assertNotEqual(by_run["run-multi-ghost-clone-unmerged"]["primary_drift"], "GHOST_OR_EMPTY")
         self.assertEqual(by_run["run-multi-ghost-clone-unmerged"]["tier"], "owner_batch_decision")
+        for dirty_id in ("run-dirty-env", "run-dirty-h4-accept", "run-dirty-h4-rework"):
+            self.assertEqual(by_run[dirty_id]["tier"], "owner_batch_decision")
+            self.assertEqual(by_run[dirty_id]["recommended_action"], "preserve_dirty_worktree_owner_review")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")

@@ -610,7 +610,7 @@ def _classify_run_record(
         tier = TIER_3_OWNER
         recommended_action = "owner_review_undecided"
 
-    if is_dirty and tier == TIER_1_ARCHIVE:
+    if is_dirty and tier in (TIER_1_ARCHIVE, TIER_2_ADVANCE):
         tier = TIER_3_OWNER
         recommended_action = "preserve_dirty_worktree_owner_review"
 
