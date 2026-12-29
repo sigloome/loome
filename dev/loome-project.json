@@ -169,6 +169,9 @@
           {"from": "core/router\\.md", "to": "dev/tests/test_hooks.py"},
 
           {"from": "core/skills/auditing-permission-prompts/.*", "to": "dev/tests/test_permission_audit.py"},
+          {"from": "core/skills/(session-close|session-cleanup)/.*", "to": "dev/tests/test_session_lifecycle_skills.py"},
+          {"from": "adapters/(orca|antigravity|claude-code|codex)/session_lifecycle/.*", "to": "dev/tests/test_session_lifecycle_skills.py"},
+          {"from": "dev/tests/test_session_lifecycle_skills\\.py", "to": "dev/tests/test_session_lifecycle_skills.py"},
           {"from": "core/skills/development-workflow/scripts/check_gate\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/skills/.*", "to": "dev/tests/test_skills.py"},
 

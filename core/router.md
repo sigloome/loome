@@ -46,6 +46,8 @@ Read this before starting a task in an environment that uses loome. It holds the
 | Choosing between libraries, frameworks or services; build vs buy vs open source; comparing or benchmarking candidates; competitor studies | `surveying-technology-options` |
 | MCP tools are missing or failing to connect, or before relying on project MCP servers after a config change | `checking-mcp-servers` |
 | A permission prompt just fired (short check on whether it can run automatically), or auditing recent permission prompts and "继续" nudges across hosts | `auditing-permission-prompts` |
+| Checking whether the current session still has anything waiting on the user or running in the background, and closing or archiving it cleanly when safe | `session-close` |
+| Auditing other open or unarchived sessions across installed hosts, keeping active/waiting ones open and closing or archiving unneeded idle ones | `session-cleanup` |
 | The loome install looks broken or incomplete, or the pre-commit check fails | `loome-doctor` |
 | Setting up or recovering a loome environment (new machine, a project repo, an old workspace brought over) | `setting-up-loome` |
 | A user adds, lists, updates, turns off or removes their own skill, hook, rule, connector or git-hosted add-on; doctor reports a missing or clashing extension | `managing-user-extensions` |
