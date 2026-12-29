@@ -128,15 +128,17 @@ def _load_autopilot_config(loome_root: str | Path | None = None) -> Any:
 
 
 def _bot_status_for_state_root(
-    state_root: str | Path,
+    state_root: str | Path | None,
     *,
+    home: str | Path | None = None,
     loome_root: str | Path | None = None,
     hostname: str | None = None,
 ) -> dict[str, Any]:
     """Evaluate `<state-root>/config/autopilot.json` bot host gate using `core/workflow/autopilot_config.py`."""
     try:
+        resolved_sr = _resolve_state_root(state_root, home=home)
         mod = _load_autopilot_config(loome_root)
-        return mod.bot_status(state_root, hostname=hostname)
+        return mod.bot_status(resolved_sr, hostname=hostname)
     except (OSError, ValueError) as exc:
         # Fail closed on missing module, symlink, invalid JSON, or invalid config schema.
         return {
@@ -305,9 +307,8 @@ def install_agent(
     if parsed.get("Label") != clean_label:
         raise ValueError(f"plist Label {parsed.get('Label')!r} does not match {clean_label!r}")
 
-    if clean_label.startswith(BOT_LABEL_PREFIX):
-        resolved_sr = _resolve_state_root(state_root, home=home)
-        bstat = _bot_status_for_state_root(resolved_sr)
+    if clean_label.lower().startswith(BOT_LABEL_PREFIX):
+        bstat = _bot_status_for_state_root(state_root, home=home)
         if not bstat["enabled"]:
             raise ValueError(
                 f"refusing to install {clean_label}: channel bot is disabled on host "
@@ -576,9 +577,8 @@ def doctor_check(ctx: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
                 f"stale trigger: {lbl} ({plist}): target missing ({', '.join(missing)})"
             )
             continue
-        if lbl.startswith(BOT_LABEL_PREFIX):
-            resolved_sr = _resolve_state_root(state_root, home=home)
-            bstat = _bot_status_for_state_root(resolved_sr, loome_root=loome_root)
+        if lbl.lower().startswith(BOT_LABEL_PREFIX):
+            bstat = _bot_status_for_state_root(state_root, home=home, loome_root=loome_root)
             if not bstat["enabled"]:
                 warnings.append(
                     f"bot trigger {lbl} ({plist}) is installed, but channel bot is disabled on "

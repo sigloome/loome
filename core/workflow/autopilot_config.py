@@ -355,8 +355,8 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 )
     if "bot" in data:
         bot = data["bot"]
-        if "enabled" in bot and not isinstance(bot["enabled"], bool):
-            raise AutopilotConfigError(f"autopilot config {path}: 'bot.enabled' must be bool")
+        if "enabled" in bot and bot["enabled"] is not None and not isinstance(bot["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'bot.enabled' must be bool or null")
         if "enabled_hosts" in bot:
             hosts = bot["enabled_hosts"]
             if not isinstance(hosts, list) or not all(

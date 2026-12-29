@@ -249,6 +249,36 @@ class BotLaunchdGateTests(unittest.TestCase):
         self.assertTrue(any("com.loome.bot.callbacks-drain" in w for w in warnings), warnings)
         self.assertTrue(any("com.loome.bot.callbacks-drain" in i for i in info), info)
 
+    def test_resolve_state_root_reads_loome_json_and_fails_closed(self) -> None:
+        # load() accepts explicit null for bot.enabled (matches DEFAULTS["bot"]["enabled"] = None).
+        self._write_cfg({"bot": {"enabled": None, "enabled_hosts": ["macmini"]}})
+        loaded = autopilot_config.load(self.sr)
+        self.assertIsNone(loaded["bot"]["enabled"])
+
+        # Absolute and relative state_root from <home>/.loome/config/loome.json.
+        cfg_file = self.home / ".loome" / "config" / "loome.json"
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        custom_sr = self.home / "custom-state"
+        with patch.dict(os.environ, {"LOOME_STATE_ROOT": ""}):
+            cfg_file.write_text(json.dumps({"state_root": str(custom_sr)}), encoding="utf-8")
+            self.assertEqual(self.mgr._resolve_state_root(None, home=self.home), custom_sr)
+            cfg_file.write_text(json.dumps({"state_root": "rel-state"}), encoding="utf-8")
+            self.assertEqual(self.mgr._resolve_state_root(None, home=self.home), self.home / "rel-state")
+            # Symlinked loome.json fails closed inside _bot_status_for_state_root().
+            target = self.home / "real.json"
+            target.write_text("{}", encoding="utf-8")
+            cfg_file.unlink()
+            cfg_file.symlink_to(target)
+            bstat = self.mgr._bot_status_for_state_root(None, home=self.home, hostname="macmini")
+            self.assertFalse(bstat["enabled"])
+            self.assertTrue(bstat["reason"].startswith("invalid_config"))
+            # Corrupt JSON loome.json fails closed inside _bot_status_for_state_root().
+            cfg_file.unlink()
+            cfg_file.write_text("{bad json", encoding="utf-8")
+            bstat2 = self.mgr._bot_status_for_state_root(None, home=self.home, hostname="macmini")
+            self.assertFalse(bstat2["enabled"])
+            self.assertTrue(bstat2["reason"].startswith("invalid_config"))
+
 
 if __name__ == "__main__":
     unittest.main()
