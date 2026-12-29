@@ -2552,7 +2552,7 @@ def _transient_retries(sr: Path, store: RunStore, cfg: dict, now: dt.datetime, o
             continue
         sa = _sa(row)
         ap = _ap(sa)
-        if ap.get("processed") == "manual" or ap.get("custody") in ("abandoned", "releasing", "released") or quota_runs._quota_gate(sa):
+        if ap.get("prep") or ap.get("processed") == "manual" or ap.get("custody") in ("abandoned", "releasing", "released") or quota_runs._quota_gate(sa):
             continue
         n = int(ap.get("transient_attempts", 0))
         if n >= cap:

@@ -1585,6 +1585,15 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertNotIn(item_tn["id"], attempts_after)
         retry_counts = json.loads(autopilot._prep_transient_retries_path(self.sr).read_text(encoding="utf-8"))
         self.assertEqual(retry_counts.get(f"{item_tn['id']}:{item_tn['basis']}"), 1)
+        # _transient_retries must skip prep rows so transient retries never stack across both mechanisms.
+        self.store.create_run(
+            "run-tn-skip", kind="background", status="manual", work_item_ref=item_tn["id"],
+            error_code="transient_network", error_detail="transient_network",
+            start_args={"autopilot": {"prep": item_tn}},
+        )
+        tr_out = {"requeued": []}
+        autopilot._transient_retries(self.sr, self.store, {"resume": {"max_attempts": 3}}, NOW, tr_out)
+        self.assertEqual(tr_out["requeued"], [])
 
         # Run succeeding via _settle_self_apply_result auto-resolves matching open ops_recovery records.
         repo = _init_repo(self.root / "repo-ops-res")

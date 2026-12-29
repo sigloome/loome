@@ -571,7 +571,10 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
         if not res.error_message:
             res = dataclasses.replace(res, error_message=tail)
         elif tail and not res.text and tail not in res.error_message and res.error_message not in tail:
-            res = dataclasses.replace(res, error_message=f"{res.error_message} | stderr: {tail}")
+            prefix = f"{res.error_message} | stderr: "
+            budget = run_outcome.MAX_ERROR - len(prefix)
+            if budget > 0:
+                res = dataclasses.replace(res, error_message=f"{prefix}{tail[-budget:]}")
     return res
 
 

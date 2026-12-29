@@ -2449,6 +2449,20 @@ class SandboxIntegrationTest(Base):
         self.assertIn("agy produced no parseable JSON result", res.error_message)
         self.assertIn("boom: backend handshake failed", res.error_message)
 
+        # Long stderr (>MAX_ERROR) keeps its final lines after last_result() truncation.
+        class _LongStderrRunner(_FakeRunner):
+            def build_argv(self, _req):
+                return [
+                    sys.executable, "-c",
+                    "import sys; sys.stderr.write('x' * 900 + '\\nFINAL_ROOT_CAUSE_LINE\\n'); sys.exit(1)",
+                ]
+
+        res_long = quota_runs._execute(_LongStderrRunner(), req, lambda _pid: None)
+        self.assertTrue(res_long.is_error)
+        self.assertLessEqual(len(res_long.error_message), quota_runs.run_outcome.MAX_ERROR)
+        lr = quota_runs.run_outcome.last_result("", "runner", res_long.error_message)
+        self.assertIn("FINAL_ROOT_CAUSE_LINE", lr["error"]["message"])
+
         row = {
             "run_id": "run-err-summary",
             "kind": "background",
