@@ -385,6 +385,116 @@ class DashboardProjectionTests(WorkbenchCase):
         )
         self.assertEqual(d_explicit["fleet"]["admission"]["state"], "busy")
 
+        # 6. Negative boundary: active_maintenance with bg used < limit stays ok (not busy)
+        d_not_full = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "slots": {"background": {"used": 1, "limit": 2}},
+                "active_maintenance": {"kind": "self-apply", "branch": "feat/x"},
+                "admission": {"admit": True, "level": "ok", "reasons": []},
+            },
+            self.sr,
+        )
+        self.assertEqual(d_not_full["fleet"]["admission"]["state"], "ok")
+
+        # 7. Precedence: paused > throttled > busy; invalid explicit state falls back to derived
+        d_prec_pause = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "budget": {"busy": True},
+                "admission": {
+                    "admit": False,
+                    "state": "invalid_state",
+                    "level": "paused",
+                    "reasons": ["swap high"],
+                    "throttle_reasons": ["热压力 Heavy"],
+                },
+            },
+            self.sr,
+        )
+        self.assertEqual(d_prec_pause["fleet"]["admission"]["state"], "paused")
+
+        d_prec_throt = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "budget": {"busy": True},
+                "admission": {
+                    "admit": True,
+                    "state": "invalid_state",
+                    "level": "throttled",
+                    "throttle_reasons": ["热压力 Heavy"],
+                },
+            },
+            self.sr,
+        )
+        self.assertEqual(d_prec_throt["fleet"]["admission"]["state"], "throttled")
+
+        # 8. Non-finite cpu_pct omitted and invalid entries filtered before capping to 3
+        d_sanitize = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "admission": {
+                    "admit": True,
+                    "level": "throttled",
+                    "throttle_reasons": ["cpu high"],
+                    "top_processes": [
+                        {"name": "   ", "cpu_pct": 99.0},
+                        None,
+                        {"name": "p1", "cpu_pct": float("nan")},
+                        {"name": "p2", "cpu_pct": 50.0},
+                        {"name": "p3", "cpu_pct": float("inf")},
+                        {"name": "p4", "cpu_pct": 10.0},
+                    ],
+                },
+            },
+            self.sr,
+        )
+        self.assertEqual(
+            d_sanitize["fleet"]["admission"]["top_processes"],
+            [{"name": "p1"}, {"name": "p2", "cpu_pct": 50.0}, {"name": "p3"}],
+        )
+
+    def test_d_e9f65958_snapshot_to_dashboard_and_renderer_integration(self):
+        """[D-e9f65958, WI-e7412f3f] Integration chain: throttled stub reader -> landscape.snapshot -> dashboard & renderer."""
+        import importlib.util
+        import landscape
+
+        GIB = 1024 ** 3
+        reader_path = self.tmp / "throttled_reader.py"
+        reader_path.write_text(
+            f'''
+def read():
+    return {{"disk_free": 500 * {GIB}, "disk_total": 1000 * {GIB}, "compressed": 0, "ram": 32 * {GIB},
+            "swap_used": 0, "pressure": "normal", "thermal_pressure": 2, "thermal_pressure_label": "heavy"}}
+def boot_time():
+    return "boot-1"
+def top_processes(limit=5):
+    return [{{"pid": 42, "ppid": 1, "cpu_pct": 91.2, "rss_mib": 128.0, "name": "run_tests.py", "class": "loome_test"}}]
+''',
+            encoding="utf-8",
+        )
+        self.seed()
+        reader_spec = importlib.util.spec_from_file_location("wb_throttled_reader", reader_path)
+        reader_mod = importlib.util.module_from_spec(reader_spec)
+        reader_spec.loader.exec_module(reader_mod)
+        snap = landscape.snapshot(self.sr, reader=reader_mod)
+        self.assertTrue(snap["admission"]["admit"])
+        self.assertEqual(snap["admission"]["level"], "throttled")
+        dash = dashboard.from_snapshot(snap, self.sr)
+        adm = dash["fleet"]["admission"]
+        self.assertEqual(adm["state"], "throttled")
+        self.assertEqual(adm["level"], "throttled")
+        self.assertTrue(adm["throttle_reasons"])
+        self.assertEqual(adm["top_processes"], [{"name": "run_tests.py", "cpu_pct": 91.2}])
+
+        spec = importlib.util.spec_from_file_location("wb_renderer_int", REPO / "adapters" / "mermaid" / "workbench" / "renderer.py")
+        renderer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(renderer)
+        page = renderer.render(snap)
+        self.assertIn("admission: THROTTLED ", page)
+        self.assertIn("run_tests.py \\(91%\\)", page)
+        self.assertNotIn("Autopilot paused", page)
+
 
 class WorkbenchServerTests(WorkbenchCase):
     _OVERRIDE_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
@@ -942,3 +1052,61 @@ console.log('OK');
             "hitl-body",
         ):
             self.assertIn(marker, workbench_server.INDEX_HTML)
+
+    def test_d_e9f65958_workbench_server_render_fleet_four_states(self):
+        """[D-e9f65958, WI-e7412f3f] workbench_server.py renderFleet renders ok/busy/throttled/paused + top_processes."""
+        import shutil
+        import subprocess
+
+        html = workbench_server.INDEX_HTML
+        self.assertIn("badge info", html)
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for workbench_server renderFleet test")
+        script = html.split("<script>\n", 1)[1].rsplit("</script>", 1)[0]
+        driver = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const els = {};
+const sandbox = {
+  state: { data: null, metrics: null, tab: 'needs' },
+  location: { search: '', href: 'http://127.0.0.1:7742/' },
+  history: { replaceState() {} },
+  URLSearchParams, URL, Set, Map, Object, Array, String, Number, JSON, Promise, Math,
+  localStorage: { getItem: () => null, setItem() {} },
+  EventSource: function EventSource() { this.addEventListener = () => {}; },
+  fetch: async () => ({ ok: true, status: 200, json: async () => ({}) }),
+  document: {
+    documentElement: { getAttribute: () => null, setAttribute() {} },
+    getElementById(id) {
+      return (els[id] ||= { textContent: '', innerHTML: '', style: {}, classList: { add() {}, remove() {} }, addEventListener() {} });
+    },
+    querySelectorAll() { return []; },
+    addEventListener() {},
+  },
+  setTimeout, clearTimeout,
+};
+vm.runInNewContext(process.env.WB_SCRIPT, sandbox);
+sandbox.renderFleet({ fleet: { admission: { admit: true, state: 'ok' }, counts: {} } });
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge ok">ADMIT</span>'));
+sandbox.renderFleet({ fleet: { admission: { admit: true, state: 'busy' }, counts: {} } });
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge info">BUSY</span>'));
+sandbox.renderFleet({
+  fleet: {
+    admission: { admit: true, state: 'throttled', throttle_reasons: ['热压力 Heavy'], top_processes: [{ name: 'run_tests.py', cpu_pct: 91.2 }] },
+    counts: {},
+  },
+});
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge warn">THROTTLED: 热压力 Heavy · top: run_tests.py (91%)</span>'));
+sandbox.renderFleet({
+  fleet: {
+    admission: { admit: false, state: 'paused', reasons: ['swap high'], top_processes: [{ name: 'java', cpu_pct: 88 }] },
+    counts: {},
+  },
+});
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge bad">PAUSED: swap high · top: java (88%)</span>'));
+console.log('OK');
+"""
+        proc = subprocess.run([node, "-e", driver], env={**os.environ, "WB_SCRIPT": script}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        self.assertIn("OK", proc.stdout)

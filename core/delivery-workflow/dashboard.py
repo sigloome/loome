@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +29,9 @@ def _compact_top_processes(admission: dict, limit: int = 3) -> list[dict[str, An
     if not isinstance(raw, list):
         return []
     out: list[dict[str, Any]] = []
-    for item in raw[:limit]:
+    for item in raw:
+        if len(out) >= limit:
+            break
         if not isinstance(item, dict):
             continue
         name = item.get("name")
@@ -36,7 +39,7 @@ def _compact_top_processes(admission: dict, limit: int = 3) -> list[dict[str, An
             continue
         entry: dict[str, Any] = {"name": name.strip()}
         cpu = item.get("cpu_pct")
-        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool) and math.isfinite(cpu):
             entry["cpu_pct"] = round(float(cpu), 1)
         out.append(entry)
     return out

@@ -105,9 +105,11 @@
       || (adm && adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes)
       || [];
     const parts = [];
-    for (const p of raw.slice(0, 3)) {
-      if (!p || typeof p !== 'object' || !p.name) continue;
-      const name = String(p.name);
+    for (const p of raw) {
+      if (parts.length >= 3) break;
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
+      const name = p.name.trim();
+      if (!name) continue;
       if (typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) {
         parts.push(name + ' (' + Math.round(p.cpu_pct) + '%)');
       } else {

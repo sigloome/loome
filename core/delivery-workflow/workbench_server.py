@@ -141,6 +141,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   --bg: #f6f8fa; --surface: #ffffff; --surface-2: #f0f3f6; --border: #d0d7de;
   --text: #1f2328; --muted: #656d76; --accent: #0969da; --accent-fg: #ffffff;
   --ok: #1a7f37; --ok-bg: #dafbe1; --warn: #9a6700; --warn-bg: #fff8c5;
+  --info: #0969da; --info-bg: #ddf4ff;
   --bad: #cf222e; --bad-bg: #ffebe9; --radius: 8px;
 }
 @media (prefers-color-scheme: dark) {
@@ -148,6 +149,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
     --bg: #0d1117; --surface: #161b22; --surface-2: #21262d; --border: #30363d;
     --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent-fg: #0d1117;
     --ok: #3fb950; --ok-bg: #12261e; --warn: #d29922; --warn-bg: #272115;
+    --info: #58a6ff; --info-bg: #13233a;
     --bad: #f85149; --bad-bg: #2d1619;
   }
 }
@@ -155,6 +157,7 @@ INDEX_HTML = r"""<!DOCTYPE html>
   --bg: #0d1117; --surface: #161b22; --surface-2: #21262d; --border: #30363d;
   --text: #e6edf3; --muted: #8b949e; --accent: #58a6ff; --accent-fg: #0d1117;
   --ok: #3fb950; --ok-bg: #12261e; --warn: #d29922; --warn-bg: #272115;
+  --info: #58a6ff; --info-bg: #13233a;
   --bad: #f85149; --bad-bg: #2d1619;
 }
 * { box-sizing: border-box; }
@@ -176,6 +179,7 @@ header {
   background: var(--surface-2); border: 1px solid var(--border);
 }
 .badge.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+.badge.info { color: var(--info); background: var(--info-bg); border-color: transparent; }
 .badge.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
 .badge.bad { color: var(--bad); background: var(--bad-bg); border-color: transparent; }
 .fleet-strip { margin-top: 8px; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
@@ -348,13 +352,51 @@ function ungroupedNeeds(d) {
   const items = (d.needs_me || []).filter(item => !(item.kind === 'hitl' && groupedH4Ids.has(item.id)));
   return { h4Groups, items };
 }
+function fmtTopProcs(adm) {
+  const raw = (adm && Array.isArray(adm.top_processes) && adm.top_processes)
+    || (adm && adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes)
+    || [];
+  const parts = [];
+  for (const p of raw) {
+    if (parts.length >= 3) break;
+    if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
+    const name = p.name.trim();
+    if (!name) continue;
+    if (typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) {
+      parts.push(`${name} (${Math.round(p.cpu_pct)}%)`);
+    } else {
+      parts.push(name);
+    }
+  }
+  return parts.join(', ');
+}
 function renderFleet(d) {
   const f = d.fleet || {}, adm = f.admission || {}, c = f.counts || {};
   const slots = Object.entries(f.slots || {}).map(([k, v]) => `${k} ${v.used}/${v.limit}`).join(' · ');
   const pools = Object.entries(f.pools || {}).map(([k, p]) => `${k}:${p.health}`).join(' · ');
-  const admBadge = adm.admit
-    ? '<span class="badge ok">ADMIT</span>'
-    : `<span class="badge bad">PAUSED: ${esc((adm.reasons || []).join('; '))}</span>`;
+  const validStates = new Set(['ok', 'busy', 'throttled', 'paused']);
+  let admState = (typeof adm.state === 'string' && validStates.has(adm.state)) ? adm.state : '';
+  if (!admState) {
+    if (!adm.admit || adm.level === 'paused') admState = 'paused';
+    else if (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = 'throttled';
+    else if (adm.budget && adm.budget.busy === true) admState = 'busy';
+    else admState = 'ok';
+  }
+  const topStr = (admState === 'paused' || admState === 'throttled') ? fmtTopProcs(adm) : '';
+  let admBadge;
+  if (admState === 'paused') {
+    const why = [...(adm.reasons || [])];
+    if (topStr) why.push(`top: ${topStr}`);
+    admBadge = `<span class="badge bad">PAUSED${why.length ? ': ' + esc(why.join(' · ')) : ''}</span>`;
+  } else if (admState === 'throttled') {
+    const why = [...(adm.throttle_reasons || [])];
+    if (topStr) why.push(`top: ${topStr}`);
+    admBadge = `<span class="badge warn">THROTTLED${why.length ? ': ' + esc(why.join(' · ')) : ''}</span>`;
+  } else if (admState === 'busy') {
+    admBadge = '<span class="badge info">BUSY</span>';
+  } else {
+    admBadge = '<span class="badge ok">ADMIT</span>';
+  }
   document.getElementById('fleet-strip').innerHTML =
     `${admBadge} <span>Slots: ${esc(slots || 'none')}</span>` +
     (pools ? ` <span>Pools: ${esc(pools)}</span>` : '') +

@@ -493,6 +493,44 @@ class RendererTests(unittest.TestCase):
         self.assertIn("admission: PAUSE disk low · top: java \\(88%\\);", pause_page)
         self.assertIn("| Autopilot paused | disk low · top: java \\(88%\\) | now |", pause_page)
 
+        # Negative boundary: active_maintenance with bg used < limit stays admit (ok)
+        not_full_page = self.mod.render({
+            **base,
+            "active_maintenance": {"kind": "self-apply"},
+            "admission": {"admit": True, "level": "ok"},
+        })
+        self.assertIn("admission: admit;", not_full_page)
+
+        # Precedence & invalid explicit state fallback + non-finite/blank top_processes sanitization
+        prec_page = self.mod.render({
+            **base,
+            "budget": {"busy": True},
+            "admission": {
+                "admit": True,
+                "state": "invalid",
+                "level": "throttled",
+                "throttle_reasons": ["cpu high"],
+                "top_processes": [
+                    {"name": "   ", "cpu_pct": 99},
+                    None,
+                    {"name": "p1", "cpu_pct": float("nan")},
+                    {"name": "p2", "cpu_pct": 50.4},
+                    {"name": "p3", "cpu_pct": float("inf")},
+                    {"name": "p4", "cpu_pct": 10},
+                ],
+            },
+        })
+        self.assertIn("admission: THROTTLED cpu high · top: p1, p2 \\(50%\\), p3;", prec_page)
+        self.assertNotIn("Autopilot paused", prec_page)
+
+        prec_pause = self.mod.render({
+            **base,
+            "budget": {"busy": True},
+            "admission": {"admit": False, "state": "invalid", "level": "paused", "reasons": ["oom"], "throttle_reasons": ["cpu"]},
+        })
+        self.assertIn("admission: PAUSE oom;", prec_pause)
+        self.assertIn("| Autopilot paused | oom | now |", prec_pause)
+
 
 class CliTests(WorkbenchCase):
     def test_wb_ac12_render_writes_one_page_under_the_state_root_by_default(self):

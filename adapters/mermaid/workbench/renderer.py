@@ -8,6 +8,7 @@ Large landscapes stay readable: lists are capped (with a "+N more" line) and don
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 import shlex
 from urllib.parse import quote
@@ -128,14 +129,16 @@ def _top_processes_text(adm: dict, limit: int = 3) -> str:
     if not isinstance(raw, list):
         return ""
     parts: list[str] = []
-    for p in raw[:limit]:
-        if not isinstance(p, dict) or not p.get("name"):
+    for p in raw:
+        if len(parts) >= limit:
+            break
+        if not isinstance(p, dict) or not isinstance(p.get("name"), str):
             continue
-        name = str(p["name"]).strip()
+        name = p["name"].strip()
         if not name:
             continue
         cpu = p.get("cpu_pct")
-        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool) and math.isfinite(cpu):
             parts.append(f"{name} ({round(cpu)}%)")
         else:
             parts.append(name)

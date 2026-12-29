@@ -1490,6 +1490,118 @@ const vmSetTimeout = (fn, ms, ...args) => {
         self.assertIn(".wbq-batchbar", q_css)
         self.assertIn(".wbq-ref", q_css)
 
+    def test_d_e9f65958_nav_four_state_admission_and_surfaces(self):
+        """[D-e9f65958, WI-e7412f3f] nav.js/nav.css/swarm.html/work-items.html render 4 admission states consistently."""
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        nav_css = (wb_dir / "nav.css").read_text(encoding="utf-8")
+        swarm_html = (wb_dir / "swarm.html").read_text(encoding="utf-8")
+        wi_html = (wb_dir / "work-items.html").read_text(encoding="utf-8")
+
+        for cls in (".wbn-pill.ok", ".wbn-pill.busy", ".wbn-pill.warn", ".wbn-pill.bad"):
+            self.assertIn(cls, nav_css)
+        self.assertNotIn("innerHTML", nav_js)
+        for html in (swarm_html, wi_html):
+            self.assertIn("测试/维护占用", html)
+            self.assertIn("降档限流", html)
+            self.assertIn("throttle_reasons", html)
+            self.assertIn(".pill.busy", html)
+            self.assertIn(".pill.warn", html)
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for nav.js VM behavioral test")
+
+        script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+const navJs = process.env.NAV_JS;
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(), className: '', title: '', hidden: false, style: {}, children: [], _text: '',
+    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; },
+    set textContent(v) { this.children = []; this._text = v == null ? '' : String(v); },
+    classList: {
+      add(...cs) { const s = new Set(el.className.split(/\s+/).filter(Boolean)); cs.forEach(c => s.add(c)); el.className = [...s].join(' '); },
+      remove(...cs) { const r = new Set(cs); el.className = el.className.split(/\s+/).filter(c => c && !r.has(c)).join(' '); },
+      toggle(c, f) { const next = f === undefined ? !el.classList.contains(c) : Boolean(f); next ? el.classList.add(c) : el.classList.remove(c); },
+      contains(c) { return el.className.split(/\s+/).includes(c); },
+    },
+    setAttribute() {}, append(...ns) { this.children.push(...ns); }, replaceChildren(...ns) { this.children = [...ns]; },
+    getBoundingClientRect() { return { height: 40 }; },
+  };
+  return el;
+}
+function find(root, cls) {
+  if (root.classList.contains(cls)) return root;
+  for (const c of root.children) { const h = find(c, cls); if (h) return h; }
+  return null;
+}
+let bar = null, payload = {};
+const win = { addEventListener() {} };
+const sandbox = {
+  window: win,
+  document: {
+    activeElement: null,
+    documentElement: { classList: { add() {}, toggle() {} }, style: { setProperty() {} } },
+    body: { prepend(n) { bar = n; } },
+    createElement: makeEl, addEventListener() {},
+  },
+  location: { pathname: '/decide.html', search: '', href: '' },
+  fetch: async () => ({ ok: true, json: async () => payload }),
+  setInterval: () => 1, setTimeout, Date, Set, Array, Object, Number, Boolean, String,
+};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' });
+const bdot = find(bar, 'wbn-bdot');
+const fleet = find(bar, 'wbn-fleet');
+(async () => {
+  const run = async (loome) => { payload = { questions: [], sessions: [], errors: {}, loome }; await win.WBData.changed(false); return fleet.children[0]; };
+  // ok (including negative boundary: active_maintenance present while bg used < limit)
+  let p = await run({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 1, limit: 2 } } });
+  assert.equal(p.classList.contains('ok'), true);
+  assert.equal(p.textContent, '准入 ✓');
+  assert.equal(bdot.classList.contains('off'), false);
+  // busy via active_maintenance + full bg slots
+  p = await run({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 2, limit: 2 } } });
+  assert.equal(p.classList.contains('busy'), true);
+  assert.equal(p.textContent, '测试/维护占用');
+  assert.equal(bdot.classList.contains('off'), false);
+  // throttled beats busy; skips invalid/blank top_processes before capping to 3
+  p = await run({
+    enabled: true,
+    budget: { busy: true },
+    admission: {
+      admit: true, level: 'throttled', state: 'bogus',
+      throttle_reasons: ['热压力 Heavy'],
+      top_processes: [
+        { name: '   ', cpu_pct: 99 }, null,
+        { name: ' run_tests.py ', cpu_pct: 91.4 },
+        { name: 'py', cpu_pct: NaN },
+        { name: 'git', cpu_pct: 12.1 },
+        { name: 'ignored', cpu_pct: 5.0 },
+      ],
+    },
+  });
+  assert.equal(p.classList.contains('warn'), true);
+  assert.equal(p.textContent, '降档限流');
+  assert.equal(p.title, '热压力 Heavy · top: run_tests.py (91%), py, git (12%)');
+  assert.equal(bdot.classList.contains('off'), false);
+  // paused beats throttled and busy; sets brandDot.off
+  p = await run({
+    enabled: true,
+    budget: { busy: true },
+    admission: { admit: false, level: 'paused', reasons: ['disk low'], throttle_reasons: ['热压力 Heavy'], top_processes: [{ name: 'java', cpu_pct: 120 }] },
+  });
+  assert.equal(p.classList.contains('bad'), true);
+  assert.equal(p.textContent, '暂停');
+  assert.equal(p.title, 'disk low · top: java (120%)');
+  assert.equal(bdot.classList.contains('off'), true);
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        proc = subprocess.run([node, "-e", script], env={**os.environ, "NAV_JS": nav_js}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

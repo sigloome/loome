@@ -72,6 +72,8 @@ button{font:inherit;color:inherit}
 .sys .cap{font-size:10.5px;color:var(--ink3);letter-spacing:.3px}
 .pill{display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;font-size:11.5px;border:1px solid var(--line);background:var(--panel)}
 .pill.ok{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,transparent)}
+.pill.busy{color:var(--blue);border-color:color-mix(in srgb,var(--blue) 40%,transparent)}
+.pill.warn{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 40%,transparent)}
 .pill.bad{color:var(--red);border-color:color-mix(in srgb,var(--red) 40%,transparent)}
 .pips{display:inline-flex;gap:3px;vertical-align:middle}
 .pip{width:9px;height:9px;border-radius:2px;border:1px solid var(--ink3)}
@@ -436,7 +438,8 @@ function build(D){
     else if (r.status === "manual") now1 = {k:"暂停", text:qs.length ? qs[0].title : "暂无待答问题，进度已保留"};
     else if (r.status === "failed") now1 = {k:"失败", text: [r.error_code, oneLine(r.error_detail)].filter(Boolean).join(": ") || "运行失败"};
     else if (["queued","waiting","interrupted"].includes(r.status)) {
-      const rs = (L.admission && L.admission.reasons || []).join("、");
+      const adm = L.admission || {};
+      const rs = (adm.reasons || []).concat(adm.throttle_reasons || []).join("、");
       now1 = {k: r.status === "interrupted" ? "中断" : "排队", text: r.wait_reason ? oneLine(r.wait_reason) : (r.resume_after ? "等待续跑 · " + rel(ts(r.resume_after)) : (rs || "等待空闲名额"))};
     } else if (r.status === "done") now1 = {k:"完成", text: nd ? (nd.tool ? nd.tool + " " : "") + nd.text : "已完成"};
     const name = wi ? wi.title : (a && (a.title || oneLine(a.first_prompt).replace(/^#+\s*/,""))) || `${r.task_type || r.kind || "run"} ${r.run_id}`;
@@ -825,9 +828,40 @@ function renderTop(agents, L){
   // system
   const sys = $("sys"); sys.replaceChildren();
   const adm = L.admission || {};
+  const validAdm = new Set(["ok","busy","throttled","paused"]);
+  let admState = (typeof adm.state === "string" && validAdm.has(adm.state)) ? adm.state : "";
+  if (!admState) {
+    if (adm.admit === false || adm.level === "paused") admState = "paused";
+    else if (adm.level === "throttled" || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = "throttled";
+    else {
+      const bud = (adm.budget && typeof adm.budget === "object") ? adm.budget : ((L.budget && typeof L.budget === "object") ? L.budget : null);
+      const hasM = Boolean(L.active_maintenance) || (Array.isArray(L.active_self_applies) && L.active_self_applies.length > 0);
+      const bg = L.slots && L.slots.background;
+      if ((bud && bud.busy === true) || (hasM && bg && typeof bg.used === "number" && typeof bg.limit === "number" && bg.used >= bg.limit)) admState = "busy";
+      else admState = "ok";
+    }
+  }
+  const admTopRaw = (Array.isArray(adm.top_processes) && adm.top_processes) || (adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes) || [];
+  const admTopParts = [];
+  for (const p of admTopRaw) {
+    if (admTopParts.length >= 3) break;
+    if (!p || typeof p !== "object" || typeof p.name !== "string") continue;
+    const nm = p.name.trim(); if (!nm) continue;
+    admTopParts.push((typeof p.cpu_pct === "number" && Number.isFinite(p.cpu_pct)) ? `${nm} (${Math.round(p.cpu_pct)}%)` : nm);
+  }
+  const admWhy = admState === "paused" ? (adm.reasons || []) : (admState === "throttled" ? (adm.throttle_reasons || []) : []);
+  const admTipParts = [...admWhy];
+  if ((admState === "paused" || admState === "throttled") && admTopParts.length) admTipParts.push("top: " + admTopParts.join(", "));
+  const admUiMap = {
+    ok: { cls: "ok", text: "准入 ✓" },
+    busy: { cls: "busy", text: "测试/维护占用" },
+    throttled: { cls: "warn", text: "降档限流" + (admWhy.length ? " · " + admWhy[0] : "") },
+    paused: { cls: "bad", text: "暂停" + (admWhy.length ? " · " + admWhy[0] : "") },
+  };
+  const admUi = admUiMap[admState] || admUiMap.ok;
   sys.append(h("div",{class:"blk"}, h("span",{class:"cap"},"准入"),
     L.enabled === false ? h("span",{class:"pill bad"},"自动驾驶关") :
-    h("span",{class:"pill " + (adm.admit ? "ok" : "bad"), title:(adm.reasons||[]).join("\n")}, adm.admit ? "✓ 放行" : "✕ 暂停" + ((adm.reasons||[]).length ? " · " + adm.reasons[0] : ""))));
+    h("span",{class:"pill " + admUi.cls, title: admTipParts.join(" · ")}, admUi.text)));
   const slots = L.slots || {};
   const slotEl = h("div",{class:"blk"}, h("span",{class:"cap"},"名额"));
   const sl = h("div",{style:"display:flex;gap:10px"});
