@@ -4673,13 +4673,28 @@ def run_model_tiers(a):
 def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
-    proc = subprocess.run([sys.executable, "-B", str(data_mod.cli_path()), *args])
-    if proc.returncode == 0:
-        try:
-            import stale_guardrails
-            stale_guardrails.propagate_from_data_cli_args(None, list(args))
-        except Exception:  # noqa: BLE001 - propagation never alters passthrough exit or stdout
-            pass
+    arg_list = list(args)
+    non_dry_write = (
+        "--dry-run" not in arg_list
+        and any(tok in ("add", "update", "link") for tok in arg_list[:6])
+    )
+    if non_dry_write:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(data_mod.cli_path()), *arg_list],
+            capture_output=True, text=True,
+        )
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+        if proc.returncode == 0:
+            try:
+                import stale_guardrails
+                stale_guardrails.propagate_from_data_cli_args(None, arg_list, stdout_text=proc.stdout)
+            except Exception:  # noqa: BLE001 - propagation never alters passthrough exit or stdout
+                pass
+        return proc.returncode
+    proc = subprocess.run([sys.executable, "-B", str(data_mod.cli_path()), *arg_list])
     return proc.returncode
 
 

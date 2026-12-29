@@ -7,7 +7,8 @@ can pass for another part of the question. Nothing is ever derived from the free
 
 The record (`start_args.autopilot.outcome` of the run, `outcome` of its HITL item):
 `structured`, `outcome` (one of OUTCOMES, null when unstructured), `summary`, `done`, `left`, `evidence`,
-`needs` ([{`id`, `kind`, `question`, `why`, `options`, `recommended`}]), `message` (the host's final
+`needs` ([{`id`, `kind`, `question`, `why`, `options`, `recommended`}]), `follow_up_cleanups`
+([{`title`, `summary`, `repos`, `related_decisions`, `reason`}]), `message` (the host's final
 message, only when unstructured), `error` ({`code`, `message`, `configuration`} of a failed host, else null).
 
 Standard library only; no file access here except `verify_observed_handoff` which inspects a

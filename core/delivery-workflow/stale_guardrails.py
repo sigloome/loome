@@ -33,7 +33,10 @@ STRUCTURED_REF_ISSUE_RE = re.compile(r"(?:^|:)(?:issue|bug|mr|pr):(\d+)$", re.IG
 STRUCTURED_REF_HASH_RE = re.compile(r"(?:^|[:/\s])#(\d+)(?![0-9])")
 STALE_PROPAGATION_STATES = frozenset({"intake", "ready", "needs_info"})
 RECONCILE_MERGED_STATES = frozenset({"intake", "ready"})
-OPEN_EXCLUSIVITY_STATES = frozenset({"intake", "needs_info", "ready", "deferred"})
+OPEN_EXCLUSIVITY_STATES = frozenset({
+    "intake", "needs_info", "ready", "deferred",
+    "in_progress", "verifying", "released", "done",
+})
 
 DEFAULT_RECONCILE_MERGED_INTERVAL_S = 21600
 DEFAULT_RECONCILE_MERGED_MIN_AGE_HOURS = 24.0
@@ -161,9 +164,25 @@ def extract_item_ref_tokens(item: dict) -> list[str]:
 def _compile_token_regex(token: str) -> re.Pattern[str]:
     if token.startswith("#"):
         return re.compile(rf"(?<![A-Za-z0-9_/#]){re.escape(token)}(?![0-9])")
-    if token.startswith("D-"):
-        return re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(token)}(?![A-Za-z0-9_-])")
-    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(token)}(?![A-Za-z0-9_])")
+    if "/" in token:
+        return re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(token)}(?![A-Za-z0-9_-])")
+    return re.compile(rf"(?<![A-Za-z0-9_/-]){re.escape(token)}(?![A-Za-z0-9_-])")
+
+
+def extract_graph_decision_refs(rec: dict | None) -> list[str]:
+    """Extract linked decision IDs (`derived_from`/`relates` out, `applies_to` in) from a store record."""
+    if not isinstance(rec, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    graph = rec.get("links") or {}
+    for edge in graph.get("out") or []:
+        if edge.get("rel") in ("derived_from", "relates"):
+            _add_unique(out, seen, edge.get("dst") if str(edge.get("dst") or "").startswith("dec-") else None)
+    for edge in graph.get("in") or []:
+        if edge.get("rel") == "applies_to":
+            _add_unique(out, seen, edge.get("src") if str(edge.get("src") or "").startswith("dec-") else None)
+    return out
 
 
 def _read_repo_log(repo_path: Path, target_ref: str, *, recent_window: int, timeout: int) -> list[tuple[str, str, str]]:
@@ -526,8 +545,11 @@ def _update_work_item_stale_decision(
         rec = db.get(wi_id)
         if not isinstance(rec, dict) or rec.get("kind") != "work_item":
             return None
+        cur_data = rec.get("data") or {}
+        if cur_data.get("status") not in STALE_PROPAGATION_STATES:
+            return None
         patch, info = build_stale_decision_patch(
-            rec.get("data") or {}, entries, by=by, invalidate_prep=invalidate_prep, now_iso=now_iso,
+            cur_data, entries, by=by, invalidate_prep=invalidate_prep, now_iso=now_iso,
         )
         if patch is None or info is None:
             return None
@@ -576,9 +598,7 @@ def propagate_decision_supersede(
 
     try:
         all_wis = db.q(kind="work_item", limit=10000)
-    except Exception as exc:  # noqa: BLE001 - uninitialized or unrelated store skips cleanly
-        if getattr(exc, "code", None) == "uninitialized":
-            return {"updated": [], "scanned": 0}
+    except Exception:  # noqa: BLE001 - uninitialized or unrelated store skips cleanly
         return {"updated": [], "scanned": 0}
 
     cand_ids = [
@@ -668,8 +688,14 @@ def propagate_from_data_write(
         _PROPAGATION_GUARD.active = False
 
 
-def propagate_from_data_cli_args(db_path: str | None, args: list[str]) -> dict | None:
-    """Parse `delivery.py data ...` arguments after a successful write and run Method 3."""
+def propagate_from_data_cli_args(
+    db_path: str | None,
+    args: list[str],
+    *,
+    stdout_text: str | None = None,
+) -> dict | None:
+    """Parse `delivery.py data ...` arguments/envelope after a successful write and run Method 3."""
+    import json as json_mod
     import data as data_mod
 
     if "--dry-run" in args:
@@ -696,32 +722,21 @@ def propagate_from_data_cli_args(db_path: str | None, args: list[str]) -> dict |
             return None
         db = data_mod.Data(eff_db, no_sync=True)
         return propagate_from_data_write(db, op="link", ref=src, rel=rel, dst=dst)
-    if cmd == "update" and len(rest) >= 2:
-        ref = rest[1]
-        status_val: str | None = None
-        i = 2
-        while i < len(rest):
-            if rest[i] == "--set" and i + 1 < len(rest):
-                k, sep, v = rest[i + 1].partition("=")
-                if sep and k == "status":
-                    status_val = v.strip().strip('"')
-                i += 2
-            elif rest[i] == "--status" and i + 1 < len(rest):
-                status_val = rest[i + 1].strip()
-                i += 2
-            else:
-                i += 1
-        if status_val in DECISION_STALE_STATUSES:
-            db = data_mod.Data(eff_db, no_sync=True)
-            try:
-                rec = db.get(ref)
-            except Exception:  # noqa: BLE001
-                return None
-            if not isinstance(rec, dict) or rec.get("kind") != "decision":
-                return None
-            return propagate_from_data_write(
-                db, op="update", kind="decision", ref=ref, payload={"status": status_val}, record=rec,
-            )
+    if cmd in ("add", "update") and isinstance(stdout_text, str) and stdout_text.strip():
+        try:
+            env = json_mod.loads(stdout_text.strip().splitlines()[-1])
+        except ValueError:
+            return None
+        rec = ((env.get("data") or {}).get("record")) if isinstance(env, dict) and env.get("ok") else None
+        if not isinstance(rec, dict) or rec.get("kind") != "decision":
+            return None
+        data = rec.get("data") or {}
+        if not (data.get("supersedes") or data.get("revises")):
+            return None
+        db = data_mod.Data(eff_db, no_sync=True)
+        return propagate_from_data_write(
+            db, op=cmd, kind="decision", ref=rec.get("id"), payload=data, record=rec,
+        )
     return None
 
 
@@ -953,6 +968,8 @@ def reconcile_merged_items(
         if apply:
             def _mark(cur, _rec=record, _ts=ts, _repo=primary_repo, _primary=primary,
                       _updates=repo_updates, _hits=new_hits_flat):
+                if cur.get("status") not in RECONCILE_MERGED_STATES:
+                    return {"_unchanged": True}
                 cur_sd = cur.get("suspected_done")
                 cur_repos = (
                     cur_sd.get("repos")

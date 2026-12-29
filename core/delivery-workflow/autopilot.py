@@ -6330,13 +6330,7 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
                     if isinstance(wi_sd, list):
                         existing_stale = [dict(x) for x in wi_sd if isinstance(x, dict)]
                 if not graph_dec_refs:
-                    graph = wi_rec.get("links") or {}
-                    for edge in graph.get("out") or []:
-                        if edge.get("rel") in ("derived_from", "relates") and str(edge.get("dst") or "").startswith("dec-"):
-                            graph_dec_refs.append(edge["dst"])
-                    for edge in graph.get("in") or []:
-                        if edge.get("rel") == "applies_to" and str(edge.get("src") or "").startswith("dec-"):
-                            graph_dec_refs.append(edge["src"])
+                    graph_dec_refs.extend(stale_guardrails.extract_graph_decision_refs(wi_rec))
         except Exception:  # noqa: BLE001 - host pre-injection never fails prep
             pass
     ref_tokens = stale_guardrails.extract_item_ref_tokens(item)
@@ -8037,6 +8031,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     succeeded = True
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
                     superseded_list = prep_data.get("decision_superseded") or []
+                    auto_closed = False
                     if superseded_list:
                         if intake_mark_stale_decision is not None:
                             try:
@@ -8074,8 +8069,12 @@ def _prep_finished(sr: Path, row: dict, status: str,
                                 by="autopilot:prep",
                                 summary=prep_data["summary"],
                                 evidence=prep_data["already_implemented_evidence"],
+                                allowed_statuses=("intake", "ready"),
+                                reject_stale_decision=True,
+                                expected_basis=item.get("basis"),
                             )
                             if closed and closed.get("closed") is not False:
+                                auto_closed = True
                                 out.setdefault("auto_closed", []).append(
                                     {"run_id": row["run_id"], "item": item["id"], "reason_code": "already_implemented"}
                                 )
@@ -8090,7 +8089,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                             out["warnings"].append(
                                 f"{row['run_id']}: auto-close already_implemented for {ref} failed: {type(exc).__name__}: {exc}"
                             )
-                    if intake_auto_dedup is not None and not superseded_list:
+                    if intake_auto_dedup is not None and not superseded_list and not auto_closed:
                         try:
                             digest = prep_data.get("digest") or {}
                             target_ref = digest.get("duplicate_of") or digest.get("attach_to")

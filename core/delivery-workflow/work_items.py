@@ -781,6 +781,10 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     """
     if not rules or item["status"] != "intake" or item.get("bucket") == "suggestion":
         return None
+    if (item.get("origin_source") == "autopilot:cleanup_followup"
+            or item.get("stale_decision")
+            or item.get("suspected_done")):
+        return None
     if isinstance(item.get("rule_match"), dict) and item["rule_match"].get("by"):
         return None
     owner = rules.get("owner")
@@ -3031,22 +3035,18 @@ class WorkItems:
 
     def prep_pending(self) -> list[dict]:
         """All `work` items awaiting automatic preprocessing regardless of requester/assignee."""
+        import stale_guardrails
         rows = self.list(None, None, view="prep", all_work=True)
+        if not rows:
+            return []
+        rec_map = {
+            r["id"]: r for r in self.data.get_many([row["id"] for row in rows])
+            if isinstance(r, dict) and r.get("id") and "error" not in r
+        }
         out: list[dict] = []
         for row in rows:
             item, _rev = self.load(row["id"])
-            graph_dec_refs: list[str] = []
-            try:
-                rec = self.data.get(row["id"])
-                graph = rec.get("links") or {}
-                for edge in graph.get("out") or []:
-                    if edge.get("rel") in ("derived_from", "relates") and str(edge.get("dst") or "").startswith("dec-"):
-                        graph_dec_refs.append(edge["dst"])
-                for edge in graph.get("in") or []:
-                    if edge.get("rel") == "applies_to" and str(edge.get("src") or "").startswith("dec-"):
-                        graph_dec_refs.append(edge["src"])
-            except DataError:
-                pass
+            graph_dec_refs = stale_guardrails.extract_graph_decision_refs(rec_map.get(row["id"]))
             out.append({
                 **ident(item),
                 "label": label(ident(item)),
@@ -3065,7 +3065,7 @@ class WorkItems:
                 "branch": item.get("branch"),
                 "links": list(item.get("links") or []),
                 **({"stale_decision": list(item["stale_decision"])} if item.get("stale_decision") else {}),
-                **({"graph_decision_refs": list(dict.fromkeys(graph_dec_refs))} if graph_dec_refs else {}),
+                **({"graph_decision_refs": graph_dec_refs} if graph_dec_refs else {}),
                 **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
                 "rule_match": item.get("rule_match"),
                 "prep_kind": prep_kind(item),
@@ -3625,18 +3625,27 @@ class WorkItems:
         return self.mutate(a.id, fn)
 
     def close_nothing_to_do(self, ref: str, *, by: str, summary: str, evidence: str,
-                            reason_code: str = ALREADY_IMPLEMENTED) -> dict:
+                            reason_code: str = ALREADY_IMPLEMENTED,
+                            allowed_statuses: tuple[str, ...] | None = None,
+                            reject_stale_decision: bool = False,
+                            expected_basis: str | None = None) -> dict:
         """Close an already-landed work item cleanly as `done` (`nothing_to_do`)."""
         clean_summary = (summary or "").strip()
         clean_evidence = (evidence or "").strip()
         if not clean_summary:
             raise WorkItemError("close_nothing_to_do needs a non-empty summary", "usage")
         result = f"{clean_summary} (Evidence: {clean_evidence})" if clean_evidence else clean_summary
-        allowed = ("intake", "needs_info", "ready", "in_progress", "verifying")
+        allowed = allowed_statuses if allowed_statuses is not None else ("intake", "needs_info", "ready", "in_progress", "verifying")
 
         def fn(item):
             if item["status"] not in allowed:
                 return {"_unchanged": True, **ident(item), "status": item["status"], "closed": False}
+            if reject_stale_decision and item.get("stale_decision"):
+                return {"_unchanged": True, **ident(item), "status": item["status"],
+                        "closed": False, "reason": "stale_decision"}
+            if expected_basis is not None and fingerprint(item) != expected_basis:
+                return {"_unchanged": True, **ident(item), "status": item["status"],
+                        "closed": False, "reason": "basis_changed"}
             ts = now()
             item["auto_start"] = False
             item["reason_code"] = reason_code
