@@ -741,41 +741,10 @@ function renderTop() {
   kids.push(h('span', { class: 'stat' }, h('b', { text: cnt('queued') }), '排队'));
   kids.push(h('span', { class: 'sep' }));
   // admission
-  const adm = L.admission || {};
-  const validAdm = new Set(['ok', 'busy', 'throttled', 'paused']);
-  let admState = (typeof adm.state === 'string' && validAdm.has(adm.state)) ? adm.state : '';
-  if (!admState) {
-    if (!adm.admit || adm.level === 'paused') admState = 'paused';
-    else if (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = 'throttled';
-    else {
-      const bud = (adm.budget && typeof adm.budget === 'object') ? adm.budget : ((L.budget && typeof L.budget === 'object') ? L.budget : null);
-      const hasM = Boolean(L.active_maintenance) || (Array.isArray(L.active_self_applies) && L.active_self_applies.length > 0);
-      const bg = L.slots && L.slots.background;
-      if ((bud && bud.busy === true) || (hasM && bg && typeof bg.used === 'number' && typeof bg.limit === 'number' && bg.used >= bg.limit)) admState = 'busy';
-      else admState = 'ok';
-    }
-  }
-  const admTopRaw = (Array.isArray(adm.top_processes) && adm.top_processes) || (adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes) || [];
-  const admTopParts = [];
-  for (const p of admTopRaw) {
-    if (admTopParts.length >= 3) break;
-    if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
-    const nm = p.name.trim(); if (!nm) continue;
-    admTopParts.push((typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) ? `${nm} (${Math.round(p.cpu_pct)}%)` : nm);
-  }
-  const fmtR = arr => (arr || []).map(x => typeof x === 'string' ? x : JSON.stringify(x));
-  const reasons = admState === 'paused' ? fmtR(adm.reasons) : (admState === 'throttled' ? fmtR(adm.throttle_reasons) : []);
-  const tipParts = [...reasons];
-  if ((admState === 'paused' || admState === 'throttled') && admTopParts.length) tipParts.push('top: ' + admTopParts.join(', '));
-  const admUiMap = {
-    ok: { cls: 'ok', text: '准入 ✓' },
-    busy: { cls: 'busy', text: '测试/维护占用' },
-    throttled: { cls: 'warn', text: '降档限流' + (reasons.length ? ' · ' + clip(reasons[0], 28) : '') },
-    paused: { cls: 'bad', text: '暂停' + (reasons.length ? ' · ' + clip(reasons[0], 28) : '') },
-  };
-  const admUi = admUiMap[admState] || admUiMap.ok;
+  const admInfo = window.WBAdmission.derive(L);
+  const admText = admInfo.label + (admInfo.reasons.length ? ' · ' + clip(admInfo.reasons[0], 28) : '');
   if (L.enabled === false) kids.push(h('span', { class: 'pill off', title: '自动驾驶已关闭' }, '自动驾驶 关'));
-  else kids.push(h('span', { class: 'pill ' + admUi.cls, title: tipParts.length ? tipParts.join(' · ') : (admState === 'ok' ? '准入：正常' : admUi.text) }, admUi.text));
+  else kids.push(h('span', { class: 'pill ' + admInfo.cls, title: admInfo.title }, admText));
   // slots
   const slots = L.slots || {};
   for (const [k, lbl] of [['background', '后台'], ['chat', '对话']]) {

@@ -1284,9 +1284,11 @@ function updateChips() {
   for (const [k, zh] of [['background', '后台'], ['chat', '对话']]) if (sl[k]) parts.push(zh + ' ' + sl[k].used + '/' + sl[k].limit);
   if (parts.length) {
     const c = el('span', 'chip info', '槽位 ' + parts.join(' · '));
-    const ad = L.admission || {};
-    c.title = ad.admit === false ? '准入关闭：' + (ad.reasons || []).join('；') : '准入开放';
-    if (ad.admit === false) c.style.color = PAL.red;
+    const info = window.WBAdmission.derive(L);
+    c.title = info.label + (info.reasons.length || info.top ? '：' + info.title : '');
+    if (info.state === 'paused') c.style.color = PAL.red;
+    else if (info.state === 'throttled') c.style.color = PAL.amber;
+    else if (info.state === 'busy') c.style.color = PAL.blue || PAL.info;
     box.appendChild(c);
   }
   const errs = Object.keys(M.errors || {}).length + ((L.warnings || []).length);

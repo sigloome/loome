@@ -827,41 +827,11 @@ function renderTop(agents, L){
   }
   // system
   const sys = $("sys"); sys.replaceChildren();
-  const adm = L.admission || {};
-  const validAdm = new Set(["ok","busy","throttled","paused"]);
-  let admState = (typeof adm.state === "string" && validAdm.has(adm.state)) ? adm.state : "";
-  if (!admState) {
-    if (!adm.admit || adm.level === "paused") admState = "paused";
-    else if (adm.level === "throttled" || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = "throttled";
-    else {
-      const bud = (adm.budget && typeof adm.budget === "object") ? adm.budget : ((L.budget && typeof L.budget === "object") ? L.budget : null);
-      const hasM = Boolean(L.active_maintenance) || (Array.isArray(L.active_self_applies) && L.active_self_applies.length > 0);
-      const bg = L.slots && L.slots.background;
-      if ((bud && bud.busy === true) || (hasM && bg && typeof bg.used === "number" && typeof bg.limit === "number" && bg.used >= bg.limit)) admState = "busy";
-      else admState = "ok";
-    }
-  }
-  const admTopRaw = (Array.isArray(adm.top_processes) && adm.top_processes) || (adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes) || [];
-  const admTopParts = [];
-  for (const p of admTopRaw) {
-    if (admTopParts.length >= 3) break;
-    if (!p || typeof p !== "object" || typeof p.name !== "string") continue;
-    const nm = p.name.trim(); if (!nm) continue;
-    admTopParts.push((typeof p.cpu_pct === "number" && Number.isFinite(p.cpu_pct)) ? `${nm} (${Math.round(p.cpu_pct)}%)` : nm);
-  }
-  const admWhy = admState === "paused" ? (adm.reasons || []) : (admState === "throttled" ? (adm.throttle_reasons || []) : []);
-  const admTipParts = [...admWhy];
-  if ((admState === "paused" || admState === "throttled") && admTopParts.length) admTipParts.push("top: " + admTopParts.join(", "));
-  const admUiMap = {
-    ok: { cls: "ok", text: "准入 ✓" },
-    busy: { cls: "busy", text: "测试/维护占用" },
-    throttled: { cls: "warn", text: "降档限流" + (admWhy.length ? " · " + admWhy[0] : "") },
-    paused: { cls: "bad", text: "暂停" + (admWhy.length ? " · " + admWhy[0] : "") },
-  };
-  const admUi = admUiMap[admState] || admUiMap.ok;
+  const admInfo = window.WBAdmission.derive(L);
+  const admText = admInfo.label + (admInfo.reasons.length ? " · " + admInfo.reasons[0] : "");
   sys.append(h("div",{class:"blk"}, h("span",{class:"cap"},"准入"),
     L.enabled === false ? h("span",{class:"pill bad"},"自动驾驶关") :
-    h("span",{class:"pill " + admUi.cls, title: admTipParts.join(" · ")}, admUi.text)));
+    h("span",{class:"pill " + admInfo.cls, title: admInfo.title}, admText)));
   const slots = L.slots || {};
   const slotEl = h("div",{class:"blk"}, h("span",{class:"cap"},"名额"));
   const sl = h("div",{style:"display:flex;gap:10px"});

@@ -23,6 +23,71 @@
   })();
   const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
 
+  const VALID_ADM_STATES = new Set(['ok', 'busy', 'throttled', 'paused']);
+  const ADM_UI = {
+    ok: { cls: 'ok', label: '准入 ✓' },
+    busy: { cls: 'busy', label: '测试/维护占用' },
+    throttled: { cls: 'warn', label: '降档限流' },
+    paused: { cls: 'bad', label: '暂停' },
+  };
+  function formatTopProcs(adm) {
+    const raw = (adm && Array.isArray(adm.top_processes) && adm.top_processes)
+      || (adm && adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes)
+      || [];
+    const parts = [];
+    for (const p of raw) {
+      if (parts.length >= 3) break;
+      if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
+      const name = p.name.trim();
+      if (!name) continue;
+      if (typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) {
+        parts.push(name + ' (' + Math.round(p.cpu_pct) + '%)');
+      } else {
+        parts.push(name);
+      }
+    }
+    return parts.join(', ');
+  }
+  function coerceReasons(arr) {
+    if (!Array.isArray(arr)) return [];
+    const out = [];
+    for (const x of arr) {
+      if (typeof x === 'string') { if (x.trim()) out.push(x.trim()); }
+      else if (x != null) out.push(JSON.stringify(x));
+    }
+    return out;
+  }
+  function deriveAdmission(loome) {
+    const l = loome && typeof loome === 'object' ? loome : {};
+    const adm = l.admission && typeof l.admission === 'object' ? l.admission : null;
+    let state = (adm && typeof adm.state === 'string' && VALID_ADM_STATES.has(adm.state)) ? adm.state : '';
+    if (!state) {
+      if (!adm || !adm.admit || adm.level === 'paused') state = 'paused';
+      else if (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length > 0)) state = 'throttled';
+      else {
+        const budget = (adm.budget && typeof adm.budget === 'object') ? adm.budget
+          : (l.budget && typeof l.budget === 'object' ? l.budget : null);
+        const hasMaint = Boolean(l.active_maintenance)
+          || (Array.isArray(l.active_self_applies) && l.active_self_applies.length > 0);
+        const bg = l.slots && l.slots.background;
+        if ((budget && budget.busy === true) || (hasMaint && bg && typeof bg.used === 'number' && typeof bg.limit === 'number' && bg.used >= bg.limit)) {
+          state = 'busy';
+        } else {
+          state = 'ok';
+        }
+      }
+    }
+    const ui = ADM_UI[state] || ADM_UI.ok;
+    const reasons = state === 'paused' ? coerceReasons(adm && adm.reasons)
+      : (state === 'throttled' ? coerceReasons(adm && adm.throttle_reasons) : []);
+    const top = (state === 'paused' || state === 'throttled') ? formatTopProcs(adm) : '';
+    const tipParts = [...reasons];
+    if (top) tipParts.push('top: ' + top);
+    const title = tipParts.length ? tipParts.join(' · ') : (state === 'ok' ? '准入：正常' : ui.label);
+    return { state, cls: ui.cls, label: ui.label, reasons, top, title };
+  }
+  window.WBAdmission = { derive: deriveAdmission, formatTopProcs, UI: ADM_UI };
+
   const bar = el('nav', 'wbnav'); bar.setAttribute('aria-label', 'loome 工作台视图');
   const brand = el('a', 'wbn-brand'); brand.href = 'decide.html' + qs;
   const brandDot = el('span', 'wbn-bdot');
@@ -93,70 +158,17 @@
   if (typeof ResizeObserver === 'function') new ResizeObserver(syncNavHeight).observe(bar);
   window.addEventListener('resize', syncNavHeight);
 
-  const VALID_ADM_STATES = new Set(['ok', 'busy', 'throttled', 'paused']);
-  const ADM_UI = {
-    ok: { cls: 'ok', label: '准入 ✓' },
-    busy: { cls: 'busy', label: '测试/维护占用' },
-    throttled: { cls: 'warn', label: '降档限流' },
-    paused: { cls: 'bad', label: '暂停' },
-  };
-  function formatTopProcs(adm) {
-    const raw = (adm && Array.isArray(adm.top_processes) && adm.top_processes)
-      || (adm && adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes)
-      || [];
-    const parts = [];
-    for (const p of raw) {
-      if (parts.length >= 3) break;
-      if (!p || typeof p !== 'object' || typeof p.name !== 'string') continue;
-      const name = p.name.trim();
-      if (!name) continue;
-      if (typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) {
-        parts.push(name + ' (' + Math.round(p.cpu_pct) + '%)');
-      } else {
-        parts.push(name);
-      }
-    }
-    return parts.join(', ');
-  }
-  function deriveAdmissionState(l) {
-    const adm = l.admission && typeof l.admission === 'object' ? l.admission : null;
-    if (adm && typeof adm.state === 'string' && VALID_ADM_STATES.has(adm.state)) return adm.state;
-    const admit = adm ? adm.admit !== false : l.enabled !== false;
-    if (!admit || (adm && adm.level === 'paused')) return 'paused';
-    if (adm && (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length > 0))) {
-      return 'throttled';
-    }
-    const budget = (adm && adm.budget && typeof adm.budget === 'object') ? adm.budget
-      : (l.budget && typeof l.budget === 'object' ? l.budget : null);
-    if (budget && budget.busy === true) return 'busy';
-    const hasMaint = Boolean(l.active_maintenance)
-      || (Array.isArray(l.active_self_applies) && l.active_self_applies.length > 0);
-    const bg = l.slots && l.slots.background;
-    if (hasMaint && bg && typeof bg.used === 'number' && typeof bg.limit === 'number' && bg.used >= bg.limit) {
-      return 'busy';
-    }
-    return 'ok';
-  }
   function renderFleet(d) {
     fleet.replaceChildren();
     const l = d && d.loome;
     if (!l || typeof l !== 'object') { brandDot.classList.remove('off'); return; }
     const adm = l.admission && typeof l.admission === 'object' ? l.admission : null;
-    const admState = deriveAdmissionState(l);
-    brandDot.classList.toggle('off', admState === 'paused');
+    const info = deriveAdmission(l);
+    brandDot.classList.toggle('off', info.state === 'paused');
     if (adm || typeof l.enabled === 'boolean') {
-      const ui = ADM_UI[admState] || ADM_UI.ok;
-      const p = el('span', 'wbn-pill ' + ui.cls);
-      p.append(el('span', 'wbn-pdot'), el('span', null, ui.label));
-      const tipParts = [];
-      if (admState === 'paused' && adm && Array.isArray(adm.reasons) && adm.reasons.length) {
-        tipParts.push(adm.reasons.join('；'));
-      } else if (admState === 'throttled' && adm && Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length) {
-        tipParts.push(adm.throttle_reasons.join('；'));
-      }
-      const topStr = (admState === 'paused' || admState === 'throttled') ? formatTopProcs(adm) : '';
-      if (topStr) tipParts.push('top: ' + topStr);
-      if (tipParts.length) p.title = tipParts.join(' · ');
+      const p = el('span', 'wbn-pill ' + info.cls);
+      p.append(el('span', 'wbn-pdot'), el('span', null, info.label));
+      if (info.reasons.length || info.top) p.title = info.title;
       fleet.append(p);
     }
     const bg = l.slots && l.slots.background;

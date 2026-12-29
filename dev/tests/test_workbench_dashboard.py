@@ -1105,6 +1105,40 @@ sandbox.renderFleet({
   },
 });
 assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge bad">PAUSED: swap high · top: java (88%)</span>'));
+
+// Fallback derivation when state is omitted/invalid, missing/empty admission fail-closed, readings.top_processes sanitization, HTML escaping
+sandbox.renderFleet({ fleet: { counts: {} } });
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge bad">PAUSED</span>'));
+sandbox.renderFleet({ fleet: { admission: { admit: true, state: 'bogus', budget: { busy: true } }, counts: {} } });
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge info">BUSY</span>'));
+sandbox.renderFleet({
+  fleet: {
+    admission: {
+      admit: true,
+      state: 'invalid',
+      level: 'throttled',
+      budget: { busy: true },
+      throttle_reasons: ['热压力 Heavy'],
+      readings: {
+        top_processes: [
+          { name: '   ', cpu_pct: 99 },
+          null,
+          { name: '<script>x</script>', cpu_pct: 91.4 },
+          { name: 'py', cpu_pct: NaN },
+          { name: 'git', cpu_pct: 12.1 },
+          { name: 'dropped', cpu_pct: 5.0 },
+        ],
+      },
+    },
+    counts: {},
+  },
+});
+const fThrot = els['fleet-strip'].innerHTML;
+assert.ok(fThrot.includes('<span class="badge warn">THROTTLED: 热压力 Heavy · top: &lt;script&gt;x&lt;/script&gt; (91%), py, git (12%)</span>'), fThrot);
+assert.ok(!fThrot.includes('<script>'));
+assert.ok(!fThrot.includes('dropped'));
+sandbox.renderFleet({ fleet: { admission: { admit: false, level: 'paused', throttle_reasons: ['cpu'], budget: { busy: true } }, counts: {} } });
+assert.ok(els['fleet-strip'].innerHTML.includes('<span class="badge bad">PAUSED</span>'));
 console.log('OK');
 """
         proc = subprocess.run([node, "-e", driver], env={**os.environ, "WB_SCRIPT": script}, capture_output=True, text=True, check=False)

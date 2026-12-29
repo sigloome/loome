@@ -1502,9 +1502,7 @@ const vmSetTimeout = (fn, ms, ...args) => {
             self.assertIn(cls, nav_css)
         self.assertNotIn("innerHTML", nav_js)
         for html in (swarm_html, wi_html):
-            self.assertIn("测试/维护占用", html)
-            self.assertIn("降档限流", html)
-            self.assertIn("throttle_reasons", html)
+            self.assertIn("window.WBAdmission.derive", html)
             self.assertIn(".pill.busy", html)
             self.assertIn(".pill.warn", html)
 
@@ -1602,7 +1600,8 @@ const fleet = find(bar, 'wbn-fleet');
         proc = subprocess.run([node, "-e", script], env={**os.environ, "NAV_JS": nav_js}, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
-        # Behavioral VM tests for swarm.html (#sys admission block) and work-items.html (#top admission block)
+        # Behavioral VM tests for shared window.WBAdmission across swarm.html, work-items.html, and graph.html
+        graph_html = (wb_dir / "graph.html").read_text(encoding="utf-8")
         swarm_start = swarm_html.index("  // system\n")
         swarm_end = swarm_html.index("  const slots = L.slots || {};", swarm_start)
         swarm_block = swarm_html[swarm_start:swarm_end]
@@ -1611,9 +1610,41 @@ const fleet = find(bar, 'wbn-fleet');
         wi_end = wi_html.index("  // slots\n", wi_start)
         wi_block = wi_html[wi_start:wi_end]
 
+        graph_start = graph_html.index("  if (parts.length) {\n")
+        graph_end = graph_html.index("  const errs =", graph_start)
+        graph_block = graph_html[graph_start:graph_end]
+
         pages_script = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
+function makeEl(tag) {
+  return {
+    tagName: tag.toUpperCase(), className: '', title: '', hidden: false, style: {}, children: [], _text: '',
+    get textContent() { return this.children.length ? this.children.map(c => c.textContent).join('') : this._text; },
+    set textContent(v) { this.children = []; this._text = v == null ? '' : String(v); },
+    classList: { add() {}, remove() {}, toggle() {}, contains() { return false; } },
+    setAttribute() {}, append(...ns) { this.children.push(...ns); }, replaceChildren(...ns) { this.children = [...ns]; },
+    getBoundingClientRect() { return { height: 40 }; },
+  };
+}
+const navWin = { addEventListener() {} };
+const navSandbox = {
+  window: navWin,
+  document: {
+    activeElement: null,
+    documentElement: { classList: { add() {}, toggle() {} }, style: { setProperty() {} } },
+    body: { prepend() {} },
+    createElement: makeEl, addEventListener() {},
+  },
+  location: { pathname: '/decide.html', search: '', href: '' },
+  fetch: async () => ({ ok: true, json: async () => ({ questions: [], sessions: [], errors: {}, loome: {} }) }),
+  setInterval: () => 1, setTimeout, Date, Set, Array, Object, Number, Boolean, String, JSON,
+};
+navSandbox.globalThis = navSandbox;
+vm.runInNewContext(process.env.NAV_JS, navSandbox, { filename: 'nav.js' });
+const sharedWin = { WBAdmission: navWin.WBAdmission };
+assert.ok(sharedWin.WBAdmission && typeof sharedWin.WBAdmission.derive === 'function');
+
 function evalSwarm(L) {
   function h(tag, attrs, ...kids) {
     const flat = kids.flat();
@@ -1622,7 +1653,7 @@ function evalSwarm(L) {
   let top = null;
   const sysEl = { replaceChildren() {}, append(n) { top = n; } };
   vm.runInNewContext('(function(){\n' + process.env.SWARM_BLOCK + '\n})();', {
-    L, $: () => sysEl, h, Set, Array, Object, Number, Boolean, String, JSON,
+    L, window: sharedWin, $: () => sysEl, h,
   });
   return top.kids[1];
 }
@@ -1631,28 +1662,34 @@ function evalWi(L) {
   function h(tag, attrs, ...cs) { return { tag, attrs: attrs || {}, text: cs.flat().join('') }; }
   const clip = (s, n) => String(s || '').slice(0, n);
   vm.runInNewContext('(function(){\n' + process.env.WI_BLOCK + '\n})();', {
-    L, kids, h, clip, Set, Array, Object, Number, Boolean, String, JSON,
+    L, window: sharedWin, kids, h, clip,
   });
   return kids[0];
 }
+function evalGraph(L) {
+  const box = { nodes: [], appendChild(n) { this.nodes.push(n); } };
+  const el = (tag, cls, text) => ({ tag, attrs: { class: cls }, text, title: '', style: {} });
+  vm.runInNewContext('(function(){\n' + process.env.GRAPH_BLOCK + '\n})();', {
+    L, window: sharedWin, parts: ['后台 1/2'], box, el, PAL: { red: '#r', amber: '#a', blue: '#b', info: '#i' },
+  });
+  const c = box.nodes[0];
+  return { cls: c.style.color || 'ok', title: c.title };
+}
+
 for (const [name, fn, okCls, okText] of [
   ['swarm', evalSwarm, 'pill ok', '准入 ✓'],
   ['work-items', evalWi, 'pill ok', '准入 ✓'],
 ]) {
-  // fail-closed when admission is missing, null, or omits admit
   for (const emptyL of [{}, { enabled: true }, { enabled: true, admission: null }, { enabled: true, admission: {} }]) {
     const p = fn(emptyL);
     assert.equal(p.attrs.class, 'pill bad', name + ' must fail closed for ' + JSON.stringify(emptyL));
   }
-  // ok (with active_maintenance but bg not full)
   let p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 1, limit: 2 } } });
   assert.equal(p.attrs.class, okCls, name + ' ok class');
   assert.equal(p.text, okText, name + ' ok text');
-  // busy via active_maintenance + full bg
   p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 2, limit: 2 } } });
   assert.equal(p.attrs.class, 'pill busy', name + ' busy class');
   assert.notEqual(p.attrs.title, '准入：正常', name + ' busy title must not say 准入：正常');
-  // throttled beats busy + top_processes tooltip
   p = fn({
     enabled: true,
     budget: { busy: true },
@@ -1660,7 +1697,6 @@ for (const [name, fn, okCls, okText] of [
   });
   assert.equal(p.attrs.class, 'pill warn', name + ' throttled class');
   assert.ok(p.attrs.title.includes('热压力 Heavy') && p.attrs.title.includes('run_tests.py (91%)'), name + ' throttled tooltip: ' + p.attrs.title);
-  // paused beats throttled & busy + top_processes tooltip
   p = fn({
     enabled: true,
     budget: { busy: true },
@@ -1669,11 +1705,21 @@ for (const [name, fn, okCls, okText] of [
   assert.equal(p.attrs.class, 'pill bad', name + ' paused class');
   assert.ok(p.attrs.title.includes('swap high') && p.attrs.title.includes('java (88%)'), name + ' paused tooltip: ' + p.attrs.title);
 }
+
+// graph.html standalone chip matches shared WBAdmission across all 4 states
+assert.equal(evalGraph({ enabled: true, admission: { admit: true, level: 'ok' } }).cls, 'ok');
+assert.equal(evalGraph({ enabled: true, admission: { admit: true, level: 'ok' }, budget: { busy: true } }).cls, '#b');
+const gThrot = evalGraph({ enabled: true, admission: { admit: true, level: 'throttled', throttle_reasons: ['热压力 Heavy'], top_processes: [{ name: 'run_tests.py', cpu_pct: 91 }] } });
+assert.equal(gThrot.cls, '#a');
+assert.ok(gThrot.title.includes('降档限流') && gThrot.title.includes('热压力 Heavy') && gThrot.title.includes('run_tests.py (91%)'));
+const gPause = evalGraph({ enabled: true, admission: {} });
+assert.equal(gPause.cls, '#r');
+assert.ok(gPause.title.includes('暂停'));
 console.log('OK');
 """
         proc2 = subprocess.run(
             [node, "-e", pages_script],
-            env={**os.environ, "SWARM_BLOCK": swarm_block, "WI_BLOCK": wi_block},
+            env={**os.environ, "NAV_JS": nav_js, "SWARM_BLOCK": swarm_block, "WI_BLOCK": wi_block, "GRAPH_BLOCK": graph_block},
             capture_output=True,
             text=True,
             check=False,
