@@ -2723,17 +2723,21 @@ def _prepare_existing_branch_ref(
     return have_sha, None
 
 
-def _resolve_branch_exists_prompt(branch: str, have_shas: dict[str, str]) -> str:
+def _resolve_branch_exists_prompt(branch: str, have_shas: dict[str, str], answer_text: str | None = None) -> str:
     shas = ", ".join(f"{Path(r).name}:{s[:12]}" for r, s in have_shas.items())
-    return "\n".join([
+    lines = [
         f"The owner answered `{RESOLVE_AND_MERGE}` for `branch_exists` on `{branch}`.",
         f"The repository's existing branch has been fetched into this remoteless worktree as `{EXISTING_BRANCH_REF}` ({shas}).",
         f"Compare `HEAD` vs `{EXISTING_BRANCH_REF}`, integrate and reconcile both sides preserving the superset "
         "of intended changes, re-run the affected tests to verify they pass, commit cleanly on this branch, "
-        "and return `left: []` so the run flows into `self-apply`.",
+        "and return `left: []` so the run flows into verification/review.",
         "Rules stay the same: do NOT run `git fetch`, do NOT add git remotes, do NOT create `refs/remotes/*`, "
         "and do NOT push, merge, deploy, or send anything outside this worktree.",
-    ])
+    ]
+    note = (answer_text or "").strip()
+    if note:
+        lines.append(f"Owner note: {note}")
+    return "\n".join(lines)
 
 
 def _take_answer(sr: Path, row: dict) -> dict | None:
@@ -2791,13 +2795,37 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 except (OSError, ValueError):
                     orig_task = ""
                 if not orig_task.strip():
+                    fail_code = "missing_prompt_file"
+                    again = items.h6(row, fail_code)
+                    ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
                     out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} missing session and prompt file; keeping folder")
-                    ap["hold_messages"] = True
-                    store.set_fields_if_custody_not(row["run_id"], "manual", excluded_custody, start_args=sa)
+                    out["manual"].append({"run_id": row["run_id"], "code": fail_code})
+                    store.set_fields_if_custody_not(
+                        row["run_id"], "manual", excluded_custody,
+                        start_args=sa, error_code=fail_code, error_detail=fail_code,
+                    )
+                    hitl.mark_consumed(sr, resolve_item["id"])
+                    continue
+                try:
+                    cwd_val, wt_val = sa.get("cwd"), row.get("worktree")
+                    same_dir = bool(cwd_val and wt_val and Path(cwd_val).samefile(wt_val))
+                except (TypeError, OSError, ValueError):
+                    same_dir = False
+                if not same_dir:
+                    fail_code = "cwd_mismatch"
+                    again = items.h6(row, fail_code)
+                    ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
+                    out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} cwd does not match worktree; keeping folder")
+                    out["manual"].append({"run_id": row["run_id"], "code": fail_code})
+                    store.set_fields_if_custody_not(
+                        row["run_id"], "manual", excluded_custody,
+                        start_args=sa, error_code=fail_code, error_detail=fail_code,
+                    )
                     hitl.mark_consumed(sr, resolve_item["id"])
                     continue
             entries = _repo_entries(row, ap)
             have_shas: dict[str, str] = {}
+            fetched_clones: list[str | Path] = []
             fetch_err: str | None = None
             for entry in entries:
                 repo, clone, branch = entry.get("repo"), entry.get("clone"), entry.get("branch")
@@ -2812,12 +2840,20 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                     fetch_err = err or "existing_branch_fetch_failed"
                     break
                 have_shas[str(repo)] = have_sha
+                fetched_clones.append(clone)
             if fetch_err is not None or not have_shas:
+                for cpath in fetched_clones:
+                    _git(cpath, "update-ref", "-d", EXISTING_BRANCH_REF)
                 fail_code = fetch_err or "existing_branch_missing_ref"
                 _log(sr, "resolve_branch_exists_failed", run_id=row["run_id"], reason=fail_code)
+                again = items.h6(row, fail_code)
+                ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
                 out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} failed ({fail_code}); keeping folder")
-                ap["hold_messages"] = True
-                store.set_fields_if_custody_not(row["run_id"], "manual", excluded_custody, start_args=sa)
+                out["manual"].append({"run_id": row["run_id"], "code": fail_code})
+                store.set_fields_if_custody_not(
+                    row["run_id"], "manual", excluded_custody,
+                    start_args=sa, error_code=fail_code, error_detail=fail_code,
+                )
                 hitl.mark_consumed(sr, resolve_item["id"])
                 continue
             next_sa = copy.deepcopy(sa)
@@ -2825,7 +2861,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
             for repo_str, have_sha in have_shas.items():
                 _record_brought_back(next_ap, repo_str, have_sha)
             next_ap["allow_rebase_update"] = True
-            guidance = _resolve_branch_exists_prompt(str(row.get("branch") or ""), have_shas)
+            guidance = _resolve_branch_exists_prompt(
+                str(row.get("branch") or ""), have_shas, resolve_item.get("answer_text"),
+            )
             if use_resume:
                 full_prompt = _resume_text(next_ap, guidance)
                 resume_reason = "resolve_branch_exists"
@@ -2843,9 +2881,13 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 error_code=None, error_detail=None, wait_reason=None, resume_after=None,
                 start_args=next_sa, exclude_custody=excluded_custody,
             ):
+                wake.drop(sr, f"resolve-branch-{row['run_id']}")
                 _log(sr, "resolve_branch_exists_queued", run_id=row["run_id"], repos=list(have_shas))
                 out["answered"].append({"run_id": row["run_id"], "items": [resolve_item["id"]], "action": RESOLVE_AND_MERGE})
                 hitl.mark_consumed(sr, resolve_item["id"])
+            else:
+                for cpath in fetched_clones:
+                    _git(cpath, "update-ref", "-d", EXISTING_BRANCH_REF)
             continue
         item = _take_answer(sr, row)
         if item is None:
@@ -8869,7 +8911,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 ap.pop("self_apply_pending", None)
                 if is_stranded:
                     _settle_stranded_self_apply(
-                        sr, store, items, row, sa, ap, out, now or _utcnow(),
+                        sr, store, items, row, sa, ap, cfg, out, now or _utcnow(),
                         target, applied, on_completed=on_completed,
                     )
                     continue
@@ -9464,6 +9506,7 @@ def _recreate_recovery_clone(repo: Path, path: Path, branch: str, expected_sha: 
     if remotes is None or remotes.returncode != 0 or remotes.stdout.strip():
         _rmtree_force(path)
         return "recovery_clone_has_remotes"
+    _ignore_result(path)
     return None
 
 
@@ -9522,6 +9565,7 @@ def _settle_stranded_self_apply(
     row: dict,
     sa: dict,
     ap: dict,
+    cfg: dict | None,
     out: dict,
     now: dt.datetime,
     target: dict,
@@ -9537,8 +9581,10 @@ def _settle_stranded_self_apply(
     branch_sha = _branch_head_sha(str(repo_path), branch) or ""
     next_attempt = int(ap.get("stranded_recovery_attempts") or 1)
     excluded_custody = ("abandoned", "releasing", "released", "stopped")
-    recoverable_codes = {"review_must_fix", "rebase_conflict", "check_failed", "check_timeout"}
     transient_codes = _H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES
+    ac_enabled, _ac_max = _auto_continue_settings(cfg)
+    aa_policy = _auto_accept_policy(target)
+    continue_on = set(aa_policy.get("continue_on") or ())
 
     def _persist_settled() -> None:
         ap["processed"] = "ready"
@@ -9554,16 +9600,23 @@ def _settle_stranded_self_apply(
     if applied.get("ok"):
         ap["applied"] = applied["sha"]
         ap["stranded_recovery_state"] = "applied"
+        notes = {k: applied[k] for k in ("host_settings_kept", "doctor_problems") if applied.get(k)}
+        if notes:
+            ap["install"] = notes
         if applied.get("safety_paths"):
             ap["safety_paths"] = applied["safety_paths"]
-        out["applied"].append({"run_id": run_id, "sha": applied["sha"]})
+            notes = {**notes, "safety_paths": applied["safety_paths"]}
+        out["applied"].append({"run_id": run_id, "sha": applied["sha"], **notes})
         _resolve_ops_recovery_for_run(sr, run_id=run_id, work_item_id=wi_ref, reason="applied", now=now)
         if on_completed is not None and (ap.get("item") or {}).get("id"):
             try:
                 on_completed(ap["item"]["id"], "work_item.merged", {
                     "run_id": run_id, "repo": str(repo_path), "branch": branch,
                     "base": target.get("base"), "sha": applied.get("sha"),
-                    "review": applied.get("review"), "verified": True,
+                    "review": applied.get("review"),
+                    "summary": (ap.get("outcome") or {}).get("summary"),
+                    "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
+                    "verified": True,
                 })
             except Exception as exc:  # noqa: BLE001
                 _log(sr, "callback_failed", run_id=run_id, item=ap["item"]["id"],
@@ -9575,8 +9628,8 @@ def _settle_stranded_self_apply(
         # Transient/sync failure: keep stranded_recovery_attempts/last_at and retry after cooldown.
         _persist_settled()
         return
-    if fail_code in recoverable_codes and not applied.get("sha") and branch_sha:
-        clone_dir = ap_dir(sr) / "worktrees" / f"{_slug(run_id)}-recover-{next_attempt}"
+    if ac_enabled and fail_code in continue_on and not applied.get("sha") and branch_sha:
+        clone_dir = ensure_worktrees_dir(sr) / f"{_slug(run_id)}-recover-{next_attempt}"
         clone_err = _recreate_recovery_clone(repo_path, clone_dir, branch, branch_sha)
         new_dir_id: list[int] | None = None
         if clone_err is None:
@@ -9622,11 +9675,14 @@ def _settle_stranded_self_apply(
             next_ap["resume"] = {"prompt_file": prompt_path, "reason": "restart", "auto_continue": True}
             next_sa["cwd"] = str(clone_dir)
             next_sa["directory_id"] = new_dir_id
+            if next_ap.get("repo") or "clone" in next_ap:
+                next_ap["clone"] = str(clone_dir)
             if isinstance(next_ap.get("repos"), list) and len(next_ap["repos"]) == 1 and isinstance(next_ap["repos"][0], dict):
                 next_ap["repos"][0]["clone"] = str(clone_dir)
             for k in ("processed", "phase", "cleaned", "hold_messages",
                       "auto_continue_stopped", "auto_continue_blocked_reason",
-                      "auto_continue_not_resumable", "denials_gate_raised"):
+                      "auto_continue_not_resumable", "denials_gate_raised",
+                      "auto_accept", "save"):
                 next_ap.pop(k, None)
             if store.transition(
                 run_id, ["ready"], "queued",
@@ -9634,6 +9690,7 @@ def _settle_stranded_self_apply(
                 worktree=str(clone_dir), start_args=next_sa,
                 exclude_custody=excluded_custody,
             ):
+                wake.drop(sr, f"stranded-recovery-{run_id}")
                 _log(sr, "stranded_recovery_queued", run_id=run_id, code=fail_code, attempt=next_attempt)
                 out.setdefault("auto_continued", []).append({
                     "run_id": run_id, "reason": fail_code,
@@ -9644,7 +9701,11 @@ def _settle_stranded_self_apply(
             return
         ap["stranded_recovery_stopped"] = clone_err
     else:
-        ap["stranded_recovery_stopped"] = f"non_recoverable:{fail_code or 'unknown'}"
+        ap["stranded_recovery_stopped"] = (
+            "auto_continue_disabled"
+            if (not ac_enabled and fail_code in continue_on and not applied.get("sha"))
+            else f"non_recoverable:{fail_code or 'unknown'}"
+        )
     if applied.get("sha") and applied.get("safety_paths"):
         ap["safety_paths"] = applied["safety_paths"]
     is_hard_gate = bool(applied.get("sha") or fail_code in failure_triage.HARD_GATE_ERROR_CODES)
@@ -9714,6 +9775,14 @@ def _recover_stranded_ready_runs(
             continue
         if ap.get("stranded_recovery_stopped") or ap.get("auto_continue_stopped") or ap.get("applied") or ap.get("accepted"):
             continue
+        if ap.get("auto_continue_not_resumable") or ap.get("diagnose"):
+            continue
+        if (ap.get("auto_accept") or {}).get("escalated_reason"):
+            continue
+        if ap.get("denials_gate_raised") or any(
+            d.get("gate") in ("EQ", "GATE") for d in (ap.get("denials") or []) if isinstance(d, dict)
+        ):
+            continue
         if ap.get("custody") in excluded_custody:
             continue
         if _effective_liveness(row) != "exited":
@@ -9743,6 +9812,11 @@ def _recover_stranded_ready_runs(
         run_hitl = hitl_by_run.get(run_id, [])
         open_hitl = [i for i in run_hitl if i.get("status") == "open"]
         if open_hitl:
+            continue
+        # Never re-apply a branch whose H4 was already answered/closed (e.g. rework/accept) or that hit a GATE item.
+        if any(i.get("gate") == "H4" and i.get("status") == "closed" for i in run_hitl):
+            continue
+        if any(i.get("gate") == "GATE" for i in run_hitl):
             continue
         if any(
             any(i.get("status") == "open" for i in hitl_by_run.get(str(s.get("run_id")), []))
@@ -9836,13 +9910,13 @@ def _recover_stranded_ready_runs(
                 ap["stranded_self_apply"] = True
                 ap["self_apply_target"] = target
                 ap["self_apply_changed"] = [target]
-                ap["self_apply_gate_raised"] = False
+                ap["self_apply_gate_raised"] = bool(ap.get("denials_gate_raised"))
                 store.set_fields_if_custody_not(run_id, "ready", excluded_custody, start_args=sa)
                 continue
         else:
             applied = _self_apply(self_apply, str(repo_path), branch, repo_name=target.get("name"))
         _settle_stranded_self_apply(
-            sr, store, items, row, sa, ap, out, now, target, applied, on_completed=on_completed,
+            sr, store, items, row, sa, ap, cfg, out, now, target, applied, on_completed=on_completed,
         )
 
 
@@ -12408,7 +12482,10 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
         if any((a.get("origin") or {}).get("purpose") != NOTICE and a["id"] not in seen
                for a in hitl.answers_for_run(sr, row["run_id"])):
             return True
-    if row["status"] == "manual" and _pending_h6_answer(sr, row) is not None:
+    if row["status"] == "manual" and (
+        _pending_h6_answer(sr, row) is not None
+        or _latest_h6_unconsumed(sr, row, RESOLVE_AND_MERGE) is not None
+    ):
         return True
     return False
 
