@@ -1357,8 +1357,100 @@ const vmSetTimeout = (fn, ms, ...args) => {
   await new Promise(r => setTimeout(r, 10));
   assert.equal(gPanel, 1, 'closePanel must clear stale panelPending');
 
-  // 4. actions.js Escape emits wb-inline-close and nav.js updateCounts handles missing nums.questions
-  assert.ok(ACTIONS_JS.includes('emitInlineClose()'));
+  // 4. actions.js behavioral node:vm test: close before WBData.changed(), Escape & failed submit emit wb-inline-close
+  class El {
+    constructor(tag) {
+      this.tagName = tag.toUpperCase(); this.className = ''; this.textContent = '';
+      this.children = []; this.style = {}; this.dataset = {}; this.listeners = {};
+      this.isConnected = true; this.disabled = false; this.value = ''; this.type = '';
+      this.href = ''; this.title = ''; this.placeholder = ''; this.rows = 0; this.maxLength = 0;
+      this.classList = {
+        add: c => { if (!this.className.split(/\s+/).includes(c)) this.className = (this.className + ' ' + c).trim(); },
+        contains: c => this.className.split(/\s+/).includes(c),
+      };
+    }
+    append(...nodes) { for (const n of nodes) if (n != null && n !== '') this.children.push(typeof n === 'string' ? new TextEl(n) : n); }
+    replaceChildren(...nodes) {
+      for (const c of this.children) for (const d of c.all) d.isConnected = false;
+      this.children = []; this.append(...nodes);
+    }
+    setAttribute() {}
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); }
+    click() { const ev = { stopPropagation() {}, preventDefault() {} }; for (const fn of this.listeners.click || []) fn(ev); }
+    focus() { aDoc.activeElement = this; }
+    querySelector(sel) { const t = sel.toUpperCase(); return this.all.find(e => e !== this && e.tagName === t) || null; }
+    get all() { const out = [this]; for (const c of this.children) out.push(...c.all); return out; }
+  }
+  class TextEl extends El { constructor(t) { super('#text'); this.textContent = t; } }
+  const aDocListeners = {};
+  const aDoc = {
+    activeElement: null,
+    createElement: tag => new El(tag),
+    createTextNode: t => new TextEl(t),
+    addEventListener: (ev, fn) => { (aDocListeners[ev] ||= []).push(fn); },
+    dispatchEvent: ev => { for (const fn of aDocListeners[ev.type] || []) fn(ev); },
+  };
+  let formOpenAtChanged = null, btnOpenAtChanged = null, lastFormHost = null, lastBtnRoot = null, nextFail = false;
+  const aWin = {
+    WBData: {
+      changed() {
+        if (lastFormHost) formOpenAtChanged = lastFormHost.querySelector('input') !== null;
+        if (lastBtnRoot) btnOpenAtChanged = lastBtnRoot.querySelector('textarea') !== null;
+      },
+    },
+  };
+  const aFetch = async url => {
+    if (url === '/api/token') return { ok: true, status: 200, clone() { return this; }, json: async () => ({ token: 'tok' }) };
+    if (nextFail) return { ok: false, status: 500, clone() { return this; }, json: async () => ({ ok: false, error: 'boom' }) };
+    return { ok: true, status: 200, clone() { return this; }, json: async () => ({ ok: true, message: 'ok' }) };
+  };
+  vm.runInNewContext(ACTIONS_JS, {
+    window: aWin, document: aDoc, fetch: aFetch, AbortController,
+    setTimeout: vmSetTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON,
+  });
+  const WBA = aWin.WBActions;
+  const q1 = WBA.workItemQuickActions({ alias: 'WI-100', type: 'feature', status: 'intake' });
+  lastFormHost = q1.formHost;
+  q1.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟').click();
+  const inp1 = q1.formHost.querySelector('input');
+  inp1.focus(); inp1.value = 'later';
+  for (const fn of inp1.listeners.input || []) fn({});
+  for (const fn of inp1.listeners.keydown || []) fn({ key: 'Enter', stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(formOpenAtChanged, false, 'inline form must close before WBData.changed()');
+
+  let closeEvents = 0;
+  aDoc.addEventListener('wb-inline-close', () => { closeEvents++; });
+  const q2 = WBA.workItemQuickActions({ alias: 'WI-101', type: 'feature', status: 'intake' });
+  q2.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟').click();
+  const inpEsc = q2.formHost.querySelector('input');
+  inpEsc.focus();
+  for (const fn of inpEsc.listeners.keydown || []) fn({ key: 'Escape', stopPropagation() {} });
+  assert.ok(closeEvents >= 1, 'Escape must emit wb-inline-close');
+
+  const beforeFail = closeEvents;
+  nextFail = true;
+  q2.wrap.all.find(e => e.tagName === 'BUTTON' && e.textContent === '推迟').click();
+  const inpFail = q2.formHost.querySelector('input');
+  inpFail.focus(); inpFail.value = 'reason';
+  for (const fn of inpFail.listeners.input || []) fn({});
+  for (const fn of inpFail.listeners.keydown || []) fn({ key: 'Enter', stopPropagation() {} });
+  await new Promise(r => setTimeout(r, 20));
+  nextFail = false;
+  assert.ok(closeEvents > beforeFail, 'failed submit detaching focused input must emit wb-inline-close');
+
+  lastFormHost = null;
+  const btnRoot = WBA.buttons(null, { run: { run_id: 'run-1', status: 'running' } });
+  lastBtnRoot = btnRoot;
+  btnRoot.all.find(e => e.tagName === 'BUTTON' && e.textContent === '发消息').click();
+  const ta = btnRoot.querySelector('textarea');
+  ta.focus(); ta.value = 'ping';
+  for (const fn of ta.listeners.input || []) fn({});
+  btnRoot.all.find(e => e.tagName === 'BUTTON' && e.textContent === '发送').click();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(btnOpenAtChanged, false, 'run_send textarea must close before WBData.changed()');
+
+  // 5. nav.js updateCounts handles missing nums.questions on cached WBData.watch
   let fleet = null;
   const runEl = { textContent: '', title: '' };
   const navCtx = {
