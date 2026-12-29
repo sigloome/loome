@@ -27,13 +27,15 @@ Read commands are safe to run any time. Write commands change shared state.
 | Reopen one with new information, or allow another repro attempt on an open bug | `work-item edit <ref> --review --note "<new information>" --by <who>` | yes |
 | Work items, decisions | `data q --kind work_item\|decision --brief [--text … --parent <wi> --linked <wi> --limit N]`, `data get <ref> …`, `tasks <wi>` | no |
 | Runs | `run list [--status … --limit N]` | no |
-| HITL questions (open, or `--all`) / one item | `hitl list [--all]`, `hitl show <H-id>` | no |
+| HITL questions (open, or `--all`; `--grouped` collapses superseded H4 duplicates; `--include-notices` includes notices; output also returns `notices`, `h4_groups`, and separate `ops_recovery` `OR-…` system-recovery items) / one item | `hitl list [--all] [--grouped] [--include-notices]`, `hitl show <H-id>` | no |
+| Preview or close stale notices and obsolete H6 run items (never H4 or work-item decisions) | `hitl sweep [--older-than-days N] [--notices] [--stale-runs] [--apply --by <who>]` (dry-run without `--apply`) | yes, only with `--apply` |
 | Leases / quota | `lease status [resource]`, `quota status` | no |
 | Workbench view | `workbench render` (writes the page and prints where; open it in a browser) | yes (the page only) |
 | Branches per requirement: behind or ahead, pushed, session, waiting on | `branches overview` (also the 需求进度 block of the workbench page) | no |
+| Classify ready runs (`ghost`, `merged`, `cancelled`, `undecided`) and archive settled ones | `branches reconcile [--apply]` (dry-run without `--apply`) | yes, only with `--apply` |
 | Which local branches and worktrees can go | `branches plan --out DIR [--exclude-path D --exclude-branch G]`, outside a command sandbox: what it cannot see counts as in use | no (only DIR) |
 | Remove a confirmed cleanup plan, or bring it back | `branches clean --plan DIR/plan.json --apply <plan id>` (without `--apply` a preview; the first `--apply` only asks the owner: answer `error.hitl`, then run it again); `branches restore <record id>`. Each tip is saved under `refs/loome/saved/branches/` first, and nothing is forced; ignored files such as installed packages are not saved | yes |
-| Answer a HITL question | `hitl answer <H-id> <choice> --by <who> [--text …]` | yes |
+| Answer a HITL question (or all active H4 items under one root work item with `--group`) | `hitl answer <H-id> <choice> --by <who> [--text …]`, `hitl answer <ref-or-H4-id> <choice> --group --by <who> [--text …]` | yes |
 | Send queued HITL items to their exits | `hitl flush` | yes |
 | Message a run | `run send <run_id> --text <text>` | yes |
 | Stop / retry a run | `run stop <run_id>`, `run retry <run_id>` | yes |
@@ -43,14 +45,9 @@ Read commands are safe to run any time. Write commands change shared state.
 
 ## Triaging noisy HITL / pending-decision queues
 
-When open HITL or pending-decision queues mix real owner choices with stale notices or mechanical blocks, cross-check live state before asking the owner to answer:
-
-1. **Cross-check live state** with `hitl list` (and `hitl show <H-id>` for details), `work-item list --view decide --no-sync`, and `run list` / `branches overview` to spot already-merged branches, superseded items, informational notices, or mechanical blocks (such as `branch_exists` or `ops_recovery`).
-2. **Present three separate buckets** (naming each record by `number`):
-   - **Needs owner decision** — grouped by project or work-item label, each with a one-line recommendation and its available choices.
-   - **Safe to auto-close / stale** — already merged, completed, or superseded items; propose a batch cleanup rather than asking for a product decision.
-   - **FYI / notice only** — informational entries (`ops_recovery`, status notices); keep them out of the required-answer list.
-3. **Wait for owner confirmation** before running `hitl answer` or any batch cleanup (preserving `CF-5`, `CF-6`, and hard HITL gates).
+1. Cross-check live state with `hitl list --grouped` (+ `hitl show <H-id>`), `work-item list --view decide --no-sync`, `run list`, `branches overview`, and dry-run previews of `branches reconcile` and `hitl sweep --notices --stale-runs --older-than-days 0`.
+2. Keep `ops_recovery` (`OR-…`, a separate system-recovery queue, not a pure status notice) distinct from human decisions. `hitl sweep` closes only stale notices and obsolete H6 run items — never H4 branch-verdict or work-item decisions (use `hitl answer <ref> <choice> --group --by <who>` for grouped H4 verdicts and `branches reconcile --apply` for settled ready runs).
+3. Present the three buckets and wait for owner confirmation before any write (`CF-14`, `CF-5`, `CF-6`).
 
 ## Rubric
 
@@ -71,4 +68,4 @@ When: `R` reading, `W` writing or controlling, `A` always.
 | CF-11 | A `manual` run's H6 question is answered `save and remove` only when the owner chose to delete the folder; when `autopilot status` shows `folder kept: <reason>`, the cause (for example a credential-looking file) is dealt with by hand before anything removes the folder, and the report names the saved ref or the kept reason. A run folder is never deleted by hand while `autopilot status` shows no saved ref and the folder holds uncommitted or unbrought-back work. | W | Must-fix |
 | CF-12 | The questions of a stopped run are put to the owner one by one in plain words, with their options and the run's recommendation named as the run's; a recommendation is sent as the answer only when the owner chose it, and an answer is never treated as approval for a push, release, deletion, credential use or other gated effect. | W | Must-fix |
 | CF-13 | `branches clean --apply` opens a HITL question first and removes nothing until it is answered. The owner sees the list; `清理` is sent as the answer only when the owner chose it for that list. A `skipped` or `failed` item is reported with its reason and never removed by hand or by force. | W | Must-fix |
-| CF-14 | When summarizing or triaging open HITL or pending-decision queues, live state (`hitl list`/`hitl show`, `work-item list --view decide --no-sync`, `run list`/`branches overview`) is cross-checked and items are split into three buckets — needs owner decision (grouped by project/work-item label with recommendation and choices), safe to auto-close/stale (proposed batch cleanup), and FYI/notice only — without mixing FYI or stale items into the required-answer list, and no answer or cleanup is applied until the owner confirms. | A | Must-fix |
+| CF-14 | When summarizing or triaging open HITL or pending-decision queues, live state (`hitl list --grouped`/`hitl show`, `work-item list --view decide --no-sync`, `run list`/`branches overview`, dry-run `branches reconcile`/`hitl sweep`) is cross-checked and items are split into three buckets — needs owner decision (grouped by project/work-item label with recommendation and choices), safe to auto-close/stale (proposed batch cleanup via `hitl sweep --apply`, `branches reconcile --apply`, or `hitl answer --group`), and FYI / system-recovery (`notices` and separate `ops_recovery` `OR-…` items kept distinct and out of the required-answer list) — and no answer, sweep, or reconcile `--apply` runs until the owner confirms. | A | Must-fix |

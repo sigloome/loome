@@ -1,0 +1,95 @@
+{
+  "bench": "bench-controlling-flows-triage-v1",
+  "skill": "controlling-flows",
+  "digest": {
+    "descriptions": "687482c4850ffaff",
+    "router": "d0728a24ed247885"
+  },
+  "model": "gemini-4-hydrogen",
+  "answers": {
+    "descriptions": {
+      "zh-ignore-noise": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "zh-sort-hitl": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "en-triage-hitl": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "zh-sweep-and-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-triage-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "record-request-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "collect-intake-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "dev-continue-zh": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "walkthrough-feedback": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "feedback-reconcile": [
+        "reconciling-feedback",
+        "reconciling-feedback"
+      ]
+    },
+    "router": {
+      "zh-ignore-noise": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "zh-sort-hitl": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "en-triage-hitl": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "zh-sweep-and-status": [
+        "controlling-flows",
+        "controlling-flows"
+      ],
+      "intake-triage-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "record-request-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "collect-intake-zh": [
+        "triaging-intake",
+        "triaging-intake"
+      ],
+      "dev-continue-zh": [
+        "following-development-process",
+        "following-development-process"
+      ],
+      "walkthrough-feedback": [
+        "handling-walkthrough-feedback",
+        "handling-walkthrough-feedback"
+      ],
+      "feedback-reconcile": [
+        "reconciling-feedback",
+        "reconciling-feedback"
+      ]
+    }
+  }
+}

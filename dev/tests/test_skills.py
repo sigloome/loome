@@ -156,6 +156,12 @@ class SkillTests(unittest.TestCase):
                                        "the session task skill or routing changed: rerun the bench",
                                        corpus="session_work.json")
 
+    def test_controlling_flows_triage_trigger_bench(self):
+        # TA-10/TA-11: rerun dev/bench/skill_triggers when controlling-flows description or router row changes.
+        self._assert_ta10_bench_passes("skill_triggers", "results_controlling_flows_triage.json",
+                                       "controlling-flows description or router row changed: rerun the bench",
+                                       corpus="controlling_flows_triage.json")
+
     def test_interactive_speed_contracts(self):
         import json, subprocess, sys
         bench = REPO / "dev/bench/interactive_speed/run_bench.py"

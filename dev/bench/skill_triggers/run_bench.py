@@ -5,10 +5,10 @@ Each case is asked against both texts an agent routes by: the descriptions of lo
 (`descriptions`) and the skill table of `core/router.md` (`router`). One headless call sees one of them,
 a context line and the user's message, and names the skill to load first (or `none`).
 
-    python3 -B dev/bench/skill_triggers/run_bench.py --run --out <results.json> [--model sonnet]
+    python3 -B dev/bench/skill_triggers/run_bench.py --run --out <results.json> [--model sonnet] [--runner claude|agy|codex]
     python3 -B dev/bench/skill_triggers/run_bench.py --results <results.json>
 
-`--run` needs the `claude` CLI and spends quota; scoring does not. The corpus sets the samples per case.
+`--run` invokes the selected headless runner and spends quota; scoring does not. The corpus sets the samples per case.
 The results keep a digest of the skill's description and router row: after either changes, run again.
 """
 
@@ -18,13 +18,16 @@ import argparse
 import hashlib
 import json
 import re
-import subprocess
-import tempfile
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+if str(HERE.parent) not in sys.path:
+    sys.path.insert(0, str(HERE.parent))
+import gate_bench  # noqa: E402
+
 CORPUS = HERE / "corpus.json"
 SOURCES = ("descriptions", "router")
 
@@ -60,23 +63,17 @@ def digest(skill: str) -> dict[str, str]:
             for source, text in (("descriptions", descriptions()[skill]), ("router", row))}
 
 
-def ask(prompt: str, model: str) -> str:
-    with tempfile.TemporaryDirectory() as cwd:
-        proc = subprocess.run(["claude", "-p", "--model", model, "--tools", "", "--setting-sources", "",
-                               "--no-session-persistence"],
-                              input=prompt, cwd=cwd, capture_output=True, text=True, timeout=300)
-    if proc.returncode != 0:
-        raise SystemExit(f"claude failed ({proc.returncode}): {(proc.stderr or proc.stdout).strip()[:300]}")
-    return proc.stdout.strip().strip("`\"' .")
+def ask(prompt: str, model: str, runner: str = "claude") -> str:
+    return gate_bench.ask(prompt, model, runner=runner)
 
 
-def run(corpus: dict, model: str) -> dict:
+def run(corpus: dict, model: str, runner: str = "claude") -> dict:
     sources = {"descriptions": "\n".join(f"- {name}: {text}" for name, text in descriptions().items()),
                "router": router_table()}
     jobs = [((source, c["id"]), PROMPT.format(skills=skills, context=c["context"], message=c["message"]))
             for source, skills in sources.items() for c in corpus["cases"] for _ in range(corpus["samples"])]
     with ThreadPoolExecutor(max_workers=4) as pool:
-        picks = list(pool.map(lambda j: ask(j[1], model), jobs))
+        picks = list(pool.map(lambda j: ask(j[1], model, runner=runner), jobs))
     answers: dict[str, dict[str, list[str]]] = {source: {} for source in sources}
     for ((source, case), _), pick in zip(jobs, picks):
         answers[source].setdefault(case, []).append(pick)
@@ -106,12 +103,14 @@ def main() -> int:
     ap.add_argument("--out", help="where --run writes the results")
     ap.add_argument("--corpus", type=Path, default=CORPUS, help="task file (default: corpus.json)")
     ap.add_argument("--model", default="sonnet")
+    runners = gate_bench.discover_runners(REPO / "adapters")
+    ap.add_argument("--runner", choices=sorted({*runners, *gate_bench.RUNNER_ALIASES}), default="claude")
     args = ap.parse_args()
     if args.run and not args.out:
         ap.error("--run needs --out")
     corpus = json.loads(args.corpus.read_text(encoding="utf-8"))
     if args.run:
-        results = run(corpus, args.model)
+        results = run(corpus, args.model, runner=args.runner)
         Path(args.out).write_text(json.dumps(results, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     else:
         results = json.loads(Path(args.results).read_text(encoding="utf-8"))

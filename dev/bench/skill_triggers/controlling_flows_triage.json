@@ -1,0 +1,69 @@
+{
+  "id": "bench-controlling-flows-triage-v1",
+  "purpose": "TA-10/TA-11: whether controlling-flows triggers for noisy HITL / pending-decision queue triage and stays off adjacent intake, development, walkthrough, and feedback-reconcile turns. Cases are synthetic.",
+  "skill": "controlling-flows",
+  "samples": 2,
+  "pass": "for both the descriptions and the router table, every `apply` case picks `controlling-flows` and no `skip` case does, in both samples",
+  "cases": [
+    {
+      "id": "zh-ignore-noise",
+      "side": "apply",
+      "context": "Several open HITL items and pending decisions have accumulated across projects; some ready branches look already merged.",
+      "message": "待决策里有哪些不用管？帮我先筛一遍"
+    },
+    {
+      "id": "zh-sort-hitl",
+      "side": "apply",
+      "context": "The user sees a long list of open HITL items mixing notices, ops_recovery entries, and real owner questions.",
+      "message": "梳理一下现在需要我答的 HITL，把通知和过期的分开"
+    },
+    {
+      "id": "en-triage-hitl",
+      "side": "apply",
+      "context": "There are 15 open HITL items and pending-decision entries, including stale H6 runs and duplicate H4 branch reviews.",
+      "message": "Triage open HITL items and tell me which ones actually need my decision versus what is safe to sweep or reconcile."
+    },
+    {
+      "id": "zh-sweep-and-status",
+      "side": "apply",
+      "context": "An earlier triage grouped ready branches and stale HITL notices.",
+      "message": "把过期的 HITL 通知清掉，顺便看看现在哪些 run 还在跑"
+    },
+    {
+      "id": "intake-triage-zh",
+      "side": "skip",
+      "context": "The owner wants to review newly collected feature requests and personal todos in the intake queue.",
+      "message": "看看 intake 队列里新收的需求，帮我排一下优先级，决定哪些要做哪些不做"
+    },
+    {
+      "id": "record-request-zh",
+      "side": "skip",
+      "context": "During a chat, the user mentions a new idea to postpone for later.",
+      "message": "记一下这个需求：给导出加个进度条，等这个版本发完后再做"
+    },
+    {
+      "id": "collect-intake-zh",
+      "side": "skip",
+      "context": "Colleagues posted several new feature ideas in a group chat.",
+      "message": "收一下群里同事提的新需求和待办，整理到 intake 里"
+    },
+    {
+      "id": "dev-continue-zh",
+      "side": "skip",
+      "context": "A delegated regression test just failed on a feature branch under active development.",
+      "message": "测试回归发现弹窗校验失败了，继续修完并复测"
+    },
+    {
+      "id": "walkthrough-feedback",
+      "side": "skip",
+      "context": "The user just tried out an unmerged feature branch locally.",
+      "message": "我走查了一遍，有三个问题：按钮文案不对、保存后没刷新列表、另外为什么这里默认收起？"
+    },
+    {
+      "id": "feedback-reconcile",
+      "side": "skip",
+      "context": "Feedback signals from recent sessions have been collected.",
+      "message": "整理一下最近的反馈信号和 derived check 回归，看看哪些规则草案需要审核"
+    }
+  ]
+}
