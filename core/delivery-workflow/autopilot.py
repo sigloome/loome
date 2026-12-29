@@ -10809,8 +10809,13 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                                 _budget_now = out.get("budget")
+                                _explicit_wb = (
+                                    isinstance((cfg or {}).get("weight_budget"), int)
+                                    and not isinstance((cfg or {}).get("weight_budget"), bool)
+                                )
                                 _budget_blocks_sa = (
                                     isinstance(_budget_now, dict)
+                                    and (_explicit_wb or int(_budget_now.get("full_suite") or 0) > 0)
                                     and int(_budget_now.get("available") or 0) < WEIGHT_SELF_APPLY
                                 )
                                 if (
@@ -11586,8 +11591,13 @@ def _recover_stranded_ready_runs(
         ap["stranded_recovery_last_at"] = _iso(now)
         if _should_run_self_apply_async(self_apply, str(repo_path), name=target.get("name")):
             _budget_now = out.get("budget")
+            _explicit_wb = (
+                isinstance((cfg or {}).get("weight_budget"), int)
+                and not isinstance((cfg or {}).get("weight_budget"), bool)
+            )
             _budget_blocks_sa = (
                 isinstance(_budget_now, dict)
+                and (_explicit_wb or int(_budget_now.get("full_suite") or 0) > 0)
                 and int(_budget_now.get("available") or 0) < WEIGHT_SELF_APPLY
             )
             if (not admit or run_id in active_by_run_id
