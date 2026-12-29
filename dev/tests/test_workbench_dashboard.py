@@ -788,9 +788,47 @@ console.log('OK');
 """
         proc = subprocess.run([node, "-e", driver], env={**os.environ, "FN": html[fn_start:fn_end]}, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
-        # evolve_proposal buttons in renderNeeds wire to data-evolve, not data-hitl-id.
-        self.assertIn('data-evolve="${act}"', html)
-        self.assertIn("ch === 'approve' ? 'evolve_approve' : 'evolve_reject'", html)
+        # Behavioral VM check: renderNeeds hides defer effect row for origin=evolve and wires data-evolve.
+        rn_start = html.index("function renderNeeds(")
+        rn_end = html.index("function renderOpenLinks(", rn_start)
+        rn_driver = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const el = { innerHTML: '' };
+const ctx = {
+  document: { getElementById: () => el },
+  esc: s => String(s ?? '').replace(/[<>&"]/g, c => ({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c])),
+  hitlKindMeta: () => ({ key: 'evolve_proposal', label: '演进提案', cls: 'h4' }),
+  hitlChoiceLabel: (ch, p) => (p && p.choice_effects && p.choice_effects[ch] && p.choice_effects[ch].label) || ch,
+  renderHitlPayload: () => '<div class="hitl-box"></div>',
+  ungroupedNeeds: d => ({ h4Groups: [], items: d.needs_me || [] }),
+};
+vm.runInNewContext(process.env.RN, ctx);
+ctx.renderNeeds({ needs_me: [{
+  id: 'H-ev-1',
+  hitl_type: 'triage_decision',
+  title: 'Evolve EV-1',
+  body: 'body',
+  urgency: 'normal',
+  origin: { kind: 'evolve', ref: 'EV-1' },
+  choices: ['approve', 'reject', 'defer'],
+  payload: {
+    kind: 'evolve_proposal',
+    proposal_id: 'EV-1',
+    choice_effects: {
+      approve: { label: '批准', effect: 'approve it', reversible: true },
+      reject: { label: '拒绝', effect: 'reject it', reversible: false },
+      defer: { label: '推迟', effect: 'defer it', reversible: true },
+    },
+  },
+}] });
+assert.ok(el.innerHTML.includes('data-evolve="evolve_approve"'));
+assert.ok(el.innerHTML.includes('data-evolve="evolve_reject"'));
+assert.ok(!el.innerHTML.includes('defer it'), 'defer effect row must not render when defer button is hidden');
+console.log('OK');
+"""
+        proc_rn = subprocess.run([node, "-e", rn_driver], env={**os.environ, "RN": html[rn_start:rn_end]}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc_rn.returncode, 0, proc_rn.stdout + "\n" + proc_rn.stderr)
         self.assertIn("updated_at", item)
         for marker in (
             "hitlKindMeta",

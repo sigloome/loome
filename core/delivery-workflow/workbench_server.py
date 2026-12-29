@@ -551,13 +551,17 @@ function renderNeeds(d) {
     const km = hitlKindMeta(item);
     const p = item.payload || null;
     const detailHtml = renderHitlPayload(item);
-    const hasStructured = detailHtml.includes('class="hitl-box"');
+    const hasStructured = detailHtml.includes('class="hitl-box"') && !detailHtml.includes('class="hitl-body"');
     const rawBodyHtml = p && hasStructured && item.body
       ? `<details style="margin-top:6px"><summary class="muted">查看原文</summary><pre class="hitl-body">${esc(item.body)}</pre></details>`
       : '';
+    const isEvolveOrigin = km.key === 'evolve_proposal' && (item.origin || {}).kind === 'evolve';
+    const visibleChoices = isEvolveOrigin
+      ? (item.choices || []).filter(ch => ch === 'approve' || ch === 'reject')
+      : (item.choices || []);
     const effects = (p && p.choice_effects) || null;
-    const effectsHtml = effects && (item.choices || []).length
-      ? `<div class="hitl-effects">${(item.choices || []).filter(ch => effects[ch]).map(ch => {
+    const effectsHtml = effects && visibleChoices.length
+      ? `<div class="hitl-effects">${visibleChoices.filter(ch => effects[ch]).map(ch => {
           const ef = effects[ch];
           return `<div class="hitl-effect-row${ef.reversible === false ? ' irrev' : ''}"><strong>${esc(ef.label || hitlChoiceLabel(ch, p))}</strong>：${esc(ef.effect || '')}${ef.reversible === false ? ' <span class="badge bad">不可撤销</span>' : ''}</div>`;
         }).join('')}</div>`
@@ -608,10 +612,9 @@ function renderNeeds(d) {
         `<div class="row">${metaBadges}</div></div>` +
         `${summaryHtml}${qHtml}${effectsHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
     }
-    const isEvolveOrigin = km.key === 'evolve_proposal' && (item.origin || {}).kind === 'evolve';
     const propId = isEvolveOrigin ? ((p && p.proposal_id) || (item.origin || {}).ref || '') : '';
     const choices = isEvolveOrigin
-      ? (item.choices || []).filter(ch => ch === 'approve' || ch === 'reject').map(ch => {
+      ? visibleChoices.map(ch => {
           const ef = effects && effects[ch];
           const cls = ch === 'approve' ? 'primary' : 'danger';
           const act = ch === 'approve' ? 'evolve_approve' : 'evolve_reject';
@@ -619,7 +622,7 @@ function renderNeeds(d) {
           const titleAttr = ef && ef.effect ? ` title="${esc(ef.effect)}"` : '';
           return `<button class="${cls}" data-evolve="${act}" data-id="${esc(propId)}"${titleAttr}>${esc(lbl)}</button>`;
         }).join(' ')
-      : (item.choices || []).map(ch => {
+      : visibleChoices.map(ch => {
           const ef = effects && effects[ch];
           const cls = ch === item.recommended ? 'primary' : (ef && ef.reversible === false ? 'danger' : '');
           const lbl = hitlChoiceLabel(ch, p);
@@ -945,7 +948,14 @@ document.addEventListener('click', async ev => {
     } else if (t.dataset.runRetry) {
       await postAction({ action: 'run_retry', run_id: t.dataset.runRetry });
     } else if (t.dataset.evolve) {
-      await postAction({ action: t.dataset.evolve, proposal_id: t.dataset.id });
+      const payload = { action: t.dataset.evolve, proposal_id: t.dataset.id };
+      if (t.dataset.evolve === 'evolve_reject') {
+        const card = t.closest('[data-card-id]');
+        const noteEl = card && card.querySelector('[data-note]');
+        const reason = noteEl ? noteEl.value.trim() : '';
+        if (reason) payload.reason = reason;
+      }
+      await postAction(payload);
     }
   } catch (err) { toast(err.message, true); }
 });
