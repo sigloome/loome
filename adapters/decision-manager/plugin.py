@@ -80,6 +80,8 @@ class DecisionManagerPlugin:
         versions: dict[str, dict[str, Any]] = {}
         heads: dict[str, dict[str, Any]] = {}
         flat: list[dict[str, Any]] = []
+        superseded_adds: set[tuple[str, str, str]] = set()
+        superseded_rems: set[str] = set()
         for line in raw_lines:
             if not line.strip():
                 continue
@@ -87,18 +89,34 @@ class DecisionManagerPlugin:
                 rec = json.loads(line)
             except ValueError:
                 continue
-            if not isinstance(rec, dict) or rec.get("kind") != "decision":
+            if not isinstance(rec, dict):
                 continue
             rtype = rec.get("type")
+            if rtype == "link_event" and rec.get("rel") == "supersedes":
+                op = rec.get("op")
+                tag = str(rec.get("tag") or "")
+                dst = str(rec.get("dst") or "")
+                src = str(rec.get("src") or "")
+                if op == "add" and dst:
+                    superseded_adds.add((src, dst, tag))
+                elif op == "remove":
+                    for rtag in (rec.get("removes") or ()):
+                        superseded_rems.add(str(rtag))
+                continue
+            if rec.get("kind") != "decision":
+                continue
             if rtype == "version" and isinstance(rec.get("hash"), str):
                 versions[rec["hash"]] = rec
             elif rtype == "head" and isinstance(rec.get("id"), str):
                 heads[rec["id"]] = rec
             elif rtype is None and isinstance(rec.get("data"), dict):
                 flat.append(rec)
+        superseded_ids = {dst for _src, dst, tag in superseded_adds if tag not in superseded_rems}
         if heads or versions:
             rows: list[dict[str, Any]] = []
             for hrec in heads.values():
+                if hrec["id"] in superseded_ids:
+                    continue
                 ver = versions.get(str(hrec.get("head") or ""))
                 if ver is None or not isinstance(ver.get("data"), dict):
                     continue
@@ -109,7 +127,7 @@ class DecisionManagerPlugin:
                     "data": ver["data"],
                 })
             return rows
-        return flat
+        return [r for r in flat if r.get("id") not in superseded_ids]
 
     def scan(self, ctx: Any) -> list[ScanFinding]:
         extra = _extra(ctx)
@@ -125,7 +143,7 @@ class DecisionManagerPlugin:
             data = rec.get("data") if isinstance(rec.get("data"), dict) else rec
             ref = str(rec.get("alias") or rec.get("id") or data.get("title") or "unknown")
             status = str(data.get("status") or "decided")
-            if status != "decided":
+            if status != "decided" or data.get("superseded_by") or rec.get("superseded_by"):
                 continue
 
             missing = [k for k in ("type", "scope") if not data.get(k)]

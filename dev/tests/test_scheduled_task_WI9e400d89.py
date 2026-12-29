@@ -463,6 +463,10 @@ class AutopilotMaintenancePhaseTests(unittest.TestCase):
                     # Second decision missing user_words -> triggers finding & digest entry.
                     json.dumps({"type": "version", "hash": "h-2", "id": "dec-2", "kind": "decision", "data": {"status": "decided", "type": "product", "scope": "project", "question": "UI layout?"}}),
                     json.dumps({"type": "head", "id": "dec-2", "kind": "decision", "alias": "D-2", "head": "h-2"}),
+                    # Superseded decision (missing labels/user_words) -> must be skipped via link_event.
+                    json.dumps({"type": "version", "hash": "h-sup", "id": "dec-sup", "kind": "decision", "data": {"status": "decided", "question": "UI layout?"}}),
+                    json.dumps({"type": "head", "id": "dec-sup", "kind": "decision", "alias": "D-SUP", "head": "h-sup"}),
+                    json.dumps({"type": "link_event", "op": "add", "rel": "supersedes", "src": "dec-2", "dst": "dec-sup", "tag": "t1"}),
                 ]
                 (loome_dir / "records.loome.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
                 proj_cfg_file = root / "project.json"
@@ -480,6 +484,7 @@ class AutopilotMaintenancePhaseTests(unittest.TestCase):
                 titles = [it["title"] for it in digest.get("items", [])]
                 self.assertTrue(any("D-2" in t for t in titles), titles)
                 self.assertFalse(any("D-1" in t for t in titles), titles)
+                self.assertFalse(any("D-SUP" in t for t in titles), titles)
                 os.environ["LOOME_ADAPTERS_ROOT"] = str(empty_adapters)
 
                 # Invalid maintenance config sub-fields are rejected by autopilot_config.load().
