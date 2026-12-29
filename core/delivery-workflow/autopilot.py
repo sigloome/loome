@@ -1369,7 +1369,7 @@ class _Items:
                 if code == "branch_exists" and report is not None and report.get("commits", 0) > 0:
                     head += (f" `{RESOLVE_AND_MERGE}` fetches the repository's existing branch into the worktree as "
                              f"`{EXISTING_BRANCH_REF}` and resumes the run to reconcile and keep the superset, then "
-                             "proceeds into `self-apply` (the existing branch is backed up under a private ref before updating).")
+                             "proceeds into verification and acceptance/`self-apply` (the existing branch is backed up under a private ref before updating).")
                     choices, recommended = [RESOLVE_AND_MERGE, KEEP_FOLDER, SAVE_AND_REMOVE], RESOLVE_AND_MERGE
             if undelivered:
                 outcome = {**outcome, "needs": []}  # answered already
@@ -2716,9 +2716,11 @@ def _prepare_existing_branch_ref(
         return None, "existing_branch_fetch_failed"
     check_ref = _git(clone, "rev-parse", "--verify", "-q", f"{EXISTING_BRANCH_REF}^{{commit}}")
     if check_ref is None or check_ref.returncode != 0 or check_ref.stdout.strip() != have_sha:
+        _git(clone, "update-ref", "-d", EXISTING_BRANCH_REF)
         return None, "existing_branch_verify_failed"
     remotes = _git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes")
     if remotes is None or remotes.returncode != 0 or remotes.stdout.strip():
+        _git(clone, "update-ref", "-d", EXISTING_BRANCH_REF)
         return None, "existing_branch_created_remotes"
     return have_sha, None
 
@@ -2871,7 +2873,11 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 full_prompt = _resume_text(next_ap, RESUME_PREAMBLE, orig_task, guidance)
                 resume_reason = "restart"
             prompt_path = _prompt_file(sr, f"{row['run_id']}-resolve-{resolve_item['id']}", full_prompt)
-            next_ap["resume"] = {"prompt_file": prompt_path, "reason": resume_reason}
+            next_ap["resume"] = {
+                "prompt_file": prompt_path,
+                "reason": resume_reason,
+                **({"auto_continue": True} if not use_resume else {}),
+            }
             for k in ("hold_messages", "processed", "auto_continue_stopped",
                       "auto_continue_blocked_reason", "auto_continue_not_resumable",
                       "denials_gate_raised"):
@@ -9516,6 +9522,9 @@ def _stranded_target_for_row(
     resolve_repo: Callable[[str], Path | None] | None,
 ) -> dict | None:
     """Resolve the single target repo entry for a stranded `ready`+`settled` run, else None."""
+    repos = ap.get("repos")
+    if isinstance(repos, list) and len(repos) != 1:
+        return None
     bb = ap.get("brought_back_entries")
     if isinstance(bb, list):
         if len(bb) != 1 or not isinstance(bb[0], dict):
@@ -9530,9 +9539,6 @@ def _stranded_target_for_row(
                 "base": e.get("base") or ap.get("base"),
                 "base_branch": e.get("base_branch") or ap.get("base_branch"),
             }
-        return None
-    repos = ap.get("repos")
-    if isinstance(repos, list) and len(repos) > 1:
         return None
     repo = ap.get("repo")
     name = None
@@ -9675,6 +9681,7 @@ def _settle_stranded_self_apply(
             next_ap["resume"] = {"prompt_file": prompt_path, "reason": "restart", "auto_continue": True}
             next_sa["cwd"] = str(clone_dir)
             next_sa["directory_id"] = new_dir_id
+            next_sa.pop("session_id", None)
             if next_ap.get("repo") or "clone" in next_ap:
                 next_ap["clone"] = str(clone_dir)
             if isinstance(next_ap.get("repos"), list) and len(next_ap["repos"]) == 1 and isinstance(next_ap["repos"][0], dict):
@@ -9687,7 +9694,7 @@ def _settle_stranded_self_apply(
             if store.transition(
                 run_id, ["ready"], "queued",
                 error_code=None, error_detail=None, wait_reason=None, resume_after=None,
-                worktree=str(clone_dir), start_args=next_sa,
+                worktree=str(clone_dir), session_id=None, start_args=next_sa,
                 exclude_custody=excluded_custody,
             ):
                 wake.drop(sr, f"stranded-recovery-{run_id}")
@@ -9780,7 +9787,7 @@ def _recover_stranded_ready_runs(
         if (ap.get("auto_accept") or {}).get("escalated_reason"):
             continue
         if ap.get("denials_gate_raised") or any(
-            d.get("gate") in ("EQ", "GATE") for d in (ap.get("denials") or []) if isinstance(d, dict)
+            classify_denial(d) in ("EQ", "GATE") for d in (sa.get("denials") or []) if isinstance(d, dict)
         ):
             continue
         if ap.get("custody") in excluded_custody:
@@ -9801,8 +9808,9 @@ def _recover_stranded_ready_runs(
             s.get("run_id") != run_id
             and (
                 s.get("status") in ("queued", "running", "waiting", "interrupted")
+                or (s.get("status") == "manual" and _holds_item(s))
                 or (
-                    s.get("status") in ("ready", "done")
+                    s.get("status") in ("ready", "done", "manual")
                     and (str(s.get("created_at") or ""), str(s.get("run_id") or "")) > row_key
                 )
             )
@@ -9840,8 +9848,6 @@ def _recover_stranded_ready_runs(
             continue
         branch_sha = _branch_head_sha(str(repo_path), branch)
         if not branch_sha:
-            continue
-        if ready_reconcile._has_accepted_h4(run_hitl, open_hitl, valid_branch_heads={branch_sha}):
             continue
         if ready_reconcile._is_zero_commit_branch(branch_sha, target.get("base"), ap.get("observed_git")):
             continue

@@ -1514,6 +1514,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
 
         after = store.get_run("run-stranded-1")
         self.assertEqual(after["status"], "queued")
+        self.assertIsNone(after["session_id"])
         wt = Path(after["worktree"])
         self.assertTrue(wt.is_dir())
         self.assertEqual(_git(wt, "rev-parse", "HEAD").stdout.strip(), branch_sha)
@@ -1550,6 +1551,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
 
         after = store.get_run("run-stranded-1")
         self.assertEqual(after["status"], "queued")
+        self.assertIsNone(after["session_id"])
         wt = Path(after["worktree"])
         self.assertTrue(wt.is_dir())
         self.assertEqual(_git(wt, "rev-parse", "refs/loome/rebase-base").stdout.strip(), main_sha)
@@ -1729,6 +1731,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
 
         after = store.get_run("run-stranded-1")
         self.assertEqual(after["status"], "queued")
+        self.assertIsNone(after["session_id"])
         wt = Path(after["worktree"])
         self.assertEqual(str(wt), str(wt.resolve()))
         ap_after = autopilot._ap(autopilot._sa(after))
@@ -1839,6 +1842,45 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
         self.assertEqual(ap_after.get("stranded_recovery_stopped"), "auto_continue_disabled")
         self.assertEqual(len(items.opened), 1)
         self.assertEqual(items.opened[0]["gate"], "H4")
+
+    def test_stranded_ready_settled_recovery_skips_gated_denials_multirepo_and_manual_sibling(self) -> None:
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+        for case in ("gated_denial", "multirepo", "manual_sibling"):
+            with self.subTest(case=case):
+                store, repo, base_sha, _branch_sha, db = self._setup_stranded_run(run_id=f"run-m4-{case}")
+                row = store.get_run(f"run-m4-{case}")
+                sa = autopilot._sa(row)
+                ap = autopilot._ap(sa)
+                if case == "gated_denial":
+                    sa["denials"] = [{"tool": "Bash", "kind": "push", "command": "git push origin main"}]
+                    store.set_fields(row["run_id"], start_args=sa)
+                elif case == "multirepo":
+                    ap["repos"] = [
+                        {"name": "loome", "repo": str(repo), "clone": str(row["worktree"]), "branch": "feat/stranded", "base": base_sha},
+                        {"name": "other", "repo": str(repo), "clone": str(row["worktree"]), "branch": "feat/other", "base": base_sha},
+                    ]
+                    store.set_fields(row["run_id"], start_args=sa)
+                elif case == "manual_sibling":
+                    store.create_run(
+                        f"run-m4-{case}-sib",
+                        kind="background",
+                        status="manual",
+                        work_item_ref="WI-stranded",
+                        worktree=str(self.sr / "autopilot" / "worktrees" / f"run-m4-{case}-sib"),
+                        branch="feat/stranded-manual",
+                        start_args={"autopilot": {"item": {"id": "WI-stranded"}}},
+                        error_code="branch_exists",
+                    )
+                calls: list[tuple[str, str]] = []
+                items = autopilot._Items(self.sr, {}, NOW)
+                out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+                with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+                    autopilot._recover_stranded_ready_runs(
+                        self.sr, store, items, {}, out, NOW,
+                        self_apply=lambda r, b: calls.append((r, b)) or {"ok": True, "sha": "abc"},
+                        ready_reconcile_db=db,
+                    )
+                self.assertEqual(calls, [])
 
 
 if __name__ == "__main__":
