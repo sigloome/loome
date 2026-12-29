@@ -4823,6 +4823,7 @@ class PlanBPhase2B3ATests(Base):
 
         # worktree_gc_phase propagates cmd_wrapper into worktree_gc.gc() and resets ContextVar cleanly.
         wrapped_calls: list[list[str]] = []
+        seen_popen_cmds: list[list[str]] = []
 
         def _fake_wrap(argv: list[str], *, pinned: bool = False) -> list[str]:
             if pinned:
@@ -4831,25 +4832,41 @@ class PlanBPhase2B3ATests(Base):
             return list(argv)
 
         repo_gc = self.sr / "gc-repo"
-        repo_gc.mkdir(exist_ok=True)
+        wt_seed = repo_gc / "seed-wt"
+        (wt_seed / ".git").mkdir(parents=True, exist_ok=True)
         out_gc: dict = {"admission": {"admit": True, "level": "ok"}, "warnings": [], "errors": []}
         t_gc = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+
+        def _fake_gc_run(cmd, **_kwargs):
+            seen_popen_cmds.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
         with mock.patch.object(autopilot, "_wrap_background_cmd", side_effect=_fake_wrap), \
-             mock.patch.object(worktree_gc.subprocess, "run") as mock_gc_run:
-            mock_gc_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+             mock.patch.object(worktree_gc.subprocess, "run", side_effect=_fake_gc_run):
             autopilot._worktree_gc_phase(
                 self.sr, {"worktree_gc": {"enabled": True, "interval_s": 0, "roots": [str(repo_gc)]}, "maintenance_qos": True},
                 t_gc, out_gc,
             )
             self.assertIsNone(worktree_gc._CMD_WRAPPER.get())
             wrapped_enabled_count = len(wrapped_calls)
+            self.assertGreater(wrapped_enabled_count, 0)
+            self.assertTrue(any(c and c[0] == "WRAPPED" for c in seen_popen_cmds))
+
+            seen_popen_cmds.clear()
             autopilot._worktree_gc_phase(
                 self.sr, {"worktree_gc": {"enabled": True, "interval_s": 0, "roots": [str(repo_gc)]}, "maintenance_qos": False},
                 t_gc + dt.timedelta(seconds=1), out_gc,
             )
             self.assertIsNone(worktree_gc._CMD_WRAPPER.get())
-        self.assertGreaterEqual(wrapped_enabled_count, 0)
-        self.assertEqual(len(wrapped_calls), wrapped_enabled_count)
+            self.assertEqual(len(wrapped_calls), wrapped_enabled_count)
+            self.assertTrue(seen_popen_cmds)
+            self.assertTrue(all(c and c[0] != "WRAPPED" for c in seen_popen_cmds))
+
+        # ContextVar resets cleanly even if _gc_inner raises.
+        with mock.patch.object(worktree_gc, "_gc_inner", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                worktree_gc.gc(self.sr, cmd_wrapper=_fake_wrap)
+        self.assertIsNone(worktree_gc._CMD_WRAPPER.get())
 
     def test_exited_self_apply_not_counted_and_waiting_reserves_budget(self) -> None:
         self.config(enabled=True, slots={"background": 1, "chat": 2, "scheduled": 1}, weight_budget=1)
@@ -4862,6 +4879,15 @@ class PlanBPhase2B3ATests(Base):
         self.assertFalse(st["budget"]["busy"])
         self.assertEqual(st["admission"]["state"], "ok")
 
+        repo = self.make_repo("app")
+        started_hooks: list[tuple] = []
+
+        def _rec_start(item_id, *args):
+            started_hooks.append((item_id, *args))
+
+        ready_item = [{"id": "WI-starve", "title": "yield to waiting self_apply", "repo": "app",
+                       "work_type": "feature", "auto_start": True}]
+
         # Waiting self_apply reserves 1 weight so new_work does not starve it when bg_limit == total.
         self.mk("r-wait-sa", "ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
         t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
@@ -4871,11 +4897,192 @@ class PlanBPhase2B3ATests(Base):
             out = self.tick(
                 now=t0,
                 reader=self.reader,
-                intake_ready=lambda: [{"id": "WI-starve", "title": "should yield to waiting self_apply"}],
-                resolve_repo=lambda _n: None,
+                intake_ready=lambda: ready_item,
+                intake_start=_rec_start,
+                resolve_repo=lambda n: repo if n == "app" else None,
             )
         self.assertEqual(out["budget"]["self_apply"], 0)
+        self.assertFalse(any(s.get("reason") == "intake_start_failed" for s in out["skipped"]))
         self.assertEqual(out["started"], [])
+
+        # Control tick: once waiting self_apply is cleared, the same item launches.
+        self.store().transition("r-wait-sa", ["ready"], "done")
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=[]), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=[]), \
+             mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])):
+            out_free = self.tick(
+                now=t0 + dt.timedelta(seconds=30),
+                reader=self.reader,
+                intake_ready=lambda: ready_item,
+                intake_start=_rec_start,
+                resolve_repo=lambda n: repo if n == "app" else None,
+            )
+        self.assertEqual(len(out_free["started"]), 1)
+        self.assertEqual(out_free["budget"]["bg"], 1)
+
+    def test_starvation_treats_budget_busy_as_active_maintenance(self) -> None:
+        from core.workflow import admission, starvation
+
+        self.config(enabled=True, slots={"background": 2, "chat": 2, "scheduled": 1}, weight_budget=2)
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        decision = admission.Decision(True, [], {}, level="ok")
+        out: dict = {
+            "active_maintenance": None,
+            "budget": {"total": 2, "used": 2, "available": 0, "bg": 0, "self_apply": 0, "full_suite": 1, "busy": True},
+            "skipped": [],
+        }
+        with mock.patch.object(autopilot, "_read_active_maintenance", return_value=None), \
+             mock.patch.object(starvation, "check", return_value=None) as mock_check:
+            autopilot._check_starvation(
+                self.sr, self.store(), None, autopilot.autopilot_config.load(self.sr),
+                decision, lambda: [{"id": "WI-1", "auto_start": True}], None, self.reader, t0, out,
+            )
+        self.assertEqual(mock_check.call_args.kwargs["active_maintenance"], 1)
+
+    def test_finished_self_apply_throttled_cap_and_deferred_budget(self) -> None:
+        repo = self.make_repo("loome")
+        (repo / "install").mkdir(parents=True, exist_ok=True)
+        (repo / "install" / "loome.py").write_text("# stub\n", encoding="utf-8")
+        (repo / "core").mkdir(parents=True, exist_ok=True)
+        (repo / "core" / "router.md").write_text("# stub\n", encoding="utf-8")
+        git("add", ".", cwd=repo)
+        git("commit", "-q", "-m", "stub", cwd=repo)
+
+        base_sha = subprocess.check_output(
+            ["git", "-C", str(repo), "rev-parse", "main"], text=True
+        ).strip()
+        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1},
+                    self_apply={"max_parallel": 3}, weight_budget=4)
+        for rid, br in (("r-sa-1", "autopilot/sa1"), ("r-sa-2", "autopilot/sa2")):
+            wt = self.make_worktree(repo, br)
+            (wt / f"{rid}.txt").write_text("hi\n", encoding="utf-8")
+            (wt / ".loome-tmp").mkdir(parents=True, exist_ok=True)
+            (wt / ".loome-tmp" / "result.json").write_text(
+                json.dumps({"outcome": "done", "summary": f"did {rid}", "evidence": ["ok"], "left": []}),
+                encoding="utf-8",
+            )
+            git("add", f"{rid}.txt", cwd=wt)
+            git("commit", "-q", "-m", rid, cwd=wt)
+            self.mk(rid, "ready", worktree=str(wt), branch=br, work_item_ref=f"WI-{rid}", start_args={
+                "autopilot": {
+                    "item": {"id": f"WI-{rid}", "title": rid},
+                    "repo": str(repo),
+                    "base": base_sha,
+                    "branch": br,
+                    "outcome_file": str(wt / ".loome-tmp" / "result.json"),
+                },
+            })
+
+        def _fake_self_apply(*_a, **_kw):
+            return {"ok": True}
+
+        _fake_self_apply.__module__ = "self_apply"
+        _fake_self_apply.__name__ = "for_tick"
+
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        launched_runs: list[str] = []
+
+        def _fake_launch(sr, run_id, *_a, **_kw):
+            launched_runs.append(run_id)
+            return {"run_id": run_id, "branch": f"autopilot/{run_id}", "pid": os.getpid()}
+
+        def _fake_changed(row, _ap):
+            return [{
+                "name": "loome", "repo": str(repo), "worktree": row["worktree"],
+                "branch": row["branch"], "base": "main", "base_sha": base_sha,
+                "auto_accept": True, "commits": 1, "pushed": False,
+            }]
+
+        out_budget: dict = {
+            "admission": {"admit": True, "level": "ok", "state": "busy"},
+            "budget": {"total": 4, "used": 4, "available": 0, "bg": 4, "self_apply": 0, "full_suite": 0, "busy": False},
+            "started": [], "skipped": [], "denials": [], "applied": [], "accepted": [], "manual": [],
+            "items_opened": [], "auto_continued": [], "warnings": [], "errors": [],
+        }
+        items = autopilot._Items(self.sr, {}, t0)
+        with mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])), \
+             mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=_fake_launch), \
+             mock.patch.object(autopilot, "_should_run_self_apply_async", return_value=True), \
+             mock.patch.object(autopilot, "_branch_ready", return_value=None), \
+             mock.patch.object(autopilot, "_bring_back", return_value=None), \
+             mock.patch.object(autopilot, "_auto_accept_policy_many", return_value={"enabled": True}), \
+             mock.patch.object(autopilot, "_changed_entries", side_effect=_fake_changed):
+            autopilot._finished(
+                self.sr, self.store(), items, out_budget, None, _fake_self_apply, None, None, t0,
+                None, None, lambda n: repo if n == "loome" else None, None,
+                autopilot.autopilot_config.load(self.sr), self.reader,
+            )
+        self.assertEqual(launched_runs, [])
+        self.assertTrue(any(s.get("reason") == "deferred_budget" for s in out_budget["skipped"]))
+
+        # Reset phase so the throttled pass re-evaluates both ready runs.
+        for rid in ("r-sa-1", "r-sa-2"):
+            r = self.row(rid)
+            sa = dict(r.get("start_args") or {})
+            ap = dict(sa.get("autopilot") or {})
+            ap.pop("processed", None)
+            ap["phase"] = "self_apply_waiting"
+            sa["autopilot"] = ap
+            self.store().set_fields(rid, start_args=sa)
+
+        # When throttled with budget available, max_self_apply_parallel is capped to 1 (launches r-sa-1, defers r-sa-2).
+        out_thr: dict = {
+            "admission": {"admit": True, "level": "throttled", "state": "throttled"},
+            "budget": {"total": 4, "used": 0, "available": 4, "bg": 0, "self_apply": 0, "full_suite": 0, "busy": False},
+            "started": [], "skipped": [], "denials": [], "applied": [], "accepted": [], "manual": [],
+            "items_opened": [], "auto_continued": [], "warnings": [], "errors": [],
+        }
+        with mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])), \
+             mock.patch.object(autopilot, "_launch_self_apply_async", side_effect=_fake_launch), \
+             mock.patch.object(autopilot, "_should_run_self_apply_async", return_value=True), \
+             mock.patch.object(autopilot, "_branch_ready", return_value=None), \
+             mock.patch.object(autopilot, "_bring_back", return_value=None), \
+             mock.patch.object(autopilot, "_auto_accept_policy_many", return_value={"enabled": True}), \
+             mock.patch.object(autopilot, "_changed_entries", side_effect=_fake_changed):
+            autopilot._finished(
+                self.sr, self.store(), items, out_thr, None, _fake_self_apply, None, None, t0,
+                None, None, lambda n: repo if n == "loome" else None, None,
+                autopilot.autopilot_config.load(self.sr), self.reader,
+            )
+        self.assertEqual(len(launched_runs), 1)
+        self.assertTrue(any(s.get("reason") == "self_apply_busy" for s in out_thr["skipped"]))
+
+    def test_tick_budget_caps_bg_and_diagnose_and_refreshes_mid_tick(self) -> None:
+        from core.workflow import failure_triage
+
+        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1}, weight_budget=4)
+        repo = self.make_repo("app")
+        fake_sa = [{"run_id": "sa-1", "branch": "feat/a", "pid": os.getpid()}]
+        fake_fs = [{"repo_name": "loome", "pid": os.getpid()}]
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        self.mk("bg-1", "running")
+        failure_triage.upsert_failure(
+            self.sr, source="run_failed", primary_id="r-diag-fail", episode="e1",
+            code="check_failed", error_code="check_failed", error_detail="boom", now=t0,
+        )
+        ready_item = [{"id": "WI-1", "title": "blocked by budget", "repo": "app",
+                       "work_type": "feature", "auto_start": True}]
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=fake_sa), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=fake_fs), \
+             mock.patch.object(autopilot, "_poll_self_apply_all", return_value=(fake_sa, [])), \
+             mock.patch.object(autopilot, "_poll_batched_full_suite_workers", return_value={"loome"}), \
+             mock.patch.object(autopilot, "_quota_resume", side_effect=lambda c: c.reserved.__setitem__("background", 1)):
+            out = self.tick(
+                now=t0,
+                reader=self.reader,
+                intake_ready=lambda: ready_item,
+                intake_start=lambda *_a: None,
+                resolve_repo=lambda n: repo if n == "app" else None,
+            )
+        # bg(1) + reserved(1) + self_apply(1) + full_suite(2) == 5 >= total(4) -> available == 0, busy == True.
+        self.assertGreaterEqual(out["budget"]["used"], 4)
+        self.assertEqual(out["budget"]["bg"], 2)
+        self.assertEqual(out["budget"]["available"], 0)
+        self.assertTrue(out["budget"]["busy"])
+        self.assertEqual(out["admission"]["state"], "busy")
+        self.assertFalse(any(s.get("reason") == "intake_start_failed" for s in out["skipped"]))
+        self.assertEqual(out["started"], [])
+        self.assertEqual(out["diagnose_started"], [])
 
     def test_read_active_batched_full_suites_real_files_and_symlink(self) -> None:
         bfs_dir = autopilot._batched_full_suite_dir(self.sr)
@@ -4894,29 +5101,6 @@ class PlanBPhase2B3ATests(Base):
         ):
             active = autopilot._read_active_batched_full_suites(self.sr)
         self.assertEqual([r["repo_name"] for r in active], ["alive"])
-
-    def test_tick_budget_caps_bg_and_diagnose_and_refreshes_mid_tick(self) -> None:
-        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1}, weight_budget=4)
-        fake_sa = [{"run_id": "sa-1", "branch": "feat/a", "pid": os.getpid()}]
-        fake_fs = [{"repo_name": "loome", "pid": os.getpid()}]
-        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
-        self.mk("bg-1", "running")
-        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=fake_sa), \
-             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=fake_fs), \
-             mock.patch.object(autopilot, "_poll_self_apply_all", return_value=(fake_sa, [])), \
-             mock.patch.object(autopilot, "_poll_batched_full_suite_workers", return_value={"loome"}):
-            out = self.tick(
-                now=t0,
-                reader=self.reader,
-                intake_ready=lambda: [{"id": "WI-1", "title": "blocked by budget"}],
-                resolve_repo=lambda _n: None,
-            )
-        # bg(1) + self_apply(1) + full_suite(2) == 4 -> available == 0, busy == True, nothing launched.
-        self.assertEqual(out["budget"]["used"], 4)
-        self.assertEqual(out["budget"]["available"], 0)
-        self.assertTrue(out["budget"]["busy"])
-        self.assertEqual(out["admission"]["state"], "busy")
-        self.assertEqual(out["started"], [])
 
     def test_tick_budget_malformed_slots_isolated_in_errors(self) -> None:
         cfg_path = self.sr / "config" / "autopilot.json"

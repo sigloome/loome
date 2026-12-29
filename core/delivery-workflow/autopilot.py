@@ -755,7 +755,10 @@ def _refresh_out_budget(
         + int(b.get("full_suite") or 0) * WEIGHT_FULL_SUITE
     )
     b["available"] = max(0, int(b.get("total") or 1) - b["used"])
-    b["busy"] = bool(b["used"] >= int(b.get("total") or 1) and (b["self_apply"] > 0 or b["full_suite"] > 0))
+    b["busy"] = bool(
+        b["used"] >= int(b.get("total") or 1)
+        and (int(b.get("self_apply") or 0) > 0 or int(b.get("full_suite") or 0) > 0)
+    )
     if isinstance(out.get("admission"), dict):
         out["admission"]["state"] = _admission_state(out["admission"], b)
 
@@ -14460,6 +14463,8 @@ def _check_starvation(
                 return
         ready_auto_start = sum(1 for i in ready_items if i.get("auto_start", True) is not False)
     active_maint = out.get("active_maintenance") or _read_active_maintenance(sr, now=now, reader=reader)
+    budget_info = out.get("budget") if isinstance(out.get("budget"), dict) else {}
+    maintenance_active = bool(active_maint) or bool(budget_info.get("busy"))
     blocked_by_manual = sum(
         1 for s in out.get("skipped") or []
         if isinstance(s, dict) and s.get("reason") == "blocked_by_manual_run"
@@ -14478,7 +14483,7 @@ def _check_starvation(
         ready_auto_start=ready_auto_start,
         admit=bool(decision.admit),
         running=running,
-        active_maintenance=1 if active_maint else 0,
+        active_maintenance=1 if maintenance_active else 0,
         blocked_by_manual=effective_blocked,
         unstartable=0,
         skipped_reasons=skipped_reasons,
@@ -14489,8 +14494,8 @@ def _check_starvation(
     )
     if evt is None:
         has_real_ready = not is_synthetic_closed and (cached_ready is not None or running == 0)
-        if running > 0 or active_maint or (has_real_ready and effective_startable <= 0):
-            close_reason = "running_active" if running > 0 else ("maintenance_active" if active_maint else "no_startable_items")
+        if running > 0 or maintenance_active or (has_real_ready and effective_startable <= 0):
+            close_reason = "running_active" if running > 0 else ("maintenance_active" if maintenance_active else "no_startable_items")
             for notice in hitl.list_items(sr, status="open", include_notices=True):
                 origin = notice.get("origin") or {}
                 if origin.get("kind") == "notice" and origin.get("source") == "autopilot:queue_starvation":
@@ -14738,7 +14743,11 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 if isinstance(out.get("budget"), dict):
                     c_diag.weight_budget_bg_cap = store.count("background") + int(out["budget"]["available"])
                 _phase(out, sr, "new_diagnose", _new_diagnose, c_diag)
-                _refresh_out_budget(out, bg_running=store.count("background"))
+                _refresh_out_budget(
+                    out,
+                    bg_running=store.count("background")
+                    + int((launch_ctx.reserved.get("background") if launch_ctx is not None else 0) or 0),
+                )
             else:
                 _phase(
                     out, sr, "diagnose_wait_cap",

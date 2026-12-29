@@ -86,7 +86,8 @@ def _wrap_cmd(cmd: list[str]) -> list[str]:
     wrapper = _CMD_WRAPPER.get()
     if callable(wrapper):
         try:
-            return list(wrapper(list(cmd)))
+            wrapped = list(wrapper(list(cmd)))
+            return wrapped if wrapped else list(cmd)
         except Exception:  # noqa: BLE001 - graceful fallback to unwrapped argv
             return list(cmd)
     return list(cmd)
