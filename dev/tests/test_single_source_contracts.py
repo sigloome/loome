@@ -437,27 +437,40 @@ class TestSingleSourceContracts(unittest.TestCase):
             })
             wi.edit(args_valid)
             self.assertEqual(data.get(ident)["data"].get("stage"), "dev")
+            # Conflicting edit on an already-branched item must also raise WorkItemError (no short-circuit).
+            args_conflict_branched = SimpleNamespace(**{
+                **vars(args_branchless),
+                "id": ident,
+                "branch": "proto/x",
+                "repo": ["app:main"],
+            })
+            with self.assertRaises(work_items.WorkItemError):
+                wi.edit(args_conflict_branched)
 
     def test_personal_main_status_excludes_protected_branch_on_git_repo(self):
-        import personal_main
         with tempfile.TemporaryDirectory() as tmp:
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir()
             remote = Path(tmp) / "origin.git"
             subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
             work = Path(tmp) / "myapp"
             _init_git_repo(work)
             subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/hold-1"], check=True, capture_output=True)
-            (work / "hold.txt").write_text("hold\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(work), "add", "hold.txt"], check=True, capture_output=True)
-            subprocess.run(["git", "-C", str(work), "commit", "-m", "hold"], check=True, capture_output=True)
+            for br, fname in (("feat/hold-1", "hold.txt"), ("feat/normal", "normal.txt")):
+                subprocess.run(["git", "-C", str(work), "checkout", "-b", br, "main"], check=True, capture_output=True)
+                (work / fname).write_text(f"{br}\n", encoding="utf-8")
+                subprocess.run(["git", "-C", str(work), "add", fname], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", br], check=True, capture_output=True)
             subprocess.run(["git", "-C", str(work), "checkout", "main"], check=True, capture_output=True)
             conf = delivery_cfg_mod.Config(
                 data={"delivery": {"branches": {"protect": ["feat/hold-*"]}}}, path=None, root=work,
             )
-            st = personal_main.status(conf, repo_arg=str(work))
+            with mock.patch.dict("os.environ", {"HOME": str(fake_home)}, clear=False):
+                st = personal_main.status(conf, repo_arg=str(work))
             st_dict = st[0] if isinstance(st, tuple) else st
-            names = [b["branch"] for b in (st_dict.get("branches") or [])]
+            names = [b["name"] for b in (st_dict.get("branches") or [])]
+            self.assertIn("feat/normal", names)
             self.assertNotIn("feat/hold-1", names)
 
     def test_worktree_gc_preserves_branch_matched_by_delivery_protect(self):

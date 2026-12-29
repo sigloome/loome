@@ -3494,10 +3494,11 @@ class WorkItems:
                         item["attachments"] = merged_atts
                         changed.append("attachments")
             if "branch" in changed or "repos" in changed:
-                # Only clear previously derived stage when pre- or post-edit fields actually derive a stage.
+                # Evaluate both pre- and post-edit stages (no short-circuit) so invalid/conflicting edits raise WorkItemError.
                 try:
-                    if (store_model.derive_stage("work_item", pre_item) is not None
-                            or store_model.derive_stage("work_item", item) is not None):
+                    pre_stage = store_model.derive_stage("work_item", pre_item)
+                    post_stage = store_model.derive_stage("work_item", item)
+                    if pre_stage is not None or post_stage is not None:
                         item.pop("stage", None)
                 except store_model.ModelError as exc:
                     raise WorkItemError(str(exc), exc.code) from exc
