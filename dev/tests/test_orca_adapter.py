@@ -1468,6 +1468,28 @@ const vmSetTimeout = (fn, ms, ...args) => {
         proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
+    def test_needs_you_p1_redesign_contracts(self):
+        """[D-ad2f1c9b] Unified filter bar, safe ref_map rendering, batch recommend sheet, ops badge exclusion."""
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        q_js = (wb_dir / "questions.js").read_text(encoding="utf-8")
+        q_css = (wb_dir / "questions.css").read_text(encoding="utf-8")
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        self.assertNotIn("innerHTML", q_js)
+        self.assertNotIn("不自动重跑", q_js)
+        self.assertIn("wbq-filterbar", q_js)
+        self.assertIn("wbq-batchbar", q_js)
+        self.assertIn("wbq-batch-sheet", q_js)
+        self.assertIn("wbq-fill-rec", q_js)
+        self.assertIn("renderRefText", q_js)
+        self.assertIn("技术标识与证据", q_js)
+        self.assertIn("ops_error", q_js)
+        self.assertIn("missing_fields", q_js)
+        self.assertIn("git_stats", q_js)
+        self.assertIn("lane === 'owner'", nav_js)
+        self.assertIn(".wbq-filterbar", q_css)
+        self.assertIn(".wbq-batchbar", q_css)
+        self.assertIn(".wbq-ref", q_css)
+
 
 if __name__ == "__main__":
     unittest.main()

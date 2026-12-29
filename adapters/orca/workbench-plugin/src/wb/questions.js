@@ -54,6 +54,134 @@
   function abs(t) { if (!t) return ''; const d = new Date(t); const p = n => String(n).padStart(2, '0'); return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`; }
   const tilde = p => str(p).replace(/^\/Users\/[^/]+/, '~');
   const shortRun = id => { const m = str(id).match(/-([0-9a-f]{6})$/); return m ? m[1] : str(id).slice(0, 10); };
+  const LEADING_ID_RE = /^(?:WI|IT|IN|H|D|OR)-[0-9A-Za-z-]+(?:\s*[·•—–:-]\s*|\s+)/;
+  const REF_ID_RE = /\b((?:WI|IT|IN|D|H|OR)-[0-9A-Za-z-]+)\b/g;
+  const PREF_KEY = 'wbq-pref:v1';
+  const MISSING_FIELD_ZH = {
+    git_stats: '代码变更统计',
+    diff: '代码差异',
+    review: '评审详情',
+    tests: '测试结果',
+    worktree: '工作目录',
+    branch: '分支信息',
+    summary: '任务摘要',
+    outcome: '执行结果',
+  };
+  function stripLeadingId(s) {
+    const t = one(s);
+    const stripped = t.replace(LEADING_ID_RE, '').trim();
+    return stripped ? stripped : t;
+  }
+  function loadPref() {
+    try { return JSON.parse(localStorage.getItem(PREF_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+  function savePref(p) {
+    try { localStorage.setItem(PREF_KEY, JSON.stringify(p)); } catch (e) { /* quota */ }
+  }
+  function urlParam(k) {
+    try {
+      if (typeof URLSearchParams === 'function') return new URLSearchParams(location.search).get(k);
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+  function setUrlParam(k, v) {
+    try {
+      if (typeof history === 'undefined' || !history.replaceState || typeof URLSearchParams !== 'function') return;
+      const p = new URLSearchParams(location.search);
+      if (v == null || v === '') p.delete(k);
+      else p.set(k, String(v));
+      const s = p.toString();
+      const next = (location.pathname || '') + (s ? '?' + s : '') + (location.hash || '');
+      history.replaceState(null, '', next);
+    } catch (e) { /* ignore */ }
+  }
+  function refMapOf() {
+    return (lastData && lastData.ref_map && typeof lastData.ref_map === 'object') ? lastData.ref_map : {};
+  }
+  function renderRefText(text, customMap) {
+    const s = str(text);
+    const map = customMap || refMapOf();
+    const frag = document.createDocumentFragment();
+    if (!s) return frag;
+    if (!map || !Object.keys(map).length) {
+      frag.append(document.createTextNode(s));
+      return frag;
+    }
+    let last = 0;
+    REF_ID_RE.lastIndex = 0;
+    let m;
+    while ((m = REF_ID_RE.exec(s)) !== null) {
+      const id = m[1];
+      if (!Object.hasOwn(map, id)) continue;
+      const info = map[id];
+      if (!info || !info.title) continue;
+      if (m.index > last) frag.append(document.createTextNode(s.slice(last, m.index)));
+      const tipParts = [id, info.kind, info.status, info.title, info.summary].filter(Boolean);
+      const chip = h('span', { class: 'wbq-ref', title: tipParts.join(' · '), 'data-ref': id },
+        h('span', { class: 'wbq-ref-t', text: clip(stripLeadingId(info.title), 36) }),
+        h('span', { class: 'wbq-ref-id mono', text: id }));
+      frag.append(chip);
+      last = m.index + m[0].length;
+    }
+    if (last < s.length) frag.append(document.createTextNode(s.slice(last)));
+    return frag;
+  }
+  function reviewOf(q) {
+    const r = (q && q.review) || (q && q.context && q.context.review) || (q && q.context && q.context.run && q.context.run.review) || null;
+    if (r && typeof r === 'object' && (r.status || r.reason || r.code || (Array.isArray(r.must_fix_summary) && r.must_fix_summary.length))) return r;
+    return null;
+  }
+  function applyStatusOf(q) {
+    const a = (q && q.apply_status) || (q && q.context && q.context.apply_status) || (q && q.context && q.context.run && q.context.run.apply_status) || null;
+    return (a && typeof a === 'object') ? a : null;
+  }
+  function gitStatsOf(q) {
+    const g = (q && q.git_stats) || (q && q.context && q.context.git_stats) || (q && q.context && q.context.run && q.context.run.git_stats) || null;
+    if (!g) return null;
+    if (Array.isArray(g)) return g.length ? g : null;
+    if (typeof g === 'object' && Object.keys(g).length) return [g];
+    return null;
+  }
+  function laneOf(q) {
+    if (!q) return 'owner';
+    if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane;
+    if (q.op && q.op.notice) return 'info';
+    if (q.answerable === false) return 'info';
+    const triQ = q.triage?.queue || q.context?.triage?.queue;
+    if (triQ === 'internal' || triQ === 'restricted') return 'info';
+    if (triQ === 'ops') return 'ops';
+    const rev = reviewOf(q);
+    if (rev && rev.status === 'ops_error') return 'ops';
+    if (q.origin && q.origin.failure_code === 'review_malformed') return 'ops';
+    return 'owner';
+  }
+  function scopeOf(q) {
+    const sc = q && q.scope;
+    if (sc && typeof sc === 'object' && sc.id) {
+      return { id: String(sc.id), label: String(sc.label || sc.id), kind: String(sc.kind || 'scope') };
+    }
+    if (typeof sc === 'string' && sc) return { id: sc, label: sc, kind: 'scope' };
+    const wi = (q && q.context && (q.context.work_item || (q.context.run && q.context.run.work_item))) || null;
+    const repos = (Array.isArray(q?.repos) && q.repos.length ? q.repos : (wi && Array.isArray(wi.repos) ? wi.repos : []));
+    if (repos.length) return { id: 'repo:' + repos[0], label: String(repos[0]), kind: 'repo' };
+    return { id: 'unclassified', label: '其他', kind: 'fallback' };
+  }
+  function formatGitStatsLine(gs) {
+    if (!Array.isArray(gs) || !gs.length) return [];
+    return gs.map(item => {
+      if (!item || typeof item !== 'object') return null;
+      const parts = [
+        item.repo || item.name || null,
+        item.commit ? String(item.commit).slice(0, 7) : null,
+        item.files_changed != null ? item.files_changed + ' 个文件' : null,
+        item.insertions != null ? '+' + item.insertions : null,
+        item.deletions != null ? '-' + item.deletions : null,
+        item.ahead != null ? item.ahead + ' 提交' : null,
+        item.shortstat || null,
+      ].filter(Boolean);
+      return parts.length ? parts.join(' · ') : null;
+    }).filter(Boolean);
+  }
   function pyObj(v) { // activity.last_tool may arrive as a Python repr string
     if (!v) return null; if (typeof v === 'object') return v;
     const s = String(v); const n = s.match(/'name':\s*'([^']*)'/); const t = s.match(/'target':\s*'((?:[^'\\]|\\.)*)'/);
@@ -91,8 +219,8 @@
     H4: {
       accept: { effect: '只关闭这个问题并记下「接受」。不会合并、推送或部署分支——合并要你另行操作。', rev: 'safe', next: '无：只写 wake 文件，不恢复也不启动 run',
         pros: ['清掉待验收提醒'], cons: ['分支仍未合并，容易被遗忘'] },
-      rework: { effect: '只记录「返工」和你的说明，不会重开 run。真要返工需另行 run retry 或 autopilot tick --work-item。', rev: 'safe', next: '无：需要你手动重试',
-        needs: ['text'], pros: ['说明留在记录里'], cons: ['不会自动返工'] },
+      rework: { effect: '记录「返工」和说明，autopilot 将自动重建工作目录并带着意见与评审必改项继续返工。', rev: 'safe', next: '下一次 tick：自动重建 worktree 并继续返工',
+        needs: ['text'], pros: ['意见自动注入并触发返工'] },
     },
     H6: {
       [CONT]: { effect: '把你的回答交给 run，它在原来的目录里接着做。不删除任何东西，也不等于批准合并、推送等操作。', rev: 'rev', next: '下一次 tick：run 带着回答继续', optional: ['text'] },
@@ -302,9 +430,11 @@
   function aggStatus(values) {
     if (!values || !values.length) return 'unknown';
     const norm = values.map(v => (v ? String(v).trim().toLowerCase() : 'unknown'));
-    const fail = new Set(['fail', 'failed', 'error', 'blocked', 'changes_requested']);
+    const ops = new Set(['ops_error', 'malformed', 'review_malformed', 'empty']);
+    const fail = new Set(['fail', 'failed', 'error', 'blocked', 'changes_requested', 'must_fix']);
     const pending = new Set(['pending', 'running', 'in_progress', 'queued', 'waiting']);
     const pass = new Set(['pass', 'passed', 'ok', 'clean', 'approved', 'accepted']);
+    if (norm.some(v => ops.has(v))) return 'ops_error';
     if (norm.some(v => fail.has(v))) return 'fail';
     if (norm.some(v => pending.has(v))) return 'pending';
     if (norm.every(v => pass.has(v))) return 'pass';
@@ -343,7 +473,7 @@
           q.root_work_item = g.root_work_item || null;
           q.superseded_ids = Array.isArray(c.superseded_ids) ? c.superseded_ids.slice() : [];
           q.h4_test_status = c.test_status || 'unknown';
-          q.h4_review_status = c.review_status || 'unknown';
+          q.h4_review_status = (reviewOf(q) && reviewOf(q).status) || c.review_status || 'unknown';
           if (c.branch && !(q.context.run && q.context.run.branch)) {
             q.context.run = Object.assign({}, q.context.run || {}, { branch: c.branch, work_item_ref: c.work_item_ref });
           }
@@ -480,8 +610,10 @@
       q.rec = rc ? { choice: rc, why } : null;
       q.answerable = !q.op.notice;
       q.triage = ctx.triage;
+      q.lane = laneOf(q);
+      q.scope = scopeOf(q);
       q.managed = q.answerable && ['internal', 'restricted'].includes(q.triage?.queue);
-      if (q.triage || q.op.table === 'H4' || q.hard_gate) q.rec = null;
+      if (q.hard_gate || q.op.table === 'H4') q.rec = null;
       q.t = ts(q.created_at);
       out.push(q);
     }
@@ -525,8 +657,10 @@
         rec: rc ? { choice: rc, why } : null,
         answerable: true,
         triage: null,
+        lane: 'owner',
         managed: false,
       };
+      q.scope = scopeOf(q);
       q.t = ts(q.created_at);
       out.push(q);
     }
@@ -618,7 +752,70 @@
     return '';
   }
   function fieldVal(q, s, name) { return s && s.f && s.f[name] != null ? s.f[name] : fieldDefault(q, name); }
-  const needsOf = q => (q.outcome && Array.isArray(q.outcome.needs) && q.outcome.needs) || [];
+  function recommendedNeedsFor(q) {
+    const ns = needsOf(q);
+    if (!ns.length) return [];
+    const pairs = [];
+    ns.forEach((n, i) => {
+      const r = n && n.recommended != null ? one(n.recommended) : '';
+      if (r) pairs.push([needKey(n, i), str(n.recommended)]);
+    });
+    return pairs;
+  }
+  function candidateRecDraft(q) {
+    if (!q || !q.answerable) return null;
+    if (hasStructuredNeeds(q)) {
+      const ns = needsOf(q);
+      const recs = recommendedNeedsFor(q);
+      if (!ns.length || recs.length !== ns.length || !q.choices.includes(CONT)) return null;
+      const f = {};
+      for (const [k, v] of recs) f['need:' + k] = v;
+      return { u: q.updated_at, choice: CONT, src: 'group', f };
+    }
+    if (q.rec && q.rec.choice && q.choices.includes(q.rec.choice) && effectOf(q, q.rec.choice).rev !== 'irrev') {
+      return { u: q.updated_at, choice: q.rec.choice, src: 'group', f: {} };
+    }
+    return null;
+  }
+  function hasSafeRecommendation(q) {
+    const draft = candidateRecDraft(q);
+    return !!(draft && missing(q, draft).length === 0);
+  }
+  function isBatchRecEligible(q) {
+    if (!q || !q.answerable || laneOf(q) !== 'owner') return false;
+    if (q.hard_gate || q.op.table === 'H4') return false;
+    if (q.batch_eligible === false) return false;
+    return hasSafeRecommendation(q);
+  }
+  function batchBlockReason(q) {
+    if (!q) return '无法批量处理';
+    if (q.batch_block_reason) return str(q.batch_block_reason);
+    if (laneOf(q) === 'ops') return '流程异常，归入 ops 通道单独处理';
+    if (laneOf(q) !== 'owner') return '非人工待决策通道，无需批量作答';
+    if (q.hard_gate) return '含硬门禁/不可逆操作，需人工单独确认';
+    if (q.op.table === 'H4') return '交付验收项请逐项核对';
+    if (!hasSafeRecommendation(q)) return '缺少安全推荐方案';
+    return '需人工单独确认';
+  }
+  function applyRecommendedDraft(q) {
+    if (!q || !q.answerable) return false;
+    if (hasStructuredNeeds(q) && q.choices.includes(CONT)) {
+      const recs = recommendedNeedsFor(q);
+      if (!recs.length) return false;
+      const f = Object.assign({}, (drafts[q.id] && drafts[q.id].u === q.updated_at ? drafts[q.id].f : {}) || {});
+      for (const [k, v] of recs) f['need:' + k] = v;
+      drafts[q.id] = { u: q.updated_at, choice: CONT, src: 'group', f };
+      delete results[q.id];
+      saveDrafts();
+      return true;
+    }
+    if (q.rec && q.rec.choice && choicesOf(q).includes(q.rec.choice) && effectOf(q, q.rec.choice).rev !== 'irrev') {
+      setSel(q, q.rec.choice, 'group');
+      return true;
+    }
+    return false;
+  }
+  function needsOf(q) { return (q.outcome && Array.isArray(q.outcome.needs) && q.outcome.needs) || []; }
   const needKey = (n, i) => (n && n.id != null && n.id !== '') ? String(n.id) : 'q' + (i + 1);
   const hasStructuredNeeds = q => !!(q && q.op && q.op.table === 'H6' && needsOf(q).length > 0);
   const cleanNeedOpt = text => str(text).replace(/\s*[（(]推荐[）)]\s*$/, '');
@@ -721,18 +918,20 @@
   function whatTitle(q) {
     const r = runOf(q), ref = refOf(q), n = (q.context.denials || []).length || (q.title.match(/(\d+) denied/) || [])[1];
     const base = baseKey(q.op.key);
+    let raw = '';
     // For H6 runs, prefer review title or actual work item / run title over generic triage fallbacks.
-    if (base === 'H6') return q.context.review?.title || (r && runTitle(r)) || q.triage?.task || ((r?.host || '后台') + ' 任务 · ' + ref);
-    if (q.triage?.task) return q.triage.task;
-    switch (base) {
-      case 'H4': return `验收分支 ${(r && r.branch) || ref}？`;
-      case 'H6:prepare': return `${ref} 准备失败，是否让 autopilot 重试？`;
-      case 'GATE:notice': return `确认知晓：${ref} 有 ${n || '若干'} 个请求被拒绝`;
-      case 'GATE:hard': return q.context.review?.title || (r && runTitle(r)) || (ref + ' · 操作被拒绝');
-      case 'H1': return `Bug ${ref} 未能自动复现，确认知晓`;
-      case 'work_item': { const wi = q.context.work_item; const t = (wi && wi.title) || q.title.replace(/^(?:WI|IN)-\S+\s*/, ''); return `分拣：${t}`; }
-      default: return q.title || q.id;
+    if (base === 'H6') raw = q.context.review?.title || (r && runTitle(r)) || q.triage?.task || ((r?.host || '后台') + ' 任务 · ' + ref);
+    else if (q.triage?.task) raw = q.triage.task;
+    else switch (base) {
+      case 'H4': raw = (r && runTitle(r)) || `验收分支 ${(r && r.branch) || ref}？`; break;
+      case 'H6:prepare': raw = `${ref} 准备失败，是否让 autopilot 重试？`; break;
+      case 'GATE:notice': raw = `确认知晓：${ref} 有 ${n || '若干'} 个请求被拒绝`; break;
+      case 'GATE:hard': raw = q.context.review?.title || (r && runTitle(r)) || (ref + ' · 操作被拒绝'); break;
+      case 'H1': raw = `Bug ${ref} 未能自动复现，确认知晓`; break;
+      case 'work_item': { const wi = q.context.work_item; raw = (wi && wi.title) || stripLeadingId(q.title); break; }
+      default: raw = q.title || q.id;
     }
+    return stripLeadingId(raw);
   }
   function whyText(q) {
     const r = runOf(q), g = gitOf(r), o = q.op;
@@ -998,8 +1197,33 @@
     constructor(container, data, opts) {
       this.c = container; this.o = Object.assign({ mode: 'inline', keyboard: true }, opts || {});
       this.filter = this.o.filter || null;
-      this.groupBy = this.o.groupBy || 'type';
-      this.lane = 'owner';
+      const pref = loadPref();
+      const urlLane = this.o.mode === 'inline' && !this.filter ? urlParam('lane') : null;
+      this.lane = (urlLane && ['owner', 'info', 'ops', 'archive'].includes(urlLane)) ? urlLane : 'owner';
+      const urlScope = this.o.mode === 'inline' && !this.filter ? urlParam('scope') : null;
+      this.scopeFilter = urlScope || pref.scope || 'all';
+      this.groupBy = this.o.groupBy || pref.groupBy || 'type';
+      this.onlySafeRec = false;
+      this.searchText = '';
+      this.imeComposing = false;
+      this.searchInput = h('input', {
+        type: 'search',
+        class: 'wbq-search',
+        placeholder: '搜索标题、范围、摘要…',
+        value: '',
+        'aria-label': '搜索',
+        oncompositionstart: () => { this.imeComposing = true; },
+        oncompositionend: ev => {
+          this.imeComposing = false;
+          this.searchText = ev.target.value;
+          this.renderListOnly();
+        },
+        oninput: ev => {
+          this.searchText = ev.target.value;
+          if (this.imeComposing) return;
+          this.renderListOnly();
+        },
+      });
       this.openRecords = new Set();
       this.collapsed = new Set(); this.openEv = new Set(); this.closedRep = new Set(); this.h4GroupOpen = new Map(); this.focusId = null; this.sheet = null; this.pending = false;
       this.root = h('div', { class: 'wbq wbq-' + this.o.mode });
@@ -1016,17 +1240,6 @@
         this.body = h('div', { class: 'wbq-body' }, this.head, this.list, this.foot);
         this.root.append(this.body);
         this.wbol = WBOutline.mount(this.root, { id: 'decide', title: '分组' });
-        // The outline also emits resize when its collapse button or shortcut is used.
-        this.placeLanes = () => {
-          if (!this.lanes) return;
-          const side = this.wbol.root;
-          const target = this.wbol.isCollapsed() || getComputedStyle(side).display === 'none' ? this.head : side;
-          if (this.lanes.parentNode === target) return;
-          const active = this.lanes.querySelector(':focus');
-          target.prepend(this.lanes);
-          active?.focus({preventScroll:true});
-        };
-        window.addEventListener('resize', this.placeLanes);
         this.wbol.onPick((key, isChild) => {
           if (!isChild) { this.jumpGroup(key); return; }
           const q = QIDX.get(key); if (!q) return;
@@ -1066,69 +1279,179 @@
     update(data) { if (data) ingest(data); this.render(); }
     setFilter(f) { this.filter = f || null; this.render(true); }
     destroy() {
-      if (this.placeLanes) window.removeEventListener('resize', this.placeLanes);
       instances.delete(this); this.closeSheet(); this.root.remove();
     }
     // Only a deliberately opened, single-record panel can act on a managed item.
-    qs() {
-      if (this.lane !== 'owner') return [];
+    laneBaseQs(lane) {
+      if (lane === 'ops') return ALL.filter(q => laneOf(q) === 'ops' && matches(this.filter, q));
+      if (lane !== 'owner') return [];
       return ALL.filter(q => q.answerable && matches(this.filter, q) &&
-        (this.o.managedId ? q.managed && q.id === this.o.managedId : !q.managed));
+        (this.o.managedId ? q.managed && q.id === this.o.managedId : (laneOf(q) === 'owner' && !q.managed)));
+    }
+    matchesSearch(textParts) {
+      const needle = one(this.searchText).toLowerCase();
+      if (!needle) return true;
+      const hay = textParts.filter(Boolean).join(' ').toLowerCase();
+      return hay.includes(needle);
+    }
+    effectiveScope(baseQs) {
+      if (!(this.o.mode === 'inline' && !this.filter && this.scopeFilter && this.scopeFilter !== 'all')) return 'all';
+      const list = baseQs || this.laneBaseQs(this.lane);
+      return list.some(q => scopeOf(q).id === this.scopeFilter) ? this.scopeFilter : 'all';
+    }
+    matchesUiFilters(q, effScope) {
+      const scId = effScope !== undefined ? effScope : this.effectiveScope();
+      if (scId && scId !== 'all') {
+        if (scopeOf(q).id !== scId) return false;
+      }
+      if (this.lane === 'owner' && this.onlySafeRec && !isBatchRecEligible(q)) return false;
+      if (one(this.searchText)) {
+        const sc = scopeOf(q);
+        const r = runOf(q) || {};
+        const rev = reviewOf(q) || {};
+        const app = applyStatusOf(q) || {};
+        const labels = Array.isArray(q.labels) ? q.labels : [];
+        return this.matchesSearch([
+          q.id, q.title, whatTitle(q), sc.label, sc.id, refOf(q),
+          r.branch, r.task_title, q.outcome?.summary, q.triage?.task, q.triage?.blocker,
+          rev.reason, rev.code, app.reason, app.code, ...labels,
+        ]);
+      }
+      return true;
+    }
+    qs() {
+      if (this.lane !== 'owner' && this.lane !== 'ops') return [];
+      const base = this.laneBaseQs(this.lane);
+      const eff = this.effectiveScope(base);
+      return base.filter(q => this.matchesUiFilters(q, eff));
+    }
+    archiveRows() {
+      const raw = Array.isArray(lastData?.archive) ? lastData.archive : [];
+      const rows = raw.map(item => Object.assign({}, item, {
+        _at: ts(item.closed_at || item.answered_at || item.updated_at || item.created_at || item.at),
+      }));
+      rows.sort((a, b) => b._at - a._at);
+      if (!one(this.searchText)) return rows;
+      return rows.filter(r => this.matchesSearch([
+        r.id, r.ref, r.work_item_ref, r.title, r.kind, r.gate, r.answer, r.answer_text, r.status, r.note,
+      ]));
     }
     sections(lane) {
       const state = lastData?.triage || {};
       const history = Array.isArray(state.history) ? state.history : [];
       const declined = lastData?.loome?.work_items?.auto_declined;
-      const managed = ALL.filter(q => q.managed).sort((a,b) => b.t - a.t);
-      const groups = lane === 'archive' ? [
-        ['history', '已关闭的旧提醒', [...history].reverse()],
-        ['declined', '自动拒绝记录', Array.isArray(declined) ? declined : []],
-      ] : [
-        ['internal', '技术核查', managed.filter(q => q.triage.queue === 'internal')],
-        ['restricted', '已拦截的操作', managed.filter(q => q.triage.queue === 'restricted')],
-        ['notice', '通知', ALL.filter(q => !q.answerable).sort((a,b) => b.t - a.t)],
+      const managed = ALL.filter(q => q.managed).sort((a, b) => b.t - a.t);
+      const searching = !!one(this.searchText);
+      const matchInfo = q => !searching || this.matchesSearch([
+        q.id, q.title, q.body, q.triage?.task, q.triage?.note, q.run_id,
+      ]);
+      if (lane === 'archive') {
+        const hasRawArchive = Array.isArray(lastData?.archive) && lastData.archive.length > 0;
+        const arch = this.archiveRows();
+        const groups = [];
+        if (hasRawArchive) {
+          if (arch.length) groups.push(['archive', '近期已归档（HITL 与已完成工作项）', arch]);
+        } else if (history.length) {
+          const histRows = [...history].reverse().filter(r => !searching || this.matchesSearch([r.id, r.task, r.note, r.replacement]));
+          if (histRows.length) groups.push(['history', '已关闭的旧提醒', histRows]);
+        }
+        if (Array.isArray(declined) && declined.length) {
+          const declRows = declined.filter(r => !searching || this.matchesSearch([r.id, r.alias, r.number, r.title, r.repro_attempt?.evidence]));
+          if (declRows.length) groups.push(['declined', '自动拒绝记录', declRows]);
+        }
+        return groups.map(([key, label, rows]) => ({ key, label, rows, count: rows.length }));
+      }
+      const groups = [
+        ['internal', '技术核查', managed.filter(q => q.triage.queue === 'internal' && matchInfo(q))],
+        ['restricted', '已拦截的操作', managed.filter(q => q.triage.queue === 'restricted' && matchInfo(q))],
+        ['notice', '通知', ALL.filter(q => laneOf(q) === 'info' && !q.managed && matchInfo(q)).sort((a, b) => b.t - a.t)],
       ];
-      return groups.filter(([, , rows]) => rows.length).map(([key, label, rows]) => ({key, label, rows, count:rows.length}));
+      return groups.filter(([, , rows]) => rows.length).map(([key, label, rows]) => ({ key, label, rows, count: rows.length }));
+    }
+    laneCount(lane) {
+      if (lane === 'owner') return ALL.filter(q => q.answerable && !q.managed && laneOf(q) === 'owner').length;
+      if (lane === 'ops') return ALL.filter(q => laneOf(q) === 'ops').length;
+      if (lane === 'archive') {
+        const archLen = Array.isArray(lastData?.archive) ? lastData.archive.length : 0;
+        const histLen = Array.isArray(lastData?.triage?.history) ? lastData.triage.history.length : 0;
+        const declLen = Array.isArray(lastData?.loome?.work_items?.auto_declined) ? lastData.loome.work_items.auto_declined.length : 0;
+        return (archLen || histLen) + declLen;
+      }
+      return this.sections('info').reduce((n, g) => n + g.count, 0);
     }
     laneNav() {
-      const count = lane => this.sections(lane).reduce((n,g) => n + g.count, 0);
-      const lanes = [['owner','需要我处理',ALL.filter(q => q.answerable && !q.managed).length],
-        ['info','只需了解',count('info')],['archive','已归档',count('archive')]];
-      return h('div',{class:'wbq-lanes',role:'group','aria-label':'按处理方式查看'},lanes.map(([key,label,n]) =>
-        h('button',{type:'button','data-lane':key,'aria-pressed':String(this.lane === key),onclick:()=>{
-          if (this.sheet || this.lane === key) return;
-          this.lane = key; this.focusId = this.curGroup = null; this.askDiscard = false;
-          this.render(true);
-          this.lanes.querySelector('[data-lane="'+key+'"]').focus({preventScroll:true});
-        }},label,h('span',{text:n}))));
+      const lanes = [
+        ['owner', '需要我处理', this.laneCount('owner')],
+        ['info', '只需了解', this.laneCount('info')],
+        ['ops', '流程异常', this.laneCount('ops')],
+        ['archive', '已归档', this.laneCount('archive')],
+      ];
+      return h('div', { class: 'wbq-lanes', role: 'group', 'aria-label': '按状态查看' }, lanes.map(([key, label, n]) =>
+        h('button', {
+          type: 'button',
+          class: 'wbq-lane-btn lane-' + key,
+          'data-lane': key,
+          'aria-pressed': String(this.lane === key),
+          onclick: () => {
+            if (this.sheet || this.lane === key) return;
+            this.lane = key; this.focusId = this.curGroup = null; this.askDiscard = false;
+            setUrlParam('lane', key === 'owner' ? null : key);
+            this.render(true);
+            this.lanes?.querySelector('[data-lane="' + key + '"]')?.focus({ preventScroll: true });
+          },
+        }, label, h('span', { text: n }))));
     }
     recordGroup(g) {
-      const section = h('section',{class:'wbq-group wbq-records','data-g':g.key});
+      const section = h('section', { class: 'wbq-group wbq-records', 'data-g': g.key });
       if (g.key === 'declined') {
         section.append(this.renderDeclined(g.rows));
         return section;
       }
-      section.append(h('div',{class:'wbq-ghead'},h('b',{text:g.label}),h('span',{class:'wbq-gn',text:g.count})));
-      const body = h('div',{class:'wbq-record-list'});
+      section.append(h('div', { class: 'wbq-ghead' }, h('b', { text: g.label }), h('span', { class: 'wbq-gn', text: g.count })));
+      const body = h('div', { class: 'wbq-record-list' });
       for (const row of g.rows) {
+        if (g.key === 'archive') {
+          const isHitl = row.kind === 'hitl';
+          const kindTxt = isHitl ? ('已关闭 ' + (row.gate || 'HITL')) : (KIND_ZH[row.kind] || row.kind || '已完成');
+          const cleanTitle = stripLeadingId(row.title || row.id || '已归档记录');
+          const at = row._at || ts(row.closed_at || row.answered_at || row.updated_at || row.created_at || row.at);
+          const ansChip = row.answer ? h('span', { class: 'wbq-chip', text: choiceLabel(row.answer) }) : null;
+          const entry = h('div', { class: 'wbq-record wbq-archive-row', 'data-id': row.id || '' },
+            h('div', { class: 'wbq-record-title' },
+              h('span', { class: 'wbq-arch-kind ' + (isHitl ? 'hitl' : 'wi'), text: kindTxt }),
+              h('b', { class: 'wbq-arch-title' }, renderRefText(cleanTitle)),
+              ansChip,
+              at ? h('time', { class: 'wbq-muted', text: abs(at) }) : null),
+            row.answer_text ? h('div', { class: 'wbq-record-note' }, renderRefText(clip(row.answer_text, 240))) : null);
+          const recKey = row.id || row.ref || row.work_item_ref || cleanTitle;
+          const techDet = h('details', {
+            open: this.openRecords.has(recKey),
+            ontoggle: () => { if (!techDet.isConnected) return; if (techDet.open) this.openRecords.add(recKey); else this.openRecords.delete(recKey); },
+          },
+            h('summary', { text: '技术标识' }),
+            h('small', { class: 'wbq-muted', text: [row.id, row.ref || row.work_item_ref, row.status, row.gate].filter(Boolean).join(' · ') }));
+          entry.append(techDet);
+          body.append(entry);
+          continue;
+        }
         const tri = row.triage;
         const notice = g.key === 'notice', archived = g.key === 'history';
         const title = archived ? row.task : notice ? (row.op.key.startsWith('notice') && row.gate === 'GATE' ?
-          '未分类的操作已被拦截' : row.title || '工作台通知') : tri.task;
+          '未分类的操作已被拦截' : stripLeadingId(row.title || '工作台通知')) : tri.task;
         const at = ts(archived ? row.at : row.created_at);
         const note = archived ? row.note : notice ? null : tri.note;
-        const entry = h('div',{class:'wbq-record'},
-          h('div',{class:'wbq-record-title'},h('b',{text:title}), at ? h('time',{class:'wbq-muted',text:abs(at)}) : null),
-          note ? h('div',{class:'wbq-record-note',text:note}) : null);
-        const detail = h('details',{open:this.openRecords.has(row.id),ontoggle:()=>{
+        const entry = h('div', { class: 'wbq-record' },
+          h('div', { class: 'wbq-record-title' }, h('b', null, renderRefText(title)), at ? h('time', { class: 'wbq-muted', text: abs(at) }) : null),
+          note ? h('div', { class: 'wbq-record-note' }, renderRefText(note)) : null);
+        const detail = h('details', { open: this.openRecords.has(row.id), ontoggle: () => {
           if (!detail.isConnected) return;
           if (detail.open) this.openRecords.add(row.id); else this.openRecords.delete(row.id);
-        }}, h('summary',{text:notice ? '查看通知' : '查看依据'}));
-        if (notice) detail.append(h('div',{class:'wbq-record-body',text:row.body || '暂无补充内容'}));
-        const refs = [row.id,...(tri?.related || []),archived ? row.replacement : row.run_id].filter(Boolean);
-        detail.append(h('small',{class:'wbq-muted',text:refs.join(' · ')}));
-        if (row.managed) detail.append(h('button',{class:'wbq-link',onclick:()=>panel(lastData,{
-          managedId:row.id, filter:{ids:[row.id]},title:'原始待办'})},'查看原始待办'));
+        } }, h('summary', { text: notice ? '查看通知' : '查看依据' }));
+        if (notice) detail.append(h('div', { class: 'wbq-record-body' }, renderRefText(row.body || '暂无补充内容')));
+        const refs = [row.id, ...(tri?.related || []), archived ? row.replacement : row.run_id].filter(Boolean);
+        detail.append(h('small', { class: 'wbq-muted', text: refs.join(' · ') }));
+        if (row.managed) detail.append(h('button', { class: 'wbq-link', onclick: () => panel(lastData, {
+          managedId: row.id, filter: { ids: [row.id] }, title: '原始待办' }) }, '查看原始待办'));
         entry.append(detail); body.append(entry);
       }
       section.append(body);
@@ -1138,37 +1461,100 @@
       const groups = this.sections(this.lane);
       const state = lastData?.triage;
       const archive = this.lane === 'archive';
-      const stale = state && (state.error || !state.checked || Date.now()/1000 - state.checked > 420);
-      const hint = archive ? '旧提醒已关闭，原文件保留。' : '无需提交。技术核查中的任务仍保留进度，受限操作继续拦截。';
-      if (groups.length) frag.append(h('p',{class:'wbq-record-hint'},hint));
-      if (stale) frag.append(h('div',{class:'wbq-note',text:'后台核查尚未更新，以下是上次记录。'}));
+      const stale = !archive && state && (state.error || !state.checked || Date.now() / 1000 - state.checked > 420);
+      const hint = archive
+        ? '显示近期已关闭的 HITL 与已完成工作项（按时间倒序）。'
+        : '无需提交。技术核查中的任务仍保留进度，受限操作继续拦截。';
+      if (groups.length) frag.append(h('p', { class: 'wbq-record-hint' }, hint));
+      if (stale) frag.append(h('div', { class: 'wbq-note', text: '后台核查尚未更新，以下是上次记录。' }));
       for (const g of groups) frag.append(this.recordGroup(g));
-      if (!groups.length && !staleQuestions) frag.append(h('div',{class:'wbq-empty',text:archive ? '暂无归档记录' : '暂无新进展或通知'}));
+      if (!groups.length && !staleQuestions) frag.append(h('div', { class: 'wbq-empty', text: one(this.searchText) ? '没有匹配的归档记录' : (archive ? '暂无归档记录' : '暂无新进展或通知') }));
     }
     visible() { return this.root.isConnected && this.root.getClientRects().length > 0; }
 
+    renderListOnly() {
+      const qs = this.qs();
+      this.renderedVersion = JSON.stringify([this.lane, this.effectiveScope(), this.onlySafeRec, one(this.searchText),
+        qs.map(q => [q.id, q.updated_at]),
+        this.lane === 'archive' ? this.archiveRows().map(r => r.id || r.alias) : null]);
+      const frag = document.createDocumentFragment();
+      if (staleQuestions) frag.append(h('div', { class: 'wbq-note', text: '待办未能刷新，已保留上次内容和草稿。请等待下一次核查。' }));
+      if (this.lane === 'info' || this.lane === 'archive') this.renderRecords(frag);
+      else {
+        if (this.lane === 'ops' && qs.length) {
+          frag.append(h('p', { class: 'wbq-record-hint', text: '以下为流程异常（如评审器格式异常、同步冲突等），已从顶栏「待决策」红点中剔除，避免干扰业务决策。' }));
+        }
+        if (!qs.length && !staleQuestions) {
+          const emptyMsg = !lastData ? '加载中…'
+            : (one(this.searchText) || this.effectiveScope() !== 'all' || this.onlySafeRec)
+              ? '当前筛选条件下没有匹配的条目'
+              : (this.lane === 'ops' ? '当前没有流程异常' : '没有待决策的问题');
+          frag.append(h('div', { class: 'wbq-empty', text: emptyMsg }));
+        }
+        for (const g of this.groups(qs)) frag.append(this.renderGroup(g));
+      }
+      this.list.replaceChildren(frag);
+      this.renderBatchBar(qs);
+      this.renderOutline(qs);
+      this.renderFoot();
+    }
+    renderBatchBar(qs) {
+      const old = this.head.querySelector('.wbq-batchbar');
+      if (this.lane !== 'owner' || !qs.length) { if (old) old.remove(); return; }
+      const baseQs = this.laneBaseQs('owner');
+      const effScope = this.effectiveScope(baseQs);
+      const eligible = qs.filter(isBatchRecEligible);
+      const blocked = qs.filter(q => !isBatchRecEligible(q));
+      const matched = effScope === 'all' ? null : baseQs.find(q => scopeOf(q).id === effScope);
+      const activeScopeLabel = effScope === 'all' ? '当前视图' : (matched ? scopeOf(matched).label : effScope);
+      const msg = `当前筛选「${clip(activeScopeLabel, 18)}」共 ${qs.length} 条：${eligible.length} 条可安全按推荐处理，${blocked.length} 条需人工确认或缺少安全推荐，将自动跳过`;
+      const bbar = h('div', { class: 'wbq-batchbar' },
+        h('span', { class: 'wbq-batchbar-msg', text: msg }),
+        h('span', { class: 'wbq-sp' }),
+        h('button', {
+          type: 'button',
+          class: 'wbq-primary wbq-batchbar-go',
+          disabled: !eligible.length,
+          onclick: () => this.openBatchRecommendSheet(eligible, blocked),
+        }, `一键采纳 ${eligible.length} 条推荐（预览确认）`));
+      if (old) old.replaceWith(bbar);
+      else this.head.querySelector('.wbq-filterbar')?.append(bbar);
+    }
     render(resetScroll) {
       // Keep the active draft stable, but never let a focused field pin a closed card.
       const qs = this.qs();
-      const version = JSON.stringify([this.lane, qs.map(q => [q.id, q.updated_at]),
-        this.lane === 'archive' ? this.sections('archive').map(g => g.rows.map(r => r.id || r.alias)) : null]);
+      const effScope = this.effectiveScope();
+      const version = JSON.stringify([this.lane, effScope, this.onlySafeRec, one(this.searchText),
+        qs.map(q => [q.id, q.updated_at]),
+        this.lane === 'archive' ? this.archiveRows().map(r => r.id || r.alias) : null]);
       const active = this.typing() ? document.activeElement : null;
-      const editing = active?.closest('.wbq-card[data-id]');
-      if ((active && version === this.renderedVersion) || (this.sheet && this.sheet.phase !== 'done')) {
+      const isSearchActive = active === this.searchInput;
+      const editing = !isSearchActive ? active?.closest('.wbq-card[data-id]') : null;
+      if ((active && !isSearchActive && version === this.renderedVersion) || (this.sheet && this.sheet.phase !== 'done')) {
         this.pending = true;
         if (!this.sheet) { this.renderHead(qs); this.renderFoot(); }
         return;
       }
+      if (isSearchActive) { this.renderListOnly(); return; }
       this.renderedVersion = version;
       this.pending = false;
       const scroller = this.o.mode === 'panel' ? this.list : null;
       const top = scroller ? scroller.scrollTop : 0;
       this.renderHead(qs);
       const frag = document.createDocumentFragment();
-      if (staleQuestions) frag.append(h('div',{class:'wbq-note',text:'待办未能刷新，已保留上次内容和草稿。请等待下一次核查。'}));
-      if (this.lane !== 'owner') this.renderRecords(frag);
+      if (staleQuestions) frag.append(h('div', { class: 'wbq-note', text: '待办未能刷新，已保留上次内容和草稿。请等待下一次核查。' }));
+      if (this.lane === 'info' || this.lane === 'archive') this.renderRecords(frag);
       else {
-        if (!qs.length && !staleQuestions) frag.append(h('div', { class: 'wbq-empty', text: lastData ? '没有待决策的问题' : '加载中…' }));
+        if (this.lane === 'ops' && qs.length) {
+          frag.append(h('p', { class: 'wbq-record-hint', text: '以下为流程异常（如评审器格式异常、同步冲突等），已从顶栏「待决策」红点中剔除，避免干扰业务决策。' }));
+        }
+        if (!qs.length && !staleQuestions) {
+          const emptyMsg = !lastData ? '加载中…'
+            : (one(this.searchText) || effScope !== 'all' || this.onlySafeRec)
+              ? '当前筛选条件下没有匹配的条目'
+              : (this.lane === 'ops' ? '当前没有流程异常' : '没有待决策的问题');
+          frag.append(h('div', { class: 'wbq-empty', text: emptyMsg }));
+        }
         for (const g of this.groups(qs)) frag.append(this.renderGroup(g));
       }
       if (editing && QIDX.get(editing.dataset.id)?.updated_at === editing.dataset.version) {
@@ -1176,7 +1562,7 @@
         if (next) next.replaceWith(editing);
       }
       this.list.replaceChildren(frag);
-      if (editing && active.isConnected) active.focus({preventScroll:true});
+      if (editing && active.isConnected) active.focus({ preventScroll: true });
       if (scroller) scroller.scrollTop = resetScroll ? 0 : top;
       this.renderOutline(qs);
       this.renderFoot();
@@ -1206,20 +1592,79 @@
       return det;
     }
     renderHead(qs) {
-      const full = this.o.mode === "inline" && !this.filter;
+      const full = this.o.mode === 'inline' && !this.filter;
       const seg = h('span', { class: 'wbq-seg' },
-        h('button', { class: this.groupBy === 'type' ? 'on' : '', onclick: () => { this.groupBy = 'type'; this.render(true); } }, '按类型'),
-        h('button', { class: this.groupBy === 'run' ? 'on' : '', onclick: () => { this.groupBy = 'run'; this.render(true); } }, '按任务'));
+        h('button', { type: 'button', class: this.groupBy === 'type' ? 'on' : '', onclick: () => { this.groupBy = 'type'; savePref(Object.assign(loadPref(), { groupBy: 'type' })); this.render(true); } }, '按类型'),
+        h('button', { type: 'button', class: this.groupBy === 'run' ? 'on' : '', onclick: () => { this.groupBy = 'run'; savePref(Object.assign(loadPref(), { groupBy: 'run' })); this.render(true); } }, '按任务'));
       const focusedLane = this.lanes?.querySelector(':focus')?.dataset.lane;
-      this.lanes?.remove();
       this.lanes = full ? this.laneNav() : null;
-      const kids = full ? [] : [h('span',{class:'wbq-count',text:qs.length+(this.o.managedId ? ' 条原始待办' : ' 个待决策')})];
-      if (qs.length > 1 && qs.some(q=>q.run_id)) kids.push(h('span',{class:'wbq-sp'}),seg);
-      if (MOCK) kids.push(h('span', { class: 'wbq-mock', title: '提交只在页面里模拟，不会真的回答', text: 'MOCK' }));
-      this.head.replaceChildren(...kids.filter(Boolean));
-      if (this.placeLanes) this.placeLanes();
-      else if (this.lanes) this.head.prepend(this.lanes);
-      if (focusedLane) this.lanes?.querySelector('[data-lane="'+focusedLane+'"]')?.focus({preventScroll:true});
+      if (!full) {
+        const kids = [h('span', { class: 'wbq-count', text: qs.length + (this.o.managedId ? ' 条原始待办' : ' 个待决策') })];
+        if (qs.length > 1 && qs.some(q => q.run_id)) kids.push(h('span', { class: 'wbq-sp' }), seg);
+        if (MOCK) kids.push(h('span', { class: 'wbq-mock', title: '提交只在页面里模拟，不会真的回答', text: 'MOCK' }));
+        this.head.replaceChildren(...kids.filter(Boolean));
+        if (droppedNote) {
+          this.head.append(h('div', { class: 'wbq-note' }, `${droppedNote} 项草稿已丢弃（问题已变化或已关闭）`, h('button', { class: 'wbq-link', onclick: () => { droppedNote = 0; this.renderHead(this.qs()); } }, '知道了')));
+        }
+        return;
+      }
+
+      const bar = h('div', { class: 'wbq-filterbar' });
+      const row1 = h('div', { class: 'wbq-frow wbq-frow-lanes' }, this.lanes);
+      if ((this.lane === 'owner' || this.lane === 'ops') && qs.length > 1 && qs.some(q => q.run_id)) {
+        row1.append(h('span', { class: 'wbq-sp' }), seg);
+      }
+      if (MOCK) row1.append(h('span', { class: 'wbq-mock', title: '提交只在页面里模拟，不会真的回答', text: 'MOCK' }));
+      bar.append(row1);
+
+      const row2 = h('div', { class: 'wbq-frow wbq-frow-filters' });
+      const baseQs = (this.lane === 'owner' || this.lane === 'ops') ? this.laneBaseQs(this.lane) : [];
+      const effScope = this.effectiveScope(baseQs);
+      if (baseQs.length) {
+        const scopeMap = new Map();
+        for (const q of baseQs) {
+          const sc = scopeOf(q);
+          if (!scopeMap.has(sc.id)) scopeMap.set(sc.id, { id: sc.id, label: sc.label, count: 0 });
+          scopeMap.get(sc.id).count += 1;
+        }
+        const scopes = [...scopeMap.values()].sort((a, b) => b.count - a.count || a.label.localeCompare(b.label));
+        const scopeRow = h('div', { class: 'wbq-scopes', role: 'group', 'aria-label': '按范围筛选' });
+        const mkScopeBtn = (id, label, count, fullTitle) => h('button', {
+          type: 'button',
+          class: 'wbq-scope-pill' + (effScope === id ? ' on' : ''),
+          'data-scope': id,
+          'aria-pressed': String(effScope === id),
+          title: fullTitle || label,
+          onclick: () => {
+            this.scopeFilter = id;
+            setUrlParam('scope', id === 'all' ? null : id);
+            savePref(Object.assign(loadPref(), { scope: id }));
+            this.render(true);
+          },
+        }, clip(label, 20), h('span', { class: 'wbq-scope-n', text: String(count) }));
+        scopeRow.append(mkScopeBtn('all', '全部', baseQs.length, '全部范围'));
+        for (const sc of scopes) scopeRow.append(mkScopeBtn(sc.id, sc.label, sc.count, sc.label));
+        row2.append(scopeRow);
+      }
+
+      const tools = h('div', { class: 'wbq-ftools' });
+      if (this.lane === 'owner') {
+        tools.append(h('button', {
+          type: 'button',
+          class: 'wbq-safe-toggle' + (this.onlySafeRec ? ' on' : ''),
+          'aria-pressed': String(this.onlySafeRec),
+          onclick: () => { this.onlySafeRec = !this.onlySafeRec; this.render(true); },
+        }, this.onlySafeRec ? '✓ 仅看可安全按推荐' : '仅看可安全按推荐'));
+      }
+      this.searchInput.placeholder = this.lane === 'archive' ? '搜索归档标题、回答、ID…' : '搜索标题、范围、摘要…';
+      if (this.searchInput.value !== this.searchText) this.searchInput.value = this.searchText;
+      tools.append(this.searchInput);
+      row2.append(tools);
+      bar.append(row2);
+
+      this.head.replaceChildren(bar);
+      this.renderBatchBar(qs);
+      if (focusedLane) this.lanes?.querySelector('[data-lane="' + focusedLane + '"]')?.focus({ preventScroll: true });
       if (droppedNote) {
         this.head.append(h('div', { class: 'wbq-note' }, `${droppedNote} 项草稿已丢弃（问题已变化或已关闭）`, h('button', { class: 'wbq-link', onclick: () => { droppedNote = 0; this.renderHead(this.qs()); } }, '知道了')));
       }
@@ -1244,14 +1689,15 @@
       return gs;
     }
     renderOutline(qs) {
-      this.root.classList.toggle('wbq-reading',this.lane !== 'owner');
-      if (this.lane !== 'owner') {
+      const isReading = this.lane === 'info' || this.lane === 'archive';
+      this.root.classList.toggle('wbq-reading', isReading);
+      if (isReading) {
         const groups = this.sections(this.lane);
         if (this.wbol) {
           this.wbol.meta(groups.length ? groups.length + ' 组' : '暂无分组');
-          this.wbol.set(groups.map(({key,label,count})=>({key,label,count})), this.curGroup);
+          this.wbol.set(groups.map(({ key, label, count }) => ({ key, label, count })), this.curGroup);
         } else if (this.outline) this.outline.replaceChildren(...groups.map(g =>
-          h('button',{class:'wbq-link',onclick:()=>this.jumpGroup(g.key)},g.label+' '+g.count)));
+          h('button', { class: 'wbq-link', onclick: () => this.jumpGroup(g.key) }, g.label + ' ' + g.count)));
         return;
       }
       if (this.wbol) return this.renderWbol(qs);
@@ -1374,7 +1820,7 @@
         }));
       }
       if (open && g.expl) box.append(h('div', { class: 'wbq-gexpl', text: g.expl }));
-      if (open && ans.length > 1 && !ans.some(q => q.triage || q.hard_gate || q.op.table === "H4") && (ans[0].op.table !== 'H6' || ans.every(q => sameKind(q) === sameKind(ans[0])))) {
+      if (open && ans.length > 1 && !ans.some(q => q.hard_gate || q.op.table === "H4") && (ans[0].op.table !== 'H6' || ans.every(q => sameKind(q) === sameKind(ans[0])))) {
         const controls = this.groupActions(g, ans);
         box.append(ans[0].op.table === 'H6' ? h('details', { class: 'wbq-batch' },
           h('summary', { text: '批量选择 · ' + ans.length + ' 项' }), controls) : controls);
@@ -1393,18 +1839,17 @@
       const sum = sg.summary || {};
       const card = h('article', { class: 'wbq-card wbq-h4-card', 'data-h4-group': sg.group_key });
       const badgeCls = st => st === 'pass' ? 'ok' : st === 'fail' ? 'bad' : 'warn';
-      const statusZh = st => ({ pass: '通过', fail: '失败', partial: '部分通过', pending: '进行中', unknown: '未知' }[st] || st);
+      const statusZh = st => ({ pass: '通过', fail: '未通过', ops_error: '异常', partial: '部分通过', pending: '进行中', unknown: '未知' }[st] || st);
+      const firstRev = sg.items.map(reviewOf).find(Boolean);
       const head = h('div', { class: 'wbq-ctop wbq-h4-head' },
         h('span', { class: 'wbq-kind k-H4', text: '交付验收' }),
-        h('span', { class: 'wbq-what', text: (root.ref ? root.ref + ' · ' : '') + (root.title || sg.group_key) }),
+        h('span', { class: 'wbq-what' }, renderRefText(stripLeadingId(root.title || sg.group_key))),
         h('span', { class: 'wbq-chip', text: `${sum.total_active || sg.items.length} 个子交付` }),
         sum.total_superseded > 0 ? h('span', { class: 'wbq-chip', title: '已自动收拢同一工作项的过期重复 H4', text: `已收拢 ${sum.total_superseded} 条过期` }) : null,
         sum.tests && sum.tests !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.tests), text: '测试 ' + statusZh(sum.tests) }) : null,
-        sum.review && sum.review !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.review), text: '评审 ' + statusZh(sum.review) }) : null);
-      const branchText = sg.branches.length ? sg.branches.join(' · ') : '';
+        sum.review && sum.review !== 'unknown' ? h('span', { class: 'wbq-chip wbq-h4-' + badgeCls(sum.review), title: (firstRev && firstRev.reason) || '', text: '评审 ' + statusZh(sum.review) }) : null);
       const meta = h('div', { class: 'wbq-meta' },
-        root.repos && root.repos.length ? h('span', { class: 'mono', text: root.repos.join(', ') }) : null,
-        branchText ? h('span', { class: 'mono', text: branchText }) : null);
+        root.repos && root.repos.length ? h('span', { class: 'mono', text: root.repos.join(', ') }) : null);
       const acceptable = sg.items.filter(q => choicesOf(q).includes('accept'));
       const actions = h('div', { class: 'wbq-h4-actions' },
         h('button', {
@@ -1452,8 +1897,8 @@
     groupActions(g, ans) {
       const union = []; for (const q of ans) for (const c of choicesOf(q)) if (c !== '*text' && c !== CONT && !union.includes(c)) union.push(c);
       const bar = h('div', { class: 'wbq-gact' }, h('span', { class: 'wbq-muted', text: '全部：' }));
-      const hasRec = ans.some(q => q.rec);
-      const applyAll = choice => { for (const q of ans) { const s = sel(q); if (s && s.src === 'own') continue; const c = choice === '*rec' ? (q.rec && q.rec.choice) : choice; if (c && c !== CONT && choicesOf(q).includes(c)) setSel(q, c, 'group'); } this.render(); };
+      const hasRec = ans.some(q => q.rec && q.batch_eligible !== false);
+      const applyAll = choice => { for (const q of ans) { const s = sel(q); if (s && s.src === 'own') continue; if (choice === '*rec' && !isBatchRecEligible(q)) continue; const c = choice === '*rec' ? (q.rec && q.rec.choice) : choice; if (c && c !== CONT && choicesOf(q).includes(c)) setSel(q, c, 'group'); } this.render(); };
       if (hasRec && union.length > 1) bar.append(h('button', { class: 'wbq-btn', onclick: () => applyAll('*rec') }, '全部按推荐'));
       for (const c of union) {
         const n = ans.filter(q => choicesOf(q).includes(c)).length;
@@ -1486,59 +1931,108 @@
         text: !q.answerable ? '仅通知' : s && s.choice ? '已选「' + choiceLabel(s.choice) + '」· 未提交' : (hasNeeds ? '待回答' : '待选择') });
       const top = h('div', { class: 'wbq-ctop' },
         h('span', { class: kindCls, text: kindText }),
-        h('span', { class: 'wbq-what', text: whatTitle(q), title: q.title }),
+        h('span', { class: 'wbq-what', title: q.title }, renderRefText(whatTitle(q))),
         // The left stripe's meaning, in words: amber = not chosen yet, blue = chosen (draft), grey = notice.
         statusEl,
         h('span', { class: 'wbq-wait', title: '提出于 ' + abs(q.t), text: q.answerable ? '等了 ' + dur(Date.now() - q.t) : rel(q.t) }));
-      const wiMeta = q.unpushed ? q.context.work_item : null;
+      const wiMeta = q.context.work_item || (r && r.work_item) || null;
+      const sc = scopeOf(q);
+      const parentTitle = (q.root_work_item && q.root_work_item.title && q.root_work_item.title !== whatTitle(q) && q.root_work_item.title !== sc.label)
+        ? stripLeadingId(q.root_work_item.title) : null;
+      const extraLabels = (Array.isArray(q.labels) ? q.labels : []).filter(l => l && l !== sc.label && l !== '流程异常');
+      const crumb = h('div', { class: 'wbq-crumb' },
+        h('span', { class: 'wbq-scope-badge', text: sc.label }),
+        parentTitle ? h('span', { class: 'wbq-crumb-sep', text: '›' }) : null,
+        parentTitle ? h('span', { class: 'wbq-crumb-parent', text: clip(parentTitle, 28), title: parentTitle }) : null,
+        h('span', { class: 'wbq-crumb-sep', text: '›' }),
+        h('span', { class: 'wbq-crumb-kind', text: kindText }),
+        extraLabels.slice(0, 3).map(l => h('span', { class: 'wbq-chip wbq-lbl-chip', text: l })));
       const meta = h('div', { class: 'wbq-meta' },
-        h('span', { class: 'mono', text: q.unpushed ? q.work_item_ref : q.id }),
-        !q.unpushed && refOf(q) ? h('span', { text: refOf(q) }) : null,
-        hasNeeds && r && r.branch ? h('span', { class: 'mono', text: r.branch }) : null,
         wiMeta && wiMeta.source ? h('span', { class: 'wbq-chip', text: wiMeta.source }) : null,
         wiMeta && (wiMeta.type || wiMeta.kind) ? h('span', { class: 'wbq-chip', text: KIND_ZH[wiMeta.type || wiMeta.kind] || wiMeta.type || wiMeta.kind }) : null,
         wiMeta && wiMeta.priority ? h('span', { class: 'wbq-chip', text: wiMeta.priority }) : null,
         wiMeta && wiMeta.requester ? h('span', { text: '提出人 ' + wiMeta.requester }) : null,
-        wiMeta && (wiMeta.repos?.length || wiMeta.project) ? h('span', { class: 'mono', text: [wiMeta.project, ...(wiMeta.repos || [])].filter((v, i, a) => v && a.indexOf(v) === i).join(' · ') }) : null,
         wiMeta && wiMeta.due ? h('span', { text: '截止 ' + abs(ts(wiMeta.due)) }) : null,
         wiMeta && wiMeta.overdue ? h('span', { class: 'wbq-chip own', text: wiMeta.status === 'needs_info' ? '待补充已超时' : '推迟已到期' }) : null,
         wiMeta && wiMeta.status === 'ready' && wiMeta.questions_open ? h('span', { class: 'wbq-chip own', text: '待回答开工问题' }) : null,
-        stopped ? h('span', { text: [r?.host, CODE_ZH[q.op.code]].filter(Boolean).join(' · ') }) :
-          q.op.gate ? h('span', { class: 'mono', text: q.op.gate }) : null,
+        stopped && r?.host ? h('span', { text: [r.host, CODE_ZH[q.op.code]].filter(Boolean).join(' · ') }) : null,
         sameRun > 1 && !(g && g.kind === 'run') ? h('button', { class: 'wbq-chip run', title: '切换到按 run 分组', onclick: e => { e.stopPropagation(); this.groupBy = 'run'; this.render(); const el = this.list.querySelector(`[data-g="run:${CSS.escape(q.run_id)}"]`); if (el) el.scrollIntoView({ block: 'start' }); } }, `同一 run 的 ${sameRun} 个问题`) : null,
         s && s.src === 'own' && g && this.groupHasSel(g, q) ? h('span', { class: 'wbq-chip own', text: '已单独修改' }) : null,
         s && s.src === 'group' ? h('span', { class: 'wbq-chip grp', text: '组选择' }) : null,
         res ? h('span', { class: 'wbq-res ' + (RES_ZH[res.status] || RES_ZH.error)[1], title: res.message || '', text: (RES_ZH[res.status] || RES_ZH.error)[0] + (res.message ? '：' + clip(res.message, 60) : '') }) : null);
       if (stopped || gate) card.classList.add('wbq-paused');
       if (hasNeeds) {
-        return this.renderNeedsCard(q, g, card, top, statusEl, meta);
+        return this.renderNeedsCard(q, g, card, top, statusEl, meta, crumb);
       }
       const tri = q.triage;
+      const out = q.outcome || {};
+      const hasRichOutcome = !!(out.structured && (one(out.summary) || (Array.isArray(out.done) && out.done.length) || (Array.isArray(out.left) && out.left.length)));
+      const rev = reviewOf(q);
+      const appSt = applyStatusOf(q);
+      const gsLines = formatGitStatsLine(gitStatsOf(q));
+      const missingFields = (tri && Array.isArray(tri.missing_fields)) ? tri.missing_fields.filter(Boolean) : [];
+      const missingBanner = missingFields.length
+        ? h('div', { class: 'wbq-miss-hints' },
+            h('span', { class: 'wbq-k', text: '待补字段' }),
+            missingFields.map(f => h('span', { class: 'wbq-chip wbq-h4-warn', text: MISSING_FIELD_ZH[f] || f })))
+        : null;
+      let statusBanner = null;
+      if (rev || (appSt && (appSt.reason || appSt.code))) {
+        const isOpsErr = rev && rev.status === 'ops_error';
+        const isFail = rev && (rev.status === 'fail' || rev.status === 'must_fix');
+        const isPass = rev && rev.status === 'pass';
+        const cls = isOpsErr ? 'ops' : isFail ? 'bad' : isPass ? 'ok' : 'warn';
+        const badgeText = isOpsErr ? '评审异常' : isFail ? '评审未通过' : isPass ? '评审通过' : (appSt?.state === 'warning' ? '应用告警' : '状态提示');
+        const mustFixes = (rev && Array.isArray(rev.must_fix_summary)) ? rev.must_fix_summary.slice(0, 3) : [];
+        const primaryReason = (rev && rev.reason) || (appSt && appSt.reason) || '';
+        const secondaryReason = (rev && rev.reason && appSt && appSt.reason && appSt.reason !== rev.reason) ? appSt.reason : '';
+        statusBanner = h('div', { class: 'wbq-rev-banner ' + cls },
+          h('div', { class: 'wbq-rev-head' },
+            h('span', { class: 'wbq-chip wbq-h4-' + (isPass ? 'ok' : isFail ? 'bad' : 'warn'), text: badgeText }),
+            rev && rev.code ? h('span', { class: 'mono wbq-muted', text: rev.code }) : null,
+            primaryReason ? h('span', { class: 'wbq-rev-reason' }, renderRefText(primaryReason)) : null),
+          secondaryReason ? h('div', { class: 'wbq-muted wbq-rev-sub' }, renderRefText('应用状态：' + secondaryReason)) : null,
+          mustFixes.length ? h('ul', { class: 'wbq-mustfix' }, mustFixes.map(m => h('li', null, renderRefText(m)))) : null,
+          (q.origin && q.origin.failure_code && (!rev || rev.code !== q.origin.failure_code))
+            ? h('div', { class: 'wbq-muted wbq-failcode mono', text: 'failure_code: ' + q.origin.failure_code }) : null);
+      }
+      const gitStatsEl = gsLines.length
+        ? h('div', { class: 'wbq-gitstats' },
+            h('span', { class: 'wbq-k', text: '变更统计' }),
+            h('ul', { class: 'wbq-gitstats-list mono' }, gsLines.map(line => h('li', { text: line }))))
+        : null;
       if (tri && (!q.managed || tri.sufficient)) {
-        const fact = (k,v,c='')=> h('div',{class:'wbq-fact '+c}, h('span',{text:k}),h('div',{text:v}));
-        const b = h('div',{class:'wbq-brief'});
-        if (tri.sufficient) b.append(fact('当前进展',tri.blocker),fact('影响',tri.impact),
-          fact('需要你决定',tri.decision,'decide'),fact('建议',tri.advice));
-        else {
+        const fact = (k, v, c = '') => h('div', { class: 'wbq-fact ' + c }, h('span', { text: k }), h('div', null, renderRefText(v)));
+        const b = h('div', { class: 'wbq-brief' });
+        if (tri.sufficient) {
+          if (tri.blocker) b.append(fact('当前进展', tri.blocker));
+          if (tri.impact) b.append(fact('影响', tri.impact));
+          if (tri.decision) b.append(fact('需要你决定', tri.decision, 'decide'));
+          if (tri.advice) b.append(fact('建议', tri.advice));
+        } else if (hasRichOutcome) {
           const decision = q.op.table === 'H4' ? '验收或退回这次交付' : q.op.table === 'work_item' ? '确定是否立项' :
             q.hard_gate ? '核实受限操作的必要性' : '核对原始问题';
-          b.append(fact('资料不足','尚未核实任务背景或实际影响。已保留原问题，请先查看依据，暂不建议提交。','risk'),
-            fact('待核实',decision));
+          b.append(fact('需要你决定', decision, 'decide'));
+        } else {
+          const decision = q.op.table === 'H4' ? '验收或退回这次交付' : q.op.table === 'work_item' ? '确定是否立项' :
+            q.hard_gate ? '核实受限操作的必要性' : '核对原始问题';
+          b.append(fact('资料不足', '尚未核实任务背景或实际影响。已保留原问题，请先查看依据，暂不建议提交。', 'risk'),
+            fact('待核实', decision));
         }
-        if(tri.related?.length) b.append(fact('相关决定',tri.related.join(' · ')));
-        card.append(top,b,h('details',{class:'wbq-rep'},h('summary',{text:'查看任务来源'}),meta,h('div',{text:q.title}),h('div',{text:q.body})));
+        if (tri.related?.length) b.append(fact('相关决定', tri.related.join(' · ')));
+        card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, b);
       } else if (q.unpushed) {
         const wi = q.context.work_item || {};
         const p = q.parsed || {};
         const detail = h('div', { class: 'wbq-intake-detail' });
-        if (wi.summary) detail.append(h('div', { class: 'wbq-intake-summary', text: wi.summary }));
-        else detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待分拣' }), whyText(q)));
+        if (wi.summary) detail.append(h('div', { class: 'wbq-intake-summary' }, renderRefText(wi.summary)));
+        else detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待分拣' }), renderRefText(whyText(q))));
         if (p.summary || p.suggest) {
           detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '预处理' }),
-            [p.suggest ? `建议「${p.suggest}${p.priority ? ' ' + p.priority : ''}」` : null, p.reason, p.summary].filter(Boolean).join(' · ')));
+            renderRefText([p.suggest ? `建议「${p.suggest}${p.priority ? ' ' + p.priority : ''}」` : null, p.reason, p.summary].filter(Boolean).join(' · '))));
         }
         if (Array.isArray(p.asks) && p.asks.length) {
-          detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待你回答' }), p.asks.join('；')));
+          detail.append(h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '待你回答' }), renderRefText(p.asks.join('；'))));
         }
         if ((wi.type || wi.kind) === 'bug') {
           if (wi.repro) {
@@ -1578,8 +2072,8 @@
             detail.append(rbar);
           }
         }
-        card.append(top, meta, detail);
-      } else card.append(top, meta, gate ? gateBrief(q) : stopped ? runBrief(q) : h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '为什么问' }), whyText(q)));
+        card.append(crumb, top, meta, detail);
+      } else card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, gate ? gateBrief(q) : stopped ? runBrief(q) : h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '为什么问' }), renderRefText(whyText(q))));
       const report = this.report(q); if (report) card.append(report);
       if (q.answerable) {
         const st = chatState(q.id);
@@ -1607,7 +2101,7 @@
           h('div', { class: 'wbq-eff' }, h('span', { class: 'wbq-k', text: '选了会怎样' }), e.effect),
           h('div', { class: 'wbq-next' }, h('span', { class: 'wbq-k', text: '之后运行' }), e.next || '无'),
           (e.pros || e.cons) && this.o.mode !== 'panel-compact' ? h('div', { class: 'wbq-pc' }, (e.pros || []).map(p => h('span', { class: 'pro', text: '+ ' + p })), (e.cons || []).map(p => h('span', { class: 'con', text: '− ' + p }))) : null);
-        const shortEffect = {H4: {accept:'记录认可，关闭提醒。不会合并或发布。',rework:'说明需要修改的内容。记录意见，不自动重跑。'},
+        const shortEffect = {H4: {accept:'记录认可，关闭提醒。不会合并或发布。',rework:'说明需要修改的内容，autopilot 将自动重建工作目录并继续返工。'},
           work_item:{accept:'选择优先级后排队，触发接受回调。',defer:'填写原因，保留以后再决定的机会。',decline:'填写原因后关闭，不能直接撤销。'}}[q.op.table]?.[c];
         if (tri && shortEffect) {
           o.querySelector('.wbq-raw')?.remove();
@@ -1639,11 +2133,12 @@
       }
       return card;
     }
-    // Dedicated layout for H6 cards carrying structured outcome.needs: context strip + always-expanded interactive Q&A + subordinate folder actions + single context disclosure.
-    renderNeedsCard(q, g, card, top, statusEl, meta) {
+    // Dedicated layout for H6 cards carrying structured outcome.needs: breadcrumb + context strip + always-expanded interactive Q&A + quick fill-rec + subordinate folder actions + single tech disclosure.
+    renderNeedsCard(q, g, card, top, statusEl, meta, crumb) {
       const r = runOf(q) || {}, out = q.outcome || {}, needs = needsOf(q), res = results[q.id];
       const allChoices = choicesOf(q);
       const canCont = q.answerable && allChoices.includes(CONT);
+      const recPairs = recommendedNeedsFor(q);
       const secondaryChoices = q.answerable ? allChoices.filter(c => c !== CONT) : [];
       const secEffects = {
         'save and remove': '先在本机保存并核验，成功后删除目录',
@@ -1675,7 +2170,7 @@
       const summaryText = one(out.summary) || one(q.triage && q.triage.blocker) || stopReasonText(q);
       ctxStrip.append(h('div', { class: 'wbq-ctx-summary' },
         h('span', { class: 'wbq-ctx-label', text: '卡点背景' }),
-        h('div', { class: 'wbq-ctx-text', text: summaryText })));
+        h('div', { class: 'wbq-ctx-text' }, renderRefText(summaryText))));
       const dirty = q.body.match(/(\d+) uncommitted or untracked file/);
       if (dirty && +dirty[1] > 0) {
         ctxStrip.append(h('div', { class: 'wbq-ctx-warn', text: '中断时有 ' + dirty[1] + ' 个未提交或未跟踪文件，移除目录前请核对。' }));
@@ -1683,17 +2178,33 @@
       if (q.triage && Array.isArray(q.triage.related) && q.triage.related.length) {
         ctxStrip.append(h('div', { class: 'wbq-ctx-rel' },
           h('span', { class: 'wbq-ctx-label', text: '相关决定' }),
-          h('div', { class: 'wbq-ctx-text', text: q.triage.related.join(' · ') })));
+          h('div', { class: 'wbq-ctx-text' }, renderRefText(q.triage.related.join(' · ')))));
       }
-      card.append(top, meta, ctxStrip);
+      if (q.batch_eligible === false && q.batch_block_reason) {
+        ctxStrip.append(h('div', { class: 'wbq-ctx-warn', text: '人工单审：' + q.batch_block_reason }));
+      }
+      card.append(crumb, top, meta, ctxStrip);
 
       // 2. Immediately visible, all-expanded interactive Q&A panel (the primary surface of the card).
       if (canCont) {
         const qaBox = h('div', { class: 'wbq-qa', onclick: e => e.stopPropagation() });
         const progressEl = h('span', { class: 'wbq-qa-prog', 'aria-live': 'polite' });
         const switchBanner = h('div', { class: 'wbq-qa-switch', hidden: true });
+        const fillRecBtn = recPairs.length ? h('button', {
+          type: 'button',
+          class: 'wbq-btn wbq-fill-rec',
+          title: q.batch_eligible === false ? '填入推荐值（含高风险/门禁项，提交前请逐项确认）' : '填入本卡片全部推荐选项',
+          text: `填入推荐 (${recPairs.length})`,
+          onclick: ev => {
+            ev.stopPropagation();
+            if (applyRecommendedDraft(q)) {
+              this.render();
+              for (const inst of instances) if (inst !== this) inst.render();
+            }
+          },
+        }) : null;
         qaBox.append(
-          h('div', { class: 'wbq-qa-head' }, h('b', { text: '需要回答的问题' }), progressEl),
+          h('div', { class: 'wbq-qa-head' }, h('b', { text: '需要回答的问题' }), h('span', { class: 'wbq-sp' }), fillRecBtn, progressEl),
           switchBanner);
 
         const curDraft = sel(q);
@@ -1795,9 +2306,9 @@
           const choices = Array.isArray(n.options) ? n.options : (Array.isArray(n.choices) ? n.choices : []);
           const stepEl = h('span', { class: 'wbq-step' });
           const itemEl = h('div', { class: 'wbq-qa-item', 'data-need-id': qk },
-            h('div', { class: 'wbq-qa-q' }, stepEl, h('div', { class: 'wbq-prompt', text: qText })));
+            h('div', { class: 'wbq-qa-q' }, stepEl, h('div', { class: 'wbq-prompt' }, renderRefText(qText))));
           const bodyEl = h('div', { class: 'wbq-qa-body' },
-            n.why ? h('div', { class: 'wbq-rationale', text: n.why }) : null);
+            n.why ? h('div', { class: 'wbq-rationale' }, renderRefText(n.why)) : null);
 
           const customInput = h('textarea', {
             class: 'wbq-qa-custom-in',
@@ -2005,8 +2516,8 @@
       if (out.evidence) rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: '依据' }), h('span', { text: str(out.evidence) })));
       rows.push(...this.evidenceRows(q));
       const n = rows.length;
-      const det = h('details', { class: 'wbq-ev wbq-ctx-det', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
-        h('summary', { onclick: e => e.stopPropagation() }, '查看执行上下文与原文', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
+      const det = h('details', { class: 'wbq-ev wbq-ctx-det wbq-tech', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
+        h('summary', { onclick: e => e.stopPropagation() }, '技术标识与证据', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
       if (n) det.append(h('div', { class: 'wbq-evb' }, rows));
       else det.append(h('div', { class: 'wbq-muted', text: '没有可显示的上下文。' }));
       return det;
@@ -2129,29 +2640,32 @@
     }
     report(q) { // what the stopped agent itself said: conclusion, gaps, questions (agent text: WBMd only, never HTML)
       const out = q.outcome;
-      if (!q.triage && out && out.structured && q.op.table !== 'H6') return this.outcomePanel(q, out);
+      const hasContent = !!(out && out.structured && (one(out.summary) || (Array.isArray(out.done) && out.done.length) || (Array.isArray(out.left) && out.left.length)));
+      if (hasContent && q.op.table !== 'H6') return this.outcomePanel(q, out);
       const rep = out && out.message ? { text: out.message } : baseKey(q.op.key) === 'H6' && q.context.run && q.context.run.report;
       if (!out?.structured && !rep?.text) return null;
       const body = out?.structured ? this.outcomePanel(q, out) : h('div', { class: 'wbq-tb wbq-md wbq-repb' }, window.WBMd ? window.WBMd.render(rep.text) : rep.text,
         rep.truncated ? h('p', { class: 'wbq-muted', text: '（报告过长，只显示前面部分）' }) : null);
-      const defaultOpen = !q.triage && q.op.table !== 'H6';
+      const defaultOpen = hasContent || q.op.table !== 'H6';
       const det = h('details', { class: 'wbq-rep', open: defaultOpen !== this.closedRep.has(q.id),
         ontoggle: () => { if (det.open === defaultOpen) this.closedRep.delete(q.id); else this.closedRep.add(q.id); } },
         h('summary', { onclick: e => e.stopPropagation() }, out?.structured ? '查看进度与依据' : '查看执行报告（原文）'), body);
       return det;
     }
     outcomePanel(q, out) { // loome's own record of what the run concluded (run text: shown as text only)
-      const list = (t, xs) => xs && xs.length ? h('div', null, h('span', { class: 'wbq-k', text: t }), h('ul', null, xs.map(x => h('li', { text: x })))) : null;
+      const list = (t, xs) => xs && xs.length ? h('div', null, h('span', { class: 'wbq-k', text: t }), h('ul', null, xs.map(x => h('li', null, renderRefText(x))))) : null;
       const ns = needsOf(q);
-      return h('div', { class: 'wbq-rep wbq-out' }, h('b', { text: out.summary }),
-        ns.length && !((sel(q) || {}).choice === CONT) ? h('div', null, h('span', { class: 'wbq-k', text: '要你回答' }), h('ol', null, ns.map(n => h('li', { text: n.question })))) : null,
+      return h('div', { class: 'wbq-rep wbq-out' }, h('b', null, renderRefText(out.summary)),
+        ns.length && !((sel(q) || {}).choice === CONT) ? h('div', null, h('span', { class: 'wbq-k', text: '要你回答' }), h('ol', null, ns.map(n => h('li', null, renderRefText(n.question))))) : null,
         list('还没做', out.left), list('已做', out.done),
-        out.evidence ? h('div', null, h('span', { class: 'wbq-k', text: '依据' }), out.evidence) : null);
+        out.evidence ? h('div', null, h('span', { class: 'wbq-k', text: '依据' }), renderRefText(out.evidence)) : null);
     }
     evidenceRows(q) {
       const r = runOf(q), it = q.context.work_item, den = q.context.denials || [];
       const rows = [];
       const kv = (k, v, mono) => { if (v == null || v === '') return; rows.push(h('div', { class: 'wbq-kv' }, h('span', { class: 'wbq-k', text: k }), h('span', { class: mono ? 'mono' : '', text: v }))); };
+      kv('HITL ID', q.unpushed ? q.work_item_ref : q.id, true);
+      if (q.origin && q.origin.failure_code) kv('failure_code', q.origin.failure_code, true);
       if (r) {
         kv('run', [r.run_id, r.status, r.host, r.pool].filter(Boolean).join(' · '), true);
         if (runLabel(r)) kv('需求', runLabel(r) + (runTitle(r) ? ' ' + runTitle(r) : ''));
@@ -2196,8 +2710,8 @@
     evidence(q) {
       const rows = this.evidenceRows(q);
       const n = rows.length;
-      const det = h('details', { class: 'wbq-ev', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
-        h('summary', { onclick: e => e.stopPropagation() }, '证据', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
+      const det = h('details', { class: 'wbq-ev wbq-tech', open: this.openEv.has(q.id), ontoggle: () => { det.open ? this.openEv.add(q.id) : this.openEv.delete(q.id); } },
+        h('summary', { onclick: e => e.stopPropagation() }, '技术标识与证据', h('span', { class: 'wbq-muted', text: n ? ` ${n} 项` : ' 无' })));
       if (n) det.append(h('div', { class: 'wbq-evb' }, rows)); else det.append(h('div', { class: 'wbq-muted', text: '没有可显示的上下文（feed 尚未提供 body/context）。' }));
       return det;
     }
@@ -2230,6 +2744,32 @@
         h('button', { class: 'wbq-primary', disabled: !n, onclick: () => this.openSheet() }, `已选 ${n} 项 · 提交`)].filter(Boolean));
     }
 
+    openBatchRecommendSheet(eligible, blocked) {
+      if (this.sheet || !eligible.length) return;
+      const pairs = [];
+      const ticks = {};
+      for (const q of eligible) {
+        let draft;
+        if (hasStructuredNeeds(q) && q.choices.includes(CONT)) {
+          const f = {};
+          for (const [k, v] of recommendedNeedsFor(q)) f['need:' + k] = v;
+          draft = { u: q.updated_at, choice: CONT, src: 'group', f };
+        } else if (q.rec && q.rec.choice) {
+          draft = { u: q.updated_at, choice: q.rec.choice, src: 'group', f: {} };
+        } else continue;
+        pairs.push([q, draft]);
+        ticks[q.id] = true;
+      }
+      if (!pairs.length) return;
+      this.sheet = {
+        ticks,
+        phase: 'review',
+        ids: null,
+        results: null,
+        batchRec: { eligible: pairs, blocked: blocked || [] },
+      };
+      this.renderSheet();
+    }
     /* ---- review sheet ---- */
     // `only`: limit the review to these question ids (single-card submit).
     openSheet(only) {
@@ -2244,6 +2784,64 @@
     renderSheet() {
       const S = this.sheet; if (!S) return;
       if (!this.sheetEl) { this.sheetEl = h('div', { class: 'wbq-back', onclick: e => { if (e.target === this.sheetEl && S.phase !== 'sending') this.closeSheet(); } }); document.body.append(this.sheetEl); }
+      if (S.batchRec && S.phase === 'review') {
+        const { eligible, blocked } = S.batchRec;
+        const checkedPairs = eligible.filter(([q]) => S.ticks[q.id]);
+        const body = h('div', { class: 'wbq-sheet wbq-batch-sheet', role: 'dialog', 'aria-label': '批量采纳推荐预览' },
+          h('div', { class: 'wbq-shead' },
+            h('b', { text: `批量采纳推荐预览（${checkedPairs.length} / ${eligible.length} 项）` }),
+            MOCK ? h('span', { class: 'wbq-mock', text: 'MOCK：不会真的提交' }) : null,
+            h('span', { class: 'wbq-sp' }),
+            h('button', { class: 'wbq-link', onclick: () => this.closeSheet() }, '关闭')));
+        const lists = h('div', { class: 'wbq-sbodywrap' });
+        lists.append(h('div', { class: 'wbq-ssec' },
+          h('div', { class: 'wbq-sst' },
+            `分组 A：将按推荐提交（${eligible.length} 项，默认勾选可逐项取消）`,
+            eligible.length > 1 ? h('button', { class: 'wbq-link', onclick: () => {
+              const all = checkedPairs.length < eligible.length;
+              for (const [q] of eligible) S.ticks[q.id] = all;
+              this.renderSheet();
+            } }, checkedPairs.length < eligible.length ? '全部勾选' : '全部取消') : null),
+          h('ul', null, eligible.map(([q, s]) => {
+            const e = effectOf(q, s.choice);
+            const replies = s.choice === CONT ? needsOf(q).map((n, i) => [n, needKey(n, i)]).filter(([, k]) => one(fieldVal(q, s, 'need:' + k))) : [];
+            return h('li', { class: 'wbq-srow ok wbq-batch-a' },
+              h('input', { type: 'checkbox', checked: !!S.ticks[q.id], title: '取消勾选则本次不提交此项', onchange: ev => { S.ticks[q.id] = ev.target.checked; this.renderSheet(); } }),
+              h('div', { class: 'wbq-sbody' },
+                h('div', null, h('b', null, renderRefText(clip(whatTitle(q), 80)))),
+                h('div', null, '→ ', h('b', { text: choiceLabel(s.choice) }), h('span', { class: 'wbq-chip', text: '推荐' })),
+                replies.length ? h('details', null,
+                  h('summary', { text: '查看 ' + replies.length + ' 项推荐回答' }),
+                  h('ol', { class: 'wbq-brief-answers' }, replies.map(([n, k]) => h('li', null,
+                    h('b', null, renderRefText(clip(n.question || n.prompt || k, 70))),
+                    h('div', null, renderRefText(fieldVal(q, s, 'need:' + k))))))) : null,
+                h('div', { class: 'wbq-muted', text: e.effect })));
+          }))));
+        if (blocked.length) {
+          lists.append(h('div', { class: 'wbq-ssec irrev wbq-batch-b' },
+            h('div', { class: 'wbq-sst', text: `分组 B：已自动跳过（${blocked.length} 项，绝不自动勾选）` }),
+            h('ul', null, blocked.map(q => h('li', { class: 'wbq-srow irrev' },
+              h('div', { class: 'wbq-sbody' },
+                h('div', { class: 'wbq-srow-top' },
+                  h('b', null, renderRefText(clip(whatTitle(q), 80))),
+                  h('span', { class: 'wbq-sp' }),
+                  h('button', { type: 'button', class: 'wbq-link', onclick: () => {
+                    this.closeSheet();
+                    this.focus(q.id, true);
+                  } }, '去查看')),
+                h('div', { class: 'wbq-bad', text: '跳过原因：' + batchBlockReason(q) })))))));
+        }
+        body.append(lists);
+        body.append(h('div', { class: 'wbq-sfoot' },
+          h('span', { class: 'wbq-muted', text: '逐项带 expect_updated_at 提交；一项失败不影响其他' }),
+          h('span', { class: 'wbq-sp' }),
+          h('button', { class: 'wbq-link', onclick: () => this.closeSheet() }, '取消'),
+          h('button', { class: 'wbq-primary', disabled: !checkedPairs.length, onclick: () => {
+            this.submit(checkedPairs);
+          } }, `确认提交 ${checkedPairs.length} 项`)));
+        this.sheetEl.replaceChildren(body);
+        return;
+      }
       const items = S.phase === 'review' ? S.archive || this.picked().filter(([q]) => !S.only || S.only.includes(q.id)) : S.ids.map(id => [QIDX.get(id) || S.snap[id].q, S.snap[id].s]);
       const irr = [], ok = [], bad = [];
       for (const [q, s] of items) { if (S.phase === 'review' && missing(q, s).length) bad.push([q, s]); else if (effectOf(q, s.choice).rev === 'irrev') irr.push([q, s]); else ok.push([q, s]); }
@@ -2449,7 +3047,7 @@
     normalize, isAutoHandledWorkItem, panel, closePanel,
     groupH4(data) { return groupH4Questions(normalize(data)); },
     pending(data) {
-      return normalize(data).filter(q => q.answerable && !q.managed).map(q => ({
+      return normalize(data).filter(q => q.answerable && !q.managed && laneOf(q) === 'owner').map(q => ({
         ...q,
         title: hasStructuredNeeds(q)
           ? whatTitle(q) + ' · 待回答 ' + needsOf(q).length + ' 题'
@@ -2457,7 +3055,7 @@
       }));
     },
     panelOpen() { return !!(panelEl && panelEl.classList.contains('open')); },
-    count(data, filter) { if (data && data !== lastData) ingest(data); return ALL.filter(q => q.answerable && !q.managed && matches(filter, q)).length; },
+    count(data, filter) { if (data && data !== lastData) ingest(data); return ALL.filter(q => q.answerable && !q.managed && laneOf(q) === 'owner' && matches(filter, q)).length; },
     countAll(data, filter) { if (data && data !== lastData) ingest(data); return ALL.filter(q => matches(filter, q)).length; },
     mock: MOCK,
   };

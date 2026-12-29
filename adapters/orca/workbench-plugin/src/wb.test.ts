@@ -740,7 +740,7 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
       createTextNode: () => ({}),
       body: {},
     },
-    Node: function Node() {},
+    Node: { [Symbol.hasInstance]: (x: unknown) => Boolean(x && typeof x === 'object' && 'nodeType' in (x as Record<string, unknown>)) },
     Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
     parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
     setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
@@ -1950,12 +1950,11 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
   assert.equal(card1.textContent.includes('后台任务进度核查'), false, 'generic triage.task must not override run.task_title')
   assert.equal(card1.textContent.includes('查看任务来源'), false, 'meta must not be hidden inside 查看任务来源')
 
-  // 2. Always-visible meta directly on card (ID, WI ref, branch, host)
+  // 2. Host visible in meta; raw IDs / branch demoted into collapsed 技术标识与证据 disclosure (D-ad2f1c9b)
   const meta1 = card1.querySelector('.wbq-meta')!
-  assert.ok(meta1.textContent.includes('H-needs-1'), 'meta must include H-needs-1')
-  assert.ok(meta1.textContent.includes('WI-EXPORT'), 'meta must include WI-EXPORT')
-  assert.ok(meta1.textContent.includes('feat/WI-EXPORT'), 'meta must include branch')
   assert.ok(meta1.textContent.includes('codex'), 'meta must include host')
+  assert.equal(meta1.textContent.includes('H-needs-1'), false, 'raw H-id must be demoted out of top meta')
+  assert.equal(meta1.textContent.includes('feat/WI-EXPORT'), false, 'raw branch must be demoted out of top meta')
 
   // 3. Full untruncated context strip + dirty file note + related decisions
   const ctx1 = card1.querySelector('.wbq-ctx')!
@@ -1977,7 +1976,10 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
   // Single collapsible context disclosure
   const ctxDets = card1.querySelectorAll('details.wbq-ctx-det')
   assert.equal(ctxDets.length, 1)
-  assert.ok(ctxDets[0].textContent.includes('查看执行上下文与原文'), 'ctx details summary')
+  assert.ok(ctxDets[0].textContent.includes('技术标识与证据'), 'ctx details summary')
+  assert.ok(ctxDets[0].textContent.includes('H-needs-1'), 'ctx details keeps raw H-needs-1')
+  assert.ok(ctxDets[0].textContent.includes('WI-EXPORT'), 'ctx details keeps raw WI-EXPORT')
+  assert.ok(ctxDets[0].textContent.includes('feat/WI-EXPORT'), 'ctx details keeps raw branch')
   assert.ok(ctxDets[0].textContent.includes('已核对现有导出服务'), 'ctx details done')
   assert.ok(ctxDets[0].textContent.includes('src/export.py:42'), 'ctx details evidence')
 
@@ -2164,7 +2166,7 @@ test('WI-74b49af0: work-items.html agents view keeps real work_item.title and su
     },
     sessionStorage: { getItem: () => null, setItem() {} },
     document: { createElement: () => ({}), createTextNode: () => ({}), body: {} },
-    Node: function Node() {},
+    Node: { [Symbol.hasInstance]: (x: unknown) => Boolean(x && typeof x === 'object' && 'nodeType' in (x as Record<string, unknown>)) },
     Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
     parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
     setInterval: () => 0, clearInterval() {}, setTimeout: () => 0, clearTimeout() {},
@@ -3211,4 +3213,490 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   assert.equal(watched, navCtx.latest, 'WBData.watch must immediately replay cached latest snapshot')
   assert.equal(fleetSeen, navCtx.latest, 'WBData.watch with cached latest must invoke renderFleet')
   assert.equal(runningEl.textContent, '1', 'WBData.watch with cached latest must update running count')
+
+test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref_map XSS safety, WI-6cd09c65 outcome, batch recommend guardrail, archive lane', async () => {
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  assert.equal(qJs.includes('不自动重跑'), false, 'H4 rework copy must reflect auto-rework (D-953158a0)')
+  assert.ok(navJs.includes("q.lane === 'owner'"), 'nav.js fallback badge count must count only owner lane')
+
+  type El = {
+    nodeType: number
+    tagName: string
+    className: string
+    textContent: string
+    hidden: boolean
+    open: boolean
+    checked: boolean
+    disabled: boolean
+    value: string
+    dataset: Record<string, string>
+    attrs: Record<string, string>
+    style: Record<string, string>
+    children: El[]
+    parentNode: El | null
+    listeners: Record<string, Array<(e?: unknown) => unknown>>
+    classList: {
+      add: (...c: string[]) => void
+      remove: (...c: string[]) => void
+      toggle: (c: string, f?: boolean) => void
+      contains: (c: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    getAttribute: (k: string) => string | null
+    append: (...nodes: unknown[]) => void
+    prepend: (...nodes: unknown[]) => void
+    replaceChildren: (...nodes: unknown[]) => void
+    remove: () => void
+    addEventListener: (ev: string, fn: (e?: unknown) => unknown) => void
+    click: () => void
+    focus: () => void
+    scrollIntoView: () => void
+    closest: (sel: string) => El | null
+    querySelector: (sel: string) => El | null
+    querySelectorAll: (sel: string) => El[]
+    contains: (n: unknown) => boolean
+    getClientRects: () => Array<Record<string, number>>
+    get isConnected(): boolean
+  }
+
+  const matchesSel = (el: El, sel: string): boolean => {
+    if (el.nodeType !== 1) return false
+    const tagM = sel.match(/^[a-zA-Z0-9-]+/)
+    if (tagM && el.tagName.toLowerCase() !== tagM[0].toLowerCase()) return false
+    const clsMatches = sel.match(/\.[a-zA-Z0-9_-]+/g) || []
+    for (const c of clsMatches) if (!el.classList.contains(c.slice(1))) return false
+    const attrRe = /\[([a-zA-Z0-9_-]+)(?:="([^"]*)")?\]/g
+    let am: RegExpExecArray | null
+    while ((am = attrRe.exec(sel)) !== null) {
+      const val = am[1].startsWith('data-')
+        ? el.dataset[am[1].slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())]
+        : el.attrs[am[1]]
+      if (am[2] === undefined) {
+        if (val === undefined) return false
+      } else if (String(val) !== am[2]) return false
+    }
+    return true
+  }
+
+  const makeEl = (tag: string, nodeType = 1): El => {
+    const el: El = {
+      nodeType,
+      tagName: tag.toUpperCase(),
+      className: '',
+      _text: '',
+      hidden: false,
+      open: false,
+      checked: false,
+      disabled: false,
+      value: '',
+      dataset: {},
+      attrs: {},
+      style: {},
+      children: [],
+      parentNode: null,
+      listeners: {},
+      get isConnected() { return true },
+      get textContent(): string {
+        if (this.children.length) return this.children.map((c) => c.textContent).join('')
+        return (this as unknown as { _text: string })._text || ''
+      },
+      set textContent(v: string) {
+        this.children = []
+        ;(this as unknown as { _text: string })._text = v == null ? '' : String(v)
+      },
+      classList: {
+        add(...cs: string[]) {
+          const s = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cs) s.add(c)
+          el.className = [...s].join(' ')
+        },
+        remove(...cs: string[]) {
+          const rem = new Set(cs)
+          el.className = el.className.split(/\s+/).filter((c) => c && !rem.has(c)).join(' ')
+        },
+        toggle(c: string, force?: boolean) {
+          const next = force === undefined ? !el.classList.contains(c) : Boolean(force)
+          if (next) el.classList.add(c)
+          else el.classList.remove(c)
+        },
+        contains(c: string) {
+          return el.className.split(/\s+/).includes(c)
+        }
+      },
+      setAttribute(k: string, v: string) {
+        el.attrs[k] = String(v)
+        if (k === 'class') el.className = String(v)
+        if (k === 'value') el.value = String(v)
+        if (k.startsWith('data-')) el.dataset[k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase())] = String(v)
+      },
+      getAttribute(k: string) {
+        return Object.prototype.hasOwnProperty.call(el.attrs, k) ? el.attrs[k] : null
+      },
+      append(...nodes: unknown[]) {
+        for (const n of nodes.flat(Infinity)) {
+          if (n == null || n === false) continue
+          if (typeof n === 'object' && (n as El).tagName === '#FRAGMENT') {
+            el.append(...(n as El).children)
+          } else if (typeof n === 'object') {
+            ;(n as El).parentNode = el
+            el.children.push(n as El)
+          } else {
+            const t = makeEl('#text', 3)
+            ;(t as unknown as { _text: string })._text = String(n)
+            t.parentNode = el
+            el.children.push(t)
+          }
+        }
+      },
+      prepend(...nodes: unknown[]) {
+        for (const n of [...nodes].reverse()) {
+          if (!n || typeof n !== 'object') continue
+          ;(n as El).parentNode = el
+          el.children.unshift(n as El)
+        }
+      },
+      replaceChildren(...nodes: unknown[]) {
+        el.children = []
+        ;(el as unknown as { _text: string })._text = ''
+        el.append(...nodes)
+      },
+      remove() {
+        if (el.parentNode) el.parentNode.children = el.parentNode.children.filter((c) => c !== el)
+        el.parentNode = null
+      },
+      addEventListener(ev: string, fn: (e?: unknown) => unknown) {
+        ;(el.listeners[ev] ||= []).push(fn)
+      },
+      click() {
+        const ev = { target: el, preventDefault() {}, stopPropagation() {} }
+        if (el.tagName === 'INPUT' && el.attrs.type === 'checkbox') el.checked = !el.checked
+        for (const fn of el.listeners.click || []) fn(ev)
+        if (el.tagName === 'INPUT' && el.attrs.type === 'checkbox') {
+          for (const fn of el.listeners.change || []) fn(ev)
+        }
+      },
+      focus() {},
+      scrollIntoView() {},
+      closest(sel: string) {
+        let cur: El | null = el
+        while (cur) {
+          if (matchesSel(cur, sel)) return cur
+          cur = cur.parentNode
+        }
+        return null
+      },
+      querySelector(sel: string) {
+        return el.querySelectorAll(sel)[0] || null
+      },
+      querySelectorAll(sel: string) {
+        const parts = sel.trim().split(/\s+/)
+        if (parts.length > 1) {
+          let pool: El[] = [el]
+          for (const p of parts) {
+            const next: El[] = []
+            for (const node of pool) next.push(...node.querySelectorAll(p))
+            pool = [...new Set(next)]
+          }
+          return pool
+        }
+        const out: El[] = []
+        const walk = (n: El) => {
+          for (const c of n.children) {
+            if (matchesSel(c, sel)) out.push(c)
+            walk(c)
+          }
+        }
+        walk(el)
+        return out
+      },
+      contains(n: unknown) {
+        if (n === el) return true
+        return el.querySelectorAll('*').includes(n as El)
+      },
+      getClientRects() { return [{ width: 100, height: 20 }] }
+    } as unknown as El
+    return el
+  }
+
+  const body = makeEl('body')
+  const posted: Array<{ url: string; body: unknown }> = []
+  const storage = new Map<string, string>()
+  const win: Record<string, unknown> = {
+    location: { search: '', pathname: '/decide.html', hash: '' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) },
+    },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    history: { replaceState() {} },
+    getComputedStyle: () => ({ overflowY: 'visible' }),
+    CSS: { escape: (s: string) => s },
+    document: {
+      body,
+      activeElement: null,
+      createElement: (tag: string) => makeEl(tag, 1),
+      createTextNode: (t: string) => {
+        const n = makeEl('#text', 3)
+        ;(n as unknown as { _text: string })._text = String(t)
+        return n
+      },
+      createDocumentFragment: () => makeEl('#fragment', 11),
+      addEventListener() {},
+      querySelectorAll: (s: string) => body.querySelectorAll(s),
+    },
+    Node: { [Symbol.hasInstance]: (x: unknown) => Boolean(x && typeof x === 'object' && 'nodeType' in (x as Record<string, unknown>)) },
+    WBRequest: async (url: string, opts: { body?: string }) => {
+      const parsed = opts?.body ? JSON.parse(opts.body) : null
+      posted.push({ url, body: parsed })
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: ((parsed?.answers || []) as Array<{ id: string }>).map((a) => ({ id: a.id, ok: true, status: 'answered' }))
+        })
+      }
+    },
+    WBData: { changed: async () => true },
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
+    URLSearchParams, parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setInterval: () => 0, clearInterval: () => {}, setTimeout, clearTimeout,
+    addEventListener: () => {}, removeEventListener: () => {},
+  }
+  win.window = win
+  win.globalThis = win
+  vm.runInNewContext(qJs, win, { filename: 'questions.js' })
+  const WBQ = win.WBQuestions as {
+    mount: (c: El, d: unknown, o: unknown) => { root: El; list: El; head: El; sheetEl: El | null }
+    count: (d: unknown) => number
+  }
+
+  const data = {
+    generated_at: '2026-12-29T06:00:00Z',
+    ref_map: {
+      'D-1234abcd': { title: '决策：<script>alert(1)</script>工作台收敛', kind: 'decision', status: 'active', summary: '安全渲染测试' },
+      'WI-11112222': { title: '示例商城导出优化', kind: 'feature', status: 'done', summary: '' },
+    },
+    archive: [
+      { id: 'H-old-1', kind: 'hitl', gate: 'H4', title: 'Branch ready for WI-11112222', answer: 'accept', answer_text: '已合入主干', closed_at: '2026-12-28T10:00:00Z' },
+      { id: 'WI-old-2', kind: 'improvement', title: '旧归档工作项', status: 'done', updated_at: '2026-12-27T08:00:00Z' },
+    ],
+    questions: [
+      // Safe H6 in loome scope
+      {
+        id: 'H-safe-1',
+        status: 'open',
+        gate: 'H6',
+        lane: 'owner',
+        scope: { id: 'repo:loome', label: 'loome', kind: 'repo' },
+        labels: ['loome', '方案决策'],
+        batch_eligible: true,
+        batch_block_reason: null,
+        hard_gate: false,
+        recommended: 'answer and continue',
+        title: 'WI-11112222 · Run r-1 waits for answer',
+        body: 'details',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-28T01:00:00Z',
+        updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-1' },
+        outcome: {
+          structured: true,
+          outcome: 'needs_decision',
+          summary: '依赖 D-1234abcd 决策确认。',
+          needs: [{ id: 'q1', question: '是否采用方案 A？', options: ['方案 A', '方案 B'], recommended: '方案 A' }]
+        },
+        context: { run: { run_id: 'r-1', status: 'manual', task_title: 'WI-11112222 · 优化导出缓存策略' } }
+      },
+      // Irreversible H6 (H-c9109479) in loome scope -> MUST be auto-skipped!
+      {
+        id: 'H-c9109479',
+        status: 'open',
+        gate: 'H6',
+        lane: 'owner',
+        scope: { id: 'repo:loome', label: 'loome', kind: 'repo' },
+        labels: ['loome', '含高风险/不可逆'],
+        batch_eligible: false,
+        batch_block_reason: '含不可逆或权限门禁子题，需人工单独确认',
+        hard_gate: false,
+        recommended: 'answer and continue',
+        title: '测试库硬沙箱清理',
+        body: 'details',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-28T02:00:00Z',
+        updated_at: '2026-12-28T02:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-2' },
+        outcome: {
+          structured: true,
+          summary: '需确认是否删除实库测试残留。',
+          needs: [{ id: 'q1', question: '是否清理实库 loome.db？', options: ['批准清理', '暂不清理'], recommended: '批准清理' }]
+        },
+        context: { run: { run_id: 'r-2', status: 'manual', task_title: 'WI-6b102e63 · 实库清理审批' } }
+      },
+      // WI-6cd09c65 ops_error H4 card -> excluded from owner badge, shown in ops lane with full outcome & no blanket 资料不足!
+      {
+        id: 'H-3f67c6ab',
+        status: 'open',
+        gate: 'H4',
+        lane: 'ops',
+        scope: { id: 'repo:loome', label: 'loome', kind: 'repo' },
+        labels: ['loome', '流程异常'],
+        batch_eligible: false,
+        batch_block_reason: '流程异常，归入 ops 通道单独处理',
+        hard_gate: false,
+        recommended: null,
+        title: 'Branch ready for WI-6cd09c65',
+        body: 'done',
+        choices: ['accept', 'rework'],
+        created_at: '2026-12-24T13:00:00Z',
+        updated_at: '2026-12-24T13:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-3', failure_code: 'review_malformed' },
+        review: { status: 'ops_error', code: 'malformed', reason: '评审器输出格式异常（未返回合法 JSON 结论）', must_fix_count: 0, must_fix_summary: [] },
+        apply_status: { state: 'warning', code: 'review_malformed', reason: '评审器输出格式异常（未返回合法 JSON 结论）' },
+        git_stats: [{ repo: 'loome', commit: '6b24fe41234', files_changed: 3, insertions: 42, deletions: 7 }],
+        outcome: {
+          structured: true,
+          outcome: 'done',
+          summary: '已完成钉钉自动回话白名单扩展。',
+          done: ['新增 fail-closed check_auto_reply_allowlist']
+        },
+        context: {
+          triage: { task: 'AI 自动回话白名单', queue: 'ops', sufficient: false, missing_fields: ['git_stats'] },
+          run: { run_id: 'r-3', status: 'manual', task_title: 'WI-6cd09c65 · 自动回话白名单' }
+        }
+      },
+      // Separate scope item in demo_service
+      {
+        id: 'H-cp-1',
+        status: 'open',
+        gate: 'H6',
+        lane: 'owner',
+        scope: { id: 'repo:demo_service', label: 'demo_service', kind: 'repo' },
+        labels: ['demo_service'],
+        batch_eligible: true,
+        recommended: 'answer and continue',
+        title: '课程计划字段确认',
+        body: '',
+        choices: ['answer and continue', 'keep folder'],
+        created_at: '2026-12-28T03:00:00Z',
+        updated_at: '2026-12-28T03:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-4' },
+        outcome: {
+          structured: true,
+          summary: '需确认课程字段默认值',
+          needs: [{ id: 'c1', question: '默认值选什么？', options: ['0', '1'], recommended: '0' }]
+        },
+        context: { run: { run_id: 'r-4', status: 'manual', task_title: '课程字段默认值' } }
+      },
+      // Info notice -> excluded from owner badge
+      {
+        id: 'H-notice-1',
+        status: 'open',
+        lane: 'info',
+        title: '通知测试',
+        body: '无需操作',
+        choices: [],
+        created_at: '2026-12-28T04:00:00Z',
+        origin: { kind: 'notice' }
+      }
+    ]
+  }
+
+  // 1. Topbar badge counts ONLY true owner items (H-safe-1, H-c9109479, H-cp-1 = 3; excludes ops H-3f67c6ab & info H-notice-1)
+  assert.equal(WBQ.count(data), 3, 'red badge must count only owner lane items')
+
+  const container = makeEl('div')
+  body.append(container)
+  const inst = WBQ.mount(container, data, { mode: 'inline', outline: false, keyboard: false })
+
+  // 2. Unified top filter bar defaults to owner lane with correct counts
+  assert.ok(inst.head.querySelector('.wbq-filterbar'), 'must render unified top filterbar')
+  assert.equal(inst.head.querySelector('.wbq-lane-btn[data-lane="owner"]')!.getAttribute('aria-pressed'), 'true')
+  assert.ok(inst.head.querySelector('.wbq-lane-btn[data-lane="ops"]')!.textContent.includes('1'))
+  assert.ok(inst.head.querySelector('.wbq-lane-btn[data-lane="archive"]')!.textContent.includes('2'))
+
+  // 3. Leading raw ID stripped from card title + ref_map rendered safely (no XSS HTML element created)
+  const safeCard = inst.list.querySelector('.wbq-card[data-id="H-safe-1"]')!
+  assert.equal(safeCard.querySelector('.wbq-what')!.textContent.startsWith('WI-11112222'), false, 'leading raw ID must be stripped from title')
+  const refChip = safeCard.querySelector('.wbq-ref[data-ref="D-1234abcd"]')!
+  assert.ok(refChip, 'inline ref_map chip must render')
+  assert.ok(refChip.textContent.includes('<script>alert(1)</script>'), 'untrusted ref_map text must stay literal textContent')
+  assert.equal(refChip.querySelectorAll('script').length, 0, 'ref_map must never create <script> DOM elements')
+
+  // 4. Scope filtering narrows to loome (2 items: 1 eligible + 1 blocked H-c9109479)
+  const loomePill = inst.head.querySelector('.wbq-scope-pill[data-scope="repo:loome"]')!
+  loomePill.click()
+  assert.equal(inst.list.querySelectorAll('.wbq-card').length, 2)
+  const bbar = inst.head.querySelector('.wbq-batchbar')!
+  assert.ok(bbar.textContent.includes('1 条可安全按推荐处理'))
+  assert.ok(bbar.textContent.includes('1 条需人工确认或缺少安全推荐，将自动跳过'))
+
+  // 5. Batch recommend preview sheet: Group A checked, Group B (H-c9109479) NEVER auto-checked!
+  bbar.querySelector('.wbq-batchbar-go')!.click()
+  const sheet = inst.sheetEl!
+  assert.ok(sheet, 'batch preview sheet must open')
+  const groupA = sheet.querySelectorAll('.wbq-batch-a')
+  const groupB = sheet.querySelector('.wbq-batch-b')!
+  assert.equal(groupA.length, 1, 'only safe item in Group A')
+  assert.equal(groupA[0].querySelector('input')!.checked, true, 'Group A checked by default')
+  assert.ok(groupB.textContent.includes('实库清理审批'), 'H-c9109479 must be in Group B skipped list')
+  assert.equal(groupB.querySelectorAll('input').length, 0, 'Group B must never have an auto-checked checkbox')
+  assert.ok(groupB.textContent.includes('含不可逆或权限门禁子题'), 'must display batch_block_reason')
+
+  // Confirm submit calls POST /api/answer with structured answers ONLY for safe item
+  sheet.querySelector('.wbq-sfoot .wbq-primary')!.click()
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(posted.length, 1)
+  assert.deepEqual(posted[0].body, {
+    answers: [{
+      id: 'H-safe-1',
+      choice: 'answer and continue',
+      expect_updated_at: '2026-12-28T01:00:00Z',
+      answers: { q1: '方案 A' }
+    }]
+  })
+
+  // Close sheet & switch to ops lane -> verify WI-6cd09c65 shows full outcome, ops_error, missing_fields, git_stats, NO 资料不足!
+  sheet.querySelector('.wbq-sfoot .wbq-primary')!.click()
+  inst.head.querySelector('.wbq-lane-btn[data-lane="ops"]')!.click()
+  const opsCard = inst.list.querySelector('.wbq-card[data-id="H-3f67c6ab"]')!
+  assert.ok(opsCard, 'H-3f67c6ab must appear in ops lane')
+  assert.equal(opsCard.textContent.includes('资料不足'), false, 'must NOT blanket-mask with 资料不足 when outcome exists')
+  assert.ok(opsCard.textContent.includes('已完成钉钉自动回话白名单扩展'), 'outcome.summary must be visible')
+  assert.ok(opsCard.textContent.includes('新增 fail-closed check_auto_reply_allowlist'), 'outcome.done must be visible')
+  assert.ok(opsCard.textContent.includes('评审异常'), 'ops_error review badge must be distinct')
+  assert.ok(opsCard.textContent.includes('评审器输出格式异常'), 'ops_error reason must be visible')
+  assert.ok(opsCard.textContent.includes('代码变更统计'), 'missing_fields hint must be visible')
+  assert.ok(opsCard.textContent.includes('6b24fe4'), 'structured git_stats commit must be visible')
+
+  // 6. Switch to archive lane -> renders real data.archive with inline ref_map chip
+  inst.head.querySelector('.wbq-lane-btn[data-lane="archive"]')!.click()
+  const archRows = inst.list.querySelectorAll('.wbq-archive-row')
+  assert.equal(archRows.length, 2, 'must render data.archive items')
+  assert.ok(archRows[0].textContent.includes('示例商城导出优化'), 'archive row resolves WI-11112222 via ref_map')
+
+  // 7. Regression checks for review must-fix items:
+  // (a) WBQuestions.pending excludes ops & info just like count()
+  const pending = (WBQ as unknown as { pending: (d: unknown) => Array<{ id: string }> }).pending(data)
+  assert.deepEqual(Array.from(pending.map((p) => p.id)).sort(), ['H-c9109479', 'H-cp-1', 'H-safe-1'])
+  // (b) Archive search with no matches does not fall back to history
+  const dataWithHist = Object.assign({}, data, { triage: { history: [{ id: 'OLD-1', task: '不应出现的旧记录', note: '' }] } })
+  const c2 = makeEl('div')
+  body.append(c2)
+  const inst2 = WBQ.mount(c2, dataWithHist, { mode: 'inline', outline: false, keyboard: false })
+  inst2.head.querySelector('.wbq-lane-btn[data-lane="archive"]')!.click()
+  const sIn = inst2.head.querySelector('.wbq-search')!
+  sIn.value = 'ZZZZ-NOMATCH'
+  for (const fn of sIn.listeners.input || []) fn({ target: sIn })
+  assert.equal(inst2.list.querySelectorAll('.wbq-archive-row').length, 0)
+  assert.equal(inst2.list.textContent.includes('不应出现的旧记录'), false)
+  // (c) hard_gate: true overrides mistaken batch_eligible: true
+  const dataHardGate = Object.assign({}, data, {
+    questions: [Object.assign({}, data.questions[0], { id: 'H-hg', hard_gate: true, batch_eligible: true })]
+  })
+  const c3 = makeEl('div')
+  body.append(c3)
+  const inst3 = WBQ.mount(c3, dataHardGate, { mode: 'inline', outline: false, keyboard: false })
+  assert.ok(inst3.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
 })

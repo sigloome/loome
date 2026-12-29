@@ -140,7 +140,15 @@
   let err = null, retrying = false;
   function countQuestions(d) {
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
-    return (d.questions || []).filter(q => q.status === 'open' && (q.choices || []).length).length;
+    return (d.questions || []).filter(q => {
+      if (q.status !== 'open' || !(q.choices || []).length) return false;
+      const triQ = q.context && q.context.triage && q.context.triage.queue;
+      if (triQ === 'internal' || triQ === 'restricted' || triQ === 'ops') return false;
+      if (q.lane) return q.lane === 'owner';
+      if (q.review && q.review.status === 'ops_error') return false;
+      if (q.origin && q.origin.failure_code === 'review_malformed') return false;
+      return true;
+    }).length;
   }
   function updateCounts(d) {
     const nq = countQuestions(d);

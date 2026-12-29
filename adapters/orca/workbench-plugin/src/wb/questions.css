@@ -634,3 +634,209 @@ button.wbq-chip.ask:hover:not(:disabled) { color: var(--q-blue); border-color: v
   .wbq-ask-row input, .wbq-ask-row textarea { width: 100%; min-width: 0; }
   .wbq-chat-in { width: 100%; }
 }
+
+/* Unified top filter bar (D-ad2f1c9b) */
+.wbq-filterbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  padding-bottom: 8px;
+}
+.wbq-frow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  min-width: 0;
+}
+.wbq-frow-lanes {
+  border-bottom: 1px solid var(--q-line);
+  padding-bottom: 2px;
+}
+.wbq-frow-lanes .wbq-lanes {
+  gap: clamp(6px, 1.5vw, 18px);
+  flex-wrap: wrap;
+}
+.wbq-frow-lanes .wbq-lanes button {
+  padding: 6px 2px 7px;
+  font-size: 12.5px;
+}
+.wbq-lanes .wbq-lane-btn.lane-ops span {
+  background: var(--q-amber-bg);
+  color: var(--q-amber);
+}
+.wbq-scopes {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  flex: 1 1 240px;
+}
+.wbq-scope-pill {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1px solid var(--q-line);
+  background: var(--q-bg);
+  color: var(--q-ink2);
+  border-radius: 999px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  transition: border-color .12s, background .12s, color .12s;
+}
+.wbq-scope-pill:hover { border-color: var(--q-line2); color: var(--q-ink); }
+.wbq-scope-pill.on { border-color: var(--q-blue); background: var(--q-blue-bg); color: var(--q-blue); font-weight: 600; }
+.wbq-scope-n {
+  font-family: var(--q-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: .8;
+}
+.wbq-ftools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+.wbq-safe-toggle {
+  appearance: none;
+  border: 1px solid var(--q-line2);
+  background: var(--q-bg);
+  color: var(--q-ink2);
+  border-radius: 6px;
+  padding: 4px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.wbq-safe-toggle:hover { border-color: var(--q-green); color: var(--q-ink); }
+.wbq-safe-toggle.on { border-color: var(--q-green); background: var(--q-green-bg); color: var(--q-green); font-weight: 600; }
+.wbq-search {
+  font: inherit;
+  font-size: 12px;
+  padding: 4px 9px;
+  border: 1px solid var(--q-line2);
+  border-radius: 6px;
+  background: var(--q-bg);
+  color: var(--q-ink);
+  min-width: 160px;
+  width: 210px;
+  max-width: 100%;
+}
+.wbq-search:focus { outline: none; border-color: var(--q-blue); }
+
+/* Contextual batch recommend bar */
+.wbq-batchbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 11px;
+  border: 1px solid color-mix(in srgb, var(--q-blue) 30%, var(--q-line));
+  border-radius: 8px;
+  background: var(--q-blue-bg);
+  font-size: 12px;
+}
+.wbq-batchbar-msg { color: var(--q-ink); font-weight: 500; min-width: 0; }
+.wbq-batchbar-go { white-space: nowrap; padding: 5px 12px; font-size: 12px; }
+
+/* 4-section breadcrumb + inline ref_map chips */
+.wbq-crumb {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 5px;
+  margin-bottom: 5px;
+  font-size: 11px;
+  color: var(--q-ink3);
+}
+.wbq-scope-badge {
+  font-weight: 600;
+  color: var(--q-ink2);
+  background: var(--q-bg2);
+  border: 1px solid var(--q-line);
+  border-radius: 4px;
+  padding: 0 6px;
+  line-height: 17px;
+}
+.wbq-crumb-sep { opacity: .6; }
+.wbq-crumb-parent { color: var(--q-ink2); }
+.wbq-crumb-kind { color: var(--q-ink3); }
+.wbq-lbl-chip { font-size: 10.5px; padding: 0 5px; line-height: 16px; margin-left: 0; }
+
+.wbq-ref {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 4px;
+  padding: 0 5px;
+  margin: 0 1px;
+  border-radius: 4px;
+  background: var(--q-bg2);
+  border: 1px solid var(--q-line);
+  font-size: .92em;
+  line-height: 1.45;
+  vertical-align: baseline;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.wbq-ref-t { color: var(--q-ink); font-weight: 500; min-width: 0; }
+.wbq-ref-id { color: var(--q-ink3); font-size: .85em; }
+
+/* Structured review / apply_status / missing_fields / git_stats */
+.wbq-rev-banner {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0;
+  padding: 7px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--q-line);
+  background: var(--q-bg2);
+  font-size: 12px;
+}
+.wbq-rev-banner.ops { border-color: var(--q-amber-line); background: var(--q-amber-bg); }
+.wbq-rev-banner.bad { border-color: var(--q-red-line); background: var(--q-red-bg); }
+.wbq-rev-banner.ok { border-color: color-mix(in srgb, var(--q-green) 35%, var(--q-line)); background: var(--q-green-bg); }
+.wbq-rev-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.wbq-rev-reason { color: var(--q-ink); }
+.wbq-mustfix { margin: 2px 0 0; padding-left: 18px; color: var(--q-ink); font-size: 12px; }
+.wbq-failcode { font-size: 11px; }
+.wbq-miss-hints { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; margin: 4px 0 6px; font-size: 11.5px; }
+.wbq-gitstats { display: flex; align-items: flex-start; gap: 6px; margin: 4px 0 6px; font-size: 11.5px; }
+.wbq-gitstats-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; color: var(--q-ink2); }
+
+/* Archive rows */
+.wbq-arch-kind {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--q-bg2);
+  color: var(--q-ink2);
+  border: 1px solid var(--q-line);
+  flex: none;
+}
+.wbq-arch-kind.hitl { color: var(--q-blue); background: var(--q-blue-bg); border-color: transparent; }
+.wbq-arch-kind.wi { color: var(--q-green); background: var(--q-green-bg); border-color: transparent; }
+.wbq-arch-title { flex: 1 1 200px; min-width: 0; }
+.wbq-srow-top { display: flex; align-items: center; gap: 8px; }
+.wbq-tech > summary { color: var(--q-ink3); font-size: 11.5px; }
+.wbq-fill-rec { padding: 2px 8px; font-size: 11px; }
+
+@media(max-width: 480px) {
+  .wbq-ftools { width: 100%; margin-left: 0; }
+  .wbq-search { width: 100%; min-width: 0; }
+  .wbq-batchbar { padding: 7px 9px; }
+  .wbq-batchbar-go { width: 100%; }
+  .wbq-frow-lanes .wbq-lanes { gap: 4px 8px; }
+  .wbq-frow-lanes .wbq-lanes button { font-size: 11.5px; padding: 5px 1px; }
+}
