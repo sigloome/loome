@@ -189,11 +189,34 @@ class StructuredHitlTests(unittest.TestCase):
                 self.assertEqual(child["review_status"], "fail")
                 self.assertEqual(child["review_verdict"], "ops_error")
                 self.assertEqual(child["review"]["status"], "ops_error")
+                self.assertEqual(snap["h4_groups"][0]["summary"]["review"], "ops_error")
 
-    def test_authoring_guidelines_present(self):
-        self.assertIn("plain human language", hitl.HITL_AUTHORING_GUIDELINES)
-        self.assertIn("git_stats", hitl.HITL_AUTHORING_GUIDELINES)
-        self.assertIn("denials", structured_hitl.HITL_AUTHORING_GUIDELINES)
+    def test_persisted_verdict_precedence_and_state_root_none_path_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp)
+            rev_dir = sr / "local" / "autopilot" / "reviews"
+            rev_dir.mkdir(parents=True)
+            (rev_dir / "mf.json").write_text(
+                json.dumps({"code": "must_fix", "verdict": {"must_fix": [{"location": "x.py:1", "issue": "bug"}]}}),
+                encoding="utf-8",
+            )
+            run = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/mf.json"}}}
+            # Persisted must_fix MUST override stale item['review'] claiming pass
+            res = acceptance._extract_review_details(
+                run, item={"review": {"status": "pass", "code": "clean"}}, state_root=sr
+            )
+            self.assertEqual(res["review_status"], "fail")
+            self.assertEqual(res["review_verdict"], "must_fix")
+            self.assertEqual(res["review"]["must_fix_count"], 1)
+
+            # Unsafe relative/absolute rev_path must be rejected even when state_root is None
+            for bad_path in ("../../outside.json", "/etc/passwd"):
+                bad_run = {"start_args": {"autopilot": {"review": bad_path}}}
+                bad_res = acceptance._extract_review_details(
+                    bad_run, item={"review": {"status": "pass", "code": "clean"}}, state_root=None
+                )
+                self.assertEqual(bad_res["review_status"], "unknown")
+                self.assertNotIn("review_path", bad_res)
 
 
 if __name__ == "__main__":

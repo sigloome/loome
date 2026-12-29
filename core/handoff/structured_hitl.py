@@ -31,19 +31,6 @@ OPS_ERROR_REASONS = {
     "unavailable": "评审器暂不可用",
 }
 
-# Shared prompt instruction for agents/workers authoring HITL items.
-HITL_AUTHORING_GUIDELINES = (
-    "When authoring HITL fields for the owner (title, question, why, summary): "
-    "always name the referenced task, decision, repository or file in plain human language first "
-    "rather than using bare IDs alone (for example, write '决策：工作台单源收口 (D-xxxx)' instead of 'D-xxxx'). "
-    "Emit structured fields directly instead of expecting consumers to parse markdown prose: "
-    "`denials` (only real permission gate denials: [{tool, denial_class, source, command_prefix|path|url|detail}]), "
-    "`apply_status` ({state, code, reason, detail, reasons, review_must_fix, safety_paths, not_applied}), "
-    "`review` ({status, code, reason, must_fix_count, must_fix_summary, detail}), and "
-    "`git_stats` ([{repo, commit, branch, files_changed, insertions, deletions, shortstat}])."
-)
-
-
 def classify_review_code(code: str | None) -> str:
     """Canonical review code -> status mapping shared across hitl, acceptance and feed."""
     if not isinstance(code, str):
@@ -119,7 +106,7 @@ def normalize_apply_status(value: Any, redact: Callable[[Any, int], str]) -> dic
     """Normalize structured apply/merge status object `{code, reason, detail, ...}`."""
     if not isinstance(value, dict):
         return None
-    code = _clean_str(value.get("code"), redact, 80)
+    code = _clean_str(value.get("code"), redact, 80).lower()
     reason = _clean_str(value.get("reason"), redact, 300)
     detail = _clean_str(value.get("detail"), redact, 400)
     raw_state = _clean_str(value.get("state"), redact, 40).lower()
@@ -157,7 +144,7 @@ def normalize_review(value: Any, redact: Callable[[Any, int], str]) -> dict[str,
         return None
     code = _clean_str(value.get("code"), redact, 80).lower() or None
     raw_status = _clean_str(value.get("status"), redact, 40).lower()
-    if raw_status in REVIEW_STATUSES:
+    if raw_status in REVIEW_STATUSES and raw_status != "unknown":
         status = raw_status
     else:
         status = classify_review_code(code)
@@ -200,7 +187,8 @@ def normalize_git_stats(value: Any, redact: Callable[[Any, int], str]) -> list[d
             cleaned = _clean_str(entry.get(key), redact, 200)
             if cleaned:
                 item[key] = cleaned
-        if "commits_ahead" in entry and not isinstance(entry.get("commits_ahead"), bool):
-            item["commits_ahead"] = _clean_int(entry.get("commits_ahead"))
+        ca = entry.get("commits_ahead")
+        if isinstance(ca, (int, float)) and not isinstance(ca, bool) and math.isfinite(ca):
+            item["commits_ahead"] = max(0, int(ca))
         out.append(item)
     return out

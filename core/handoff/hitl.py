@@ -54,8 +54,6 @@ from core.handoff import structured_hitl as structured_mod  # noqa: E402
 from core.handoff.drafts import HandoffError  # noqa: E402
 from core.workflow import wake as wake_mod  # noqa: E402
 
-HITL_AUTHORING_GUIDELINES = structured_mod.HITL_AUTHORING_GUIDELINES
-
 signals_mod = drafts_mod.signals_mod
 
 HITL_DIRNAME = "hitl"

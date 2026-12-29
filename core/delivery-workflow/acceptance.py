@@ -469,26 +469,39 @@ def _extract_review_detail(run: dict | None, state_root: Path | str | None = Non
     return empty_res
 
 
+def _is_relative_safe(rel_path: str | None) -> bool:
+    if not isinstance(rel_path, str) or not rel_path.strip():
+        return False
+    rel = Path(rel_path.strip())
+    return not rel.is_absolute() and ".." not in rel.parts
+
+
 def _extract_review_details(
     run: dict | None,
     item: dict | None = None,
     state_root: Path | str | None = None,
 ) -> dict:
-    """Extract normalized review metadata, keeping `review_status` compatible with legacy UI while
-    emitting structured `review` (`status: ops_error` for infra/format errors) and `review_verdict`."""
+    """Extract normalized review metadata, keeping persisted review verdict authoritative
+    over item['review'] and preserving legacy review_status='fail' for ops_error."""
     ap = _autopilot_of_run(run)
     rev_path = ap.get("review")
     empty_review = {"status": "unknown", "code": None, "reason": "", "must_fix_count": 0, "must_fix_summary": []}
-    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
-        return {"review_status": "unknown", "review": empty_review}
+    if isinstance(rev_path, str) and rev_path.strip():
+        if not _is_relative_safe(rev_path) or (state_root is not None and not _is_review_path_safe(state_root, rev_path)):
+            return {"review_status": "unknown", "review": empty_review}
 
     pre = ap.get("pre_review") if isinstance(ap.get("pre_review"), dict) else {}
     outcome = (item or {}).get("outcome") if isinstance((item or {}).get("outcome"), dict) else {}
     binding = (item or {}).get("binding") if isinstance((item or {}).get("binding"), dict) else {}
     details: dict = {}
 
-    norm_item_review = structured_mod.normalize_review((item or {}).get("review"), hitl_mod.redact)
-    review_obj = norm_item_review if (norm_item_review and norm_item_review.get("status") != "unknown") else _extract_review_detail(run, state_root=state_root)
+    # Persisted apply_review verdict file is authoritative when present; fall back to item['review'].
+    file_review = _extract_review_detail(run, state_root=state_root)
+    if file_review.get("status") != "unknown":
+        review_obj = file_review
+    else:
+        norm_item_review = structured_mod.normalize_review((item or {}).get("review"), hitl_mod.redact)
+        review_obj = norm_item_review if (norm_item_review and norm_item_review.get("status") != "unknown") else file_review
     details["review"] = review_obj
 
     r_status = review_obj.get("status") or "unknown"
@@ -750,7 +763,7 @@ def group_h4_items(
             "total_active": len(grp["items"]),
             "total_superseded": len(grp["superseded_ids"]),
             "tests": _aggregate_status([c["test_status"] for c in grp["items"]]),
-            "review": _aggregate_status([c["review_status"] for c in grp["items"]]),
+            "review": _aggregate_status([(c.get("review") or {}).get("status") or c["review_status"] for c in grp["items"]]),
         }
         result.append(grp)
 
