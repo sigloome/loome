@@ -2476,6 +2476,72 @@ class SandboxIntegrationTest(Base):
         summary = quota_runs._summary(row)
         self.assertEqual(summary.get("error_message"), "authentication failed or timed out")
 
+    def test_execute_uses_closed_pipe_stdin_new_session_and_no_fd_leaks(self):
+        """Headless spawn uses a closed FIFO on stdin (not /dev/null), new session, and leaks no pipe FDs."""
+        missing_bin = str(self.work / "no-such-runner-binary")
+        probe = self.tmp / "stdin_probe.json"
+        child = (
+            "import json, os, stat, sys\n"
+            "st = os.fstat(0).st_mode\n"
+            "data = sys.stdin.read()\n"
+            "info = {\n"
+            "  'is_fifo': stat.S_ISFIFO(st),\n"
+            "  'is_chr': stat.S_ISCHR(st),\n"
+            "  'eof_data': data,\n"
+            "  'new_session': (os.getsid(0) == os.getpid()) if hasattr(os, 'getsid') else True,\n"
+            "}\n"
+            f"open({str(probe)!r}, 'w', encoding='utf-8').write(json.dumps(info))\n"
+            "print(json.dumps({'ok': True}))\n"
+        )
+
+        class _ProbeRunner:
+            scrub_env = ()
+
+            def build_argv(self, _req):
+                return [sys.executable, "-c", child]
+
+            def parse_output(self, stdout, exit_code=0):
+                return RunnerResult(text=stdout.strip(), exit_code=exit_code)
+
+        def _open_fd_count() -> int | None:
+            for fd_dir in ("/dev/fd", "/proc/self/fd"):
+                if os.path.isdir(fd_dir):
+                    return len(os.listdir(fd_dir))
+            return None
+
+        req = RunnerRequest(prompt="hi", cwd=self.work, timeout=10)
+        res = quota_runs._execute(_ProbeRunner(), req, lambda _pid: None)
+        self.assertEqual(res.exit_code, 0)
+        info = json.loads(probe.read_text(encoding="utf-8"))
+        self.assertTrue(info["is_fifo"], info)
+        self.assertFalse(info["is_chr"], info)
+        self.assertEqual(info["eof_data"], "")
+        self.assertTrue(info["new_session"], info)
+
+        # Repeated normal runs and failed Popen launches must not leak pipe FDs in the parent.
+        before = _open_fd_count()
+        for _ in range(5):
+            quota_runs._execute(_ProbeRunner(), req, lambda _pid: None)
+        after_ok = _open_fd_count()
+        if before is not None and after_ok is not None:
+            self.assertEqual(after_ok, before)
+
+        class _MissingBinRunner(_ProbeRunner):
+            def build_argv(self, _req):
+                return [missing_bin]
+
+        for _ in range(5):
+            with self.assertRaises(quota_runs.ExecFailure) as cm:
+                quota_runs._execute(_MissingBinRunner(), req, lambda _pid: None)
+            self.assertEqual(cm.exception.code, "spawn_failed")
+        with mock.patch.object(quota_runs.subprocess, "Popen", side_effect=OSError("forced popen error")):
+            with self.assertRaises(quota_runs.ExecFailure) as cm2:
+                quota_runs._execute(_ProbeRunner(), req, lambda _pid: None)
+            self.assertEqual(cm2.exception.code, "spawn_failed")
+        after_fail = _open_fd_count()
+        if before is not None and after_fail is not None:
+            self.assertEqual(after_fail, before)
+
 
 if __name__ == "__main__":
     unittest.main()

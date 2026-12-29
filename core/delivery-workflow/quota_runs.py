@@ -520,18 +520,29 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
         if not proc_env.get("LOOME_TEST_JOBS", "").strip():
             proc_env["LOOME_TEST_JOBS"] = "4"
         proc_env.update(request.extra_env)
-        popen_kwargs: dict[str, Any] = {
-            "cwd": str(request.cwd),
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "env": proc_env,
-            "start_new_session": True,
-        }
-        if os.name == "posix" and hasattr(os, "nice"):
-            popen_kwargs["preexec_fn"] = _lower_priority
-        proc = subprocess.Popen(argv, **popen_kwargs)
+        # Pass an immediately-closed pipe on stdin (FIFO, not /dev/null char device) together
+        # with start_new_session=True so headless CLIs checking ModeCharDevice detect non-TTY
+        # stdin and never trigger interactive browser OAuth.
+        stdin_r, stdin_w = os.pipe()
+        try:
+            os.close(stdin_w)
+            stdin_w = -1
+            popen_kwargs: dict[str, Any] = {
+                "cwd": str(request.cwd),
+                "stdin": stdin_r,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "env": proc_env,
+                "start_new_session": True,
+            }
+            if os.name == "posix" and hasattr(os, "nice"):
+                popen_kwargs["preexec_fn"] = _lower_priority
+            proc = subprocess.Popen(argv, **popen_kwargs)
+        finally:
+            if stdin_w >= 0:
+                os.close(stdin_w)
+            os.close(stdin_r)
     except OSError as exc:
         raise ExecFailure("spawn_failed", f"{type(exc).__name__}: {exc}") from exc
     prev_handler = None

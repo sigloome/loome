@@ -401,6 +401,52 @@ class HostParallelismMatrixTests(ParallelismTestCase):
         self.assertIn("Parallelism setting: `off`", agy_text)
         self.assertIn("do not start swarm", agy_text)
 
+    def test_verify_parallelism_agy_probe_uses_closed_pipe_stdin_and_new_session(self):
+        """Even when invoked with /dev/null on parent stdin, run_agy_probe gives agy a closed FIFO and new session."""
+        probe = self.tmp / "vp_stdin_probe.json"
+        fake_bin_dir = self.tmp / "fake_bin"
+        fake_bin_dir.mkdir()
+        fake_agy = fake_bin_dir / "agy"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, stat, sys\n"
+            "st = os.fstat(0).st_mode\n"
+            "info = {\n"
+            "    'is_fifo': stat.S_ISFIFO(st),\n"
+            "    'is_chr': stat.S_ISCHR(st),\n"
+            "    'eof_data': sys.stdin.read(),\n"
+            "    'new_session': (os.getsid(0) == os.getpid()) if hasattr(os, 'getsid') else True,\n"
+            "}\n"
+            f"open({str(probe)!r}, 'w', encoding='utf-8').write(json.dumps(info))\n"
+            "print(json.dumps({'type': 'result', 'response': 'ok'}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        vp_path = Path(__file__).resolve().parents[2] / "dev" / "bench" / "parallelism" / "verify_parallelism.py"
+        driver = (
+            "import importlib.util\n"
+            f"spec = importlib.util.spec_from_file_location('vp', {str(vp_path)!r})\n"
+            "mod = importlib.util.module_from_spec(spec)\n"
+            "spec.loader.exec_module(mod)\n"
+            "res = mod.run_agy_probe('off', None, False, 10)\n"
+            "assert res['exit_code'] == 0, res\n"
+        )
+        env = dict(self.env, PATH=f"{fake_bin_dir}{os.pathsep}{self.env.get('PATH', '')}")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-c", driver],
+            stdin=subprocess.DEVNULL,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        info = json.loads(probe.read_text(encoding="utf-8"))
+        self.assertTrue(info["is_fifo"], info)
+        self.assertFalse(info["is_chr"], info)
+        self.assertEqual(info["eof_data"], "")
+        self.assertTrue(info["new_session"], info)
+
 
 class RealHostCLIVerificationTests(ParallelismTestCase):
     """L2: verify loome-rendered host configs against real installed CLIs in fake HOME."""

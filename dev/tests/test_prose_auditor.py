@@ -550,6 +550,35 @@ class ProseAuditorUnitTests(unittest.TestCase):
         )
         self.assertNotIn(secret, parsed["reason"])
 
+    def test_run_model_audit_uses_closed_pipe_stdin_and_new_session(self):
+        probe = self.root / "auditor_stdin_probe.json"
+        fake_agy = self.root / "fake_agy.py"
+        fake_agy.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, stat, sys\n"
+            "st = os.fstat(0).st_mode\n"
+            "info = {\n"
+            "    'is_fifo': stat.S_ISFIFO(st),\n"
+            "    'is_chr': stat.S_ISCHR(st),\n"
+            "    'eof_data': sys.stdin.read(),\n"
+            "    'new_session': (os.getsid(0) == os.getpid()) if hasattr(os, 'getsid') else True,\n"
+            "}\n"
+            f"open({str(probe)!r}, 'w', encoding='utf-8').write(json.dumps(info))\n"
+            "print(json.dumps({'status': 'SUCCESS', 'response': json.dumps({'verdict': 'clean', 'confidence': 'high'})}))\n",
+            encoding="utf-8",
+        )
+        fake_agy.chmod(0o755)
+        cfg = dict(prose_auditor.load_auditor_config(self.sr), host="antigravity", model="gemini-4-hydrogen-low")
+        with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(fake_agy)}):
+            out, err = prose_auditor.run_model_audit("audit this", cfg, cwd=self.root)
+        self.assertIsNone(err)
+        self.assertEqual(json.loads(out)["verdict"], "clean")
+        info = json.loads(probe.read_text(encoding="utf-8"))
+        self.assertTrue(info["is_fifo"], info)
+        self.assertFalse(info["is_chr"], info)
+        self.assertEqual(info["eof_data"], "")
+        self.assertTrue(info["new_session"], info)
+
     def test_symlinked_auditor_pending_dir_rejected_without_unlinking(self):
         prose_auditor.save_auditor_config(self.sr, {"enabled": True})
         outside_dir = self.root / "outside_dir"

@@ -71,8 +71,9 @@ def ask(prompt: str, model: str, system_prompt: str | None = None, runner: str =
             )
             argv = adapter.build_argv(req)
             proc = subprocess.run(
-                argv, cwd=cwd, env=proc_env, stdin=subprocess.DEVNULL,
+                argv, cwd=cwd, env=proc_env, input="",
                 capture_output=True, text=True, timeout=300,
+                start_new_session=True,
             )
         res = adapter.parse_output(proc.stdout, proc.returncode)
         if proc.returncode == 0 and not res.is_error:

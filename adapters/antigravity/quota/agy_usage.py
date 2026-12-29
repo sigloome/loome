@@ -84,9 +84,11 @@ class AgyUsageReader:
             full_env.update(env)
         binary = full_env.get("LOOME_AGY_BIN") or shutil.which("agy", path=full_env.get("PATH")) or "agy"
         try:
+            # Closed-pipe stdin (FIFO, not /dev/null char device) + start_new_session=True
+            # triggers agy's headless guard so it never launches interactive browser OAuth.
             proc = subprocess.run(
-                [binary, "usage", "--json"], capture_output=True, text=True,
-                timeout=TIMEOUT, env=full_env, check=False,
+                [binary, "usage", "--json"], input="", capture_output=True, text=True,
+                timeout=TIMEOUT, env=full_env, start_new_session=True, check=False,
             )
             if proc.returncode != 0:
                 snippet = _error_snippet(proc.stderr, proc.stdout)

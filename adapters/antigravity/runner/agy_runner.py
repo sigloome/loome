@@ -226,6 +226,10 @@ class AgyRunner:
     # Read-only inspection tools enforced by `agy --mode plan` + engine-level `permissions.deny`.
     read_only_tools = ("read_file", "grep_search", "find_by_name", "list_dir")
     # Strip ACP-injected isolation env vars from inherited process env before spawning `agy`.
+    # Keep AGY_CLI_FORCE_FILE_TOKEN_STORAGE scrubbed: setting it breaks agy 1.6.5 unified-session
+    # slot discovery. Callers spawning `agy` must also pass a closed pipe on stdin (not /dev/null,
+    # which agy's ModeCharDevice check mistakes for a TTY) and start_new_session=True (to detach
+    # /dev/tty) so agy's headless guard skips interactive browser OAuth.
     scrub_env = (
         "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
         "AGY_ACP_FORCE_FILE_TOKEN_STORAGE",

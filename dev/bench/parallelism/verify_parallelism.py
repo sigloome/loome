@@ -293,7 +293,10 @@ def run_agy_probe(tier: str, model: str | None, dry_run: bool, timeout: int) -> 
         argv.extend(["-p", PROMPT])
         if dry_run:
             return {"host": "antigravity", "tier": tier, "dry_run": True, "argv": argv}
-        proc = subprocess.run(argv, cwd=repo, capture_output=True, text=True, timeout=timeout + 15)
+        proc = subprocess.run(
+            argv, cwd=repo, input="", capture_output=True, text=True,
+            timeout=timeout + 15, start_new_session=True,
+        )
         tp = Path(transcript_file.read_text(encoding="utf-8").strip()) if transcript_file.is_file() else None
         parsed = _parse_agy_transcript(tp, proc.stdout)
         passed, reason = _evaluate(tier, parsed) if proc.returncode == 0 else (False, f"exit {proc.returncode}: {proc.stderr[:200]}")

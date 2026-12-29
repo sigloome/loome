@@ -247,6 +247,44 @@ class SkillTests(unittest.TestCase):
                     ans2 = gate_bench.ask("prompt", "test-model", system_prompt="sys", runner=host)
                 self.assertEqual(ans2, expected)
 
+    def test_gate_bench_ask_uses_closed_pipe_stdin_and_new_session(self):
+        import json
+        import os
+        import stat
+        import sys
+        import tempfile
+        from unittest import mock
+
+        sys.path.insert(0, str(REPO / "dev/bench"))
+        import gate_bench
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "gate_stdin_probe.json"
+            fake_agy = Path(tmp) / "fake_agy.py"
+            fake_agy.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, stat, sys\n"
+                "st = os.fstat(0).st_mode\n"
+                "info = {\n"
+                "    'is_fifo': stat.S_ISFIFO(st),\n"
+                "    'is_chr': stat.S_ISCHR(st),\n"
+                "    'eof_data': sys.stdin.read(),\n"
+                "    'new_session': (os.getsid(0) == os.getpid()) if hasattr(os, 'getsid') else True,\n"
+                "}\n"
+                f"open({str(probe)!r}, 'w', encoding='utf-8').write(json.dumps(info))\n"
+                "print(json.dumps({'status': 'SUCCESS', 'response': 'proceed'}))\n",
+                encoding="utf-8",
+            )
+            fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+            with mock.patch.dict(os.environ, {"LOOME_AGY_BIN": str(fake_agy)}):
+                ans = gate_bench.ask("prompt", "test-model", runner="agy")
+            self.assertEqual(ans, "proceed")
+            info = json.loads(probe.read_text(encoding="utf-8"))
+            self.assertTrue(info["is_fifo"], info)
+            self.assertFalse(info["is_chr"], info)
+            self.assertEqual(info["eof_data"], "")
+            self.assertTrue(info["new_session"], info)
+
     def test_db_write_gate_bench_passes_for_the_current_texts(self):
         # TA-10: run dev/bench/db_write_gate again when the always-on rules or the DD section changes.
         self._assert_ta10_bench_passes("db_write_gate", "results_20261224.json",

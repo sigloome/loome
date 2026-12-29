@@ -843,6 +843,49 @@ class AgyQuotaReaderTest(unittest.TestCase):
         }
         self.assertTrue(expected <= set(getattr(agy_runner.AgyRunner, "scrub_env", ())))
 
+    def test_agy_usage_uses_closed_pipe_stdin_and_new_session(self):
+        """Even when invoked with /dev/null on parent stdin, agy usage gets a closed FIFO and new session."""
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            probe = Path(tmp) / "usage_stdin_probe.json"
+            agy_path = Path(tmp) / "agy"
+            agy_path.write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, stat, sys\n"
+                "st = os.fstat(0).st_mode\n"
+                "info = {\n"
+                "    'is_fifo': stat.S_ISFIFO(st),\n"
+                "    'is_chr': stat.S_ISCHR(st),\n"
+                "    'eof_data': sys.stdin.read(),\n"
+                "    'new_session': (os.getsid(0) == os.getpid()) if hasattr(os, 'getsid') else True,\n"
+                "}\n"
+                f"open({str(probe)!r}, 'w', encoding='utf-8').write(json.dumps(info))\n"
+                f"print(json.dumps({USAGE!r}))\n",
+                encoding="utf-8",
+            )
+            agy_path.chmod(agy_path.stat().st_mode | stat.S_IEXEC)
+            driver = (
+                "import sys\n"
+                f"sys.path.insert(0, {str(REPO)!r})\n"
+                "from adapters.antigravity.quota.agy_usage import AgyUsageReader\n"
+                f"buckets = AgyUsageReader().read({{'LOOME_AGY_BIN': {str(agy_path)!r}}})\n"
+                "assert len(buckets) == 2, buckets\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", driver],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            info = json.loads(probe.read_text(encoding="utf-8"))
+            self.assertTrue(info["is_fifo"], info)
+            self.assertFalse(info["is_chr"], info)
+            self.assertEqual(info["eof_data"], "")
+            self.assertTrue(info["new_session"], info)
+
 
 if __name__ == "__main__":
     unittest.main()

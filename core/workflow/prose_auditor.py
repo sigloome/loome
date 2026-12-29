@@ -440,11 +440,12 @@ def run_model_audit(
             argv,
             cwd=str(request.cwd),
             env=proc_env,
-            stdin=subprocess.DEVNULL,
+            input="",
             capture_output=True,
             text=True,
             errors="replace",
             timeout=timeout,
+            start_new_session=True,
             check=False,
         )
     except subprocess.TimeoutExpired:
