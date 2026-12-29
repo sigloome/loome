@@ -78,17 +78,52 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-def _git(cwd: Path | str, *args: str, gitdir: Path | None = None, timeout: int = 30) -> subprocess.CompletedProcess | None:
+def _git(
+    cwd: Path | str,
+    *args: str,
+    gitdir: Path | None = None,
+    timeout: int = 30,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess | None:
     where = [f"--git-dir={gitdir}"] if gitdir else ["-C", str(cwd)]
+    env = _git_env()
+    if extra_env:
+        env.update(extra_env)
     try:
         return subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
              "-c", "protocol.ext.allow=never", *where, *args],
             capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL,
-            env=_git_env(), timeout=timeout,
+            env=env, timeout=timeout,
         )
     except (OSError, subprocess.SubprocessError):
         return None
+
+
+def _merge_tree_write_tree(repo: Path, mb_sha: str, ref: str, branch_sha: str) -> subprocess.CompletedProcess | None:
+    """Run `git merge-tree --write-tree` in an isolated object directory so `repo/.git/objects` stays untouched."""
+    common_p = _git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if common_p is None or common_p.returncode != 0 or not common_p.stdout.strip():
+        return None
+    alt_objects = Path(common_p.stdout.strip()).resolve() / "objects"
+    if not alt_objects.is_dir():
+        return None
+    tmp_obj = Path(tempfile.mkdtemp(prefix="loome-merge-tree-obj-"))
+    try:
+        return _git(
+            repo,
+            "merge-tree",
+            "--write-tree",
+            f"--merge-base={mb_sha}",
+            ref,
+            branch_sha,
+            extra_env={
+                "GIT_OBJECT_DIRECTORY": str(tmp_obj),
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(alt_objects),
+            },
+        )
+    finally:
+        shutil.rmtree(tmp_obj, ignore_errors=True)
 
 
 def _sa(row: dict) -> dict:
@@ -334,7 +369,7 @@ def _check_content_equivalent(repo: Path, branch_sha: str, ref: str, mb_sha: str
         return False
     if branch_tree == mb_tree or target_tree == mb_tree:
         return False
-    mt = _git(repo, "merge-tree", "--write-tree", f"--merge-base={mb_sha}", ref, branch_sha)
+    mt = _merge_tree_write_tree(repo, mb_sha, ref, branch_sha)
     if mt is None or mt.returncode != 0:
         return False
     lines = [ln.strip() for ln in mt.stdout.splitlines() if ln.strip()]
@@ -353,7 +388,7 @@ def _check_patch_not_reverted(repo: Path, branch_sha: str, ref: str, mb_sha: str
     target_tree = _ref_tree(repo, ref)
     if not target_tree:
         return True
-    mt = _git(repo, "merge-tree", "--write-tree", f"--merge-base={mb_sha}", ref, branch_sha)
+    mt = _merge_tree_write_tree(repo, mb_sha, ref, branch_sha)
     if mt is None or mt.returncode != 0:
         # Conflict or unsupported git version: keep existing patch-id verdict.
         return True

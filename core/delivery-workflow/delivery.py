@@ -37,6 +37,7 @@ import dashboard  # noqa: E402
 import data as data_mod  # noqa: E402
 import decision_check  # noqa: E402
 import decision_promote  # noqa: E402
+import delivery_audit as delivery_audit_mod  # noqa: E402
 import digest_router as digest_router_mod  # noqa: E402
 import evolve as evolve_mod  # noqa: E402
 import feedback as feedback_mod  # noqa: E402
@@ -1361,6 +1362,22 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--stale-days", type=float, help="idle days before reclaiming stale worktrees (default: 21)")
     s.add_argument("--artifact-days", type=float, help="idle days before stripping node_modules/dist (default: 7)")
 
+    dlvp = sub.add_parser("delivery", help="delivery runtime drift inspection (read-only)")
+    dlvsub = dlvp.add_subparsers(dest="dlvcmd", required=True)
+    s = dlvsub.add_parser(
+        "audit",
+        help="read-only Desired-vs-Observed drift audit across runs, H4 answers, bindings, and external worktrees",
+        epilog="Exit codes: 0 ok (read-only; no state modified), 1 audit error, 2 usage.",
+    )
+    s.add_argument("--state-root", help="override state root (default: resolved LOOME_STATE_ROOT / install)")
+    s.add_argument("--root", action="append", help="additional worktree root directory to scan (repeatable)")
+    s.add_argument("--format", choices=("json", "text"), default="json", help="output format (default: json)")
+    s.add_argument("--limit", type=int, default=delivery_audit_mod.DEFAULT_LIMIT,
+                   help=f"max records per section (default: {delivery_audit_mod.DEFAULT_LIMIT})")
+    s.add_argument("--all", action="store_true", help="include all records without truncation")
+    s.add_argument("--stale-behind", type=int, default=delivery_audit_mod.DEFAULT_STALE_BEHIND,
+                   help=f"commits-behind threshold for stale owner review (default: {delivery_audit_mod.DEFAULT_STALE_BEHIND})")
+
     s = sub.add_parser(
         "self-apply",
         help="apply a finished branch of loome's own repository: check, independent review, merge, push main, reinstall",
@@ -2270,6 +2287,8 @@ def run(a):
         return run_branches(a)
     if a.cmd == "worktree":
         return run_worktree(a), warnings
+    if a.cmd == "delivery":
+        return run_delivery(a), warnings
     if a.cmd == "self-apply":
         kw = {"origin": a.origin} if a.origin != "accepted" else {}
         return self_apply_mod.for_command(feedback_mod._loome_source_checkout(), a.branch, **kw), warnings
@@ -4213,6 +4232,42 @@ def run_branches(a):
                              sizes=not a.no_sizes, limit=a.limit, out=Path(a.out).expanduser() if a.out else None)
 
 
+def run_delivery(a):
+    """`delivery audit`: strictly read-only Desired-vs-Observed drift audit."""
+    sr = Path(a.state_root).expanduser() if a.state_root else cfg.state_root()
+    if sr is None:
+        raise delivery_audit_mod.DeliveryAuditError(
+            "no state root found (set LOOME_STATE_ROOT, pass --state-root, or install loome)", "usage",
+        )
+    try:
+        conf = cfg.load(a.config)
+        rr = lambda name: resolve_repo(conf.root, name)  # noqa: E731
+    except cfg.ConfigError:
+        rr = None
+    db = None
+    db_arg = a.db
+    if db_arg is None and a.state_root:
+        cand = sr / "data" / "loome.db"
+        if cand.is_file() and not cand.is_symlink():
+            db_arg = str(cand)
+        else:
+            db_arg = ""
+    if db_arg != "":
+        try:
+            db = data_mod.Data(db_arg, no_sync=True)
+        except (data_mod.DataError, ValueError, OSError):
+            db = None
+    limit = None if a.all else a.limit
+    return delivery_audit_mod.audit(
+        sr,
+        db=db,
+        resolve_repo=rr,
+        roots=a.root,
+        limit=limit,
+        stale_behind=a.stale_behind,
+    )
+
+
 def run_worktree(a):
     """`worktree ensure|unbind|gc|adopt|bind|list-unbound|list`: worktree lifecycle & binding."""
     sr = cfg.state_root()
@@ -4535,7 +4590,8 @@ def main(argv=None) -> int:
             autopilot_mod.AutopilotError, stops_mod.StopsError, telemetry_mod.TelemetryError,
             scheduling_history.SchedulingHistoryError,
             ready_reconcile_mod.ReconcileError, worktree_bind_mod.WorktreeBindError,
-            worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError) as exc:
+            worktree_gc_mod.WorktreeGcError, branch_sync_mod.BranchSyncError,
+            delivery_audit_mod.DeliveryAuditError) as exc:
         extra = getattr(exc, "extra", None) or {}
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **extra}})
         if exc.code in ("lease_held", "lease_needed", "request_conflict", "request_in_progress"):
@@ -4554,6 +4610,9 @@ def main(argv=None) -> int:
     except ValueError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": "invalid", "message": str(exc)}})
         return EXIT_ERROR
+    if getattr(a, "cmd", None) == "delivery" and getattr(a, "dlvcmd", None) == "audit" and getattr(a, "format", "json") == "text":
+        sys.stdout.write(delivery_audit_mod.format_text(out))
+        return EXIT_OK
     emit({"schema": 1, "ok": True, "data": out, "warnings": warnings})
     return EXIT_OK
 
