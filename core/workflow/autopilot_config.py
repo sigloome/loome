@@ -289,7 +289,6 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'auto_continue.max_attempts' must be a non-negative integer"
                 )
-<<<<<<< HEAD
     if "telemetry_triage" in data:
         tt = data["telemetry_triage"]
         if "enabled" in tt and not isinstance(tt["enabled"], bool):
