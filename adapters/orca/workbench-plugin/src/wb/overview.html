@@ -1044,7 +1044,11 @@
     return svg;
   }
 
+  let renderPending = false;
+  let pointerDown = false;
+  let flushAfterPointer = false;
   function render() {
+    renderPending = false;
     const mount = document.getElementById('ov-root');
     if (!mount) return;
     mount.replaceChildren();
@@ -1689,9 +1693,6 @@
     document.title = '大盘 ' + bk.doing + '/' + workTotal + ' · loome';
   }
 
-  let renderPending = false;
-  let pointerDown = false;
-  let flushAfterPointer = false;
   function isEditingQuickInput() {
     const active = document.activeElement;
     return !!(active && active.isConnected !== false && active.classList && active.classList.contains('ov-qinput'));
@@ -1721,12 +1722,24 @@
       scheduleDeferredRender();
     }
   }
+  function onPointerDown(e) {
+    // Ignore non-primary button presses (e.g. right-click context menu suppresses pointerup).
+    if (e && typeof e.button === 'number' && e.button !== 0) return;
+    pointerDown = true;
+  }
   if (typeof document.addEventListener === 'function') {
-    document.addEventListener('pointerdown', function () { pointerDown = true; }, true);
+    document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('pointerup', endPointerPress, true);
     document.addEventListener('pointercancel', endPointerPress, true);
+    document.addEventListener('contextmenu', endPointerPress, true);
+    document.addEventListener('visibilitychange', function () { if (document.hidden) endPointerPress(); });
     document.addEventListener('focusout', scheduleDeferredRender);
     document.addEventListener('wb-inline-close', scheduleDeferredRender);
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerup', endPointerPress, true);
+    window.addEventListener('pointercancel', endPointerPress, true);
+    window.addEventListener('blur', endPointerPress);
   }
 
   WBData.watch(function (snapshot) {

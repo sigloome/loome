@@ -1284,7 +1284,10 @@ function syncGraph() {
     },
   }, targetOrigin);
 }
+let listPending = false, detailPending = false;
+let pointerDown = false, flushAfterPointer = false;
 function renderContent() {
+  listPending = false;
   applyLayoutClasses();
   if (ui.layout === 'card') { renderCards(); return; }
   if (ui.layout === 'graph') { syncGraph(); return; }
@@ -1476,6 +1479,7 @@ function renderWorkItemDetail(box, wi) {
 }
 
 function renderDetail(reset) {
+  detailPending = false;
   const box = document.getElementById('detail');
   if (ui.open && ui.sel && ui.sel.startsWith('wi:')) {
     const wi = WORK_ITEMS.find(x => 'wi:' + x.id === ui.sel);
@@ -1596,8 +1600,6 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- polling ---------- */
-let listPending = false, detailPending = false;
-let pointerDown = false, flushAfterPointer = false;
 function isEditingInline(active) {
   return !!(active && active.isConnected !== false && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel')));
 }
@@ -1628,12 +1630,24 @@ function endPointerPress() {
     scheduleDeferredFlush();
   }
 }
+function onPointerDown(e) {
+  // Ignore non-primary button presses (e.g. right-click context menu suppresses pointerup).
+  if (e && typeof e.button === 'number' && e.button !== 0) return;
+  pointerDown = true;
+}
 if (typeof document.addEventListener === 'function') {
-  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', endPointerPress, true);
   document.addEventListener('pointercancel', endPointerPress, true);
+  document.addEventListener('contextmenu', endPointerPress, true);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) endPointerPress(); });
   document.addEventListener('focusout', scheduleDeferredFlush);
   document.addEventListener('wb-inline-close', scheduleDeferredFlush);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pointerup', endPointerPress, true);
+  window.addEventListener('pointercancel', endPointerPress, true);
+  window.addEventListener('blur', endPointerPress);
 }
 function poll(snapshot) {
   try {

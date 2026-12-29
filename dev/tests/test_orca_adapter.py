@@ -1240,20 +1240,24 @@ const vmSetTimeout = (fn, ms, ...args) => {
   return t;
 };
 (async () => {
-  // 1. overview.html: defer while editing, hold during pointerdown, flush on pointerup and wb-inline-close
+  // 1. overview.html: defer while editing, hold during primary pointerdown, ignore button 2, reset on blur, flush on pointerup/wb-inline-close
   let ovRenders = 0, ovWatch = null;
   const ovListeners = {};
+  const ovWinListeners = {};
   const ovDoc = {
+    hidden: false,
     activeElement: { isConnected: true, classList: { contains: c => c === 'ov-qinput' } },
     addEventListener: (ev, fn) => { (ovListeners[ev] ||= []).push(fn); },
   };
-  vm.runInNewContext(OV_HTML.slice(OV_HTML.indexOf('let renderPending = false;'), OV_HTML.indexOf('})();', OV_HTML.indexOf('let renderPending = false;'))), {
-    document: ovDoc, state: { snapshot: null }, render: () => { ovRenders++; },
+  const ovWin = { addEventListener: (ev, fn) => { (ovWinListeners[ev] ||= []).push(fn); } };
+  vm.runInNewContext(OV_HTML.slice(OV_HTML.indexOf('function isEditingQuickInput()'), OV_HTML.indexOf('})();', OV_HTML.indexOf('function isEditingQuickInput()'))), {
+    document: ovDoc, window: ovWin, renderPending: false, pointerDown: false, flushAfterPointer: false,
+    state: { snapshot: null }, render: () => { ovRenders++; },
     WBData: { watch: fn => { ovWatch = fn; } }, setTimeout: vmSetTimeout,
   });
   ovWatch({ ok: 1 });
   assert.equal(ovRenders, 0);
-  for (const fn of ovListeners.pointerdown) fn();
+  for (const fn of ovListeners.pointerdown) fn({ button: 0 });
   ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
   for (const fn of ovListeners.focusout) fn();
   await new Promise(r => setTimeout(r, 10));
@@ -1263,61 +1267,80 @@ const vmSetTimeout = (fn, ms, ...args) => {
   assert.equal(ovRenders, 1, 'overview must flush after pointerup');
   ovDoc.activeElement = { isConnected: true, classList: { contains: c => c === 'ov-qinput' } };
   ovWatch({ ok: 2 });
+  for (const fn of ovListeners.pointerdown) fn({ button: 2 });
   ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
   for (const fn of ovListeners['wb-inline-close']) fn();
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(ovRenders, 2, 'overview must flush on wb-inline-close');
+  assert.equal(ovRenders, 2, 'overview must flush on wb-inline-close after right-click');
+  ovDoc.activeElement = { isConnected: true, classList: { contains: c => c === 'ov-qinput' } };
+  ovWatch({ ok: 3 });
+  for (const fn of ovListeners.pointerdown) fn({ button: 0 });
+  ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
+  for (const fn of ovListeners.focusout) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ovRenders, 2);
+  for (const fn of ovWinListeners.blur) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ovRenders, 3, 'overview must reset stuck pointerDown on window blur');
 
-  // 2. work-items.html: QHOST-only focus renders list immediately, defers detail across pointerdown
+  // 2. work-items.html: QHOST-only focus renders list immediately, defers detail across pointerdown, resets on contextmenu
   let wiList = 0, wiDetail = 0;
   const wiListeners = {};
   const qChild = { isConnected: true, classList: { contains: () => false } };
   const wiDoc = {
+    hidden: false,
     activeElement: qChild,
     addEventListener: (ev, fn) => { (wiListeners[ev] ||= []).push(fn); },
     getElementById: () => ({ textContent: '' }),
   };
   const wiCtx = {
-    document: wiDoc, Date, DATA: null, WORK_ITEMS: [], AGENTS: [], STANDALONE: [], lastOk: 0, fetchErr: null,
+    document: wiDoc, window: { addEventListener() {} },
+    listPending: false, detailPending: false, pointerDown: false, flushAfterPointer: false,
+    Date, DATA: null, WORK_ITEMS: [], AGENTS: [], STANDALONE: [], lastOk: 0, fetchErr: null,
     QHOST: { contains: el => el === qChild },
     buildWorkItems: () => [], build: () => [], attachAgentsToWorkItems: () => [], WBQuestions: { update() {} },
     renderTop() {}, renderBar() {}, renderContent: () => { wiList++; }, renderDetail: () => { wiDetail++; },
     setTimeout: vmSetTimeout,
   };
-  vm.runInNewContext(WI_HTML.slice(WI_HTML.indexOf('let listPending = false, detailPending = false;'), WI_HTML.indexOf('setInterval(tickUpdated', WI_HTML.indexOf('let listPending = false, detailPending = false;'))), wiCtx);
+  vm.runInNewContext(WI_HTML.slice(WI_HTML.indexOf('function isEditingInline(active)'), WI_HTML.indexOf('setInterval(tickUpdated', WI_HTML.indexOf('function isEditingInline(active)'))), wiCtx);
   wiCtx.poll({ ok: 1 });
   assert.equal(wiList, 1);
   assert.equal(wiDetail, 0);
-  for (const fn of wiListeners.pointerdown) fn();
+  for (const fn of wiListeners.pointerdown) fn({ button: 0 });
   wiDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
   for (const fn of wiListeners.focusout) fn();
   await new Promise(r => setTimeout(r, 10));
   assert.equal(wiDetail, 0, 'work-items must not flush detail mid-click');
-  for (const fn of wiListeners.pointerup) fn();
+  for (const fn of wiListeners.contextmenu) fn();
   await new Promise(r => setTimeout(r, 10));
-  assert.equal(wiDetail, 1, 'work-items must flush detail after pointerup');
+  assert.equal(wiDetail, 1, 'work-items must flush detail after contextmenu reset');
 
-  // 3. graph.html: panelPending deferred while QHOST focused, held during pointerdown, flushed after pointerup
+  // 3. graph.html: panelPending deferred while QHOST focused, held during pointerdown, cleared by closePanel()
   let gPanel = 0;
   const gListeners = {};
   const gChild = { isConnected: true };
   const gDoc = {
+    hidden: false,
     activeElement: gChild,
     addEventListener: (ev, fn) => { (gListeners[ev] ||= []).push(fn); },
+    querySelector: () => ({ classList: { remove() {} } }),
   };
   const gCtx = {
-    document: gDoc, QHOST: { contains: el => el === gChild }, selected: 'wi-1',
+    document: gDoc, window: { addEventListener() {} }, QHOST: { contains: el => el === gChild }, selected: 'wi-1',
+    panel: { classList: { remove() {} }, textContent: '' },
     view: () => ({ nodes: [], edges: [], bands: [] }), toEls: () => [],
-    cy: { elements: () => ({ length: 0, remove() {} }), batch: fn => fn(), add() {} },
+    cy: { elements: () => ({ length: 0, remove() {} }), batch: fn => fn(), add() {}, resize() {} },
     applyDecorations() {}, updateChips() {}, hideTip() {}, runSearch() {}, buildRail() {}, semanticHeaders() {}, buildOutline() {},
     isCollapsed: () => false, opts: { group: 'none' }, searchState: { q: '', pred: null },
     hovered: null, V: null, lastHdrZ: 0, $: () => ({ style: {}, textContent: '', disabled: false }),
     renderPanel: () => { gPanel++; }, setTimeout: vmSetTimeout,
   };
-  vm.runInNewContext(GRAPH_HTML.slice(GRAPH_HTML.indexOf('let panelPending = false;'), GRAPH_HTML.indexOf('function applyDecorations()', GRAPH_HTML.indexOf('let panelPending = false;'))), gCtx);
+  const gSlice = GRAPH_HTML.slice(GRAPH_HTML.indexOf('let panelPending = false;'), GRAPH_HTML.indexOf('function applyDecorations()', GRAPH_HTML.indexOf('let panelPending = false;')));
+  const gCloseSlice = GRAPH_HTML.slice(GRAPH_HTML.indexOf('function closePanel()'), GRAPH_HTML.indexOf('function bandKeyOfEnt(', GRAPH_HTML.indexOf('function closePanel()')));
+  vm.runInNewContext(gSlice + '\n' + gCloseSlice, gCtx);
   gCtx.render(false);
   assert.equal(gPanel, 0);
-  for (const fn of gListeners.pointerdown) fn();
+  for (const fn of gListeners.pointerdown) fn({ button: 0 });
   gDoc.activeElement = { isConnected: true };
   for (const fn of gListeners.focusout) fn();
   await new Promise(r => setTimeout(r, 10));
@@ -1325,6 +1348,14 @@ const vmSetTimeout = (fn, ms, ...args) => {
   for (const fn of gListeners.pointerup) fn();
   await new Promise(r => setTimeout(r, 10));
   assert.equal(gPanel, 1, 'graph must flush panel after pointerup');
+  gDoc.activeElement = gChild;
+  gCtx.render(false);
+  gCtx.closePanel();
+  gCtx.selected = 'wi-2';
+  gDoc.activeElement = { isConnected: true };
+  for (const fn of gListeners.focusout) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(gPanel, 1, 'closePanel must clear stale panelPending');
 
   // 4. actions.js Escape emits wb-inline-close and nav.js updateCounts handles missing nums.questions
   assert.ok(ACTIONS_JS.includes('emitInlineClose()'));

@@ -313,7 +313,7 @@
         document.dispatchEvent(ev);
       } catch (_) { /* minimal DOM harness */ }
     };
-    const isInlineInput = el => !!(el && el.classList && el.classList.contains(pfx + 'input'));
+    const isInlineInput = el => !!(el && el.classList && (el.classList.contains(pfx + 'input') || el.classList.contains(pfx + 'sel')));
     const notifyAll = () => {
       const prevActive = document.activeElement;
       const wasInlineInput = isInlineInput(prevActive);

@@ -3029,19 +3029,27 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   await new Promise(r => setTimeout(r, 20))
   assert.equal(btnOpenAtChanged, false, 'run_send compose textarea must close before WBData.changed() runs')
 
-  // 3. overview.html defers render while editing ov-qinput, holds across pointerdown->focusout, flushes on pointerup and wb-inline-close
-  const ovStart = ovHtml.indexOf('let renderPending = false;')
+  // 3. overview.html defers render while editing ov-qinput, holds across primary pointerdown->focusout,
+  // ignores right-click pointerdown, resets on contextmenu/window blur, and flushes on pointerup and wb-inline-close
+  const ovStart = ovHtml.indexOf('function isEditingQuickInput()')
   const ovEnd = ovHtml.indexOf('})();', ovStart)
   assert.ok(ovStart > 0 && ovEnd > ovStart, 'overview.html missing deferred render block')
   let ovRenders = 0
   let ovWatchFn: ((s: unknown) => void) | null = null
-  const ovListeners: Record<string, Array<() => void>> = {}
+  const ovListeners: Record<string, Array<(e?: unknown) => void>> = {}
+  const ovWinListeners: Record<string, Array<() => void>> = {}
   const ovDoc = {
+    hidden: false,
     activeElement: { isConnected: true, classList: { contains: (c: string) => c === 'ov-qinput' } } as unknown,
-    addEventListener: (ev: string, fn: () => void) => { (ovListeners[ev] ||= []).push(fn) },
+    addEventListener: (ev: string, fn: (e?: unknown) => void) => { (ovListeners[ev] ||= []).push(fn) },
   }
+  const ovWin = { addEventListener: (ev: string, fn: () => void) => { (ovWinListeners[ev] ||= []).push(fn) } }
   vm.runInNewContext(ovHtml.slice(ovStart, ovEnd), {
     document: ovDoc,
+    window: ovWin,
+    renderPending: false,
+    pointerDown: false,
+    flushAfterPointer: false,
     state: { snapshot: null },
     render: () => { ovRenders++ },
     WBData: { watch: (fn: (s: unknown) => void) => { ovWatchFn = fn } },
@@ -3049,7 +3057,7 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   })
   ovWatchFn!({ ok: 1 })
   assert.equal(ovRenders, 0, 'overview.html must defer render while ov-qinput is focused')
-  for (const fn of ovListeners.pointerdown || []) fn()
+  for (const fn of ovListeners.pointerdown || []) fn({ button: 0 })
   ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
   for (const fn of ovListeners.focusout || []) fn()
   await new Promise(r => setTimeout(r, 10))
@@ -3057,29 +3065,44 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   for (const fn of ovListeners.pointerup || []) fn()
   await new Promise(r => setTimeout(r, 10))
   assert.equal(ovRenders, 1, 'overview.html must flush deferred render after pointerup')
+  // Right-click (button 2) must NOT hold pointerDown
   ovDoc.activeElement = { isConnected: true, classList: { contains: (c: string) => c === 'ov-qinput' } }
   ovWatchFn!({ ok: 2 })
-  assert.equal(ovRenders, 1)
+  for (const fn of ovListeners.pointerdown || []) fn({ button: 2 })
   ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
   for (const fn of ovListeners['wb-inline-close'] || []) fn()
   await new Promise(r => setTimeout(r, 10))
-  assert.equal(ovRenders, 2, 'overview.html must flush deferred render on wb-inline-close')
+  assert.equal(ovRenders, 2, 'overview.html must flush immediately on wb-inline-close after non-primary pointerdown')
+  // window blur resets stuck pointerDown
+  ovDoc.activeElement = { isConnected: true, classList: { contains: (c: string) => c === 'ov-qinput' } }
+  ovWatchFn!({ ok: 3 })
+  for (const fn of ovListeners.pointerdown || []) fn({ button: 0 })
+  ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
+  for (const fn of ovListeners.focusout || []) fn()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(ovRenders, 2)
+  for (const fn of ovWinListeners.blur || []) fn()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(ovRenders, 3, 'overview.html must recover stuck pointerDown on window blur')
 
   // 4. work-items.html defers list/detail renders for wi-qinput, wi-qsel, and QHOST-only focus
-  const wiStart = wiHtml.indexOf('let listPending = false, detailPending = false;')
+  const wiStart = wiHtml.indexOf('function isEditingInline(active)')
   const wiEnd = wiHtml.indexOf('setInterval(tickUpdated', wiStart)
   assert.ok(wiStart > 0 && wiEnd > wiStart, 'work-items.html missing deferred poll block')
   let wiListRenders = 0
   let wiDetailRenders = 0
-  const wiListeners: Record<string, Array<() => void>> = {}
+  const wiListeners: Record<string, Array<(e?: unknown) => void>> = {}
   const qhostChild = { isConnected: true, classList: { contains: () => false } }
   const wiDoc = {
+    hidden: false,
     activeElement: { isConnected: true, classList: { contains: (c: string) => c === 'wi-qsel' } } as unknown,
-    addEventListener: (ev: string, fn: () => void) => { (wiListeners[ev] ||= []).push(fn) },
+    addEventListener: (ev: string, fn: (e?: unknown) => void) => { (wiListeners[ev] ||= []).push(fn) },
     getElementById: () => ({ textContent: '' }),
   }
   const wiCtx: Record<string, unknown> = {
     document: wiDoc,
+    window: { addEventListener() {} },
+    listPending: false, detailPending: false, pointerDown: false, flushAfterPointer: false,
     Date,
     DATA: null, WORK_ITEMS: [], AGENTS: [], STANDALONE: [], lastOk: 0, fetchErr: null, DECIDE: null,
     ui: { mode: 'triage' },
@@ -3099,38 +3122,44 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   await new Promise(r => setTimeout(r, 10))
   assert.equal(wiListRenders, 1, 'work-items.html must flush deferred list render on focusout')
   assert.equal(wiDetailRenders, 1, 'work-items.html must flush deferred detail render on focusout')
-  // QHOST-only focus: list renders immediately, detail defers and flushes on focusout
+  // QHOST-only focus: list renders immediately, detail defers and flushes on focusout / contextmenu reset
   wiDoc.activeElement = qhostChild
   ;(wiCtx.poll as (s: unknown) => void)({ ok: 2 })
   assert.equal(wiListRenders, 2, 'work-items.html must still render list while only QHOST is focused')
   assert.equal(wiDetailRenders, 1, 'work-items.html must defer detail while QHOST is focused')
-  for (const fn of wiListeners.pointerdown || []) fn()
+  for (const fn of wiListeners.pointerdown || []) fn({ button: 0 })
   wiDoc.activeElement = { isConnected: true, classList: { contains: () => false } }
   for (const fn of wiListeners.focusout || []) fn()
   await new Promise(r => setTimeout(r, 10))
   assert.equal(wiDetailRenders, 1, 'work-items.html must NOT flush detail mid-click while pointer is down')
-  for (const fn of wiListeners.pointerup || []) fn()
+  for (const fn of wiListeners.contextmenu || []) fn()
   await new Promise(r => setTimeout(r, 10))
-  assert.equal(wiDetailRenders, 2, 'work-items.html must flush detail after pointerup')
+  assert.equal(wiDetailRenders, 2, 'work-items.html must flush detail on contextmenu reset')
 
-  // 5. graph.html behavioral test for panelPending deferral, pointer hold, and focusout flush
+  // 5. graph.html behavioral test for panelPending deferral, pointer hold, focusout flush, and closePanel() clear
   const gStart = graphHtml.indexOf('let panelPending = false;')
   const gEnd = graphHtml.indexOf('function applyDecorations()', gStart)
-  assert.ok(gStart > 0 && gEnd > gStart, 'graph.html missing deferred panel render block')
+  const gCloseStart = graphHtml.indexOf('function closePanel()')
+  const gCloseEnd = graphHtml.indexOf('function bandKeyOfEnt(', gCloseStart)
+  assert.ok(gStart > 0 && gEnd > gStart && gCloseStart > 0 && gCloseEnd > gCloseStart, 'graph.html missing deferred panel render block')
   let gPanelRenders = 0
-  const gListeners: Record<string, Array<() => void>> = {}
+  const gListeners: Record<string, Array<(e?: unknown) => void>> = {}
   const gQhostChild = { isConnected: true }
   const gDoc = {
+    hidden: false,
     activeElement: gQhostChild as unknown,
-    addEventListener: (ev: string, fn: () => void) => { (gListeners[ev] ||= []).push(fn) },
+    addEventListener: (ev: string, fn: (e?: unknown) => void) => { (gListeners[ev] ||= []).push(fn) },
+    querySelector: () => ({ classList: { remove() {} } }),
   }
   const gCtx: Record<string, unknown> = {
     document: gDoc,
+    window: { addEventListener() {} },
     QHOST: { contains: (el: unknown) => el === gQhostChild },
     selected: 'wi-1',
+    panel: { classList: { remove() {} }, textContent: '' },
     view: () => ({ nodes: [], edges: [], bands: [] }),
     toEls: () => [],
-    cy: { elements: () => ({ length: 0, remove() {} }), batch: (fn: () => void) => fn(), add() {} },
+    cy: { elements: () => ({ length: 0, remove() {} }), batch: (fn: () => void) => fn(), add() {}, resize() {} },
     applyDecorations() {}, updateChips() {}, hideTip() {}, runSearch() {}, buildRail() {}, semanticHeaders() {}, buildOutline() {},
     isCollapsed: () => false,
     opts: { group: 'none' },
@@ -3140,10 +3169,10 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
     renderPanel: () => { gPanelRenders++ },
     setTimeout: vmSetTimeout,
   }
-  vm.runInNewContext(graphHtml.slice(gStart, gEnd), gCtx)
+  vm.runInNewContext(graphHtml.slice(gStart, gEnd) + '\n' + graphHtml.slice(gCloseStart, gCloseEnd), gCtx)
   ;(gCtx.render as (f: boolean) => void)(false)
   assert.equal(gPanelRenders, 0, 'graph.html must defer renderPanel while QHOST is focused')
-  for (const fn of gListeners.pointerdown || []) fn()
+  for (const fn of gListeners.pointerdown || []) fn({ button: 0 })
   gDoc.activeElement = { isConnected: true }
   for (const fn of gListeners.focusout || []) fn()
   await new Promise(r => setTimeout(r, 10))
@@ -3151,6 +3180,15 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   for (const fn of gListeners.pointerup || []) fn()
   await new Promise(r => setTimeout(r, 10))
   assert.equal(gPanelRenders, 1, 'graph.html must flush deferred panel render after pointerup')
+  // closePanel() must clear stale panelPending so opening a new node and blurring does not tear down the panel
+  gDoc.activeElement = gQhostChild
+  ;(gCtx.render as (f: boolean) => void)(false)
+  ;(gCtx.closePanel as () => void)()
+  gCtx.selected = 'wi-2'
+  gDoc.activeElement = { isConnected: true }
+  for (const fn of gListeners.focusout || []) fn()
+  await new Promise(r => setTimeout(r, 10))
+  assert.equal(gPanelRenders, 1, 'closePanel() must clear stale panelPending')
 
   // 6. nav.js behavioral test: WBData.watch(fn) with cached latest updates counts without crashing when nums.questions is absent
   const nStart = navJs.indexOf('function updateCounts(d)')

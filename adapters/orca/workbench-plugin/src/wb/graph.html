@@ -1001,11 +1001,23 @@ function endPointerPress() {
     schedulePanelFlush();
   }
 }
+function onPointerDown(e) {
+  // Ignore non-primary button presses (e.g. right-click context menu suppresses pointerup).
+  if (e && typeof e.button === 'number' && e.button !== 0) return;
+  pointerDown = true;
+}
 if (typeof document.addEventListener === 'function') {
-  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerdown', onPointerDown, true);
   document.addEventListener('pointerup', endPointerPress, true);
   document.addEventListener('pointercancel', endPointerPress, true);
+  document.addEventListener('contextmenu', endPointerPress, true);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) endPointerPress(); });
   document.addEventListener('focusout', schedulePanelFlush);
+}
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('pointerup', endPointerPress, true);
+  window.addEventListener('pointercancel', endPointerPress, true);
+  window.addEventListener('blur', endPointerPress);
 }
 function render(fresh) {
   if (fresh) { hideTip(); hovered = null; }
@@ -1430,6 +1442,7 @@ function decideSec(pb, filter, key, before) {
   s.appendChild(QHOST);
 }
 function renderPanel(ent, keepScroll) {
+  panelPending = false;
   const o = findEnt(ent);
   const body = panel.querySelector('.pb');
   const scroll = keepScroll && body ? body.scrollTop : 0;
@@ -1617,6 +1630,7 @@ function openPanel(ent) {
   if (!wasOpen) { cy.resize(); buildRail(); }
 }
 function closePanel() {
+  panelPending = false;
   selected = null;
   panel.classList.remove('open');
   document.querySelector('main').classList.remove('panel-open');
