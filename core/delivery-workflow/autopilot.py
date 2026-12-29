@@ -1804,13 +1804,6 @@ class _Items:
                 "not_applied": not bool(fail_obj.get("sha")),
                 "review_must_fix": fail_code == "review_must_fix",
             }
-        elif accepted is not None and accepted.get("pre_review") and accepted.get("ok") is True:
-            h4_structured["apply_status"] = {
-                "state": "not_applied",
-                "code": "pre_review_clean",
-                "reason": "waiting for human acceptance",
-                "not_applied": True,
-            }
         fail_is_review = bool(
             fail_code and (
                 fail_code.startswith("review_")
@@ -5001,7 +4994,16 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                         )
                         and not (h4_ap_mig.get("reconciler_attempts") or {}).get(h4_rec_code)
                     ):
-                        h4_stale_reconcilable = True
+                        if h4_rec_code == "main_not_synced":
+                            if not (h4_ap_mig.get("reconciler_attempts") or {}).get("main_not_synced_failed"):
+                                h4_targets_mig = _h4_target_entries(h4_row_mig, h4_ap_mig, resolve_repo=resolve_repo)
+                                h4_stale_reconcilable = bool(h4_targets_mig) and all(
+                                    (r_o := _git(t["repo"], "remote", "get-url", "origin")) is not None and r_o.returncode == 0
+                                    for t in h4_targets_mig
+                                    if t.get("repo")
+                                )
+                        else:
+                            h4_stale_reconcilable = True
             skip_h4_requeue = bool(
                 gate == "H4"
                 and (
