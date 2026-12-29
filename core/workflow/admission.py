@@ -504,21 +504,21 @@ def _evaluate(
         tp_label = _thermal_label(tp_raw, readings)
         if tp_pause_cfg is not None:
             was_tp_paused = bool(st.get("thermal_paused", False))
-            resume_lvl = tp_resume_cfg if tp_resume_cfg is not None else tp_pause_cfg
-            if was_tp_paused:
-                if tp_raw <= resume_lvl:
+            if tp_raw >= tp_pause_cfg:
+                if not was_tp_paused:
+                    st["thermal_paused"] = True
+                    state_dirty = True
+                reasons.append(
+                    f"thermal pressure is {tp_label} (level {tp_raw} >= pause level {tp_pause_cfg})"
+                )
+            elif was_tp_paused:
+                if tp_resume_cfg is None or tp_raw <= tp_resume_cfg:
                     st["thermal_paused"] = False
                     state_dirty = True
                 else:
                     reasons.append(
-                        f"thermal pressure is {tp_label} (level {tp_raw}, resume at <= {resume_lvl})"
+                        f"thermal pressure is {tp_label} (level {tp_raw}, resume at <= {tp_resume_cfg})"
                     )
-            elif tp_raw >= tp_pause_cfg:
-                st["thermal_paused"] = True
-                state_dirty = True
-                reasons.append(
-                    f"thermal pressure is {tp_label} (level {tp_raw} >= pause level {tp_pause_cfg})"
-                )
         elif st.get("thermal_paused"):
             st["thermal_paused"] = False
             state_dirty = True

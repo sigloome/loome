@@ -1142,6 +1142,7 @@ class AdmissionCpuHysteresisTests(TmpCase):
                 mock.patch.object(mod, "_run_bounded", side_effect=fake_run_bounded), \
                 mock.patch.object(mod, "_disk", return_value=(200 * GIB, 500 * GIB)), \
                 mock.patch.object(mod, "read_mach_cpu_ticks", return_value=(1900, 500, 8600, 0)), \
+                mock.patch.object(mod, "read_thermal_pressure", return_value=0), \
                 mock.patch.object(mod.os, "getloadavg", return_value=(25.0, 10.0, 5.0)), \
                 mock.patch.object(mod.os, "cpu_count", return_value=18), \
                 mock.patch.object(mod.time, "time", return_value=2000.0):
@@ -1491,6 +1492,28 @@ class AdmissionCpuHysteresisTests(TmpCase):
         d_off = self.check(reading(cpu_pct=30.0, thermal_pressure=4), config=cfg_off, now=1120.0)
         self.assertTrue(d_off.admit)
         self.assertEqual(d_off.level, "throttled")  # still >= thermal_throttle_level=2
+
+        # No-flap boundary: consecutive ticks at thermal_pressure == thermal_pause_level MUST stay
+        # paused when thermal_resume_level is None or equals thermal_pause_level.
+        for res_lvl in (None, 3):
+            with self.subTest(thermal_resume_level=res_lvl):
+                sub_root = Path(tempfile.mkdtemp(dir=self.root))
+                c_nf = autopilot_config.load(sub_root)
+                c_nf["admission"]["thermal_pause_level"] = 3
+                c_nf["admission"]["thermal_resume_level"] = res_lvl
+                for tick_t in (2000.0, 2060.0, 2120.0):
+                    d_nf = admission.check(
+                        "background", state_root=sub_root, config=c_nf,
+                        reader=FakeReader(reading(cpu_pct=30.0, thermal_pressure=3)), now=tick_t,
+                    )
+                    self.assertFalse(d_nf.admit)
+                    self.assertEqual(d_nf.level, "paused")
+                d_clr = admission.check(
+                    "background", state_root=sub_root, config=c_nf,
+                    reader=FakeReader(reading(cpu_pct=30.0, thermal_pressure=2)), now=2180.0,
+                )
+                self.assertTrue(d_clr.admit)
+                self.assertEqual(d_clr.level, "throttled")
 
         # Invalid thermal/stale config and reading types fail closed.
         for bad_cfg in (
