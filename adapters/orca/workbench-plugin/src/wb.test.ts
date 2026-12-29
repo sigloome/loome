@@ -3858,6 +3858,35 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.ok(inst9.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'), 'missing batch_eligible must fail closed')
 })
 
+async function loadWBQuestions() {
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const storage = new Map<string, string>()
+  const qWin: Record<string, unknown> = {
+    location: { search: '', pathname: '/decide.html', href: 'http://localhost/decide.html' },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => { storage.set(k, String(v)) },
+      removeItem: (k: string) => { storage.delete(k) },
+    },
+    sessionStorage: { getItem: () => null, setItem: () => {} },
+    document: { createElement: () => ({}), createTextNode: () => ({}), body: {} },
+    Node: function Node() {},
+    Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp, Error, Promise,
+    parseInt, parseFloat, isNaN, encodeURIComponent, decodeURIComponent,
+    setInterval: () => 0, clearInterval: () => {}, setTimeout: () => 0, clearTimeout: () => {},
+    addEventListener: () => {}, removeEventListener: () => {},
+  }
+  qWin.window = qWin
+  qWin.globalThis = qWin
+  vm.runInNewContext(qJs, qWin)
+  return {
+    WBQ: qWin.WBQuestions as {
+      normalize: (d: unknown) => Array<Record<string, unknown>>
+      count: (d: unknown) => number
+    },
+  }
+}
+
 test('questions.js classifies telemetry_proposal and structured payloads with legacy fallback [WI-70ad9db8]', async () => {
   const { WBQ } = await loadWBQuestions()
   const data = {
@@ -3943,4 +3972,66 @@ test('questions.js classifies telemetry_proposal and structured payloads with le
   assert.equal((h6.op as Record<string, unknown>).code, 'clone_failed')
   const unk = byId.get('H-unknown')!
   assert.equal(unk.body, 'Important fallback body')
+})
+
+test('questions.js isolates PER_ITEM proposals, cleanup_plan, evolve_proposal notice, and brief fallbacks [WI-70ad9db8]', async () => {
+  const { WBQ } = await loadWBQuestions()
+  const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
+  const items = WBQ.normalize({
+    questions: [
+      {
+        id: 'H-clean',
+        status: 'open',
+        hitl_type: 'permission_admin',
+        gate: 'delete',
+        hard_gate: true,
+        title: '清理 2 个分支和 1 个工作树？清单编号 P-1',
+        body: 'loome 3 项',
+        choices: ['清理', '不清理'],
+        origin: { kind: 'record', record_kind: 'branch_cleanup', ref: 'P-1' },
+        payload: { kind: 'hard_gate', subtype: 'cleanup_plan', plan_id: 'P-1', branch_count: 2, worktree_count: 1 },
+      },
+      {
+        id: 'H-evo',
+        status: 'open',
+        hitl_type: 'triage_decision',
+        title: 'Evolve proposal EV-1',
+        body: 'Evidence body fallback',
+        choices: ['approve', 'reject'],
+        origin: { kind: 'evolve', ref: 'EV-1', tier: 'tier2' },
+        payload: { kind: 'evolve_proposal', proposal_id: 'EV-1', risk_tier: 'tier2' },
+      },
+      {
+        id: 'H-fail-legacy',
+        status: 'open',
+        hitl_type: 'permission_admin',
+        title: 'Legacy failure',
+        body: 'Legacy failure detail body',
+        choices: ['retry', 'abort'],
+        origin: { kind: 'record', record_kind: 'failure_triage', ref: 'WI-9' },
+      },
+      {
+        id: 'H-wi-merge',
+        status: 'open',
+        hitl_type: 'triage_decision',
+        title: 'WI-55 test',
+        body: '建议：接受 P1\n理由：来自正文的理由',
+        choices: ['accept', 'defer'],
+        origin: { kind: 'record', record_kind: 'work_item', ref: 'WI-55' },
+        payload: { kind: 'work_item_triage', work_item_ref: 'WI-55', suggestion: '', priority: '', reason: '' },
+      },
+    ],
+  })
+  const byId = new Map(items.map(q => [q.id, q]))
+  const clean = byId.get('H-clean')!
+  assert.equal((clean.op as Record<string, unknown>).key, 'cleanup_plan', 'cleanup_plan must NOT route into GATE:hard')
+  const evo = byId.get('H-evo')!
+  assert.equal(evo.answerable, false, 'origin.kind=evolve must stay non-answerable through hitl answer')
+  const failLegacy = byId.get('H-fail-legacy')!
+  assert.equal((failLegacy.op as Record<string, unknown>).key, 'failure_escalation')
+  const wiMerge = byId.get('H-wi-merge')!
+  assert.equal((wiMerge.parsed as Record<string, unknown>).reason, '来自正文的理由', 'empty payload fields must not overwrite parsed body with null')
+  for (const kind of ['telemetry_proposal', 'evolve_proposal', 'failure_escalation', 'cleanup_plan']) {
+    assert.ok(qJs.includes(`'${kind}'`) && qJs.slice(qJs.indexOf('const PER_ITEM ='), qJs.indexOf(';', qJs.indexOf('const PER_ITEM ='))).includes(kind), `${kind} must be in PER_ITEM`)
+  }
 })

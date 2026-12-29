@@ -444,6 +444,8 @@ def from_snapshot(
                     "id": n["id"],
                     "hitl_type": n.get("hitl_type"),
                     "title": n.get("title"),
+                    "body": n.get("body"),
+                    "payload": n.get("payload"),
                     "urgency": n.get("urgency") or "normal",
                     "origin": n.get("origin") or {},
                     "created_at": n.get("created_at"),

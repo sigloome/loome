@@ -316,7 +316,7 @@
       return { key: 'telemetry_proposal', table: 'telemetry_proposal', gate: g };
     }
     if (pk === 'evolve_proposal' || o.kind === 'evolve') {
-      return { key: 'evolve_proposal', table: 'evolve_proposal', gate: g };
+      return { key: 'evolve_proposal', table: 'evolve_proposal', gate: g, notice: !ANSWERABLE_ORIGINS[o.kind] };
     }
     if (pk === 'failure_escalation' || (o.kind === 'record' && o.record_kind === 'failure_triage')) {
       return { key: 'failure_escalation', table: 'failure_escalation', gate: g };
@@ -324,7 +324,10 @@
     if (pk === 'stop_gate') {
       return { key: 'stops:' + (g || p.gate || '?'), table: 'stops', gate: g || p.gate };
     }
-    if (!ANSWERABLE_ORIGINS[o.kind] && o.kind !== 'evolve') return { key: 'notice', table: null, gate: g, notice: true };
+    if (!ANSWERABLE_ORIGINS[o.kind]) return { key: 'notice', table: null, gate: g, notice: true };
+    if ((p && p.subtype === 'cleanup_plan') || (o.kind === 'record' && o.record_kind === 'branch_cleanup')) {
+      return { key: 'cleanup_plan', table: 'cleanup_plan', gate: g || 'delete' };
+    }
     if (pk === 'work_item_triage' || (o.kind === 'record' && o.record_kind === 'work_item')) return { key: 'work_item', table: 'work_item', gate: g };
     if (pk === 'h4_branch_ready' || g === 'H4') return { key: 'H4', table: 'H4', gate: g || 'H4' };
     if (pk === 'h6_run_question' || g === 'H6') {
@@ -664,15 +667,21 @@
       }
       q.op = opener(q);
       if (q.op.table === 'work_item') {
-        const fromPayload = q.payload && q.payload.kind === 'work_item_triage' ? {
-          choice: q.payload.suggestion || null,
-          suggest: q.payload.suggestion_label || (q.payload.suggestion ? C_LABEL[q.payload.suggestion] || q.payload.suggestion : null),
-          priority: q.payload.priority || null,
-          reason: q.payload.reason || null,
-          summary: q.payload.summary || null,
-          asks: Array.isArray(q.payload.questions) && q.payload.questions.length ? q.payload.questions.map(str) : null,
-          target: q.payload.duplicate_of || null,
-        } : {};
+        const fromPayload = {};
+        if (q.payload && q.payload.kind === 'work_item_triage') {
+          const p = q.payload;
+          if (p.suggestion) {
+            fromPayload.choice = p.suggestion;
+            fromPayload.suggest = p.suggestion_label || C_LABEL[p.suggestion] || p.suggestion;
+          } else if (p.suggestion_label) {
+            fromPayload.suggest = p.suggestion_label;
+          }
+          if (p.priority) fromPayload.priority = p.priority;
+          if (p.reason) fromPayload.reason = p.reason;
+          if (p.summary) fromPayload.summary = p.summary;
+          if (Array.isArray(p.questions) && p.questions.length) fromPayload.asks = p.questions.map(str);
+          if (p.duplicate_of) fromPayload.target = p.duplicate_of;
+        }
         q.parsed = Object.assign(parseWorkItemBody(q.body), fromPayload, prepOf(ctx.work_item));
       } else {
         q.parsed = {};
@@ -809,7 +818,7 @@
   // Questions one answer also applies to (D-4c3eba10): same opener and choice set, still open,
   // the choice is offered, and the owner has not picked something else for it. Triage, chat and
   // free-form questions are judged per item, so they are only suggested, never sent automatically.
-  const PER_ITEM = new Set(['work_item', 'chat', 'free', 'generic', 'stops', 'H6']);
+  const PER_ITEM = new Set(['work_item', 'chat', 'free', 'generic', 'stops', 'H6', 'telemetry_proposal', 'evolve_proposal', 'failure_escalation', 'cleanup_plan']);
   const sameKind = q => q.op.key + '|' + choicesOf(q).slice().sort().join('/');
   function similarTo(q, s) {
     const k = sameKind(q);
@@ -1032,19 +1041,33 @@
   function evolveBrief(q) {
     const p = q.payload && q.payload.kind === 'evolve_proposal' ? q.payload : {};
     const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    const evidence = p.evidence_summary || q.body || '';
     return h('div', { class: 'wbq-brief' },
       row('提案编号', p.proposal_id || q.origin.ref),
       row('风险等级', p.risk_tier || q.origin.tier),
-      p.evidence_summary ? row('依据', clip(p.evidence_summary, 280)) : null,
+      evidence ? row('依据', clip(evidence, 280)) : null,
       Array.isArray(p.safety_paths) && p.safety_paths.length ? row('安全路径', p.safety_paths.join(', '), 'risk') : null);
   }
   function failureBrief(q) {
     const p = q.payload && q.payload.kind === 'failure_escalation' ? q.payload : {};
     const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    const hasPayload = !!(p.error_code || p.reason || p.question);
     return h('div', { class: 'wbq-brief' },
       row('错误码', p.error_code),
       row('原因', p.reason),
-      p.question ? row('需要你决定', p.question, 'decide') : null);
+      p.question ? row('需要你决定', p.question, 'decide') : null,
+      !hasPayload ? row('说明', q.body || whyText(q)) : null);
+  }
+  function cleanupBrief(q) {
+    const p = q.payload && q.payload.subtype === 'cleanup_plan' ? q.payload : {};
+    const row = (label, value, kind = '') => value ? h('div', { class: 'wbq-fact ' + kind }, h('span', { text: label }), h('div', { text: value })) : null;
+    const countParts = [];
+    if (p.branch_count != null) countParts.push(`${p.branch_count} 个分支`);
+    if (p.worktree_count != null) countParts.push(`${p.worktree_count} 个工作树`);
+    return h('div', { class: 'wbq-brief' },
+      row('清单编号', p.plan_id),
+      countParts.length ? row('待清理', countParts.join(' · ')) : null,
+      row('详情', clip(q.body || '', 400)));
   }
   function whatTitle(q) {
     const r = runOf(q), ref = refOf(q), n = (q.context.denials || []).length || (q.title.match(/(\d+) denied/) || [])[1];
@@ -2237,6 +2260,9 @@
       } else if (baseKey(q.op.key) === 'failure_escalation') {
         card.classList.add('wbq-paused');
         card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, failureBrief(q));
+      } else if (baseKey(q.op.key) === 'cleanup_plan') {
+        card.classList.add('wbq-paused');
+        card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, cleanupBrief(q));
       } else card.append(crumb, top, meta, statusBanner, missingBanner, gitStatsEl, gate ? gateBrief(q) : stopped ? runBrief(q) : h('div', { class: 'wbq-why' }, h('span', { class: 'wbq-k', text: '为什么问' }), renderRefText(whyText(q))));
       const report = this.report(q); if (report) card.append(report);
       if (q.answerable) {

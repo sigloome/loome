@@ -743,6 +743,51 @@ assert.ok(out.includes('data-choice="keep folder">保留目录</button>'));
         self.assertEqual(item["payload"]["signal_count"], 2)
         self.assertEqual(item["payload"]["total_events"], 7)
         self.assertIn("Telemetry policy/permission proposal", item["body"])
+
+        # Notice items from snapshot must forward body and payload.
+        notice_snap = {
+            "notices": [{
+                "id": "H-notice-1",
+                "hitl_type": "notice",
+                "title": "Run summary",
+                "body": "Notice full body",
+                "payload": {"kind": "notice", "summary": "done"},
+                "urgency": "normal",
+                "origin": {"kind": "notice"},
+                "created_at": "2026-12-29T00:00:00Z",
+            }],
+            "hitl": [], "runs": [], "work_items": [],
+        }
+        vm_notice = dashboard.from_snapshot(notice_snap, state_root=self.sr, adapters_root=REPO / "adapters")
+        n_match = [n for n in vm_notice["notices"] if n["id"] == "H-notice-1"]
+        self.assertEqual(len(n_match), 1)
+        self.assertEqual(n_match[0]["body"], "Notice full body")
+        self.assertEqual(n_match[0]["payload"]["kind"], "notice")
+
+        # Behavioral VM check for hitlKindMeta precedence (explicit pk before hard_gate flag).
+        import shutil, subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for workbench UI VM test")
+        html = workbench_server.INDEX_HTML
+        fn_start = html.index("function hitlKindMeta(item)")
+        fn_end = html.index("function hitlChoiceLabel(", fn_start)
+        driver = """
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const ctx = {};
+vm.runInNewContext(process.env.FN, ctx);
+const m = ctx.hitlKindMeta;
+assert.equal(m({ payload: { kind: 'stop_gate' }, hard_gate: true }).key, 'stop_gate');
+assert.equal(m({ payload: { kind: 'evolve_proposal' }, hard_gate: true }).key, 'evolve_proposal');
+assert.equal(m({ payload: { kind: 'failure_escalation' }, hard_gate: true }).key, 'failure_escalation');
+assert.equal(m({ payload: { kind: 'hard_gate', subtype: 'cleanup_plan' }, hard_gate: true, gate: 'delete' }).key, 'cleanup_plan');
+assert.equal(m({ payload: { kind: 'hard_gate', subtype: 'denial_summary' }, hard_gate: false }).key, 'denial_summary');
+assert.equal(m({ payload: { kind: 'hard_gate' }, hard_gate: true }).key, 'hard_gate');
+console.log('OK');
+"""
+        proc = subprocess.run([node, "-e", driver], env={**os.environ, "FN": html[fn_start:fn_end]}, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
         self.assertIn("updated_at", item)
         for marker in (
             "hitlKindMeta",

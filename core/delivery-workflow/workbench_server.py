@@ -374,14 +374,16 @@ function hitlKindMeta(item) {
   const o = item.origin || {};
   const pk = p.kind || '';
   if (pk === 'telemetry_proposal' || (o.kind === 'record' && o.record_kind === 'telemetry_cluster')) return { key: 'telemetry_proposal', label: '遥测提案', cls: 'telemetry' };
-  if (pk === 'work_item_triage' || (o.kind === 'record' && o.record_kind === 'work_item' && !item.hard_gate)) return { key: 'work_item_triage', label: '需求分拣', cls: '' };
-  if (pk === 'h4_branch_ready' || item.gate === 'H4') return { key: 'h4_branch_ready', label: '交付验收', cls: 'h4' };
-  if (pk === 'h6_run_question' || item.gate === 'H6') return { key: 'h6_run_question', label: '运行中断', cls: '' };
-  if (pk === 'hard_gate' || item.hard_gate || item.gate === 'GATE' || item.gate === 'delete') return { key: 'hard_gate', label: '受限硬门', cls: 'gate' };
   if (pk === 'stop_gate') return { key: 'stop_gate', label: '停靠决策', cls: 'gate' };
   if (pk === 'evolve_proposal' || o.kind === 'evolve') return { key: 'evolve_proposal', label: '演进提案', cls: 'h4' };
   if (pk === 'failure_escalation' || o.record_kind === 'failure_triage') return { key: 'failure_escalation', label: '故障升级', cls: 'gate' };
+  if (p.subtype === 'cleanup_plan' || o.record_kind === 'branch_cleanup') return { key: 'cleanup_plan', label: '清理确认', cls: 'gate' };
+  if (p.subtype === 'denial_summary' || (pk === 'hard_gate' && !item.hard_gate)) return { key: 'denial_summary', label: '拒绝汇总', cls: '' };
+  if (pk === 'work_item_triage' || (o.kind === 'record' && o.record_kind === 'work_item' && !item.hard_gate)) return { key: 'work_item_triage', label: '需求分拣', cls: '' };
+  if (pk === 'h4_branch_ready' || item.gate === 'H4') return { key: 'h4_branch_ready', label: '交付验收', cls: 'h4' };
+  if (pk === 'h6_run_question' || item.gate === 'H6') return { key: 'h6_run_question', label: '运行中断', cls: '' };
   if (pk === 'repro_notice' || item.gate === 'H1') return { key: 'repro_notice', label: '未复现', cls: '' };
+  if (pk === 'hard_gate' || item.hard_gate || item.gate === 'GATE' || item.gate === 'delete') return { key: 'hard_gate', label: '受限硬门', cls: 'gate' };
   return { key: pk || 'generic', label: item.hitl_type || '待决策', cls: '' };
 }
 function hitlChoiceLabel(ch, p) {
@@ -549,7 +551,8 @@ function renderNeeds(d) {
     const km = hitlKindMeta(item);
     const p = item.payload || null;
     const detailHtml = renderHitlPayload(item);
-    const rawBodyHtml = p && item.body
+    const hasStructured = detailHtml.includes('class="hitl-box"');
+    const rawBodyHtml = p && hasStructured && item.body
       ? `<details style="margin-top:6px"><summary class="muted">查看原文</summary><pre class="hitl-body">${esc(item.body)}</pre></details>`
       : '';
     const effects = (p && p.choice_effects) || null;
@@ -605,7 +608,6 @@ function renderNeeds(d) {
         `<div class="row">${metaBadges}</div></div>` +
         `${summaryHtml}${qHtml}${effectsHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
     }
-    const qHtml = '';
     const choices = (item.choices || []).map(ch => {
       const ef = effects && effects[ch];
       const cls = ch === item.recommended ? 'primary' : (ef && ef.reversible === false ? 'danger' : '');
@@ -617,7 +619,7 @@ function renderNeeds(d) {
       `<div class="row between"><div class="card-title"><span class="badge hitl-kind ${km.cls}">${esc(km.label)}</span> ${esc(item.id)} · ${esc(item.title)}</div>` +
       `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
       `<div class="hitl-meta"><span>${esc(item.hitl_type)}</span>${item.gate ? `<span>门控 ${esc(item.gate)}</span>` : ''}${item.recommended ? `<span>推荐: ${esc(hitlChoiceLabel(item.recommended, p))}</span>` : ''}</div>` +
-      `${detailHtml}${rawBodyHtml}${qHtml}${effectsHtml}` +
+      `${detailHtml}${rawBodyHtml}${effectsHtml}` +
       `<input data-note placeholder="可选备注 (--text)..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
   }).join('');
   el.innerHTML = h4Html + restHtml;

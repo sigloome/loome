@@ -213,6 +213,18 @@ class QuickReplyStoreTests(Base):
         copy_view, findings = hitl._sendable(view, ctx)
         self.assertEqual(findings, [])
         self.assertTrue(copy_view["payload"]["withheld"])
+        # Fail-closed when outcome is absent and payload carries a secret.
+        no_outcome_view = {
+            "id": it["id"],
+            "hitl_type": "triage_decision",
+            "title": "t",
+            "body": "b",
+            "choices": ["accept"],
+            "payload": {"kind": "telemetry_proposal", "note": "sk-proj-123456789012345678901234567890"},
+        }
+        copy_no_out, findings_no_out = hitl._sendable(no_outcome_view, ctx)
+        self.assertIn("token", findings_no_out)
+        self.assertIs(copy_no_out, no_outcome_view)
 
 
 class AnswerTests(Base):
