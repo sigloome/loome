@@ -44,7 +44,7 @@ RUN_KEYS = ("run_id", "kind", "status", "work_item_ref", "host", "pool", "task_t
             "session_id", "wait_reason", "resume_after", "error_code", "error_detail", "attempts",
             "created_at", "updated_at")
 HITL_KEYS = ("id", "hitl_type", "title", "urgency", "deadline", "origin", "recommended", "choices", "created_at",
-             "outcome", "gate", "hard_gate")
+             "outcome", "gate", "hard_gate", "denials", "apply_status", "review", "git_stats")
 
 
 def _iso(t: dt.datetime) -> str:

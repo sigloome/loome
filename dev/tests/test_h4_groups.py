@@ -225,7 +225,11 @@ class H4GroupingUnitTests(unittest.TestCase):
 
             self.assertEqual(acceptance._extract_review_status(r_clean, state_root=sr), "pass")
             self.assertEqual(acceptance._extract_review_status(r_mf, state_root=sr), "fail")
-            self.assertEqual(acceptance._extract_review_status(r_mal, state_root=sr), "ops_error")
+            # Legacy review_status stays 'fail' for ops_error while review.status / review_verdict report 'ops_error'.
+            self.assertEqual(acceptance._extract_review_status(r_mal, state_root=sr), "fail")
+            mal_details = acceptance._extract_review_details(r_mal, state_root=sr)
+            self.assertEqual(mal_details["review_verdict"], "ops_error")
+            self.assertEqual(mal_details["review"]["status"], "ops_error")
             self.assertEqual(acceptance._extract_review_status(r_mis, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_inc, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_trav, state_root=sr), "unknown")

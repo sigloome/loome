@@ -19,6 +19,8 @@ import apply_review
 import config as cfg
 import data as data_mod
 import gates
+from core.handoff import hitl as hitl_mod
+from core.handoff import structured_hitl as structured_mod
 
 
 def resolver(explicit: str | None = None, db: str | None = None):
@@ -390,7 +392,7 @@ def _autopilot_of_run(run: dict | None) -> dict:
 
 
 def _must_fix_summary(verdict: dict) -> tuple[int, list[str]]:
-    """Extract total count and top 3 concise must-fix items from apply_review's persisted JSON."""
+    """Extract total count and top 3 concise G1-redacted must-fix items from apply_review's persisted JSON."""
     nested = verdict.get("verdict") if isinstance(verdict.get("verdict"), dict) else {}
     raw = (
         nested.get("must_fix")
@@ -404,7 +406,7 @@ def _must_fix_summary(verdict: dict) -> tuple[int, list[str]]:
     items: list[str] = []
     for entry in raw:
         if isinstance(entry, str) and entry.strip():
-            items.append(" ".join(entry.split())[:240])
+            items.append(hitl_mod.redact(" ".join(entry.split()), 240))
         elif isinstance(entry, dict):
             msg = (
                 entry.get("issue")
@@ -417,21 +419,12 @@ def _must_fix_summary(verdict: dict) -> tuple[int, list[str]]:
             loc = entry.get("location") or entry.get("path") or entry.get("file") or ""
             text = f"{loc}: {msg}".strip(": ") if loc else str(msg).strip()
             if text:
-                items.append(" ".join(text.split())[:240])
+                items.append(hitl_mod.redact(" ".join(text.split()), 240))
     return len(items), items[:3]
 
 
-_OPS_REVIEW_REASONS = {
-    "malformed": "评审器输出格式异常（未返回合法 JSON 结论）",
-    "empty": "评审器未返回有效结论",
-    "quota": "评审器配额不足",
-    "timeout": "评审器超时",
-    "unavailable": "评审器暂不可用",
-}
-
-
 def _extract_review_detail(run: dict | None, state_root: Path | str | None = None) -> dict:
-    """Return structured review/acceptance verdict separating `ops_error` from code `fail`."""
+    """Return G1-redacted structured review verdict separating `ops_error` from code `fail`."""
     empty_res = {
         "status": "unknown",
         "code": None,
@@ -456,16 +449,18 @@ def _extract_review_detail(run: dict | None, state_root: Path | str | None = Non
             code = raw_code.strip().lower()
         raw_detail = verdict.get("detail")
         if isinstance(raw_detail, str) and raw_detail.strip():
-            detail = " ".join(raw_detail.split())[:300]
+            detail = hitl_mod.redact(" ".join(raw_detail.split()), 300)
         must_fix_count, must_fix_summary = _must_fix_summary(verdict)
-    if code == "clean":
+    classified = structured_mod.classify_review_code(code)
+    if classified == "pass":
         return {"status": "pass", "code": code, "reason": "评审通过", "must_fix_count": 0, "must_fix_summary": [], **({"detail": detail} if detail else {})}
-    if code in _OPS_REVIEW_REASONS:
-        return {"status": "ops_error", "code": code, "reason": _OPS_REVIEW_REASONS[code], "must_fix_count": 0, "must_fix_summary": [], **({"detail": detail} if detail else {})}
-    if code == "must_fix":
+    if classified == "ops_error":
+        reason = structured_mod.ops_error_reason(code) or detail or f"评审器异常（{code}）"
+        return {"status": "ops_error", "code": code, "reason": reason, "must_fix_count": 0, "must_fix_summary": [], **({"detail": detail} if detail else {})}
+    if code in ("must_fix", "review_must_fix"):
         reason = f"评审发现 {must_fix_count} 条必改项" if must_fix_count else "评审发现必改项"
         return {"status": "fail", "code": code, "reason": reason, "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
-    if code in ("mismatch", "incomplete", "error", "failed", "fail"):
+    if classified == "fail":
         return {"status": "fail", "code": code, "reason": detail or f"评审未通过（{code}）", "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
     if ap.get("accepted") == "agent":
         return {"status": "pass", "code": "accepted_agent", "reason": "已通过自动验收", "must_fix_count": 0, "must_fix_summary": []}
@@ -479,27 +474,36 @@ def _extract_review_details(
     item: dict | None = None,
     state_root: Path | str | None = None,
 ) -> dict:
-    """Extract normalized review status (`pass`/`fail`/`ops_error`/`unknown`), structured review dict, and path metadata."""
+    """Extract normalized review metadata, keeping `review_status` compatible with legacy UI while
+    emitting structured `review` (`status: ops_error` for infra/format errors) and `review_verdict`."""
     ap = _autopilot_of_run(run)
     rev_path = ap.get("review")
+    empty_review = {"status": "unknown", "code": None, "reason": "", "must_fix_count": 0, "must_fix_summary": []}
+    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
+        return {"review_status": "unknown", "review": empty_review}
+
     pre = ap.get("pre_review") if isinstance(ap.get("pre_review"), dict) else {}
     outcome = (item or {}).get("outcome") if isinstance((item or {}).get("outcome"), dict) else {}
     binding = (item or {}).get("binding") if isinstance((item or {}).get("binding"), dict) else {}
     details: dict = {}
-    review_obj = (item or {}).get("review") if isinstance((item or {}).get("review"), dict) else _extract_review_detail(run, state_root=state_root)
+
+    norm_item_review = structured_mod.normalize_review((item or {}).get("review"), hitl_mod.redact)
+    review_obj = norm_item_review if (norm_item_review and norm_item_review.get("status") != "unknown") else _extract_review_detail(run, state_root=state_root)
     details["review"] = review_obj
-    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
-        details["review_status"] = "unknown"
-        return details
-    if review_obj.get("status") != "unknown":
-        details["review_status"] = review_obj["status"]
+
+    r_status = review_obj.get("status") or "unknown"
+    if r_status != "unknown":
+        # Preserve legacy review_status='fail' for ops_error so existing UI badges never collapse to 'unknown'.
+        details["review_status"] = "fail" if r_status == "ops_error" else r_status
         code = review_obj.get("code")
-        if code == "clean" or review_obj["status"] == "pass":
+        if r_status == "pass":
             details["review_verdict"] = "clean"
-        elif code == "must_fix":
+        elif r_status == "ops_error":
+            details["review_verdict"] = "ops_error"
+        elif code in ("must_fix", "review_must_fix"):
             details["review_verdict"] = "must_fix"
-        elif review_obj["status"] in ("fail", "ops_error"):
-            details["review_verdict"] = "ops_error" if review_obj["status"] == "ops_error" else "failed"
+        else:
+            details["review_verdict"] = "failed"
         if isinstance(rev_path, str) and rev_path.strip():
             details["review_path"] = rev_path.strip()
     if "review_status" not in details:
@@ -508,13 +512,26 @@ def _extract_review_details(
             or outcome.get("review_status")
             or binding.get("review_status")
         )
-        norm = str(raw_status or "").strip().lower()
-        if norm in ("clean", "pass", "passed"):
+        classified = structured_mod.classify_review_code(str(raw_status or ""))
+        if classified == "pass":
             details["review_status"] = "pass"
             details["review_verdict"] = "clean"
-        elif norm in ("must_fix", "failed", "fail", "error"):
+            details["review"] = {**review_obj, "status": "pass", "code": str(raw_status).strip().lower()}
+        elif classified == "ops_error":
             details["review_status"] = "fail"
-            details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
+            details["review_verdict"] = "ops_error"
+            code_str = str(raw_status).strip().lower()
+            details["review"] = {
+                **review_obj,
+                "status": "ops_error",
+                "code": code_str,
+                "reason": review_obj.get("reason") or structured_mod.ops_error_reason(code_str),
+            }
+        elif classified == "fail":
+            details["review_status"] = "fail"
+            norm_code = str(raw_status).strip().lower()
+            details["review_verdict"] = "must_fix" if norm_code in ("must_fix", "review_must_fix") else "failed"
+            details["review"] = {**review_obj, "status": "fail", "code": norm_code}
     if "review_path" not in details:
         cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
         if isinstance(cand_path, str) and cand_path.strip():
@@ -526,7 +543,7 @@ def _extract_review_details(
                 details["review_path"] = cand
     summary = pre.get("review_summary") or outcome.get("review_summary")
     if isinstance(summary, str) and summary.strip():
-        details["review_summary"] = summary.strip()
+        details["review_summary"] = hitl_mod.redact(summary.strip(), 300)
     details.setdefault("review_status", "unknown")
     return details
 
@@ -545,7 +562,7 @@ def _aggregate_status(values: list[str]) -> str:
         return "unknown"
     norm = [str(v).strip().lower() if v else "unknown" for v in values]
     fail_set = {"fail", "failed", "error", "blocked", "changes_requested"}
-    ops_set = {"ops_error", "malformed", "empty"}
+    ops_set = set(structured_mod.OPS_ERROR_CODES) | {"ops_error"}
     pending_set = {"pending", "running", "in_progress", "queued", "waiting"}
     pass_set = {"pass", "passed", "ok", "clean", "approved", "accepted"}
     if any(v in fail_set for v in norm):

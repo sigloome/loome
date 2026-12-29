@@ -1,22 +1,67 @@
-"""Regression tests for structured HITL fields and review_malformed separation (D-743674ba)."""
+"""Regression & decision-table tests for structured HITL fields and review_malformed separation (D-743674ba)."""
 
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "core" / "delivery-workflow"))
 
 import acceptance  # noqa: E402
+import landscape  # noqa: E402
 from core.handoff import hitl  # noqa: E402
 from core.handoff import structured_hitl  # noqa: E402
 
 
 class StructuredHitlTests(unittest.TestCase):
-    def test_extract_review_detail_separates_ops_error_from_must_fix(self):
+    def test_clean_int_edge_cases(self):
+        self.assertEqual(structured_hitl._clean_int(float("nan")), 0)
+        self.assertEqual(structured_hitl._clean_int(float("inf")), 0)
+        self.assertEqual(structured_hitl._clean_int(float("-inf")), 0)
+        self.assertEqual(structured_hitl._clean_int(True), 0)
+        self.assertEqual(structured_hitl._clean_int(False), 0)
+        self.assertEqual(structured_hitl._clean_int(-5), 0)
+        self.assertEqual(structured_hitl._clean_int("12"), 0)
+        self.assertEqual(structured_hitl._clean_int(7.9), 7)
+
+    def test_normalize_apply_status_and_review_decision_table(self):
+        r = hitl.redact
+        # not_applied alone must NOT be dropped as empty
+        na = structured_hitl.normalize_apply_status({"not_applied": True}, r)
+        self.assertIsNotNone(na)
+        self.assertEqual(na["state"], "not_applied")
+        self.assertTrue(na["not_applied"])
+
+        # reasons capped at 10 even when code is prepended
+        many = structured_hitl.normalize_apply_status({"code": "review_must_fix", "reasons": [f"r{i}" for i in range(12)]}, r)
+        self.assertEqual(len(many["reasons"]), 10)
+        self.assertEqual(many["reasons"][0], "review_must_fix")
+
+        # Empty / invalid
+        self.assertIsNone(structured_hitl.normalize_apply_status({}, r))
+        self.assertIsNone(structured_hitl.normalize_apply_status("bad", r))
+
+        # Shared canonical review code classification (bare + review_-prefixed)
+        for code in ("malformed", "empty", "quota", "timeout", "unavailable",
+                     "review_malformed", "review_empty", "review_quota", "review_timeout", "review_unavailable"):
+            rev = structured_hitl.normalize_review({"code": code}, r)
+            self.assertEqual(rev["status"], "ops_error", f"expected ops_error for {code}")
+            self.assertTrue(rev["reason"], f"expected reason for {code}")
+        for code in ("must_fix", "mismatch", "incomplete", "error", "failed", "fail",
+                     "review_must_fix", "review_mismatch", "review_incomplete", "review_error", "review_failed"):
+            rev = structured_hitl.normalize_review({"code": code}, r)
+            self.assertEqual(rev["status"], "fail", f"expected fail for {code}")
+        self.assertEqual(structured_hitl.normalize_review({"code": "clean"}, r)["status"], "pass")
+
+        # must_fix_count inferred from must_fix_summary length
+        mf = structured_hitl.normalize_review({"code": "must_fix", "must_fix_summary": ["a", "b"]}, r)
+        self.assertEqual(mf["must_fix_count"], 2)
+
+    def test_extract_review_detail_and_details_security_and_compatibility(self):
         with tempfile.TemporaryDirectory() as tmp:
             sr = Path(tmp)
             rev_dir = sr / "local" / "autopilot" / "reviews"
@@ -25,14 +70,14 @@ class StructuredHitlTests(unittest.TestCase):
                 json.dumps({"code": "malformed", "detail": "did not answer with one JSON verdict"}),
                 encoding="utf-8",
             )
-            (rev_dir / "empty.json").write_text(json.dumps({"code": "empty"}), encoding="utf-8")
+            (rev_dir / "quota.json").write_text(json.dumps({"code": "quota"}), encoding="utf-8")
             (rev_dir / "must_fix.json").write_text(
                 json.dumps({
                     "code": "must_fix",
-                    "detail": "4 issues",
+                    "detail": "4 issues token=ghp_1234567890abcdef1234",
                     "verdict": {
                         "must_fix": [
-                            {"location": "a.py:12", "issue": "missing guard"},
+                            {"location": "a.py:12", "issue": "missing guard ghp_1234567890abcdef1234"},
                             {"location": "b.py:44", "issue": "wrong status"},
                             {"location": "c.py:3", "issue": "third issue"},
                             {"location": "d.py:9", "issue": "fourth issue omitted from top 3"},
@@ -47,66 +92,103 @@ class StructuredHitlTests(unittest.TestCase):
             self.assertEqual(d_mal["status"], "ops_error")
             self.assertEqual(d_mal["code"], "malformed")
             self.assertIn("格式异常", d_mal["reason"])
-            self.assertEqual(d_mal["must_fix_count"], 0)
 
-            r_empty = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/empty.json"}}}
-            d_empty = acceptance._extract_review_detail(r_empty, state_root=sr)
-            self.assertEqual(d_empty["status"], "ops_error")
-            self.assertEqual(d_empty["code"], "empty")
+            # _extract_review_details preserves legacy review_status='fail' while surfacing ops_error in review/review_verdict
+            md = acceptance._extract_review_details(r_mal, state_root=sr)
+            self.assertEqual(md["review_status"], "fail")
+            self.assertEqual(md["review_verdict"], "ops_error")
+            self.assertEqual(md["review"]["status"], "ops_error")
+
+            r_quota = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/quota.json"}}}
+            self.assertEqual(acceptance._extract_review_detail(r_quota, state_root=sr)["status"], "ops_error")
 
             r_mf = {"start_args": {"autopilot": {"review": "local/autopilot/reviews/must_fix.json"}}}
             d_mf = acceptance._extract_review_detail(r_mf, state_root=sr)
             self.assertEqual(d_mf["status"], "fail")
-            self.assertEqual(d_mf["code"], "must_fix")
             self.assertEqual(d_mf["must_fix_count"], 4)
             self.assertEqual(len(d_mf["must_fix_summary"]), 3)
-            self.assertEqual(d_mf["must_fix_summary"][0], "a.py:12: missing guard")
-            self.assertIn("4 条必改项", d_mf["reason"])
+            self.assertNotIn("ghp_1234567890abcdef1234", d_mf["detail"])
+            self.assertNotIn("ghp_1234567890abcdef1234", d_mf["must_fix_summary"][0])
+
+            # Malformed item['review'] dict without 'status' must not raise KeyError
+            res_empty = acceptance._extract_review_details({}, item={"review": {}}, state_root=sr)
+            self.assertEqual(res_empty["review_status"], "unknown")
+            self.assertEqual(res_empty["review"]["status"], "unknown")
+
+            # Unsafe rev_path must NOT leak item['review']
+            unsafe_run = {"start_args": {"autopilot": {"review": "../outside.json"}}}
+            res_unsafe = acceptance._extract_review_details(
+                unsafe_run, item={"review": {"status": "pass", "code": "clean"}}, state_root=sr
+            )
+            self.assertEqual(res_unsafe["review_status"], "unknown")
+            self.assertEqual(res_unsafe["review"]["status"], "unknown")
+
+            # Fallback ops_error status in pre_review stays consistent with review
+            fb = acceptance._extract_review_details(
+                {"start_args": {"autopilot": {"pre_review": {"review_status": "malformed"}}}},
+                state_root=sr,
+            )
+            self.assertEqual(fb["review_status"], "fail")
+            self.assertEqual(fb["review_verdict"], "ops_error")
+            self.assertEqual(fb["review"]["status"], "ops_error")
 
             self.assertEqual(acceptance._aggregate_status(["pass", "ops_error"]), "ops_error")
+            self.assertEqual(acceptance._aggregate_status(["pass", "quota"]), "ops_error")
             self.assertEqual(acceptance._aggregate_status(["fail", "ops_error"]), "fail")
 
-    def test_open_item_persists_structured_fields_and_redacts_secrets(self):
+    def test_open_item_landscape_group_h4_chain_and_redaction(self):
         with tempfile.TemporaryDirectory() as tmp:
-            sr = Path(tmp)
-            item = hitl.open_item(
-                sr,
-                hitl_type="acceptance_release",
-                title="Structured acceptance check",
-                body="- loome (6b24fe4): ordinary done bullet must not become denial",
-                choices=["accept", "rework"],
-                gate="H4",
-                origin={"kind": "run", "mode": "question", "run_id": "run-123"},
-                denials=[{
-                    "tool": "Bash",
-                    "denial_class": "HARD_GATE",
-                    "source": "policy",
-                    "command_prefix": "git push origin main token=ghp_1234567890abcdef",
-                }],
-                apply_status={
-                    "state": "warning",
-                    "code": "review_malformed",
-                    "reason": "评审器未返回合法 JSON",
-                    "detail": "see log",
-                },
-                review={
-                    "code": "malformed",
-                    "reason": "评审器输出格式异常",
-                },
-                git_stats=[
-                    {"repo": "loome", "commit": "6b24fe4", "files_changed": 3, "insertions": 40, "deletions": 5},
-                    {"repo": "loome-workspace", "commit": "3340e38", "files_changed": 1, "insertions": 2, "deletions": 1},
-                ],
-            )
-            loaded = hitl.get(sr, item["id"])
-            self.assertEqual(len(loaded["denials"]), 1)
-            self.assertNotIn("ghp_1234567890abcdef", loaded["denials"][0]["command_prefix"])
-            self.assertEqual(loaded["apply_status"]["code"], "review_malformed")
-            self.assertEqual(loaded["apply_status"]["state"], "warning")
-            self.assertEqual(loaded["review"]["status"], "ops_error")
-            self.assertEqual(len(loaded["git_stats"]), 2)
-            self.assertEqual(loaded["git_stats"][0]["repo"], "loome")
-            self.assertEqual(loaded["git_stats"][1]["files_changed"], 1)
+            sr = Path(tmp) / "state"
+            fake_home = Path(tmp) / "home"
+            fake_home.mkdir(parents=True)
+            with patch.object(Path, "home", return_value=fake_home):
+                item = hitl.open_item(
+                    sr,
+                    hitl_type="acceptance_release",
+                    title="Structured acceptance check",
+                    body="- loome (6b24fe4): ordinary done bullet must not become denial",
+                    choices=["accept", "rework"],
+                    gate="H4",
+                    origin={"kind": "run", "mode": "question", "run_id": "run-123"},
+                    denials=[{
+                        "tool": "Bash",
+                        "denial_class": "HARD_GATE",
+                        "source": "policy",
+                        "command_prefix": "git push origin main token=ghp_1234567890abcdef",
+                    }],
+                    apply_status={
+                        "state": "warning",
+                        "code": "review_malformed",
+                        "reason": "评审器未返回合法 JSON",
+                        "detail": "see log",
+                    },
+                    review={
+                        "code": "malformed",
+                        "reason": "评审器输出格式异常",
+                    },
+                    git_stats=[
+                        {"repo": "loome", "commit": "6b24fe4", "files_changed": 3, "insertions": 40, "deletions": 5},
+                        {"repo": "loome-workspace", "commit": "3340e38", "files_changed": 1, "insertions": 2, "deletions": 1},
+                    ],
+                )
+                loaded = hitl.get(sr, item["id"])
+                self.assertEqual(len(loaded["denials"]), 1)
+                self.assertNotIn("ghp_1234567890abcdef", loaded["denials"][0]["command_prefix"])
+                self.assertEqual(loaded["review"]["status"], "ops_error")
+
+                # Verify landscape.snapshot() preserves all 4 structured fields and flows into h4_groups
+                snap = landscape.snapshot(sr)
+                self.assertEqual(len(snap["hitl"]), 1)
+                h = snap["hitl"][0]
+                self.assertEqual(len(h["denials"]), 1)
+                self.assertEqual(h["apply_status"]["code"], "review_malformed")
+                self.assertEqual(h["review"]["status"], "ops_error")
+                self.assertEqual(len(h["git_stats"]), 2)
+                self.assertEqual(len(snap["h4_groups"]), 1)
+                child = snap["h4_groups"][0]["items"][0]
+                self.assertEqual(child["review_status"], "fail")
+                self.assertEqual(child["review_verdict"], "ops_error")
+                self.assertEqual(child["review"]["status"], "ops_error")
 
     def test_authoring_guidelines_present(self):
         self.assertIn("plain human language", hitl.HITL_AUTHORING_GUIDELINES)

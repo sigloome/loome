@@ -13,6 +13,24 @@ from typing import Any, Callable
 REVIEW_STATUSES = ("pass", "fail", "ops_error", "unknown")
 APPLY_STATES = ("applied", "not_applied", "warning", "unknown")
 
+OPS_ERROR_CODES = frozenset({
+    "malformed", "empty", "quota", "timeout", "unavailable",
+    "review_malformed", "review_empty", "review_quota", "review_timeout", "review_unavailable",
+})
+
+FAIL_CODES = frozenset({
+    "must_fix", "mismatch", "incomplete", "error", "failed", "fail",
+    "review_must_fix", "review_mismatch", "review_incomplete", "review_error", "review_failed",
+})
+
+OPS_ERROR_REASONS = {
+    "malformed": "评审器输出格式异常（未返回合法 JSON 结论）",
+    "empty": "评审器未返回有效结论",
+    "quota": "评审器配额不足",
+    "timeout": "评审器超时",
+    "unavailable": "评审器暂不可用",
+}
+
 # Shared prompt instruction for agents/workers authoring HITL items.
 HITL_AUTHORING_GUIDELINES = (
     "When authoring HITL fields for the owner (title, question, why, summary): "
@@ -24,6 +42,29 @@ HITL_AUTHORING_GUIDELINES = (
     "`review` ({status, code, reason, must_fix_count, must_fix_summary, detail}), and "
     "`git_stats` ([{repo, commit, branch, files_changed, insertions, deletions, shortstat}])."
 )
+
+
+def classify_review_code(code: str | None) -> str:
+    """Canonical review code -> status mapping shared across hitl, acceptance and feed."""
+    if not isinstance(code, str):
+        return "unknown"
+    norm = code.strip().lower()
+    if norm in ("clean", "pass", "passed", "accepted_agent"):
+        return "pass"
+    if norm in OPS_ERROR_CODES or norm == "ops_error":
+        return "ops_error"
+    if norm in FAIL_CODES:
+        return "fail"
+    return "unknown"
+
+
+def ops_error_reason(code: str | None) -> str:
+    """Return human-readable reason for an ops_error review code (bare or review_-prefixed)."""
+    if not isinstance(code, str):
+        return ""
+    norm = code.strip().lower()
+    bare = norm[7:] if norm.startswith("review_") else norm
+    return OPS_ERROR_REASONS.get(bare, "")
 
 
 def _clean_str(value: Any, redact: Callable[[Any, int], str], limit: int) -> str:
@@ -90,14 +131,14 @@ def normalize_apply_status(value: Any, redact: Callable[[Any, int], str]) -> dic
         state = raw_state
     elif not_applied:
         state = "not_applied"
-    elif safety_paths or code in ("review_malformed", "review_empty", "rebase_conflict", "main_not_synced"):
+    elif safety_paths or code in OPS_ERROR_CODES or code in ("rebase_conflict", "main_not_synced"):
         state = "warning"
     else:
         state = "unknown"
-    if not (code or reason or detail or reasons or review_must_fix or safety_paths or raw_state in APPLY_STATES):
+    if not (code or reason or detail or reasons or review_must_fix or safety_paths or not_applied or raw_state in APPLY_STATES):
         return None
     if code and code not in reasons and code not in ("ok", "applied", "clean"):
-        reasons.insert(0, code)
+        reasons = [code, *reasons][:10]
     return {
         "state": state,
         "code": code or (reasons[0] if reasons else None),
@@ -118,19 +159,13 @@ def normalize_review(value: Any, redact: Callable[[Any, int], str]) -> dict[str,
     raw_status = _clean_str(value.get("status"), redact, 40).lower()
     if raw_status in REVIEW_STATUSES:
         status = raw_status
-    elif code == "clean":
-        status = "pass"
-    elif code in ("malformed", "empty", "review_malformed", "review_empty"):
-        status = "ops_error"
-    elif code in ("must_fix", "review_must_fix", "mismatch", "incomplete", "error", "failed", "fail"):
-        status = "fail"
     else:
-        status = "unknown"
+        status = classify_review_code(code)
     summary = _clean_str_list(value.get("must_fix_summary"), redact, max_items=3, limit=300)
     count = _clean_int(value.get("must_fix_count"))
     if count == 0 and summary:
         count = len(summary)
-    reason = _clean_str(value.get("reason"), redact, 300)
+    reason = _clean_str(value.get("reason"), redact, 300) or (ops_error_reason(code) if status == "ops_error" else "")
     detail = _clean_str(value.get("detail"), redact, 400)
     if not (code or reason or detail or summary or raw_status in REVIEW_STATUSES):
         return None
