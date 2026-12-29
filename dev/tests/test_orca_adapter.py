@@ -1614,37 +1614,24 @@ const fleet = find(bar, 'wbn-fleet');
         pages_script = r"""
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-function h(tag, attrs, ...kids) {
-  return { tag, attrs: attrs || {}, text: kids.flat().map(k => (k && typeof k === 'object') ? (k.text || '') : String(k ?? '')).join('') };
-}
-function runSwarm(L) {
-  let rendered = null;
-  const sysEl = { replaceChildren() {}, append(...ns) { rendered = ns[0]; } };
-  const ctx = { L, $: () => sysEl, h, Set, Array, Object, Number, Boolean, String, JSON };
-  vm.runInNewContext('(function(){\n' + process.env.SWARM_BLOCK + '\n})();', ctx);
-  // sysEl.append(h("div", {class:"blk"}, h("span", {class:"cap"}, "准入"), pill))
-  const pill = rendered;
-  return ctx;
-}
 function evalSwarm(L) {
-  const kidsCap = [];
-  function h2(tag, attrs, ...kids) {
-    const node = { tag, attrs: attrs || {}, kids: kids.flat() };
-    return node;
+  function h(tag, attrs, ...kids) {
+    const flat = kids.flat();
+    return { tag, attrs: attrs || {}, kids: flat, text: flat.map(k => (k && typeof k === 'object') ? (k.text || '') : String(k ?? '')).join('') };
   }
   let top = null;
   const sysEl = { replaceChildren() {}, append(n) { top = n; } };
   vm.runInNewContext('(function(){\n' + process.env.SWARM_BLOCK + '\n})();', {
-    L, $: () => sysEl, h: h2, Set, Array, Object, Number, Boolean, String, JSON,
+    L, $: () => sysEl, h, Set, Array, Object, Number, Boolean, String, JSON,
   });
   return top.kids[1];
 }
 function evalWi(L) {
   const kids = [];
-  function h2(tag, attrs, ...cs) { return { tag, attrs: attrs || {}, text: cs.flat().join('') }; }
+  function h(tag, attrs, ...cs) { return { tag, attrs: attrs || {}, text: cs.flat().join('') }; }
   const clip = (s, n) => String(s || '').slice(0, n);
   vm.runInNewContext('(function(){\n' + process.env.WI_BLOCK + '\n})();', {
-    L, kids, h: h2, clip, Set, Array, Object, Number, Boolean, String, JSON,
+    L, kids, h, clip, Set, Array, Object, Number, Boolean, String, JSON,
   });
   return kids[0];
 }
@@ -1660,6 +1647,7 @@ for (const [name, fn, okCls, okText] of [
   // ok (with active_maintenance but bg not full)
   let p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 1, limit: 2 } } });
   assert.equal(p.attrs.class, okCls, name + ' ok class');
+  assert.equal(p.text, okText, name + ' ok text');
   // busy via active_maintenance + full bg
   p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 2, limit: 2 } } });
   assert.equal(p.attrs.class, 'pill busy', name + ' busy class');
