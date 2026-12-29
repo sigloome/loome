@@ -847,7 +847,7 @@ def format_media_prompt(
             lines.append(f"- {w[:300]}")
         if len(warn_list) > 5:
             lines.append(f"- ... ({len(warn_list) - 5} more warning(s))")
-    if any(a.get("kind") == "image" and a.get("role", "input") != "verification" for a in items):
+    if had_input_images(items):
         lines.append(
             "Verification screenshots: this item includes input screenshot(s). "
             "After completing your fix, capture post-fix verification screenshot(s) when UI verification "

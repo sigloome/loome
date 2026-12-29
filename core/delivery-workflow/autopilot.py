@@ -5128,11 +5128,16 @@ def _work_report(row: dict, ap: dict) -> dict | None:
 
 
 def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> list[dict]:
-    """Ingest post-fix verification screenshots declared in `.loome-result.json` strictly from `worktree`."""
+    """Ingest post-fix verification screenshots declared in `.loome-result.json` strictly from `worktree`.
+
+    Checks the cached `ap["verification_screenshots"]` BEFORE returning `[]` when the worktree has
+    already been removed (e.g. `_remove_clone` runs before `on_completed` calls this again).
+    """
     outcome = ap.get("outcome") if isinstance(ap.get("outcome"), dict) else {}
     raw_shots = outcome.get("screenshots")
     if not isinstance(raw_shots, list) or not raw_shots:
         return []
+    norm_raw_shots = [str(s) for s in raw_shots[:10]]
     item_info = ap.get("item") if isinstance(ap.get("item"), dict) else {}
     item_ref = str(item_info.get("alias") or item_info.get("id") or row.get("work_item_ref") or "").strip()
     if not item_ref:
@@ -5141,14 +5146,27 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
     if not isinstance(wt_raw, str) or not wt_raw.strip():
         return []
     wt_path = Path(wt_raw)
-    if wt_path.is_symlink() or not wt_path.is_dir():
+    if wt_path.is_symlink():
+        return []
+    prev_key = ap.get("verification_screenshots_key")
+    if not wt_path.exists():
+        # Worktree was already removed (e.g. by `_remove_clone`): return preserved ingested screenshots.
+        if (
+            ap.get("verification_screenshots_ingested")
+            and isinstance(prev_key, list)
+            and len(prev_key) == 2
+            and prev_key[1] == norm_raw_shots
+        ):
+            return list(ap.get("verification_screenshots") or [])
+        return []
+    if not wt_path.is_dir():
         return []
     try:
         wt_root = wt_path.resolve(strict=True)
     except OSError:
         return []
-    shots_key = [str(wt_root), [str(s) for s in raw_shots[:10]]]
-    if ap.get("verification_screenshots_key") == shots_key:
+    shots_key = [str(wt_root), norm_raw_shots]
+    if prev_key == shots_key:
         return list(ap.get("verification_screenshots") or [])
     # Never re-ingest a file whose SHA-256 matches an existing non-verification (input) attachment.
     input_shas: set[str] = set()
@@ -10339,9 +10357,11 @@ def _recover_stranded_ready_runs(
                 out["active_self_applies"] = list(active_maint_list)
                 out["active_maintenance"] = active_maint_list[0]
                 ap.pop("processed", None)
-                ap.pop("verification_screenshots_ingested", None)
-                ap.pop("verification_screenshots_key", None)
-                ap.pop("verification_screenshots", None)
+                wt_str = row.get("worktree")
+                if isinstance(wt_str, str) and wt_str.strip() and Path(wt_str).is_dir():
+                    ap.pop("verification_screenshots_ingested", None)
+                    ap.pop("verification_screenshots_key", None)
+                    ap.pop("verification_screenshots", None)
                 ap["phase"] = "self_apply"
                 ap["self_apply_pending"] = True
                 ap["stranded_self_apply"] = True

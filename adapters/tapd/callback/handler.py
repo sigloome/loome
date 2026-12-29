@@ -455,12 +455,29 @@ def _resolve_and_upload_media(
             html_code = data.get("html_code") if isinstance(data, dict) else None
             if isinstance(html_code, str) and re.fullmatch(r"\s*<img\b[^<>]*?/?>\s*", html_code, re.IGNORECASE):
                 import html as html_mod  # noqa: PLC0415
+                from html.parser import HTMLParser  # noqa: PLC0415
 
-                src_match = re.search(r"""(?<=\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", html_code, re.IGNORECASE)
-                raw_src = (src_match.group(1) if src_match.group(1) is not None else (
-                    src_match.group(2) if src_match.group(2) is not None else src_match.group(3)
-                )) if src_match else ""
-                unescaped_src = html_mod.unescape(raw_src).strip()
+                class _ImgSrcParser(HTMLParser):
+                    def __init__(self) -> None:
+                        super().__init__(convert_charrefs=True)
+                        self.src: str | None = None
+                        self.tag_count = 0
+
+                    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                        self.tag_count += 1
+                        if tag.lower() == "img" and self.tag_count == 1:
+                            for k, v in attrs:
+                                if k.lower() == "src" and isinstance(v, str):
+                                    self.src = v
+                                    break
+
+                    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+                        self.handle_starttag(tag, attrs)
+
+                parser = _ImgSrcParser()
+                parser.feed(html_code)
+                parser.close()
+                unescaped_src = (parser.src or "").strip() if parser.tag_count == 1 else ""
                 is_safe_src = (
                     bool(unescaped_src)
                     and not any(ch.isspace() or ch in "\"'<>" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unescaped_src)

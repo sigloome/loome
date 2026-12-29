@@ -394,37 +394,40 @@ def enqueue(
     staged_media: list[dict[str, Any]] = []
     skipped_media: list[str] = []
     staging_dir: Path | None = None
-    if norm_media:
-        import shutil  # noqa: PLC0415
-
-        dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
-        if dw_dir not in sys.path:
-            sys.path.append(dw_dir)
-        import media as media_mod  # noqa: PLC0415
-
-        rm_root = media_mod.relay_media_root(sr)
-        staging_dir = rm_root / f".staging-{relay_id}-{uuid.uuid4().hex[:8]}"
-        staged_media, skipped_media = media_mod.stage_relay_media(
-            sr, relay_id, norm_media, target_dir=staging_dir,
-        )
-        if not staged_media and staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-            staging_dir = None
-
-    sha = _compute_payload_sha(
-        adapter=adapter,
-        target_kind=target_kind,
-        target=target,
-        title=norm_title,
-        body=norm_body,
-        mentions=norm_mentions,
-        trust_zone=trust_zone,
-        metadata=norm_meta,
-        media=staged_media or None,
-    )
-    ts = _iso_now(now_dt)
-
     try:
+        if norm_media:
+            import shutil  # noqa: PLC0415
+
+            dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
+            if dw_dir not in sys.path:
+                sys.path.append(dw_dir)
+            import media as media_mod  # noqa: PLC0415
+
+            try:
+                rm_root = media_mod.relay_media_root(sr)
+                staging_dir = rm_root / f".staging-{relay_id}-{uuid.uuid4().hex[:8]}"
+                staged_media, skipped_media = media_mod.stage_relay_media(
+                    sr, relay_id, norm_media, target_dir=staging_dir,
+                )
+            except media_mod.MediaError as exc:
+                raise RelayError(str(exc), exc.code, extra=getattr(exc, "extra", None)) from exc
+            if not staged_media and staging_dir is not None and staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+                staging_dir = None
+
+        sha = _compute_payload_sha(
+            adapter=adapter,
+            target_kind=target_kind,
+            target=target,
+            title=norm_title,
+            body=norm_body,
+            mentions=norm_mentions,
+            trust_zone=trust_zone,
+            metadata=norm_meta,
+            media=staged_media or None,
+        )
+        ts = _iso_now(now_dt)
+
         with _relay_lock(sr):
             queue = _read_jsonl(relay_queue_path(sr))
             receipts = _read_jsonl(relay_receipts_path(sr))

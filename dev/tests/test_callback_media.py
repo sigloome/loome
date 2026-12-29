@@ -671,6 +671,7 @@ class TestCallbackMedia(unittest.TestCase):
             '<img src="/tfl/ok.png" /><iframe src="https://evil.example"></iframe>',
             '<img src="//evil.example/x.png" />',
             '<img data-src="/tfl/ok.png" />',
+            '<img alt="foo src=/tfl/fake.png" />',
         ):
             htp = _HandlerTapdClient(evil_html)
             res_ev = tapd_handler.deliver(
@@ -1112,6 +1113,88 @@ class TestCallbackMedia(unittest.TestCase):
             with mock.patch.object(sync_mod.os, "replace", side_effect=KeyboardInterrupt):
                 with self.assertRaises(KeyboardInterrupt):
                     sync_mod._sync_relay_media(scope_b, repo_b, export=False, pull=True, push=False)
+
+    def test_remove_clone_preserves_ingested_screenshots_for_on_completed(self) -> None:
+        import delivery as delivery_mod
+
+        item_ref = "WI-chain1"
+        wt = self.tmp / "wt-chain1"
+        (wt / "shots").mkdir(parents=True)
+        (wt / "shots" / "after.png").write_bytes(VALID_PNG_2)
+
+        row = {"run_id": "run-chain1", "worktree": str(wt), "work_item_ref": item_ref}
+        ap = {
+            "item": {"id": item_ref, "alias": item_ref, "attachments": []},
+            "outcome": {"outcome": "done", "summary": "Fixed UI", "left": [], "screenshots": ["shots/after.png"]},
+            "save": {"state": "nothing", "episode": None},
+        }
+        out: dict = {"warnings": []}
+
+        # 1. _remove_clone ingests screenshot AND deletes the worktree directory
+        gone = autopilot_mod._remove_clone(self.sr, row, ap, out, lambda: None)
+        self.assertTrue(gone)
+        self.assertFalse(wt.exists())
+        self.assertEqual(len(ap.get("verification_screenshots") or []), 1)
+
+        # 2. Subsequent _ingest_outcome_screenshots (called by on_completed) returns preserved list (NOT [])
+        preserved = autopilot_mod._ingest_outcome_screenshots(self.sr, row, ap, out)
+        self.assertEqual(len(preserved), 1)
+        self.assertEqual(preserved[0]["name"], "after.png")
+        self.assertEqual(preserved[0]["role"], "verification")
+
+        # 3. on_completed persists preserved screenshots and emits them in callback payload
+        stored = {"id": item_ref, "_id": item_ref, "_alias": item_ref, "attachments": [], "parent": None}
+
+        class _FakeQ:
+            def load(self, ref):
+                return dict(stored), None
+
+            def mutate(self, ref, fn):
+                return fn(stored)
+
+        captured: dict = {}
+
+        def _fake_emit(conf, db, sr, event_name, *, work_item=None, parent_rec=None, context=None):
+            captured["context"] = context
+            captured["payload"] = callbacks_mod.build_completion_payload(
+                event_name, work_item, parent_rec, context, state_root=sr,
+            )
+            return {"fired": []}
+
+        class _FakeCfgMod:
+            def state_root(self_inner):
+                return self.sr
+
+            def load(self_inner, path):
+                return mock.MagicMock(project="proj", rules_path=None, delivery={})
+
+        fake_args = mock.MagicMock(config=None, db=str(self.tmp / "chain.db"))
+        with mock.patch.object(delivery_mod, "cfg", _FakeCfgMod()), \
+             mock.patch.object(delivery_mod.work_items, "WorkItems", return_value=_FakeQ()), \
+             mock.patch.object(delivery_mod, "data_mod") as mock_data, \
+             mock.patch.object(callbacks_mod, "emit_event", side_effect=_fake_emit):
+            mock_data.Data.return_value = mock.MagicMock()
+            mock_data.DataError = ValueError
+            hooks = delivery_mod.autopilot_hooks(fake_args)
+            hooks["on_completed"](item_ref, "work_item.accepted", {
+                "summary": "Fixed UI",
+                "verification_screenshots": preserved,
+            })
+
+        self.assertNotIn("verification_screenshots", captured["context"])
+        self.assertEqual(len(stored["attachments"]), 1)
+        self.assertEqual(len(captured["payload"]["media"]), 1)
+        self.assertEqual(captured["payload"]["media"][0]["name"], "after.png")
+
+        # 4. Re-launching into a brand-new worktree still re-ingests updated screenshots cleanly
+        wt_new = self.tmp / "wt-chain2"
+        (wt_new / "shots").mkdir(parents=True)
+        (wt_new / "shots" / "after2.png").write_bytes(VALID_PNG)
+        ap["outcome"]["screenshots"] = ["shots/after2.png"]
+        row_new = {"run_id": "run-chain1", "worktree": str(wt_new), "work_item_ref": item_ref}
+        re_ingested = autopilot_mod._ingest_outcome_screenshots(self.sr, row_new, ap, out)
+        self.assertEqual(len(re_ingested), 1)
+        self.assertEqual(re_ingested[0]["name"], "after2.png")
 
 
 if __name__ == "__main__":

@@ -2678,7 +2678,7 @@ def backfill_completed(
                 backfill_ctx["verification"] = evidences
 
         clean_ctx = _clean_payload_context(backfill_ctx)
-        payload = build_completion_payload(event_name, item, parent_rec, clean_ctx)
+        payload = build_completion_payload(event_name, item, parent_rec, clean_ctx, state_root=sr)
         selected_cb_ids: set[str] = set()
 
         for cb in pending_cbs:

@@ -498,6 +498,7 @@ def _sniff_relay_image_bytes(data: bytes) -> bool:
         or buf.startswith(b"\xff\xd8\xff")
         or buf[:6] in (b"GIF87a", b"GIF89a")
         or (len(buf) >= 12 and buf[:4] == b"RIFF" and buf[8:12] == b"WEBP")
+        or buf[:2] == b"BM"
     )
 
 
@@ -725,7 +726,8 @@ def _sync_relay_media(
             fetched_oid = _git_ref_oid(repo, remote_ref)
             fetch_ok = True
         elif _is_missing_remote_ref_error(fetch_res.stderr):
-            # Missing remote branch is expected before any media has been relayed.
+            # Missing remote branch is expected before any media has been relayed; clear any stale tracking ref.
+            _relay_git(repo, "update-ref", "-d", remote_ref)
             fetched_oid = None
             fetch_ok = True
         else:
