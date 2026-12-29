@@ -340,6 +340,21 @@ def record_to_store(
         if hasattr(db, "close"):
             db.close()
     ref = rec.get("number") or rec["alias"]
+    prop_links = [(rel, dst) for rel, dst in (links or []) if rel in ("supersedes", "revises")]
+    if prop_links:
+        try:
+            dw = str(LOOME_ROOT / "core" / "delivery-workflow")
+            if dw not in sys.path:
+                sys.path.insert(0, dw)
+            import data as dw_data  # noqa: PLC0415
+            import stale_guardrails  # noqa: PLC0415
+            dw_db = dw_data.Data(str(db_path), no_sync=True)
+            for rel, dst in prop_links:
+                stale_guardrails.propagate_from_data_write(
+                    dw_db, op="link", ref=rec["id"], rel=rel, dst=dst,
+                )
+        except Exception:  # noqa: BLE001 - propagation never breaks decision recording
+            pass
     ledger_mod.mark_reviewed(state_root, ledger_ids, recorded_ref=ref)
     if not res.get("replayed"):
         ledger_mod.update_metrics(state_root, proposed=1, accepted=1)

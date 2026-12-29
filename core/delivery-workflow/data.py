@@ -40,6 +40,7 @@ def cli_path() -> Path:
 class Data:
     def __init__(self, db: str | None = None, home: Path | None = None, *, no_sync: bool = False):
         self.db = db
+        self.is_default_home = (home is None)
         self.no_sync = bool(no_sync) or (home is not None)
         self.cli = cli_path() if home is None else LOOME_ROOT / "core" / "store" / "loome_data.py"
         self.where = (
@@ -84,7 +85,7 @@ class Data:
         if key:
             args += ["--key", key]
         res = self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
-        if (not self.no_sync and kind == "decision" and isinstance(res, dict)
+        if (self.is_default_home and kind == "decision" and isinstance(res, dict)
                 and (data.get("supersedes") or data.get("revises")
                      or data.get("status") in ("superseded", "deprecated", "revoked"))):
             try:
@@ -103,7 +104,7 @@ class Data:
         if replace:
             args.append("--replace")
         res = self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
-        if (not self.no_sync and isinstance(res, dict)
+        if (self.is_default_home and isinstance(res, dict)
                 and (data.get("supersedes") or data.get("revises")
                      or data.get("status") in ("superseded", "deprecated", "revoked"))):
             try:
@@ -146,7 +147,7 @@ class Data:
 
     def link(self, src: str, rel: str, dst: str) -> dict:
         res = self.run("link", src, rel, dst)
-        if not self.no_sync and rel in ("supersedes", "revises") and isinstance(res, dict) and res.get("changed"):
+        if self.is_default_home and rel in ("supersedes", "revises") and isinstance(res, dict) and res.get("changed"):
             try:
                 import stale_guardrails
                 stale_guardrails.propagate_from_data_write(self, op="link", ref=src, rel=rel, dst=dst)

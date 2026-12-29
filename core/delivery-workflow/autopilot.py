@@ -6319,14 +6319,36 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
                 leg = f" legacy={','.join(it['legacy'])}" if it.get("legacy") else ""
                 ctx_lines.append(f"- {it.get('ref')} [{it.get('status')}]{leg}: {it.get('title')}")
     # Method 1: host-side read-only fact pre-injection (never fails prep, zero shell in prep agent).
+    graph_dec_refs = [r for r in (item.get("graph_decision_refs") or []) if isinstance(r, str) and r.strip()]
+    existing_stale = [dict(x) for x in (item.get("stale_decision") or []) if isinstance(x, dict)]
+    if c.decision_db is not None and item.get("id") and (not graph_dec_refs or not existing_stale):
+        try:
+            wi_rec = c.decision_db.get(item["id"])
+            if isinstance(wi_rec, dict) and wi_rec.get("kind") == "work_item":
+                if not existing_stale:
+                    wi_sd = (wi_rec.get("data") or {}).get("stale_decision")
+                    if isinstance(wi_sd, list):
+                        existing_stale = [dict(x) for x in wi_sd if isinstance(x, dict)]
+                if not graph_dec_refs:
+                    graph = wi_rec.get("links") or {}
+                    for edge in graph.get("out") or []:
+                        if edge.get("rel") in ("derived_from", "relates") and str(edge.get("dst") or "").startswith("dec-"):
+                            graph_dec_refs.append(edge["dst"])
+                    for edge in graph.get("in") or []:
+                        if edge.get("rel") == "applies_to" and str(edge.get("src") or "").startswith("dec-"):
+                            graph_dec_refs.append(edge["src"])
+        except Exception:  # noqa: BLE001 - host pre-injection never fails prep
+            pass
     ref_tokens = stale_guardrails.extract_item_ref_tokens(item)
     commit_matches = stale_guardrails.match_target_branch_commits(entries, ref_tokens)
-    dec_refs = stale_guardrails.extract_decision_refs(item)
+    dec_refs = stale_guardrails.extract_decision_refs(item, include_graph_links=graph_dec_refs or None)
     dec_statuses = (
         stale_guardrails.lookup_decision_statuses(c.decision_db, dec_refs)
         if c.decision_db is not None and dec_refs else []
     )
-    host_context = stale_guardrails.format_prep_host_context(commit_matches, dec_statuses)
+    host_context = stale_guardrails.format_prep_host_context(
+        commit_matches, dec_statuses, stale_decisions=existing_stale or None,
+    )
     context_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
     if host_context:
         context_block = (context_block + "\n" if context_block else "") + host_context
@@ -7189,7 +7211,7 @@ def _launch_prep_candidate(c: _Ctx, picked: dict, attempts: dict) -> str:
         k: picked.get(k) for k in (
             "id", "alias", "legacy", "number", "full_number", "label", "title", "type", "status",
             "summary", "repos", "branch", "requester", "source", "ref", "links", "attachments", "prep_kind", "basis",
-            "requirement_branches", "context",
+            "requirement_branches", "context", "stale_decision", "graph_decision_refs",
         ) if picked.get(k) is not None
     }
     c.store.create_run(
@@ -8042,6 +8064,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     elif (prep_data.get("already_implemented") is True
                             and prep_data.get("confidence") == "high"
                             and not prep_data.get("questions")
+                            and not (item.get("stale_decision") or [])
                             and prep_data.get("already_implemented_evidence")
                             and item.get("status") in ("intake", "ready")
                             and intake_close_nothing_to_do is not None):

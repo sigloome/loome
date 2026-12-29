@@ -6,8 +6,8 @@ Covers four deterministic, standard-library-only mechanisms:
 - Method 3: Lightweight decision-supersede propagation (`stale_decision`, strip `auto_start`,
   bump `prep_epoch` to invalidate `prep` and `prep-attempts.json`) without auto-closing items
   or opening per-item HITL spam cards.
-- Method 4: Constant limits & validation helpers shared with `run_outcome` / `work_items` / `autopilot`
-  for decoupled `nothing_to_do` follow-up cleanup items.
+- Method 4: Decoupled `nothing_to_do` follow-up cleanup items live in `run_outcome.py`
+  (`MAX_FOLLOW_UPS`), `work_items.py` (`create_cleanup_followups`), and `autopilot.py`.
 - Method 5: Periodic read-only external-merge reconciliation (`suspected_done`, strip `auto_start`,
   bump `prep_epoch` to trigger lightweight `prep` verification) using strong identifier boundaries
   only — zero natural-language keyword lists.
@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 from typing import Any, Callable
 
+from data import label as record_label
 import ready_reconcile
 
 DECISION_STALE_STATUSES = frozenset({"superseded", "deprecated", "revoked"})
@@ -37,7 +38,6 @@ OPEN_EXCLUSIVITY_STATES = frozenset({"intake", "needs_info", "ready", "deferred"
 DEFAULT_RECONCILE_MERGED_INTERVAL_S = 21600
 DEFAULT_RECONCILE_MERGED_MIN_AGE_HOURS = 24.0
 DEFAULT_RECONCILE_MERGED_COMMIT_WINDOW = 1000
-MAX_FOLLOW_UP_CLEANUPS = 5
 MAX_PREP_COMMIT_MATCHES = 15
 PREP_COMMIT_WINDOW = 500
 PREP_GIT_TIMEOUT_S = 10
@@ -72,15 +72,14 @@ def _parse_iso(value: Any) -> dt.datetime | None:
 
 def _decision_label(rec: dict) -> str:
     data = rec.get("data") or {}
+    if rec.get("full_number") or rec.get("number") or rec.get("alias"):
+        return record_label(rec)
     legacy = data.get("legacy") or []
-    for key in ("full_number", "number"):
-        if rec.get(key):
-            return str(rec[key])
     if isinstance(legacy, list):
         for tok in legacy:
             if isinstance(tok, str) and tok.strip():
                 return tok.strip()
-    return str(rec.get("alias") or rec.get("id") or "")
+    return str(rec.get("id") or "")
 
 
 def _iter_item_texts(item: dict) -> list[str]:
@@ -366,8 +365,12 @@ def lookup_decision_statuses(db: Any, refs: list[str]) -> list[dict]:
     return results
 
 
-def format_prep_host_context(commit_matches: list[dict], decision_statuses: list[dict]) -> str:
-    """Format host-collected commit and decision status blocks for `PREP_PROMPT`."""
+def format_prep_host_context(
+    commit_matches: list[dict],
+    decision_statuses: list[dict],
+    stale_decisions: list[dict] | None = None,
+) -> str:
+    """Format host-collected commit, decision status, and existing stale markers for `PREP_PROMPT`."""
     lines: list[str] = []
     if commit_matches:
         lines.append("Matched target-branch commits:")
@@ -396,6 +399,15 @@ def format_prep_host_context(commit_matches: list[dict], decision_statuses: list
             flag = f" [{' ; '.join(tags)}]" if tags else f" [status={d.get('status') or 'unknown'}]"
             title = f": {d['title']}" if d.get("title") else ""
             lines.append(f"- {d['ref']}{flag}{title}")
+    if stale_decisions:
+        lines.append("Existing stale_decision markers:")
+        for sd in stale_decisions:
+            if not isinstance(sd, dict) or not sd.get("old_decision"):
+                continue
+            newer = f" -> {sd['new_decision']}" if sd.get("new_decision") else ""
+            rel = sd.get("relation") or "supersedes"
+            reason = f": {sd['reason']}" if sd.get("reason") else ""
+            lines.append(f"- {sd['old_decision']} ({rel}){newer}{reason}")
     return ("\n".join(lines) + "\n") if lines else ""
 
 
@@ -443,6 +455,63 @@ def _work_item_references_decision(rec: dict, patterns: list[re.Pattern[str]], d
     return False
 
 
+def build_stale_decision_patch(
+    data: dict,
+    entries: list[dict],
+    *,
+    by: str,
+    invalidate_prep: bool,
+    now_iso: str,
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Compute an idempotent `(patch, info)` pair for `stale_decision` propagation, or `(None, None)`."""
+    existing = [dict(x) for x in (data.get("stale_decision") or []) if isinstance(x, dict)]
+    existing_keys = {
+        (str(x.get("old_decision") or ""), str(x.get("new_decision") or ""), str(x.get("relation") or ""))
+        for x in existing
+    }
+    added: list[dict] = []
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        old_d = str(entry.get("old_decision") or "").strip()
+        new_d = str(entry.get("new_decision") or "").strip()
+        rel = str(entry.get("relation") or "supersedes").strip() or "supersedes"
+        key = (old_d, new_d, rel)
+        if not old_d or key in existing_keys:
+            continue
+        existing_keys.add(key)
+        cleaned = {
+            "old_decision": old_d,
+            "new_decision": new_d,
+            "relation": rel,
+            "detected_at": str(entry.get("detected_at") or now_iso),
+        }
+        if entry.get("reason"):
+            cleaned["reason"] = str(entry["reason"])[:300]
+        added.append(cleaned)
+    stripped = data.get("auto_start") is True
+    if not added and not stripped:
+        return None, None
+    patch: dict[str, Any] = {"updated_at": now_iso}
+    if added:
+        patch["stale_decision"] = [*existing, *added]
+    if stripped:
+        patch["auto_start"] = False
+    if invalidate_prep:
+        patch["prep_epoch"] = int(data.get("prep_epoch") or 0) + 1
+    hist = list(data.get("history") or [])
+    hist.append({
+        "at": now_iso,
+        "by": by,
+        "event": "stale_decision",
+        **({"entries": added} if added else {}),
+        **({"auto_start_stripped": True} if stripped else {}),
+        **({"prep_invalidated": True} if invalidate_prep else {}),
+    })
+    patch["history"] = hist
+    return patch, {"added": added, "auto_start_stripped": stripped, "prep_invalidated": invalidate_prep}
+
+
 def _update_work_item_stale_decision(
     db: Any,
     wi_id: str,
@@ -457,60 +526,14 @@ def _update_work_item_stale_decision(
         rec = db.get(wi_id)
         if not isinstance(rec, dict) or rec.get("kind") != "work_item":
             return None
-        data = dict(rec.get("data") or {})
-        existing = [dict(x) for x in (data.get("stale_decision") or []) if isinstance(x, dict)]
-        existing_keys = {
-            (str(x.get("old_decision") or ""), str(x.get("new_decision") or ""), str(x.get("relation") or ""))
-            for x in existing
-        }
-        added: list[dict] = []
-        for entry in entries:
-            key = (
-                str(entry.get("old_decision") or ""),
-                str(entry.get("new_decision") or ""),
-                str(entry.get("relation") or ""),
-            )
-            if not key[0] or key in existing_keys:
-                continue
-            existing_keys.add(key)
-            cleaned = {
-                "old_decision": key[0],
-                "new_decision": key[1],
-                "relation": key[2] or "supersedes",
-                "detected_at": str(entry.get("detected_at") or now_iso),
-            }
-            if entry.get("reason"):
-                cleaned["reason"] = str(entry["reason"])[:300]
-            added.append(cleaned)
-        stripped = data.get("auto_start") is True
-        if not added and not stripped:
+        patch, info = build_stale_decision_patch(
+            rec.get("data") or {}, entries, by=by, invalidate_prep=invalidate_prep, now_iso=now_iso,
+        )
+        if patch is None or info is None:
             return None
-        patch: dict[str, Any] = {"updated_at": now_iso}
-        if added:
-            patch["stale_decision"] = [*existing, *added]
-        if stripped:
-            patch["auto_start"] = False
-        if invalidate_prep:
-            patch["prep_epoch"] = int(data.get("prep_epoch") or 0) + 1
-        hist = list(data.get("history") or [])
-        hist.append({
-            "at": now_iso,
-            "by": by,
-            "event": "stale_decision",
-            **({"entries": added} if added else {}),
-            **({"auto_start_stripped": True} if stripped else {}),
-            **({"prep_invalidated": True} if invalidate_prep else {}),
-        })
-        patch["history"] = hist
         try:
             db.update(wi_id, patch, expect_rev=rec["rev"])
-            return {
-                "id": wi_id,
-                "alias": rec.get("alias"),
-                "added": added,
-                "auto_start_stripped": stripped,
-                "prep_invalidated": invalidate_prep,
-            }
+            return {"id": wi_id, "alias": rec.get("alias"), **info}
         except Exception as exc:  # noqa: BLE001
             if getattr(exc, "exit_code", None) == 3 and attempt < 2:
                 continue
@@ -606,13 +629,9 @@ def propagate_from_data_write(
     """Best-effort re-entrancy-guarded hook triggered by `data.py` decision writes/links."""
     if getattr(_PROPAGATION_GUARD, "active", False):
         return None
-    old_refs: list[str] = []
-    new_ref: str | None = None
-    relation = "supersedes"
+    tasks: list[tuple[str | None, list[str], str]] = []
     if op == "link" and rel in ("supersedes", "revises") and ref and dst:
-        new_ref = str(ref)
-        old_refs = [str(dst)]
-        relation = str(rel)
+        tasks.append((str(ref), [str(dst)], str(rel)))
     elif op in ("add", "update"):
         rec_kind = kind or (record.get("kind") if isinstance(record, dict) else None)
         if rec_kind != "decision":
@@ -623,27 +642,26 @@ def propagate_from_data_write(
         status = str(data.get("status") or "")
         rec_id = (record.get("id") if isinstance(record, dict) else None) or ref
         if sup:
-            new_ref = str(rec_id) if rec_id else None
-            old_refs = sup
-            relation = "supersedes"
-        elif rev:
-            new_ref = str(rec_id) if rec_id else None
-            old_refs = rev
-            relation = "revises"
-        elif status in DECISION_STALE_STATUSES and rec_id:
-            old_refs = [str(rec_id)]
+            tasks.append((str(rec_id) if rec_id else None, sup, "supersedes"))
+        if rev:
+            tasks.append((str(rec_id) if rec_id else None, rev, "revises"))
+        if not sup and not rev and status in DECISION_STALE_STATUSES and rec_id:
             new_ref = ", ".join(_as_ref_list(data.get("superseded_by"))) or ""
-            relation = "supersedes"
-        else:
-            return None
-    else:
+            tasks.append((new_ref, [str(rec_id)], "supersedes"))
+    if not tasks:
         return None
 
     _PROPAGATION_GUARD.active = True
     try:
-        return propagate_decision_supersede(
-            db, new_decision_ref=new_ref, old_decision_refs=old_refs, relation=relation,
-        )
+        updated: list[dict] = []
+        scanned = 0
+        for new_ref, old_refs, relation in tasks:
+            res = propagate_decision_supersede(
+                db, new_decision_ref=new_ref, old_decision_refs=old_refs, relation=relation,
+            )
+            updated.extend(res.get("updated") or [])
+            scanned = max(scanned, int(res.get("scanned") or 0))
+        return {"updated": updated, "scanned": scanned}
     except Exception:  # noqa: BLE001 - decision writes must never fail due to propagation scan
         return None
     finally:
@@ -654,6 +672,8 @@ def propagate_from_data_cli_args(db_path: str | None, args: list[str]) -> dict |
     """Parse `delivery.py data ...` arguments after a successful write and run Method 3."""
     import data as data_mod
 
+    if "--dry-run" in args:
+        return None
     rest = list(args)
     eff_db = db_path
     while rest:
@@ -693,7 +713,15 @@ def propagate_from_data_cli_args(db_path: str | None, args: list[str]) -> dict |
                 i += 1
         if status_val in DECISION_STALE_STATUSES:
             db = data_mod.Data(eff_db, no_sync=True)
-            return propagate_from_data_write(db, op="update", ref=ref, payload={"status": status_val})
+            try:
+                rec = db.get(ref)
+            except Exception:  # noqa: BLE001
+                return None
+            if not isinstance(rec, dict) or rec.get("kind") != "decision":
+                return None
+            return propagate_from_data_write(
+                db, op="update", kind="decision", ref=ref, payload={"status": status_val}, record=rec,
+            )
     return None
 
 
@@ -738,10 +766,12 @@ def extract_strong_merge_tokens(
         seen.add(tok)
         out.append((kind, tok))
 
+    nums = item.get("_numbers") if isinstance(item.get("_numbers"), dict) else {}
     for key in ("full_number", "number"):
-        val = item.get(key)
-        if isinstance(val, str) and val.strip():
-            _add("number", val)
+        for src_map in (item, nums):
+            val = src_map.get(key)
+            if isinstance(val, str) and val.strip():
+                _add("number", val)
     _add("alias", item.get("_alias") or item.get("alias"))
     for tok in item.get("legacy") or ():
         if isinstance(tok, str) and STRONG_ID_RE.match(tok.strip()):
@@ -774,8 +804,10 @@ def extract_strong_merge_tokens(
     if exclusive_decisions:
         for text in _iter_item_texts(item):
             for m in DECISION_REF_RE.finditer(text):
-                bare = m.group(2)
+                ver, bare = m.group(1), m.group(2)
                 if bare in exclusive_decisions:
+                    if ver:
+                        _add("decision", f"{ver}/{bare}")
                     _add("decision", bare)
     return out
 
@@ -832,7 +864,22 @@ def reconcile_merged_items(
             continue
         scanned += 1
         prev_sd = item.get("suspected_done") if isinstance(item.get("suspected_done"), dict) else {}
+        prev_repos: dict[str, dict] = {}
+        if isinstance(prev_sd.get("repos"), dict):
+            prev_repos = {
+                str(k): dict(v) for k, v in prev_sd["repos"].items()
+                if isinstance(k, str) and isinstance(v, dict)
+            }
+        elif prev_sd.get("repo") and prev_sd.get("target_head"):
+            prev_repos[str(prev_sd["repo"])] = {
+                "branch": prev_sd.get("branch"),
+                "target_head": prev_sd.get("target_head"),
+                "matched_commits": list(prev_sd.get("matched_commits") or []),
+            }
 
+        repo_updates: dict[str, dict] = {}
+        new_hits_flat: list[dict] = []
+        primary_repo: str | None = None
         for repo_name in repos:
             repo_path = resolve_repo(repo_name)
             if repo_path is None or not Path(repo_path).is_dir():
@@ -855,9 +902,8 @@ def reconcile_merged_items(
             target_head, commits = log_cache[cache_key]
             if not target_head or not commits:
                 continue
-            if (prev_sd.get("repo") == repo_name
-                    and prev_sd.get("branch") == target_ref
-                    and prev_sd.get("target_head") == target_head):
+            prev_entry = prev_repos.get(repo_name) or {}
+            if prev_entry.get("branch") == target_ref and prev_entry.get("target_head") == target_head:
                 continue
 
             tokens = extract_strong_merge_tokens(
@@ -881,53 +927,78 @@ def reconcile_merged_items(
                         break
             if not hit_commits:
                 continue
-
-            matched += 1
-            record = {
-                "matched_commits": hit_commits,
-                "repo": repo_name,
+            if primary_repo is None:
+                primary_repo = repo_name
+            repo_updates[repo_name] = {
                 "branch": target_ref,
-                "checked_at": ts,
                 "target_head": target_head,
-            }
-            if apply:
-                def _mark(cur, _rec=record, _ts=ts, _repo=repo_name, _br=target_ref, _head=target_head, _hits=hit_commits):
-                    cur_sd = cur.get("suspected_done")
-                    if (isinstance(cur_sd, dict)
-                            and cur_sd.get("repo") == _repo
-                            and cur_sd.get("branch") == _br
-                            and cur_sd.get("target_head") == _head):
-                        return {"_unchanged": True}
-                    stripped = cur.get("auto_start") is True
-                    cur["suspected_done"] = _rec
-                    if stripped:
-                        cur["auto_start"] = False
-                    cur["prep_epoch"] = int(cur.get("prep_epoch") or 0) + 1
-                    cur["updated_at"] = _ts
-                    cur["history"].append({
-                        "at": _ts,
-                        "by": "autopilot:reconcile-merged",
-                        "event": "suspected_done",
-                        "repo": _repo,
-                        "branch": _br,
-                        "target_head": _head[:12],
-                        "commits": [c["sha"] for c in _hits[:5]],
-                        **({"auto_start_stripped": True} if stripped else {}),
-                    })
-                    return {"changed": True, "auto_start_stripped": stripped}
-
-                mres = q.mutate(wi_id, _mark)
-                if not mres or not mres.get("changed"):
-                    continue
-            flagged.append({
-                "id": wi_id,
-                "alias": item.get("_alias"),
-                "repo": repo_name,
-                "branch": target_ref,
-                "target_head": target_head[:12],
                 "matched_commits": hit_commits,
-            })
-            break
+            }
+            new_hits_flat.extend(hit_commits)
+
+        if not repo_updates or primary_repo is None:
+            continue
+
+        matched += 1
+        merged_repos = {**prev_repos, **repo_updates}
+        primary = merged_repos[primary_repo]
+        record = {
+            "matched_commits": primary["matched_commits"],
+            "repo": primary_repo,
+            "branch": primary["branch"],
+            "checked_at": ts,
+            "target_head": primary["target_head"],
+            "repos": merged_repos,
+        }
+        if apply:
+            def _mark(cur, _rec=record, _ts=ts, _repo=primary_repo, _primary=primary,
+                      _updates=repo_updates, _hits=new_hits_flat):
+                cur_sd = cur.get("suspected_done")
+                cur_repos = (
+                    cur_sd.get("repos")
+                    if isinstance(cur_sd, dict) and isinstance(cur_sd.get("repos"), dict)
+                    else ({str(cur_sd["repo"]): {"branch": cur_sd.get("branch"),
+                                                 "target_head": cur_sd.get("target_head")}}
+                          if isinstance(cur_sd, dict) and cur_sd.get("repo") else {})
+                )
+                if all(
+                    (cur_repos.get(rk) or {}).get("branch") == rv["branch"]
+                    and (cur_repos.get(rk) or {}).get("target_head") == rv["target_head"]
+                    for rk, rv in _updates.items()
+                ):
+                    return {"_unchanged": True}
+                stripped = cur.get("auto_start") is True
+                merged_cur = {**cur_repos, **_updates}
+                cur["suspected_done"] = {**_rec, "repos": merged_cur}
+                if stripped:
+                    cur["auto_start"] = False
+                cur["prep_epoch"] = int(cur.get("prep_epoch") or 0) + 1
+                cur["updated_at"] = _ts
+                cur["history"].append({
+                    "at": _ts,
+                    "by": "autopilot:reconcile-merged",
+                    "event": "suspected_done",
+                    "repo": _repo,
+                    "repos": sorted(_updates),
+                    "branch": _primary["branch"],
+                    "target_head": _primary["target_head"][:12],
+                    "commits": [c["sha"] for c in _hits[:5]],
+                    **({"auto_start_stripped": True} if stripped else {}),
+                })
+                return {"changed": True, "auto_start_stripped": stripped}
+
+            mres = q.mutate(wi_id, _mark)
+            if not mres or not mres.get("changed"):
+                continue
+        flagged.append({
+            "id": wi_id,
+            "alias": item.get("_alias"),
+            "repo": primary_repo,
+            "repos": sorted(repo_updates),
+            "branch": primary["branch"],
+            "target_head": primary["target_head"][:12],
+            "matched_commits": primary["matched_commits"],
+        })
 
     return {
         "dry_run": not apply,

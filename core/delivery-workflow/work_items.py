@@ -2364,7 +2364,7 @@ class WorkItems:
         return rec_map, self._blockers_from(rec_map, items, targets)
 
     # -- commands
-    def add(self, a) -> dict:
+    def add(self, a, *, skip_rules: bool = False) -> dict:
         norm_source = store_model.normalize_source(a.source) or a.source
         if norm_source not in sources():
             raise WorkItemError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
@@ -2521,7 +2521,7 @@ class WorkItems:
             item["callbacks"] = callbacks_list
         if dict_att_entries:
             item["attachments"] = media_mod.merge_attachments([], dict_att_entries)
-        matched = apply_rules(item, self.rules, at=received)
+        matched = None if skip_rules else apply_rules(item, self.rules, at=received)
         if bucket == "suggestion":
             item["auto_start"] = False
         auto_mode: str | None = None
@@ -3035,6 +3035,18 @@ class WorkItems:
         out: list[dict] = []
         for row in rows:
             item, _rev = self.load(row["id"])
+            graph_dec_refs: list[str] = []
+            try:
+                rec = self.data.get(row["id"])
+                graph = rec.get("links") or {}
+                for edge in graph.get("out") or []:
+                    if edge.get("rel") in ("derived_from", "relates") and str(edge.get("dst") or "").startswith("dec-"):
+                        graph_dec_refs.append(edge["dst"])
+                for edge in graph.get("in") or []:
+                    if edge.get("rel") == "applies_to" and str(edge.get("src") or "").startswith("dec-"):
+                        graph_dec_refs.append(edge["src"])
+            except DataError:
+                pass
             out.append({
                 **ident(item),
                 "label": label(ident(item)),
@@ -3052,6 +3064,8 @@ class WorkItems:
                 "due": item.get("due"),
                 "branch": item.get("branch"),
                 "links": list(item.get("links") or []),
+                **({"stale_decision": list(item["stale_decision"])} if item.get("stale_decision") else {}),
+                **({"graph_decision_refs": list(dict.fromkeys(graph_dec_refs))} if graph_dec_refs else {}),
                 **({"attachments": list(item["attachments"])} if item.get("attachments") else {}),
                 "rule_match": item.get("rule_match"),
                 "prep_kind": prep_kind(item),
@@ -3639,57 +3653,24 @@ class WorkItems:
     def mark_stale_decision(self, ref: str, *, entries: list[dict], by: str = "loome:decision-sync",
                             invalidate_prep: bool = True) -> dict:
         """Record superseded/revised decision conflicts on an item and strip `auto_start`."""
+        import stale_guardrails
         ts = now()
 
         def fn(item):
-            existing = [dict(x) for x in (item.get("stale_decision") or []) if isinstance(x, dict)]
-            existing_keys = {
-                (str(x.get("old_decision") or ""), str(x.get("new_decision") or ""), str(x.get("relation") or ""))
-                for x in existing
-            }
-            added: list[dict] = []
-            for entry in entries or []:
-                if not isinstance(entry, dict):
-                    continue
-                old_d = str(entry.get("old_decision") or "").strip()
-                new_d = str(entry.get("new_decision") or "").strip()
-                rel = str(entry.get("relation") or "supersedes").strip() or "supersedes"
-                key = (old_d, new_d, rel)
-                if not old_d or key in existing_keys:
-                    continue
-                existing_keys.add(key)
-                rec = {
-                    "old_decision": old_d,
-                    "new_decision": new_d,
-                    "relation": rel,
-                    "detected_at": str(entry.get("detected_at") or ts),
-                }
-                if entry.get("reason"):
-                    rec["reason"] = str(entry["reason"])[:300]
-                added.append(rec)
-            stripped = item.get("auto_start") is True
-            if not added and not stripped:
+            patch, info = stale_guardrails.build_stale_decision_patch(
+                item, entries, by=by, invalidate_prep=invalidate_prep, now_iso=ts,
+            )
+            if patch is None or info is None:
                 return {"_unchanged": True, **ident(item), "changed": False}
-            if added:
-                item["stale_decision"] = [*existing, *added]
-            if stripped:
-                item["auto_start"] = False
-            if invalidate_prep:
-                item["prep_epoch"] = int(item.get("prep_epoch") or 0) + 1
-            item["updated_at"] = ts
-            item["history"].append({
-                "at": ts, "by": by, "event": "stale_decision",
-                **({"entries": added} if added else {}),
-                **({"auto_start_stripped": True} if stripped else {}),
-                **({"prep_invalidated": True} if invalidate_prep else {}),
-            })
-            return {**ident(item), "changed": True, "added": added, "auto_start_stripped": stripped}
+            item.update(patch)
+            return {**ident(item), "changed": True, **info}
 
         return self.mutate(ref, fn)
 
     def create_cleanup_followups(self, parent_ref: str, cleanups: list[dict], *,
                                  by: str = "autopilot:cleanup_followup") -> list[dict]:
         """Create deduplicated derived `intake` cleanup items from a `nothing_to_do` run."""
+        import run_outcome
         if not cleanups:
             return []
         parent_item, _ = self.load(parent_ref)
@@ -3701,7 +3682,7 @@ class WorkItems:
             if i.get("status") in (*OPEN_STATES, "in_progress", "verifying") and i.get("title")
         }
         created: list[dict] = []
-        for entry in cleanups[:5]:
+        for entry in cleanups[:run_outcome.MAX_FOLLOW_UPS]:
             if not isinstance(entry, dict):
                 continue
             title = " ".join(str(entry.get("title") or "").split()).strip()
@@ -3752,7 +3733,9 @@ class WorkItems:
                 unblock_delay=None, pre_release=[], pre_release_mode=None,
                 subject_version=None, bucket="work", channel_origin=None, callback=[],
                 input_id=None, by=by,
-            ))
+            ), skip_rules=True)
+            if res.get("duplicate_ref") is True:
+                continue
             def _stamp_origin(cur, _by=by):
                 if cur.get("origin_source") == _by:
                     return {"_unchanged": True}

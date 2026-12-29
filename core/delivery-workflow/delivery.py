@@ -3161,9 +3161,10 @@ def run(a):
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
     if a.icmd == "reconcile-merged":
+        import math
         import stale_guardrails
-        if a.min_age_hours < 0:
-            raise work_items.WorkItemError("--min-age-hours must be >= 0", "usage")
+        if not math.isfinite(a.min_age_hours) or a.min_age_hours < 0:
+            raise work_items.WorkItemError("--min-age-hours must be a finite number >= 0", "usage")
         if a.commit_window < 1:
             raise work_items.WorkItemError("--commit-window must be >= 1", "usage")
         busy_ids: set[str] = set()
@@ -3992,7 +3993,10 @@ def autopilot_hooks(a) -> dict:
 
     def reconcile_merged(**kw) -> dict:
         import stale_guardrails
-        p = project()
+        try:
+            p = project()
+        except cfg.ConfigError:
+            return {"dry_run": False, "scanned": 0, "matched": 0, "flagged": [], "skipped": 0}
         with _deadline(120, "work-item reconcile-merged"):
             res = stale_guardrails.reconcile_merged_items(p["q"], **kw)
         if res.get("flagged"):

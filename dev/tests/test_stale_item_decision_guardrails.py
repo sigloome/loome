@@ -1,4 +1,4 @@
-"""Tests for stale already-merged work-item and superseded-decision lifecycle guardrails.
+"""Tests for stale already-merged work-item and superseded-decision lifecycle guardrails (WI-e564488a).
 
 Covers all 4 approved mechanisms:
 - Method 1: Host-side `prep` fact pre-injection (`git log` + referenced `D-xxx` status),
@@ -35,7 +35,6 @@ sys.path.insert(0, str(REPO))
 
 import autopilot  # noqa: E402
 import data as data_mod  # noqa: E402
-import delivery  # noqa: E402
 import run_outcome  # noqa: E402
 import stale_guardrails  # noqa: E402
 import work_items  # noqa: E402
@@ -317,6 +316,80 @@ class Method1PrepPreInjectionTests(GuardrailBase):
         # Must remain fresh (not prep-invalidated by the very prep run that detected it).
         self.assertEqual(work_items.prep_state(loaded), "fresh")
 
+    def test_prepare_prep_row_loads_graph_linked_decisions_and_existing_stale_decision(self):
+        repo = self.make_repo("svc")
+        origin = self.tmp / "svc-origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, capture_output=True)
+        _git("remote", "add", "origin", str(origin), cwd=repo)
+        _git("push", "-q", "-u", "origin", "main", cwd=repo)
+        old_d = _add_decision(self.db, "Old graph rule", decision="old", legacy=["1.2.3/D-882"])
+        new_d = _add_decision(self.db, "New graph rule", decision="new", legacy=["1.2.3/D-586"])
+        wi = self.add_wi("w-graph", "Graph linked only", repos=["svc"], status="intake")
+        self.db.link(wi["id"], "derived_from", old_d["id"])
+        # Linking supersedes triggers Method 3 -> stale_decision recorded on wi too!
+        self.db.link(new_d["id"], "supersedes", old_d["id"])
+
+        store = RunStore(default_db_path(self.sr))
+        store.create_run("r-prep-g", kind="background", status="queued", work_item_ref=wi["id"],
+                         task_type="research", start_args={"autopilot": {"prep": {
+                             "id": wi["id"], "alias": wi["alias"], "label": wi["alias"],
+                             "type": "feature", "status": "intake", "prep_kind": "feature",
+                             "title": "Graph linked only", "summary": "", "repos": ["svc"],
+                             "links": [], "basis": "b-g", "context": {},
+                         }}})
+        row = store.get_run("r-prep-g")
+        sa = autopilot._sa(row)
+        ctx = autopilot._Ctx(
+            self.sr, store, autopilot_config.DEFAULTS, None, {}, None, None,
+            lambda name: repo if name == "svc" else None,
+            None, {}, dt.datetime(2026, 12, 29, 8, 0, tzinfo=dt.timezone.utc),
+            {"warnings": [], "skipped": []}, decision_db=self.db,
+        )
+        autopilot._prepare_prep_row(ctx, row, sa)
+        prompt = Path(sa["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("Referenced decisions status:", prompt)
+        self.assertIn("1.2.3/D-586", prompt)
+        self.assertIn("Existing stale_decision markers:", prompt)
+
+    def test_prep_finished_blocks_auto_close_for_existing_stale_or_incomplete_verdict(self):
+        cases = [
+            ("medium_conf", {"confidence": "medium", "already_implemented": True,
+                             "already_implemented_evidence": "abc123", "questions": []}, []),
+            ("open_questions", {"confidence": "high", "already_implemented": True,
+                                "already_implemented_evidence": "abc123", "questions": ["Confirm?"]}, []),
+            ("missing_evidence", {"confidence": "high", "already_implemented": True,
+                                  "already_implemented_evidence": "", "questions": []}, []),
+            ("existing_stale_marker", {"confidence": "high", "already_implemented": True,
+                                       "already_implemented_evidence": "abc123", "questions": []},
+             [{"old_decision": "D-882", "new_decision": "D-586", "relation": "supersedes"}]),
+        ]
+        store = RunStore(default_db_path(self.sr))
+        for idx, (tag, extra, stale_markers) in enumerate(cases, 1):
+            wi = self.add_wi(f"neg-{tag}", f"Neg {tag}", repos=["svc"], status="ready", priority="P2")
+            payload = {"type": "feature", "summary": f"Case {tag}", "decision_superseded": [], **extra}
+            rid = f"r-neg-{idx}"
+            prep_meta = {
+                "id": wi["id"], "alias": wi["alias"], "label": wi["alias"],
+                "status": "ready", "prep_kind": "feature", "title": f"Neg {tag}",
+                "basis": work_items.fingerprint(self.q.load(wi["id"])[0]),
+                **({"stale_decision": stale_markers} if stale_markers else {}),
+            }
+            store.create_run(rid, kind="background", status="ready", work_item_ref=wi["id"],
+                             task_type="research", start_args={
+                                 "last_result": {"text": f"```json\n{json.dumps(payload)}\n```", "error": None},
+                                 "autopilot": {"prep": prep_meta},
+                             })
+            closed_called = []
+            out = {"warnings": [], "prepped": [], "auto_deduped": [], "auto_closed": [], "stale_decisions": []}
+            autopilot._prep_finished(
+                self.sr, store.get_run(rid), "ready",
+                lambda iid, data: self.q.prep_record(SimpleNamespace(id=iid, data=data, by="autopilot:prep")),
+                out,
+                intake_close_nothing_to_do=lambda iid, **kw: closed_called.append(iid),
+            )
+            self.assertEqual(closed_called, [], tag)
+            self.assertEqual(self.q.load(wi["id"])[0]["status"], "ready", tag)
+
 
 class Method3DecisionSupersedePropagationTests(GuardrailBase):
     """[M3] Lightweight decision-supersede propagation marks open items stale without auto-closing."""
@@ -399,6 +472,55 @@ class Method3DecisionSupersedePropagationTests(GuardrailBase):
         after, _ = self.q.load(wi["id"])
         self.assertFalse(after["auto_start"])
         self.assertTrue(after.get("stale_decision"))
+
+    def test_delivery_data_link_dry_run_does_not_propagate_and_simultaneous_sup_rev(self):
+        old_sup = _add_decision(self.db, "Old sup", decision="v1", legacy=["3.0.0/D-111"])
+        old_rev = _add_decision(self.db, "Old rev", decision="v1", legacy=["3.0.0/D-222"])
+        new_d = _add_decision(self.db, "New combined", decision="v2", legacy=["3.0.0/D-333"])
+        wi_sup = self.add_wi("w-sup", "Uses 3.0.0/D-111", status="ready", priority="P2", auto_start=True)
+        wi_rev = self.add_wi("w-rev", "Uses 3.0.0/D-222", status="ready", priority="P2", auto_start=True)
+
+        env = {**os.environ, "LOOME_STATE_ROOT": str(self.sr), "HOME": str(self.home)}
+        dry = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY), "--db", str(self.db_path),
+             "data", "link", new_d["alias"], "supersedes", old_sup["alias"], "--dry-run"],
+            capture_output=True, text=True, env=env, cwd=str(self.tmp),
+        )
+        self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
+        self.assertTrue(self.q.load(wi_sup["id"])[0]["auto_start"])
+        self.assertFalse(self.q.load(wi_sup["id"])[0].get("stale_decision"))
+
+        # Simultaneous supersedes + revises both propagate independently.
+        res = stale_guardrails.propagate_from_data_write(
+            self.db, op="update", kind="decision", record=new_d,
+            payload={"supersedes": [old_sup["id"]], "revises": [old_rev["id"]]},
+        )
+        self.assertEqual(len(res["updated"]), 2)
+        self.assertFalse(self.q.load(wi_sup["id"])[0]["auto_start"])
+        self.assertFalse(self.q.load(wi_rev["id"])[0]["auto_start"])
+        self.assertEqual(self.q.load(wi_sup["id"])[0]["stale_decision"][0]["relation"], "supersedes")
+        self.assertEqual(self.q.load(wi_rev["id"])[0]["stale_decision"][0]["relation"], "revises")
+
+        # `core/decisions/record.py` --link supersedes also triggers propagation.
+        sys.path.insert(0, str(REPO / "core" / "decisions"))
+        import ledger as ledger_mod  # noqa: PLC0415
+        import record as dec_record  # noqa: PLC0415
+        old_rec_d = _add_decision(self.db, "Old rec rule", decision="v1", legacy=["4.0.0/D-444"])
+        wi_rec = self.add_wi("w-dec-rec", "Uses 4.0.0/D-444", status="ready", priority="P2", auto_start=True)
+        ledger_path = ledger_mod.ledger_path(self.sr)
+        ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_path.write_text(json.dumps({
+            "id": "L-1", "host": "antigravity", "session_id": "s1",
+            "turn_id": "t1", "ts": "2026-12-29T00:00:00Z", "text": "Replace 4.0.0/D-444",
+        }) + "\n", encoding="utf-8")
+        dec_record.record_to_store(
+            self.sr, self.db_path, ledger_ids=["L-1"], title="Replace 4.0.0/D-444",
+            decision="Use new rule", decision_type="technical", decision_scope="project",
+            project="proj", decided_by="human:owner",
+            links=[("supersedes", old_rec_d["id"])],
+        )
+        self.assertFalse(self.q.load(wi_rec["id"])[0]["auto_start"])
+        self.assertTrue(self.q.load(wi_rec["id"])[0].get("stale_decision"))
 
 
 class Method4CleanupFollowupTests(TickBase):
@@ -521,6 +643,43 @@ class Method4CleanupFollowupTests(TickBase):
         notices = [i for i in hitl.list_items(self.sr) if i["origin"].get("source") == "autopilot:nothing_to_do"]
         self.assertEqual(len(notices), 1)
         self.assertIn(child["_alias"], notices[0]["body"])
+
+    def test_create_cleanup_followups_skips_auto_start_rules_and_closed_duplicate_ref(self):
+        db_path = self.tmp / "rules.db"
+        db = data_mod.Data(str(db_path), no_sync=True)
+        db.ensure()
+        rules = {
+            "schema_version": 1,
+            "owner": "owner",
+            "default_priority": "P2",
+            "rules": [{
+                "id": "owner-auto",
+                "when": {"requester": ["$owner"], "type": ["chore"]},
+                "then": {"priority": "P1", "auto_start": True},
+            }],
+        }
+        q = work_items.WorkItems(db, "proj", rules, state_root=self.sr)
+        orig = q.add(SimpleNamespace(
+            source="manual", ref="orig-1", title="Original task", summary="",
+            requester="owner", assignee=None, type="feature", parent=None,
+            visibility="private", status="in_progress", repo=["repo"], priority="P2", link=[],
+            attachment=[], received_at="2026-12-20T00:00:00Z", due=None, trigger=None,
+            derived_from=[], depends_on=[], blocks_release=[], warns_release=[],
+            blocks_completion=[], unblock_delay=None, pre_release=[], pre_release_mode=None,
+            subject_version=None, bucket="work", channel_origin=None, callback=[],
+            input_id=None, by="owner",
+        ))
+        first = q.create_cleanup_followups(orig["id"], [{"title": "Remove dead v1 module", "repos": ["repo"]}])
+        self.assertEqual(len(first), 1)
+        loaded = q.load(first[0]["id"])[0]
+        self.assertEqual(loaded["status"], "intake")
+        self.assertFalse(loaded["auto_start"])
+        self.assertIsNone(loaded.get("rule_match"))
+
+        # Closing the cleanup and re-running with the same title hits duplicate_ref and must not re-append.
+        q.close_nothing_to_do(first[0]["id"], by="owner", summary="Already cleaned", evidence="abc")
+        second = q.create_cleanup_followups(orig["id"], [{"title": "Remove dead v1 module", "repos": ["repo"]}])
+        self.assertEqual(second, [])
 
     def test_unimplemented_item_with_decision_conflict_still_opens_h6(self):
         path = self.item_row("r-h6", "ready", commits=0, session_id="s2")
@@ -657,6 +816,49 @@ class Method5ReconcileMergedTests(GuardrailBase):
         )
         with self.assertRaises(autopilot_config.AutopilotConfigError):
             autopilot_config.load(self.sr)
+
+        # CLI rejects NaN min-age-hours.
+        nan_res = subprocess.run(
+            [sys.executable, "-B", str(DELIVERY), "--config", str(cfg_file), "--db", str(self.db_path),
+             "work-item", "--no-sync", "reconcile-merged", "--dry-run", "--min-age-hours", "nan"],
+            capture_output=True, text=True, env=env, cwd=str(self.tmp),
+        )
+        self.assertNotEqual(nan_res.returncode, 0)
+
+    def test_reconcile_merged_multi_repo_idempotent_and_versioned_numbers_and_decisions(self):
+        repo_a = self.make_repo("svc-a")
+        repo_b = self.make_repo("svc-b")
+        sha_a = self.commit_file(repo_a, "a.py", "a=1\n", "feat: implement 1.2.3/IN-20058b91")
+        sha_b = self.commit_file(repo_b, "b.py", "b=1\n", "feat: clean 1.2.3/D-882 handler")
+
+        wi = self.add_wi(
+            "manual-legacy", "Legacy numbered item",
+            summary="Unique 1.2.3/D-882 reference",
+            repos=["svc-a", "svc-b"], status="ready", priority="P2",
+            received_at="2026-12-20T00:00:00Z", auto_start=True,
+        )
+        rec = self.db.get(wi["id"])
+        self.db.update(wi["id"], {"legacy": ["1.2.3/IN-20058b91"]}, expect_rev=rec["rev"])
+
+        repos = {"svc-a": repo_a, "svc-b": repo_b}
+        now_dt = dt.datetime(2026, 12, 29, 8, 0, tzinfo=dt.timezone.utc)
+        first = stale_guardrails.reconcile_merged_items(
+            self.q, resolve_repo=repos.get, apply=True, min_age_hours=24, now_dt=now_dt,
+        )
+        self.assertEqual([f["id"] for f in first["flagged"]], [wi["id"]])
+        self.assertEqual(first["flagged"][0]["repos"], ["svc-a", "svc-b"])
+        loaded = self.q.load(wi["id"])[0]
+        self.assertEqual(set(loaded["suspected_done"]["repos"].keys()), {"svc-a", "svc-b"})
+        self.assertEqual(loaded["suspected_done"]["repos"]["svc-a"]["matched_commits"][0]["sha"], sha_a[:12])
+        self.assertEqual(loaded["suspected_done"]["repos"]["svc-b"]["matched_commits"][0]["sha"], sha_b[:12])
+        epoch_after = loaded["prep_epoch"]
+
+        # Second tick with unchanged heads on BOTH repos must be a no-op (no ping-pong!).
+        second = stale_guardrails.reconcile_merged_items(
+            self.q, resolve_repo=repos.get, apply=True, min_age_hours=24, now_dt=now_dt,
+        )
+        self.assertEqual(second["flagged"], [])
+        self.assertEqual(self.q.load(wi["id"])[0]["prep_epoch"], epoch_after)
 
     def test_autopilot_tick_respects_reconcile_merged_cooldown(self):
         calls: list[bool] = []
