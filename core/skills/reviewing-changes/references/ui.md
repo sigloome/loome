@@ -6,7 +6,7 @@ Sources: general requirements confirmed in a dialog review on 2026-10-12; "new U
 
 ## Verification in the real surface
 
-Every UI-related change, including chat bot messages, emails and notifications, is rendered in the real surface with proof before review passes: [SKILL.md](../SKILL.md) UV-1 and UV-2.
+Every UI-related change — including chat bot messages, emails and notifications — and every issue, bug report, or requirement raised on or specifying a UI/user-visible surface (even when fixed in backend, config, or DB/data migration; D-42c54d5c) is verified in the real surface with proof before review passes: [SKILL.md](../SKILL.md) UV-1 and UV-2.
 
 ## Page-level basis
 

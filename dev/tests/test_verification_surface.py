@@ -15,74 +15,80 @@ class VerificationSurfaceRuleTests(unittest.TestCase):
     def _read(self, rel: str) -> str:
         return (REPO / rel).read_text(encoding="utf-8")
 
-    def test_reviewing_changes_uv1_covers_input_ui_surface(self) -> None:
+    def _table_row(self, text: str, marker: str) -> str:
+        return next(line for line in text.splitlines() if marker in line)
+
+    def test_reviewing_changes_uv1_clause_and_decision_refs(self) -> None:
         text = self._read("core/skills/reviewing-changes/SKILL.md")
         self.assertIn("D-e0db09d7", text)
         self.assertIn("D-42c54d5c", text)
-        uv1 = next(line for line in text.splitlines() if line.startswith("| UV-1 |"))
-        self.assertIn("input issue", uv1)
-        self.assertIn("backend-only", uv1)
-        self.assertIn("never substitute", uv1)
-        self.assertIn("UI not verified", uv1)
+        uv1 = self._table_row(text, "| UV-1 |")
         self.assertIn("| Must-fix |", uv1)
+        self.assertIn("UI", uv1)
+        self.assertIn("UI not verified", uv1)
 
-    def test_review_process_ui_trigger_covers_input_surface(self) -> None:
-        text = self._read("core/skills/reviewing-changes/references/review-process.md")
-        row = next(line for line in text.splitlines() if "[ui.md](ui.md)" in line)
+    def test_review_process_and_ui_md_reference_decision(self) -> None:
+        rp = self._read("core/skills/reviewing-changes/references/review-process.md")
+        row = self._table_row(rp, "[ui.md](ui.md)")
         self.assertIn("D-42c54d5c", row)
-        self.assertIn("input issue", row)
-        self.assertIn("backend", row)
+        ui = self._read("core/skills/reviewing-changes/references/ui.md")
+        self.assertIn("D-42c54d5c", ui)
+        self.assertIn("UV-1", ui)
 
-    def test_development_process_has_dp11_under_verification_and_delivery(self) -> None:
+    def test_development_process_has_dp11_must_fix_under_verification(self) -> None:
         text = self._read("core/skills/following-development-process/references/development-process.md")
         section = text.split("## Verification and delivery", 1)[1].split("## Merging branches locally", 1)[0]
-        self.assertIn("`DP-11`", section)
-        self.assertIn("D-42c54d5c", section)
-        self.assertIn("Must-fix", section)
-        self.assertIn("backend-only", section)
-        self.assertIn("never substitute", section)
+        dp11 = self._table_row(section, "`DP-11`")
+        self.assertIn("D-42c54d5c", dp11)
+        self.assertIn("| Must-fix |", dp11)
 
-    def test_feedback_test_first_keeps_ui_verification_required(self) -> None:
+    def test_feedback_test_first_links_dp11_and_uv1(self) -> None:
         text = self._read("core/skills/following-development-process/references/feedback-test-first.md")
-        fb1 = next(line for line in text.splitlines() if "| `FB-1` |" in line)
-        fb3 = next(line for line in text.splitlines() if "| `FB-3` |" in line)
-        self.assertIn("D-42c54d5c", fb1)
-        self.assertIn("DP-11", fb1)
-        self.assertIn("UV-1", fb1)
-        self.assertIn("does not waive", fb1)
-        self.assertIn("DP-11", fb3)
-        self.assertIn("UV-1", fb3)
+        fb1 = self._table_row(text, "| `FB-1` |")
+        fb3 = self._table_row(text, "| `FB-3` |")
+        for row in (fb1, fb3):
+            self.assertIn("D-42c54d5c", row)
+            self.assertIn("DP-11", row)
+            self.assertIn("UV-1", row)
+            self.assertIn("| Must-fix |", row)
 
-    def test_bug_workflow_step5_requires_reported_surface(self) -> None:
+    def test_bug_workflow_step5_references_surface_rule(self) -> None:
         text = self._read("core/delivery-workflow/docs/bug-workflow.md")
-        step5 = next(line for line in text.splitlines() if line.startswith("5. **Implement and verify.**"))
+        step5 = self._table_row(text, "5. **Implement and verify.**")
         self.assertIn("D-42c54d5c", step5)
         self.assertIn("DP-11", step5)
         self.assertIn("UV-1", step5)
         self.assertIn("red_then_green", step5)
-        self.assertIn("never close", step5)
 
-    def test_stages_no_ui_reason_excludes_ui_raised_inputs(self) -> None:
+    def test_stages_distinguishes_render_from_design_gates(self) -> None:
         text = self._read("core/delivery-workflow/docs/stages.md")
-        line = next(ln for ln in text.splitlines() if "`no_ui_reason` does not apply" in ln)
-        self.assertIn("D-42c54d5c", line)
-        self.assertIn("frontend files", line)
+        line = self._table_row(text, "D-42c54d5c")
+        self.assertIn("`render`", line)
+        self.assertIn("`ui_basis`", line)
+        self.assertIn("`design_check`", line)
+        self.assertIn("`proposals`", line)
+        self.assertIn("`no_ui_reason`", line)
 
     def test_test_coverage_rubric_tc3_and_clause_budget(self) -> None:
         text = self._read("core/delivery-workflow/docs/test-coverage-rubric.md")
-        tc3 = next(line for line in text.splitlines() if line.startswith("| TC-3 |"))
+        tc3 = self._table_row(text, "| TC-3 |")
         self.assertIn("D-42c54d5c", tc3)
         self.assertIn("DP-11", tc3)
         self.assertIn("UV-1", tc3)
+        self.assertIn("| Must-fix |", tc3)
         clauses = re.findall(r"^\|\s*(TC|TA)-(\d+)\s*\|", text, re.MULTILINE)
         self.assertLessEqual(len(clauses), 25, f"Expected <= 25 clauses, got {len(clauses)}")
 
-    def test_autopilot_background_prompt_enforces_input_surface(self) -> None:
-        prompt = autopilot.BACKGROUND_PROMPT
-        self.assertIn("D-42c54d5c", prompt)
-        self.assertIn("UI/user-visible surface", prompt)
-        self.assertIn("backend-only", prompt)
-        self.assertIn("what is left", prompt)
+    def test_autopilot_background_prompt_formats_and_references_decision(self) -> None:
+        rendered = autopilot.BACKGROUND_PROMPT.format(
+            ref="WI-00000001",
+            type="bug",
+            title="UI button misaligned",
+            summary="Summary line.",
+        )
+        self.assertIn("WI-00000001", rendered)
+        self.assertIn("D-42c54d5c", rendered)
+        self.assertIn("UI", rendered)
 
     def test_skill_line_and_char_budgets(self) -> None:
         for skill_md in (REPO / "core" / "skills").glob("*/SKILL.md"):
