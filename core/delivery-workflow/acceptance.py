@@ -428,10 +428,13 @@ def _extract_review_details(
                 details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
     if "review_path" not in details:
         cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
-        if isinstance(cand_path, str) and cand_path.strip() and (
-            state_root is None or _is_review_path_safe(state_root, cand_path)
-        ):
-            details["review_path"] = cand_path.strip()
+        if isinstance(cand_path, str) and cand_path.strip():
+            cand = cand_path.strip()
+            rel = Path(cand)
+            if not rel.is_absolute() and ".." not in rel.parts and (
+                state_root is None or _is_review_path_safe(state_root, cand)
+            ):
+                details["review_path"] = cand
     summary = pre.get("review_summary") or outcome.get("review_summary")
     if isinstance(summary, str) and summary.strip():
         details["review_summary"] = summary.strip()

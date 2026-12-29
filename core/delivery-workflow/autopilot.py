@@ -3555,6 +3555,9 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                     next_ap = _ap(next_sa)
                     next_ap.pop("processed", None)
                     next_ap.pop("accepted", None)
+                    next_ap.pop("pre_review", None)
+                    next_ap.pop("review", None)
+                    next_ap.pop("reviews", None)
                     next_ap.pop("safety_paths", None)
                     next_ap.pop("auto_accept", None)
                     next_ap["h4_recovery_requeued"] = True
@@ -7685,7 +7688,9 @@ def _review_info_from_result(res: dict | None, *, is_applied: bool = False) -> d
     info: dict[str, Any] = {"review_status": status, "review_summary": summary}
     rev_path = res.get("review")
     if isinstance(rev_path, str) and rev_path.strip():
-        info["review_path"] = rev_path.strip()
+        clean_path = hitl.sanitize_binding_value(rev_path.strip(), 200)
+        if clean_path:
+            info["review_path"] = clean_path
     return info
 
 
@@ -7970,6 +7975,8 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     next_ap.pop("denials_gate_raised", None)
     next_ap.pop("accepted", None)
     next_ap.pop("pre_review", None)
+    next_ap.pop("review", None)
+    next_ap.pop("reviews", None)
     next_ap.pop("safety_paths", None)
     next_ap.pop("hold_messages", None)
     next_ap.pop("auto_continue_stopped", None)
@@ -8915,6 +8922,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             target = changed[0]
                             applied = None
                             ap.pop("accepted", None)
+                            ap.pop("pre_review", None)
+                            ap.pop("review", None)
+                            ap.pop("reviews", None)
                             accepted = None
                         elif len(changed) == 1:
                             target = changed[0]
@@ -8949,6 +8959,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                 except Exception as exc:  # noqa: BLE001 - launch failure falls back to H4
                                     applied = {"ok": False, "code": "apply_error", "detail": f"{type(exc).__name__}: {exc}"}
                                     ap.pop("accepted", None)
+                                    ap.pop("pre_review", None)
+                                    ap.pop("review", None)
+                                    ap.pop("reviews", None)
                                     accepted = None
                                 else:
                                     active_maint_list.append(launched_maint)
@@ -8975,12 +8988,16 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     )
                                 ap.pop("accepted", None)  # an earlier verdict was on other commits
                                 ap.pop("pre_review", None)
+                                ap.pop("review", None)
+                                ap.pop("reviews", None)
                                 accepted = _accept(accept, row, target) if applied is None else None
                         else:
                             target = changed[0]
                             applied = None  # NEVER do partial self_apply when multiple repos changed
                             ap.pop("accepted", None)
                             ap.pop("pre_review", None)
+                            ap.pop("review", None)
+                            ap.pop("reviews", None)
                             accepted = _accept_many(accept, row, changed)
                         if _settle_self_apply_result(
                             sr, store, items, row, sa, ap, cfg, out, now, on_completed,

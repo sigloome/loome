@@ -139,12 +139,6 @@ def match_review_gate_detail(policy: dict, rec: dict) -> tuple[str, str, dict | 
     return policy["default"], "default", None
 
 
-def match_review_gate_record(policy: dict, rec: dict) -> tuple[str, str]:
-    """Return `(gate, source)` for one work_item record; `source` is `own`, `rule`, or `default`."""
-    gate, source, _rule = match_review_gate_detail(policy, rec)
-    return gate, source
-
-
 def review_gate(policies: dict, work_items) -> str:
     """Who accepts work of these work_item records: `required` (a person) or `auto` (loome).
 
@@ -154,7 +148,7 @@ def review_gate(policies: dict, work_items) -> str:
     when `review_gate` is absent.
     """
     policy = validate_review_gate_policy(policies)
-    modes = {match_review_gate_record(policy, rec)[0] for rec in work_items}
+    modes = {match_review_gate_detail(policy, rec)[0] for rec in work_items}
     return "auto" if modes == {"auto"} else "required"
 
 

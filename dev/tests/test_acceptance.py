@@ -223,6 +223,10 @@ class GateCliTests(DeliveryTestCase):
         msg = self.fails("gate", "check", "--evidence",
                          self.evidence("CHILD-bug-exp-parent", agent_acceptance=self.AGENT), error="gate")["message"]
         self.assertIn("human_acceptance", msg)
+        # Child setting its own review_gate=auto overrides the explicit required parent.
+        self.data_cli("update", "CHILD-bug-exp-parent", "--set", "review_gate=auto")
+        self.ok("gate", "check", "--evidence",
+                self.evidence("CHILD-bug-exp-parent", agent_acceptance=self.AGENT))
         # A non-when.type (when.work_item) auto rule must NOT override a linked/parent required iteration rule.
         self.policies(review_gate={
             "default": "auto",
@@ -455,6 +459,60 @@ class TickTests(TickBase):
         self.assertTrue(res["pre_review"])
         self.assertEqual(res["review_gate"], "required")
         self.assertEqual(res["reviews"], ["autopilot/reviews/a.json", "autopilot/reviews/c.json"])
+
+    def test_review_gate_ac21_stale_review_cleared_across_cycles_and_h4_body_code_re(self):
+        """[REVIEW-GATE.AC21] follow-up ticks without a review file never surface a prior commit's clean verdict."""
+        import acceptance
+        import autopilot
+        rev_dir = self.sr / "autopilot" / "reviews"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        rel_old = "autopilot/reviews/old-clean.json"
+        (self.sr / rel_old).write_text(json.dumps({"code": "clean", "verdict": {"must_fix": [], "other": []}}),
+                                       encoding="utf-8")
+        self.item_row("r-stale", "ready", branch="autopilot/stale")
+        self.tick(accept=lambda *_a: {
+            "ok": True, "review": rel_old, "pre_review": True, "review_gate": "required",
+        })
+        self.assertEqual(self.row("r-stale")["start_args"]["autopilot"]["review"], rel_old)
+        # Simulate rework to a later tick where pre-review is skipped (auto_accept: false -> None).
+        sa = dict(self.row("r-stale")["start_args"])
+        sa["autopilot"].pop("processed", None)
+        sa["autopilot"]["reviews"] = [rel_old]
+        self.store().set_fields("r-stale", start_args=sa)
+        self.tick(accept=lambda *_a: None)
+        ap_after = self.row("r-stale")["start_args"]["autopilot"]
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, ap_after)
+        h4_after = sorted(
+            (i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-stale"),
+            key=lambda i: (i.get("created_at") or "", i["id"]),
+        )[-1]
+        groups = acceptance.group_h4_items([h4_after], {"r-stale": self.row("r-stale")}, [], state_root=self.sr)
+        self.assertEqual(groups[0]["items"][0]["review_status"], "unknown")
+        self.assertNotIn("review_verdict", groups[0]["items"][0])
+        self.assertNotIn("review_path", groups[0]["items"][0])
+
+        # Also test ac_stopped_now branch clears stale review/reviews/pre_review.
+        self.item_row("r-acstop", "ready", branch="autopilot/acstop", session_id="sess-acstop",
+                      start_args={"autopilot": {
+                          "review": rel_old,
+                          "reviews": [rel_old],
+                          "pre_review": {"review_status": "clean", "review_path": rel_old},
+                          "auto_continue_attempts": 3,
+                          "outcome": {"structured": True, "outcome": "done", "summary": "done",
+                                      "done": [], "left": ["still left"], "evidence": "", "needs": [],
+                                      "message": "", "error": None},
+                      }})
+        with mock.patch.object(autopilot, "_auto_continue_settings", return_value=(True, 3)):
+            self.tick(accept=lambda *_a: self.fail("accept must not run when ac_stopped_now"))
+        ap_stop = self.row("r-acstop")["start_args"]["autopilot"]
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, ap_stop)
+
+        # _H4_BODY_CODE_RE extracts failure codes from pre-review H4 bodies.
+        m = autopilot._H4_BODY_CODE_RE.search("Pre-review did not pass: review_must_fix (1 must-fix: x)")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(1), "review_must_fix")
 
 
 class HookTests(DeliveryTestCase):
