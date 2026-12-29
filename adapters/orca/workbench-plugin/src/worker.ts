@@ -383,7 +383,11 @@ export function formatWbStatusBar(data: unknown): {
     if (rev?.status === 'ops_error' || ctxRev?.status === 'ops_error' || runRev?.status === 'ops_error') {
       return false
     }
-    if (origin?.failure_code === 'review_malformed') {
+    const fc = typeof origin?.failure_code === 'string' ? origin.failure_code.trim().toLowerCase() : ''
+    if (
+      fc === 'malformed' || fc === 'empty' || fc === 'quota' || fc === 'timeout' || fc === 'unavailable' ||
+      fc === 'review_malformed' || fc === 'review_empty' || fc === 'review_quota' || fc === 'review_timeout' || fc === 'review_unavailable'
+    ) {
       return false
     }
     return true

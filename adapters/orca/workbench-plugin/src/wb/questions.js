@@ -126,21 +126,37 @@
     if (last < s.length) frag.append(document.createTextNode(s.slice(last)));
     return frag;
   }
+  const OPS_ERROR_CODES = new Set([
+    'ops_error', 'malformed', 'empty', 'quota', 'timeout', 'unavailable',
+    'review_malformed', 'review_empty', 'review_quota', 'review_timeout', 'review_unavailable',
+  ]);
+  const FAIL_CODES = new Set([
+    'fail', 'failed', 'error', 'blocked', 'changes_requested', 'must_fix', 'mismatch', 'incomplete',
+    'review_must_fix', 'review_mismatch', 'review_incomplete', 'review_error', 'review_failed',
+  ]);
+  function isInformativeReview(r) {
+    if (!r || typeof r !== 'object') return false;
+    const st = typeof r.status === 'string' ? r.status.trim().toLowerCase() : '';
+    const hasStatus = Boolean(st && st !== 'unknown');
+    return hasStatus || Boolean(r.reason) || Boolean(r.code) || (Array.isArray(r.must_fix_summary) && r.must_fix_summary.length > 0);
+  }
+  function isInformativeApplyStatus(a) {
+    if (!a || typeof a !== 'object') return false;
+    const st = typeof (a.state || a.status) === 'string' ? String(a.state || a.status).trim().toLowerCase() : '';
+    const hasState = Boolean(st && st !== 'unknown');
+    return hasState || Boolean(a.reason) || Boolean(a.code) || Boolean(a.detail) || (Array.isArray(a.reasons) && a.reasons.length > 0);
+  }
   function reviewOf(q) {
     const candidates = [q && q.review, q && q.context && q.context.review, q && q.context && q.context.run && q.context.run.review];
     for (const r of candidates) {
-      if (r && typeof r === 'object' && (r.status || r.reason || r.code || (Array.isArray(r.must_fix_summary) && r.must_fix_summary.length))) {
-        return r;
-      }
+      if (isInformativeReview(r)) return r;
     }
     return null;
   }
   function applyStatusOf(q) {
     const candidates = [q && q.apply_status, q && q.context && q.context.apply_status, q && q.context && q.context.run && q.context.run.apply_status];
     for (const a of candidates) {
-      if (a && typeof a === 'object' && (a.state || a.status || a.reason || a.code || a.detail || (Array.isArray(a.reasons) && a.reasons.length))) {
-        return a;
-      }
+      if (isInformativeApplyStatus(a)) return a;
     }
     return null;
   }
@@ -162,7 +178,7 @@
     if (triQ === 'ops') return 'ops';
     const rev = reviewOf(q);
     if (rev && rev.status === 'ops_error') return 'ops';
-    if (q.origin && q.origin.failure_code === 'review_malformed') return 'ops';
+    if (q.origin && typeof q.origin.failure_code === 'string' && OPS_ERROR_CODES.has(q.origin.failure_code.trim().toLowerCase())) return 'ops';
     return 'owner';
   }
   function scopeOf(q) {
@@ -442,12 +458,10 @@
   function aggStatus(values) {
     if (!values || !values.length) return 'unknown';
     const norm = values.map(v => (v ? String(v).trim().toLowerCase() : 'unknown'));
-    const ops = new Set(['ops_error', 'malformed', 'review_malformed', 'empty']);
-    const fail = new Set(['fail', 'failed', 'error', 'blocked', 'changes_requested', 'must_fix']);
     const pending = new Set(['pending', 'running', 'in_progress', 'queued', 'waiting']);
     const pass = new Set(['pass', 'passed', 'ok', 'clean', 'approved', 'accepted']);
-    if (norm.some(v => ops.has(v))) return 'ops_error';
-    if (norm.some(v => fail.has(v))) return 'fail';
+    if (norm.some(v => FAIL_CODES.has(v))) return 'fail';
+    if (norm.some(v => OPS_ERROR_CODES.has(v))) return 'ops_error';
     if (norm.some(v => pending.has(v))) return 'pending';
     if (norm.every(v => pass.has(v))) return 'pass';
     if (norm.some(v => pass.has(v))) return 'partial';
@@ -485,7 +499,8 @@
           q.root_work_item = g.root_work_item || null;
           q.superseded_ids = Array.isArray(c.superseded_ids) ? c.superseded_ids.slice() : [];
           q.h4_test_status = c.test_status || 'unknown';
-          q.h4_review_status = (reviewOf(q) && reviewOf(q).status) || c.review_status || 'unknown';
+          const rev = reviewOf(q);
+          q.h4_review_status = (rev && rev.status && rev.status !== 'unknown') ? rev.status : (c.review_status || 'unknown');
           if (c.branch && !(q.context.run && q.context.run.branch)) {
             q.context.run = Object.assign({}, q.context.run || {}, { branch: c.branch, work_item_ref: c.work_item_ref });
           }
@@ -803,7 +818,7 @@
   function isBatchRecEligible(q) {
     if (!q || !q.answerable || laneOf(q) !== 'owner') return false;
     if (q.hard_gate || q.op.table === 'H4') return false;
-    if (q.batch_eligible === false) return false;
+    if (q.batch_eligible !== true) return false;
     if (q.parsed && Array.isArray(q.parsed.asks) && q.parsed.asks.length > 0) return false;
     return hasSafeRecommendation(q);
   }

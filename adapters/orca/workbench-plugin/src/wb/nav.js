@@ -138,6 +138,10 @@
   }
 
   let err = null, retrying = false;
+  const OPS_ERROR_CODES = new Set([
+    'malformed', 'empty', 'quota', 'timeout', 'unavailable',
+    'review_malformed', 'review_empty', 'review_quota', 'review_timeout', 'review_unavailable',
+  ]);
   function countQuestions(d) {
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => {
@@ -151,7 +155,8 @@
       if ((q.review && q.review.status === 'ops_error')
         || (ctx && ctx.review && ctx.review.status === 'ops_error')
         || (run && run.review && run.review.status === 'ops_error')) return false;
-      if (q.origin && q.origin.failure_code === 'review_malformed') return false;
+      const fc = q.origin && typeof q.origin.failure_code === 'string' ? q.origin.failure_code.trim().toLowerCase() : '';
+      if (fc && OPS_ERROR_CODES.has(fc)) return false;
       return true;
     }).length;
   }

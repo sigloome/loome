@@ -3819,4 +3819,41 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.ok(fbCard.textContent.includes('run 评审输出异常'))
   assert.ok(fbCard.textContent.includes('abc1234'))
   assert.ok(fbCard.textContent.includes('1 提交'))
+
+  // 10. status='unknown' does not block fallthrough or render a blank banner; non-malformed OPS_ERROR_CODES route to ops; missing batch_eligible fails closed
+  const dataRound5 = Object.assign({}, data, {
+    questions: [
+      {
+        id: 'H-unk-rev', status: 'open', gate: 'H4', lane: 'owner', choices: ['accept', 'rework'],
+        title: 'Unknown review stub', body: '',
+        review: { status: 'unknown', code: null, reason: '', must_fix_count: 0, must_fix_summary: [] },
+        apply_status: { state: 'unknown', reason: '' },
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-u1' },
+        context: { run: { run_id: 'r-u1', status: 'manual' } }
+      },
+      {
+        id: 'H-ops-timeout', status: 'open', gate: 'H4', choices: ['accept', 'rework'],
+        title: 'Timeout ops error', body: '',
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-to', failure_code: 'review_timeout' },
+        context: { run: { run_id: 'r-to', status: 'manual' } }
+      },
+      {
+        id: 'H-missing-be', status: 'open', gate: 'H6', lane: 'owner', choices: ['answer and continue', 'keep folder'],
+        recommended: 'answer and continue', title: 'Missing batch_eligible', body: '',
+        created_at: '2026-12-28T01:00:00Z', updated_at: '2026-12-28T01:00:00Z',
+        origin: { kind: 'run', mode: 'question', run_id: 'r-mbe' },
+        outcome: { structured: true, summary: 'test', needs: [{ id: 'q1', question: 'ok?', options: ['yes', 'no'], recommended: 'yes' }] },
+        context: { run: { run_id: 'r-mbe', status: 'manual' } }
+      }
+    ]
+  })
+  assert.equal(WBQ.count(dataRound5), 2, 'review_timeout must be excluded from owner count')
+  const c9 = makeEl('div')
+  body.append(c9)
+  const inst9 = WBQ.mount(c9, dataRound5, { mode: 'inline', outline: false, keyboard: false })
+  const unkCard = inst9.list.querySelector('.wbq-card[data-id="H-unk-rev"]')!
+  assert.equal(unkCard.querySelector('.wbq-rev-banner'), null, 'unknown review/apply_status must not render blank banner')
+  assert.ok(inst9.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'), 'missing batch_eligible must fail closed')
 })
