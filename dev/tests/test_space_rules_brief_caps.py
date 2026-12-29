@@ -514,8 +514,25 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
             try:
                 os.environ.pop("LOOME_ENV_RULES", None)
                 os.environ["HOME"] = str(Path(tmp) / "fake_home")
-                discovered = delivery_mod._default_env_rules_path()
+                discovered, required = delivery_mod._default_env_rules_path()
                 self.assertEqual(discovered, person_dir / "intake-rules.json")
+                self.assertFalse(required)
+                # Fallback to landed ~/.loome/user/intake-rules.json when person_dir file is absent.
+                (person_dir / "intake-rules.json").unlink()
+                landed_user = Path(tmp) / "fake_home" / ".loome" / "user"
+                landed_user.mkdir(parents=True, exist_ok=True)
+                (landed_user / "intake-rules.json").write_text(json.dumps(env_rules), encoding="utf-8")
+                discovered_landed, required_landed = delivery_mod._default_env_rules_path()
+                self.assertEqual(discovered_landed.resolve(), (landed_user / "intake-rules.json").resolve())
+                self.assertFalse(required_landed)
+                # Explicit LOOME_ENV_RULES expands ~ and fails closed when missing.
+                os.environ["LOOME_ENV_RULES"] = "~/nonexistent-env-rules.json"
+                exp_path, exp_req = delivery_mod._default_env_rules_path()
+                self.assertEqual(exp_path, Path(tmp) / "fake_home" / "nonexistent-env-rules.json")
+                self.assertTrue(exp_req)
+                with self.assertRaises(work_items.WorkItemError):
+                    delivery_mod._load_effective_rules(Path(tmp) / "intake-rules.json")
+                os.environ.pop("LOOME_ENV_RULES", None)
                 loaded = delivery_mod._load_effective_rules(Path(tmp) / "intake-rules.json")
                 self.assertIn("env-block-self", [r["id"] for r in loaded["rules"]])
                 # Invoke lazy project() closure through autopilot_hooks.
@@ -538,11 +555,17 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
             from loome_install import restore as restore_mod
             self.assertIn("intake-rules.json", restore_mod.PERSON_PARTS)
 
-            # Multi-project personal Space must also reject visibility='shared'.
+            # Multi-project and scalar-string personal Space must reject visibility='shared'.
             with self.assertRaises(store_model.ModelError):
                 store_model.validate(
                     "work_item",
                     {"title": "bad mp share", "project": "space-a", "projects": ["personal", "space-a"],
+                     "status": "ready", "visibility": "shared"},
+                )
+            with self.assertRaises(store_model.ModelError):
+                store_model.validate(
+                    "work_item",
+                    {"title": "bad scalar share", "projects": "personal",
                      "status": "ready", "visibility": "shared"},
                 )
 

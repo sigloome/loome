@@ -633,11 +633,16 @@ def merge_rules(env_rules: dict | None, project_rules: dict | None) -> dict | No
     return merged
 
 
-def load_env_rules(env_rules_path: Path | None) -> dict | None:
-    """Load optional Layer-1 `loome-env` guardrail rules; returns None if missing."""
-    if not env_rules_path or not Path(env_rules_path).is_file():
+def load_env_rules(env_rules_path: Path | None, *, required: bool = False) -> dict | None:
+    """Load Layer-1 `loome-env` guardrail rules; returns None if optional and missing."""
+    if not env_rules_path:
         return None
-    loaded = load_rules(Path(env_rules_path))
+    path = Path(env_rules_path)
+    if not path.is_file():
+        if required:
+            raise WorkItemError(f"cannot read env rules {path}: file not found")
+        return None
+    loaded = load_rules(path)
     if loaded:
         for r in loaded.get("rules", []):
             r["_layer"] = "env"

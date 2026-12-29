@@ -586,7 +586,10 @@ def matches_project(data: dict | None, project: str | None, *, allow_unscoped: b
         return allow_unscoped
     rec_project = data.get("project")
     rec_projects = data.get("projects")
-    if isinstance(rec_projects, (list, tuple, set)):
+    if isinstance(rec_projects, str):
+        has_projects = bool(rec_projects)
+        in_projects = rec_projects == project
+    elif isinstance(rec_projects, (list, tuple, set)):
         has_projects = bool(rec_projects)
         in_projects = project in rec_projects
     else:

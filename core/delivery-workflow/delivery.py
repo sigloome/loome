@@ -78,30 +78,38 @@ from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
 
-def _default_env_rules_path() -> Path | None:
-    """Resolve the optional Layer-1 `loome-env` intake-rules.json path."""
+def _default_env_rules_path() -> tuple[Path | None, bool]:
+    """Resolve the Layer-1 `loome-env` intake-rules.json path and whether it is required."""
     override = os.environ.get("LOOME_ENV_RULES", "").strip()
     if override:
-        return Path(override)
+        return Path(override).expanduser(), True
     install_dir = str(LOOME_ROOT / "install")
     if install_dir not in sys.path:
         sys.path.insert(0, install_dir)
     from loome_install import extensions as install_ext  # noqa: PLC0415
     from loome_install.common import user_scope  # noqa: PLC0415
     try:
-        person = install_ext.environment(user_scope().root).get("person_dir")
+        scope_root = user_scope().root
+        person = install_ext.environment(scope_root).get("person_dir")
     except (OSError, ValueError):
-        return None
+        return None, False
     if isinstance(person, str) and person.strip():
         cand = Path(person) / "intake-rules.json"
         if cand.is_file():
-            return cand
-    return None
+            return cand, False
+    try:
+        landed = install_ext.person_dir(scope_root) / "intake-rules.json"
+    except (OSError, ValueError):
+        return None, False
+    if landed.is_file():
+        return landed, False
+    return None, False
 
 
 def _load_effective_rules(rules_path: Path | None) -> dict | None:
     """Load Layer-2 Space rules merged with optional Layer-1 `loome-env` guardrail rules."""
-    env_rules = work_items.load_env_rules(_default_env_rules_path())
+    env_path, env_required = _default_env_rules_path()
+    env_rules = work_items.load_env_rules(env_path, required=env_required)
     return work_items.load_rules(rules_path, env_rules=env_rules) if (rules_path or env_rules) else None
 
 
