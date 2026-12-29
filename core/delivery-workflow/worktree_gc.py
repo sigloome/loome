@@ -268,7 +268,7 @@ def _is_binding_self_ref(binding: dict[str, Any], wt_res: str) -> bool:
 
 
 def _collect_run_parent_repos(sr: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
-    """Read-only lookup of `{resolved_clone: resolved_parent_repo}` from `runs.db`."""
+    """Read-only lookup returning `(by_clone, by_run_id)` parent-repo mappings from `runs.db`."""
     by_clone: dict[str, str] = {}
     by_run_id: dict[str, dict[str, str]] = {}
     db_path = default_db_path(sr)
@@ -292,6 +292,8 @@ def _collect_run_parent_repos(sr: Path) -> tuple[dict[str, str], dict[str, dict[
                 if isinstance(entry, dict) and entry.get("clone") and entry.get("repo"):
                     pairs.append((entry.get("clone"), entry.get("repo")))
         for clone_raw, repo_raw in pairs:
+            if not isinstance(clone_raw, str) or not clone_raw.strip():
+                continue
             try:
                 clone_p = Path(clone_raw).expanduser()
                 clone_res = str(clone_p.resolve())
@@ -305,6 +307,32 @@ def _collect_run_parent_repos(sr: Path) -> tuple[dict[str, str], dict[str, dict[
             if isinstance(run_id, str) and run_id:
                 by_run_id.setdefault(run_id, {})[clone_res] = parent_res
     return by_clone, by_run_id
+
+
+def _resolve_repo_with_runs(
+    entry_path: Path,
+    entry_res: str,
+    binding: dict[str, Any],
+    bindings: dict[str, dict[str, Any]],
+    registered_repos: list[Path],
+    run_parent_by_clone: dict[str, str],
+    run_parent_by_id: dict[str, dict[str, str]],
+    *,
+    sr: Path | None = None,
+) -> tuple[Path | None, bool, str | None]:
+    """Resolve `(parent_repo, is_linked, branch)`, falling back to `runs.db` for standalone clones."""
+    repo_path, is_linked, branch = _resolve_repo_for_entry(
+        entry_path, bindings, registered_repos, sr=sr
+    )
+    if repo_path is None and not is_linked:
+        run_id = binding.get("run_id")
+        cand_raw = (
+            (run_parent_by_id.get(run_id) or {}).get(entry_res)
+            if isinstance(run_id, str) and run_id
+            else None
+        ) or run_parent_by_clone.get(entry_res)
+        repo_path = _valid_parent_repo_path(sr, entry_path, cand_raw, check_git=True)
+    return repo_path, is_linked, branch
 
 
 def discover_roots(
@@ -693,8 +721,6 @@ def _is_main_checkout(
             return False
         bound_rec = bindings.get(res) if bindings is not None else None
         if isinstance(bound_rec, dict):
-            if bound_rec.get("ephemeral") is True:
-                return False
             if _valid_parent_repo_path(sr, path, bound_rec.get("parent_repo") or bound_rec.get("repo")) is not None:
                 return False
         return True
@@ -1295,17 +1321,10 @@ def gc(
             continue
 
         is_self_ref = _is_binding_self_ref(binding, wt_res)
-        repo_path, is_linked, live_branch = _resolve_repo_for_entry(
-            wt_path, bindings, registered_repos, sr=sr
+        repo_path, is_linked, live_branch = _resolve_repo_with_runs(
+            wt_path, wt_res, binding, bindings, registered_repos,
+            run_parent_by_clone, run_parent_by_id, sr=sr,
         )
-        if repo_path is None:
-            run_id = binding.get("run_id")
-            cand_raw = (
-                (run_parent_by_id.get(run_id) or {}).get(wt_res)
-                if isinstance(run_id, str) and run_id
-                else None
-            ) or run_parent_by_clone.get(wt_res)
-            repo_path = _valid_parent_repo_path(sr, wt_path, cand_raw, check_git=True)
         ws_kind = "linked_worktree" if is_linked else "standalone_clone"
         needs_repair = is_self_ref or (
             repo_path is not None and not binding.get("parent_repo")
@@ -1328,6 +1347,8 @@ def gc(
                         clear_self_ref=(repo_path is None and is_self_ref),
                     )
                     applied_rep = bool(res_rep.get("updated"))
+                    if isinstance(res_rep.get("binding"), dict):
+                        bindings[wt_res] = res_rep["binding"]
                 except worktree_bind.WorktreeBindError:
                     applied_rep = False
             bindings_repaired.append({
@@ -1564,7 +1585,10 @@ def gc(
             continue
 
         bound_rec = bindings.get(entry_res) or {}
-        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos, sr=sr)
+        repo_path, is_linked, branch = _resolve_repo_with_runs(
+            entry_path, entry_res, bound_rec, bindings, registered_repos,
+            run_parent_by_clone, run_parent_by_id, sr=sr,
+        )
         if _is_active(
             entry_path,
             branch,

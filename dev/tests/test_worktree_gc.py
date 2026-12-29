@@ -1743,6 +1743,180 @@ class WorktreeGcTests(unittest.TestCase):
         skip_legacy = {s["path"]: s["skip_reason"] for s in res_legacy["skipped"]}
         self.assertEqual(skip_legacy[str(unreg_repo.resolve())], "main_checkout")
 
+    def test_wi_d0c4dfdd_ensure_worktree_preserves_live_standalone_clone_binding(self):
+        """[WI-d0c4dfdd] [D-a7075474] ensure_worktree never deletes a live standalone-clone binding for the same (ref, repo)."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        clone_wt = ap_root / "app-WI-coexist"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_wt)], check=True, env=self.env)
+        self.git(clone_wt, "checkout", "-q", "-b", "autopilot/WI-coexist")
+
+        worktree_bind.bind_worktree(
+            self.sr, clone_wt, work_item_ref="WI-coexist", parent_repo=self.repo,
+            run_id="run-coexist", bind_stops=False, adapters_root=self.adapters,
+        )
+        self.assertIn(str(clone_wt.resolve()), worktree_bind.load_bindings(self.sr))
+
+        ens = worktree_bind.ensure_worktree(
+            self.sr, self.repo, work_item_ref="WI-coexist",
+            branch="feat/WI-coexist", adapters_root=self.adapters,
+        )
+        self.assertFalse(ens["reused"])
+        bindings = worktree_bind.load_bindings(self.sr)
+        self.assertIn(str(ens["path"]), bindings)
+        self.assertIn(str(clone_wt.resolve()), bindings)
+        self.assertEqual(bindings[str(clone_wt.resolve())]["parent_repo"], str(self.repo.resolve()))
+
+    def test_wi_d0c4dfdd_pass3_stale_clone_recovers_parent_repo_from_runs_db(self):
+        """[WI-d0c4dfdd] [D-a7075474] Pass 3 reclaims stale (>21d) unsettled/dirty clone whose origin was removed via runs.db."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        aged_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=30)).timestamp()
+        aged_iso = dt.datetime.fromtimestamp(aged_ts, tz=dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.git(
+            self.repo, "commit", "--allow-empty", "-q", "-m", "old base commit",
+            env_extra={"GIT_AUTHOR_DATE": aged_iso, "GIT_COMMITTER_DATE": aged_iso},
+        )
+        clone_stale = ap_root / "app-WI-stale-no-origin"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_stale)], check=True, env=self.env)
+        self.git(clone_stale, "checkout", "-q", "-b", "autopilot/WI-stale-no-origin")
+        (clone_stale / "wip.txt").write_text("stale uncommitted\n", encoding="utf-8")
+        # Real autopilot clones drop the origin remote after cloning.
+        self.git(clone_stale, "remote", "remove", "origin")
+        for p in (clone_stale / "README.md", clone_stale / "wip.txt", clone_stale / ".git" / "index", clone_stale / ".git" / "HEAD", clone_stale):
+            os.utime(p, (aged_ts, aged_ts))
+
+        store = RunStore(default_db_path(self.sr))
+        store.create_run(
+            "run-stale-no-origin", kind="background", status="done",
+            worktree=str(clone_stale), branch="autopilot/WI-stale-no-origin",
+            start_args={"autopilot": {"repo": str(self.repo), "clone": str(clone_stale)}},
+        )
+        # Legacy self-ref binding for an unsettled work item
+        with worktree_bind._lock(self.sr):
+            worktree_bind._write_private(
+                worktree_bind._bindings_path(self.sr),
+                {"schema": 1, "bindings": {
+                    str(clone_stale.resolve()): {
+                        "path": str(clone_stale.resolve()),
+                        "repo": str(clone_stale.resolve()),
+                        "repo_name": clone_stale.name,
+                        "branch": "autopilot/WI-stale-no-origin",
+                        "work_item_ref": "WI-stale-unsettled",
+                        "run_id": "run-stale-no-origin",
+                        "bound_at": "2026-11-20T00:00:00Z",
+                    },
+                }},
+            )
+
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, roots=[ap_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(dry["counts"]["reclaimed"], 1)
+        self.assertEqual(dry["reclaimed"][0]["pass"], "stale")
+        self.assertEqual(dry["reclaimed"][0]["action"], "save_and_trash")
+        self.assertTrue(clone_stale.exists())
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[ap_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(res["counts"]["reclaimed"], 1)
+        self.assertFalse(clone_stale.exists())
+        saved_ref = res["reclaimed"][0]["saved_ref"]
+        self.assertTrue(saved_ref.startswith(worktree_gc.SAVED_WORKTREE_PREFIX))
+        self.assertEqual(self.git(self.repo, "show", f"{saved_ref}:wip.txt"), "stale uncommitted")
+        self.assertNotIn(str(clone_stale.resolve()), worktree_bind.load_bindings(self.sr))
+
+    def test_wi_d0c4dfdd_quota_runs_and_prepare_item_row_propagate_parent_repo(self):
+        """[WI-d0c4dfdd] [D-a7075474] quota_runs.start_run preserves parent_repo for single-repo and multi-repo standalone clones."""
+        import quota_runs
+        import scheduling
+
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        prompt_file = self.tmp / "prompt.txt"
+        prompt_file.write_text("do work\n", encoding="utf-8")
+
+        cfg = {
+            "pools": {"p1": {"host": "stub", "enabled": True}},
+            "task_types": {"implement": {"pools": ["p1"]}},
+        }
+        store = RunStore(default_db_path(self.sr))
+        no_pool = {"pool": None, "host": None, "reason": "quota", "rejected": [{"pool": "p1"}]}
+
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        # Single-repo standalone clone through quota_runs.start_run (adopt=True, real autopilot launch seam)
+        single_clone = ap_root / "app-WI-qr-single"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(single_clone)], check=True, env=self.env)
+        self.git(single_clone, "checkout", "-q", "-b", "autopilot/WI-qr-single")
+        store.create_run(
+            "run-qr-single", kind="background", status="running",
+            worktree=str(single_clone.resolve()), branch="autopilot/WI-qr-single",
+            start_args={
+                "cwd": str(single_clone.resolve()),
+                "directory_id": autopilot._directory_id(single_clone.resolve()),
+                "autopilot": {"repo": str(self.repo), "clone": str(single_clone), "base": base_sha, "nonce": "n-single"},
+            },
+        )
+        with (
+            mock.patch.object(quota_runs, "ensure_snapshot", return_value={"buckets": [], "errors": []}),
+            mock.patch.object(scheduling, "select_pool", return_value=no_pool),
+            mock.patch.object(scheduling, "model_for_pool", return_value=None),
+            mock.patch.object(quota_runs, "_wait_without_pool", return_value="2099-01-01T00:00:00Z"),
+        ):
+            quota_runs.start_run(
+                self.sr, cfg, task_type="implement", kind="background",
+                cwd=str(single_clone), prompt_file=str(prompt_file),
+                work_item="WI-qr-single", run_id="run-qr-single",
+                nonce="n-single", root=self.adapters,
+            )
+        b_single = worktree_bind.load_bindings(self.sr)[str(single_clone.resolve())]
+        self.assertEqual(b_single["parent_repo"], str(self.repo.resolve()))
+        self.assertEqual(b_single["repo"], str(self.repo.resolve()))
+        self.assertEqual(b_single["workspace_kind"], "standalone_clone")
+
+        # Multi-repo standalone clones through quota_runs.start_run
+        multi_dir = ap_root / "multi-WI-qr-multi"
+        multi_dir.mkdir(parents=True)
+        c1 = multi_dir / "repo-1"
+        c2 = multi_dir / "repo-2"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(c1)], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(c2)], check=True, env=self.env)
+        self.git(c1, "checkout", "-q", "-b", "autopilot/WI-qr-multi")
+        self.git(c2, "checkout", "-q", "-b", "autopilot/WI-qr-multi")
+        store.create_run(
+            "run-qr-multi", kind="background", status="running",
+            worktree=str(multi_dir.resolve()), branch="autopilot/WI-qr-multi",
+            start_args={
+                "cwd": str(multi_dir.resolve()),
+                "directory_id": autopilot._directory_id(multi_dir.resolve()),
+                "autopilot": {"nonce": "n-multi", "repos": [
+                    {"name": "app", "repo": str(self.repo), "clone": str(c1), "base": base_sha, "branch": "autopilot/WI-qr-multi"},
+                    {"name": "app2", "repo": str(self.repo), "clone": str(c2), "base": base_sha, "branch": "autopilot/WI-qr-multi"},
+                ]},
+            },
+        )
+        with (
+            mock.patch.object(quota_runs, "ensure_snapshot", return_value={"buckets": [], "errors": []}),
+            mock.patch.object(scheduling, "select_pool", return_value=no_pool),
+            mock.patch.object(scheduling, "model_for_pool", return_value=None),
+            mock.patch.object(quota_runs, "_wait_without_pool", return_value="2099-01-01T00:00:00Z"),
+        ):
+            quota_runs.start_run(
+                self.sr, cfg, task_type="implement", kind="background",
+                cwd=str(multi_dir), prompt_file=str(prompt_file),
+                work_item="WI-qr-multi", run_id="run-qr-multi",
+                nonce="n-multi", root=self.adapters,
+            )
+        all_b = worktree_bind.load_bindings(self.sr)
+        for c_sub in (c1, c2):
+            rec = all_b[str(c_sub.resolve())]
+            self.assertEqual(rec["parent_repo"], str(self.repo.resolve()))
+            self.assertEqual(rec["repo"], str(self.repo.resolve()))
+            self.assertEqual(rec["workspace_kind"], "standalone_clone")
+
 
 if __name__ == "__main__":
     unittest.main()

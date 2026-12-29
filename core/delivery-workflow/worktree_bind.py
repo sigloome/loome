@@ -243,7 +243,6 @@ def _build_binding(
     *,
     work_item_ref: str | None = None,
     parent_repo: Path | str | None = None,
-    ephemeral: bool = False,
     run_id: str | None = None,
     session_id: str | None = None,
     host: str | None = None,
@@ -255,7 +254,7 @@ def _build_binding(
     if not primary_ref:
         raise WorktreeBindError("work_item_ref is required", "usage")
     info = inspect_worktree(path, parent_repo=parent_repo)
-    binding: dict[str, Any] = {
+    return {
         "path": info["path"],
         "repo": info["repo"],
         "parent_repo": info["parent_repo"],
@@ -271,9 +270,6 @@ def _build_binding(
         "source": source,
         "bound_at": _now_iso(now),
     }
-    if ephemeral:
-        binding["ephemeral"] = True
-    return binding
 
 
 def _finalize_binding(
@@ -310,7 +306,6 @@ def bind_worktree(
     *,
     work_item_ref: str | None = None,
     parent_repo: Path | str | None = None,
-    ephemeral: bool = False,
     run_id: str | None = None,
     session_id: str | None = None,
     host: str | None = None,
@@ -326,7 +321,6 @@ def bind_worktree(
         path,
         work_item_ref=work_item_ref,
         parent_repo=parent_repo,
-        ephemeral=ephemeral,
         run_id=run_id,
         session_id=session_id,
         host=host,
@@ -567,6 +561,14 @@ def ensure_worktree(
                     dead_keys.append(key)
                     continue
             cand = Path(b.get("path") or key)
+            # Live standalone clones are owned by other flows; leave their bindings intact.
+            if (
+                cand.is_dir()
+                and not cand.is_symlink()
+                and (cand / ".git").is_dir()
+                and not (cand / ".git").is_symlink()
+            ):
+                continue
             info = _is_valid_worktree_dir(cand, repo_root)
             if info is None:
                 dead_keys.append(key)
