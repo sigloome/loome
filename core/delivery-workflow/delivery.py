@@ -78,6 +78,30 @@ from model import PROMOTED_WORK_ITEM_STATES, lead  # noqa: E402
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_CONFLICT = 0, 1, 2, 3
 
 
+def _default_env_rules_path() -> Path | None:
+    """Resolve the optional Layer-1 `loome-env` intake-rules.json path."""
+    override = os.environ.get("LOOME_ENV_RULES", "").strip()
+    if override:
+        return Path(override)
+    try:
+        from install.loome_install import extensions as install_ext  # noqa: PLC0415
+        from install.loome_install.layout import user_scope  # noqa: PLC0415
+        person = install_ext.environment(user_scope().root).get("person_dir")
+        if isinstance(person, str) and person.strip():
+            cand = Path(person) / "intake-rules.json"
+            if cand.is_file():
+                return cand
+    except Exception:  # noqa: BLE001 - optional person layer may not exist in tests or fresh installs
+        pass
+    return None
+
+
+def _load_effective_rules(rules_path: Path | None) -> dict | None:
+    """Load Layer-2 Space rules merged with optional Layer-1 `loome-env` guardrail rules."""
+    env_rules = work_items.load_env_rules(_default_env_rules_path())
+    return work_items.load_rules(rules_path, env_rules=env_rules) if (rules_path or env_rules) else None
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         emit({"schema": 1, "ok": False, "error": {"code": "usage", "message": message}})
@@ -1651,7 +1675,7 @@ def hitl_answer_telemetry_cluster(a, conf, db, sr, ctx) -> dict:
         raise work_items.WorkItemError(f"invalid priority {a.priority!r}", "usage")
     telemetry_triage_mod.validate_proposal_origin(origin)
     rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
-    rules = work_items.load_rules(rules_path) if rules_path else None
+    rules = _load_effective_rules(rules_path)
     q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     tt_cfg = telemetry_triage_mod.effective_config(autopilot_config.load(sr))
     was_open = item.get("status") == "open"
@@ -1699,7 +1723,7 @@ def hitl_answer_intake(a, conf, db, sr, ctx) -> dict:
     if a.choice not in work_items.DECISIONS:
         raise work_items.WorkItemError(f"{a.choice!r} is not a decision; expected: {', '.join(work_items.DECISIONS)}", "usage")
     rules_path = Path(a.rules) if getattr(a, "rules", None) else conf.rules_path
-    rules = work_items.load_rules(rules_path) if rules_path else None
+    rules = _load_effective_rules(rules_path)
     q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     was_open = item.get("status") == "open"
     apply_args = SimpleNamespace(id=origin["ref"], by=a.by, decision=a.choice, priority=a.priority,
@@ -2160,7 +2184,7 @@ def run(a):
         if a.gccmd == "escalate":
             conf = cfg.load(a.config)
             db = data_mod.Data(a.db)
-            rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+            rules = _load_effective_rules(conf.rules_path)
             return release_checks_mod.escalate_check(
                 db,
                 a.evidence,
@@ -2692,7 +2716,7 @@ def run(a):
         # promote
         inp = inputs_mod.get_input(sr, a.input_id)
         rules_path = conf.rules_path
-        rules = work_items.load_rules(rules_path) if rules_path else None
+        rules = _load_effective_rules(rules_path)
         q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
         origin = inp.get("channel_origin")
         if a.target_work_item:
@@ -2905,11 +2929,7 @@ def run(a):
         if exc.__class__.__name__ != "LoomeError":
             raise
         sr = None
-    env_rules_file = Path(os.environ["LOOME_ENV_RULES"]) if os.environ.get("LOOME_ENV_RULES") else (
-        (sr / "env" / "intake-rules.json") if sr is not None else None
-    )
-    env_rules = work_items.load_env_rules(env_rules_file)
-    rules = work_items.load_rules(rules_path, env_rules=env_rules) if (rules_path or env_rules) else None
+    rules = _load_effective_rules(rules_path)
     q = work_items.WorkItems(db, conf.project, rules, delivery_cfg=conf.delivery)
     do_sync = not getattr(a, "no_sync", False)
     if a.icmd == "add":
@@ -3482,7 +3502,7 @@ def autopilot_hooks(a) -> dict:
     def project() -> dict:
         if not parts:
             conf = cfg.load(a.config)
-            rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+            rules = _load_effective_rules(conf.rules_path)
             parts.update(conf=conf, q=work_items.WorkItems(data_mod.Data(a.db, no_sync=True), conf.project, rules, delivery_cfg=conf.delivery))
         return parts
 
@@ -3856,7 +3876,7 @@ def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
         if not isinstance(ap, dict) or not ap.get("item"):
             return None
         conf = cfg.load(a.config)
-        rules = work_items.load_rules(conf.rules_path) if conf.rules_path else None
+        rules = _load_effective_rules(conf.rules_path)
         q = work_items.WorkItems(data_mod.Data(a.db), conf.project, rules, delivery_cfg=conf.delivery)
         item, _rev = q.load(wi_ref)
         rec = q.data.get(wi_ref)

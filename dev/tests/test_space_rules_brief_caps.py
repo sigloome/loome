@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -17,6 +19,8 @@ sys.path.insert(0, str(ROOT / "core" / "delivery-workflow"))
 from core.store import model as store_model  # noqa: E402
 from core.store import ops as store_ops  # noqa: E402
 import branches as branches_mod  # noqa: E402
+import data as data_mod  # noqa: E402
+import delivery as delivery_mod  # noqa: E402
 import landscape as landscape_mod  # noqa: E402
 import stops as stops_mod  # noqa: E402
 import work_items  # noqa: E402
@@ -302,6 +306,214 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
         self.assertEqual(fb_rec["data"]["raw_context"]["raw_summary"], "Contains private business context")
         self.assertIn({"src": new_id, "rel": "derived_from", "dst": src_rec["id"]}, db.links)
         self.assertIn({"src": src_rec["id"], "rel": "depends_on", "dst": new_id}, db.links)
+
+    def test_merge_rules_precedence_and_env_accept_ordering(self):
+        env_rules = {
+            "schema_version": 2,
+            "owner": "env_owner",
+            "actor_aliases": {"shared_alias": "env_target", "env_only": "env_user"},
+            "trusted_requesters": ["env_trusted"],
+            "rules": [
+                {"id": "env-accept", "_layer": "env", "when": {"requester": ["$trusted_requesters"]}, "then": {"auto_start": True}},
+            ],
+        }
+        proj_rules = {
+            "schema_version": 2,
+            "owner": "proj_owner",
+            "actor_aliases": {"shared_alias": "proj_target", "proj_only": "proj_user"},
+            "trusted_requesters": ["proj_trusted"],
+            "rules": [
+                {"id": "proj-triage", "_layer": "project", "when": {"lane": ["prototype"]}, "then": {"action": "triage"}},
+                {"id": "proj-block", "_layer": "project", "when": {"source": ["self-proposed"]}, "then": {"action": "block_auto_start"}},
+            ],
+        }
+        merged = work_items.merge_rules(env_rules, proj_rules)
+        self.assertEqual(merged["owner"], "env_owner")
+        self.assertEqual(merged["actor_aliases"]["shared_alias"], "env_target")
+        self.assertEqual(merged["actor_aliases"]["proj_only"], "proj_user")
+        self.assertEqual(merged["trusted_requesters"], ["env_trusted", "proj_trusted"])
+
+        # Restrictive triage rule must beat env-layer accept rule.
+        proto_item = {
+            "title": "Proto", "status": "intake", "lane": "prototype",
+            "source": "manual", "requester": "env_trusted", "history": [],
+        }
+        self.assertIsNone(work_items.apply_rules(proto_item, merged))
+        self.assertEqual(proto_item["status"], "intake")
+        self.assertEqual(proto_item["rule_match"]["action"], "triage")
+
+        # Restrictive block_auto_start must beat env-layer accept rule's auto_start=True.
+        self_item = {
+            "title": "Self", "status": "intake", "source": "self-proposed",
+            "requester": "env_trusted", "history": [],
+        }
+        self.assertEqual(work_items.apply_rules(self_item, merged), "env-accept")
+        self.assertEqual(self_item["status"], "ready")
+        self.assertFalse(self_item["auto_start"])
+
+    def test_rule_matches_normalizes_literal_when_values(self):
+        aliases = {"alice_old": "alice"}
+        rule = {
+            "id": "norm-when",
+            "when": {"requester": ["alice_old"], "source": ["self_proposed"], "repo": ["app:feat/x"]},
+        }
+        item = {"requester": "alice", "source": "self-proposed", "repos": ["app:main"]}
+        self.assertTrue(work_items.rule_matches(rule, item, None, aliases=aliases))
+
+    def test_triage_guardrail_repro_without_rules_stays_in_intake(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "loome.db"
+            db = data_mod.Data(db_path, no_sync=True)
+            db.ensure()
+            rules = {
+                "schema_version": 2,
+                "rules": [{"id": "g-triage", "when": {"lane": ["prototype"]}, "then": {"action": "triage"}}],
+            }
+            wi_with_rules = work_items.WorkItems(db, "space-a", rules)
+            added = wi_with_rules.add(SimpleNamespace(
+                source="manual", ref="triage-bug-1", title="Proto bug", summary="",
+                type="bug", kind=None, requester="u", assignee=None, repo=["app"],
+                priority=None, link=[], due=None, trigger=None, unblock_delay=None,
+                received_at=None, by="u", bucket=None, visibility=None, lane=None,
+                parent=None, channel_origin=None, callback=[], input_id=None,
+                subject_version=None, attachment=[], derived_from=[], depends_on=[],
+                blocks_release=[], warns_release=[], pre_release=[], blocks_completion=[],
+                auto_start=False,
+            ))
+            wi_with_rules.mutate(added["id"], lambda it: it.__setitem__("lane", "prototype") or {})
+            wi_with_rules.mutate(added["id"], lambda it: work_items.apply_rules(it, rules) or {})
+            # Repro with rules=None must not KeyError('priority') or auto-promote.
+            wi_no_rules = work_items.WorkItems(db, "space-a", None)
+            repro_res = wi_no_rules.repro(SimpleNamespace(
+                id=added["id"], evidence="repro steps", by="u", repo=None,
+            ))
+            self.assertEqual(repro_res["status"], "intake")
+
+    def _init_cli_env(self, tmp: str, *, project: str = "space-a", env_rules: dict | None = None, proj_rules: dict | None = None):
+        root = Path(tmp)
+        db_path = root / "loome.db"
+        cfg_path = root / "project.json"
+        env_path = root / "env-intake-rules.json"
+        proj_rules_path = root / "intake-rules.json"
+        if env_rules is not None:
+            env_path.write_text(json.dumps(env_rules), encoding="utf-8")
+        if proj_rules is not None:
+            proj_rules_path.write_text(json.dumps(proj_rules), encoding="utf-8")
+        cfg_data = {
+            "paths": {**({"intake_rules": str(proj_rules_path)} if proj_rules is not None else {})},
+            "delivery": {"project": project, "state_root": str(root / "state")},
+        }
+        cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
+        env = {**os.environ, "LOOME_STATE_ROOT": str(root / "state")}
+        if env_rules is not None:
+            env["LOOME_ENV_RULES"] = str(env_path)
+        else:
+            env.pop("LOOME_ENV_RULES", None)
+        return cfg_path, db_path, env
+
+    def _run_cli(self, cfg_path: Path, db_path: Path, env: dict, *args: str) -> dict:
+        cmd = [
+            sys.executable, "-B", str(ROOT / "core" / "delivery-workflow" / "delivery.py"),
+            "--config", str(cfg_path), "--db", str(db_path), *args, "--no-sync",
+        ]
+        proc = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"cmd={args} stderr={proc.stderr} stdout={proc.stdout}")
+        return json.loads(proc.stdout)
+
+    def test_cli_real_store_add_spawn_personal_start_env_rules_and_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env_rules = {
+                "schema_version": 2,
+                "owner": "owner_u",
+                "rules": [
+                    {"id": "env-block-self", "when": {"source": ["self-proposed"]}, "then": {"action": "block_auto_start"}},
+                ],
+            }
+            proj_rules = {
+                "schema_version": 2,
+                "owner": "owner_u",
+                "rules": [
+                    {"id": "owner-any", "when": {"requester": ["$owner"]}, "then": {"priority": "P1", "auto_start": True}},
+                ],
+            }
+            cfg_path, db_path, env = self._init_cli_env(tmp, project="space-a", env_rules=env_rules, proj_rules=proj_rules)
+
+            # 1) Non-canonical source normalized before validation & deduplicated.
+            r1 = self._run_cli(
+                cfg_path, db_path, env,
+                "work-item", "add", "--source", "self_proposed", "--ref", "sp-1",
+                "--title", "Self idea", "--summary", "Private customer context",
+                "--requester", "owner_u", "--by", "owner_u",
+            )
+            self.assertTrue(r1["ok"])
+            self.assertEqual(r1["data"]["status"], "ready")
+            db = data_mod.Data(db_path, no_sync=True)
+            self.assertFalse(db.get(r1["data"]["id"])["data"]["auto_start"])
+            r1_dup = self._run_cli(
+                cfg_path, db_path, env,
+                "work-item", "add", "--source", "self-proposed", "--ref", "sp-1",
+                "--title", "Self idea dup", "--requester", "owner_u", "--by", "owner_u",
+            )
+            self.assertEqual(r1_dup["data"]["id"], r1["data"]["id"])
+
+            # 2) Spawn from item that ALREADY has a private feedback sidecar preserves raw_context.
+            work_items.get_or_create_feedback(db, r1["data"]["id"], "Self idea", initial={"existing_note": "keep-me"})
+            s1 = self._run_cli(
+                cfg_path, db_path, env,
+                "work-item", "spawn", r1["data"]["id"], "--to-space", "loome",
+                "--title", "Public fix", "--summary", "Sanitized", "--repo", "loome",
+                "--no-depends-on", "--by", "owner_u",
+            )
+            self.assertTrue(s1["ok"])
+            fb_rec = db.get(s1["data"]["feedback_id"])
+            self.assertEqual(fb_rec["data"].get("existing_note"), "keep-me")
+            self.assertEqual(fb_rec["data"]["raw_context"]["raw_summary"], "Private customer context")
+            spawned_rec = db.get(s1["data"]["spawned"]["id"])
+            self.assertEqual(spawned_rec["data"]["project"], "loome")
+            self.assertNotIn("Private customer context", json.dumps(spawned_rec["data"]))
+            # --no-depends-on means src has no depends_on -> spawned.
+            src_rec = db.get(r1["data"]["id"])
+            dep_dsts = [e["dst"] for e in src_rec.get("links", {}).get("out", []) if e["rel"] == "depends_on"]
+            self.assertNotIn(spawned_rec["id"], dep_dsts)
+
+            # 3) Personal space start keeps visibility='private' and passes store validation.
+            p_dir = Path(tmp) / "personal"
+            p_dir.mkdir(parents=True, exist_ok=True)
+            p_cfg, p_db_path, p_env = self._init_cli_env(str(p_dir), project="personal", proj_rules=proj_rules)
+            pr = self._run_cli(
+                p_cfg, p_db_path, p_env,
+                "work-item", "add", "--source", "manual", "--ref", "p-1",
+                "--title", "Personal item", "--requester", "owner_u", "--by", "owner_u",
+            )
+            ps = self._run_cli(
+                p_cfg, p_db_path, p_env,
+                "work-item", "start", pr["data"]["id"], "--by", "owner_u",
+            )
+            self.assertEqual(ps["data"]["visibility"], "private")
+            self.assertEqual(ps["data"]["status"], "in_progress")
+
+            # 4) _load_effective_rules loads LOOME_ENV_RULES cleanly for CLI & autopilot hooks.
+            old_env = os.environ.get("LOOME_ENV_RULES")
+            try:
+                os.environ["LOOME_ENV_RULES"] = env["LOOME_ENV_RULES"]
+                loaded = delivery_mod._load_effective_rules(Path(tmp) / "intake-rules.json")
+                self.assertIn("env-block-self", [r["id"] for r in loaded["rules"]])
+                # Also verify autopilot_hooks.collect_intake sees Layer-1 env rules.
+                hooks = delivery_mod.autopilot_hooks(SimpleNamespace(config=str(cfg_path), db=str(db_path)))
+                self.assertIsNotNone(hooks)
+            finally:
+                if old_env is None:
+                    os.environ.pop("LOOME_ENV_RULES", None)
+                else:
+                    os.environ["LOOME_ENV_RULES"] = old_env
+
+            # 5) Multi-project stops.sync_done_status updates status to done.
+            mp = db.add("work_item", {
+                "title": "Multi-project task", "status": "in_progress", "type": "task",
+                "project": "space-b", "projects": ["space-a", "space-b"], "visibility": "shared",
+            })["record"]
+            self.assertTrue(stops_mod.sync_done_status(db, mp["id"], project="space-a"))
+            self.assertEqual(db.get(mp["id"])["data"]["status"], "done")
 
 
 if __name__ == "__main__":

@@ -614,14 +614,22 @@ def merge_rules(env_rules: dict | None, project_rules: dict | None) -> dict | No
         for r in project_rules.get("rules", [])
     ]
     merged["rules"] = [*env_list, *proj_list]
-    if not merged.get("owner") and env_rules.get("owner"):
+    if env_rules.get("owner"):
         merged["owner"] = env_rules["owner"]
     aliases: dict[str, str] = {}
-    for src in (env_rules.get("actor_aliases"), project_rules.get("actor_aliases")):
+    for src in (project_rules.get("actor_aliases"), env_rules.get("actor_aliases")):
         if isinstance(src, dict):
             aliases.update(src)
     if aliases:
         merged["actor_aliases"] = aliases
+    env_trusted = env_rules.get("trusted_requesters")
+    proj_trusted = project_rules.get("trusted_requesters")
+    if isinstance(env_trusted, (list, tuple)) or isinstance(proj_trusted, (list, tuple)):
+        combined = [
+            *(env_trusted if isinstance(env_trusted, (list, tuple)) else ()),
+            *(proj_trusted if isinstance(proj_trusted, (list, tuple)) else ()),
+        ]
+        merged["trusted_requesters"] = list(dict.fromkeys(combined))
     return merged
 
 
@@ -727,18 +735,23 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
                 continue
             # Legacy v1 rule-file compatibility: `when.project` matched `item["repos"]`.
             value = [store_model.parse_repo_ref(r)[0] for r in (item.get("repos") or [])]
+            expanded = [store_model.parse_repo_ref(v)[0] for v in expanded]
         elif key == "repo":
             value = [store_model.parse_repo_ref(r)[0] for r in (item.get("repos") or [])]
+            expanded = [store_model.parse_repo_ref(v)[0] for v in expanded]
         elif key == "lane":
             value = item.get("lane") or "delivery"
         elif key in ("type", "kind"):
             value = item.get("type") or item.get("kind")
         elif key == "requester":
             value = _effective_requester(item, norm_owner, aliases=aliases)
+            expanded = [store_model.normalize_actor(v, aliases) or v for v in expanded]
         elif key == "assignee":
             value = store_model.normalize_actor(item.get("assignee"), aliases)
+            expanded = [store_model.normalize_actor(v, aliases) or v for v in expanded]
         elif key == "source":
             value = store_model.normalize_source(item.get("source"))
+            expanded = [store_model.normalize_source(v) or v for v in expanded]
         else:
             value = item.get(key)
         values = value if isinstance(value, list) else [value]
@@ -774,7 +787,12 @@ def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str
     raw_trusted = rules.get("trusted_requesters")
     trusted = list(dict.fromkeys(raw_trusted)) if isinstance(raw_trusted, (list, tuple)) else None
     all_rules = rules.get("rules", [])
-    ordered = [r for r in all_rules if _is_guardrail_rule(r)] + [r for r in all_rules if not _is_guardrail_rule(r)]
+    triage_rules = [r for r in all_rules if (r.get("then") or {}).get("action") == "triage"]
+    block_rules = [r for r in all_rules if (r.get("then") or {}).get("action") == "block_auto_start"]
+    accept_rules = [
+        r for r in all_rules if (r.get("then") or {}).get("action") not in ("triage", "block_auto_start")
+    ]
+    ordered = [*triage_rules, *block_rules, *accept_rules]
     auto_start_blocked = False
     for rule in ordered:
         if not rule_matches(rule, item, owner, trusted_requesters=trusted, schema_version=sv, aliases=aliases):
@@ -858,7 +876,8 @@ def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
     item.setdefault(
         "visibility",
         "private"
-        if (item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate")
+        if (item.get("project") == store_model.PERSONAL_SPACE
+            or item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate")
             or item.get("bucket") in ("telemetry", "suggestion"))
         else "shared",
     )
@@ -2289,12 +2308,13 @@ class WorkItems:
 
     # -- commands
     def add(self, a) -> dict:
-        if a.source not in sources():
+        norm_source = store_model.normalize_source(a.source) or a.source
+        if norm_source not in sources():
             raise WorkItemError(f"unknown source {a.source!r}; known: {', '.join(sources())}", "usage")
         raw_bucket = getattr(a, "bucket", None)
         if raw_bucket is not None and raw_bucket not in BUCKETS:
             raise WorkItemError(f"unknown bucket {raw_bucket!r}; expected: {', '.join(BUCKETS)}", "usage")
-        bucket = raw_bucket or ("telemetry" if a.source == "telemetry" else DEFAULT_BUCKET)
+        bucket = raw_bucket or ("telemetry" if norm_source == "telemetry" else DEFAULT_BUCKET)
         raw_wtype = getattr(a, "type", None) or getattr(a, "kind", None)
         wtype = raw_wtype or ("improvement" if bucket == "suggestion" else DEFAULT_TYPE)
         if wtype not in TYPES:
@@ -2478,7 +2498,7 @@ class WorkItems:
                         )
                     target_map[tid] = target
         for existing in self.all():
-            if existing.get("source") == a.source and existing.get("ref") == a.ref:
+            if existing.get("source") == norm_source and existing.get("ref") == a.ref:
                 seen_res = self._seen(existing["_id"], a.summary, subject_version=subject_version,
                                       event_at=received, by=a.by)
                 if raw_attachments:
@@ -2500,14 +2520,14 @@ class WorkItems:
             _sync_pre_release_summary(item)
         # Split private-only fields BEFORE creating the work_item so it can promote to shared in place.
         clean_raw, sidecar_data = split_private_fields({k: v for k, v in item.items() if v is not None})
-        det_key = json.dumps([self.project or "", a.source, a.ref], ensure_ascii=False, separators=(",", ":"))
+        det_key = json.dumps([self.project or "", norm_source, a.ref], ensure_ascii=False, separators=(",", ":"))
         op = "wi-add-" + hashlib.sha256(det_key.encode("utf-8")).hexdigest()[:32]
         try:
             out = self.data.add("work_item", clean_raw, op_id=op, key=det_key)
         except DataError as exc:
             if exc.code != "conflict":
                 raise
-            found = [i for i in self.all() if i.get("source") == a.source and i.get("ref") == a.ref]
+            found = [i for i in self.all() if i.get("source") == norm_source and i.get("ref") == a.ref]
             if not found:
                 raise
             seen_res = self._seen(found[0]["_id"], a.summary, subject_version=subject_version,
@@ -2535,7 +2555,7 @@ class WorkItems:
         if sidecar_data:
             get_or_create_feedback(self.data, rec["id"], a.title, initial={
                 **sidecar_data,
-                **({"source": a.source} if a.source else {}),
+                **({"source": norm_source} if norm_source else {}),
                 **({"requester": eff_requester} if eff_requester else {}),
                 **({"project": self.project} if self.project else {}),
             })
@@ -3678,7 +3698,8 @@ class WorkItems:
                            reason=pending.get("reason"), from_queue_repro=True)
                 return pending.get("rule") or "owner-confirmed"
             rule = apply_rules(item, self.rules)
-            if rule is None and pending and not self.rules:
+            if (rule is None and isinstance(pending, dict) and pending.get("action") != "triage"
+                    and pending.get("priority") and not self.rules):
                 item.pop("rule_match", None)
                 transition(item, "ready", f"rule:{pending['rule']}", priority=pending["priority"],
                            auto_start=pending["auto_start"], reason=f"matched rule {pending['rule']}")
@@ -3887,7 +3908,7 @@ class WorkItems:
             if ext_refs:
                 cur["external_refs"] = list(dict.fromkeys([*(cur.get("external_refs") or []), *ext_refs]))
             cur["phase"] = cur.get("phase") or "selected"
-            cur["visibility"] = "shared"
+            cur["visibility"] = "private" if cur.get("project") == store_model.PERSONAL_SPACE else "shared"
             if cur["status"] != target_status:
                 transition(cur, target_status, a.by, reason=f"started ({target_status})")
             else:
@@ -4485,8 +4506,9 @@ class WorkItems:
 
         Raw business context stays on a private `feedback` (`FB-`) sidecar linked to the
         source work item (synced only to `loome-env`, never copied onto the new Space's
-        record). The new item carries `derived_from` (and optional `depends_on`) links
-        pointing back to the source item.
+        record). The new item carries `derived_from` pointing to the source item, and
+        when `depends_on` is True the source item carries `depends_on` pointing to the
+        spawned item.
         """
         target_space = (to_space or "").strip()
         if not target_space:
@@ -4507,22 +4529,31 @@ class WorkItems:
             "spawned_to_space": target_space,
             "spawned_at": now(),
         }
-        fb = get_or_create_feedback(
+        existing_fb = load_feedback_for(self.data, src_id)
+        existing_rc = (existing_fb.get("data") or {}).get("raw_context") if existing_fb else None
+        existing_rcs = list((existing_fb.get("data") or {}).get("raw_contexts") or []) if existing_fb else []
+        fb_patch: dict = {"raw_context": raw_context}
+        if existing_rc is not None and existing_rc != raw_context:
+            if existing_rc not in existing_rcs:
+                existing_rcs.append(existing_rc)
+            if raw_context not in existing_rcs:
+                existing_rcs.append(raw_context)
+            fb_patch["raw_contexts"] = existing_rcs
+        fb = update_feedback(
             self.data,
             src_id,
             src_item.get("title") or src_ref,
-            initial={"raw_context": raw_context},
+            fb_patch,
         )
         aliases = load_actor_aliases(self.rules)
         norm_by = store_model.normalize_actor(by, aliases) or by
         norm_type = wtype or src_item.get("type") or DEFAULT_TYPE
         if norm_type not in TYPES:
             raise WorkItemError(f"unknown type {norm_type!r}; expected: {', '.join(TYPES)}", "usage")
-        is_personal = target_space == store_model.PERSONAL_SPACE
         ts = now()
         spawned_ref = f"spawn:{src_id}:{target_space}"
         new_data: dict = {
-            "title": (title or f"[{target_space}] Derived from {src_ref}").strip(),
+            "title": (title or "").strip() or f"[{target_space}] Derived from {src_ref}",
             "summary": (summary or "").strip(),
             "project": target_space,
             "source": "manual",
@@ -4548,8 +4579,6 @@ class WorkItems:
         }
         if lane:
             new_data["lane"] = lane.strip()
-        if is_personal:
-            new_data["visibility"] = "private"
         added = self.data.add("work_item", new_data)
         new_rec = added["record"] if isinstance(added, dict) and isinstance(added.get("record"), dict) else added
         new_id = new_rec["id"]

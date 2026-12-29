@@ -52,17 +52,6 @@ PRIVATE_DEFAULT_WORK_ITEM_STATES = frozenset(("intake", "needs_info", "deferred"
 WORK_ITEM_BUCKETS = ("work", "telemetry", "suggestion")
 # Physical Space slug for private personal records (always visibility="private", loome-env only).
 PERSONAL_SPACE = "personal"
-WORK_ITEM_SOURCES = (
-    "manual",
-    "bot",
-    "chat",
-    "tapd",
-    "gitlab",
-    "ext-suite",
-    "telemetry",
-    "self-proposed",
-    "other",
-)
 NON_HUMAN_ACTOR_PREFIXES = ("system:", "agent:")
 BRIEF_TEXT_FIELDS = ("decision", "statement", "status_text", "summary", "question", "body", "next_step")
 # Private channel/raw provenance fields belong on a linked private `feedback` record (FB-)

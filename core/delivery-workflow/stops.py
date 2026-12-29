@@ -28,6 +28,7 @@ if str(LOOME_ROOT) not in sys.path:
     sys.path.insert(0, str(LOOME_ROOT))
 
 from core.handoff import hitl  # noqa: E402
+from core.store import model as store_model  # noqa: E402
 from core.workflow import failure_triage, prose_auditor, stops as store, wake  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 from data import Data, DataError, label  # noqa: E402
@@ -682,7 +683,7 @@ def sync_done_status(
             return False
         if record.get("kind") != "work_item" or record.get("conflicts"):
             return False
-        if project is not None and record["data"].get("project") not in (None, project):
+        if project is not None and not store_model.matches_project(record["data"], project, allow_unscoped=True):
             return False
         changes = _done_status_changes(record, by=by, reason=reason)
         if not changes:
