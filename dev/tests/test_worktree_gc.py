@@ -1917,6 +1917,70 @@ class WorktreeGcTests(unittest.TestCase):
             self.assertEqual(rec["repo"], str(self.repo.resolve()))
             self.assertEqual(rec["workspace_kind"], "standalone_clone")
 
+    def test_wi_d0c4dfdd_bound_empty_dir_and_symlinked_git_not_orphan_clone(self):
+        """[WI-d0c4dfdd] [D-a7075474] emptied bound dir is reclaimed by Pass 2 and symlinked .git skips as symlink."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        store = RunStore(default_db_path(self.sr))
+
+        # 1) Emptied bound directory under a scanned root -> Pass 2 removes & unbinds (NOT orphan_clone)
+        empty_dir = ap_root / "app-WI-emptied"
+        empty_dir.mkdir()
+        store.create_run(
+            "run-emptied", kind="background", status="done",
+            worktree=str(empty_dir), branch="autopilot/WI-emptied",
+            start_args={"autopilot": {"repo": str(self.repo), "clone": str(empty_dir)}},
+        )
+        # 2) Bound directory with symlinked .git -> fails closed with skip_reason='symlink'
+        sym_dir = ap_root / "app-WI-symgit"
+        sym_dir.mkdir()
+        (sym_dir / ".git").symlink_to(self.repo / ".git")
+        store.create_run(
+            "run-symgit", kind="background", status="done",
+            worktree=str(sym_dir), branch="autopilot/WI-symgit",
+            start_args={"autopilot": {"repo": str(self.repo), "clone": str(sym_dir)}},
+        )
+
+        with worktree_bind._lock(self.sr):
+            worktree_bind._write_private(
+                worktree_bind._bindings_path(self.sr),
+                {"schema": 1, "bindings": {
+                    str(empty_dir.resolve()): {
+                        "path": str(empty_dir.resolve()),
+                        "repo": str(empty_dir.resolve()),
+                        "repo_name": empty_dir.name,
+                        "branch": "autopilot/WI-emptied",
+                        "work_item_ref": "WI-emptied",
+                        "run_id": "run-emptied",
+                        "bound_at": "2026-12-20T00:00:00Z",
+                    },
+                    str(sym_dir.resolve()): {
+                        "path": str(sym_dir.resolve()),
+                        "repo": str(sym_dir.resolve()),
+                        "repo_name": sym_dir.name,
+                        "branch": "autopilot/WI-symgit",
+                        "work_item_ref": "WI-symgit",
+                        "run_id": "run-symgit",
+                        "bound_at": "2026-12-20T00:00:00Z",
+                    },
+                }},
+            )
+
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, roots=[ap_root],
+            adapters_root=self.adapters, trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertFalse(empty_dir.exists())
+        self.assertEqual(res["counts"]["empty_removed"], 1)
+        self.assertTrue(sym_dir.exists())
+        skip_by_path = {s["path"]: s["skip_reason"] for s in res["skipped"]}
+        self.assertEqual(skip_by_path[str(sym_dir.resolve())], "symlink")
+
+        after = worktree_bind.load_bindings(self.sr)
+        self.assertNotIn(str(empty_dir.resolve()), after)
+        self.assertIn(str(sym_dir.resolve()), after)
+        self.assertNotIn("workspace_kind", after[str(sym_dir.resolve())])
+
 
 if __name__ == "__main__":
     unittest.main()

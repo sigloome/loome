@@ -325,13 +325,15 @@ def _resolve_repo_with_runs(
         entry_path, bindings, registered_repos, sr=sr
     )
     if repo_path is None and not is_linked:
-        run_id = binding.get("run_id")
-        cand_raw = (
-            (run_parent_by_id.get(run_id) or {}).get(entry_res)
-            if isinstance(run_id, str) and run_id
-            else None
-        ) or run_parent_by_clone.get(entry_res)
-        repo_path = _valid_parent_repo_path(sr, entry_path, cand_raw, check_git=True)
+        git_marker = entry_path / ".git"
+        if not git_marker.is_symlink() and git_marker.is_dir():
+            run_id = binding.get("run_id")
+            cand_raw = (
+                (run_parent_by_id.get(run_id) or {}).get(entry_res)
+                if isinstance(run_id, str) and run_id
+                else None
+            ) or run_parent_by_clone.get(entry_res)
+            repo_path = _valid_parent_repo_path(sr, entry_path, cand_raw, check_git=True)
     return repo_path, is_linked, branch
 
 
@@ -1318,6 +1320,15 @@ def gc(
         broken, _broken_reason = _is_broken_gitfile(wt_path)
         if broken:
             # Let Pass 2 handle broken pointers if under a discovered root (or unbind if missing).
+            continue
+
+        git_marker = wt_path / ".git"
+        if git_marker.is_symlink():
+            handled_paths.add(wt_res)
+            skipped.append({"path": wt_res, "skip_reason": "symlink", "pass": "bound"})
+            continue
+        if _is_empty_worktree_dir(wt_path) or not os.path.lexists(git_marker):
+            # Defer emptied or non-git bound dirs to Pass 2 instead of mislabeling as orphan_clone.
             continue
 
         is_self_ref = _is_binding_self_ref(binding, wt_res)
