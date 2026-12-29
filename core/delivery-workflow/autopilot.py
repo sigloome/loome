@@ -4671,7 +4671,33 @@ def _remove_clone(sr: Path, row: dict, ap: dict, out: dict, persist: Callable[[]
     if Path(row["worktree"]).exists():  # the work is saved, but the folder would not go: tried again next tick
         ap["save"] = {**save, "reason": "remove_failed"}
         return False
+    _unbind_run_clones(sr, row, ap)
     return True
+
+
+def _unbind_run_clones(sr: Path, row: dict, ap: dict | None = None) -> None:
+    """Best-effort symmetric unbind of a removed run's clone paths from `worktree_bindings.json`."""
+    targets: list[str] = []
+    wt = row.get("worktree")
+    if isinstance(wt, str) and wt.strip():
+        targets.append(wt)
+    ap_clone = (ap or {}).get("clone")
+    if isinstance(ap_clone, str) and ap_clone.strip():
+        targets.append(ap_clone)
+    ap_repos = (ap or {}).get("repos")
+    if isinstance(ap_repos, list):
+        for entry in ap_repos:
+            if isinstance(entry, dict) and isinstance(entry.get("clone"), str) and entry["clone"].strip():
+                targets.append(entry["clone"])
+    seen: set[str] = set()
+    for target in targets:
+        if target in seen:
+            continue
+        seen.add(target)
+        try:
+            worktree_bind.unbind_worktree(sr, target)
+        except Exception:  # noqa: BLE001 - best-effort unbind never blocks clone cleanup
+            pass
 
 
 class _Ctx:
@@ -5238,6 +5264,7 @@ def _prepare_item_row(c: _Ctx, row: dict, sa: dict) -> None:
                     c.sr,
                     entry["clone"],
                     work_item_ref=item.get("alias") or item["id"],
+                    parent_repo=entry.get("repo") or None,
                     run_id=row["run_id"],
                     title=item.get("title"),
                     source="loome",
@@ -7262,6 +7289,8 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     _record_prep_failure(sr, row, item, "prep_record_failed", msg)
     if _inside(sr, row.get("worktree")):
         shutil.rmtree(row["worktree"], ignore_errors=True)
+        if not Path(row["worktree"]).exists():
+            _unbind_run_clones(sr, row, ap)
     return succeeded
 
 
@@ -7491,6 +7520,8 @@ def _repro_finished(sr: Path, store: RunStore, items: _Items, row: dict, status:
             reason = f"Recording the result of the repro run failed ({type(exc).__name__})."
     if _inside(sr, row.get("worktree")):
         shutil.rmtree(row["worktree"], ignore_errors=True)
+        if not Path(row["worktree"]).exists():
+            _unbind_run_clones(sr, row, ap)
     return [_repro_notice(items, row["run_id"], ref, reason)] if reason else []
 
 

@@ -207,6 +207,106 @@ def _load_bindings_strict(sr: Path) -> dict[str, dict[str, Any]]:
     return {k: v for k, v in raw["bindings"].items() if isinstance(k, str) and isinstance(v, dict)}
 
 
+def _is_autopilot_clone_dir(sr: Path | None, path: Path) -> bool:
+    if sr is None:
+        return False
+    try:
+        ap_root = (Path(sr) / "autopilot" / "worktrees").resolve()
+        p_res = path.resolve()
+    except OSError:
+        return False
+    return p_res != ap_root and ap_root in p_res.parents
+
+
+def _valid_parent_repo_path(
+    sr: Path | None,
+    binding_path: Path | None,
+    raw_repo: Any,
+    *,
+    check_git: bool = False,
+) -> Path | None:
+    """Return resolved host repo path iff it is distinct from `binding_path` and not an autopilot clone."""
+    if not isinstance(raw_repo, str) or not raw_repo.strip():
+        return None
+    cand = Path(raw_repo).expanduser()
+    if cand.is_symlink() or not cand.is_dir():
+        return None
+    try:
+        cand_res = cand.resolve()
+    except OSError:
+        return None
+    if binding_path is not None:
+        try:
+            if cand_res == binding_path.resolve():
+                return None
+        except OSError:
+            return None
+    if sr is not None:
+        try:
+            ap_root = (Path(sr) / "autopilot" / "worktrees").resolve()
+            if cand_res == ap_root or ap_root in cand_res.parents:
+                return None
+        except OSError:
+            pass
+    if check_git:
+        chk = _git(cand_res, "rev-parse", "--git-dir", timeout=10)
+        if chk is None or chk.returncode != 0:
+            return None
+    return cand_res
+
+
+def _is_binding_self_ref(binding: dict[str, Any], wt_res: str) -> bool:
+    for field in ("repo", "parent_repo"):
+        val = binding.get(field)
+        if isinstance(val, str) and val.strip():
+            try:
+                if str(Path(val).expanduser().resolve()) == wt_res:
+                    return True
+            except OSError:
+                continue
+    return False
+
+
+def _collect_run_parent_repos(sr: Path) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    """Read-only lookup of `{resolved_clone: resolved_parent_repo}` from `runs.db`."""
+    by_clone: dict[str, str] = {}
+    by_run_id: dict[str, dict[str, str]] = {}
+    db_path = default_db_path(sr)
+    if db_path.is_symlink() or not os.path.lexists(db_path):
+        return by_clone, by_run_id
+    try:
+        rows = RunStore(db_path, read_only=True).list_runs(limit=100000)
+    except Exception:  # noqa: BLE001
+        return by_clone, by_run_id
+    for row in rows:
+        run_id = row.get("run_id")
+        ap = ((row.get("start_args") or {}).get("autopilot") or {})
+        pairs: list[tuple[Any, Any]] = []
+        if ap.get("clone") and ap.get("repo"):
+            pairs.append((ap.get("clone"), ap.get("repo")))
+        elif row.get("worktree") and ap.get("repo") and not ap.get("repos"):
+            pairs.append((row.get("worktree"), ap.get("repo")))
+        ap_repos = ap.get("repos")
+        if isinstance(ap_repos, list):
+            for entry in ap_repos:
+                if isinstance(entry, dict) and entry.get("clone") and entry.get("repo"):
+                    pairs.append((entry.get("clone"), entry.get("repo")))
+        for clone_raw, repo_raw in pairs:
+            try:
+                clone_p = Path(clone_raw).expanduser()
+                clone_res = str(clone_p.resolve())
+            except OSError:
+                continue
+            parent_p = _valid_parent_repo_path(sr, clone_p, repo_raw)
+            if parent_p is None:
+                continue
+            parent_res = str(parent_p)
+            by_clone.setdefault(clone_res, parent_res)
+            if isinstance(run_id, str) and run_id:
+                by_run_id.setdefault(run_id, {})[clone_res] = parent_res
+    return by_clone, by_run_id
+
+
 def discover_roots(
     state_root: Path | str,
     *,
@@ -223,17 +323,21 @@ def discover_roots(
     all_bindings = bindings if bindings is not None else worktree_bind.load_bindings(sr)
 
     known_repos: list[Path] = list(registered_repos)
-    for b in all_bindings.values():
-        r_str = b.get("repo")
-        if isinstance(r_str, str) and r_str:
-            rp = Path(r_str).expanduser()
-            if rp.is_dir():
-                known_repos.append(rp)
+    for key, b in all_bindings.items():
+        wt_raw = b.get("path") or key
+        wt_p = Path(wt_raw).expanduser() if isinstance(wt_raw, str) and wt_raw else None
+        raw_parent = b.get("parent_repo") or b.get("repo")
+        valid_parent = _valid_parent_repo_path(sr, wt_p, raw_parent)
+        if valid_parent is not None:
+            known_repos.append(valid_parent)
 
     main_repo_roots: set[str] = set()
     for r in known_repos:
         try:
-            main_repo_roots.add(str(r.resolve()))
+            rr = r.resolve()
+            if _is_autopilot_clone_dir(sr, rr):
+                continue
+            main_repo_roots.add(str(rr))
         except OSError:
             pass
 
@@ -564,17 +668,6 @@ def _idle_age_s(wt_path: Path, now: dt.datetime) -> float:
     return max(0.0, now.timestamp() - newest)
 
 
-def _is_autopilot_clone_dir(sr: Path | None, path: Path) -> bool:
-    if sr is None:
-        return False
-    try:
-        ap_root = (Path(sr) / "autopilot" / "worktrees").resolve()
-        p_res = path.resolve()
-    except OSError:
-        return False
-    return p_res != ap_root and ap_root in p_res.parents
-
-
 def _is_main_checkout(
     path: Path,
     main_repo_roots: set[str],
@@ -596,9 +689,15 @@ def _is_main_checkout(
         wt_count = sum(1 for blk in proc.stdout.split("\0\0") if any(ln.startswith("worktree ") for ln in blk.split("\0")))
         if wt_count > 1:
             return True
-        is_bound = bindings is not None and res in bindings
-        if not is_bound and not _is_autopilot_clone_dir(sr, path):
-            return True
+        if _is_autopilot_clone_dir(sr, path):
+            return False
+        bound_rec = bindings.get(res) if bindings is not None else None
+        if isinstance(bound_rec, dict):
+            if bound_rec.get("ephemeral") is True:
+                return False
+            if _valid_parent_repo_path(sr, path, bound_rec.get("parent_repo") or bound_rec.get("repo")) is not None:
+                return False
+        return True
     return False
 
 
@@ -606,6 +705,8 @@ def _resolve_repo_for_entry(
     entry_path: Path,
     bindings: dict[str, dict[str, Any]],
     registered_repos: list[Path],
+    *,
+    sr: Path | None = None,
 ) -> tuple[Path | None, bool, str | None]:
     """Return `(distinct_parent_repo, is_linked_worktree, branch)` for a worktree or standalone clone."""
     try:
@@ -631,33 +732,24 @@ def _resolve_repo_for_entry(
 
     # Standalone clone inside a worktree root.
     bound = bindings.get(str(entry_res)) or {}
-    if isinstance(bound.get("repo"), str) and bound["repo"]:
-        cand = Path(bound["repo"]).expanduser()
-        if cand.is_dir():
-            try:
-                cand_res = cand.resolve()
-                if cand_res != entry_res and (_git(cand_res, "rev-parse", "--git-dir") or subprocess.CompletedProcess([], 1)).returncode == 0:
-                    return cand_res, False, branch
-            except OSError:
-                pass
+    bound_parent = _valid_parent_repo_path(
+        sr, entry_path, bound.get("parent_repo") or bound.get("repo"), check_git=True
+    )
+    if bound_parent is not None:
+        return bound_parent, False, branch
 
     origin_p = _git(entry_path, "remote", "get-url", "origin", timeout=10)
     if origin_p is not None and origin_p.returncode == 0 and origin_p.stdout.strip():
         url = origin_p.stdout.strip()
         local_url = url[len("file://"):] if url.startswith("file://") else url
         if "://" not in local_url:
-            cand = Path(local_url).expanduser()
-            if cand.is_dir():
-                try:
-                    cand_res = cand.resolve()
-                    if cand_res != entry_res and (_git(cand_res, "rev-parse", "--git-dir") or subprocess.CompletedProcess([], 1)).returncode == 0:
-                        return cand_res, False, branch
-                except OSError:
-                    pass
+            local_parent = _valid_parent_repo_path(sr, entry_path, local_url, check_git=True)
+            if local_parent is not None:
+                return local_parent, False, branch
         for reg in registered_repos:
             try:
                 reg_res = reg.resolve()
-                if reg_res == entry_res:
+                if reg_res == entry_res or _is_autopilot_clone_dir(sr, reg_res):
                     continue
                 reg_origin = _git(reg_res, "remote", "get-url", "origin", timeout=10)
                 if reg_origin is not None and reg_origin.returncode == 0 and reg_origin.stdout.strip() == url:
@@ -1144,6 +1236,7 @@ def gc(
         bindings=bindings,
     )
     active_state = _collect_active_state(sr)
+    run_parent_by_clone, run_parent_by_id = _collect_run_parent_repos(sr)
     strict_active_paths = active_state["run_paths"] | active_state["tracked_stops_paths"]
     strict_active_branches = active_state["run_branches"] | active_state["tracked_stops_branches"]
     strict_active_refs = active_state["tracked_stops_refs"]
@@ -1160,6 +1253,7 @@ def gc(
     broken_removed: list[dict[str, Any]] = []
     empty_removed: list[dict[str, Any]] = []
     unbound_stale: list[dict[str, Any]] = []
+    bindings_repaired: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
 
     handled_paths: set[str] = set()
@@ -1200,10 +1294,49 @@ def gc(
             # Let Pass 2 handle broken pointers if under a discovered root (or unbind if missing).
             continue
 
-        repo_path, is_linked, live_branch = _resolve_repo_for_entry(wt_path, bindings, registered_repos)
+        is_self_ref = _is_binding_self_ref(binding, wt_res)
+        repo_path, is_linked, live_branch = _resolve_repo_for_entry(
+            wt_path, bindings, registered_repos, sr=sr
+        )
+        if repo_path is None:
+            run_id = binding.get("run_id")
+            cand_raw = (
+                (run_parent_by_id.get(run_id) or {}).get(wt_res)
+                if isinstance(run_id, str) and run_id
+                else None
+            ) or run_parent_by_clone.get(wt_res)
+            repo_path = _valid_parent_repo_path(sr, wt_path, cand_raw, check_git=True)
+        ws_kind = "linked_worktree" if is_linked else "standalone_clone"
+        needs_repair = is_self_ref or (
+            repo_path is not None and not binding.get("parent_repo")
+        ) or (not binding.get("workspace_kind"))
         bound_branch = binding.get("branch")
         work_item_refs = _binding_refs(binding)
         primary_ref = _binding_primary_ref(binding)
+
+        def _maybe_repair_binding() -> None:
+            if not needs_repair:
+                return
+            applied_rep = False
+            if apply:
+                try:
+                    res_rep = worktree_bind.update_binding_metadata(
+                        sr,
+                        wt_path,
+                        parent_repo=repo_path,
+                        workspace_kind=ws_kind,
+                        clear_self_ref=(repo_path is None and is_self_ref),
+                    )
+                    applied_rep = bool(res_rep.get("updated"))
+                except worktree_bind.WorktreeBindError:
+                    applied_rep = False
+            bindings_repaired.append({
+                "path": wt_res,
+                "parent_repo": str(repo_path) if repo_path else None,
+                "workspace_kind": ws_kind,
+                "cleared_self_ref": bool(is_self_ref),
+                "applied": applied_rep,
+            })
 
         if _is_active(
             wt_path,
@@ -1214,6 +1347,7 @@ def gc(
             issue_refs=work_item_refs,
             active_issue_refs=strict_active_refs,
         ):
+            _maybe_repair_binding()
             handled_paths.add(wt_res)
             skipped.append({"path": wt_res, "skip_reason": "active", "pass": "bound"})
             continue
@@ -1229,8 +1363,22 @@ def gc(
             issue_refs=work_item_refs,
             active_issue_refs=draft_stops_refs,
         ):
+            _maybe_repair_binding()
             handled_paths.add(wt_res)
             skipped.append({"path": wt_res, "skip_reason": "active", "pass": "bound"})
+            continue
+
+        if repo_path is None and not is_linked:
+            _maybe_repair_binding()
+            handled_paths.add(wt_res)
+            skipped.append({
+                "path": wt_res,
+                "repo": None,
+                "branch": live_branch,
+                "skip_reason": "orphan_clone",
+                "pass": "bound",
+                **({"work_item_ref": primary_ref} if primary_ref else {}),
+            })
             continue
 
         is_merged, _merged_into = (
@@ -1240,6 +1388,7 @@ def gc(
         )
 
         if not is_settled and not is_merged:
+            _maybe_repair_binding()
             continue
 
         reason = f"settled:{settled_status}" if is_settled else "merged"
@@ -1264,8 +1413,10 @@ def gc(
             reclaimed.append(entry)
             planned_removed.add(wt_res)
         elif entry.get("skip_reason") == "dirty_unsettled":
+            _maybe_repair_binding()
             deferred_dirty_unsettled[wt_res] = entry
         else:
+            _maybe_repair_binding()
             handled_paths.add(wt_res)
             skipped.append(entry)
 
@@ -1357,7 +1508,7 @@ def gc(
         if not os.path.lexists(entry_path / ".git"):
             continue
 
-        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
+        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos, sr=sr)
         if _is_active(
             entry_path,
             branch,
@@ -1413,7 +1564,7 @@ def gc(
             continue
 
         bound_rec = bindings.get(entry_res) or {}
-        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos)
+        repo_path, is_linked, branch = _resolve_repo_for_entry(entry_path, bindings, registered_repos, sr=sr)
         if _is_active(
             entry_path,
             branch,
@@ -1493,6 +1644,7 @@ def gc(
             "broken_removed": len(broken_removed),
             "empty_removed": len(empty_removed),
             "unbound_stale": len(unbound_stale),
+            "bindings_repaired": len(bindings_repaired),
             "skipped": len(skipped),
         },
         "reclaimed": reclaimed,
@@ -1500,5 +1652,6 @@ def gc(
         "broken_removed": broken_removed,
         "empty_removed": empty_removed,
         "unbound_stale": unbound_stale,
+        "bindings_repaired": bindings_repaired,
         "skipped": skipped,
     }

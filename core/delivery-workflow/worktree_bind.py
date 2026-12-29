@@ -121,8 +121,13 @@ def list_bindings(sr: Path | str) -> list[dict[str, Any]]:
     return sorted(load_bindings(sr).values(), key=lambda b: b.get("bound_at") or "", reverse=True)
 
 
-def inspect_worktree(path: Path | str) -> dict[str, Any]:
-    """Inspect a git worktree directory; raises WorktreeBindError if not a git worktree."""
+def inspect_worktree(path: Path | str, *, parent_repo: Path | str | None = None) -> dict[str, Any]:
+    """Inspect a git worktree or standalone clone; raises WorktreeBindError if not a git checkout.
+
+    For linked worktrees, `parent_repo` is derived from `--git-common-dir`.
+    For standalone clones, `parent_repo` must be passed explicitly by the caller;
+    it is never set equal to `path` (avoiding self-referential bindings).
+    """
     target = Path(path).expanduser()
     if not target.is_dir():
         raise WorktreeBindError(f"worktree path does not exist or is not a directory: {target}", "usage")
@@ -130,11 +135,35 @@ def inspect_worktree(path: Path | str) -> dict[str, Any]:
     if top is None or top.returncode != 0 or not top.stdout.strip():
         raise WorktreeBindError(f"not a git worktree: {target}", "usage")
     wt_root = str(Path(top.stdout.strip()).resolve())
-    common = _git(wt_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    if common is None or common.returncode != 0 or not common.stdout.strip():
-        raise WorktreeBindError(f"cannot determine repository for worktree: {wt_root}", "invalid")
-    common_dir = Path(common.stdout.strip()).resolve()
-    repo_root = str(common_dir.parent if common_dir.name == ".git" else common_dir)
+    git_marker = Path(wt_root) / ".git"
+    workspace_kind = "linked_worktree" if git_marker.is_file() else "standalone_clone"
+    if parent_repo is not None:
+        resolved_parent = str(_resolve_repo_root(parent_repo))
+        if resolved_parent == wt_root:
+            raise WorktreeBindError(
+                f"parent_repo cannot equal worktree path: {wt_root}",
+                "usage",
+            )
+        repo_root: str | None = resolved_parent
+        repo_name = Path(resolved_parent).name
+    elif workspace_kind == "linked_worktree":
+        common = _git(wt_root, "rev-parse", "--path-format=absolute", "--git-common-dir")
+        if common is None or common.returncode != 0 or not common.stdout.strip():
+            raise WorktreeBindError(f"cannot determine repository for worktree: {wt_root}", "invalid")
+        common_dir = Path(common.stdout.strip()).resolve()
+        candidate = str(common_dir.parent if common_dir.name == ".git" else common_dir)
+        if candidate == wt_root:
+            resolved_parent = None
+            repo_root = None
+            repo_name = Path(wt_root).name
+        else:
+            resolved_parent = candidate
+            repo_root = candidate
+            repo_name = Path(candidate).name
+    else:
+        resolved_parent = None
+        repo_root = None
+        repo_name = Path(wt_root).name
     br = _git(wt_root, "symbolic-ref", "--short", "-q", "HEAD")
     branch = br.stdout.strip() if br is not None and br.returncode == 0 and br.stdout.strip() else None
     hd = _git(wt_root, "rev-parse", "--verify", "-q", "HEAD")
@@ -144,7 +173,9 @@ def inspect_worktree(path: Path | str) -> dict[str, Any]:
     return {
         "path": wt_root,
         "repo": repo_root,
-        "repo_name": Path(repo_root).name,
+        "parent_repo": resolved_parent,
+        "workspace_kind": workspace_kind,
+        "repo_name": repo_name,
         "branch": branch,
         "head": head,
         "dirty": dirty,
@@ -211,6 +242,8 @@ def _build_binding(
     path: Path | str,
     *,
     work_item_ref: str | None = None,
+    parent_repo: Path | str | None = None,
+    ephemeral: bool = False,
     run_id: str | None = None,
     session_id: str | None = None,
     host: str | None = None,
@@ -221,10 +254,12 @@ def _build_binding(
     primary_ref = work_item_ref
     if not primary_ref:
         raise WorktreeBindError("work_item_ref is required", "usage")
-    info = inspect_worktree(path)
-    return {
+    info = inspect_worktree(path, parent_repo=parent_repo)
+    binding: dict[str, Any] = {
         "path": info["path"],
         "repo": info["repo"],
+        "parent_repo": info["parent_repo"],
+        "workspace_kind": info["workspace_kind"],
         "repo_name": info["repo_name"],
         "branch": info["branch"],
         "head": info["head"],
@@ -236,6 +271,9 @@ def _build_binding(
         "source": source,
         "bound_at": _now_iso(now),
     }
+    if ephemeral:
+        binding["ephemeral"] = True
+    return binding
 
 
 def _finalize_binding(
@@ -271,6 +309,8 @@ def bind_worktree(
     path: Path | str,
     *,
     work_item_ref: str | None = None,
+    parent_repo: Path | str | None = None,
+    ephemeral: bool = False,
     run_id: str | None = None,
     session_id: str | None = None,
     host: str | None = None,
@@ -285,6 +325,8 @@ def bind_worktree(
     binding = _build_binding(
         path,
         work_item_ref=work_item_ref,
+        parent_repo=parent_repo,
+        ephemeral=ephemeral,
         run_id=run_id,
         session_id=session_id,
         host=host,
@@ -294,9 +336,77 @@ def bind_worktree(
     )
     with _lock(sr):
         bindings = load_bindings(sr)
+        # Preserve an existing distinct parent_repo when re-binding a standalone clone without specifying one.
+        if (
+            parent_repo is None
+            and binding.get("workspace_kind") == "standalone_clone"
+            and binding.get("parent_repo") is None
+        ):
+            prior = bindings.get(binding["path"])
+            if isinstance(prior, dict):
+                prior_raw = prior.get("parent_repo") or prior.get("repo")
+                if isinstance(prior_raw, str) and prior_raw.strip():
+                    try:
+                        prior_res = str(Path(prior_raw).expanduser().resolve())
+                        if prior_res != binding["path"] and Path(prior_res).is_dir():
+                            binding["parent_repo"] = prior_res
+                            binding["repo"] = prior_res
+                            binding["repo_name"] = Path(prior_res).name
+                    except OSError:
+                        pass
         bindings[binding["path"]] = binding
         _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
     return _finalize_binding(sr, binding, bind_stops=bind_stops, adapters_root=adapters_root)
+
+
+def update_binding_metadata(
+    state_root: Path | str,
+    path: Path | str,
+    *,
+    parent_repo: Path | str | None = None,
+    workspace_kind: str | None = None,
+    clear_self_ref: bool = False,
+) -> dict[str, Any]:
+    """Safely repair `parent_repo`/`repo`/`workspace_kind` on an existing binding entry."""
+    if path is None or not str(path).strip():
+        raise WorktreeBindError("worktree path must be a non-empty string", "usage")
+    sr = Path(state_root)
+    raw_p = Path(path).expanduser()
+    resolved = str(raw_p.resolve())
+    with _lock(sr):
+        bindings = load_bindings(sr)
+        key = resolved if resolved in bindings else (str(raw_p) if str(raw_p) in bindings else None)
+        if key is None:
+            return {"updated": False, "path": resolved}
+        rec = dict(bindings[key])
+        changed = False
+        if parent_repo is not None:
+            pr = str(_resolve_repo_root(parent_repo))
+            if pr == resolved:
+                raise WorktreeBindError(f"parent_repo cannot equal worktree path: {resolved}", "usage")
+            if rec.get("parent_repo") != pr or rec.get("repo") != pr or rec.get("repo_name") != Path(pr).name:
+                rec["parent_repo"] = pr
+                rec["repo"] = pr
+                rec["repo_name"] = Path(pr).name
+                changed = True
+        elif clear_self_ref:
+            for field in ("repo", "parent_repo"):
+                val = rec.get(field)
+                if isinstance(val, str) and val:
+                    try:
+                        if str(Path(val).expanduser().resolve()) == resolved:
+                            rec[field] = None
+                            changed = True
+                    except OSError:
+                        rec[field] = None
+                        changed = True
+        if workspace_kind and rec.get("workspace_kind") != workspace_kind:
+            rec["workspace_kind"] = workspace_kind
+            changed = True
+        if changed:
+            bindings[key] = rec
+            _write_private(_bindings_path(sr), {"schema": 1, "bindings": bindings})
+        return {"updated": changed, "path": resolved, "binding": rec}
 
 
 def _slug(text: str) -> str:
@@ -306,6 +416,8 @@ def _slug(text: str) -> str:
 
 
 def _resolve_repo_root(repo: Path | str) -> Path:
+    if repo is None or not str(repo).strip():
+        raise WorktreeBindError("repository path must be a non-empty string", "usage")
     repo_p = Path(repo).expanduser()
     if not repo_p.is_dir():
         raise WorktreeBindError(f"repository does not exist or is not a directory: {repo_p}", "usage")
@@ -446,7 +558,7 @@ def ensure_worktree(
         for key, b in sorted(bindings.items(), key=lambda kv: kv[1].get("bound_at") or "", reverse=True):
             if (b.get("work_item_ref") or b.get("issue_ref")) != clean_ref:
                 continue
-            b_repo = b.get("repo")
+            b_repo = b.get("parent_repo") or b.get("repo")
             if b_repo:
                 try:
                     if str(Path(b_repo).expanduser().resolve()) != repo_root_str:

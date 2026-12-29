@@ -1359,6 +1359,390 @@ class WorktreeGcTests(unittest.TestCase):
         self.assertEqual(self.git(self.repo, "show", f"{saved_ref}:dirty.txt"), "uncommitted work")
         self.assertFalse(any(s.get("path") == str(wt7.resolve()) for s in res25["skipped"]))
 
+    def test_wi_d0c4dfdd_standalone_clone_parent_repo_and_workspace_kind(self):
+        """[WI-d0c4dfdd] [D-a7075474] bind_worktree tracks parent_repo/workspace_kind and never writes repo == path."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        clone_wt = ap_root / "app-WI-p1b-explicit"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_wt)], check=True, env=self.env)
+        self.git(clone_wt, "checkout", "-q", "-b", "autopilot/WI-p1b-explicit")
+
+        # Self-referential parent_repo is rejected explicitly
+        with self.assertRaises(worktree_bind.WorktreeBindError) as ctx:
+            worktree_bind.bind_worktree(
+                self.sr, clone_wt, work_item_ref="WI-p1b-explicit",
+                parent_repo=clone_wt, bind_stops=False, adapters_root=self.adapters,
+            )
+        self.assertEqual(ctx.exception.code, "usage")
+
+        # Without explicit parent_repo on a fresh standalone clone, MUST NOT write repo == path
+        res_no_parent = worktree_bind.bind_worktree(
+            self.sr, clone_wt, work_item_ref="WI-p1b-explicit",
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        b_no = res_no_parent["binding"]
+        self.assertEqual(b_no["workspace_kind"], "standalone_clone")
+        self.assertIsNone(b_no["parent_repo"])
+        self.assertIsNone(b_no["repo"])
+
+        # Empty/whitespace parent_repo or path MUST be rejected (never silently resolve to CWD)
+        for bad in ("", "   "):
+            with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_empty:
+                worktree_bind.bind_worktree(
+                    self.sr, clone_wt, work_item_ref="WI-p1b-explicit",
+                    parent_repo=bad, bind_stops=False, adapters_root=self.adapters,
+                )
+            self.assertEqual(ctx_empty.exception.code, "usage")
+            with self.assertRaises(worktree_bind.WorktreeBindError) as ctx_up:
+                worktree_bind.update_binding_metadata(self.sr, bad, clear_self_ref=True)
+            self.assertEqual(ctx_up.exception.code, "usage")
+
+        # With explicit parent_repo, both parent_repo and backward-compat repo point to host repo
+        res_with_parent = worktree_bind.bind_worktree(
+            self.sr, clone_wt, work_item_ref="WI-p1b-explicit",
+            parent_repo=self.repo, run_id="run-p1b-1",
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        b_yes = res_with_parent["binding"]
+        self.assertEqual(b_yes["workspace_kind"], "standalone_clone")
+        self.assertEqual(b_yes["parent_repo"], str(self.repo.resolve()))
+        self.assertEqual(b_yes["repo"], str(self.repo.resolve()))
+        self.assertNotEqual(b_yes["repo"], b_yes["path"])
+        self.assertEqual(b_yes["repo_name"], self.repo.name)
+
+        # Re-binding a standalone clone without parent_repo preserves the existing distinct parent_repo
+        res_rebind = worktree_bind.bind_worktree(
+            self.sr, clone_wt, work_item_ref="WI-p1b-explicit",
+            run_id="run-p1b-1", bind_stops=False, adapters_root=self.adapters,
+        )
+        b_re = res_rebind["binding"]
+        self.assertEqual(b_re["parent_repo"], str(self.repo.resolve()))
+        self.assertEqual(b_re["repo"], str(self.repo.resolve()))
+        self.assertEqual(b_re["repo_name"], self.repo.name)
+
+        # Linked worktree sets workspace_kind == linked_worktree and parent_repo automatically
+        ens = worktree_bind.ensure_worktree(
+            self.sr, self.repo, work_item_ref="WI-p1b-linked", adapters_root=self.adapters,
+        )
+        b_linked = ens["binding"]
+        self.assertEqual(b_linked["workspace_kind"], "linked_worktree")
+        self.assertEqual(b_linked["parent_repo"], str(self.repo.resolve()))
+        self.assertEqual(b_linked["repo"], str(self.repo.resolve()))
+
+    def test_wi_d0c4dfdd_legacy_self_ref_bindings_migrated_and_reclaimed(self):
+        """[WI-d0c4dfdd] [D-a7075474] legacy repo == path bindings are never misclassified as main_checkout."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+        store = RunStore(default_db_path(self.sr))
+
+        # 1) Clean merged autopilot clone with legacy self-ref (recovered via origin) -> reclaimed & unbound
+        clone_merged = ap_root / "app-WI-legacy-merged"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_merged)], check=True, env=self.env)
+        self.git(clone_merged, "checkout", "-q", "-b", "autopilot/WI-legacy-merged")
+
+        # 2) Settled dirty/unmerged autopilot clone with legacy self-ref (recovered via runs.db) -> saved & trashed
+        created_settled = self.cli(
+            "work-item", "add", "--title", "Legacy settled", "--source", "manual", "--ref", "ref-p1b-settled",
+        )["data"]
+        self.cli(
+            "work-item", "decide", created_settled["alias"],
+            "--decision", "decline", "--reason", "not_needed", "--by", "owner",
+        )
+        clone_dirty = ap_root / "app-WI-legacy-dirty"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_dirty)], check=True, env=self.env)
+        self.git(clone_dirty, "checkout", "-q", "-b", "autopilot/WI-legacy-dirty")
+        (clone_dirty / "legacy.txt").write_text("legacy uncommitted work\n", encoding="utf-8")
+        # Remove origin so recovery exercises runs.db lookup path directly
+        self.git(clone_dirty, "remote", "remove", "origin")
+        store.create_run(
+            "run-legacy-dirty", kind="background", status="done",
+            worktree=str(clone_dirty), branch="autopilot/WI-legacy-dirty",
+            start_args={"autopilot": {"repo": str(self.repo), "clone": str(clone_dirty)}},
+        )
+
+        # 3) Missing directory with legacy self-ref -> unbound
+        clone_missing = ap_root / "app-WI-legacy-missing"
+
+        # 4) Unrecoverable standalone clone with legacy self-ref -> skipped as orphan_clone (NOT main_checkout), self-ref cleared
+        clone_orphan = ap_root / "app-WI-legacy-orphan"
+        clone_orphan.mkdir()
+        self.git(clone_orphan, "init", "-q")
+        (clone_orphan / "orphan.txt").write_text("keep me\n", encoding="utf-8")
+        self.git(clone_orphan, "add", "orphan.txt")
+        self.git(clone_orphan, "commit", "-q", "-m", "orphan commit")
+
+        # 5) Active run standalone clone with legacy self-ref -> protected as active AND binding repaired
+        clone_active = ap_root / "app-WI-legacy-active"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone_active)], check=True, env=self.env)
+        self.git(clone_active, "checkout", "-q", "-b", "autopilot/WI-legacy-active")
+        store.create_run(
+            "run-legacy-active", kind="background", status="running",
+            worktree=str(clone_active), branch="autopilot/WI-legacy-active",
+            start_args={"autopilot": {"repo": str(self.repo), "clone": str(clone_active)}},
+        )
+
+        # Write legacy self-referential bindings (`repo == path`, no parent_repo / workspace_kind)
+        legacy_bindings = {
+            str(clone_merged.resolve()): {
+                "path": str(clone_merged.resolve()),
+                "repo": str(clone_merged.resolve()),
+                "repo_name": clone_merged.name,
+                "branch": "autopilot/WI-legacy-merged",
+                "work_item_ref": "WI-legacy-merged",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+            str(clone_dirty.resolve()): {
+                "path": str(clone_dirty.resolve()),
+                "repo": str(clone_dirty.resolve()),
+                "repo_name": clone_dirty.name,
+                "branch": "autopilot/WI-legacy-dirty",
+                "work_item_ref": created_settled["id"],
+                "run_id": "run-legacy-dirty",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+            str(clone_missing): {
+                "path": str(clone_missing),
+                "repo": str(clone_missing),
+                "repo_name": clone_missing.name,
+                "branch": "autopilot/WI-legacy-missing",
+                "work_item_ref": "WI-legacy-missing",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+            str(clone_orphan.resolve()): {
+                "path": str(clone_orphan.resolve()),
+                "repo": str(clone_orphan.resolve()),
+                "repo_name": clone_orphan.name,
+                "branch": "main",
+                "work_item_ref": "WI-legacy-orphan",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+            str(clone_active.resolve()): {
+                "path": str(clone_active.resolve()),
+                "repo": str(clone_active.resolve()),
+                "repo_name": clone_active.name,
+                "branch": "autopilot/WI-legacy-active",
+                "work_item_ref": "WI-legacy-active",
+                "run_id": "run-legacy-active",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+            # 6) Real host main checkout bound with self-ref -> MUST stay protected as main_checkout
+            str(self.repo.resolve()): {
+                "path": str(self.repo.resolve()),
+                "repo": str(self.repo.resolve()),
+                "repo_name": self.repo.name,
+                "branch": "main",
+                "work_item_ref": "WI-host-repo",
+                "bound_at": "2026-12-20T00:00:00Z",
+            },
+        }
+        with worktree_bind._lock(self.sr):
+            worktree_bind._write_private(
+                worktree_bind._bindings_path(self.sr),
+                {"schema": 1, "bindings": legacy_bindings},
+            )
+
+        # discover_roots must NOT put any autopilot clone into main_repo_roots
+        _roots, main_roots, _regs = worktree_gc.discover_roots(
+            self.sr, adapters_root=self.adapters, home=self.home,
+        )
+        self.assertIn(str(self.repo.resolve()), main_roots)
+        for p in (clone_merged, clone_dirty, clone_orphan, clone_active):
+            self.assertNotIn(str(p.resolve()), main_roots)
+
+        # Dry-run MUST make zero mutations to worktree_bindings.json and preview bindings_repaired
+        raw_before = worktree_bind._bindings_path(self.sr).read_text(encoding="utf-8")
+        dry = worktree_gc.gc(
+            self.sr, db=self.db, apply=False, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertEqual(worktree_bind._bindings_path(self.sr).read_text(encoding="utf-8"), raw_before)
+        self.assertTrue(dry["bindings_repaired"])
+        self.assertTrue(all(r["applied"] is False for r in dry["bindings_repaired"]))
+        self.assertTrue(clone_merged.exists())
+        self.assertTrue(clone_dirty.exists())
+
+        # Apply GC
+        res = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+
+        # Merged and settled-dirty clones reclaimed; missing unbound; orphan/active/host preserved
+        self.assertFalse(clone_merged.exists())
+        self.assertFalse(clone_dirty.exists())
+        self.assertTrue(clone_orphan.exists())
+        self.assertTrue(clone_active.exists())
+        self.assertTrue(self.repo.exists())
+
+        dirty_rec = next(r for r in res["reclaimed"] if r["path"] == str(clone_dirty.resolve()))
+        self.assertTrue(dirty_rec["saved_ref"].startswith(worktree_gc.SAVED_WORKTREE_PREFIX))
+        self.assertEqual(self.git(self.repo, "show", f"{dirty_rec['saved_ref']}:legacy.txt"), "legacy uncommitted work")
+
+        skip_by_path = {s["path"]: s["skip_reason"] for s in res["skipped"]}
+        self.assertEqual(skip_by_path[str(clone_orphan.resolve())], "orphan_clone")
+        self.assertEqual(skip_by_path[str(clone_active.resolve())], "active")
+        self.assertEqual(skip_by_path[str(self.repo.resolve())], "main_checkout")
+
+        after = worktree_bind.load_bindings(self.sr)
+        self.assertNotIn(str(clone_merged.resolve()), after)
+        self.assertNotIn(str(clone_dirty.resolve()), after)
+        self.assertNotIn(str(clone_missing), after)
+        self.assertIsNone(after[str(clone_orphan.resolve())]["repo"])
+        self.assertEqual(after[str(clone_orphan.resolve())]["workspace_kind"], "standalone_clone")
+        self.assertEqual(after[str(clone_active.resolve())]["parent_repo"], str(self.repo.resolve()))
+        self.assertEqual(after[str(clone_active.resolve())]["repo"], str(self.repo.resolve()))
+        self.assertEqual(after[str(clone_active.resolve())]["workspace_kind"], "standalone_clone")
+
+    def test_wi_d0c4dfdd_symmetric_unbind_on_remove_clone_prep_and_repro(self):
+        """[WI-d0c4dfdd] [D-a7075474] _remove_clone, _prep_finished, and _repro_finished symmetrically unbind clones."""
+        ap_root = self.sr / "autopilot" / "worktrees"
+        ap_root.mkdir(parents=True, exist_ok=True)
+
+        # 1) _remove_clone removes single-repo clone and unbinds it
+        clone1 = ap_root / "app-WI-rm-1"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone1)], check=True, env=self.env)
+        self.git(clone1, "checkout", "-q", "-b", "autopilot/WI-rm-1")
+        worktree_bind.bind_worktree(
+            self.sr, clone1, work_item_ref="WI-rm-1", parent_repo=self.repo,
+            run_id="run-rm-1", bind_stops=False, adapters_root=self.adapters,
+        )
+        self.assertIn(str(clone1.resolve()), worktree_bind.load_bindings(self.sr))
+        out: dict = {"warnings": []}
+        ap1 = {"repo": str(self.repo), "clone": str(clone1), "base": self.git(self.repo, "rev-parse", "main")}
+        row1 = {"run_id": "run-rm-1", "worktree": str(clone1), "branch": "autopilot/WI-rm-1"}
+        self.assertTrue(autopilot._remove_clone(self.sr, row1, ap1, out, lambda: None))
+        self.assertFalse(clone1.exists())
+        self.assertNotIn(str(clone1.resolve()), worktree_bind.load_bindings(self.sr))
+
+        # 2) _prep_finished removes prep worktree and unbinds any stale binding
+        prep_wt = ap_root / "app-prep-1"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(prep_wt)], check=True, env=self.env)
+        worktree_bind.bind_worktree(
+            self.sr, prep_wt, work_item_ref="WI-prep-1", parent_repo=self.repo,
+            run_id="run-prep-1", bind_stops=False, adapters_root=self.adapters,
+        )
+        row_prep = {
+            "run_id": "run-prep-1",
+            "worktree": str(prep_wt),
+            "error_code": "failed",
+            "start_args": {"autopilot": {"prep": {"id": "wi-prep-1", "alias": "WI-prep-1"}}},
+        }
+        autopilot._prep_finished(self.sr, row_prep, "failed", None, {"warnings": [], "prepped": [], "auto_deduped": []})
+        self.assertFalse(prep_wt.exists())
+        self.assertNotIn(str(prep_wt.resolve()), worktree_bind.load_bindings(self.sr))
+
+        # 3) _repro_finished removes repro worktree and unbinds any stale binding
+        repro_wt = ap_root / "app-repro-1"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(repro_wt)], check=True, env=self.env)
+        worktree_bind.bind_worktree(
+            self.sr, repro_wt, work_item_ref="WI-repro-1", parent_repo=self.repo,
+            run_id="run-repro-1", bind_stops=False, adapters_root=self.adapters,
+        )
+        store = RunStore(default_db_path(self.sr))
+        items = autopilot._Items(self.sr, {}, dt.datetime.now(dt.timezone.utc))
+        row_repro = {
+            "run_id": "run-repro-1",
+            "worktree": str(repro_wt),
+            "error_code": "failed",
+            "start_args": {"autopilot": {"repro": {"id": "wi-repro-1", "alias": "WI-repro-1"}}},
+        }
+        autopilot._repro_finished(self.sr, store, items, row_repro, "failed", None, {"warnings": []})
+        self.assertFalse(repro_wt.exists())
+        self.assertNotIn(str(repro_wt.resolve()), worktree_bind.load_bindings(self.sr))
+
+        # 4) Already-missing clone directory passed to _remove_clone still unbinds stale entry
+        gone_clone = ap_root / "app-WI-rm-gone"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(gone_clone)], check=True, env=self.env)
+        worktree_bind.bind_worktree(
+            self.sr, gone_clone, work_item_ref="WI-rm-gone", parent_repo=self.repo,
+            run_id="run-rm-gone", bind_stops=False, adapters_root=self.adapters,
+        )
+        shutil.rmtree(gone_clone)
+        self.assertIn(str(gone_clone.resolve()), worktree_bind.load_bindings(self.sr))
+        ap_gone = {"repo": str(self.repo), "clone": str(gone_clone)}
+        row_gone = {"run_id": "run-rm-gone", "worktree": str(gone_clone)}
+        self.assertTrue(autopilot._remove_clone(self.sr, row_gone, ap_gone, {"warnings": []}, lambda: None))
+        self.assertNotIn(str(gone_clone.resolve()), worktree_bind.load_bindings(self.sr))
+
+        # 5) Multi-repo _remove_clone unbinds every entry in ap["repos"][*]["clone"]
+        multi_dir = ap_root / "multi-WI-rm-2"
+        multi_dir.mkdir(parents=True)
+        c_a = multi_dir / "repo-a"
+        c_b = multi_dir / "repo-b"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(c_a)], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(c_b)], check=True, env=self.env)
+        for c_sub in (c_a, c_b):
+            self.git(c_sub, "checkout", "-q", "-b", "autopilot/WI-rm-2")
+            worktree_bind.bind_worktree(
+                self.sr, c_sub, work_item_ref="WI-rm-2", parent_repo=self.repo,
+                run_id="run-rm-2", bind_stops=False, adapters_root=self.adapters,
+            )
+        base_sha = self.git(self.repo, "rev-parse", "main")
+        ap_multi = {
+            "repos": [
+                {"name": "app", "repo": str(self.repo), "clone": str(c_a), "base": base_sha, "branch": "autopilot/WI-rm-2"},
+                {"name": "app2", "repo": str(self.repo), "clone": str(c_b), "base": base_sha, "branch": "autopilot/WI-rm-2"},
+            ],
+        }
+        row_multi = {"run_id": "run-rm-2", "worktree": str(multi_dir), "branch": "autopilot/WI-rm-2"}
+        self.assertTrue(autopilot._remove_clone(self.sr, row_multi, ap_multi, {"warnings": []}, lambda: None))
+        self.assertFalse(multi_dir.exists())
+        bindings_after_multi = worktree_bind.load_bindings(self.sr)
+        self.assertNotIn(str(c_a.resolve()), bindings_after_multi)
+        self.assertNotIn(str(c_b.resolve()), bindings_after_multi)
+
+    def test_wi_d0c4dfdd_unregistered_host_repo_stays_protected_as_main_checkout(self):
+        """[WI-d0c4dfdd] [D-a7075474] unregistered host repos bound with parent_repo=None or self-ref stay main_checkout."""
+        # Create an unregistered host repo outside autopilot/worktrees whose origin is a local bare repo
+        unreg_origin = self.tmp / "unreg-origin.git"
+        unreg_repo = self.tmp / "unreg-host-repo"
+        subprocess.run(["git", "init", "-q", "--bare", str(unreg_origin)], check=True, env=self.env)
+        subprocess.run(["git", "clone", "-q", str(unreg_origin), str(unreg_repo)], check=True, env=self.env)
+        (unreg_repo / "README.md").write_text("host repo\n", encoding="utf-8")
+        self.git(unreg_repo, "add", "-A")
+        self.git(unreg_repo, "commit", "-q", "-m", "init")
+        self.git(unreg_repo, "push", "-q", "-u", "origin", "main")
+        self.git(unreg_repo, "checkout", "-q", "-b", "feat/unreg-merged")
+
+        created = self.cli(
+            "work-item", "add", "--title", "Unreg host settled", "--source", "manual", "--ref", "ref-unreg-1",
+        )["data"]
+        self.cli(
+            "work-item", "decide", created["alias"],
+            "--decision", "decline", "--reason", "not_needed", "--by", "owner",
+        )
+
+        # Case A: Newly bound with parent_repo=None
+        worktree_bind.bind_worktree(
+            self.sr, unreg_repo, work_item_ref=created["id"],
+            bind_stops=False, adapters_root=self.adapters,
+        )
+        res_new = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(unreg_repo.exists())
+        skip_new = {s["path"]: s["skip_reason"] for s in res_new["skipped"]}
+        self.assertEqual(skip_new[str(unreg_repo.resolve())], "main_checkout")
+
+        # Case B: Legacy self-ref binding (repo == path)
+        with worktree_bind._lock(self.sr):
+            b = worktree_bind.load_bindings(self.sr)
+            rec = dict(b[str(unreg_repo.resolve())])
+            rec["repo"] = str(unreg_repo.resolve())
+            rec.pop("parent_repo", None)
+            rec.pop("workspace_kind", None)
+            b[str(unreg_repo.resolve())] = rec
+            worktree_bind._write_private(worktree_bind._bindings_path(self.sr), {"schema": 1, "bindings": b})
+
+        res_legacy = worktree_gc.gc(
+            self.sr, db=self.db, apply=True, adapters_root=self.adapters,
+            trasher=self._stub_trasher, home=self.home,
+        )
+        self.assertTrue(unreg_repo.exists())
+        skip_legacy = {s["path"]: s["skip_reason"] for s in res_legacy["skipped"]}
+        self.assertEqual(skip_legacy[str(unreg_repo.resolve())], "main_checkout")
+
 
 if __name__ == "__main__":
     unittest.main()

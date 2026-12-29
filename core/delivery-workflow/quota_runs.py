@@ -896,21 +896,23 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         _fresh_session(runner, args)
     common = dict(task_type=tt, host=sel["host"], pool=sel["pool"], model=model or None,
                   worktree=args["cwd"], start_args=args)
-    ap_repos = (prior.get("autopilot") or {}).get("repos")
-    bind_targets: list[Path] = []
+    ap_data = prior.get("autopilot") or {}
+    ap_repos = ap_data.get("repos")
+    bind_targets: list[tuple[Path, str | None]] = []
     if has_binding and isinstance(ap_repos, list) and ap_repos:
         bind_targets = [
-            Path(e["clone"]) for e in ap_repos
+            (Path(e["clone"]), (e.get("repo") or None)) for e in ap_repos
             if isinstance(e, dict) and e.get("clone") and Path(e["clone"]).is_dir()
         ]
     elif has_binding and branch:
-        bind_targets = [work]
-    for target_wt in bind_targets:
+        bind_targets = [(work, (ap_data.get("repo") or None))]
+    for target_wt, parent_repo in bind_targets:
         try:
             worktree_bind.bind_worktree(
                 state_root,
                 target_wt,
                 work_item_ref=work_item,
+                parent_repo=parent_repo,
                 run_id=run_id,
                 session_id=args.get("session_id"),
                 host=sel.get("host"),
