@@ -4162,6 +4162,27 @@ class WorkItems:
             raise WorkItemError("at least one --file is required", "usage")
         item, _ = self.load(ref)
         item_ref = item.get("_alias") or item["_id"]
+        if norm_role == "verification":
+            # Fail closed: never allow attaching a file whose sha256 matches an existing input
+            # (or legacy role-less) attachment as role="verification".
+            import hashlib  # noqa: PLC0415
+
+            existing_input_shas = {
+                str(a.get("sha256")).strip().lower()
+                for a in (item.get("attachments") or [])
+                if isinstance(a, dict)
+                and (str(a.get("role") or "").strip().lower() or "input") != "verification"
+                and isinstance(a.get("sha256"), str)
+                and a.get("sha256").strip()
+            }
+            for raw_file in files:
+                fpath = media_mod.validate_local_attachment(raw_file)
+                digest = hashlib.sha256(media_mod._read_regular_file_limited(fpath)).hexdigest().lower()
+                if digest in existing_input_shas:
+                    raise media_mod.MediaError(
+                        f"{fpath.name}: matches existing input attachment sha256; refusing role='verification'",
+                        "invalid",
+                    )
         ingested = media_mod.ingest_local_attachments(
             sr, item_ref, files, origin=origin, role=norm_role, alt=alt,
         )
@@ -4169,6 +4190,21 @@ class WorkItems:
         def _save(cur):
             cur_raw = list(cur.get("attachments") or [])
             cur_clean = media_mod.strip_uncontained_paths(sr, item_ref, cur_raw)
+            if norm_role == "verification":
+                cur_input_shas = {
+                    str(a.get("sha256")).strip().lower()
+                    for a in cur_clean
+                    if isinstance(a, dict)
+                    and (str(a.get("role") or "").strip().lower() or "input") != "verification"
+                    and isinstance(a.get("sha256"), str)
+                    and a.get("sha256").strip()
+                }
+                for rec in ingested:
+                    if str(rec.get("sha256") or "").strip().lower() in cur_input_shas:
+                        raise media_mod.MediaError(
+                            f"{rec.get('name')}: matches existing input attachment sha256; refusing role='verification'",
+                            "invalid",
+                        )
             merged = media_mod.merge_attachments(cur_clean, ingested)
             cur["attachments"] = merged
             cur["updated_at"] = now()

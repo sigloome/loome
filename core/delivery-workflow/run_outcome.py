@@ -160,17 +160,12 @@ def _screenshots(value: Any) -> list[str]:
     """Keep bounded, sanitized relative screenshot path strings from agent output."""
     if not isinstance(value, list):
         return []
+    import media as media_mod  # noqa: PLC0415
+
     out: list[str] = []
     for raw in value[:MAX_SCREENSHOTS * 4]:
-        if not isinstance(raw, str):
-            continue
-        cleaned = raw.strip().replace("\\", "/")
-        if not cleaned or "\x00" in cleaned or len(cleaned) > MAX_LINE:
-            continue
-        if cleaned.startswith("/") or cleaned.startswith("~"):
-            continue
-        parts = cleaned.split("/")
-        if any(p in ("", "..") for p in parts):
+        cleaned = media_mod.normalize_relative_screenshot_path(raw, max_len=MAX_LINE)
+        if cleaned is None:
             continue
         if cleaned not in out:
             out.append(cleaned)

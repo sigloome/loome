@@ -453,15 +453,27 @@ def _resolve_and_upload_media(
         if isinstance(res, dict) and str(res.get("status")) == "1":
             data = res.get("data")
             html_code = data.get("html_code") if isinstance(data, dict) else None
-            if (
-                isinstance(html_code, str)
-                and html_code.strip().lower().startswith("<img ")
-                and "<script" not in html_code.lower()
-                and not re.search(r"(?i)\bon[a-z]+\s*=|javascript:", html_code)
-            ):
-                html_tags.append(html_code.strip())
-                uploaded.append(name)
-                continue
+            if isinstance(html_code, str) and re.fullmatch(r"\s*<img\b[^<>]*?/?>\s*", html_code, re.IGNORECASE):
+                import html as html_mod  # noqa: PLC0415
+
+                src_match = re.search(r"""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", html_code, re.IGNORECASE)
+                raw_src = (src_match.group(1) if src_match.group(1) is not None else (
+                    src_match.group(2) if src_match.group(2) is not None else src_match.group(3)
+                )) if src_match else ""
+                unescaped_src = html_mod.unescape(raw_src).strip()
+                is_safe_src = (
+                    bool(unescaped_src)
+                    and not any(ch.isspace() or ch in "\"'<>" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in unescaped_src)
+                    and (
+                        (unescaped_src.startswith("/") and not unescaped_src.startswith("//"))
+                        or unescaped_src.lower().startswith("https://")
+                        or unescaped_src.lower().startswith("http://")
+                    )
+                )
+                if is_safe_src:
+                    html_tags.append(f'<img src="{html_mod.escape(unescaped_src, quote=True)}" />')
+                    uploaded.append(name)
+                    continue
         failed.append(name)
     return html_tags, uploaded, failed
 

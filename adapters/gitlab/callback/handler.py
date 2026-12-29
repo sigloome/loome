@@ -388,7 +388,11 @@ def _is_safe_gitlab_url(url: str) -> bool:
         return False
     if any(ch.isspace() or ch in "()<>" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
         return False
-    return url.startswith("/") or url.startswith("https://") or url.startswith("http://")
+    return (
+        (url.startswith("/") and not url.startswith("//"))
+        or url.startswith("https://")
+        or url.startswith("http://")
+    )
 
 
 def _safe_gitlab_markdown(res: Any, desc: dict[str, Any], name: str) -> str | None:
@@ -535,7 +539,8 @@ def deliver(
         extra_lines = ["", "#### Verification Screenshots"]
         extra_lines.extend(media_md)
         if media_failed:
-            extra_lines.append(f"_Failed to attach screenshot(s): {', '.join(media_failed)}_")
+            safe_failed = ", ".join(_sanitize_md_alt(n) for n in media_failed)
+            extra_lines.append(f"_Failed to attach screenshot(s): {safe_failed}_")
         body = f"{body}\n" + "\n".join(extra_lines)
         comment_args["body"] = body
 

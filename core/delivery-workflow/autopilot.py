@@ -5161,14 +5161,10 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
                 input_shas.add(sha.strip().lower())
     ingested: list[dict] = []
     for rel in raw_shots[:10]:
-        if not isinstance(rel, str) or not rel.strip():
-            continue
-        cleaned = rel.strip().replace("\\", "/")
-        if cleaned.startswith("/") or cleaned.startswith("~") or "\x00" in cleaned:
+        cleaned = media_mod.normalize_relative_screenshot_path(rel)
+        if cleaned is None:
             continue
         parts = cleaned.split("/")
-        if any(p in ("", ".", "..") for p in parts):
-            continue
         cand = wt_root.joinpath(*parts)
         resolved_src: Path | None = None
         try:
@@ -5186,7 +5182,6 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
         if read_res is None:
             continue
         raw_bytes, _mime = read_res
-        import hashlib  # noqa: PLC0415
         if hashlib.sha256(raw_bytes).hexdigest().lower() in input_shas:
             continue
         try:

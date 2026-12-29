@@ -603,8 +603,9 @@ def _merge_two_records(cur: dict[str, Any], inc: dict[str, Any]) -> dict[str, An
             if cur_val in (None, "") or (k in ("local_path", "preview_path") and not Path(str(cur_val)).is_file()):
                 merged[k] = inc_val
         elif k == "role":
-            if cur_val in (None, ""):
-                merged[k] = inc_val
+            # Legacy role-less records default to "input" and must never be upgraded to "verification".
+            cur_role = str(cur_val or "").strip().lower() or "input"
+            merged["role"] = cur_role
         elif cur_val in (None, ""):
             merged[k] = inc_val
     return {k: v for k, v in merged.items() if v is not None}
@@ -689,6 +690,7 @@ def extract_markdown_media(
             "mime": mime,
             "source_url": source_url,
             "origin": origin or "markdown",
+            "role": "input",
         }
         return {k: v for k, v in rec.items() if v is not None}
 
@@ -1153,6 +1155,24 @@ def _compress_image_to_limit(src_path: Path, data: bytes, max_bytes: int) -> tup
     return None
 
 
+def normalize_relative_screenshot_path(raw: Any, *, max_len: int = 300) -> str | None:
+    """Normalize a relative screenshot path (collapsing `.` segments); return None if invalid."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s or "\x00" in s or "\\" in s or len(s) > max_len:
+        return None
+    if s.startswith("/") or s.startswith("~"):
+        return None
+    parts = s.split("/")
+    if any(p in ("", "..") for p in parts):
+        return None
+    norm = [p for p in parts if p != "."]
+    if not norm:
+        return None
+    return "/".join(norm)
+
+
 def stage_relay_media(
     state_root: str | Path,
     relay_id: str,
@@ -1160,9 +1180,10 @@ def stage_relay_media(
     *,
     max_count: int = MAX_RELAY_MEDIA_COUNT,
     max_bytes: int = MAX_RELAY_MEDIA_BYTES,
+    target_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """Stage up to `max_count` verification images (≤ `max_bytes` each) into `callbacks/relay_media/<relay_id>/`."""
-    dest_dir = relay_media_dir_for(state_root, relay_id)
+    dest_dir = Path(target_dir) if target_dir is not None else relay_media_dir_for(state_root, relay_id)
     staged: list[dict[str, Any]] = []
     skipped: list[str] = []
     seen_hashes: set[str] = set()

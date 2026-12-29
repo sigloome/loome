@@ -393,13 +393,23 @@ def enqueue(
 
     staged_media: list[dict[str, Any]] = []
     skipped_media: list[str] = []
+    staging_dir: Path | None = None
     if norm_media:
+        import shutil  # noqa: PLC0415
+
         dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
         if dw_dir not in sys.path:
             sys.path.append(dw_dir)
         import media as media_mod  # noqa: PLC0415
 
-        staged_media, skipped_media = media_mod.stage_relay_media(sr, relay_id, norm_media)
+        rm_root = media_mod.relay_media_root(sr)
+        staging_dir = rm_root / f".staging-{relay_id}-{uuid.uuid4().hex[:8]}"
+        staged_media, skipped_media = media_mod.stage_relay_media(
+            sr, relay_id, norm_media, target_dir=staging_dir,
+        )
+        if not staged_media and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            staging_dir = None
 
     sha = _compute_payload_sha(
         adapter=adapter,
@@ -414,52 +424,66 @@ def enqueue(
     )
     ts = _iso_now(now_dt)
 
-    with _relay_lock(sr):
-        queue = _read_jsonl(relay_queue_path(sr))
-        receipts = _read_jsonl(relay_receipts_path(sr))
-        sent_r, sent_i, failed_r = _fold_receipts(receipts, [])
-        for existing in queue:
-            if existing.get("idempotency_key") == idem:
-                if staged_media:
-                    prune_relay_media(sr, relay_id)
-                folded = _with_status(existing, sent_r, sent_i, failed_r)
-                out = {**folded, "reused": True}
-                if folded.get("status") == "sent":
-                    out["already_sent"] = True
-                return out
+    try:
+        with _relay_lock(sr):
+            queue = _read_jsonl(relay_queue_path(sr))
+            receipts = _read_jsonl(relay_receipts_path(sr))
+            sent_r, sent_i, failed_r = _fold_receipts(receipts, [])
+            for existing in queue:
+                if existing.get("idempotency_key") == idem:
+                    if staging_dir is not None and staging_dir.exists():
+                        import shutil  # noqa: PLC0415
+                        shutil.rmtree(staging_dir, ignore_errors=True)
+                        staging_dir = None
+                    folded = _with_status(existing, sent_r, sent_i, failed_r)
+                    out = {**folded, "reused": True}
+                    if folded.get("status") == "sent":
+                        out["already_sent"] = True
+                    return out
 
-        record: dict[str, Any] = {
-            "relay_id": relay_id,
-            "idempotency_key": idem,
-            "adapter": adapter,
-            "target_kind": target_kind,
-            "target": target,
-            "mentions": norm_mentions,
-            "title": norm_title,
-            "body": norm_body,
-            "trust_zone": trust_zone,
-            "channel_origin": channel_origin,
-            "work_item_id": work_item_id,
-            "event_name": event_name,
-            "mode": mode,
-            "confirmed_by": confirmed_by,
-            "payload_sha256": sha,
-            "created_at": ts,
-            "origin_host": _origin_host(),
-            "status": "pending",
-        }
-        if draft_id:
-            record["draft_id"] = draft_id
-        if callback_id:
-            record["callback_id"] = callback_id
-        if norm_meta is not None:
-            record["metadata"] = norm_meta
-        if staged_media:
-            record["media"] = staged_media
-        if skipped_media:
-            record["media_skipped"] = skipped_media
-        _append_jsonl_nofollow(relay_queue_path(sr), record)
-        return record
+            record: dict[str, Any] = {
+                "relay_id": relay_id,
+                "idempotency_key": idem,
+                "adapter": adapter,
+                "target_kind": target_kind,
+                "target": target,
+                "mentions": norm_mentions,
+                "title": norm_title,
+                "body": norm_body,
+                "trust_zone": trust_zone,
+                "channel_origin": channel_origin,
+                "work_item_id": work_item_id,
+                "event_name": event_name,
+                "mode": mode,
+                "confirmed_by": confirmed_by,
+                "payload_sha256": sha,
+                "created_at": ts,
+                "origin_host": _origin_host(),
+                "status": "pending",
+            }
+            if draft_id:
+                record["draft_id"] = draft_id
+            if callback_id:
+                record["callback_id"] = callback_id
+            if norm_meta is not None:
+                record["metadata"] = norm_meta
+            if staged_media:
+                record["media"] = staged_media
+            if skipped_media:
+                record["media_skipped"] = skipped_media
+            if staging_dir is not None and staging_dir.is_dir():
+                final_dir = staging_dir.parent / relay_id
+                if final_dir.exists() and not final_dir.is_symlink():
+                    import shutil  # noqa: PLC0415
+                    shutil.rmtree(final_dir, ignore_errors=True)
+                os.replace(staging_dir, final_dir)
+                staging_dir = None
+            _append_jsonl_nofollow(relay_queue_path(sr), record)
+            return record
+    finally:
+        if staging_dir is not None and staging_dir.exists():
+            import shutil  # noqa: PLC0415
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def list_relay(

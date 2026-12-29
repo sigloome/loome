@@ -741,85 +741,91 @@ def _sync_relay_media(
     remote_sized = _list_tree_blobs_sized(repo, source_ref) if source_ref else {}
     remote_blobs = {rel: sha for rel, (sha, _size) in remote_sized.items()}
 
-    # 1. Materialize pending un-acked blobs from orphan branch into local relay_media/.
-    pulled_count = 0
-    for rel, (blob_sha, blob_size) in sorted(remote_sized.items()):
-        parsed = _safe_relay_media_rel(rel)
-        if parsed is None:
-            continue
-        rid, name = parsed
-        if rid not in pending_ids:
-            continue
-        if blob_size <= 0 or blob_size > RELAY_MEDIA_MAX_BYTES:
-            continue
-        dest = rm_root / rid / name
-        if dest.is_symlink() or dest.parent.is_symlink():
-            continue
-        if dest.is_file():
-            continue
-        cat = _relay_git(repo, "cat-file", "blob", blob_sha, text=False)
-        if cat.returncode != 0:
-            continue
-        data = cat.stdout
-        if not data or len(data) > RELAY_MEDIA_MAX_BYTES or not _sniff_relay_image_bytes(data):
-            continue
-        state_cb_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(state_cb_dir, 0o700)
-        rm_root.mkdir(parents=True, exist_ok=True)
-        os.chmod(rm_root, 0o700)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(dest.parent, 0o700)
-        fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", dir=str(dest.parent))
-        try:
-            os.chmod(tmp_name, 0o600)
-            with os.fdopen(fd, "wb") as fh:
-                fh.write(data)
-            os.replace(tmp_name, dest)
-            os.chmod(dest, 0o600)
-            pulled_count += 1
-        except BaseException:
+    # Hold `.relay.lock` ONLY for local state reads, materialization, pruning, and snapshot
+    # (never across slow network git fetch/push).
+    with _callback_state_lock(state_cb_dir, ".relay.lock"):
+        pending_ids = _pending_relay_ids(state_root)
+        sent_ids = _relay_sent_ids(state_root)
+
+        # 1. Materialize pending un-acked blobs from orphan branch into local relay_media/.
+        pulled_count = 0
+        for rel, (blob_sha, blob_size) in sorted(remote_sized.items()):
+            parsed = _safe_relay_media_rel(rel)
+            if parsed is None:
+                continue
+            rid, name = parsed
+            if rid not in pending_ids:
+                continue
+            if blob_size <= 0 or blob_size > RELAY_MEDIA_MAX_BYTES:
+                continue
+            dest = rm_root / rid / name
+            if dest.is_symlink() or dest.parent.is_symlink():
+                continue
+            if dest.is_file():
+                continue
+            cat = _relay_git(repo, "cat-file", "blob", blob_sha, text=False)
+            if cat.returncode != 0:
+                continue
+            data = cat.stdout
+            if not data or len(data) > RELAY_MEDIA_MAX_BYTES or not _sniff_relay_image_bytes(data):
+                continue
+            state_cb_dir.mkdir(parents=True, exist_ok=True)
+            os.chmod(state_cb_dir, 0o700)
+            rm_root.mkdir(parents=True, exist_ok=True)
+            os.chmod(rm_root, 0o700)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            os.chmod(dest.parent, 0o700)
+            fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", dir=str(dest.parent))
             try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-    if pulled_count:
-        notes.append(f"materialized {pulled_count} relay media file(s) from {RELAY_MEDIA_BRANCH}")
+                os.chmod(tmp_name, 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data)
+                os.replace(tmp_name, dest)
+                os.chmod(dest, 0o600)
+                pulled_count += 1
+            except BaseException:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+        if pulled_count:
+            notes.append(f"materialized {pulled_count} relay media file(s) from {RELAY_MEDIA_BRANCH}")
 
-    # 2. Prune local relay_media dirs for acked (non-pending) relay items.
-    if rm_root.is_dir():
-        for child in list(rm_root.iterdir()):
-            if child.is_symlink() or not child.is_dir():
-                continue
-            if child.name in sent_ids or child.name not in pending_ids:
-                shutil.rmtree(child, ignore_errors=True)
+        # 2. Prune local relay_media dirs for acked (non-pending) relay items; ignore dot-prefixed staging dirs.
+        if rm_root.is_dir():
+            for child in list(rm_root.iterdir()):
+                if child.name.startswith(".") or child.is_symlink() or not child.is_dir():
+                    continue
+                if child.name in sent_ids or child.name not in pending_ids:
+                    shutil.rmtree(child, ignore_errors=True)
 
-    if not export or (not has_remote and not rm_root.is_dir() and not remote_blobs):
-        return notes, errors
+        if not export or (not has_remote and not rm_root.is_dir() and not remote_blobs):
+            return notes, errors
 
-    # 3. Collect currently pending local relay media files (O_NOFOLLOW, <=1 MiB, valid magic bytes).
-    local_blobs: dict[str, str] = {}
-    if rm_root.is_dir():
-        for rid_dir in sorted(rm_root.iterdir()):
-            if rid_dir.is_symlink() or not rid_dir.is_dir():
-                continue
-            if rid_dir.name not in pending_ids:
-                continue
-            for fpath in sorted(rid_dir.iterdir()):
-                if fpath.is_symlink() or not fpath.is_file():
+        # 3. Collect currently pending local relay media files (O_NOFOLLOW, <=1 MiB, valid magic bytes).
+        local_blobs: dict[str, str] = {}
+        if rm_root.is_dir():
+            for rid_dir in sorted(rm_root.iterdir()):
+                if rid_dir.name.startswith(".") or rid_dir.is_symlink() or not rid_dir.is_dir():
                     continue
-                rel = f"{rid_dir.name}/{fpath.name}"
-                if _safe_relay_media_rel(rel) is None:
+                if rid_dir.name not in pending_ids:
                     continue
-                data = _read_local_relay_file(fpath)
-                if data is None:
-                    continue
-                hp = subprocess.run(
-                    ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
-                    input=data, capture_output=True, check=False,
-                    env=_relay_git_env(),
-                )
-                if hp.returncode == 0 and hp.stdout:
-                    local_blobs[rel] = hp.stdout.decode("ascii", errors="ignore").strip()
+                for fpath in sorted(rid_dir.iterdir()):
+                    if fpath.name.startswith(".") or fpath.is_symlink() or not fpath.is_file():
+                        continue
+                    rel = f"{rid_dir.name}/{fpath.name}"
+                    if _safe_relay_media_rel(rel) is None:
+                        continue
+                    data = _read_local_relay_file(fpath)
+                    if data is None:
+                        continue
+                    hp = subprocess.run(
+                        ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+                        input=data, capture_output=True, check=False,
+                        env=_relay_git_env(),
+                    )
+                    if hp.returncode == 0 and hp.stdout:
+                        local_blobs[rel] = hp.stdout.decode("ascii", errors="ignore").strip()
 
     def _merge_desired(base_remote: dict[str, str]) -> dict[str, str]:
         merged = dict(local_blobs)
@@ -854,6 +860,7 @@ def _sync_relay_media(
             f"{local_ref}:refs/heads/{RELAY_MEDIA_BRANCH}",
         )
         if push_res.returncode == 0:
+            _relay_git(repo, "update-ref", remote_ref, commit_sha)
             notes.append(f"pushed {len(desired_blobs)} relay media file(s) to {RELAY_MEDIA_BRANCH}")
             break
         if attempt == 0 and (pull or push):

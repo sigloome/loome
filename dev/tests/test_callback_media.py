@@ -15,7 +15,6 @@ Covers:
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import os
 import subprocess
@@ -43,7 +42,6 @@ from adapters.tapd.callback import handler as tapd_handler  # noqa: E402
 from core.handoff import drafts as handoff_drafts  # noqa: E402
 from core.handoff import relay as callback_relay  # noqa: E402
 from loome_install import sync as sync_mod  # noqa: E402
-from loome_install.common import Scope  # noqa: E402
 
 # Minimal valid 1x1 PNG bytes.
 VALID_PNG = (
@@ -84,8 +82,19 @@ class TestCallbackMedia(unittest.TestCase):
         self.tmp = Path(self._td.name)
         self.sr = self.tmp / "state"
         self.sr.mkdir(parents=True, exist_ok=True)
+        self.fake_home = self.tmp / "home"
+        self.fake_codex_home = self.tmp / "codex_home"
+        self.fake_home.mkdir(parents=True, exist_ok=True)
+        self.fake_codex_home.mkdir(parents=True, exist_ok=True)
+        self._env_patch = mock.patch.dict(os.environ, {
+            "HOME": str(self.fake_home),
+            "CODEX_HOME": str(self.fake_codex_home),
+            "LOOME_STATE_ROOT": str(self.sr),
+        })
+        self._env_patch.start()
 
     def tearDown(self) -> None:
+        self._env_patch.stop()
         self._td.cleanup()
 
     def _store_img(self, item_ref: str, name: str, data: bytes = VALID_PNG, *, role: str = "input", alt: str | None = None) -> dict:
@@ -644,15 +653,55 @@ class TestCallbackMedia(unittest.TestCase):
                 self.comments.append(options["description"])
                 return {"id": "c1"}
 
-        for evil_html in ('<img src="x" onerror="alert(1)" />', '<img src="javascript:alert(1)" />'):
+        for evil_html in (
+            '<img src="x" onerror="alert(1)" />',
+            '<img src="javascript:alert(1)" />',
+            '<img src="&#106;avascript:alert(1)" />',
+            '<img src="data:image/png;base64,aaaa" />',
+            '<img src="/tfl/ok.png" /><iframe src="https://evil.example"></iframe>',
+            '<img src="//evil.example/x.png" />',
+        ):
             htp = _HandlerTapdClient(evil_html)
             res_ev = tapd_handler.deliver(
                 {"target": "123:bug:1", "body": "Done", "media": [desc],
                  "metadata": {"target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "1"}}},
                 client=htp, state_root=self.sr,
             )
-            self.assertEqual(res_ev["media_failed"], ["ok.png"])
-            self.assertNotIn(evil_html, htp.comments[0])
+            self.assertEqual(res_ev["media_failed"], ["ok.png"], f"should reject {evil_html}")
+            self.assertNotIn("evil.example", htp.comments[0])
+            self.assertNotIn("javascript", htp.comments[0].lower())
+            self.assertNotIn("data:image", htp.comments[0].lower())
+
+        # Valid TAPD img tag with extra attributes is reconstructed to clean <img src="..." />
+        good_tp = _HandlerTapdClient('<img src="/tfl/captures/ok.png" class="x" style="width:100%" />')
+        res_good = tapd_handler.deliver(
+            {"target": "123:bug:1", "body": "Done", "media": [desc],
+             "metadata": {"target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "1"}}},
+            client=good_tp, state_root=self.sr,
+        )
+        self.assertEqual(res_good["media_sent"], ["ok.png"])
+        self.assertIn('<img src="/tfl/captures/ok.png" />', good_tp.comments[0])
+        self.assertNotIn('class="x"', good_tp.comments[0])
+
+        # GitLab rejects protocol-relative //evil.example/x.png URLs
+        class _ProtoRelGLClient:
+            def __init__(self):
+                self.notes = []
+
+            def upload_file(self, *, project_id, file_path):
+                return {"markdown": "![x](//evil.example/x.png)", "url": "//evil.example/x.png"}
+
+            def create_issue_note(self, *, project_id, issue_iid, body):
+                self.notes.append(body)
+                return {"id": 1}
+
+        prgl = _ProtoRelGLClient()
+        res_pr = gl_handler.deliver(
+            {"target": "g/p#1", "body": "Done", "media": [desc], "metadata": {"target_meta": {"project": "g/p", "iid": 1}}},
+            client=prgl, state_root=self.sr,
+        )
+        self.assertEqual(res_pr["media_failed"], ["ok.png"])
+        self.assertNotIn("//evil.example", prgl.notes[0])
 
     def test_delivery_on_completed_persists_and_strips_verification_screenshots(self) -> None:
         import delivery as delivery_mod
@@ -774,6 +823,201 @@ class TestCallbackMedia(unittest.TestCase):
         for kw in seen_cb_kwargs:
             self.assertFalse(kw.get("pull"))
             self.assertFalse(kw.get("push"))
+
+    def test_role_upgrade_protection_extract_markdown_and_dot_screenshot_path(self) -> None:
+        # 1. _merge_two_records never upgrades legacy role-less or input attachment to verification
+        legacy = {"name": "a.png", "kind": "image", "sha256": "abc123", "bytes": 10}
+        inc_ver = {"name": "a.png", "kind": "image", "sha256": "abc123", "bytes": 10, "role": "verification"}
+        merged = media_mod.merge_attachments([legacy], [inc_ver])
+        self.assertEqual(merged[0]["role"], "input")
+
+        # 2. extract_markdown_media explicitly sets role="input"
+        extracted = media_mod.extract_markdown_media("See ![bug](https://example.com/bug.png)")
+        self.assertEqual(len(extracted), 1)
+        self.assertEqual(extracted[0]["role"], "input")
+
+        # 3. ./shots/after.png normalized consistently by both run_outcome and autopilot
+        cleaned = run_outcome_mod.clean({
+            "outcome": "done", "summary": "Fixed UI", "left": [],
+            "screenshots": ["./shots/after.png", "shots//bad.png", "../evil.png"],
+        })
+        assert cleaned is not None
+        self.assertEqual(cleaned["screenshots"], ["shots/after.png"])
+
+        wt = self.tmp / "wt-dot"
+        (wt / "shots").mkdir(parents=True)
+        (wt / "shots" / "after.png").write_bytes(VALID_PNG)
+        row = {"run_id": "run-dot", "worktree": str(wt), "work_item_ref": "WI-dot001"}
+        ap = {
+            "item": {"id": "WI-dot001", "alias": "WI-dot001"},
+            "outcome": {"outcome": "done", "summary": "ok", "left": [], "screenshots": ["./shots/after.png"]},
+        }
+        out: dict = {"warnings": []}
+        ingested = autopilot_mod._ingest_outcome_screenshots(self.sr, row, ap, out)
+        self.assertEqual(len(ingested), 1)
+        self.assertEqual(ingested[0]["role"], "verification")
+
+    def test_work_items_media_attach_and_cli(self) -> None:
+        import delivery as delivery_mod
+        import data as data_mod
+        import work_items as work_items_mod
+
+        db_path = self.tmp / "wi-attach.db"
+        db = data_mod.Data(str(db_path), no_sync=True)
+        wi_store = work_items_mod.WorkItems(db, "proj", None, delivery_cfg={})
+        # Create a work item with a legacy role-less input attachment
+        inp_file = self.tmp / "legacy-in.png"
+        inp_file.write_bytes(VALID_PNG)
+        ver_file = self.tmp / "post-fix.png"
+        ver_file.write_bytes(VALID_PNG_2)
+
+        import contextlib
+        import io as _io
+
+        buf = _io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc_add = delivery_mod.main([
+                "--db", str(db_path), "work-item", "add",
+                "--title", "UI bug", "--type", "bug", "--source", "manual", "--ref", "ui-bug-1",
+                "--attachment", str(inp_file), "--no-sync",
+            ])
+        self.assertEqual(rc_add, 0)
+        ref = json.loads(buf.getvalue().strip().splitlines()[-1])["data"]["alias"]
+
+        # Simulate legacy record without role field
+        def _strip_role(cur):
+            for a in cur.get("attachments") or []:
+                a.pop("role", None)
+            return {}
+
+        wi_store.mutate(ref, _strip_role)
+
+        # Attaching identical bytes as role='verification' MUST fail closed
+        with self.assertRaises(media_mod.MediaError) as ctx:
+            wi_store.media_attach(ref, [str(inp_file)], role="verification")
+        self.assertEqual(ctx.exception.code, "invalid")
+
+        # Attaching a distinct verification screenshot succeeds via CLI
+        rc = delivery_mod.main([
+            "--db", str(db_path),
+            "work-item", "media", "attach", ref,
+            "--file", str(ver_file), "--role", "verification", "--alt", "Fixed",
+            "--no-sync",
+        ])
+        self.assertEqual(rc, 0)
+        reloaded, _ = wi_store.load(ref)
+        roles = sorted(str(a.get("role") or "input") for a in reloaded.get("attachments") or [])
+        self.assertEqual(roles, ["input", "verification"])
+
+    def test_sync_relay_media_ignores_dot_staging_dirs(self) -> None:
+        remote = _make_git_repo(self.tmp / "remote-dot.git", bare=True)
+        repo = _make_git_repo(self.tmp / "dot-env")
+        (repo / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True)
+
+        cb = self.sr / "callbacks"
+        staging = cb / "relay_media" / ".staging-cr-abc12345-deadbeef"
+        staging.mkdir(parents=True)
+        (staging / "verify.png").write_bytes(VALID_PNG)
+        (cb / "relay_queue.jsonl").write_text(json.dumps({"relay_id": "cr-abc12345"}) + "\n", encoding="utf-8")
+
+        scope = _FakeScope(self.tmp / "dot-root", self.sr)
+        with mock.patch.object(sync_mod, "resolve_state_root", side_effect=lambda u: (u.state_root, False)):
+            _n, errs = sync_mod._sync_relay_media(scope, repo, export=True, pull=True, push=True)
+            self.assertEqual(errs, [])
+        # .staging-* must still exist untouched and NOT be pushed to remote
+        self.assertTrue(staging.is_dir())
+        blobs = sync_mod._list_tree_blobs(remote, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}")
+        self.assertEqual(blobs, {})
+
+    def test_emit_event_end_to_end_verification_screenshots(self) -> None:
+        import types
+
+        item_ref = "WI-e2e001"
+        inp = self._store_img(item_ref, "bug-in.png", VALID_PNG, role="input")
+        ver = self._store_img(item_ref, "verify-after.png", VALID_PNG_2, role="verification", alt="Fixed view")
+        conf = types.SimpleNamespace(
+            delivery={
+                "handoff": {
+                    "allow_origin_targets": True,
+                    "allowed_targets": {"adapters": ["gitlab", "tapd", "dingtalk"], "repos": ["g/p", "123:bug"], "groups": ["cid-e2e"]},
+                },
+                "callbacks": {"mode": "auto"},
+            }
+        )
+        item = {
+            "_id": item_ref,
+            "id": item_ref,
+            "_alias": item_ref,
+            "title": "Fix button",
+            "status": "done",
+            "repos": ["g/p"],
+            "attachments": [inp, ver],
+            "channel_origin": {"adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-e2e"},
+            "callbacks": [
+                {"id": "cb-gl", "kind": "notify", "on": ["work_item.done"], "adapter": "gitlab", "target_kind": "issue", "target": "g/p#5", "mode": "auto", "trust_zone": "internal_git"},
+                {"id": "cb-tp", "kind": "notify", "on": ["work_item.done"], "adapter": "tapd", "target_kind": "issue", "target": "123:bug:9", "mode": "auto", "trust_zone": "internal_git", "target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "9"}},
+                {"id": "cb-dt", "kind": "notify", "on": ["work_item.done"], "target": "origin", "mode": "auto", "trust_zone": "internal_im"},
+            ],
+        }
+        gl_seen, tp_seen, dt_cmds = [], [], []
+
+        class _GL:
+            def upload_file(self, *, project_id, file_path):
+                gl_seen.append(Path(file_path).name)
+                return {"markdown": "![after](/uploads/v/verify-after.png)", "url": "/uploads/v/verify-after.png"}
+
+            def create_issue_note(self, *, project_id, issue_iid, body):
+                self.body = body
+                return {"id": 10}
+
+            def update_issue(self, **kw):
+                return {"id": 5}
+
+        class _TP:
+            def upload_image(self, *, workspace_id, options):
+                tp_seen.append(Path(options["file_path"]).name)
+                return {"status": 1, "data": {"html_code": '<img src="/tfl/verify-after.png" />'}}
+
+            def create_comments(self, *, workspace_id, options):
+                self.desc = options["description"]
+                return {"id": "c10"}
+
+            def update_bug(self, **kw):
+                return {"id": "9"}
+
+        def _fake_dt_run(cmd, **kw):
+            dt_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "processQueryKey": "k10"}', stderr="")
+
+        def _dt_send(draft, dry_run=False, state_root=None):
+            return dt_sender.send(
+                draft, dry_run=dry_run, run_cmd=_fake_dt_run, dws_bin="dws",
+                send_mode="bot", robot_code="rob1", state_root=state_root,
+            )
+
+        class _FakeDB:
+            def get(self, rid):
+                return {"id": rid, "links": [], "data": {}}
+
+            def list(self, *a, **kw):
+                return []
+
+        gl_c, tp_c = _GL(), _TP()
+        callbacks_mod.emit_event(
+            conf, _FakeDB(), self.sr, "work_item.done",
+            work_item=item,
+            context={"clients": {"gitlab": gl_c, "tapd": tp_c}, "senders": {"dingtalk": _dt_send}},
+        )
+        # Only verification screenshot attached across all 3 platforms (never bug-in.png)
+        self.assertEqual(gl_seen, ["verify-after.png"])
+        self.assertIn("![after](/uploads/v/verify-after.png)", gl_c.body)
+        self.assertEqual(tp_seen, ["verify-after.png"])
+        self.assertIn('<img src="/tfl/verify-after.png" />', tp_c.desc)
+        self.assertTrue(any("--msg-type=file" in c and "--file=./verify-after.png" in c for c in dt_cmds))
 
 
 if __name__ == "__main__":
