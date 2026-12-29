@@ -803,6 +803,123 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             st_final = full_suite_batch.load_state(sr, "app")
             self.assertEqual(st_final["last_full_sha"], head_sha)
 
+    def test_batched_full_suite_deferred_when_throttled(self) -> None:
+        import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            sr = Path(td) / "state"
+            sr.mkdir()
+            store = autopilot.RunStore(autopilot.default_db_path(sr))
+            t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            out: dict = {"admission": {"admit": True, "level": "throttled"}, "warnings": [], "errors": []}
+            runner = mock.MagicMock()
+            autopilot._batched_full_suite_phase(
+                sr, {"batched_full_suite": {"enabled": True, "interval_s": 0}}, store, t0, out,
+                admit=True,
+                resolve_repo=lambda _n: None,
+                project_root=Path(td),
+                runner=runner,
+            )
+            self.assertTrue(out["batched_full_suite"]["deferred"])
+            self.assertEqual(out["batched_full_suite"]["reason"], "deferred_throttled")
+            runner.assert_not_called()
+
+    def test_batched_full_suite_deferred_when_budget_insufficient(self) -> None:
+        import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sr = root / "state"
+            proj = root / "app"
+            (proj / ".loome" / "config").mkdir(parents=True)
+            (proj / "tests").mkdir(parents=True)
+            (proj / "tests" / "test_ok.py").write_text("import unittest\n", encoding="utf-8")
+            write_json(
+                proj / ".loome" / "config" / "project.json",
+                {
+                    "delivery": {
+                        "project": "app",
+                        "tests": {
+                            "app": {
+                                "files": ["tests/test_*.py"],
+                                "commands": {"files": "python3 -m unittest", "full": "true"},
+                                "full_suite": "batched",
+                                "batched": {"quiet_window_s": 60, "max_wait_s": 300, "schedule": "daily"},
+                            }
+                        },
+                    }
+                },
+            )
+            subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True)
+            subprocess.run(["git", "-C", str(proj), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(proj), "-c", "user.name=t", "-c", "user.email=t@e.invalid", "commit", "-q", "-m", "init"],
+                check=True,
+            )
+            head_sha = subprocess.run(
+                ["git", "-C", str(proj), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+            t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            full_suite_batch.record_change(sr, "app", head_sha, now=t0)
+            store = autopilot.RunStore(autopilot.default_db_path(sr))
+            out: dict = {
+                "admission": {"admit": True, "level": "ok"},
+                "budget": {"total": 4, "used": 3, "available": 1, "bg": 1, "self_apply": 2, "full_suite": 0, "busy": False},
+                "warnings": [],
+                "errors": [],
+            }
+            runner = mock.MagicMock()
+            autopilot._batched_full_suite_phase(
+                sr, {"batched_full_suite": {"enabled": True, "interval_s": 0}}, store,
+                t0 + dt.timedelta(seconds=120), out,
+                admit=True,
+                resolve_repo=lambda name: proj if name == "app" else None,
+                project_root=proj,
+                runner=runner,
+            )
+            self.assertEqual(out["batched_full_suite"]["repos"]["app"]["reason"], "deferred_budget")
+            runner.assert_not_called()
+
+    def test_batched_full_suite_launch_uses_maintenance_qos(self) -> None:
+        import autopilot
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sr = root / "state"
+            sr.mkdir()
+            repo = root / "app"
+            repo.mkdir()
+            t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            captured_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                pid = 999999
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_popen(cmd, **_kwargs):
+                captured_cmds.append(list(cmd))
+                return _FakeProc()
+
+            with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+                 mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
+                 mock.patch.object(autopilot.os, "access", return_value=True), \
+                 mock.patch.object(autopilot.subprocess, "Popen", side_effect=_fake_popen), \
+                 mock.patch.object(autopilot.liveness, "process_started_at", return_value="123"):
+                autopilot._launch_batched_full_suite_async(
+                    sr, "app", repo, "abc123", "true", 60,
+                    count_pattern=None, decision={"reason": "drain"}, state={}, now=t0,
+                    cfg={"maintenance_qos": True},
+                )
+                autopilot._launch_batched_full_suite_async(
+                    sr, "app", repo, "abc123", "true", 60,
+                    count_pattern=None, decision={"reason": "drain"}, state={}, now=t0,
+                    cfg={"maintenance_qos": False},
+                )
+            self.assertEqual(captured_cmds[0][:2], ["/usr/sbin/taskpolicy", "-b"])
+            self.assertNotEqual(captured_cmds[1][:2], ["/usr/sbin/taskpolicy", "-b"])
+
 
 if __name__ == "__main__":
     unittest.main()

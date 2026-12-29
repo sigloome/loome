@@ -4674,5 +4674,189 @@ class CpuAdmissionAndStarvationIntegrationTests(Base):
         self.assertEqual(len(self.launched), launched_before + 1)
 
 
+class PlanBPhase2B3ATests(Base):
+    """Tests for WI-e7412f3f / D-e9f65958: unified weight budget, 4-state admission, QoS, sync budget."""
+
+    def test_config_defaults_and_validation_for_budget_qos_sync(self) -> None:
+        from core.workflow import autopilot_config
+
+        cfg = autopilot_config.load(self.sr)
+        self.assertIsNone(cfg["weight_budget"])
+        self.assertTrue(cfg["maintenance_qos"])
+        self.assertEqual(cfg["tick_sync_budget_sec"], 45)
+
+        cfg_path = autopilot_config.config_path(self.sr)
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        for bad in (
+            {"weight_budget": 0},
+            {"weight_budget": True},
+            {"maintenance_qos": "yes"},
+            {"tick_sync_budget_sec": -1},
+            {"tick_sync_budget_sec": True},
+        ):
+            cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+            with self.assertRaises(autopilot_config.AutopilotConfigError):
+                autopilot_config.load(self.sr)
+
+        cfg_path.write_text(
+            json.dumps({"weight_budget": 6, "maintenance_qos": False, "tick_sync_budget_sec": 0}),
+            encoding="utf-8",
+        )
+        ok = autopilot_config.load(self.sr)
+        self.assertEqual(ok["weight_budget"], 6)
+        self.assertFalse(ok["maintenance_qos"])
+        self.assertEqual(ok["tick_sync_budget_sec"], 0)
+
+    def test_weight_budget_and_four_state_admission_semantics(self) -> None:
+        # full_suite (2) + self_apply (1) leaves 1 BG slot out of budget 4.
+        b_avail = autopilot._compute_budget(
+            {}, bg_limit=4, bg_running=0, self_apply_count=1, full_suite_count=1
+        )
+        self.assertEqual(
+            b_avail,
+            {"total": 4, "used": 3, "available": 1, "bg": 0, "self_apply": 1, "full_suite": 1, "busy": False},
+        )
+        self.assertEqual(autopilot._admission_state({"admit": True, "level": "ok"}, b_avail), "ok")
+
+        # When filled by self_apply/full_suite while host is healthy -> state == "busy".
+        b_busy = autopilot._compute_budget(
+            {}, bg_limit=4, bg_running=1, self_apply_count=1, full_suite_count=1
+        )
+        self.assertEqual(b_busy["available"], 0)
+        self.assertTrue(b_busy["busy"])
+        self.assertEqual(autopilot._admission_state({"admit": True, "level": "ok"}, b_busy), "busy")
+
+        # BG alone filling slots does not mark maintenance "busy".
+        b_bg_only = autopilot._compute_budget(
+            {}, bg_limit=4, bg_running=4, self_apply_count=0, full_suite_count=0
+        )
+        self.assertFalse(b_bg_only["busy"])
+        self.assertEqual(autopilot._admission_state({"admit": True, "level": "ok"}, b_bg_only), "ok")
+
+        # Precedence: paused > throttled > busy > ok.
+        self.assertEqual(autopilot._admission_state({"admit": True, "level": "throttled"}, b_busy), "throttled")
+        self.assertEqual(autopilot._admission_state({"admit": False, "level": "paused"}, b_busy), "paused")
+        self.assertEqual(autopilot._admission_state({"admit": False, "level": "throttled"}, b_busy), "paused")
+
+        # weight_budget override works.
+        b_over = autopilot._compute_budget(
+            {"weight_budget": 6}, bg_limit=4, bg_running=1, self_apply_count=1, full_suite_count=1
+        )
+        self.assertEqual(b_over["total"], 6)
+        self.assertEqual(b_over["available"], 2)
+        self.assertFalse(b_over["busy"])
+
+    def test_status_and_landscape_expose_budget_and_state(self) -> None:
+        import landscape
+
+        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1})
+        fake_sa = [{"run_id": "sa-1", "branch": "feat/a", "pid": os.getpid()}]
+        fake_fs = [{"repo_name": "loome", "pid": os.getpid()}]
+        self.mk("bg-1", "running")
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=fake_sa), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=fake_fs):
+            st = autopilot.status(self.sr, reader=self.reader)
+            snap = landscape.snapshot(self.sr, reader=self.reader)
+        self.assertEqual(st["budget"], {
+            "total": 4, "used": 4, "available": 0, "bg": 1, "self_apply": 1, "full_suite": 1, "busy": True,
+        })
+        self.assertEqual(st["admission"]["state"], "busy")
+        self.assertEqual(snap["budget"], st["budget"])
+        self.assertEqual(snap["admission"]["state"], "busy")
+
+    def test_throttled_defers_worktree_gc_and_evolve_and_caps_bg_to_1(self) -> None:
+        class ThermalHeavyReader:
+            def read(self_r) -> dict:
+                base = self.reader.read()
+                base["thermal_pressure"] = 2
+                base["thermal_level"] = 2
+                return base
+
+            def boot_time(self_r) -> str:
+                return self.reader.boot_time()
+
+        self.config(
+            enabled=True,
+            slots={"background": 4, "chat": 2, "scheduled": 1},
+            admission={"enabled": True, "thermal_throttle_level": 2, "thermal_pause_level": 3, "thermal_resume_level": 1},
+            worktree_gc={"enabled": True, "interval_s": 0},
+            evolve={"enabled": True, "interval_s": 0, "idle_only": False},
+        )
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(autopilot.worktree_gc, "gc") as mock_gc, \
+             mock.patch.object(autopilot.evolve_mod, "propose") as mock_evolve:
+            out = self.tick(now=t0, reader=ThermalHeavyReader(), intake_ready=lambda: [], resolve_repo=lambda _n: None)
+        self.assertTrue(out["admission"]["admit"])
+        self.assertEqual(out["admission"]["level"], "throttled")
+        self.assertEqual(out["admission"]["state"], "throttled")
+        self.assertEqual(out["admission"]["max_background_slots"], 1)
+        self.assertEqual(out["worktree_gc"], {"skipped": True, "reason": "deferred_throttled"})
+        self.assertEqual(out["evolve"], {"skipped": True, "reason": "deferred_throttled"})
+        mock_gc.assert_not_called()
+        mock_evolve.assert_not_called()
+
+    def test_maintenance_qos_cmd_wrapping(self) -> None:
+        import worktree_gc
+
+        cmd = ["python3", "-B", "worker.py"]
+        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
+             mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
+             mock.patch.object(autopilot.os, "access", return_value=True):
+            self.assertEqual(
+                autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": True}),
+                ["/usr/sbin/taskpolicy", "-b", *cmd],
+            )
+            self.assertEqual(autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": False}), cmd)
+
+        with mock.patch.object(autopilot.sys, "platform", "linux"), \
+             mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
+             mock.patch.object(autopilot.os, "access", return_value=True):
+            self.assertEqual(autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": True}), cmd)
+
+        with mock.patch.object(worktree_gc.sys, "platform", "darwin"), \
+             mock.patch.object(worktree_gc.os.path, "isfile", return_value=True), \
+             mock.patch.object(worktree_gc.os, "access", return_value=True):
+            self.assertEqual(
+                worktree_gc._maintenance_qos_cmd(["git", "status"], enabled=True),
+                ["/usr/sbin/taskpolicy", "-b", "git", "status"],
+            )
+            self.assertEqual(
+                worktree_gc._maintenance_qos_cmd(["git", "status"], enabled=False),
+                ["git", "status"],
+            )
+
+    def test_tick_phase_timings_and_sync_budget_yield(self) -> None:
+        import time as _time
+
+        self.config(
+            enabled=True,
+            tick_sync_budget_sec=0.02,
+            worktree_gc={"enabled": True, "interval_s": 0},
+            evolve={"enabled": True, "interval_s": 0, "idle_only": False},
+        )
+        t0 = dt.datetime(2026, 12, 29, 10, 5, 0, tzinfo=dt.timezone.utc)
+
+        def _slow_reconcile(*_a, **_kw):
+            _time.sleep(0.05)
+
+        with mock.patch.object(autopilot, "_ready_reconcile_phase", side_effect=_slow_reconcile), \
+             mock.patch.object(autopilot, "_branch_sync_phase") as mock_bs, \
+             mock.patch.object(autopilot, "_worktree_gc_phase") as mock_wgc, \
+             mock.patch.object(autopilot, "_evolve_phase") as mock_ev:
+            out = self.tick(now=t0, reader=self.reader, intake_ready=lambda: [], resolve_repo=lambda _n: None)
+
+        self.assertIn("ready_reconcile", out["phase_timings_ms"])
+        self.assertGreaterEqual(out["phase_timings_ms"]["ready_reconcile"], 40)
+        for name in ("branch_sync", "worktree_gc", "evolve"):
+            self.assertIn(name, out["budget_skipped"])
+        self.assertTrue(any("budget_exceeded" in w for w in out["warnings"]))
+        mock_bs.assert_not_called()
+        mock_wgc.assert_not_called()
+        mock_ev.assert_not_called()
+        last = json.loads(autopilot.last_tick_path(self.sr).read_text(encoding="utf-8"))
+        self.assertIn("phase_timings_ms", last)
+        self.assertEqual(last["budget_skipped"], out["budget_skipped"])
+
+
 if __name__ == "__main__":
     unittest.main()

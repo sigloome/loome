@@ -110,6 +110,15 @@ DEFAULTS: dict[str, Any] = {
         "enabled": None,
         "enabled_hosts": [],
     },
+    # Unified weight budget override across BG (1), self_apply (1), batched_full_suite (2).
+    # None defaults to max(effective_bg_slot_limit, 1).
+    "weight_budget": None,
+    # Lower OS scheduling priority for deferrable maintenance subprocesses where supported.
+    # Main-path background runs and self-apply keep their normal scheduling priority.
+    "maintenance_qos": True,
+    # Soft per-tick time budget (seconds) for non-critical synchronous sync/maintenance phases.
+    # None or 0 disables yielding.
+    "tick_sync_budget_sec": 45,
 }
 
 
@@ -126,7 +135,7 @@ _SECTION_TYPES = {
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
-    "worktree_gc": dict, "reconcile_merged": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict,
+    "worktree_gc": dict, "reconcile_merged": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict, "maintenance_qos": bool,
 }
 
 
@@ -393,6 +402,18 @@ def load(state_root: Path | str) -> dict[str, Any]:
                 raise AutopilotConfigError(
                     f"autopilot config {path}: 'bot.enabled_hosts' must be a list of non-empty hostnames"
                 )
+    if "weight_budget" in data and data["weight_budget"] is not None:
+        wb = data["weight_budget"]
+        if isinstance(wb, bool) or not isinstance(wb, int) or wb < 1:
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'weight_budget' must be a positive integer or null"
+            )
+    if "tick_sync_budget_sec" in data and data["tick_sync_budget_sec"] is not None:
+        tsb = data["tick_sync_budget_sec"]
+        if isinstance(tsb, bool) or not isinstance(tsb, (int, float)) or not math.isfinite(tsb) or tsb < 0:
+            raise AutopilotConfigError(
+                f"autopilot config {path}: 'tick_sync_budget_sec' must be a finite non-negative number or null"
+            )
     return _merge(DEFAULTS, data)
 
 
