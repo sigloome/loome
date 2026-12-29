@@ -692,7 +692,7 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
 
     def test_main_not_synced_auto_heals_ff_and_diverged_and_refuses_dirty(self) -> None:
         self.assertNotIn("main_not_synced", autopilot._AUTO_ACCEPT_NON_RETRYABLE)
-        self.assertIn("main_not_synced", autopilot._H4_SYNC_REBASE_CODES)
+        self.assertIn("main_not_synced", autopilot._AUTO_ACCEPT_ENV_TRANSIENT_CODES)
 
         # Case 1: main is behind origin/main -> ff-only sync
         repo1, bare1, base1 = _init_repo_with_origin(self.tmp, name="loome-ff")

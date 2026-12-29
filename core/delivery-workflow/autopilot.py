@@ -5190,6 +5190,19 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                     _branch_head_sha(t.get("repo"), t.get("branch")) is not None
                     for t in targets
                 )
+                if all_present and esc_broken_reason == "env_recovered" and _h4_failure_code(item) == "main_not_synced":
+                    sync_ok = True
+                    for t in targets:
+                        repo_p = t.get("repo")
+                        if not repo_p:
+                            continue
+                        has_origin = _git(repo_p, "remote", "get-url", "origin")
+                        if has_origin is not None and has_origin.returncode == 0:
+                            if not _auto_heal_main_not_synced(repo_p, sr=sr).get("ok"):
+                                sync_ok = False
+                                break
+                    if not sync_ok:
+                        continue
                 if all_present:
                     next_sa = copy.deepcopy(sa)
                     next_ap = _ap(next_sa)
@@ -10947,7 +10960,11 @@ def _should_break_escalation_latch(
     all_env_ok = bool(env_health_map) and all(
         str(v.get("status") or "") == "ok" for v in env_health_map.values()
     )
-    if _is_env_transient_escalation(esc_reason):
+    last_code = str(aa.get("last_code") or "")
+    is_env_esc = _is_env_transient_escalation(esc_reason) and (
+        not last_code or last_code in _AUTO_ACCEPT_ENV_TRANSIENT_CODES
+    )
+    if is_env_esc:
         if all_env_ok:
             return True, "env_recovered"
         return False, None
