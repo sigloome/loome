@@ -716,7 +716,7 @@ test('work-items.html isolates conditional, deferred, and pure pre_release items
   const start = html.indexOf('const WI_STATUS_ZH')
   const end = html.lastIndexOf('/* ---------- toolbar ---------- */')
   assert.ok(start > 0 && end > start, 'unable to extract work-items.html classification helpers')
-  const helperBlock = html.slice(html.indexOf('const CLOSED_OR_ACTIVE_WI'), html.indexOf('const STUCK'))
+  const helperBlock = html.slice(html.indexOf('const CLOSED_OR_ACTIVE_WI'), html.indexOf('const HITL_RANK'))
     + '\n'
     + html.slice(html.indexOf('function ts(v)'), html.indexOf('function rel(t)'))
     + '\n'
@@ -2175,7 +2175,7 @@ test('WI-74b49af0: work-items.html agents view keeps real work_item.title and su
   vm.runInNewContext(qJs, qWin)
 
   const buildStart = wiHtml.indexOf('function build(d)')
-  const buildEnd = wiHtml.indexOf('function kindOf(a)', buildStart)
+  const buildEnd = wiHtml.indexOf('function qTitle(q, a)', buildStart)
   assert.ok(buildStart > 0 && buildEnd > buildStart, 'unable to extract build(d) from work-items.html')
 
   const ctx: Record<string, unknown> = {
@@ -2186,7 +2186,6 @@ test('WI-74b49af0: work-items.html agents view keeps real work_item.title and su
     repoOf: () => 'loome',
     ts: (v: string) => (v ? Date.parse(v) : 0),
     clip: (s: string) => s,
-    kindOf: () => ({ cat: 'stuck', sub: 'stuck/needs_decision', label: 'run 卡住' }),
     summarize: () => ({ text: 'fallback' }),
     Date, Array, Object, Boolean, Set, Map, JSON, String, Number, Math, RegExp
   }
@@ -2279,7 +2278,7 @@ test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries,
     '\n' +
     wiHtml.slice(wiHtml.indexOf('const STATE ='), wiHtml.indexOf('const HOSTS =')) +
     '\n' +
-    wiHtml.slice(wiHtml.indexOf('const WI_STATUS_ZH ='), wiHtml.indexOf('const STUCK =')) +
+    wiHtml.slice(wiHtml.indexOf('const WI_STATUS_ZH ='), wiHtml.indexOf('const HITL_RANK =')) +
     '\n' +
     wiHtml.slice(wiHtml.indexOf('function ts(v)'), wiHtml.indexOf('function rel(t)')) +
     '\n' +
@@ -2458,6 +2457,7 @@ test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObser
   let keyListenerCount = 0
   let intervalCount = 0
   const posted: string[] = []
+  const parentPosted: Array<{ msg: unknown; origin: string }> = []
   let channelInstance: { onmessage: unknown; postMessage: (msg: string) => void } | null = null
 
   class FakeBroadcastChannel {
@@ -2485,7 +2485,12 @@ test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObser
       return { height: 40 }
     }
   })
-  const mockWindow: Record<string, unknown> = { addEventListener() {} }
+  const parentObj = {
+    postMessage(msg: unknown, origin: string) {
+      parentPosted.push({ msg, origin })
+    }
+  }
+  const mockWindow: Record<string, unknown> = { addEventListener() {}, parent: parentObj }
   const sandbox: Record<string, unknown> = {
     window: mockWindow,
     BroadcastChannel: FakeBroadcastChannel,
@@ -2498,7 +2503,7 @@ test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObser
       createElement: makeEl,
       addEventListener() { keyListenerCount += 1 }
     },
-    location: { pathname: '/graph.html', search: '?embed=1', href: '' },
+    location: { pathname: '/graph.html', search: '?embed=1', href: '', origin: 'http://127.0.0.1:4176' },
     fetch: () => { fetchCalls += 1; throw new Error('isEmbed must not fetch data.json') },
     setInterval: () => { intervalCount += 1; return 1 },
     setTimeout,
@@ -2517,8 +2522,12 @@ test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObser
   const wbData = mockWindow.WBData as { changed: (b?: boolean) => Promise<unknown>; poll: () => Promise<unknown> }
   await wbData.poll()
   assert.equal(fetchCalls, 0)
-  await wbData.changed(true)
+  const changedRes = await wbData.changed(true)
+  assert.ok(changedRes, 'isEmbed WBData.changed() must resolve truthy so WBQuestions does not show a false refresh error')
   assert.deepEqual(posted, ['changed'])
+  assert.equal(parentPosted.length, 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(parentPosted[0].msg)), { type: 'wb-graph-changed' })
+  assert.equal(parentPosted[0].origin, 'http://127.0.0.1:4176')
   assert.equal(fetchCalls, 0)
 })
 
@@ -2542,6 +2551,11 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
   assert.equal(wiHtml.includes('ui.f.mine'), false)
   assert.equal(wiHtml.includes('ui.f.types'), false)
   assert.equal(wiHtml.includes("e.key === 'm'"), false)
+  assert.equal(wiHtml.includes('function kindOf('), false)
+  assert.equal(wiHtml.includes('const KINDS ='), false)
+  assert.equal(wiHtml.includes('const STUCK ='), false)
+  assert.equal(wiHtml.includes('.shead'), false)
+  assert.equal(wiHtml.includes('.empty-needs'), false)
 
   // WBOutline targets #cards in card layout and attaches scroll listener + calls spy()
   assert.ok(wiHtml.includes("document.getElementById(ui.layout === 'card' ? 'cards' : 'list')"))
@@ -2558,6 +2572,19 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
 
   // README reflects 3-tab navigation
   assert.ok(readme.includes('3-tab navigation'))
+
+  // Behavioral test for buildWorkItemActionsOpts suppressing work_item_start on active runs
+  const actStart = wiHtml.indexOf('function buildWorkItemActionsOpts(')
+  const actEnd = wiHtml.indexOf('function renderWorkItemDetail(', actStart)
+  assert.ok(actStart > 0 && actEnd > actStart)
+  const actCtx: Record<string, unknown> = {}
+  vm.runInNewContext(wiHtml.slice(actStart, actEnd), actCtx)
+  const buildOpts = actCtx.buildWorkItemActionsOpts as (wi: Record<string, unknown>) => { run?: { run_id: string; status: string }; work_item: Record<string, unknown> }
+  const wiRunning = { id: 'WI-RUN', status: 'in_progress', agents: [{ run: { run_id: 'r-1', status: 'running' } }] }
+  const optsRunning = buildOpts(wiRunning)
+  assert.equal(optsRunning.run?.run_id, 'r-1', 'must pass blocking running run so WBActions suppresses 开工')
+  const wiQueued = { id: 'WI-Q', status: 'ready', agents: [{ run: { run_id: 'r-q', status: 'queued' } }] }
+  assert.equal(buildOpts(wiQueued).run, undefined, 'queued run must not block work_item_start')
 
   // Behavioral test for mountAskPanel updating filter when a new question ID arrives
   const start = wiHtml.indexOf('function mountAskPanel(')

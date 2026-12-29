@@ -1138,7 +1138,7 @@ const graph = process.env.GRAPH_HTML;
 // 1. attachAgentsToWorkItems + isWorkItemActive + wiMatches + standaloneMatches
 const code = [
   wi.slice(wi.indexOf('const ORDER ='), wi.indexOf('const STATE =')),
-  wi.slice(wi.indexOf('const WI_STATUS_ZH ='), wi.indexOf('const STUCK =')),
+  wi.slice(wi.indexOf('const WI_STATUS_ZH ='), wi.indexOf('const HITL_RANK =')),
   wi.slice(wi.indexOf('function ts(v)'), wi.indexOf('function rel(t)')),
   wi.slice(wi.indexOf('function wiGatingReasons(wi)'), wi.indexOf('/* ---------- toolbar ---------- */', wi.indexOf('function wiGatingReasons(wi)'))),
   wi.slice(wi.indexOf('function activeN()'), wi.indexOf('/* ---------- header strip ---------- */', wi.indexOf('function activeN()'))),

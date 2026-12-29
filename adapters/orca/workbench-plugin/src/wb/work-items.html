@@ -217,18 +217,8 @@ button, select, input { font: inherit; color: inherit; }
 .ghead .caret { width: 10px; color: var(--faint); transition: transform .15s; display: inline-block; }
 .group.collapsed .ghead .caret { transform: rotate(-90deg); }
 .group.collapsed .rows { display: none; }
-.shead { position: sticky; top: 32px; z-index: 2; display: flex; align-items: center; gap: 7px; height: 26px; padding: 0 16px 0 22px; background: var(--panel-2); border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 600; color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; }
-.shead:hover { color: var(--text); }
-.shead .caret { width: 10px; color: var(--faint); transition: transform .15s; display: inline-block; font-size: 11px; }
-.sub.collapsed .shead .caret { transform: rotate(-90deg); }
-.sub.collapsed .srows { display: none; }
-.shead .n { font-variant-numeric: tabular-nums; color: var(--faint); font-weight: 500; }
-.group.g-needs .shead .n { color: var(--amber); }
-.ghead .n { font-variant-numeric: tabular-nums; color: var(--faint); font-weight: 500; }
 .group.g-needs .ghead { color: var(--amber); }
 .group.g-needs .ghead .n { color: var(--amber); background: var(--amber-bg); border-radius: 9px; padding: 0 7px; font-weight: 650; }
-.empty-needs { display: flex; align-items: center; gap: 10px; padding: 16px 18px; color: var(--muted); border-bottom: 1px solid var(--border); }
-.empty-needs .ok { width: 22px; height: 22px; border-radius: 50%; background: var(--green-bg); color: var(--green); display: grid; place-items: center; font-weight: 700; }
 .row { display: grid; grid-template-columns: 18px 20px 1fr auto; column-gap: 10px; align-items: start; padding: 9px 16px 9px 14px; border-bottom: 1px solid var(--border); border-left: 2px solid transparent; cursor: pointer; }
 .row:hover { background: var(--hover); }
 .row.sel { background: var(--sel); border-left-color: var(--blue); }
@@ -403,20 +393,10 @@ const STATE = {
 };
 const HOSTS = { C: 'Claude Code', X: 'Codex', A: 'Antigravity', L: 'loome 记录' };
 const HITL_TYPE = { acceptance_release: '验收', triage_decision: '分诊', permission_admin: '人工处理' };
-const KINDS = [
-  { id: 'triage', label: '分拣', tip: '分拣（work_item 要不要做）' },
-  { id: 'accept', label: '分支待验收', tip: 'H4 分支待验收' },
-  { id: 'stuck', label: 'run 卡住', tip: 'H6 run 卡住，需人工处理' },
-  { id: 'denied', label: '被拒请求', tip: 'GATE 被拒请求待确认' },
-  { id: 'bug', label: 'Bug 未复现', tip: 'H1 Bug 未自动复现' },
-  { id: 'other', label: '其他', tip: '其他问题' },
-];
 const WI_TYPE_ZH = { epic: '史诗', feature: '功能', bug: 'Bug', improvement: '改进', chore: '杂务', task: '任务' };
 const WI_STATUS_ZH = { intake: '待分拣', needs_info: '待补充', deferred: '已推迟', ready: '待开工', in_progress: '进行中', verifying: '验收中', released: '已上线', done: '已完成', declined: '已拒绝', duplicate: '重复', cancelled: '已取消', archived: '已归档', future: '未来/挂起（条件触发）' };
 const FUTURE_WHY_ZH = { pre_release: '发版前门控', blocked: '依赖阻塞', trigger: '条件触发', revisit: '到期回访', deferred: '已推迟', needs_info: '待补充' };
 const CLOSED_OR_ACTIVE_WI = new Set(['in_progress', 'verifying', 'released', 'done', 'declined', 'duplicate', 'cancelled', 'archived']);
-const STUCK = { runner: '运行器异常', no_session: '没有会话', no_commits: '没有提交' };
-const KIND_BY_ID = Object.fromEntries(KINDS.map(k => [k.id, k]));
 const HITL_RANK = { acceptance_release: 0, triage_decision: 1, permission_admin: 2 };
 
 let DATA = null, AGENTS = [], WORK_ITEMS = [], STANDALONE = [], VISIBLE_WI = [], VISIBLE_STANDALONE = [], lastOk = 0, fetchErr = null;
@@ -658,7 +638,6 @@ function build(d) {
     else st = 'idle';
     if ((st === 'idle' || st === 'done') && a.hitl.length) st = 'notice';  // only notices open: not yours to decide
     a.state = st;
-    if (st === 'needs') a.kind = kindOf(a);
     // time
     if ((st === 'needs' || st === 'notice') && a.hitl.length) a.t = Math.min(...a.hitl.map(q => ts(q.created_at)));
     else a.t = Math.max(ts(r && r.updated_at), lastEv, (s && !lastEv) ? ts(s.startedAt) : 0) || ts(r && r.created_at);
@@ -678,21 +657,6 @@ function build(d) {
   return agents;
 }
 
-function kindOf(a) {
-  const q = (a.ask || a.hitl)[0], r = a.run;
-  const stuck = c => ({ cat: 'stuck', sub: 'stuck/' + (STUCK[c] ? c : 'x'), label: 'run 卡住 · ' + (STUCK[c] || c || '其他') });
-  if (!q) return stuck(r && r.error_code);
-  const g = q.gate || '';
-  if (g === 'H4' || q.hitl_type === 'acceptance_release') return { cat: 'accept', sub: 'accept', label: KIND_BY_ID.accept.label };
-  if (g === 'H1') return { cat: 'bug', sub: 'bug', label: KIND_BY_ID.bug.label };
-  if (g === 'GATE' || /denied request/.test(q.title || '')) return { cat: 'denied', sub: 'denied', label: KIND_BY_ID.denied.label };
-  if (g === 'H6' || /needs a person/.test(q.title || '')) {
-    const m = /\((\w+)\)\s*$/.exec(q.title || '');
-    return stuck(m ? m[1] : (r && r.error_code));
-  }
-  if (q.hitl_type === 'triage_decision') return { cat: 'triage', sub: 'triage', label: KIND_BY_ID.triage.label };
-  return { cat: 'other', sub: 'other', label: KIND_BY_ID.other.label };
-}
 function qTitle(q, a) {
   const short = a.ref || (a.run && a.run.run_id) || '';
   return String(q.title || '').replace(/<id>/g, short || '…');
@@ -1281,6 +1245,8 @@ function ensureGraphFrame() {
     if (ev.data && ev.data.type === 'wb-graph-ready') {
       graphReady = true;
       syncGraph();
+    } else if (ev.data && ev.data.type === 'wb-graph-changed') {
+      if (window.WBData && typeof window.WBData.changed === 'function') window.WBData.changed();
     }
   });
   pane.replaceChildren(graphFrame);
@@ -1336,8 +1302,7 @@ OL.onPick(key => {
   if (ui.collapsed[key]) { ui.collapsed[key] = false; changed = true; }
   if (changed) { save(); renderContent(); el = find(); }
   if (!el) return;
-  const off = el.classList.contains('sub') ? 32 : 0;
-  scroller.scrollTo({ top: scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top - off, behavior: 'smooth' });
+  scroller.scrollTo({ top: scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top, behavior: 'smooth' });
 });
 function spy() {
   cancelAnimationFrame(spyRaf);
@@ -1455,6 +1420,10 @@ function renderAgentExecCards(w, a) {
   const actBtns = buildAgentActionsCard(a, '执行操作', false);
   if (actBtns) w.append(actBtns);
 }
+function buildWorkItemActionsOpts(wi) {
+  const blockingAgent = (wi.agents || []).find(a => a && a.run && !['queued', 'waiting', 'interrupted'].includes(a.run.status));
+  return blockingAgent ? { run: blockingAgent.run, work_item: wi } : { work_item: wi };
+}
 function renderWorkItemDetail(box, wi) {
   const prevKey = box.dataset.key, scroll = box.scrollTop;
   const w = h('div', { class: 'dwrap' });
@@ -1500,7 +1469,7 @@ function renderWorkItemDetail(box, wi) {
   if (wi.agents && wi.agents.length) {
     for (const a of wi.agents) renderAgentExecCards(w, a);
   }
-  const abox = WBActions.buttons(null, { work_item: wi });
+  const abox = WBActions.buttons(null, buildWorkItemActionsOpts(wi));
   if (abox.querySelector('button')) w.append(card('工作项操作', null, abox));
   box.replaceChildren(w);
   box.dataset.key = 'wi:' + wi.id;

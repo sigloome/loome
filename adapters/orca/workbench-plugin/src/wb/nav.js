@@ -68,8 +68,19 @@
   let consume;
   const channel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('loome-workbench-writes') : null;
   if (isEmbed) {
+    const parentOrigin = (typeof location !== 'undefined' && location.origin && location.origin !== 'null') ? location.origin : '*';
     window.WBData = {
-      changed(broadcast = true) { if (broadcast) channel?.postMessage('changed'); return Promise.resolve(latest); },
+      changed(broadcast = true) {
+        if (broadcast) {
+          try { channel?.postMessage('changed'); } catch (e) { /* opaque origin */ }
+          try {
+            if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+              window.parent.postMessage({ type: 'wb-graph-changed' }, parentOrigin);
+            }
+          } catch (e) { /* ignore */ }
+        }
+        return Promise.resolve(latest || true);
+      },
       poll() { return Promise.resolve(latest); },
       watch(fn) { consume = fn; if (latest) consume(latest); },
     };
