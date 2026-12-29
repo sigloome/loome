@@ -705,7 +705,7 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
     norm_owner = store_model.normalize_actor(owner, aliases)
     norm_trusted = (
         [store_model.normalize_actor(t, aliases) or t for t in trusted_requesters]
-        if trusted_requesters is not None else None
+        if trusted_requesters is not None and not isinstance(trusted_requesters, (str, bytes)) else None
     )
     for key, wanted in rule["when"].items():
         if key == "text_any":
