@@ -418,7 +418,7 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         self.assertEqual(gate_item["denials"][0]["kind"], "push")
         self.assertEqual(gate_item["denials"][0]["class"], "GATE")
 
-        # Must-Fix #1: fail_code='review_malformed' must beat review_info['review_status']='failed' -> ops_error
+        # `review_*` fail_code takes precedence over generic review_info['review_status']='failed' -> ops_error
         h4_ops = items_helper.h4(
             row, str(repo), base_sha,
             applied={"ok": False, "code": "review_malformed", "detail": "invalid json"},
@@ -432,8 +432,21 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         self.assertEqual(h4_ops["review"]["code"], "review_malformed")
         self.assertTrue(h4_ops["review"]["reason"])
 
+        # Non-review Stage B failure detail does not leak onto a clean review object
+        h4_stage_b = items_helper.h4(
+            row, str(repo), base_sha,
+            applied={"ok": False, "code": "push_failed", "detail": "remote rejected push"},
+            outcome=run_outcome.clean({
+                "outcome": "done", "summary": "Added new_mod", "done": ["new_mod.py"], "left": [], "needs": [],
+            }),
+            human_review_required=True,
+            review_info={"review_status": "clean", "review_path": None},
+        )
+        self.assertEqual(h4_stage_b["review"]["status"], "pass")
+        self.assertNotIn("detail", h4_stage_b["review"])
+
     def test_should_defer_wake_handles_done_rework_and_excludes_stopped_custody(self) -> None:
-        """[Must-Fix #4] `_should_defer_wake` defers `done` runs with pending H4 rework and ignores `stopped` custody."""
+        """`_should_defer_wake` defers `done` runs with pending H4 rework and ignores `stopped` custody."""
         repo, _base, _tip, h4_done = self._seed_settled_h4_run(run_id="run-wake-done", wi_ref="WI-wake-done")
         self.store.transition("run-wake-done", ["ready"], "done")
         hitl.answer(self.sr, h4_done["id"], "rework", text="Fix done run", by="owner")
@@ -447,6 +460,96 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         self.store.set_fields("run-wake-stop", start_args=sa_stop)
         hitl.answer(self.sr, h4_stop["id"], "rework", text="Stopped run", by="owner")
         self.assertFalse(autopilot._should_defer_wake(self.sr, self.store.get_run("run-wake-stop")))
+
+    def test_h4_rework_no_target_plain_workspace_consumes_h4_and_stops_wake_deferral(self) -> None:
+        """H4 rework on a plain-workspace run with no target repo/branch marks H4 consumed,
+        clears `rework_requested`, records ops_recovery, and stops infinite wake deferral."""
+        ws_dir = self.tmp / "plain-ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        self.store.create_run(
+            "run-plain-rw",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-plain-rw",
+            worktree=str(ws_dir),
+            branch=None,
+            start_args={
+                "cwd": str(ws_dir),
+                "autopilot": {
+                    "item": {"id": "WI-plain-rw", "alias": "WI-plain-rw", "title": "Plain ws task", "repos": []},
+                    "plain_workspace": True,
+                    "processed": "ready",
+                },
+            },
+        )
+        h4 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Branch ready for WI-plain-rw",
+            body="Plain workspace output ready",
+            choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-plain-rw"},
+            gate="H4",
+            human_review_required=True,
+            work_item_id="WI-plain-rw",
+            run_id="run-plain-rw",
+            now=NOW - dt.timedelta(hours=1),
+        )
+        rc, res = self._run_cli("hitl", "answer", h4["id"], "rework", "--text", "Adjust report", "--by", "owner")
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(autopilot._should_defer_wake(self.sr, self.store.get_run("run-plain-rw")))
+
+        out = autopilot.tick(
+            self.sr,
+            now=NOW,
+            reader=self.reader,
+            sched_cfg=SCHED,
+            hitl_ctx={"outlets": []},
+            launcher=lambda _a, _r: 0,
+            resolve_repo=lambda _name: None,
+        )
+        self.assertTrue(hitl.get(self.sr, h4["id"])["consumed"], out)
+        row_after = self.store.get_run("run-plain-rw")
+        self.assertNotIn("rework_requested", row_after["start_args"]["autopilot"])
+        self.assertFalse(autopilot._should_defer_wake(self.sr, row_after))
+        skipped = out.get("rework_skipped") or []
+        self.assertTrue(any(s.get("run_id") == "run-plain-rw" and s.get("reason") == "no_target" for s in skipped), out)
+        ops_events = hitl.list_ops_recovery(self.sr)
+        self.assertTrue(
+            any(
+                e.get("code") == "rework_no_target" and (e.get("binding") or {}).get("run_id") == "run-plain-rw"
+                for e in ops_events
+            ),
+            ops_events,
+        )
+
+    def test_h4_rework_resets_exhausted_auto_continue_attempts(self) -> None:
+        """H4 rework clears exhausted `auto_continue_attempts` so the reworked run gets a fresh continuation cycle."""
+        repo, _base, _tip, h4 = self._seed_settled_h4_run(
+            run_id="run-rw-ac-reset", wi_ref="WI-rw-ac-reset", branch="autopilot/WI-rw-ac-reset",
+        )
+        row = self.store.get_run("run-rw-ac-reset")
+        sa = dict(row["start_args"])
+        sa["autopilot"]["auto_continue_attempts"] = 3
+        sa["autopilot"]["auto_continue_stopped"] = {"reason": "max_retries_exhausted"}
+        self.store.set_fields("run-rw-ac-reset", start_args=sa)
+
+        rc, res = self._run_cli("hitl", "answer", h4["id"], "rework", "--text", "Retry with fix", "--by", "owner")
+        self.assertEqual(rc, 0, res)
+
+        out = autopilot.tick(
+            self.sr,
+            now=NOW,
+            reader=self.reader,
+            sched_cfg=SCHED,
+            hitl_ctx={"outlets": []},
+            launcher=lambda _a, _r: 0,
+            resolve_repo=lambda name: repo if name == "loome" else None,
+        )
+        row_after = self.store.get_run("run-rw-ac-reset")
+        ap_after = row_after["start_args"]["autopilot"]
+        self.assertNotIn("auto_continue_attempts", ap_after, out)
+        self.assertNotIn("auto_continue_stopped", ap_after, out)
 
 
 class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
@@ -484,6 +587,8 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
                     "cleaned": True,
                     "brought_back_shas": {str(repo): tip_sha},
                     "auto_accept": {"last_code": "rebase_conflict", "escalated_reason": "non_retryable:rebase_conflict"},
+                    "auto_continue_attempts": 3,
+                    "auto_continue_stopped": {"reason": "max_retries_exhausted"},
                 },
             },
         )
@@ -522,6 +627,8 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         ap = row["start_args"]["autopilot"]
         self.assertEqual(ap.get("last_continue_reason"), "rebase_conflict")
         self.assertTrue(ap.get("allow_rebase_update"))
+        self.assertNotIn("auto_continue_attempts", ap)
+        self.assertNotIn("auto_continue_stopped", ap)
 
     def test_stale_escalated_review_malformed_requeues_ready_run(self) -> None:
         repo, _bare, base_sha = _init_repo_with_origin(self.tmp, name="loome-rm")
@@ -639,7 +746,7 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertEqual(heal3["code"], "main_dirty")
         self.assertTrue((repo2 / "untracked.txt").is_file())
 
-        # Case 4: _settle_self_apply_result preserves main_sync_failed:<code when heal fails (Must-Fix #2)
+        # Case 4: _settle_self_apply_result preserves main_sync_failed:<code> when heal fails
         branch_dirty = "autopilot/WI-mns-dirty"
         tip_dirty = _create_feature_branch(repo2, branch_dirty, filename="dirty_feat.txt")
         self.store.create_run(
@@ -970,7 +1077,7 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertFalse(any(r.get("run_id") == "run-lg-1" for r in out2["requeued"]), out2)
 
     def test_reconciler_respects_auto_continue_disabled_for_rebase_conflict(self) -> None:
-        """[Must-Fix #5] When auto_continue.enabled is False, reconciler does not close H4 or spawn rebase agent."""
+        """When auto_continue.enabled is False, reconciler does not close H4 or spawn rebase agent."""
         (self.sr / "config" / "autopilot.json").write_text(
             json.dumps({"enabled": True, "auto_continue": {"enabled": False, "max_attempts": 3}}),
             encoding="utf-8",
@@ -996,6 +1103,8 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
                     "cleaned": True,
                     "brought_back_shas": {str(repo): tip_sha},
                     "auto_accept": {"last_code": "rebase_conflict", "escalated_reason": "non_retryable:rebase_conflict"},
+                    "auto_continue_attempts": 3,
+                    "auto_continue_stopped": {"reason": "max_retries_exhausted"},
                 },
             },
         )
@@ -1020,6 +1129,109 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertEqual(hitl.get(self.sr, h4["id"])["status"], "open", out)
         self.assertEqual(self.store.get_run("run-ac-off")["status"], "ready")
         self.assertFalse(any(r.get("run_id") == "run-ac-off" for r in out["requeued"]))
+
+    def test_superseded_orphan_skips_when_newer_ready_sibling_is_in_progress_or_pending(self) -> None:
+        """Pass 2 does not resurrect an older superseded ready run when a newer ready sibling
+        is pending self-apply, freshly requeued (`not processed`), waiting on backoff (`next_retry_at`),
+        or strictly newer and non-abandoned."""
+        repo, _bare, base_sha = _init_repo_with_origin(self.tmp, name="loome-sup-sib")
+
+        cases = [
+            ("self-apply-pending", {"processed": "ready", "self_apply_pending": True}, NOW - dt.timedelta(hours=4)),
+            ("unprocessed-requeued", {"cleaned": True}, NOW - dt.timedelta(hours=4)),
+            (
+                "backoff-retry",
+                {"processed": "ready", "auto_accept": {"next_retry_at": autopilot._iso(NOW + dt.timedelta(minutes=5))}},
+                NOW - dt.timedelta(hours=4),
+            ),
+            ("newer-ready", {"processed": "ready"}, NOW - dt.timedelta(hours=1)),
+        ]
+        for suffix, sibling_ap_extra, new_created in cases:
+            wi_ref = f"WI-sib-{suffix}"
+            old_branch = f"autopilot/{wi_ref}-old"
+            new_branch = f"autopilot/{wi_ref}-new"
+            old_tip = _create_feature_branch(repo, old_branch, filename=f"{suffix}-old.txt")
+            new_tip = _create_feature_branch(repo, new_branch, filename=f"{suffix}-new.txt")
+            old_rid = f"run-old-{suffix}"
+            new_rid = f"run-new-{suffix}"
+
+            self.store.create_run(
+                old_rid,
+                kind="background",
+                status="ready",
+                work_item_ref=wi_ref,
+                worktree=str(self.sr / "autopilot" / "worktrees" / f"gone-{old_rid}"),
+                branch=old_branch,
+                start_args={
+                    "autopilot": {
+                        "item": {"id": wi_ref, "alias": wi_ref, "title": f"Case {suffix}", "repos": ["loome"]},
+                        "repo": str(repo),
+                        "base": base_sha,
+                        "base_branch": "main",
+                        "branch": old_branch,
+                        "processed": "ready",
+                        "cleaned": True,
+                        "brought_back_shas": {str(repo): old_tip},
+                    },
+                },
+            )
+            self.store.create_run(
+                new_rid,
+                kind="background",
+                status="ready",
+                work_item_ref=wi_ref,
+                worktree=str(self.sr / "autopilot" / "worktrees" / f"gone-{new_rid}"),
+                branch=new_branch,
+                start_args={
+                    "autopilot": {
+                        "item": {"id": wi_ref, "alias": wi_ref, "title": f"Case {suffix}", "repos": ["loome"]},
+                        "repo": str(repo),
+                        "base": base_sha,
+                        "base_branch": "main",
+                        "branch": new_branch,
+                        "brought_back_shas": {str(repo): new_tip},
+                        **sibling_ap_extra,
+                    },
+                },
+            )
+            with self.store._connect() as conn:
+                conn.execute("UPDATE runs SET created_at = ? WHERE run_id = ?", (autopilot._iso(NOW - dt.timedelta(hours=4)), old_rid))
+                conn.execute("UPDATE runs SET created_at = ? WHERE run_id = ?", (autopilot._iso(new_created), new_rid))
+            h_old = hitl.open_item(
+                self.sr,
+                hitl_type="acceptance_release",
+                title=f"Branch ready for {wi_ref} (old)",
+                body="Superseded card",
+                choices=["accept", "rework"],
+                origin={"kind": "run", "mode": "question", "run_id": old_rid},
+                gate="H4",
+                human_review_required=True,
+                work_item_id=wi_ref,
+                run_id=old_rid,
+                now=NOW - dt.timedelta(hours=3),
+            )
+            hitl.close_item(self.sr, h_old["id"], reason="superseded", by="autopilot", now=NOW - dt.timedelta(hours=2))
+
+        out = {"requeued": [], "reconciled": [], "closed_questions": [], "warnings": []}
+        autopilot._reconcile_historical_stalls(
+            self.sr,
+            self.store,
+            SCHED,
+            out,
+            NOW,
+            resolve_repo=lambda name: repo if name == "loome" else None,
+        )
+        for suffix, _extra, _new_created in cases:
+            old_rid = f"run-old-{suffix}"
+            self.assertFalse(
+                any(r.get("run_id") == old_rid for r in out["requeued"]),
+                f"older superseded run {old_rid} should not be resurrected when newer ready sibling exists: {out}",
+            )
+            self.assertEqual(
+                self.store.get_run(old_rid)["start_args"]["autopilot"].get("processed"),
+                "ready",
+                old_rid,
+            )
 
 
 class CrossProjectWorkItemsTests(BaseIsolatedTest):
@@ -1481,7 +1693,7 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertEqual(exit_code, delivery_mod.EXIT_CONFLICT)
 
     def test_batch_recommend_record_handlers_and_fail_closed_guards(self) -> None:
-        """[Must-Fix #6 & #7] Cover work_item (eligible + blocked), telemetry_cluster, H4, chat_thread,
+        """Cover work_item (eligible, blocked, missing inputs), telemetry_cluster, H4, chat_thread,
         failure_escalation, unknown record, and deferred_tool fail-closed guards."""
         db = data_mod.Data(self.db_path, no_sync=True)
         q = work_items_mod.WorkItems(db, "loome", None)
@@ -1539,6 +1751,25 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
                 "record_kind": "work_item",
                 "ref": wi_ok_id,
                 "blocked": {"accept": "needs_repro"},
+                "repos": ["loome"],
+            },
+            now=NOW,
+        )
+
+        # 2b. work_item record requiring human inputs (`origin.inputs[rec_choice]`) -> MUST BE SKIPPED
+        h_wi_inputs = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Accept missing priority",
+            body="Suggested: accept (needs priority)",
+            choices=["accept", "defer"],
+            recommended="accept",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "blocked": {},
+                "inputs": {"accept": ["priority"]},
                 "repos": ["loome"],
             },
             now=NOW,
@@ -1642,6 +1873,7 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertIn("python3 -B ~/.loome/core/delivery-workflow/delivery.py hitl batch-recommend", ddata["next_command"])
         skipped = {s["id"]: s["reason"] for s in ddata["skipped"]}
         self.assertEqual(skipped[h_wi_blocked["id"]], "decision_blocked:needs_repro")
+        self.assertEqual(skipped[h_wi_inputs["id"]], "missing_inputs:priority")
         self.assertEqual(skipped[h_h4["id"]], "acceptance_requires_human")
         self.assertEqual(skipped[h_chat["id"]], "external_outbound_reply")
         self.assertEqual(skipped[h_fe["id"]], "failure_escalation")
@@ -1661,7 +1893,7 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertEqual(tel_after["status"], "archived")
         self.assertIn("batch_recommend", hitl.get(self.sr, h_tel["id"])["answer_meta"])
 
-        for refused_id in (h_wi_blocked["id"], h_h4["id"], h_chat["id"], h_fe["id"], h_unknown_rec["id"], h_deferred["id"]):
+        for refused_id in (h_wi_blocked["id"], h_wi_inputs["id"], h_h4["id"], h_chat["id"], h_fe["id"], h_unknown_rec["id"], h_deferred["id"]):
             self.assertEqual(hitl.get(self.sr, refused_id)["status"], "open", refused_id)
 
 

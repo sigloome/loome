@@ -3713,6 +3713,11 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
         blocked = origin.get("blocked")
         if isinstance(blocked, dict) and rec_choice in blocked:
             return False, f"decision_blocked:{blocked[rec_choice]}", None
+        inputs = origin.get("inputs")
+        if isinstance(inputs, dict) and inputs.get(rec_choice):
+            req = inputs[rec_choice]
+            req_list = [str(x) for x in req] if isinstance(req, (list, tuple, set)) else [str(req)]
+            return False, f"missing_inputs:{','.join(req_list)}", None
         return True, None, {"kind": "work_item", "choice": rec_choice, "answers": []}
 
     if origin.get("kind") == "record" and origin.get("record_kind") == "telemetry_cluster":
@@ -4064,13 +4069,19 @@ def run_hitl(a, *, warnings: list[str] | None = None):
             superseded_closed: list[str] = []
             errors: list[dict] = []
             auto_rework = not bool(getattr(a, "no_auto_rework", False))
+            choice_norm = (a.choice or "").strip()
             for child in grp["items"]:
                 cid = child["item_id"]
                 try:
                     child_item = hitl_items.get(sr, cid)
                     child_meta = None
                     rw_payload = None
-                    if a.choice == "rework" and acceptance.is_h4_item(child_item) and child_item.get("status") == "open":
+                    if (
+                        choice_norm == "rework"
+                        and acceptance.is_h4_item(child_item)
+                        and not (child_item.get("origin") or {}).get("post_merge_sha")
+                        and child_item.get("status") == "open"
+                    ):
                         rw_payload = _build_h4_rework_payload(
                             sr, child_item, text=a.text, by=a.by, auto_rework=auto_rework,
                         )
@@ -4082,7 +4093,7 @@ def run_hitl(a, *, warnings: list[str] | None = None):
                         _persist_run_rework_requested(sr, rw_payload.get("run_id"), rw_payload)
                         res["rework_requested"] = rw_payload
                     answered.append({"id": cid, "work_item_ref": child.get("work_item_ref"), "result": res})
-                    if a.choice in ("accept", "rework") and child.get("superseded_ids"):
+                    if choice_norm in ("accept", "rework") and child.get("superseded_ids"):
                         superseded_closed.extend(_close_superseded_h4(sr, child.get("superseded_ids") or [], a.by))
                 except hitl_items.HitlError as exc:
                     errors.append({
@@ -4131,7 +4142,7 @@ def run_hitl(a, *, warnings: list[str] | None = None):
                 for child in grp["items"]:
                     if child["item_id"] == item["id"]:
                         superseded_for_child = list(child.get("superseded_ids") or [])
-            if choice_norm == "rework":
+            if choice_norm == "rework" and not (item.get("origin") or {}).get("post_merge_sha"):
                 rw_payload = _build_h4_rework_payload(
                     sr, item, text=a.text, by=a.by,
                     auto_rework=not bool(getattr(a, "no_auto_rework", False)),

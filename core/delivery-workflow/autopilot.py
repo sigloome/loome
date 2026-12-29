@@ -3777,6 +3777,13 @@ def _answered_h4_rework(
         for row in _target_rows(store, st, run_ids):
             rw_ap = _ap(_sa(row)).get("rework_requested")
             if isinstance(rw_ap, dict) and row["run_id"] not in by_run:
+                rw_hid = rw_ap.get("hitl_id")
+                if rw_hid:
+                    try:
+                        if _is_protected_h4(hitl.get(sr, str(rw_hid))):
+                            continue
+                    except hitl.HitlError:
+                        pass
                 by_run[row["run_id"]] = []
 
     excluded_custody = ("abandoned", "releasing", "released", "stopped")
@@ -3824,6 +3831,32 @@ def _answered_h4_rework(
 
         targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
         if not targets:
+            if _is_plain_workspace(row, ap) or resolve_repo is not None:
+                if isinstance(ap.get("rework_requested"), dict):
+                    next_sa_clr = copy.deepcopy(sa)
+                    _ap(next_sa_clr).pop("rework_requested", None)
+                    store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa_clr)
+                for h in h4_list:
+                    hitl.mark_consumed(sr, h["id"])
+                try:
+                    hitl.record_ops_recovery(
+                        sr,
+                        code="rework_no_target",
+                        title=f"H4 rework skipped: no target repo/branch for {row.get('work_item_ref') or rid}",
+                        detail="Run has no resolvable target repository or branch (e.g. plain workspace).",
+                        source="h4_rework",
+                        action="manual_recovery",
+                        work_item_id=row.get("work_item_ref"),
+                        run_id=rid,
+                        now=now,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
+                out.setdefault("rework_skipped", []).append({
+                    "run_id": rid,
+                    "hitl_id": latest_h4["id"] if latest_h4 else None,
+                    "reason": "no_target",
+                })
             out["warnings"].append(f"{rid}: h4 rework skipped (no target repository/branch)")
             continue
         if _all_branches_merged_into_base(targets):
@@ -3938,9 +3971,10 @@ def _answered_h4_rework(
         }
         for stale_key in (
             "processed", "accepted", "pre_review", "review", "reviews", "safety_paths", "auto_accept",
-            "auto_continue_stopped", "auto_continue_blocked_reason", "auto_continue_not_resumable",
-            "auto_continue_history", "h4_recovery_requeued", "cleaned", "save", "hold_messages",
-            "denials_gate_raised", "rework_requested", "reconciler_attempts",
+            "auto_continue_attempts", "auto_continue_stopped", "auto_continue_blocked_reason",
+            "auto_continue_not_resumable", "auto_continue_history", "h4_recovery_requeued",
+            "cleaned", "save", "hold_messages", "denials_gate_raised", "rework_requested",
+            "reconciler_attempts",
         ):
             next_ap.pop(stale_key, None)
 
@@ -5443,7 +5477,6 @@ def _auto_heal_main_not_synced(
     repo: str | Path,
     *,
     sr: Path | None = None,
-    repo_name: str | None = None,
 ) -> dict[str, Any]:
     """Safely fast-forward local `main` to `origin/main` when the checkout is on `main` and clean.
 
@@ -5459,7 +5492,7 @@ def _auto_heal_main_not_synced(
     if not repo_path.is_dir():
         return {"ok": False, "code": "repo_missing", "detail": f"missing repo {repo_path}"}
 
-    lock_path = (Path(sr) / "autopilot" / "self-apply.lock") if sr is not None else None
+    lock_path = _self_apply_lock_path(sr) if sr is not None else None
 
     def _verify_clean_main() -> dict[str, Any] | None:
         head = _git(repo_path, "symbolic-ref", "--short", "-q", "HEAD")
@@ -5584,8 +5617,9 @@ def _reconcile_historical_stalls(
         next_ap["resume"] = {"prompt_file": prompt_path, "reason": "restart", "auto_continue": True}
         for stale_key in (
             "processed", "accepted", "pre_review", "review", "reviews", "safety_paths", "auto_accept",
-            "auto_continue_stopped", "auto_continue_blocked_reason", "auto_continue_not_resumable",
-            "auto_continue_history", "h4_recovery_requeued", "cleaned", "save", "hold_messages",
+            "auto_continue_attempts", "auto_continue_stopped", "auto_continue_blocked_reason",
+            "auto_continue_not_resumable", "auto_continue_history", "h4_recovery_requeued",
+            "cleaned", "save", "hold_messages",
         ):
             next_ap.pop(stale_key, None)
         ok = store.transition(
@@ -5728,7 +5762,7 @@ def _reconcile_historical_stalls(
                 continue
             healed_all = True
             for t in targets:
-                res = _auto_heal_main_not_synced(t["repo"], sr=sr, repo_name=t.get("name"))
+                res = _auto_heal_main_not_synced(t["repo"], sr=sr)
                 if not res.get("ok"):
                     healed_all = False
                     out["warnings"].append(
@@ -5817,6 +5851,7 @@ def _reconcile_historical_stalls(
             ):
                 continue
             src_created = str(row.get("created_at") or "")
+            src_dt = _parse_iso_utc(src_created)
             has_successor = False
             for other in all_runs_by_wi.get(wi, ()):
                 if other["run_id"] == rid:
@@ -5827,9 +5862,21 @@ def _reconcile_historical_stalls(
                 if other.get("status") in ("queued", "running", "waiting", "interrupted"):
                     has_successor = True
                     break
-                if o_ap.get("applied") or o_ap.get("accepted"):
+                if o_ap.get("applied") or o_ap.get("accepted") or o_ap.get("custody") in ("releasing", "released"):
                     has_successor = True
                     break
+                if other.get("status") == "ready" and o_ap.get("custody") not in excluded_custody:
+                    if (
+                        o_ap.get("self_apply_pending")
+                        or not o_ap.get("processed")
+                        or bool((o_ap.get("auto_accept") or {}).get("next_retry_at"))
+                    ):
+                        has_successor = True
+                        break
+                    other_dt = _parse_iso_utc(other.get("created_at"))
+                    if src_dt is not None and other_dt is not None and other_dt > src_dt:
+                        has_successor = True
+                        break
                 if src_created and _is_progressed_sibling(
                     other, src_run_id=rid, src_created=src_created, src_status="ready",
                 ):
@@ -5855,7 +5902,7 @@ def _reconcile_historical_stalls(
                 detail=str(sup_item.get("body") or ""), h4_to_close=None,
             )
         elif rec_code == "main_not_synced":
-            if all(_auto_heal_main_not_synced(t["repo"], sr=sr, repo_name=t.get("name")).get("ok") for t in targets):
+            if all(_auto_heal_main_not_synced(t["repo"], sr=sr).get("ok") for t in targets):
                 _requeue_ready_eval(
                     row, sa, ap, attempt_key="superseded_orphan", cur_head=cur_head, h4_to_close=None,
                 )
@@ -11256,7 +11303,7 @@ def _settle_self_apply_result(
         if action in ("retry_backoff", "retry_rebase"):
             heal_failed: dict | None = None
             if failure_res.get("code") == "main_not_synced" and target.get("repo"):
-                heal = _auto_heal_main_not_synced(target["repo"], sr=sr, repo_name=target.get("name"))
+                heal = _auto_heal_main_not_synced(target["repo"], sr=sr)
                 if not heal.get("ok"):
                     heal_failed = heal
             if heal_failed is not None:
