@@ -46,7 +46,7 @@ if str(LOOME_ROOT) not in sys.path:
 
 from core.store import model as store_model  # noqa: E402
 
-CORE_SOURCES = ("bot", "chat", "manual", "tapd", "gitlab", "ext-suite", "telemetry", "self-proposed", "other")
+CORE_SOURCES = ("bot", "chat", "manual", "telemetry", "self-proposed", "other")
 BUCKETS = store_model.WORK_ITEM_BUCKETS
 DEFAULT_BUCKET = "work"
 VIEWS = ("triage", "ready", "waiting", "snoozed", "future", "telemetry", "suggestions", "archived", "prep", "decide")
