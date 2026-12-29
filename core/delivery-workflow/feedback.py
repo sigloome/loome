@@ -1027,9 +1027,7 @@ def reconcile(
     backlog_review_count = sum(backlog_counts.values())
     pending_review_count = sum(a["count"] for a in next_actions if a["action"] not in BACKLOG_ACTIONS)
     enabled_stages = {s: stages[s]["mode"] for s in pipeline_mod.STAGES if stages[s]["mode"] != "off"}
-    triggers_gc_removed = signals_mod.gc_trigger_files(
-        sr, now=(now_dt.timestamp() if now_dt is not None else None)
-    )
+    triggers_gc_removed = int(trigger_pruned.get("removed_files") or 0)
 
     pending_drafts = [
         {
