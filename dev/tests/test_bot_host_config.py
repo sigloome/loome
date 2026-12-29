@@ -55,7 +55,7 @@ class BotHostConfigTests(unittest.TestCase):
 
     def test_defaults_disabled(self) -> None:
         cfg = autopilot_config.load(self.sr)
-        self.assertEqual(cfg["bot"], {"enabled": False, "enabled_hosts": []})
+        self.assertEqual(cfg["bot"], {"enabled": None, "enabled_hosts": []})
         status = autopilot_config.bot_status(self.sr, hostname="workstation.local")
         self.assertFalse(status["enabled"])
         self.assertEqual(status["host"], "workstation")
@@ -73,7 +73,7 @@ class BotHostConfigTests(unittest.TestCase):
         self.assertEqual(status["reason"], "enabled_by_config")
 
     def test_enabled_hosts_allowlist_and_normalization(self) -> None:
-        self._write_cfg({"bot": {"enabled": False, "enabled_hosts": ["MacMini.local"]}})
+        self._write_cfg({"bot": {"enabled_hosts": ["MacMini.local"]}})
         on_mini = autopilot_config.bot_status(self.sr, hostname="macmini")
         self.assertTrue(on_mini["enabled"])
         self.assertEqual(on_mini["reason"], "enabled_by_host_allowlist")
@@ -81,11 +81,23 @@ class BotHostConfigTests(unittest.TestCase):
         self.assertFalse(on_mbp["enabled"])
         self.assertEqual(on_mbp["reason"], "disabled_host_not_allowed")
 
+    def test_explicit_enabled_false_kill_switch_overrides_allowlist(self) -> None:
+        self._write_cfg({"bot": {"enabled": False, "enabled_hosts": ["macmini"]}})
+        status = autopilot_config.bot_status(self.sr, hostname="macmini")
+        self.assertFalse(status["enabled"])
+        self.assertEqual(status["reason"], "disabled_by_config")
+
+    def test_raw_dict_invalid_bot_or_enabled_hosts_fails_closed(self) -> None:
+        for bad in ({"bot": None}, {"bot": {"enabled": True, "enabled_hosts": None}}):
+            status = autopilot_config.bot_status(bad, hostname="macmini")
+            self.assertFalse(status["enabled"])
+            self.assertTrue(status["reason"].startswith("invalid_config"))
+
     def test_enabled_hosts_overrides_enabled_true_fail_closed(self) -> None:
-        # Protects primary MacBook Pro if a config with enabled=true is copied over.
+        # Protects primary laptop if a config with enabled=true is copied over.
         self._write_cfg({"bot": {"enabled": True, "enabled_hosts": ["macmini"]}})
         self.assertTrue(autopilot_config.is_bot_enabled(self.sr, hostname="macmini.local"))
-        status = autopilot_config.bot_status(self.sr, hostname="Sigloo-workstation.local")
+        status = autopilot_config.bot_status(self.sr, hostname="primary-laptop.local")
         self.assertFalse(status["enabled"])
         self.assertEqual(status["reason"], "disabled_host_not_allowed")
 
@@ -169,7 +181,7 @@ class BotLaunchdGateTests(unittest.TestCase):
             )
             self.assertTrue(ok_non_bot["ok"])
 
-        self._write_cfg({"bot": {"enabled": False, "enabled_hosts": ["macmini"]}})
+        self._write_cfg({"bot": {"enabled_hosts": ["macmini"]}})
         with patch.dict(os.environ, {"LOOME_HOST": "macmini"}):
             ok_bot = self.mgr.install_agent(
                 "com.loome.bot.dws",

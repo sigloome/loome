@@ -101,7 +101,7 @@ DEFAULTS: dict[str, Any] = {
     # Per-host channel bot gate (WI-961b74aa): disabled by default so primary machines
     # do not connect to the same bot channel and compete for stream messages.
     "bot": {
-        "enabled": False,
+        "enabled": None,
         "enabled_hosts": [],
     },
 }
@@ -369,11 +369,11 @@ def load(state_root: Path | str) -> dict[str, Any]:
 
 
 def normalize_host(name: str | None) -> str:
-    """Normalize a hostname for case-insensitive matching (strips whitespace, trailing dot and `.local`)."""
+    """Normalize a hostname for case-insensitive matching (strips whitespace, trailing dots and `.local`)."""
     raw = str(name or "").strip().rstrip(".").lower()
     if raw.endswith(".local"):
         raw = raw[: -len(".local")]
-    return raw
+    return raw.rstrip(".")
 
 
 def current_host() -> str:
@@ -390,17 +390,18 @@ def bot_status(
     """Evaluate whether the channel bot is enabled on `hostname` (default: local host).
 
     Rules (fail-closed to prevent dual-host stream contention):
-    - If `bot.enabled_hosts` is non-empty, the bot is enabled ONLY when the normalized host
-      appears in `bot.enabled_hosts` (even if `bot.enabled` is true).
-    - Otherwise, the bot follows `bot.enabled` (default `False`).
+    - An explicit `bot.enabled: false` always disables the bot (kill switch), even if the
+      current host appears in `bot.enabled_hosts`.
+    - Otherwise, if `bot.enabled_hosts` is non-empty, the bot is enabled ONLY when the
+      normalized host appears in `bot.enabled_hosts`.
+    - Otherwise, the bot follows `bot.enabled` (disabled by default when unset/`None`).
     """
     host = normalize_host(hostname) if hostname is not None else current_host()
     if isinstance(cfg_or_state_root, dict):
         cfg = cfg_or_state_root
     else:
         cfg = load(cfg_or_state_root)
-    raw_bot = cfg.get("bot")
-    if raw_bot is not None and not isinstance(raw_bot, dict):
+    if "bot" in cfg and not isinstance(cfg["bot"], dict):
         return {
             "enabled": False,
             "host": host,
@@ -408,8 +409,8 @@ def bot_status(
             "enabled_hosts": [],
             "reason": "invalid_config: 'bot' must be a dict",
         }
-    bot_cfg = raw_bot or {}
-    if "enabled" in bot_cfg and not isinstance(bot_cfg["enabled"], bool):
+    bot_cfg = cfg.get("bot") or {}
+    if "enabled" in bot_cfg and bot_cfg["enabled"] is not None and not isinstance(bot_cfg["enabled"], bool):
         return {
             "enabled": False,
             "host": host,
@@ -417,9 +418,9 @@ def bot_status(
             "enabled_hosts": [],
             "reason": "invalid_config: 'bot.enabled' must be bool",
         }
-    configured_enabled = bool(bot_cfg.get("enabled", False))
-    raw_hosts = bot_cfg.get("enabled_hosts")
-    if raw_hosts is not None and not isinstance(raw_hosts, list):
+    raw_enabled = bot_cfg.get("enabled")
+    configured_enabled = bool(raw_enabled) if raw_enabled is not None else False
+    if "enabled_hosts" in bot_cfg and not isinstance(bot_cfg["enabled_hosts"], list):
         return {
             "enabled": False,
             "host": host,
@@ -427,6 +428,7 @@ def bot_status(
             "enabled_hosts": [],
             "reason": "invalid_config: 'bot.enabled_hosts' must be a list",
         }
+    raw_hosts = bot_cfg.get("enabled_hosts")
     hosts: list[str] = []
     for entry in raw_hosts or []:
         norm = normalize_host(entry) if isinstance(entry, str) else ""
@@ -439,7 +441,10 @@ def bot_status(
                 "reason": "invalid_config: 'bot.enabled_hosts' contains an invalid hostname",
             }
         hosts.append(norm)
-    if hosts:
+    if raw_enabled is False:
+        enabled = False
+        reason = "disabled_by_config"
+    elif hosts:
         if host and host in hosts:
             enabled = True
             reason = "enabled_by_host_allowlist"

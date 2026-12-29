@@ -84,13 +84,30 @@ _AUTOPILOT_CONFIG_CACHE: dict[Path, Any] = {}
 
 
 def _resolve_state_root(state_root: str | Path | None, *, home: str | Path | None = None) -> Path:
-    """Resolve the state root for bot gating (explicit arg -> $LOOME_STATE_ROOT -> <home>/.loome/local)."""
-    if state_root is not None:
-        return Path(state_root).expanduser()
+    """Resolve state root following documented order:
+    explicit arg -> $LOOME_STATE_ROOT -> <home>/.loome/config/loome.json state_root -> <home>/.loome/local.
+    Relative paths are resolved against <home>.
+    """
+    base = Path(home).expanduser() if home is not None else Path.home()
+    if state_root is not None and str(state_root).strip():
+        p = Path(str(state_root).strip()).expanduser()
+        return p if p.is_absolute() else base / p
     env_sr = os.environ.get("LOOME_STATE_ROOT", "").strip()
     if env_sr:
-        return Path(env_sr).expanduser()
-    base = Path(home).expanduser() if home is not None else Path.home()
+        p = Path(env_sr).expanduser()
+        return p if p.is_absolute() else base / p
+    loome_cfg = base / ".loome" / "config" / "loome.json"
+    if loome_cfg.parent.is_symlink() or loome_cfg.is_symlink():
+        raise ValueError(f"refusing symlinked loome config: {loome_cfg}")
+    if loome_cfg.is_file():
+        import json as _json
+        data = _json.loads(loome_cfg.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"invalid loome config: {loome_cfg}")
+        cfg_sr = data.get("state_root")
+        if isinstance(cfg_sr, str) and cfg_sr.strip():
+            p = Path(cfg_sr.strip()).expanduser()
+            return p if p.is_absolute() else base / p
     return base / ".loome" / "local"
 
 
