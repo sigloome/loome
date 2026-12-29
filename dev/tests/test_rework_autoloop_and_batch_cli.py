@@ -411,12 +411,30 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
 
         gate_item = items_helper.gate(
             row,
-            [{"tool": "Bash", "_class": "GATE", "source": "hook", "kind": "push", "command_prefix": "git push"}],
+            [
+                {
+                    "tool": "Bash",
+                    "_class": "GATE",
+                    "source": "hook",
+                    "kind": "push",
+                    "command_prefix": "git push",
+                    "path": "/tmp/example",
+                    "url": "https://example.invalid/push",
+                    "pattern": "git push*",
+                    "target": "origin/main",
+                    "detail": "remote push denied",
+                }
+            ],
         )
         self.assertEqual(len(gate_item["denials"]), 1)
         self.assertEqual(gate_item["denials"][0]["tool"], "Bash")
         self.assertEqual(gate_item["denials"][0]["kind"], "push")
         self.assertEqual(gate_item["denials"][0]["class"], "GATE")
+        self.assertEqual(gate_item["denials"][0]["path"], "/tmp/example")
+        self.assertEqual(gate_item["denials"][0]["url"], "https://example.invalid/push")
+        self.assertEqual(gate_item["denials"][0]["pattern"], "git push*")
+        self.assertEqual(gate_item["denials"][0]["target"], "origin/main")
+        self.assertEqual(gate_item["denials"][0]["detail"], "remote push denied")
 
         # `review_*` fail_code takes precedence over generic review_info['review_status']='failed' -> ops_error
         h4_ops = items_helper.h4(
@@ -672,6 +690,15 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
             now=NOW - dt.timedelta(days=2),
         )
 
+        # Non-env `fetch_retries_exhausted` (last_code='review_malformed') must NOT be treated as a git env latch
+        can_break, break_rsn = autopilot._should_break_escalation_latch(
+            {"auto_accept": {"last_code": "review_malformed", "escalated_reason": "fetch_retries_exhausted"}},
+            current_generation="gen-1",
+            env_health_map={str(repo): {"status": "ok"}},
+        )
+        self.assertFalse(can_break)
+        self.assertIsNone(break_rsn)
+
         out = autopilot.tick(
             self.sr,
             now=NOW,
@@ -690,7 +717,7 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertNotIn("auto_accept", ap)
         self.assertIn("review_malformed", ap.get("reconciler_attempts") or {})
 
-    def test_main_not_synced_auto_heals_ff_and_diverged_and_refuses_dirty(self) -> None:
+    def test_main_not_synced_auto_heals_ff_and_fails_closed_on_ahead_diverged_dirty(self) -> None:
         self.assertNotIn("main_not_synced", autopilot._AUTO_ACCEPT_NON_RETRYABLE)
         self.assertIn("main_not_synced", autopilot._AUTO_ACCEPT_ENV_TRANSIENT_CODES)
 
@@ -783,6 +810,24 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
             None, [], False,
         )
         self.assertFalse(handled)
+        aa_dirty = dirty_ap.get("auto_accept") or {}
+        self.assertEqual(aa_dirty.get("escalated_reason"), "main_sync_failed:main_dirty")
+        self.assertNotIn("next_retry_at", aa_dirty)
+        self.assertTrue(aa_dirty.get("escalated_generation"))
+        self.assertIsInstance(aa_dirty.get("escalated_env_health"), dict)
+        same_gen = aa_dirty["escalated_generation"]
+        self.assertEqual(
+            autopilot._should_break_escalation_latch(
+                dirty_ap, current_generation=same_gen, env_health_map={str(repo2): {"status": "dirty"}},
+            ),
+            (False, None),
+        )
+        self.assertEqual(
+            autopilot._should_break_escalation_latch(
+                dirty_ap, current_generation="gen-after-clean", env_health_map={str(repo2): {"status": "ok"}},
+            ),
+            (True, "generation_changed"),
+        )
         self.assertEqual(dirty_ap["auto_accept"]["escalated_reason"], "main_sync_failed:main_dirty")
 
         # End-to-end reconciler on historical main_not_synced H4

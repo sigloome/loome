@@ -1953,32 +1953,22 @@ class _Items:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
         lines = []
         structured_denials: list[dict[str, Any]] = []
-        for d in denials:
+        for idx, d in enumerate(denials):
             parts = [f"{k.replace('_', ' ')} {d[k]}" for k in ("kind", "command_prefix", "path_class") if d.get(k)]
             lines.append(f"- {d.get('tool', '?')} (class {d['_class']}, source {d.get('source', '?')})"
                          + (f": {', '.join(parts)}" if parts else ""))
-            structured_denials.append({
-                "tool": str(d.get("tool") or "?"),
-                **({"class": str(d["_class"])} if d.get("_class") else {}),
-                **({"source": str(d["source"])} if d.get("source") else {}),
-                **{
-                    k: str(d[k])
-                    for k in ("kind", "command_prefix", "path_class", "path", "url", "pattern", "target", "detail")
-                    if d.get(k)
-                },
-            })
+            if idx < 30:
+                structured_denials.append({
+                    "tool": str(d.get("tool") or "?"),
+                    **({"class": str(d["_class"])} if d.get("_class") else {}),
+                    **({"source": str(d["source"])} if d.get("source") else {}),
+                    **{
+                        k: str(d[k])
+                        for k in ("kind", "command_prefix", "path_class", "path", "url", "pattern", "target", "detail")
+                        if d.get(k)
+                    },
+                })
         ref = self.ref(row)
-        structured_denials = [
-            {
-                "tool": str(d.get("tool") or "?"),
-                "class": str(d.get("_class") or ""),
-                "source": str(d.get("source") or "?"),
-                "kind": str(d.get("kind") or ""),
-                "command_prefix": str(d.get("command_prefix") or ""),
-                "path_class": str(d.get("path_class") or ""),
-            }
-            for d in denials[:30]
-        ]
         return self.request_hard_gate(
             work_item_id=str(row.get("work_item_ref") or row["run_id"]),
             gate="GATE",
@@ -3660,7 +3650,18 @@ def _ensure_branch_workspace(
                     tip = _branch_head_sha(e["repo"], e["branch"])
                     if tip:
                         _record_brought_back(ap, str(e["repo"]), tip, clone_sha=tip)
-                return str(row["worktree"]), existing_entries, False
+                wt_str = str(row["worktree"])
+                cur_cwd = sa.get("cwd")
+                cwd_matches = False
+                if isinstance(cur_cwd, str) and cur_cwd:
+                    try:
+                        cwd_matches = Path(cur_cwd).samefile(wt_str)
+                    except OSError:
+                        cwd_matches = False
+                if not cwd_matches:
+                    sa["cwd"] = wt_str
+                    sa.pop("directory_id", None)
+                return wt_str, existing_entries, False
     recreated = _recreate_branch_workspace(sr, row, sa, ap, targets, tag=tag)
     if recreated is None:
         return None
@@ -11070,7 +11071,7 @@ def _auto_accept_recovery(
             }
         aa_state["last_code"] = code
         return "hitl", {"reason": "fetch_retries_exhausted"}
-    if code in (policy.get("rebase_on") or ()) or code == "main_not_synced":
+    if code in (policy.get("rebase_on") or ()):
         used = int(aa_state.get("rebase_attempts") or 0)
         limit = int(policy.get("rebase_retries") or 0)
         if used < limit:
@@ -11346,7 +11347,10 @@ def _settle_self_apply_result(
                 if not heal.get("ok"):
                     heal_failed = heal
             if heal_failed is not None:
+                aa_candidate.pop("next_retry_at", None)
                 aa_candidate["escalated_reason"] = f"main_sync_failed:{heal_failed.get('code') or 'error'}"
+                aa_candidate["escalated_generation"] = current_gen
+                aa_candidate["escalated_env_health"] = env_health_summary
                 aa_candidate["last_generation"] = current_gen
                 ap["auto_accept"] = aa_candidate
             else:
