@@ -739,6 +739,36 @@ class DeliveryAuditTests(unittest.TestCase):
         self._add_run("run-rw-moved", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo)})
         self._add_h4("run-rw-moved", answer="rework", branch_head="0" * 40, consumed=False)
 
+        # 20. ENV_PREREQ_BLOCKED with open HITL or unresolved repo on branch-bearing run -> Tier 3.
+        self._add_run("run-env-open-hitl", status="manual", error_code="fetch_failed", ap={})
+        hitl.open_item(
+            self.sr,
+            hitl_type="clarification",
+            title="Env blocked question",
+            body="Wait for user?",
+            origin={"kind": "autopilot", "run_id": "run-env-open-hitl"},
+            gate="H6",
+            questions=[{"id": "q1", "text": "Retry?"}],
+            run_id="run-env-open-hitl",
+        )
+        self._add_run("run-env-unresolved-br", status="manual", branch="autopilot/WI-env-unres", error_code="main_not_synced", ap={})
+
+        # 21. HEAD_CHANGED_ORPHAN with open non-H4 HITL or absent branch -> Tier 3.
+        self._add_run("run-orph-open-h6", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo)})
+        self._add_h4("run-orph-open-h6", close_reason="superseded", branch_head="0" * 40)
+        hitl.open_item(
+            self.sr,
+            hitl_type="clarification",
+            title="Orphan question",
+            body="Clarify",
+            origin={"kind": "autopilot", "run_id": "run-orph-open-h6"},
+            gate="H6",
+            questions=[{"id": "q1", "text": "Keep?"}],
+            run_id="run-orph-open-h6",
+        )
+        self._add_run("run-orph-unresolved", branch="autopilot/WI-orph-unres", ap={})
+        self._add_h4("run-orph-unresolved", close_reason="superseded", branch_head="0" * 40)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -774,6 +804,14 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-rw-absent"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-rw-moved"]["primary_drift"], "H4_REWORK_UNCONSUMED")
         self.assertEqual(by_run["run-rw-moved"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-env-open-hitl"]["primary_drift"], "ENV_PREREQ_BLOCKED")
+        self.assertEqual(by_run["run-env-open-hitl"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-env-unresolved-br"]["primary_drift"], "ENV_PREREQ_BLOCKED")
+        self.assertEqual(by_run["run-env-unresolved-br"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-orph-open-h6"]["primary_drift"], "HEAD_CHANGED_ORPHAN")
+        self.assertEqual(by_run["run-orph-open-h6"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-orph-unresolved"]["primary_drift"], "HEAD_CHANGED_ORPHAN")
+        self.assertEqual(by_run["run-orph-unresolved"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")

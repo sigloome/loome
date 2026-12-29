@@ -522,16 +522,45 @@ def _classify_run_record(
             tier = TIER_3_OWNER
             recommended_action = "owner_decide_stale_accepted"
     elif primary == DRIFT_ENV_PREREQ_BLOCKED:
-        if max_behind is None or max_behind <= stale_behind:
+        env_blocked_by_state = bool(open_hitl or archive_blocked_by_state)
+        is_branchless_single = bool(not info.get("branch") and not info["multi"])
+        can_requeue_env = bool(
+            not env_blocked_by_state
+            and (
+                (is_branchless_single and max_behind is None)
+                or (
+                    all_repos_resolved
+                    and not unknown_targets
+                    and max_behind is not None
+                    and max_behind <= stale_behind
+                )
+            )
+        )
+        if can_requeue_env:
             tier = TIER_2_ADVANCE
             recommended_action = "requeue_after_env_recovery"
+        elif env_blocked_by_state:
+            tier = TIER_3_OWNER
+            recommended_action = "owner_review_blocked_archive"
         else:
             tier = TIER_3_OWNER
             recommended_action = "owner_decide_stale_env_blocked"
     elif primary == DRIFT_HEAD_CHANGED_ORPHAN:
-        if max_behind is None or max_behind <= stale_behind:
+        orphan_blocked_by_state = bool(open_hitl or archive_blocked_by_state)
+        can_reconcile_orphan = bool(
+            not orphan_blocked_by_state
+            and present_targets
+            and all_repos_resolved
+            and not unknown_targets
+            and max_behind is not None
+            and max_behind <= stale_behind
+        )
+        if can_reconcile_orphan:
             tier = TIER_2_ADVANCE
             recommended_action = "reconcile_new_head"
+        elif orphan_blocked_by_state:
+            tier = TIER_3_OWNER
+            recommended_action = "owner_review_blocked_archive"
         else:
             tier = TIER_3_OWNER
             recommended_action = "owner_decide_stale_orphan"
@@ -542,6 +571,7 @@ def _classify_run_record(
             and rework_head_matches
             and all_repos_resolved
             and not unknown_targets
+            and not has_clone_unmerged
             and not archive_blocked_by_state
             and not open_hitl
             and max_behind is not None
