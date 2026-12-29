@@ -967,9 +967,9 @@ def ask(sr: Path, ref: str, *, gate: str, title: str, body: str = "", choices: l
         raise StopsError(f"unknown gate {gate!r}; expected one of: "
                          f"{', '.join(g for g in store.GATES if g not in ('open_item', 'other'))}", "usage")
     store._issue(store.load_issues(sr), ref)  # the issue must be known
-    item = hitl.open_item(
-        sr, hitl_type=GATE_HITL_TYPE.get(gate, "permission_admin"), title=title, body=body, choices=choices or [],
-        recommended=recommended, urgency="normal", gate=gate, hard_gate=True,
+    item = hitl.request_hard_gate(
+        sr, work_item_id=ref, gate=gate, hitl_type=GATE_HITL_TYPE.get(gate, "permission_admin"),
+        title=title, body=body, choices=choices or [], recommended=recommended, urgency="normal",
         origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "work_item", "ref": ref},
         payload={
             "kind": "stop_gate",

@@ -27,6 +27,9 @@ DELIVERY = REPO / "core" / "delivery-workflow" / "delivery.py"
 GIB = 1024 ** 3
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class _StubReader:
     def read(self):
         return {"disk_free": 500 * GIB, "disk_total": 1000 * GIB, "compressed": 0,
@@ -128,7 +131,7 @@ class ReadyReconcileTests(unittest.TestCase):
     def test_ghost_classification_and_open_hitl_guard(self):
         self._add_ready_run("run-ghost-1", branch="autopilot/gone", worktree=str(self.tmp / "missing-wt"))
         self._add_ready_run("run-ghost-hitl", branch="autopilot/gone-hitl", worktree=str(self.tmp / "missing-wt-2"))
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Pending H4",
@@ -161,7 +164,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "main")
 
         self._add_ready_run("run-merged-anc", branch="autopilot/merged-anc", worktree=str(wt))
-        h4 = hitl.open_item(
+        h4 = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Ready branch",
@@ -226,7 +229,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wt2 = self._add_worktree("autopilot/cancel-hitl")
         self._commit(wt2, "wip2.txt", "wip2\n", "wip2 work")
         self._add_ready_run("run-cancel-hitl", branch="autopilot/cancel-hitl", worktree=str(wt2), work_item_ref=wi["id"])
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Open gate on cancelled work",
@@ -362,7 +365,7 @@ class ReadyReconcileTests(unittest.TestCase):
         self.git(self.repo, "push", "-q", "origin", "main")
 
         self._add_ready_run("run-merged-gate", branch="autopilot/merged-with-gate", worktree=str(wt))
-        gate_item = hitl.open_item(
+        gate_item = _open_legacy_hitl(
             self.sr,
             hitl_type="permission_admin",
             title="Pending GATE denial",
@@ -510,7 +513,7 @@ class ReadyReconcileTests(unittest.TestCase):
                                              "autopilot/m-merged", (1, 0))
         self.git(self.repo, "merge", "--ff-only", "autopilot/m-merged")
         self.git(self.repo, "push", "-q", "origin", "main")
-        h4 = hitl.open_item(
+        h4 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Multi ready",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-multi-merged"},
@@ -663,7 +666,7 @@ class ReadyReconcileTests(unittest.TestCase):
             worktree=str(wt),
             start_args={"autopilot": {"repo": str(self.repo), "base": base_sha}},
         )
-        h4 = hitl.open_item(
+        h4 = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Ready branch",
@@ -743,7 +746,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wi_h1 = self.db.add("work_item", {"title": "WI HITL id", "status": "in_progress", "project": "demo"}, key="WI-ih")["record"]
         self._store().create_run(run_id="r-ih", kind="background", status="done", work_item_ref=wi_h1["id"],
                                  start_args={"autopilot": {"archive_reason": "merged"}})
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="triage_decision",
             title="Pending work_item question",
@@ -754,7 +757,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wi_h2 = self.db.add("work_item", {"title": "WI HITL alias", "status": "in_progress", "project": "demo"}, key="WI-th")["record"]
         self._store().create_run(run_id="r-th", kind="background", status="done", work_item_ref=wi_h2["id"],
                                  start_args={"autopilot": {"archive_reason": "merged"}})
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Pending work_item alias question",
@@ -926,7 +929,7 @@ class ReadyReconcileTests(unittest.TestCase):
             worktree=str(self.tmp / "missing-sa-h6"),
             start_args={"autopilot": {"repo": str(self.repo), "base": "origin/main", "applied": "abc9999"}},
         )
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="permission_admin",
             title="Open H6 on self-applied run",
@@ -1009,7 +1012,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wi_ref = self.db.add("work_item", {"title": "Stop ref wi", "status": "in_progress", "project": "demo"}, key="WI-stop-ref")["record"]
         self._store().create_run(run_id="r-stop-ref", kind="background", status="done", work_item_ref=wi_ref["id"],
                                  start_args={"autopilot": {"archive_reason": "merged"}})
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="triage_decision",
             title="Hard gate via ref",
@@ -1020,7 +1023,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wi_iss = self.db.add("work_item", {"title": "Stop issue wi", "status": "in_progress", "project": "demo"}, key="WI-stop-iss")["record"]
         self._store().create_run(run_id="r-stop-iss", kind="background", status="done", work_item_ref=wi_iss["id"],
                                  start_args={"autopilot": {"archive_reason": "merged"}})
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="triage_decision",
             title="Hard gate via issue field",
@@ -1181,7 +1184,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_acc = self._add_worktree("autopilot/wi4797-accept")
         acc_sha = self._commit(wt_acc, "acc.txt", "accepted work\n", "accepted commit")
         self._add_ready_run("run-h4-accept", branch="autopilot/wi4797-accept", worktree=str(wt_acc))
-        h_acc = hitl.open_item(
+        h_acc = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Accept WI-4797e524",
@@ -1195,7 +1198,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_rew = self._add_worktree("autopilot/wi4797-rework")
         self._commit(wt_rew, "rew.txt", "rework work\n", "rework commit")
         self._add_ready_run("run-h4-rework", branch="autopilot/wi4797-rework", worktree=str(wt_rew))
-        h_rew = hitl.open_item(
+        h_rew = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Rework WI-4797e524",
@@ -1209,7 +1212,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_open = self._add_worktree("autopilot/wi4797-open")
         self._commit(wt_open, "op.txt", "open work\n", "open commit")
         self._add_ready_run("run-h4-open", branch="autopilot/wi4797-open", worktree=str(wt_open))
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Open WI-4797e524",
@@ -1269,7 +1272,7 @@ class ReadyReconcileTests(unittest.TestCase):
                 },
             },
         )
-        h_id = hitl.open_item(
+        h_id = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Accept dirty multi",
@@ -1357,7 +1360,7 @@ class ReadyReconcileTests(unittest.TestCase):
                 work_item_ref=f"WI-{rid}",
                 start_args={"autopilot": {"repo": str(self.repo), "base": fb_sha, "base_branch": "feature/demo-shop"}},
             )
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr,
                 hitl_type="acceptance_release",
                 title=f"Review {rid}",
@@ -1404,7 +1407,7 @@ class ReadyReconcileTests(unittest.TestCase):
         old_sha = self._commit(wt_stale, "stale.txt", "v1\n", "v1 accepted")
         self._commit(wt_stale, "stale.txt", "v2\n", "v2 unaccepted")
         self._add_ready_run("run-stale-bind", branch="autopilot/wi4797-stale-bind", worktree=str(wt_stale))
-        h_stale = hitl.open_item(
+        h_stale = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Stale binding accept",
@@ -1426,7 +1429,7 @@ class ReadyReconcileTests(unittest.TestCase):
             worktree=str(wt_pend),
             start_args={"autopilot": {"repo": str(self.repo), "self_apply_pending": True}},
         )
-        h_pend = hitl.open_item(
+        h_pend = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Pending accept",
@@ -1450,7 +1453,7 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_unm = self._add_worktree("autopilot/wi4797-acc-unm")
         unm_sha = self._commit(wt_unm, "unm.txt", "u\n", "unmerged")
         self._add_ready_run("run-acc-unm", branch="autopilot/wi4797-acc-unm", worktree=str(wt_unm), work_item_ref=wi["id"])
-        h_unm = hitl.open_item(
+        h_unm = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Accept unmerged",
@@ -1466,12 +1469,12 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_tie = self._add_worktree("autopilot/wi4797-tie")
         tie_sha = self._commit(wt_tie, "tie.txt", "t\n", "tie")
         self._add_ready_run("run-tie", branch="autopilot/wi4797-tie", worktree=str(wt_tie))
-        h1 = hitl.open_item(
+        h1 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Old accept", choices=["accept", "rework"],
             origin={"kind": "run", "mode": "question", "run_id": "run-tie"}, branch_head=tie_sha, gate="H4", now=same_ts,
         )
         hitl.answer(self.sr, h1["id"], choice="accept", by="owner")
-        h2 = hitl.open_item(
+        h2 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="New rework", choices=["accept", "rework"],
             origin={"kind": "run", "mode": "question", "run_id": "run-tie"}, branch_head=tie_sha, gate="H4", now=same_ts,
         )
@@ -1481,12 +1484,12 @@ class ReadyReconcileTests(unittest.TestCase):
         wt_tie_ok = self._add_worktree("autopilot/wi4797-tie-ok")
         tie_ok_sha = self._commit(wt_tie_ok, "tie_ok.txt", "ok\n", "tie ok")
         self._add_ready_run("run-tie-ok", branch="autopilot/wi4797-tie-ok", worktree=str(wt_tie_ok))
-        hr1 = hitl.open_item(
+        hr1 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Old rework", choices=["accept", "rework"],
             origin={"kind": "run", "mode": "question", "run_id": "run-tie-ok"}, branch_head=tie_ok_sha, gate="H4", now=same_ts,
         )
         hitl.answer(self.sr, hr1["id"], choice="rework", by="owner")
-        hr2 = hitl.open_item(
+        hr2 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="New accept", choices=["accept", "rework"],
             origin={"kind": "run", "mode": "question", "run_id": "run-tie-ok"}, branch_head=tie_ok_sha, gate="H4", now=same_ts,
         )
@@ -1520,7 +1523,7 @@ class ReadyReconcileTests(unittest.TestCase):
                 {"name": "sym_svc", "repo": str(repo2), "branch": br_sym},
             ]}},
         )
-        h_sym = hitl.open_item(
+        h_sym = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Accept symlink multi", choices=["accept", "rework"],
             origin={"kind": "run", "mode": "question", "run_id": "run-sym-multi"}, branch_head=bound_multi, gate="H4",
         )

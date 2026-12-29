@@ -556,7 +556,83 @@ def _sanitize_questions(value: Any) -> list[dict[str, Any]]:
     return out
 
 
-def open_item(
+def _deny_admission(
+    state_root: Path,
+    message: str,
+    *,
+    title: str = "",
+    body: str = "",
+    work_item_id: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
+    caller: str = "",
+    error_code: str | None = None,
+    admission_class: str | None = None,
+    origin: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> None:
+    """Zero-silent-drop fallback: record ops_recovery + emit telemetry signal before raising admission_denied."""
+    clean_title = (title or "").strip() or f"HITL admission denied ({admission_class or 'unknown'})"
+    detail_parts = [message]
+    if error_code:
+        detail_parts.append(f"error_code={error_code}")
+    if caller:
+        detail_parts.append(f"caller={caller}")
+    if body and body.strip():
+        detail_parts.append(f"body={body.strip()[:300]}")
+    raw_dkey = (
+        f"hitl:admission_denied:{caller or 'unknown'}:{error_code or 'none'}"
+        if not (work_item_id or run_id)
+        else None
+    )
+    try:
+        record_ops_recovery(
+            state_root,
+            code="hitl_admission_denied",
+            title=clean_title,
+            detail=" | ".join(detail_parts),
+            source="hitl:admission_denied",
+            action="triage",
+            work_item_id=work_item_id,
+            run_id=run_id,
+            branch_head=branch_head,
+            dedupe_key=raw_dkey,
+            meta={
+                "reason": message,
+                **({"caller": caller} if caller else {}),
+                **({"error_code": error_code} if error_code else {}),
+                **({"admission_class": admission_class} if admission_class else {}),
+                **({"origin_kind": origin.get("kind")} if isinstance(origin, dict) and origin.get("kind") else {}),
+                **({"record_kind": origin.get("record_kind")} if isinstance(origin, dict) and origin.get("record_kind") else {}),
+            },
+            now=now,
+        )
+    except Exception:  # noqa: BLE001 - never mask HitlError("admission_denied")
+        pass
+    try:
+        signals_mod.append_event(
+            state_root,
+            {
+                "at": _now_iso(now),
+                "kind": "tool_error",
+                "host": "loome",
+                "session": sanitize_binding_value(run_id or work_item_id, 200) or "hitl",
+                "repo": "loome",
+                "detail": f"hitl_admission_denied: {message}",
+                "features": {
+                    "component": "hitl",
+                    "error_class": "hitl_admission_denied",
+                    **({"admission_class": str(admission_class)} if admission_class else {}),
+                },
+            },
+            now_dt=now,
+        )
+    except Exception:  # noqa: BLE001 - telemetry failure never masks admission_denied
+        pass
+    raise HitlError(message, "admission_denied")
+
+
+def _open_item(
     state_root: Path,
     *,
     hitl_type: str,
@@ -588,20 +664,9 @@ def open_item(
     review: dict[str, Any] | None = None,
     git_stats: list[dict[str, Any]] | None = None,
     now: dt.datetime | None = None,
+    _caller: str = "",
 ) -> dict[str, Any]:
-    """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
-
-    Enforces the D-9b711ba7 allowlist contract when `admission_class` or `error_code` is provided:
-    - `human_reply`: requires non-empty `questions` or `outcome.needs`.
-    - `hard_gate`: requires `hard_gate=True`.
-    - `explicit_review`: requires `human_review_required=True`.
-    - `notice`: informational zero-choice notice (excluded from human HITL open counts).
-    - `ops_recovery`: forbidden in Human Inbox; use `record_ops_recovery()` instead.
-    - Non-empty `error_code` without `hard_gate=True` or an allowed admission class
-      (`notice`, `human_reply`, `explicit_review`) is rejected at the protocol layer.
-
-    `outcome` is the structured form of a stopped run's question, already bounded and redacted by
-    core/delivery-workflow/run_outcome.py; outlets may render it instead of the body."""
+    """Internal fail-closed HITL writer; external callers must use one of the 4 strong-typed entrypoints."""
     if hitl_type not in routing_mod.HITL_TYPES:
         raise HitlError(f"unknown hitl_type {hitl_type!r}; expected: {', '.join(routing_mod.HITL_TYPES)}", "usage")
     if not isinstance(title, str) or not title.strip():
@@ -624,6 +689,22 @@ def open_item(
     clean_apply_status = structured_mod.normalize_apply_status(apply_status, redact)
     clean_review = structured_mod.normalize_review(review, redact)
     clean_git_stats = structured_mod.normalize_git_stats(git_stats, redact)
+    resolved_run_id = run_id or origin_dict.get("run_id")
+    resolved_wi_id = work_item_id or origin_dict.get("work_item") or (
+        origin_dict.get("ref") if origin_dict.get("record_kind") == "work_item" else None
+    )
+    deny_ctx = {
+        "title": title,
+        "body": body,
+        "work_item_id": str(resolved_wi_id) if resolved_wi_id else None,
+        "run_id": str(resolved_run_id) if resolved_run_id else None,
+        "branch_head": branch_head,
+        "caller": _caller,
+        "error_code": error_code,
+        "admission_class": admission_class,
+        "origin": origin_dict,
+        "now": now,
+    }
     has_questions = bool(
         any(bool(q) for q in clean_questions)
         or (isinstance(outcome, dict) and isinstance(outcome.get("needs"), list) and any(bool(q) for q in outcome["needs"]))
@@ -635,29 +716,34 @@ def open_item(
                 "usage",
             )
         if admission_class == "ops_recovery":
-            raise HitlError(
+            _deny_admission(
+                state_root,
                 "ops_recovery items must not enter the human HITL inbox; call record_ops_recovery()",
-                "admission_denied",
+                **deny_ctx,
             )
         if admission_class == "human_reply" and not has_questions:
-            raise HitlError(
+            _deny_admission(
+                state_root,
                 "admission_class='human_reply' requires non-empty questions[] or outcome.needs[]",
-                "admission_denied",
+                **deny_ctx,
             )
         if admission_class == "hard_gate" and not hard_gate:
-            raise HitlError(
+            _deny_admission(
+                state_root,
                 "admission_class='hard_gate' requires hard_gate=True",
-                "admission_denied",
+                **deny_ctx,
             )
         if admission_class == "explicit_review" and not human_review_required:
-            raise HitlError(
+            _deny_admission(
+                state_root,
                 "admission_class='explicit_review' requires human_review_required=True",
-                "admission_denied",
+                **deny_ctx,
             )
         if admission_class == "notice" and (origin_dict.get("kind") != "notice" or bool(opts)):
-            raise HitlError(
+            _deny_admission(
+                state_root,
                 "admission_class='notice' requires origin.kind == 'notice' and empty choices",
-                "admission_denied",
+                **deny_ctx,
             )
     resolved_admission = admission_class
     if resolved_admission is None:
@@ -669,15 +755,27 @@ def open_item(
             resolved_admission = "explicit_review"
         elif has_questions:
             resolved_admission = "human_reply"
-    if error_code and not hard_gate and resolved_admission not in ("notice", "human_reply", "explicit_review"):
-        raise HitlError(
-            f"internal error_code {error_code!r} cannot enter the human HITL inbox; use record_ops_recovery()",
-            "admission_denied",
+    if resolved_admission not in ("human_reply", "hard_gate", "explicit_review", "notice"):
+        _deny_admission(
+            state_root,
+            "HITL admission denied: unable to resolve a valid admission_class (use ask_human, request_hard_gate, request_acceptance, or post_notice)",
+            **deny_ctx,
         )
-    resolved_run_id = run_id or origin_dict.get("run_id")
-    resolved_wi_id = work_item_id or origin_dict.get("work_item") or (
-        origin_dict.get("ref") if origin_dict.get("record_kind") == "work_item" else None
-    )
+    if error_code and not hard_gate:
+        _deny_admission(
+            state_root,
+            f"internal error_code {error_code!r} cannot enter the human HITL inbox without hard_gate=True; use record_ops_recovery()",
+            **deny_ctx,
+        )
+    if (
+        origin_dict.get("kind") == ORIGIN_RUN
+        or (origin_dict.get("kind") != ORIGIN_NOTICE and origin_dict.get("record_kind") == "work_item")
+    ) and not (isinstance(resolved_wi_id, str) and resolved_wi_id.strip()):
+        _deny_admission(
+            state_root,
+            "run/work_item HITL items require non-empty binding.work_item_id",
+            **deny_ctx,
+        )
     binding = {
         k: sanitize_binding_value(v, 200) for k, v in (
             ("work_item_id", resolved_wi_id),
@@ -741,6 +839,347 @@ def open_item(
         }
         _append_event(state_root, {"ev": "open", "id": item_id, "at": ts, "set": item})
     return item
+
+
+def ask_human(
+    state_root: Path,
+    *,
+    work_item_id: str,
+    title: str,
+    questions: list[dict[str, Any]] | None = None,
+    outcome: dict[str, Any] | None = None,
+    body: str = "",
+    hitl_type: str = "clarification",
+    choices: list[str] | None = None,
+    recommended: str | None = None,
+    default: str | None = None,
+    deadline: str | None = None,
+    urgency: str = "normal",
+    origin: dict[str, Any] | None = None,
+    gate: str | None = None,
+    quick_replies: list[dict[str, str]] | None = None,
+    callback_token: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
+    review_status: str | None = None,
+    review_path: str | None = None,
+    denials: list[dict[str, Any]] | None = None,
+    apply_status: dict[str, Any] | None = None,
+    review: dict[str, Any] | None = None,
+    git_stats: list[dict[str, Any]] | None = None,
+    payload: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    if not isinstance(work_item_id, str) or not work_item_id.strip():
+        _deny_admission(
+            state_root,
+            "ask_human requires non-empty work_item_id",
+            title=title,
+            body=body,
+            run_id=run_id,
+            branch_head=branch_head,
+            caller="ask_human",
+            admission_class="human_reply",
+            origin=origin,
+            now=now,
+        )
+    return _open_item(
+        state_root,
+        hitl_type=hitl_type,
+        title=title,
+        body=body,
+        choices=choices,
+        recommended=recommended,
+        default=default,
+        deadline=deadline,
+        urgency=urgency,
+        origin=origin,
+        gate=gate,
+        hard_gate=False,
+        quick_replies=quick_replies,
+        outcome=outcome,
+        callback_token=callback_token,
+        admission_class="human_reply",
+        questions=questions,
+        work_item_id=work_item_id.strip(),
+        run_id=run_id,
+        branch_head=branch_head,
+        review_status=review_status,
+        review_path=review_path,
+        denials=denials,
+        apply_status=apply_status,
+        review=review,
+        git_stats=git_stats,
+        payload=payload,
+        now=now,
+        _caller="ask_human",
+    )
+
+
+def request_hard_gate(
+    state_root: Path,
+    *,
+    work_item_id: str,
+    gate: str,
+    title: str,
+    body: str = "",
+    hitl_type: str = "permission_admin",
+    choices: list[str] | None = None,
+    recommended: str | None = None,
+    default: str | None = None,
+    deadline: str | None = None,
+    urgency: str = "normal",
+    origin: dict[str, Any] | None = None,
+    quick_replies: list[dict[str, str]] | None = None,
+    outcome: dict[str, Any] | None = None,
+    callback_token: str | None = None,
+    error_code: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
+    review_status: str | None = None,
+    review_path: str | None = None,
+    denials: list[dict[str, Any]] | None = None,
+    apply_status: dict[str, Any] | None = None,
+    review: dict[str, Any] | None = None,
+    git_stats: list[dict[str, Any]] | None = None,
+    payload: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Strong-typed HITL entrypoint for explicit hard gates (`admission_class='hard_gate'`)."""
+    if not isinstance(work_item_id, str) or not work_item_id.strip():
+        _deny_admission(
+            state_root,
+            "request_hard_gate requires non-empty work_item_id",
+            title=title,
+            body=body,
+            run_id=run_id,
+            branch_head=branch_head,
+            caller="request_hard_gate",
+            error_code=error_code,
+            admission_class="hard_gate",
+            origin=origin,
+            now=now,
+        )
+    if not isinstance(gate, str) or not gate.strip():
+        _deny_admission(
+            state_root,
+            "request_hard_gate requires explicit non-empty gate",
+            title=title,
+            body=body,
+            work_item_id=work_item_id.strip(),
+            run_id=run_id,
+            branch_head=branch_head,
+            caller="request_hard_gate",
+            error_code=error_code,
+            admission_class="hard_gate",
+            origin=origin,
+            now=now,
+        )
+    return _open_item(
+        state_root,
+        hitl_type=hitl_type,
+        title=title,
+        body=body,
+        choices=choices,
+        recommended=recommended,
+        default=default,
+        deadline=deadline,
+        urgency=urgency,
+        origin=origin,
+        gate=gate.strip(),
+        hard_gate=True,
+        quick_replies=quick_replies,
+        outcome=outcome,
+        callback_token=callback_token,
+        admission_class="hard_gate",
+        error_code=error_code,
+        work_item_id=work_item_id.strip(),
+        run_id=run_id,
+        branch_head=branch_head,
+        review_status=review_status,
+        review_path=review_path,
+        denials=denials,
+        apply_status=apply_status,
+        review=review,
+        git_stats=git_stats,
+        payload=payload,
+        now=now,
+        _caller="request_hard_gate",
+    )
+
+
+def request_acceptance(
+    state_root: Path,
+    *,
+    work_item_id: str,
+    run_id: str,
+    branch_head: str | None = None,
+    title: str,
+    body: str = "",
+    hitl_type: str = "acceptance_release",
+    choices: list[str] | None = None,
+    recommended: str | None = None,
+    default: str | None = None,
+    deadline: str | None = None,
+    urgency: str = "normal",
+    origin: dict[str, Any] | None = None,
+    gate: str | None = "H4",
+    quick_replies: list[dict[str, str]] | None = None,
+    outcome: dict[str, Any] | None = None,
+    callback_token: str | None = None,
+    review_status: str | None = None,
+    review_path: str | None = None,
+    denials: list[dict[str, Any]] | None = None,
+    apply_status: dict[str, Any] | None = None,
+    review: dict[str, Any] | None = None,
+    git_stats: list[dict[str, Any]] | None = None,
+    payload: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Strong-typed HITL entrypoint for clean branch acceptance (`admission_class='explicit_review'`).
+
+    Signature intentionally omits `error_code` and rejects non-clean review verdicts (`ops_error`/`fail`).
+    """
+    if not isinstance(work_item_id, str) or not work_item_id.strip():
+        _deny_admission(
+            state_root,
+            "request_acceptance requires non-empty work_item_id",
+            title=title,
+            body=body,
+            run_id=run_id,
+            branch_head=branch_head,
+            caller="request_acceptance",
+            admission_class="explicit_review",
+            origin=origin,
+            now=now,
+        )
+    if not isinstance(run_id, str) or not run_id.strip():
+        _deny_admission(
+            state_root,
+            "request_acceptance requires non-empty run_id",
+            title=title,
+            body=body,
+            work_item_id=work_item_id.strip(),
+            branch_head=branch_head,
+            caller="request_acceptance",
+            admission_class="explicit_review",
+            origin=origin,
+            now=now,
+        )
+    clean_review = structured_mod.normalize_review(review, redact)
+    clean_apply = structured_mod.normalize_apply_status(apply_status, redact)
+    rev_status_from_review = (clean_review or {}).get("status")
+    rev_code_from_review = (clean_review or {}).get("code") or ""
+    rev_status_from_code = structured_mod.classify_review_code(review_status) if review_status else None
+    norm_rs = review_status.strip().lower() if isinstance(review_status, str) else ""
+    origin_fc = origin.get("failure_code") if isinstance(origin, dict) else None
+    apply_code = (clean_apply or {}).get("code") or ""
+    if (
+        rev_status_from_review in ("ops_error", "fail")
+        or rev_code_from_review in structured_mod.OPS_ERROR_CODES
+        or rev_code_from_review in structured_mod.FAIL_CODES
+        or rev_status_from_code in ("ops_error", "fail")
+        or norm_rs in ("ops_error", "fail")
+        or norm_rs in structured_mod.OPS_ERROR_CODES
+        or norm_rs in structured_mod.FAIL_CODES
+        or (isinstance(origin_fc, str) and bool(origin_fc.strip()))
+        or (clean_apply is not None and (
+            clean_apply.get("not_applied")
+            or clean_apply.get("state") in ("not_applied", "warning")
+            or apply_code in structured_mod.OPS_ERROR_CODES
+            or apply_code in structured_mod.FAIL_CODES
+        ))
+    ):
+        _deny_admission(
+            state_root,
+            "request_acceptance rejected non-clean review/apply state",
+            title=title,
+            body=body,
+            work_item_id=work_item_id.strip(),
+            run_id=run_id.strip(),
+            branch_head=branch_head,
+            caller="request_acceptance",
+            admission_class="explicit_review",
+            origin=origin,
+            now=now,
+        )
+    return _open_item(
+        state_root,
+        hitl_type=hitl_type,
+        title=title,
+        body=body,
+        choices=choices,
+        recommended=recommended,
+        default=default,
+        deadline=deadline,
+        urgency=urgency,
+        origin=origin,
+        gate=gate,
+        hard_gate=False,
+        quick_replies=quick_replies,
+        outcome=outcome,
+        callback_token=callback_token,
+        admission_class="explicit_review",
+        human_review_required=True,
+        work_item_id=work_item_id.strip(),
+        run_id=run_id.strip(),
+        branch_head=branch_head,
+        review_status=review_status,
+        review_path=review_path,
+        denials=denials,
+        apply_status=apply_status,
+        review=review,
+        git_stats=git_stats,
+        payload=payload,
+        now=now,
+        _caller="request_acceptance",
+    )
+
+
+def post_notice(
+    state_root: Path,
+    *,
+    title: str,
+    body: str = "",
+    hitl_type: str = "triage_decision",
+    urgency: str = "normal",
+    origin: dict[str, Any] | None = None,
+    gate: str | None = None,
+    quick_replies: list[dict[str, str]] | None = None,
+    outcome: dict[str, Any] | None = None,
+    work_item_id: str | None = None,
+    run_id: str | None = None,
+    branch_head: str | None = None,
+    payload: dict[str, Any] | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Strong-typed HITL entrypoint for zero-choice informational notices (`admission_class='notice'`)."""
+    notice_origin = {**dict(origin or {}), "kind": ORIGIN_NOTICE}
+    return _open_item(
+        state_root,
+        hitl_type=hitl_type,
+        title=title,
+        body=body,
+        choices=[],
+        urgency=urgency,
+        origin=notice_origin,
+        gate=gate,
+        hard_gate=False,
+        quick_replies=quick_replies,
+        outcome=outcome,
+        admission_class="notice",
+        work_item_id=work_item_id,
+        run_id=run_id,
+        branch_head=branch_head,
+        payload=payload,
+        now=now,
+        _caller="post_notice",
+    )
+
+
+def open_item(state_root: Path, **kwargs: Any) -> dict[str, Any]:
+    """Fail-closed compatibility alias; external production code must use the 4 typed entrypoints."""
+    return _open_item(state_root, _caller="open_item", **kwargs)
 
 
 def get(state_root: Path, item_id: str) -> dict[str, Any]:

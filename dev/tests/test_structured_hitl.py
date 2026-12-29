@@ -17,6 +17,9 @@ from core.handoff import hitl  # noqa: E402
 from core.handoff import structured_hitl  # noqa: E402
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class StructuredHitlTests(unittest.TestCase):
     def test_clean_int_edge_cases(self):
         self.assertEqual(structured_hitl._clean_int(float("nan")), 0)
@@ -201,7 +204,7 @@ class StructuredHitlTests(unittest.TestCase):
             fake_home = Path(tmp) / "home"
             fake_home.mkdir(parents=True)
             with patch.object(Path, "home", return_value=fake_home):
-                item = hitl.open_item(
+                item = _open_legacy_hitl(
                     sr,
                     hitl_type="acceptance_release",
                     title="Structured acceptance check",

@@ -28,6 +28,9 @@ import quota_runs  # noqa: E402
 STARTED = {"cwd": "/x", "prompt_file": "p", "task_type": "implement"}
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class Cli(Base):
     def cli(self, *args):
         env = {**os.environ, "LOOME_STATE_ROOT": str(self.sr), "HOME": str(self.home)}
@@ -119,7 +122,9 @@ class ScheduledControlTests(Cli):
         self.timer("reply", session="stub-session")
         self.timer("empty", session="stub-empty", report="")
         questions = self.questions()
-        self.assertEqual(set(questions), {"fresh", "reply", "empty"})
+        self.assertEqual(set(questions), {"fresh", "reply"})
+        self.assertTrue(any((r.get("binding") or {}).get("run_id") == "empty"
+                            for r in hitl.list_ops_recovery(self.sr, status="open")))
         for rid, item in questions.items():
             expected = ["answer and continue", "keep folder"] if rid == "reply" else ["keep folder"]
             self.assertEqual(item["choices"], expected)
@@ -578,7 +583,7 @@ class IntakeTickTests(Base):
 
 class HitlFlushTests(Cli):
     def queued_item(self):
-        item = hitl.open_item(self.sr, hitl_type="clarification", title="q", choices=["a", "b"], urgency="normal",
+        item = _open_legacy_hitl(self.sr, hitl_type="clarification", title="q", choices=["a", "b"], urgency="normal",
                               origin={"kind": "run", "mode": "question", "run_id": "r1"})
         hitl.notify(self.sr, item, loome_root=REPO, handoff_cfg={}, delivery_cfg={})
         return item

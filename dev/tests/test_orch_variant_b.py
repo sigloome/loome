@@ -43,6 +43,9 @@ def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess:
     )
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class _CliBase(Base):
     def setUp(self):
         super().setUp()
@@ -123,7 +126,7 @@ class TriStateLivenessTests(_CliBase):
             clone_wt = self.sr / "autopilot" / "worktrees" / "clone-unv"
             clone_wt.parent.mkdir(parents=True, exist_ok=True)
             shutil.copytree(wt, clone_wt)
-            item = hitl.open_item(
+            item = _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title="q",
                 choices=["save and remove", "keep folder"],
                 origin={"kind": "run", "mode": "question", "run_id": "r-unv"}, gate="H6",
@@ -328,7 +331,7 @@ class KeyedWakeAndFollowUpTests(_CliBase):
             worktree=str(wt), branch="autopilot/wake1",
             start_args={"cwd": str(wt), "task_type": "implement", "prompt_file": str(self.tmp / "p.md")},
         )
-        item = hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr, hitl_type="clarification", title="Pick option", choices=["A", "B"],
             origin={"kind": "run", "mode": "question", "run_id": "r-w1"},
             callback_token="tok-r-w1",
@@ -645,7 +648,7 @@ class ReviewRegressionTests(_CliBase):
         self.mk("r-unkeyed", "waiting", wait_reason="human", task_type="implement", host="stub",
                 session_id="s2", worktree=str(wt2), branch="autopilot/unkeyed2",
                 start_args={"cwd": str(wt2), "task_type": "implement", "prompt_file": "p"})
-        item = hitl.open_item(self.sr, hitl_type="clarification", title="Legacy?", choices=["go"],
+        item = _open_legacy_hitl(self.sr, hitl_type="clarification", title="Legacy?", choices=["go"],
                               origin={"kind": "run", "mode": "question", "run_id": "r-unkeyed"})
         hitl.close_item(self.sr, item["id"], reason="answered", answer="go", by="owner")
         wake.drop(self.sr, "legacy-external-wake")  # non-keyed wake file
@@ -873,7 +876,7 @@ class ApplyReviewFixesTests(_CliBase):
         wt_inside = self.sr / "autopilot" / "clones" / "r-rel-clean"
         wt_inside.mkdir(parents=True)
         (wt_inside / "keep.txt").write_text("hi", encoding="utf-8")
-        item = hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="done?",
             choices=[autopilot.SAVE_AND_REMOVE, "keep folder"],
             origin={"kind": "run", "mode": "question", "run_id": "r-rel-clean"},
@@ -1007,7 +1010,7 @@ class ApplyReviewFixesTests(_CliBase):
             self.assertEqual(still[0]["seq"], 2)
 
         # _should_defer_wake must not write answer-*.msg into inbox.
-        item = hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="fix?",
             choices=[run_outcome.ANSWER_AND_CONTINUE, "keep folder"],
             origin={"kind": "run", "mode": "question", "run_id": "r-readonly-defer"},

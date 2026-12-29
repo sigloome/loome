@@ -678,6 +678,8 @@ def triage(
                     body=summary,
                     choices=["accept", "decline"],
                     payload=payload,
+                    admission_class="explicit_review",
+                    human_review_required=True,
                     origin={
                         "kind": "record",
                         "record_kind": "telemetry_cluster",

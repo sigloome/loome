@@ -204,13 +204,18 @@
 
   let err = null, retrying = false;
   const OPS_ERROR_CODES = new Set([
-    'malformed', 'empty', 'quota', 'timeout', 'unavailable',
+    'ops_error', 'ops_recovery', 'malformed', 'empty', 'quota', 'timeout', 'unavailable',
     'review_malformed', 'review_empty', 'review_quota', 'review_timeout', 'review_unavailable',
+    'intake_start_failed', 'clone_failed', 'branch_exists', 'runner',
+    'main_not_synced', 'main_moved', 'main_dirty', 'prepare_failed', 'hitl_admission_denied',
+    'rebase_conflict', 'check_timeout', 'fetch_failed', 'fetch_retries_exhausted',
+    'model_not_found', 'pool_disabled', 'env_unhealthy', 'stranded_recovery_exhausted',
   ]);
   function countQuestions(d) {
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => {
       if (q.status !== 'open' || !(q.choices || []).length) return false;
+      if (q.channel === 'ops_recovery' || q.admission_class === 'ops_recovery') return false;
       const ctx = q.context && typeof q.context === 'object' ? q.context : null;
       const triQ = ctx && ctx.triage && ctx.triage.queue;
       if (triQ === 'internal' || triQ === 'restricted') return false;

@@ -427,10 +427,22 @@ class AutopilotTranslationTests(unittest.TestCase):
         ap, opened = self.ap, []
 
         class Items(ap._Items):
-            def open(self, **kw):
+            def _cap(self, **kw):
                 opened.append({"id": "H-0a1b2c3d", "urgency": "normal", "deadline": None, "recommended": None,
                                "quick_replies": [], **kw})
                 return opened[-1]
+
+            def ask_human(self, *, notify: bool = True, **kw):
+                return self._cap(**kw)
+
+            def request_hard_gate(self, *, notify: bool = True, **kw):
+                return self._cap(hard_gate=True, **kw)
+
+            def request_acceptance(self, *, notify: bool = True, **kw):
+                return self._cap(**kw)
+
+            def post_notice(self, *, notify: bool = True, **kw):
+                return self._cap(choices=[], **kw)
 
         its = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
         row = {"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}
@@ -488,13 +500,22 @@ class AutopilotTranslationTests(unittest.TestCase):
         ap = self.ap
 
         class Items(ap._Items):
-            def open(self, **kw):
+            def _cap(self, **kw):
                 return {"id": "H-0a1b2c3d", "deadline": None, "quick_replies": [], **kw}
+
+            def ask_human(self, *, notify: bool = True, **kw):
+                return self._cap(**kw)
+
+            def request_hard_gate(self, *, notify: bool = True, **kw):
+                return self._cap(hard_gate=True, **kw)
 
         items = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
         for code in ("pool_disabled", "quota_gate", "unsupported_request"):
             with self.subTest(code=code):
                 it = items.h6({"run_id": "r-1", "kind": "scheduled", "worktree": "/w", "branch": "feat/x"}, code)
+                if it.get("channel") == "ops_recovery":
+                    self.assertEqual(it["code"], code)
+                    continue
                 spec = card.item_card(it)
                 self.assertEqual(it["choices"], ["keep folder"])
                 self.assertEqual(it["recommended"], "keep folder")
@@ -513,14 +534,27 @@ class AutopilotTranslationTests(unittest.TestCase):
         ap, opened = self.ap, []
 
         class Items(ap._Items):
-            def open(self, **kw):
+            def _cap(self, **kw):
                 opened.append({"id": "H-0a1b2c3d", "urgency": "normal", "deadline": None, "recommended": None,
                                "quick_replies": [], **kw})
                 return opened[-1]
 
+            def ask_human(self, *, notify: bool = True, **kw):
+                return self._cap(**kw)
+
+            def request_hard_gate(self, *, notify: bool = True, **kw):
+                return self._cap(hard_gate=True, **kw)
+
         items = Items(self.sr, {}, __import__("datetime").datetime(2026, 12, 8))
         for code in codes:
-            spec = card.item_card(items.h6({"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}, code))
+            it = items.h6({"run_id": "r-1", "worktree": "/w", "branch": "feat/x"}, code)
+            if it.get("channel") == "ops_recovery":
+                it = {"id": it["id"], "hitl_type": "permission_admin", "title": it["title"],
+                      "body": it["detail"], "outcome": {"structured": False},
+                      "choices": ["keep folder"], "urgency": "normal", "deadline": None,
+                      "gate": "H6", "origin": {"kind": "run", "mode": "question", "run_id": "r-1", "purpose": "autopilot_notice"},
+                      "recommended": None, "quick_replies": []}
+            spec = card.item_card(it)
             self.assertNotIn(code, spec["summary"], code)
             if code == "manual":
                 self.assertEqual(spec["summary"], "任务 r-1 需要人工处理")

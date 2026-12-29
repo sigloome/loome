@@ -112,6 +112,8 @@ class Base(unittest.TestCase):
     def item(self, **kw):
         fields = dict(hitl_type="permission_admin", title="Allow push?", body="body",
                       choices=["yes", "no"], recommended="no", urgency="blocking",
+                      work_item_id="WI-test",
+                      questions=[{"question": kw.get("title", "Allow push?"), "choices": kw.get("choices") or ["yes", "no"]}],
                       origin={"kind": "run", "mode": "question", "run_id": "r1"})
         fields.update(kw)
         return hitl.open_item(self.sr, **fields)

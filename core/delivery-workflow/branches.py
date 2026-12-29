@@ -1004,8 +1004,9 @@ def _need_answer(sr: Path, full: dict, plan_path: Path, wanted: list[tuple[dict,
         while names and sum(map(len, shown)) + len(names[0]) < 2500:  # an item's body is bounded
             shown.append(names.pop(0))
         listed = "\n".join([*shown, *([f"- 另有 {len(names)} 项，见完整清单"] if names else [])])
-        item = hitl.open_item(
-            sr, hitl_type="permission_admin", gate="delete", hard_gate=True, origin=origin, choices=[CONFIRM, DECLINE],
+        item = hitl.request_hard_gate(
+            sr, work_item_id=full["id"], gate="delete", hitl_type="permission_admin", origin=origin,
+            choices=[CONFIRM, DECLINE],
             title=f"清理 {branches} 个分支和 {trees} 个工作树？清单编号 {full['id']}",
             body="，".join(f"{k} {v} 项" for k, v in per_repo.items()) + f"。\n完整清单：{plan_path.resolve().parent}\n"
                  "分支提交会先保存，可以恢复；被忽略的文件（如已安装的依赖）不保存。执行时逐项复核，已变化或在用的会跳过。"

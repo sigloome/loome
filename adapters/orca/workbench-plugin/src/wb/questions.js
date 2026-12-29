@@ -127,8 +127,12 @@
     return frag;
   }
   const OPS_ERROR_CODES = new Set([
-    'ops_error', 'malformed', 'empty', 'quota', 'timeout', 'unavailable',
+    'ops_error', 'ops_recovery', 'malformed', 'empty', 'quota', 'timeout', 'unavailable',
     'review_malformed', 'review_empty', 'review_quota', 'review_timeout', 'review_unavailable',
+    'intake_start_failed', 'clone_failed', 'branch_exists', 'runner',
+    'main_not_synced', 'main_moved', 'main_dirty', 'prepare_failed', 'hitl_admission_denied',
+    'rebase_conflict', 'check_timeout', 'fetch_failed', 'fetch_retries_exhausted',
+    'model_not_found', 'pool_disabled', 'env_unhealthy', 'stranded_recovery_exhausted',
   ]);
   const FAIL_CODES = new Set([
     'fail', 'failed', 'error', 'blocked', 'changes_requested', 'must_fix', 'mismatch', 'incomplete',
@@ -170,6 +174,7 @@
   }
   function laneOf(q) {
     if (!q) return 'owner';
+    if (q.channel === 'ops_recovery' || q.admission_class === 'ops_recovery') return 'ops';
     if (q.op && q.op.notice) return 'info';
     if (q.answerable === false) return 'info';
     const triQ = q.triage?.queue || q.context?.triage?.queue;
@@ -1077,10 +1082,11 @@
   function whatTitle(q) {
     const r = runOf(q), ref = refOf(q), n = (q.context.denials || []).length || (q.title.match(/(\d+) denied/) || [])[1];
     const base = baseKey(q.op.key);
+    const suffTask = (q.triage && q.triage.sufficient && q.triage.task) ? q.triage.task : '';
     let raw = '';
     // For H6 runs, prefer review title or actual work item / run title over generic triage fallbacks.
-    if (base === 'H6') raw = q.context.review?.title || (r && runTitle(r)) || q.triage?.task || ((r?.host || '后台') + ' 任务 · ' + ref);
-    else if (q.triage?.task) raw = q.triage.task;
+    if (base === 'H6') raw = q.context.review?.title || (r && runTitle(r)) || suffTask || ((r?.host || '后台') + ' 任务 · ' + ref);
+    else if (suffTask) raw = suffTask;
     else switch (base) {
       case 'telemetry_proposal': {
         const p = q.payload || {};

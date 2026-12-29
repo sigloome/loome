@@ -711,35 +711,54 @@ def record_proposal(
         hitl_id: str | None = None
         if open_hitl and eff_status == "pending" and effective_tier in ("tier2_review", "tier3_safety"):
             is_hard = effective_tier == "tier3_safety"
-            hitl_item = hitl_mod.open_item(
-                sr,
-                hitl_type="permission_admin" if is_hard else "acceptance_release",
-                title=f"[{effective_tier}] {title.strip()}",
-                body=_sanitize_text(evidence_summary or title.strip()),
-                choices=["approve", "reject", "defer"],
-                recommended="approve" if pareto and not is_hard else None,
-                urgency="normal",
-                origin={"kind": "evolve", "ref": prop_id, "tier": effective_tier, "fingerprint": fp},
-                gate="evolve_safety" if is_hard else "evolve_review",
-                hard_gate=is_hard,
-                payload={
-                    "kind": "evolve_proposal",
-                    "proposal_id": prop_id,
-                    "risk_tier": effective_tier,
-                    "title": _sanitize_text(title.strip()),
-                    "evidence_summary": _sanitize_text(evidence_summary or ""),
-                    "changed_files": files[:30],
-                    "safety_paths": merged_safety[:30],
-                    "pareto": bool(pareto),
-                    "branch": branch or "",
-                    "choice_effects": {
-                        "approve": {"label": "批准", "effect": "记录批准，后续按流程应用该演进提案。", "reversible": True, "next": "进入应用流程"},
-                        "reject": {"label": "拒绝", "effect": "拒绝并关闭该演进提案。", "reversible": False, "next": "不再应用"},
-                        "defer": {"label": "推迟", "effect": "暂不处理，保留后续再议。", "reversible": True, "next": "保持挂起"},
-                    },
+            evolve_origin = {"kind": "evolve", "ref": prop_id, "tier": effective_tier, "fingerprint": fp}
+            evolve_payload = {
+                "kind": "evolve_proposal",
+                "proposal_id": prop_id,
+                "risk_tier": effective_tier,
+                "title": _sanitize_text(title.strip()),
+                "evidence_summary": _sanitize_text(evidence_summary or ""),
+                "changed_files": files[:30],
+                "safety_paths": merged_safety[:30],
+                "pareto": bool(pareto),
+                "branch": branch or "",
+                "choice_effects": {
+                    "approve": {"label": "批准", "effect": "记录批准，后续按流程应用该演进提案。", "reversible": True, "next": "进入应用流程"},
+                    "reject": {"label": "拒绝", "effect": "拒绝并关闭该演进提案。", "reversible": False, "next": "不再应用"},
+                    "defer": {"label": "推迟", "effect": "暂不处理，保留后续再议。", "reversible": True, "next": "保持挂起"},
                 },
-                now=cur_now,
-            )
+            }
+            if is_hard:
+                hitl_item = hitl_mod.request_hard_gate(
+                    sr,
+                    work_item_id=prop_id,
+                    gate="evolve_safety",
+                    hitl_type="permission_admin",
+                    title=f"[{effective_tier}] {title.strip()}",
+                    body=_sanitize_text(evidence_summary or title.strip()),
+                    choices=["approve", "reject", "defer"],
+                    recommended=None,
+                    urgency="normal",
+                    origin=evolve_origin,
+                    payload=evolve_payload,
+                    now=cur_now,
+                )
+            else:
+                hitl_item = hitl_mod.request_acceptance(
+                    sr,
+                    work_item_id=prop_id,
+                    run_id=prop_id,
+                    gate="evolve_review",
+                    hitl_type="acceptance_release",
+                    title=f"[{effective_tier}] {title.strip()}",
+                    body=_sanitize_text(evidence_summary or title.strip()),
+                    choices=["approve", "reject", "defer"],
+                    recommended="approve" if pareto else None,
+                    urgency="normal",
+                    origin=evolve_origin,
+                    payload=evolve_payload,
+                    now=cur_now,
+                )
             hitl_id = hitl_item["id"]
 
         prop = {

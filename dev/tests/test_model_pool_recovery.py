@@ -27,6 +27,9 @@ import test_preflight as preflight_tests  # noqa: E402
 NOW = dt.datetime(2026, 12, 25, 10, 0, tzinfo=dt.timezone.utc)
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class ModelCandidatesTests(unittest.TestCase):
     """WI-8a6d879c: scheduling.model_candidates_for_pool unbinds auto layer and falls back to pool model."""
 
@@ -400,7 +403,7 @@ class AutopilotPoolModelRecoveryTests(tick_tests.Base):
             start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile),
                         "autopilot": {"save": {"state": "kept", "reason": "keep_chosen"}}},
         )
-        item = autopilot.hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Manual run",
             body="choose", choices=["keep folder", "save and remove"],
             recommended="save and remove", gate="H6",
@@ -414,7 +417,7 @@ class AutopilotPoolModelRecoveryTests(tick_tests.Base):
                         "autopilot": {"processed": "manual", "items": [item["id"]]}},
         )
         # Historical H6 closed by run_resumed from a prior episode must NOT block recovery on the next pool.
-        old_item = autopilot.hitl.open_item(
+        old_item = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Old manual run",
             body="choose", choices=["keep folder", "save and remove"],
             recommended="save and remove", gate="H6",

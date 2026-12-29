@@ -217,14 +217,24 @@ def _work_item_brief(item: dict) -> dict:
 def escalated_work_item_ids(sr: Path | None) -> set[str]:
     if sr is None:
         return set()
+    ids: set[str] = set()
     try:
-        return {
+        ids.update(
             str(f["work_item"])
             for f in failure_triage.list_failures(sr, states=("escalated_hitl",))
             if f.get("work_item")
-        }
+        )
     except Exception:  # noqa: BLE001 - unreadable failure triage never hides status
-        return set()
+        pass
+    try:
+        for rec in hitl.list_ops_recovery(sr, status="open"):
+            if str(rec.get("source") or "").startswith("failure_triage:"):
+                wi = (rec.get("binding") or {}).get("work_item_id")
+                if wi:
+                    ids.add(str(wi))
+    except Exception:  # noqa: BLE001
+        pass
+    return ids
 
 
 def _work_items(

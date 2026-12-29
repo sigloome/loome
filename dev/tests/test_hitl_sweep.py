@@ -26,6 +26,9 @@ NOW = dt.datetime(2026, 12, 22, 12, 0, tzinfo=dt.timezone.utc)
 DAY = dt.timedelta(days=1)
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class HitlSweepTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -64,7 +67,7 @@ class HitlSweepTest(unittest.TestCase):
 
     def test_empty_origin_noted_item_answers_and_closes_cleanly(self):
         """Reproduces H-047edb6e: empty origin {} with choices=['noted'] answers without crashing."""
-        item = hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr,
             hitl_type="permission_admin",
             title="2 unclassified denied request(s) on 2026-12-10",
@@ -86,7 +89,7 @@ class HitlSweepTest(unittest.TestCase):
         self.assertEqual(res["data"]["dispatch"], {"kind": "none"})
 
         for kind in ("notice", "summary", ""):
-            it = hitl.open_item(
+            it = _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title=f"info {kind}",
                 choices=["noted"], recommended="noted", origin={"kind": kind}, now=NOW - 2 * DAY,
             )
@@ -100,19 +103,19 @@ class HitlSweepTest(unittest.TestCase):
         old_ts = cli_now - 10 * DAY
         fresh_ts = cli_now - 1 * DAY
 
-        n_old = hitl.open_item(
+        n_old = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Old daily digest",
             choices=[], origin={"kind": "notice", "record_kind": "feedback"}, now=old_ts,
         )
-        n_fresh = hitl.open_item(
+        n_fresh = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Fresh daily digest",
             choices=[], origin={"kind": "notice", "record_kind": "feedback"}, now=fresh_ts,
         )
-        noted_old = hitl.open_item(
+        noted_old = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="2 unclassified denied request(s)",
             choices=["noted"], recommended="noted", origin={}, now=old_ts,
         )
-        orphan_h6 = hitl.open_item(
+        orphan_h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run r-orphan needs a person",
             choices=["save and remove", "keep folder"], recommended="save and remove",
             origin={"kind": "run", "mode": "question", "run_id": "r-orphan"}, gate="H6", now=old_ts,
@@ -121,18 +124,18 @@ class HitlSweepTest(unittest.TestCase):
         store.create_run(run_id="r-done", kind="background", status="done", worktree=str(self.tmp))
         store.create_run(run_id="r-failed", kind="background", status="failed", worktree=str(self.tmp))
         store.create_run(run_id="r-active", kind="background", status="manual", worktree=str(self.tmp))
-        done_h6 = hitl.open_item(
+        done_h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run r-done needs a person",
             choices=["answer and continue", "keep folder"], recommended="keep folder",
             origin={"kind": "run", "mode": "question", "run_id": "r-done"}, gate="H6", now=old_ts,
         )
-        failed_blocking_h6 = hitl.open_item(
+        failed_blocking_h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run r-failed needs a person",
             choices=["save and remove", "keep folder"], recommended="keep folder",
             urgency="blocking",
             origin={"kind": "run", "mode": "question", "run_id": "r-failed"}, gate="H6", now=old_ts,
         )
-        structured_h6 = hitl.open_item(
+        structured_h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run r-active waits for your answer: 1 question(s)",
             choices=["answer and continue", "save and remove", "keep folder"],
             recommended="answer and continue",
@@ -143,7 +146,7 @@ class HitlSweepTest(unittest.TestCase):
             ]},
             now=old_ts,
         )
-        hard = hitl.open_item(
+        hard = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Merge main?",
             choices=["merge", "do not"], recommended="do not",
             origin={"kind": "notice"}, hard_gate=True, now=old_ts,
@@ -200,7 +203,7 @@ class HitlSweepTest(unittest.TestCase):
     def test_stale_runs_preserves_active_runs_prepare_blockers_and_unverified_db(self):
         old_ts = NOW - 10 * DAY
         # Without runs.db, run items are skipped with unverified_run_state
-        unverified_h6 = hitl.open_item(
+        unverified_h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run r-x needs a person",
             choices=["save and remove", "keep folder"],
             origin={"kind": "run", "mode": "question", "run_id": "r-x"}, gate="H6", now=old_ts,
@@ -220,13 +223,13 @@ class HitlSweepTest(unittest.TestCase):
         for st in ("running", "waiting", "queued", "interrupted", "manual"):
             rid = f"r-{st}"
             store.create_run(run_id=rid, kind="background", status=st, worktree=str(self.tmp))
-            it = hitl.open_item(
+            it = _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title=f"Run {rid} needs a person",
                 choices=["save and remove", "keep folder"],
                 origin={"kind": "run", "mode": "question", "run_id": rid}, gate="H6", now=old_ts,
             )
             active_ids.append(it["id"])
-        prep_blocker = hitl.open_item(
+        prep_blocker = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Item IN-1 cannot be prepared (err)",
             choices=["keep waiting"], recommended="keep waiting",
             origin={"kind": "run", "mode": "question", "run_id": "r-missing"}, gate="H6", now=old_ts,
@@ -248,25 +251,25 @@ class HitlSweepTest(unittest.TestCase):
 
     def test_blocking_notices_and_timestamp_edge_cases_and_validation(self):
         old_ts = NOW - 10 * DAY
-        blocking_notice = hitl.open_item(
+        blocking_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Blocking notice",
             choices=[], urgency="blocking", origin={"kind": "notice"}, hard_gate=False, now=old_ts,
         )
-        blocking_noted = hitl.open_item(
+        blocking_noted = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Blocking noted",
             choices=["noted"], urgency="blocking", origin={}, hard_gate=False, now=old_ts,
         )
-        future_notice = hitl.open_item(
+        future_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Future notice",
             choices=[], origin={"kind": "notice"}, now=NOW + 1 * DAY,
         )
         # Inject naive and malformed created_at directly via append event
-        naive_notice = hitl.open_item(
+        naive_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Naive notice",
             choices=[], origin={"kind": "notice"}, now=old_ts,
         )
         hitl._update(self.sr, naive_notice["id"], {"created_at": "2026-12-10T12:00:00"})
-        bad_notice = hitl.open_item(
+        bad_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Bad ts notice",
             choices=[], origin={"kind": "notice"}, now=old_ts,
         )
@@ -311,11 +314,11 @@ class HitlSweepTest(unittest.TestCase):
                     autopilot_config.load(self.sr)
 
         # null disables auto-expiry
-        old_notice = hitl.open_item(
+        old_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Old digest",
             choices=[], origin={"kind": "notice"}, now=NOW - 6 * DAY,
         )
-        blocking_notice = hitl.open_item(
+        blocking_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Blocking digest",
             choices=[], urgency="blocking", origin={"kind": "notice"}, now=NOW - 10 * DAY,
         )
@@ -325,7 +328,7 @@ class HitlSweepTest(unittest.TestCase):
         self.assertEqual(hitl.get(self.sr, old_notice["id"])["status"], "open")
 
         # 5-day TTL expires old_notice, preserves recent_notice and blocking_notice
-        recent_notice = hitl.open_item(
+        recent_notice = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Recent digest",
             choices=[], origin={"kind": "notice"}, now=NOW - 2 * DAY,
         )

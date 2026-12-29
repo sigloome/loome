@@ -1578,6 +1578,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
         opened_hitl = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="Wait", body="open",
             choices=["ok"], recommended="ok", urgency="normal",
+            admission_class="human_reply", work_item_id="WI-stranded", questions=[{"question": "Wait?"}],
             origin={"kind": "run", "mode": "question", "run_id": "run-stranded-1"},
             gate="H6", now=NOW,
         )
@@ -1608,8 +1609,9 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
         after = store.get_run("run-stranded-1")
         ap_after = autopilot._ap(autopilot._sa(after))
         self.assertEqual(ap_after.get("stranded_recovery_stopped"), "max_attempts")
-        self.assertEqual(len(items.opened), 1)
-        self.assertEqual(items.opened[0]["gate"], "H4")
+        self.assertEqual(items.opened, [])
+        self.assertTrue(any(r.get("code") == "stranded_recovery_exhausted"
+                            for r in hitl.list_ops_recovery(self.sr, status="open")))
 
         # 3. Subsequent tick after stranded_recovery_stopped -> no-op.
         with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
@@ -1617,7 +1619,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
                 self.sr, store, items, {}, out, NOW + dt.timedelta(hours=1),
                 self_apply=fake_self_apply, ready_reconcile_db=db,
             )
-        self.assertEqual(len(items.opened), 1)
+        self.assertEqual(items.opened, [])
 
     def test_h6_resolve_and_merge_does_not_arm_allow_rebase_without_session_or_prompt(self) -> None:
         from core.handoff import hitl
@@ -1681,6 +1683,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
         hitl.open_item(
             self.sr, hitl_type="permission_admin", title="H4 open", body="open",
             choices=["accept"], recommended="accept", urgency="normal",
+            admission_class="explicit_review", human_review_required=True, work_item_id="WI-stranded",
             origin={"kind": "run", "mode": "question", "run_id": "run-stranded-older"},
             gate="H4", now=NOW,
         )
@@ -1796,6 +1799,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
                     h4 = hitl.open_item(
                         self.sr, hitl_type="permission_admin", title="H4", body="review",
                         choices=["accept", "rework"], recommended="accept", urgency="normal",
+                        admission_class="human_reply", work_item_id="WI-stranded", questions=[{"question": "Accept?"}],
                         origin={"kind": "run", "mode": "question", "run_id": row["run_id"]},
                         gate="H4", now=NOW,
                     )
@@ -1804,6 +1808,7 @@ class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
                     hitl.open_item(
                         self.sr, hitl_type="permission_admin", title="GATE", body="gate",
                         choices=["do not"], recommended="do not", urgency="normal",
+                        admission_class="hard_gate", hard_gate=True, work_item_id="WI-stranded",
                         origin={"kind": "run", "mode": "question", "run_id": row["run_id"]},
                         gate="GATE", now=NOW,
                     )

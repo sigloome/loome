@@ -57,6 +57,9 @@ def tree(*roots: Path) -> dict:
     return out
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class WorkbenchCase(DeliveryTestCase):
     def setUp(self):
         super().setUp()
@@ -80,7 +83,7 @@ class WorkbenchCase(DeliveryTestCase):
         store.create_run("run-20261208000001-bbbbbb", kind="background", status="manual", error_code="runner",
                          host="codex", start_args={})
         store.create_run("run-20261208000002-cccccc", kind="chat", status="done", start_args={})
-        hitl.open_item(self.sr, hitl_type="acceptance_release", title="Branch ready", choices=["accept", "rework"],
+        _open_legacy_hitl(self.sr, hitl_type="acceptance_release", title="Branch ready", choices=["accept", "rework"],
                        recommended="accept", urgency="blocking",
                        origin={"kind": "run", "mode": "question", "run_id": "run-20261208000000-aaaaaa"})
         self.lease_dir.mkdir(parents=True)
@@ -192,7 +195,7 @@ class StatusTests(WorkbenchCase):
     def test_wi_74b49af0_dashboard_h6_needs_enrichment_is_read_only(self):
         """[WI-74b49af0] `status --view dashboard` enriches run-backed HITL items without mutating state."""
         item = self.seed()
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Run needs decision",

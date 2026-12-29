@@ -28,6 +28,9 @@ NOW = dt.datetime(2026, 12, 23, 12, 0, 0, tzinfo=dt.timezone.utc)
 SCHED = {"auto_continue": {"enabled": True, "max_attempts": 3}, "kind_task_type": {"feature": "implement"}}
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class _Reader:
     def read(self) -> dict:
         return {
@@ -522,7 +525,7 @@ class AutopilotAutoContinueTests(unittest.TestCase):
 
         # Case 2: manual -> answer and continue
         repo2, clone2, _base2, head2a = self._bring_back_once_no_autocont(run_id="r_ans", branch=branch)
-        item = hitl.open_item(
+        item = _open_legacy_hitl(
             self.sr,
             gate="H6",
             hitl_type="permission_admin",

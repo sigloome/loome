@@ -1473,21 +1473,22 @@ class GenerationLatchTests(unittest.TestCase):
             body="It was not applied automatically: main_not_synced (differ);",
             choices=["accept", "rework"], recommended="accept", urgency="normal",
             origin={"kind": "run", "mode": "question", "run_id": "r-env-legacy", "failure_code": "main_not_synced"},
+            work_item_id="WI-env",
             gate="H4", human_review_required=True,
         )
 
-        # While origin/main is still out of sync -> latch holds (no requeue, H4 stays open).
+        # While origin/main is still out of sync -> latch holds (no requeue) and legacy H4 migrates to ops_recovery.
         out1 = {"closed_questions": [], "requeued": [], "cleaned": []}
         autopilot._close_obsolete(sr, store, out1)
         self.assertEqual(out1["requeued"], [])
-        self.assertEqual(len([i for i in hitl.list_items(sr, status="open") if i["id"] == h4["id"]]), 1)
+        self.assertEqual(hitl.get(sr, h4["id"])["close_reason"], "migrated_ops_recovery")
+        self.assertTrue(any(r.get("dedupe_key") == f"legacy:{h4['id']}" for r in hitl.list_ops_recovery(sr, status="open")))
 
-        # Sync origin/main -> env recovers -> latch breaks automatically & H4 closes.
+        # Sync origin/main -> env recovers -> latch breaks automatically & run requeues.
         subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", ahead_sha], check=True, capture_output=True)
         out2 = {"closed_questions": [], "requeued": [], "cleaned": []}
         autopilot._close_obsolete(sr, store, out2)
         self.assertEqual(out2["requeued"], [{"run_id": "r-env-legacy", "reason": "h4_recovery:env_recovered"}])
-        self.assertEqual(out2["closed_questions"][0]["reason"], "requeued_env_recovered")
         self.assertEqual([i for i in hitl.list_items(sr, status="open") if i["id"] == h4["id"]], [])
         after_ap = store.get_run("r-env-legacy")["start_args"]["autopilot"]
         self.assertNotIn("auto_accept", after_ap)

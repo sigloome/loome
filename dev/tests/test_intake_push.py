@@ -449,6 +449,7 @@ class PushTests(PushBase):
     def test_an_unchanged_push_records_nothing_new_and_overviews_are_closed(self):
         item = self.processed("u1", "steady", SUGGEST)
         stale_overview = hitl.open_item(self.state, hitl_type="triage_decision", title="old overview", body="x",
+                                        admission_class="notice",
                                         origin={"kind": "notice", "record_kind": "work_item"})
         first = self.push()
         self.assertEqual(first["pushed"], 1)
@@ -673,6 +674,7 @@ class HitlAnswerTests(PushBase):
 
     def test_non_intake_answers_are_unchanged(self):
         it = hitl.open_item(self.state, hitl_type="permission_admin", title="Allow?", choices=["yes", "no"],
+                            admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "Allow?"}],
                             origin={"kind": "run", "mode": "question", "run_id": "r1"})
         out = self.ok("hitl", "answer", it["id"], "yes", "--by", "alice")
         self.assertEqual((out["item"]["status"], out["dispatch"]["kind"]), ("closed", "run"))
@@ -718,6 +720,7 @@ class ReproFirstTests(PushBase):
         item = self.bug("b1")
         prep = self.show(item)["prep"]
         old = hitl.open_item(self.state, hitl_type="triage_decision", title="t", recommended="accept",
+                             admission_class="human_reply", work_item_id=item["id"], questions=[{"question": "t?"}],
                              choices=["accept", "decline", "defer", "needs_info"],
                              origin={"kind": "record", "record_kind": "work_item", "ref": item["id"],
                                      "basis": prep["basis"], "prep_hash": work_items_mod.prep_hash(prep)})

@@ -188,7 +188,9 @@ class ShowTests(OutcomeBase):
         self.stopped(status="manual", error_code="model_not_found", error_detail="exit_1", start_args={
             "last_result": {"text": "", "error": {"code": "model_not_found", "message": "The 'm' model is not supported."}}})
         self.tick()
-        body = self.h6()["body"]
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if (r.get("binding") or {}).get("run_id") == "r1"]
+        self.assertEqual(len(ops), 1)
+        body = ops[0].get("body") or ops[0].get("detail") or ""
         self.assertLess(body.index("The 'm' model is not supported."), body.index("Run details:"))
         self.assertIn("Retrying fails the same way", body)
 
@@ -373,6 +375,7 @@ class ObsoleteTests(OutcomeBase):
     def extra(self, run_id="r1", **kw):
         """An older open H6 of the same run, as earlier versions left them."""
         item = hitl.open_item(self.sr, hitl_type="permission_admin", title="old", choices=[SAVE, KEEP],
+                              admission_class="human_reply", work_item_id=f"WI-{run_id}", questions=[{"question": "old?"}],
                               origin=autopilot._item_origin(run_id), gate="H6",
                               now=datetime(2026, 1, 1, tzinfo=timezone.utc), **kw)
         store = self.store()
@@ -406,11 +409,16 @@ class ObsoleteTests(OutcomeBase):
         self.assertTrue(path.is_dir())
 
     def test_ro_ac8_a_preparation_question_stays(self):
-        """[RO.AC8] "cannot be prepared" belongs to an item whose run row is gone: not obsolete."""
+        """[RO.AC8] legacy "cannot be prepared" card is migrated to ops_recovery with work_item binding."""
         item = hitl.open_item(self.sr, hitl_type="permission_admin", title="Item IN-1 cannot be prepared (clone_failed)",
-                              choices=["keep waiting"], origin=autopilot._item_origin("gone"), gate="H6")
+                              choices=["keep waiting"], origin=autopilot._item_origin("gone"), gate="H6",
+                              admission_class="explicit_review", human_review_required=True, work_item_id="IN-1")
         self.tick()
-        self.assertEqual(hitl.get(self.sr, item["id"])["status"], "open")
+        got = hitl.get(self.sr, item["id"])
+        self.assertEqual(got["status"], "closed")
+        self.assertEqual(got["close_reason"], "migrated_ops_recovery")
+        ops = hitl.list_ops_recovery(self.sr, status="open")
+        self.assertTrue(any("IN-1" in r.get("title", "") for r in ops))
 
 
 class PromptTests(OutcomeBase):
@@ -519,7 +527,9 @@ class ReviewTests(OutcomeBase):
         for _ in range(3):
             self.tick()
         self.assertEqual(self.launched, [])  # no loop
-        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if (r.get("binding") or {}).get("run_id") == "r1"]
+        self.assertEqual(len(ops), 1)
+        self.assertIn(run_outcome.UNDELIVERED, ops[0].get("body") or ops[0].get("detail") or "")
         with mock.patch.object(autopilot, "_alive", return_value=False):
             autopilot.retry(self.sr, "r1")
         self.tick()
@@ -530,7 +540,9 @@ class ReviewTests(OutcomeBase):
         self.resumed()
         self.store().transition("r1", ["running"], "manual", error_code="runner")
         self.tick()
-        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if (r.get("binding") or {}).get("run_id") == "r1"]
+        self.assertEqual(len(ops), 1)
+        self.assertIn(run_outcome.UNDELIVERED, ops[0].get("body") or ops[0].get("detail") or "")
 
     def test_ro_rv15_an_answer_never_gets_around_the_crash_cap(self):
         """[RO.RV15] an agent that always dies is started again up to the cap, then waits for `run retry`."""
@@ -542,7 +554,9 @@ class ReviewTests(OutcomeBase):
                 self.tick()
         self.assertEqual(self.row("r1")["status"], "manual")
         self.assertEqual(len(self.launched), 3)
-        self.assertIn(run_outcome.UNDELIVERED, self.h6()["body"])
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if (r.get("binding") or {}).get("run_id") == "r1"]
+        self.assertEqual(len(ops), 1)
+        self.assertIn(run_outcome.UNDELIVERED, ops[0].get("body") or ops[0].get("detail") or "")
 
     def test_ro_rv13_a_new_question_in_the_same_tick_is_asked(self):
         """[RO.RV13] the resumed run stops before the next tick settles its messages: its new question is whole."""
@@ -642,6 +656,7 @@ class ReviewTests(OutcomeBase):
         self.tick()
         hitl.answer(self.sr, self.h6()["id"], KEEP, by="owner")
         lost = hitl.open_item(self.sr, hitl_type="permission_admin", title="newer", choices=[SAVE, KEEP],
+                              admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "newer?"}],
                               origin=autopilot._item_origin("r1"), gate="H6",
                               now=datetime.now(timezone.utc) + timedelta(minutes=1))
         for _ in range(2):

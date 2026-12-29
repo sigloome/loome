@@ -13,9 +13,33 @@ from typing import Any, Callable
 REVIEW_STATUSES = ("pass", "fail", "ops_error", "unknown")
 APPLY_STATES = ("applied", "not_applied", "warning", "unknown")
 
-OPS_ERROR_CODES = frozenset({
+REVIEW_OPS_ERROR_CODES = frozenset({
     "malformed", "empty", "quota", "timeout", "unavailable",
     "review_malformed", "review_empty", "review_quota", "review_timeout", "review_unavailable",
+})
+
+# Single source of truth for OPS / prepare / infra error codes shared across hitl, autopilot,
+# workbench, and UI consumers (D-48e5a70c).
+OPS_ERROR_CODES = REVIEW_OPS_ERROR_CODES | frozenset({
+    "ops_error",
+    "ops_recovery",
+    "intake_start_failed",
+    "clone_failed",
+    "branch_exists",
+    "runner",
+    "main_not_synced",
+    "main_moved",
+    "main_dirty",
+    "prepare_failed",
+    "hitl_admission_denied",
+    "rebase_conflict",
+    "check_timeout",
+    "fetch_failed",
+    "fetch_retries_exhausted",
+    "model_not_found",
+    "pool_disabled",
+    "env_unhealthy",
+    "stranded_recovery_exhausted",
 })
 
 FAIL_CODES = frozenset({
@@ -29,6 +53,23 @@ OPS_ERROR_REASONS = {
     "quota": "评审器配额不足",
     "timeout": "评审器超时",
     "unavailable": "评审器暂不可用",
+    "intake_start_failed": "工作项启动失败",
+    "clone_failed": "工作目录克隆失败",
+    "branch_exists": "目标分支已存在",
+    "runner": "运行器执行异常",
+    "main_not_synced": "主干分支未同步",
+    "main_moved": "主干分支已推进，需要变基",
+    "main_dirty": "主干工作区存在未提交改动",
+    "prepare_failed": "运行目录准备失败",
+    "hitl_admission_denied": "HITL 准入被拒绝（已转入系统恢复队列）",
+    "rebase_conflict": "变基冲突",
+    "check_timeout": "检查超时",
+    "fetch_failed": "拉取远端失败",
+    "fetch_retries_exhausted": "拉取远端重试耗尽",
+    "model_not_found": "模型不可用",
+    "pool_disabled": "配额池已禁用",
+    "env_unhealthy": "运行环境或配额池暂不可用",
+    "stranded_recovery_exhausted": "孤立分支自动恢复重试耗尽",
 }
 
 def classify_review_code(code: str | None) -> str:
@@ -38,7 +79,7 @@ def classify_review_code(code: str | None) -> str:
     norm = code.strip().lower()
     if norm in ("clean", "pass", "passed", "accepted_agent"):
         return "pass"
-    if norm in OPS_ERROR_CODES or norm == "ops_error":
+    if norm in REVIEW_OPS_ERROR_CODES or norm == "ops_error":
         return "ops_error"
     if norm in FAIL_CODES:
         return "fail"

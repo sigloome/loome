@@ -79,7 +79,7 @@ import stale_guardrails  # noqa: E402
 import telemetry_triage  # noqa: E402
 import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
-from core.handoff import hitl  # noqa: E402
+from core.handoff import hitl, structured_hitl  # noqa: E402
 from core.orchestration import OrchestrationError, resolve_backend_id  # noqa: E402
 from core.workflow import admission, autopilot_config, failure_triage, liveness, plugins, scheduling_history, slot_sizing, slots, starvation, stops, wake, worktree_state  # noqa: E402
 from core.runner.registry import discover_runners  # noqa: E402
@@ -1338,15 +1338,47 @@ class _Items:
                 return label
         return row["run_id"]
 
-    def open(self, *, notify: bool = True, **kw: Any) -> dict:
-        item = hitl.open_item(self.sr, now=self.now, **kw)
+    def _notify_and_track(self, item: dict, *, notify: bool = True, gate: str | None = None,
+                          run_id: str | None = None) -> dict:
         if notify:
             try:
                 hitl.notify(self.sr, item["id"], **self.ctx)
             except Exception as exc:  # noqa: BLE001 - an outlet problem never stops the tick
                 _log(self.sr, "notify_failed", item=item["id"], error=f"{type(exc).__name__}: {exc}")
-        self.opened.append({"id": item["id"], "gate": kw.get("gate"), "run_id": (kw.get("origin") or {}).get("run_id")})
+        self.opened.append({"id": item["id"], "gate": gate, "run_id": run_id})
         return item
+
+    def ask_human(self, *, notify: bool = True, **kw: Any) -> dict:
+        item = hitl.ask_human(self.sr, now=self.now, **kw)
+        return self._notify_and_track(item, notify=notify, gate=kw.get("gate"),
+                                      run_id=kw.get("run_id") or (kw.get("origin") or {}).get("run_id"))
+
+    def request_hard_gate(self, *, notify: bool = True, **kw: Any) -> dict:
+        item = hitl.request_hard_gate(self.sr, now=self.now, **kw)
+        return self._notify_and_track(item, notify=notify, gate=kw.get("gate"),
+                                      run_id=kw.get("run_id") or (kw.get("origin") or {}).get("run_id"))
+
+    def request_acceptance(self, *, notify: bool = True, **kw: Any) -> dict:
+        item = hitl.request_acceptance(self.sr, now=self.now, **kw)
+        return self._notify_and_track(item, notify=notify, gate=kw.get("gate"),
+                                      run_id=kw.get("run_id") or (kw.get("origin") or {}).get("run_id"))
+
+    def post_notice(self, *, notify: bool = True, **kw: Any) -> dict:
+        item = hitl.post_notice(self.sr, now=self.now, **kw)
+        return self._notify_and_track(item, notify=notify, gate=kw.get("gate"),
+                                      run_id=kw.get("run_id") or (kw.get("origin") or {}).get("run_id"))
+
+    def open_telemetry_proposal(self, **kw: Any) -> dict:
+        orig = kw.get("origin") or {}
+        wi_ref = str(orig.get("ref") or "telemetry")
+        run_ref = str(orig.get("cluster_key") or orig.get("ref") or "telemetry")
+        clean_kw = {k: v for k, v in kw.items() if k not in ("admission_class", "human_review_required")}
+        return self.request_acceptance(
+            work_item_id=wi_ref,
+            run_id=run_ref,
+            gate="telemetry_proposal",
+            **clean_kw,
+        )
 
     def h6(self, row: dict, code: str) -> dict:
         """The question for a manual run: what the run says is wrong and what it asks first, the mechanics
@@ -1397,27 +1429,24 @@ class _Items:
                          "same folder; nothing is removed.")
         h6_needs = list(outcome.get("needs") or []) if isinstance(outcome, dict) else []
         is_hard_gate = code in failure_triage.HARD_GATE_ERROR_CODES
-        is_prep_or_repro = bool(_ap(_sa(row)).get("prep") or _ap(_sa(row)).get("repro"))
-        extra_h6: dict[str, Any] = {
-            "work_item_id": row.get("work_item_ref"),
-            "run_id": row["run_id"],
-            "branch_head": _branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")),
-            "error_code": code,
-        }
-        if is_hard_gate:
-            extra_h6["hard_gate"] = True
-            extra_h6["admission_class"] = "hard_gate"
-        elif h6_needs:
-            extra_h6["admission_class"] = "human_reply"
-            extra_h6["questions"] = h6_needs
-        elif (
-            (code == "fetch_failed" and row.get("status") == "manual" and not is_prep_or_repro)
-            or (code not in _H4_RECOVERABLE_CODES
-                and (not is_prep_or_repro or code not in _PREP_TRANSIENT_INTERNAL_CODES)
-                and code not in ("prep_record_failed", "missing_summary", "malformed_json", "empty_response", "not_reproduced"))
-        ):
-            extra_h6["admission_class"] = "explicit_review"
-            extra_h6["human_review_required"] = True
+        wi_ref = str(row.get("work_item_ref") or row["run_id"])
+        bhead = _branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch"))
+        ops_h6_codes = (
+            structured_hitl.OPS_ERROR_CODES
+            | _PREP_TRANSIENT_INTERNAL_CODES
+            | frozenset({
+                "runner", "timeout", "start_usage", "prep_record_failed",
+                "missing_summary", "malformed_json", "empty_response", "not_reproduced",
+                "quota_attempts", "resume_attempts", "head_unreadable",
+            })
+        )
+        has_blocked_or_msg = isinstance(outcome, dict) and (
+            outcome.get("outcome") == "blocked" or bool(str(outcome.get("message") or "").strip())
+        )
+        has_branch_exists_commits = bool(
+            code == "branch_exists"
+            and RESOLVE_AND_MERGE in choices
+        )
         h6_payload = {
             "kind": "h6_run_question",
             "subtype": "manual_run",
@@ -1436,10 +1465,77 @@ class _Items:
                 }.items() if k in choices
             },
         }
-        return self.open(
-            hitl_type="permission_admin", title=title, body=run_outcome.body(outcome, code, head, undelivered),
-            choices=choices, recommended=recommended, urgency="normal",
-            origin=_item_origin(row["run_id"]), gate="H6", outcome=outcome, payload=h6_payload, **extra_h6)
+        if is_hard_gate:
+            return self.request_hard_gate(
+                work_item_id=wi_ref,
+                gate="H6",
+                hitl_type="permission_admin",
+                title=title,
+                body=run_outcome.body(outcome, code, head, undelivered),
+                choices=choices,
+                recommended=recommended,
+                urgency="normal",
+                origin=_item_origin(row["run_id"]),
+                outcome=outcome,
+                payload=h6_payload,
+                run_id=row["run_id"],
+                branch_head=bhead,
+                error_code=code,
+            )
+        if h6_needs:
+            return self.ask_human(
+                work_item_id=wi_ref,
+                questions=h6_needs,
+                hitl_type="permission_admin",
+                title=title,
+                body=run_outcome.body(outcome, code, head, undelivered),
+                choices=choices,
+                recommended=recommended,
+                urgency="normal",
+                origin=_item_origin(row["run_id"]),
+                gate="H6",
+                outcome=outcome,
+                payload=h6_payload,
+                run_id=row["run_id"],
+                branch_head=bhead,
+            )
+        if code in ops_h6_codes and not has_blocked_or_msg and not has_branch_exists_commits:
+            ops_detail = run_outcome.body(outcome, code, head, undelivered) or (
+                f"Run {row['run_id']} stopped ({code}). Worktree: {row.get('worktree') or '-'}; "
+                f"branch: {row.get('branch') or '-'}."
+            )
+            return hitl.record_ops_recovery(
+                self.sr,
+                code=code or "manual_h6",
+                title=title,
+                detail=ops_detail,
+                source="autopilot:h6",
+                action="retry",
+                work_item_id=wi_ref,
+                run_id=row["run_id"],
+                branch_head=bhead,
+                now=self.now,
+            )
+        q_text = (
+            (str(outcome.get("message") or "").strip() if has_blocked_or_msg else "")
+            or f"Run {ref} stopped ({code}): choose action ({', '.join(choices)})"
+        )
+        return self.ask_human(
+            work_item_id=wi_ref,
+            questions=[{"question": q_text}],
+            hitl_type="permission_admin",
+            title=title,
+            body=run_outcome.body(outcome, code, head, undelivered),
+            choices=choices,
+            recommended=recommended,
+            urgency="normal",
+            origin=_item_origin(row["run_id"]),
+            gate="H6",
+            outcome=outcome,
+            payload=h6_payload,
+            run_id=row["run_id"],
+            branch_head=bhead,
+        )
 
     def h4(self, row: dict, repo: str | None, base: str | None, applied: dict | None = None,
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
@@ -1522,24 +1618,11 @@ class _Items:
             else ([{"repo": repo, "branch": row.get("branch")}] if repo else [])
         )
         fail_code = str(fail_obj["code"]).strip() if (fail_obj is not None and fail_obj.get("code")) else None
-        h4_extra: dict[str, Any] = {
-            "work_item_id": row.get("work_item_ref"),
-            "run_id": row["run_id"],
-            "branch_head": _branch_heads_binding(h4_targets),
-        }
-        if isinstance(review_info, dict):
-            if review_info.get("review_status"):
-                h4_extra["review_status"] = str(review_info["review_status"])
-            if review_info.get("review_path"):
-                h4_extra["review_path"] = str(review_info["review_path"])
-        if fail_code:
-            h4_extra["error_code"] = fail_code
-        if is_hard_gate:
-            h4_extra["admission_class"] = "hard_gate"
-            h4_extra["hard_gate"] = True
-        elif human_review_required:
-            h4_extra["admission_class"] = "explicit_review"
-            h4_extra["human_review_required"] = True
+        wi_ref = str(row.get("work_item_ref") or row["run_id"])
+        bhead = _branch_heads_binding(h4_targets)
+        rev_status = str(review_info["review_status"]) if isinstance(review_info, dict) and review_info.get("review_status") else None
+        rev_path = str(review_info["review_path"]) if isinstance(review_info, dict) and review_info.get("review_path") else None
+        body_text = run_outcome.body(outcome or _outcome(self.sr, row), None, details + state)
         h4_payload = {
             "kind": "h4_branch_ready",
             "run_id": row["run_id"],
@@ -1564,11 +1647,83 @@ class _Items:
                 "rework": {"label": "返工", "effect": "autopilot 将自动重建工作目录并带着意见与评审必改项继续返工。", "reversible": True, "next": "自动拉起返工 run"},
             },
         }
-        return self.open(
-            hitl_type="acceptance_release", title=f"Branch ready for {ref}",
-            body=run_outcome.body(outcome or _outcome(self.sr, row), None, details + state),
-            choices=["accept", "rework"], urgency="normal", origin=h4_origin, gate="H4",
-            outcome=outcome, payload=h4_payload, **h4_extra)
+        if is_hard_gate:
+            return self.request_hard_gate(
+                work_item_id=wi_ref,
+                gate="H4",
+                hitl_type="acceptance_release",
+                title=f"Branch ready for {ref}",
+                body=body_text,
+                choices=["accept", "rework"],
+                urgency="normal",
+                origin=h4_origin,
+                outcome=outcome,
+                payload=h4_payload,
+                run_id=row["run_id"],
+                branch_head=bhead,
+                error_code=fail_code,
+                review_status=rev_status,
+                review_path=rev_path,
+            )
+        norm_rs = (rev_status or "").strip().lower()
+        rev_cls = structured_hitl.classify_review_code(rev_status)
+        is_ops_rev = (
+            rev_cls == "ops_error"
+            or norm_rs == "ops_error"
+            or norm_rs in structured_hitl.OPS_ERROR_CODES
+        )
+        is_fail_rev = (
+            rev_cls == "fail"
+            or norm_rs == "fail"
+            or norm_rs in structured_hitl.FAIL_CODES
+        )
+        if (fail_code and fail_code in structured_hitl.OPS_ERROR_CODES) or is_ops_rev:
+            return hitl.record_ops_recovery(
+                self.sr,
+                code=fail_code or norm_rs or "ops_error",
+                title=f"Branch ready for {ref}",
+                detail=body_text,
+                source="autopilot:h4",
+                action="retry",
+                work_item_id=wi_ref,
+                run_id=row["run_id"],
+                branch_head=bhead,
+                now=self.now,
+            )
+        if fail_code or is_fail_rev:
+            return self.ask_human(
+                work_item_id=wi_ref,
+                questions=[{"question": f"Branch {ref} ({fail_code or norm_rs or 'failed'}): accept or rework?"}],
+                hitl_type="acceptance_release",
+                title=f"Branch ready for {ref}",
+                body=body_text,
+                choices=["accept", "rework"],
+                urgency="normal",
+                origin=h4_origin,
+                gate="H4",
+                outcome=outcome,
+                payload=h4_payload,
+                run_id=row["run_id"],
+                branch_head=bhead,
+                review_status=rev_status,
+                review_path=rev_path,
+            )
+        return self.request_acceptance(
+            work_item_id=wi_ref,
+            run_id=row["run_id"],
+            branch_head=bhead,
+            title=f"Branch ready for {ref}",
+            body=body_text,
+            hitl_type="acceptance_release",
+            choices=["accept", "rework"],
+            urgency="normal",
+            origin=h4_origin,
+            gate="H4",
+            outcome=outcome,
+            payload=h4_payload,
+            review_status=rev_status,
+            review_path=rev_path,
+        )
 
     def gate(self, row: dict, denials: list[dict]) -> dict:
         """One hard gate per run (default "do not", no deadline) for denials that are GATE or a leftover EQ."""
@@ -1589,11 +1744,14 @@ class _Items:
             }
             for d in denials[:30]
         ]
-        return self.open(
-            hitl_type="permission_admin", title=f"Run {ref}: {len(denials)} denied request(s)",
+        return self.request_hard_gate(
+            work_item_id=str(row.get("work_item_ref") or row["run_id"]),
+            gate="GATE",
+            hitl_type="permission_admin",
+            title=f"Run {ref}: {len(denials)} denied request(s)",
             body="The host denied these requests and the run must not route around them:\n" + "\n".join(lines),
             choices=["do not"], recommended="do not", default="do not",
-            urgency="normal", origin=_item_origin(row["run_id"]), gate="GATE", hard_gate=True,
+            urgency="normal", origin=_item_origin(row["run_id"]),
             payload={
                 "kind": "hard_gate",
                 "subtype": "denials",
@@ -1605,7 +1763,6 @@ class _Items:
                     "do not": {"label": "不要绕过", "effect": "记录「不要绕过」，保留现有限制，不授权也不重试。", "reversible": True, "next": "无"},
                 },
             },
-            admission_class="hard_gate", work_item_id=row.get("work_item_ref"),
             run_id=row["run_id"], branch_head=_branch_head_sha(_ap(_sa(row)).get("repo"), row.get("branch")))
 
 
@@ -1703,7 +1860,7 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
         }
         for (day, run, tool, prefix, path_class, kind), n in sorted(groups.items())[:30]
     ]
-    item = items.open(
+    item = items.post_notice(
         hitl_type="permission_admin", title=f"{len(due)} unclassified denied request(s) on {', '.join(days)}",
         body=SUMMARY_HEADER + "\n" + "\n".join(shown),
         payload={
@@ -1716,7 +1873,7 @@ def _denial_summary(sr: Path, items: "_Items", out: dict) -> None:
                 "noted": {"label": "知道了", "effect": "仅确认已知晓，不改权限，不改 run。", "reversible": True, "next": "无"},
             },
         },
-        choices=["noted"], recommended="noted", urgency="normal", gate="GATE", hard_gate=False)
+        urgency="normal", gate="GATE", origin={"kind": "notice", "source": "autopilot:denial_summary"})
     out["items_summary"] = item["id"]
     _write_private(_summary_path(sr), json.dumps([e for e in entries if e not in due]))
 
@@ -2274,8 +2431,9 @@ def _escalate(store: RunStore, items: _Items, row: dict, code: str, out: dict,
         if item is None:
             return
         sa = _sa(store.get_run(row["run_id"]))
-        _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
-        _ap(sa)["outcome"] = item["outcome"]
+        if item.get("channel") != "ops_recovery":
+            _ap(sa)["items"] = [*_ap(sa).get("items", []), item["id"]]
+            _ap(sa)["outcome"] = item["outcome"]
         store.set_fields(row["run_id"], start_args=sa)
         out["manual"].append({"run_id": row["run_id"], "code": code})
 
@@ -3071,7 +3229,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
             if hcode or _effective_liveness(row) != "exited":
                 again_code = hcode or "process_not_exited"
                 again = items.h6(row, again_code)
-                ap["items"], ap["outcome"], ap["hold_messages"] = [*ap["items"], again["id"]], again["outcome"], True
+                if again.get("channel") != "ops_recovery":
+                    ap["items"], ap["outcome"] = [*ap["items"], again["id"]], again["outcome"]
+                ap["hold_messages"] = True
                 store.set_fields_if_custody_not(
                     row["run_id"], "manual", excluded_custody,
                     start_args=sa, error_code=again_code, error_detail=again_code,
@@ -3091,7 +3251,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 if not orig_task.strip():
                     fail_code = "missing_prompt_file"
                     again = items.h6(row, fail_code)
-                    ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
+                    if again.get("channel") != "ops_recovery":
+                        ap["items"], ap["outcome"] = [*ap.get("items", []), again["id"]], again["outcome"]
+                    ap["hold_messages"] = True
                     out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} missing session and prompt file; keeping folder")
                     out["manual"].append({"run_id": row["run_id"], "code": fail_code})
                     store.set_fields_if_custody_not(
@@ -3108,7 +3270,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 if not same_dir:
                     fail_code = "cwd_mismatch"
                     again = items.h6(row, fail_code)
-                    ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
+                    if again.get("channel") != "ops_recovery":
+                        ap["items"], ap["outcome"] = [*ap.get("items", []), again["id"]], again["outcome"]
+                    ap["hold_messages"] = True
                     out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} cwd does not match worktree; keeping folder")
                     out["manual"].append({"run_id": row["run_id"], "code": fail_code})
                     store.set_fields_if_custody_not(
@@ -3141,7 +3305,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
                 fail_code = fetch_err or "existing_branch_missing_ref"
                 _log(sr, "resolve_branch_exists_failed", run_id=row["run_id"], reason=fail_code)
                 again = items.h6(row, fail_code)
-                ap["items"], ap["outcome"], ap["hold_messages"] = [*ap.get("items", []), again["id"]], again["outcome"], True
+                if again.get("channel") != "ops_recovery":
+                    ap["items"], ap["outcome"] = [*ap.get("items", []), again["id"]], again["outcome"]
+                ap["hold_messages"] = True
                 out["warnings"].append(f"{row['run_id']}: {RESOLVE_AND_MERGE} failed ({fail_code}); keeping folder")
                 out["manual"].append({"run_id": row["run_id"], "code": fail_code})
                 store.set_fields_if_custody_not(
@@ -3193,7 +3359,9 @@ def _answered_questions(sr: Path, store: RunStore, items: _Items, out: dict,
         code = _head_code(row)
         if code:
             again = items.h6(row, code)
-            ap["items"], ap["outcome"], ap["hold_messages"] = [*ap["items"], again["id"]], again["outcome"], True
+            if again.get("channel") != "ops_recovery":
+                ap["items"], ap["outcome"] = [*ap["items"], again["id"]], again["outcome"]
+            ap["hold_messages"] = True
             store.set_fields(row["run_id"], start_args=sa, error_code=code, error_detail=code)
             out["manual"].append({"run_id": row["run_id"], "code": code})
         else:
@@ -3228,38 +3396,79 @@ def _environment_items(sr: Path, items: _Items, sched_cfg: dict | None, now: dt.
                 hitl.close_item(sr, item["id"], reason="environment_ok", by="autopilot")
             except hitl.HitlError:  # answered or closed in this very moment
                 pass
+    try:
+        all_env_ops = [
+            r for r in hitl.list_ops_recovery(sr, status=None)
+            if r.get("source") == "autopilot:env_health"
+        ]
+    except Exception:  # noqa: BLE001
+        all_env_ops = []
+    open_env_ops = [r for r in all_env_ops if r.get("status") == "open"]
+    expected_dkeys = {hitl.sanitize_dedupe_key(f"env_health:{r}", 300) for r in records}
+    for ops_rec in open_env_ops:
+        dkey = str(ops_rec.get("dedupe_key") or "")
+        if sched_cfg is None and dkey.startswith("env_health:pool:"):
+            continue
+        if dkey.startswith("env_health:") and dkey not in expected_dkeys:
+            try:
+                hitl.resolve_ops_recovery(sr, ops_rec["id"], reason="environment_ok", by="autopilot", now=now)
+            except Exception:  # noqa: BLE001
+                pass
     for ref, (scope, rec) in records.items():
         if rec["kind"] != "config" and env_health.lasted_min(rec) < after:
             continue
         if any(i["origin"].get("ref") == ref and (i["status"] == "open" or (i.get("created_at") or "") >= rec["since"])
                for i in every):
             continue
+        sanitized_dkey = hitl.sanitize_dedupe_key(f"env_health:{ref}", 300)
+        if any(
+            r.get("dedupe_key") == sanitized_dkey
+            and (r.get("status") == "open" or (r.get("created_at") or "") >= rec["since"])
+            for r in all_env_ops
+        ):
+            continue
         what, _, name = scope.partition(":")
         label = f"Repository {Path(name).name}" if what == "fetch" else f"Pool {name}"
-        items.open(
-            hitl_type="permission_admin", title=f"{label} cannot be used ({rec['cause']})",
-            body=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
-                  f"source: {rec['source']}). Runs that need it wait and try again by themselves with a growing "
-                  "delay, and no attempt is charged to them. "
-                  + ("Its host's own status check says a person must act, for example sign in again. "
-                     if rec["kind"] == "config" else
-                     "It may clear by itself; if it lasts, check the pool's model, login and billing state. ")
-                  + "This item closes by itself once the pool works again."),
-            payload={
-                "kind": "h6_run_question",
-                "subtype": "environment",
-                "target_label": label,
-                "scope": scope,
-                "cause": str(rec["cause"]),
-                "since": str(rec["since"]),
-                "failure_count": int(rec["failures"] or 0),
-                "source": str(rec["source"]),
-                "choice_effects": {
-                    "keep waiting": {"label": "知道了，先留着", "effect": "关闭提醒，环境恢复后会自动重试。", "reversible": True, "next": "环境恢复后自动关闭/继续"},
+        if rec["kind"] == "config":
+            items.request_hard_gate(
+                work_item_id=f"env:{ref}",
+                gate="H6",
+                hitl_type="permission_admin",
+                title=f"{label} cannot be used ({rec['cause']})",
+                body=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
+                      f"source: {rec['source']}). Its host's own status check says a person must act, for example sign in again. "
+                      "This item closes by itself once the pool works again."),
+                payload={
+                    "kind": "h6_run_question",
+                    "subtype": "environment",
+                    "target_label": label,
+                    "scope": scope,
+                    "cause": str(rec["cause"]),
+                    "since": str(rec["since"]),
+                    "failure_count": int(rec["failures"] or 0),
+                    "source": str(rec["source"]),
+                    "choice_effects": {
+                        "keep waiting": {"label": "知道了，先留着", "effect": "关闭提醒，环境恢复后会自动重试。", "reversible": True, "next": "环境恢复后自动关闭/继续"},
+                    },
                 },
-            },
-            choices=["keep waiting"], recommended="keep waiting", urgency="normal",
-            origin={"kind": "record", "record_kind": "environment", "ref": ref}, gate="H6")
+                choices=["keep waiting"],
+                recommended="keep waiting",
+                urgency="normal",
+                origin={"kind": "record", "record_kind": "environment", "ref": ref},
+                error_code=str(rec.get("cause") or "env_config_error"),
+            )
+            continue
+        hitl.record_ops_recovery(
+            items.sr,
+            code="env_unhealthy",
+            title=f"{label} cannot be used ({rec['cause']})",
+            detail=(f"{label} has not been usable since {rec['since']} ({rec['cause']}; seen {rec['failures']} time(s), "
+                    f"source: {rec['source']})."),
+            source="autopilot:env_health",
+            action="retry",
+            dedupe_key=f"env_health:{ref}",
+            now=items.now,
+        )
 
 
 def _branch_head_sha(repo: str | Path | None, branch: str | None) -> str | None:
@@ -3521,6 +3730,10 @@ def _open_h6_safe(
     persist: bool = False,
 ) -> dict | None:
     """Open an H6 item, routing `admission_denied` to `ops_recovery` so one row never wedges `_finished`/`_escalate`."""
+    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+    cur_row = store.get_run(row["run_id"])
+    if cur_row is not None and _ap(_sa(cur_row)).get("custody") in excluded_custody:
+        return None
     try:
         return items.h6(row, code)
     except hitl.HitlError as exc:
@@ -3530,7 +3743,6 @@ def _open_h6_safe(
         _record_pre_hitl_guard_block(
             sr, gate="H6", row=row, code=code, reason=reason, now=now,
         )
-        excluded_custody = ("abandoned", "releasing", "released", "stopped")
         if persist:
             next_sa = copy.deepcopy(sa)
             next_ap = _ap(next_sa)
@@ -3898,6 +4110,152 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
     for idx, item in enumerate(all_open):
         origin = item.get("origin") or {}
         gate = item.get("gate")
+        # Migrate legacy non-hard-gate failure cards from items.jsonl into ops_recovery.jsonl.
+        oc = item.get("outcome")
+        has_asking_outcome = isinstance(oc, dict) and (
+            bool(oc.get("needs")) or oc.get("outcome") in run_outcome.ASKING
+        )
+        if (
+            item["id"] not in opened_this_tick
+            and not item.get("hard_gate")
+            and not item.get("questions")
+            and not has_asking_outcome
+            and item.get("admission_class") != "human_reply"
+        ):
+            legacy_code = (
+                str(origin.get("failure_code") or "").strip()
+                or str((item.get("apply_status") or {}).get("code") or "").strip()
+            )
+            if not legacy_code and (item.get("review") or {}).get("status") == "ops_error":
+                legacy_code = str((item.get("review") or {}).get("code") or "ops_error").strip()
+            is_legacy_prep_card = (
+                origin.get("purpose") == NOTICE
+                and item.get("choices") == ["keep waiting"]
+                and "cannot be prepared" in str(item.get("title") or "")
+            )
+            if is_legacy_prep_card and not legacy_code:
+                legacy_code = "prepare_failed"
+            h6_row = store.get_run(origin["run_id"]) if (gate == "H6" and origin.get("run_id")) else None
+            if not legacy_code and h6_row is not None:
+                rc = str(h6_row.get("error_code") or "").strip()
+                if rc in structured_hitl.OPS_ERROR_CODES:
+                    legacy_code = rc
+            skip_h6_answer = RESOLVE_AND_MERGE in (item.get("choices") or [])
+            oc_candidates = [oc]
+            if h6_row is not None:
+                h6_ap = _ap(_sa(h6_row))
+                oc_candidates.extend([h6_ap.get("outcome"), _outcome(sr, h6_row)])
+            has_row_asking = any(
+                isinstance(oc_x, dict)
+                and (
+                    oc_x.get("outcome") in run_outcome.ASKING
+                    or bool(oc_x.get("needs"))
+                    or (gate == "H6" and bool(str(oc_x.get("message") or "").strip()))
+                )
+                for oc_x in oc_candidates
+            )
+            if has_row_asking or (
+                h6_row is not None
+                and (_has_undelivered_answer(sr, h6_row) or _queued_messages(sr, h6_row["run_id"]))
+            ):
+                skip_h6_answer = True
+            is_legacy_ft = origin.get("record_kind") == "failure_triage"
+            ft_rec_mig = None
+            if is_legacy_ft and origin.get("ref"):
+                ft_rec_mig = failure_triage.load_failure(sr, origin["ref"], fail_open=True)
+                if not legacy_code:
+                    legacy_code = str((ft_rec_mig or {}).get("error_code") or (ft_rec_mig or {}).get("code") or "failure_triage").strip()
+            h4_eligible = False
+            if gate == "H4" and origin.get("run_id"):
+                h4_row_mig = store.get_run(origin["run_id"])
+                if h4_row_mig is not None and h4_row_mig.get("status") in ("ready", "done"):
+                    h4_ap_mig = _ap(_sa(h4_row_mig))
+                    if not (
+                        h4_ap_mig.get("h4_recovery_requeued")
+                        or h4_ap_mig.get("auto_continue_stopped")
+                        or h4_ap_mig.get("auto_continue_not_resumable")
+                        or (h4_ap_mig.get("auto_accept") or {}).get("escalated_reason")
+                    ):
+                        h4_eligible = True
+            skip_h4_requeue = bool(
+                gate == "H4"
+                and h4_eligible
+                and (legacy_code in _H4_RECOVERABLE_CODES or _h4_failure_code(item) in _H4_RECOVERABLE_CODES)
+            )
+            ft_meta = (ft_rec_mig or {}).get("meta") or {}
+            is_hard_legacy = bool(
+                legacy_code in failure_triage.HARD_GATE_ERROR_CODES
+                or origin.get("post_merge_sha")
+                or ft_meta.get("post_merge_sha")
+                or ft_meta.get("applied_sha")
+                or (ft_rec_mig or {}).get("source") == "tick_error"
+                or _is_protected_h4(item)
+            )
+            if (
+                legacy_code
+                and not is_hard_legacy
+                and not skip_h6_answer
+                and not skip_h4_requeue
+                and (is_legacy_prep_card or legacy_code in structured_hitl.OPS_ERROR_CODES)
+            ):
+                pf_data = _load_failures(sr) if is_legacy_prep_card else {}
+                pf_wi_ref = next(
+                    (
+                        k for k, pf_rec in pf_data.items()
+                        if isinstance(pf_rec, dict) and pf_rec.get("hitl") == item["id"]
+                    ),
+                    None,
+                )
+                wi_ref = (
+                    (item.get("binding") or {}).get("work_item_id")
+                    or origin.get("work_item")
+                    or (ft_rec_mig or {}).get("work_item")
+                    or (store.get_run(origin.get("run_id") or "") or {}).get("work_item_ref")
+                    or pf_wi_ref
+                )
+                mig_source = (
+                    f"failure_triage:{(ft_rec_mig or {}).get('source') or 'unknown'}"
+                    if is_legacy_ft
+                    else ("autopilot:prepare_failed" if is_legacy_prep_card else "autopilot:legacy_migration")
+                )
+                try:
+                    ops_mig = hitl.record_ops_recovery(
+                        sr,
+                        code=legacy_code,
+                        title=str(item.get("title") or f"Migrated {item['id']}"),
+                        detail=str(item.get("body") or ""),
+                        source=mig_source,
+                        action="triage",
+                        work_item_id=wi_ref,
+                        run_id=origin.get("run_id"),
+                        dedupe_key=f"legacy:{item['id']}",
+                    )
+                    if is_legacy_prep_card:
+                        pf_changed = False
+                        for pf_rec in pf_data.values():
+                            if isinstance(pf_rec, dict) and pf_rec.get("hitl") == item["id"]:
+                                pf_rec.pop("hitl", None)
+                                pf_rec["ops_recovery"] = ops_mig["id"]
+                                pf_changed = True
+                        if pf_changed:
+                            _save_failures(sr, pf_data)
+                    hitl.close_item(sr, item["id"], reason="migrated_ops_recovery", by="autopilot")
+                    if is_legacy_ft and ft_rec_mig is not None and ft_rec_mig.get("state") != "resolved":
+                        try:
+                            failure_triage.update_failure(
+                                sr, origin["ref"], state="resolved",
+                                append_trace=[f"migrated_ops_recovery: {item['id']}"],
+                            )
+                        except Exception:  # noqa: BLE001
+                            pass
+                    out["closed_questions"].append({
+                        "id": item["id"],
+                        "run_id": origin.get("run_id"),
+                        "reason": "migrated_ops_recovery",
+                    })
+                    continue
+                except hitl.HitlError:
+                    pass
         if gate == "H4" and origin.get("run_id"):
             row = store.get_run(origin["run_id"])
             wi = (row or {}).get("work_item_ref") or origin.get("run_id")
@@ -4148,6 +4506,111 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                         })
                     wake.drop(sr, f"h4-recovery-{row['run_id']}")
                     out["requeued"].append({"run_id": row["run_id"], "reason": f"h4_recovery:{rec_code}"})
+
+    # Auto-resolve open ops_recovery records when bound work_item_id resumes active progress or reaches done.
+    try:
+        open_ops = hitl.list_ops_recovery(sr, status="open")
+    except Exception:  # noqa: BLE001
+        open_ops = []
+    if open_ops:
+        for rec in open_ops:
+            binding = rec.get("binding") or {}
+            b_wi = binding.get("work_item_id")
+            b_run = binding.get("run_id")
+            rec_ts = _parse_iso_utc(rec.get("created_at"))
+            resolve_reason: str | None = None
+            if b_run:
+                r = store.get_run(b_run)
+                if r is not None:
+                    rst = r.get("status")
+                    r_ap = _ap(_sa(r))
+                    if rst in ("queued", "running"):
+                        resolve_reason = f"run_{rst}"
+                    elif (
+                        rst == "done"
+                        and not (r_ap.get("prep") or r_ap.get("diagnose") or r_ap.get("repro"))
+                        and (
+                            r_ap.get("applied")
+                            or r_ap.get("accepted")
+                            or (
+                                r_ap.get("cleaned")
+                                and r.get("error_code") in (None, "", "nothing_to_do")
+                                and not str(r.get("error_detail") or "").startswith("empty_worktree_cleaned")
+                            )
+                        )
+                    ):
+                        resolve_reason = "run_done"
+                    elif (
+                        rst == "ready"
+                        and r_ap.get("processed") == "ready"
+                        and isinstance(r_ap.get("auto_accept"), dict)
+                        and r_ap["auto_accept"].get("escalated_reason")
+                        and r_ap.get("custody") not in ("abandoned", "releasing", "released", "stopped")
+                    ):
+                        r_targets = _h4_target_entries(r, r_ap, resolve_repo=resolve_repo)
+                        if r_targets:
+                            if _all_branches_merged_into_base(r_targets):
+                                resolve_reason = "already_merged"
+                            elif (
+                                _effective_liveness(r) == "exited"
+                                and all(_branch_head_sha(t.get("repo"), t.get("branch")) is not None for t in r_targets)
+                            ):
+                                env_map = _probe_targets_env_health(sr, r_targets)
+                                cur_gen = _delivery_generation(
+                                    r_targets,
+                                    h4_answer_id=_latest_h4_answer_id(sr, b_run),
+                                    env_health_map=env_map,
+                                )
+                                can_break, esc_broken_reason = _should_break_escalation_latch(
+                                    r_ap, current_generation=cur_gen, env_health_map=env_map,
+                                )
+                                if can_break and esc_broken_reason:
+                                    next_sa = copy.deepcopy(_sa(r))
+                                    next_ap = _ap(next_sa)
+                                    next_ap.pop("processed", None)
+                                    next_ap.pop("accepted", None)
+                                    next_ap.pop("pre_review", None)
+                                    next_ap.pop("review", None)
+                                    next_ap.pop("reviews", None)
+                                    next_ap.pop("safety_paths", None)
+                                    next_ap.pop("auto_accept", None)
+                                    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+                                    if store.set_fields_if_custody_not(
+                                        b_run, "ready", excluded_custody, start_args=next_sa,
+                                    ):
+                                        resolve_reason = f"requeued_{esc_broken_reason}"
+                                        _resolve_ops_recovery_for_run(sr, run_id=b_run, reason=resolve_reason)
+                                        wake.drop(sr, f"h4-recovery-{b_run}")
+                                        out["requeued"].append({
+                                            "run_id": b_run,
+                                            "reason": f"h4_recovery:{esc_broken_reason}",
+                                        })
+            if not resolve_reason and b_wi:
+                for r in all_runs_by_wi.get(b_wi, ()):
+                    if b_run and r.get("run_id") == b_run:
+                        continue
+                    r_ap = _ap(_sa(r))
+                    if r_ap.get("prep") or r_ap.get("diagnose") or r_ap.get("repro"):
+                        continue
+                    rst = r.get("status")
+                    if rst in ("queued", "running"):
+                        resolve_reason = f"work_item_{rst}"
+                        break
+                    r_ts = _parse_iso_utc(r.get("updated_at") or r.get("created_at"))
+                    is_newer = bool(rec_ts is None or (r_ts is not None and r_ts > rec_ts))
+                    if rst == "done" and is_newer and (r_ap.get("applied") or r_ap.get("accepted")):
+                        resolve_reason = "work_item_done"
+                        break
+                    r_created_ts = _parse_iso_utc(r.get("created_at"))
+                    is_newer_created = bool(rec_ts is None or (r_created_ts is not None and r_created_ts > rec_ts))
+                    if rst == "ready" and not r_ap.get("processed") and is_newer_created:
+                        resolve_reason = "work_item_ready"
+                        break
+            if resolve_reason:
+                try:
+                    hitl.resolve_ops_recovery(sr, rec["id"], reason=resolve_reason, by="autopilot")
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str] | None = None) -> bool:
@@ -6611,48 +7074,58 @@ def _prepared_ok(c: _Ctx, ap: dict) -> None:
 
 
 def _prepare_failed(c: _Ctx, row: dict, item_id: str, code: str) -> None:
-    """Count a clone or prepare failure; the third in a row asks the owner once and stops retrying
-    the item until that item is closed. A readiness or repository problem is not counted."""
+    """Count a clone or prepare failure; the third in a row records an `ops_recovery` entry with
+    `work_item_id` binding (never opening a `keep waiting` card in `items.jsonl`) and pauses
+    retries until that recovery record is resolved."""
     if code in ("item_not_ready", "no_repo", "fetch_failed"):  # fetch_failed backs off in `env_health`
         return
     data = _load_failures(c.sr)
     rec = data.setdefault(item_id, {"count": 0})
     rec["count"] += 1
     rec["last"] = code
-    if rec["count"] >= MAX_PREPARE_FAILURES and not rec.get("hitl"):
+    if rec["count"] >= MAX_PREPARE_FAILURES and not rec.get("ops_recovery"):
         ref = c.items.ref(row)  # never the internal record id: redact() would mask it as <id>
-        item = c.items.open(
-            hitl_type="permission_admin", title=f"Item {ref} cannot be prepared ({code})",
-            body=(f"Preparing a run directory for item {ref} failed {rec['count']} times in a row "
-                  f"(last: {code}). The autopilot stops retrying it until this item is closed."),
-            payload={
-                "kind": "h6_run_question",
-                "subtype": "prepare_failed",
-                "run_id": row["run_id"],
-                "work_item_ref": ref,
-                "code": code,
-                "failure_count": int(rec["count"]),
-                "choice_effects": {
-                    "keep waiting": {"label": "知道了，先留着", "effect": "关闭后 autopilot 清零失败计数，下一次 tick 重新尝试准备。", "reversible": True, "next": "下一次 tick 重新 prepare"},
-                },
-            },
-            choices=["keep waiting"], recommended="keep waiting", urgency="normal",
-            origin=_item_origin(row["run_id"]), gate="H6")
-        rec["hitl"] = item["id"]
+        ops_rec = hitl.record_ops_recovery(
+            c.sr,
+            code=code or "prepare_failed",
+            title=f"Item {ref} cannot be prepared ({code})",
+            detail=(f"Preparing a run directory for item {ref} failed {rec['count']} times in a row "
+                    f"(last: {code}). The autopilot pauses retrying it until recovered."),
+            source="autopilot:prepare_failed",
+            action="triage",
+            work_item_id=item_id,
+            run_id=row.get("run_id"),
+            meta={"count": rec["count"], "ref": ref},
+            now=getattr(c, "now", None) or c.items.now,
+        )
+        rec["ops_recovery"] = ops_rec["id"]
     _save_failures(c.sr, data)
 
 
 def _blocked_items(sr: Path) -> set[str]:
-    """Items the tick must not retry: their stop-item is still open. A closed one resets the count."""
+    """Items the tick must not retry: their recovery/stop item is still open. A closed/resolved one resets the count."""
     data = _load_failures(sr)
     blocked, changed = set(), False
+    open_ops_ids: set[str] | None = None
     for item_id, rec in list(data.items()):
-        if not rec.get("hitl"):
+        ops_id = rec.get("ops_recovery")
+        hitl_id = rec.get("hitl")
+        if not ops_id and not hitl_id:
             continue
-        try:
-            closed = hitl.get(sr, rec["hitl"])["status"] != "open"
-        except Exception:  # noqa: BLE001 - an unreadable item keeps the block
-            closed = False
+        closed = False
+        if ops_id:
+            if open_ops_ids is None:
+                try:
+                    open_ops_ids = {r["id"] for r in hitl.list_ops_recovery(sr, status="open")}
+                except Exception:  # noqa: BLE001
+                    open_ops_ids = None
+            if open_ops_ids is not None:
+                closed = ops_id not in open_ops_ids
+        elif hitl_id:
+            try:
+                closed = hitl.get(sr, hitl_id)["status"] != "open"
+            except Exception:  # noqa: BLE001 - an unreadable item keeps the block
+                closed = False
         if closed:
             del data[item_id]
             changed = True
@@ -6811,7 +7284,7 @@ def _repo_unresolvable_notice(c: _Ctx, item: dict, unresolved: list[str], count:
             ref = None
     ref = ref or item.get("number") or item.get("label") or item.get("alias") or item_id
     repos_text = ", ".join(unresolved)
-    return c.items.open(
+    return c.items.post_notice(
         hitl_type="triage_decision",
         title=f"Item {ref} skipped: unresolved repo(s) ({repos_text})",
         body=(
@@ -6820,6 +7293,7 @@ def _repo_unresolvable_notice(c: _Ctx, item: dict, unresolved: list[str], count:
             "The autopilot leaves it in the queue and keeps starting other valid items. "
             "Register/clone the missing repository or update the item's `repos` field to unblock it."
         ),
+        work_item_id=item_id,
         origin={
             "kind": "notice",
             "source": "autopilot:repo_not_resolvable",
@@ -7823,7 +8297,7 @@ def _dedup_notice(items: _Items, deduped: list[dict]) -> dict | None:
         f"({r.get('match_type') or 'dedup'}): {r.get('reason') or 'duplicate'}"
         for r in deduped
     ]
-    return items.open(
+    return items.post_notice(
         hitl_type="triage_decision",
         title=title,
         body="\n".join(lines),
@@ -7880,11 +8354,13 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
     parts.append(
         f"Run {row['run_id']} ({ref}) ended with nothing to do (0 unsaved commits, 0 uncommitted files); {tail}"
     )
-    return items.open(
+    return items.post_notice(
         notify=False,
         hitl_type="triage_decision",
         title=f"Run {ref} finished: nothing to do (cleaned)",
         body="\n\n".join(parts),
+        work_item_id=row.get("work_item_ref"),
+        run_id=row["run_id"],
         origin={"kind": "notice", "source": "autopilot:nothing_to_do", "run_id": row["run_id"]},
         payload={
             "kind": "notice",
@@ -8364,7 +8840,7 @@ def _nobody_asked(result: dict, res: dict) -> bool:
 
 
 def _repro_notice(items: _Items, run_id: str, ref: str, reason: str) -> str:
-    notice = items.open(
+    notice = items.post_notice(
         hitl_type="triage_decision", title=f"Bug {ref} was not reproduced automatically",
         body=(f"{reason} Run {run_id}; the autopilot does not try again by itself. Add what is missing with "
               f"`delivery.py work-item edit {ref} --review --note … --by <who>` to allow one more attempt, "
@@ -8378,7 +8854,8 @@ def _repro_notice(items: _Items, run_id: str, ref: str, reason: str) -> str:
                 "noted": {"label": "知道了", "effect": "仅确认已知晓；真正的分拣决定需另做。", "reversible": True, "next": "无"},
             },
         },
-        choices=["noted"], recommended="noted", urgency="normal", origin=_item_origin(run_id), gate="H1")
+        urgency="normal", origin={**_item_origin(run_id), "kind": hitl.ORIGIN_NOTICE},
+        gate="H1", work_item_id=ref, run_id=run_id)
     return notice["id"]
 
 
@@ -9757,6 +10234,32 @@ def _settle_self_apply_result(
                     sr, gate="H4", row=row, code=failure_code or None, reason=block_reason or "blocked", now=cur_now,
                 )
             return False
+        is_ops_or_exhausted_h4 = bool(
+            failure_code in structured_hitl.OPS_ERROR_CODES
+            or (
+                failure_code in _H4_RECOVERABLE_CODES
+                and failure_code not in ("check_failed", "review_must_fix")
+            )
+        )
+        if not is_hard_gate and failure_code and is_ops_or_exhausted_h4:
+            h4_targets = (
+                list(changed)
+                if changed
+                else ([{"repo": target.get("repo"), "branch": row.get("branch")}] if target.get("repo") else [])
+            )
+            hitl.record_ops_recovery(
+                sr,
+                code=failure_code,
+                title=f"{items.ref(row)}: {failure_code}",
+                detail=str((raw_failure_res or {}).get("detail") or ""),
+                source="autopilot:self_apply" if is_applied_failure else "autopilot:accept",
+                action="retry",
+                work_item_id=row.get("work_item_ref"),
+                run_id=row["run_id"],
+                branch_head=_branch_heads_binding(h4_targets),
+                now=cur_now,
+            )
+            return False
         human_review_required = not is_hard_gate
         h4_outcome = ap.get("outcome")
         if review_info is not None:
@@ -9775,7 +10278,8 @@ def _settle_self_apply_result(
             human_review_required=human_review_required,
             review_info=review_info,
         )
-        opened.append(h4_item["id"])
+        if h4_item.get("channel") != "ops_recovery":
+            opened.append(h4_item["id"])
         if applied is not None and applied.get("sha"):
             ft_rec = failure_triage.upsert_failure(
                 sr,
@@ -9865,10 +10369,11 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
                 if prep_succeeded and status == "ready" and not row.get("error_code"):
-                    _resolve_ops_recovery_for_run(
-                        sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
-                        source="prep_failed", reason="prep_succeeded", now=now,
-                    )
+                    for prep_src in ("prep_failed", "failure_triage:prep_failed", "autopilot:prepare_failed"):
+                        _resolve_ops_recovery_for_run(
+                            sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
+                            source=prep_src, reason="prep_succeeded", now=now,
+                        )
                 if not store.transition(row["run_id"], [status], "done", start_args=sa,
                                         exclude_custody=("releasing", "released")):
                     store.set_fields_if_custody_not(row["run_id"], status, ("releasing", "released"), start_args=sa)
@@ -9963,7 +10468,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             h6_item = _open_h6_safe(
                                 sr, store, items, guard_row, sa, ap, code, now, persist=False,
                             )
-                            if h6_item is not None:
+                            if h6_item is not None and h6_item.get("channel") != "ops_recovery":
                                 opened.append(h6_item["id"])
                         else:
                             final = _apply_h6_guard_suppression(
@@ -10136,7 +10641,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                             h6_item = _open_h6_safe(
                                 sr, store, items, guard_row, sa, ap, code, now, persist=False,
                             )
-                            if h6_item is not None:
+                            if h6_item is not None and h6_item.get("channel") != "ops_recovery":
                                 opened.append(h6_item["id"])
                         else:
                             final = _apply_h6_guard_suppression(
@@ -10279,7 +10784,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                         h6_item = _open_h6_safe(
                             sr, store, items, row, sa, ap, code, now, persist=False,
                         )
-                        if h6_item is not None:
+                        if h6_item is not None and h6_item.get("channel") != "ops_recovery":
                             opened.append(h6_item["id"])
                     else:
                         final = _apply_h6_guard_suppression(
@@ -10379,6 +10884,13 @@ def _unresolved_triage_run_ids(sr: Path) -> set[str]:
             except Exception:  # noqa: BLE001
                 pass
         out.add(str(rid))
+    try:
+        for rec in hitl.list_ops_recovery(sr, status="open"):
+            rid = (rec.get("binding") or {}).get("run_id")
+            if rid:
+                out.add(str(rid))
+    except Exception:  # noqa: BLE001
+        pass
     return out
 
 
@@ -10723,13 +11235,45 @@ def _settle_stranded_self_apply(
     if applied.get("sha") and applied.get("safety_paths"):
         ap["safety_paths"] = applied["safety_paths"]
     is_hard_gate = bool(applied.get("sha") or fail_code in failure_triage.HARD_GATE_ERROR_CODES)
-    allow_h4, _block_reason = pre_hitl_guard(
+    allow_h4, block_reason = pre_hitl_guard(
         sr, store, row=row, work_item_id=wi_ref,
         repo=str(repo_path), branch=branch, base=target.get("base"),
         base_branch=target.get("base_branch") or ap.get("base_branch"),
         outcome=ap.get("outcome"), hard_gate=is_hard_gate,
     )
-    if allow_h4:
+    if not allow_h4:
+        if block_reason == "already_merged":
+            _resolve_ops_recovery_for_run(
+                sr, run_id=run_id, work_item_id=wi_ref, reason="already_merged", now=now,
+            )
+            _log(
+                sr, "pre_hitl_guard_blocked", gate="H4", run_id=run_id,
+                work_item=wi_ref, code=fail_code or None, reason=block_reason,
+            )
+        else:
+            _record_pre_hitl_guard_block(
+                sr, gate="H4", row=row, code=fail_code or None, reason=block_reason or "blocked", now=now,
+            )
+    elif not is_hard_gate and fail_code and (
+        fail_code in structured_hitl.OPS_ERROR_CODES
+        or (
+            fail_code in _H4_RECOVERABLE_CODES
+            and fail_code not in ("check_failed", "review_must_fix")
+        )
+    ):
+        hitl.record_ops_recovery(
+            sr,
+            code=fail_code,
+            title=f"{items.ref(row)}: {fail_code}",
+            detail=str(applied.get("detail") or ""),
+            source="autopilot:stranded_self_apply",
+            action="retry",
+            work_item_id=wi_ref,
+            run_id=run_id,
+            branch_head=_branch_head_sha(str(repo_path), branch),
+            now=now,
+        )
+    else:
         h4_item = items.h4(
             row, str(repo_path), target.get("base"), applied,
             "the run directory was already removed.",
@@ -10738,7 +11282,8 @@ def _settle_stranded_self_apply(
             auto_continue_attempts=next_attempt,
             human_review_required=not is_hard_gate,
         )
-        ap["items"] = [*ap.get("items", []), h4_item["id"]]
+        if h4_item.get("channel") != "ops_recovery":
+            ap["items"] = [*ap.get("items", []), h4_item["id"]]
     _persist_settled()
 
 
@@ -10888,25 +11433,19 @@ def _recover_stranded_ready_runs(
         ap.setdefault("repo", str(repo_path))
         attempts = int(ap.get("stranded_recovery_attempts") or 0)
         if attempts >= STRANDED_RECOVERY_MAX_ATTEMPTS:
-            allow_h4, _block_reason = pre_hitl_guard(
-                sr, store, row=row, work_item_id=wi_ref,
-                repo=str(repo_path), branch=branch, base=target.get("base"),
-                base_branch=target.get("base_branch") or ap.get("base_branch"),
-                outcome=ap.get("outcome"), hard_gate=False,
-            )
             ap["stranded_recovery_stopped"] = "max_attempts"
-            if allow_h4:
-                h4_item = items.h4(
-                    row, str(repo_path), target.get("base"),
-                    {"ok": False, "code": "stranded_recovery_exhausted",
-                     "detail": f"Stranded ready run failed after {attempts} recovery attempt(s)."},
-                    "the run directory was already removed.",
-                    outcome=ap.get("outcome"),
-                    auto_continue_stopped="max_attempts",
-                    auto_continue_attempts=attempts,
-                    human_review_required=True,
-                )
-                ap["items"] = [*ap.get("items", []), h4_item["id"]]
+            hitl.record_ops_recovery(
+                sr,
+                code="stranded_recovery_exhausted",
+                title=f"{items.ref(row)}: stranded_recovery_exhausted",
+                detail=f"Stranded ready run failed after {attempts} recovery attempt(s).",
+                source="autopilot:stranded_recovery",
+                action="triage",
+                work_item_id=wi_ref,
+                run_id=run_id,
+                branch_head=branch_sha,
+                now=now,
+            )
             store.set_fields_if_custody_not(run_id, "ready", excluded_custody, start_args=sa)
             continue
         last_at = ap.get("stranded_recovery_last_at")
@@ -11048,7 +11587,7 @@ def _telemetry_triage_phase(
     enabled, interval_s = _periodic_cfg(cfg, "telemetry_triage", telemetry_triage.DEFAULT_INTERVAL_S)
     if not enabled or not _periodic_due(sr, "telemetry_triage", interval_s, now):
         return
-    res = intake_telemetry_triage(sr=sr, config=cfg, now_dt=now, hitl_open=items.open)
+    res = intake_telemetry_triage(sr=sr, config=cfg, now_dt=now, hitl_open=items.open_telemetry_proposal)
     if not isinstance(res, dict):
         return
     summary = {
@@ -12142,6 +12681,14 @@ def _sweep_unhandled_failures(
         for i in all_hitl
         if i.get("status") == "open" and (i.get("origin") or {}).get("run_id")
     }
+    try:
+        open_ops_by_run = {
+            (r.get("binding") or {}).get("run_id")
+            for r in hitl.list_ops_recovery(sr, status="open")
+            if (r.get("binding") or {}).get("run_id")
+        }
+    except Exception:  # noqa: BLE001
+        open_ops_by_run = set()
     closed_h6_runs = {
         (i.get("origin") or {}).get("run_id")
         for i in all_hitl
@@ -12222,6 +12769,8 @@ def _sweep_unhandled_failures(
                 continue
             if row["run_id"] in open_by_run:
                 continue
+            if status == "manual" and save_reason != "save_failed" and row["run_id"] in open_ops_by_run:
+                continue
             code = str(row.get("error_code") or status)
             if status == "manual" and code in run_outcome.CONFIG_ERRORS and row.get("pool"):
                 if f"pool:{row['pool']}|{code}" in open_pool_refs:
@@ -12260,8 +12809,10 @@ def _sweep_unhandled_failures(
             item = failure_triage.open_escalation_hitl(
                 sr, rec, reason="prep-attempts.json is unreadable; manual check required.", now=now,
             )
-            if item["id"] not in out["failure_hitl_opened"]:
-                out["failure_hitl_opened"].append(item["id"])
+            key = "ops_recovery_opened" if item.get("channel") == "ops_recovery" else "failure_hitl_opened"
+            bucket = out.setdefault(key, [])
+            if item["id"] not in bucket:
+                bucket.append(item["id"])
     elif isinstance(prep_attempts, dict):
         for iid, pa in prep_attempts.items():
             if not isinstance(pa, dict) or not pa.get("run_id"):
@@ -12309,8 +12860,10 @@ def _sweep_unhandled_failures(
             item = failure_triage.open_escalation_hitl(
                 sr, rec, reason="repro-attempts.json is unreadable; manual check required.", now=now,
             )
-            if item["id"] not in out["failure_hitl_opened"]:
-                out["failure_hitl_opened"].append(item["id"])
+            key = "ops_recovery_opened" if item.get("channel") == "ops_recovery" else "failure_hitl_opened"
+            bucket = out.setdefault(key, [])
+            if item["id"] not in bucket:
+                bucket.append(item["id"])
     for row in _rows(store, "failed"):
         sa = _sa(row)
         ap = _ap(sa)
@@ -12485,9 +13038,6 @@ def _open_or_suppress_escalation(
         _log(sr, "failure_escalation_suppressed", failure_key=fkey, reason=suppress,
              work_item=rec.get("work_item"), error_code=rec.get("error_code"))
         return None
-    if store is not None:
-        _set_repro_option_a_settled(store, rec, "hitl")
-        _set_prep_settled(store, rec, "hitl")
     try:
         item = failure_triage.open_escalation_hitl(
             sr, rec,
@@ -12526,6 +13076,37 @@ def _open_or_suppress_escalation(
         _log(sr, "failure_escalation_suppressed", failure_key=fkey, reason="layer1:admission_denied",
              work_item=rec.get("work_item"), error_code=rec.get("error_code"))
         return None
+    if item.get("channel") == "ops_recovery":
+        is_repro_nr = rec.get("source") == "repro_not_reproduced"
+        is_explicit_diag_hitl = isinstance(diagnosis, dict) and diagnosis.get("action") == "hitl"
+        repro_settled_ok = False
+        if is_repro_nr and not is_explicit_diag_hitl and src_ap.get("repro_option_a_pending"):
+            repro_res = (rec.get("meta") or {}).get("repro_result") or src_ap.get("repro_outcome")
+            if intake_repro is not None and isinstance(repro_res, dict) and rec.get("work_item"):
+                try:
+                    res = intake_repro(rec["work_item"], repro_res) or {}
+                    _repro_out(out, rec.get("run_id") or "", rec["work_item"], repro_res, res)
+                    repro_settled_ok = True
+                except Exception as exc:  # noqa: BLE001 - leave for _settle_repro retry on next tick
+                    out.setdefault("warnings", []).append(
+                        f"{rec.get('run_id') or rec.get('failure_key')}: recording ops_recovery repro result "
+                        f"for {rec['work_item']} failed: {type(exc).__name__}: {exc}"
+                    )
+            if not repro_settled_ok and store is not None and src_row is not None:
+                s_sa = _sa(src_row)
+                if _ap(s_sa).pop("repro_option_a_pending", None) is not None:
+                    store.set_fields(src_row["run_id"], start_args=s_sa)
+        if store is not None:
+            if not is_repro_nr or is_explicit_diag_hitl or repro_settled_ok:
+                _set_repro_option_a_settled(store, rec, "suppressed")
+            _set_prep_settled(store, rec, "suppressed")
+        out.setdefault("ops_recovery_opened", [])
+        if item["id"] not in out["ops_recovery_opened"]:
+            out["ops_recovery_opened"].append(item["id"])
+        return item
+    if store is not None:
+        _set_repro_option_a_settled(store, rec, "hitl")
+        _set_prep_settled(store, rec, "hitl")
     if item["id"] not in out["failure_hitl_opened"]:
         out["failure_hitl_opened"].append(item["id"])
     return item
@@ -12857,13 +13438,14 @@ def _emit_cannot_reproduce_notice(
         f"Repro evidence: {repro_res.get('evidence') or '-'}",
         f"Reopen if needed: `delivery.py work-item edit {wi_ref} --review --note \"<new info>\" --by <who>`",
     ])
-    notice = hitl.open_item(
+    notice = hitl.post_notice(
         sr,
         hitl_type="triage_decision",
         title=f"Bug {wi_ref} declined (cannot_reproduce, AI verified)",
         body=body,
-        choices=[],
         urgency="normal",
+        work_item_id=str(rec.get("work_item") or wi_ref),
+        run_id=rec.get("run_id"),
         origin={
             "kind": hitl.ORIGIN_NOTICE,
             "record_kind": "failure_triage",
@@ -13746,7 +14328,7 @@ def _check_starvation(
             else "none"
         )
         startable = evt.get("startable_count", evt["ready_count"])
-        items.open(
+        items.post_notice(
             hitl_type="triage_decision",
             title=f"Queue starvation: {startable} ready item(s) idle for {evt['duration_min']:.0f} min",
             body=(
@@ -13787,7 +14369,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
         "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "auto_closed": [], "cleanup_followups": [], "stale_decisions": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
-        "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
+        "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [], "ops_recovery_opened": [],
         "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "reconcile_merged": None, "branch_sync": None,
         "worktree_gc": None, "evolve": None, "active_maintenance": None, "active_self_applies": [],
         "starvation": None, "telemetry_triage": None, "batched_full_suite": None,

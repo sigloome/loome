@@ -33,6 +33,9 @@ from core.handoff import hitl  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class H4GroupingUnitTests(unittest.TestCase):
     def test_groups_by_root_dedups_stale_and_rolls_up_real_status(self):
         with tempfile.TemporaryDirectory() as td:
@@ -319,19 +322,19 @@ class H4CliAndDashboardTests(unittest.TestCase):
                 status="ready", branch=branch,
             )
 
-        h1_old = hitl.open_item(
+        h1_old = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title=f"Branch ready for {sub1_ref}",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-sub1-v1"},
             now=dt.datetime(2026, 12, 24, 1, 0, 0, tzinfo=dt.timezone.utc),
         )
-        h1_new = hitl.open_item(
+        h1_new = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title=f"Branch ready for {sub1_ref}",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-sub1-v2"},
             now=dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc),
         )
-        h2 = hitl.open_item(
+        h2 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title=f"Branch ready for {sub2_ref}",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-sub2"},

@@ -50,6 +50,9 @@ def _init_repo(path: Path) -> Path:
     return path
 
 
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
+
 class TestHitlNoiseCleanup(unittest.TestCase):
     """WI-a61cc431 regression suite."""
 
@@ -313,40 +316,40 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             start_args={"autopilot": {"item": {"id": "WI-eh6"}}},
         )
 
-        h_old = hitl.open_item(
+        h_old = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-dup",
             body="It was not applied automatically: review_malformed (bad).",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-dup-1"},
             now=NOW - dt.timedelta(minutes=5),
         )
-        h_new = hitl.open_item(
+        h_new = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-dup",
             body="It was not applied automatically: review_malformed (bad).",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-dup-2"},
             now=NOW,
         )
-        h_merged = hitl.open_item(
+        h_merged = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-merged",
             body="It was not applied automatically: main_moved (moved).",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-merged"},
             now=NOW,
         )
-        h_nr = hitl.open_item(
+        h_nr = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-nr (not_reproduced)",
             body="not reproduced", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-nr", "work_item": "WI-nr"},
             now=NOW,
         )
-        h_prog = hitl.open_item(
+        h_prog = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-progressed (malformed_json)",
             body="prep failed", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-prog", "work_item": "WI-progressed"},
             now=NOW - dt.timedelta(minutes=10),
         )
-        h_eh6 = hitl.open_item(
+        h_eh6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-eh6 needs a person (timeout)",
             body="timeout", choices=["save and remove", "keep folder"], gate="H6",
             origin={"kind": "run", "mode": "question", "run_id": "run-empty-h6", "purpose": autopilot.NOTICE},
@@ -371,13 +374,13 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         """D-9b711ba7 Layer 1: hitl.open_item enforces structural allowlist contract."""
         # human_reply requires non-empty questions[] or outcome.needs[]
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="triage_decision", title="No questions",
                 choices=["yes", "no"], admission_class="human_reply", now=NOW,
             )
         self.assertEqual(ctx.exception.code, "admission_denied")
 
-        ok_reply = hitl.open_item(
+        ok_reply = _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Real question",
             choices=["yes", "no"], admission_class="human_reply",
             questions=[{"id": "q1", "question": "Proceed with option A?"}],
@@ -389,7 +392,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # hard_gate requires hard_gate=True
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title="Fake gate",
                 choices=["ok"], admission_class="hard_gate", hard_gate=False, now=NOW,
             )
@@ -397,14 +400,14 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # explicit_review requires human_review_required=True
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="acceptance_release", title="Unwanted review",
                 choices=["accept", "rework"], gate="H4", admission_class="explicit_review",
                 human_review_required=False, now=NOW,
             )
         self.assertEqual(ctx.exception.code, "admission_denied")
 
-        ok_rev = hitl.open_item(
+        ok_rev = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Explicit review",
             choices=["accept", "rework"], gate="H4", admission_class="explicit_review",
             human_review_required=True, now=NOW,
@@ -413,7 +416,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # ops_recovery forbidden in human HITL inbox
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title="Internal error",
                 choices=["retry"], admission_class="ops_recovery", now=NOW,
             )
@@ -421,7 +424,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # internal error_code rejected on non-hard-gate items
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="permission_admin", title="Check failed",
                 choices=["retry"], error_code="check_failed", now=NOW,
             )
@@ -509,7 +512,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             branch="autopilot/head-br",
             start_args={"autopilot": {"repo": str(repo), "base": "main", "processed": "ready"}},
         )
-        h_stale = hitl.open_item(
+        h_stale = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-hd",
             body="Explicit review", choices=["accept", "rework"], gate="H4",
             admission_class="explicit_review", human_review_required=True,
@@ -522,11 +525,11 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertEqual(hitl.get(self.sr, h_stale["id"])["close_reason"], "superseded")
 
         # Count separation across HITL, notices, and ops_recovery
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Info notice",
             choices=[], admission_class="notice", origin={"kind": "notice"}, now=NOW,
         )
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Real question",
             choices=["yes", "no"], admission_class="human_reply",
             questions=[{"id": "q1", "question": "Confirm?"}], now=NOW,
@@ -557,14 +560,14 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 start_args={"autopilot": {"repo": str(repo), "base": "main", "processed": "ready"}},
             )
         # Open two H4 items at the exact same timestamp; the second must always win regardless of UUID sort.
-        h1 = hitl.open_item(
+        h1 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-ord",
             body="It was not applied automatically: check_failed (x).",
             choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-ord-1"},
             now=NOW,
         )
-        h2 = hitl.open_item(
+        h2 = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-ord",
             body="It was not applied automatically: check_failed (y).",
             choices=["accept", "rework"], gate="H4",
@@ -616,7 +619,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         )
 
         # 3. _close_obsolete must NOT close the H6 card or delete the worktree.
-        h6 = hitl.open_item(
+        h6 = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-undeliv needs a person (runner)",
             body="Your earlier answer is kept", choices=["save and remove", "keep folder"], gate="H6",
             origin={"kind": "run", "mode": "question", "run_id": "run-undeliv", "purpose": autopilot.NOTICE},
@@ -788,12 +791,12 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             branch="autopilot/sha-open",
             start_args={"autopilot": {"repo": str(repo), "base": base_sha, "processed": "ready"}},
         )
-        h_m = hitl.open_item(
+        h_m = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-sha-m",
             body="Waiting for review.", choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-sha-m"}, now=NOW,
         )
-        h_u = hitl.open_item(
+        h_u = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-sha-u",
             body="Waiting for review.", choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-sha-u"}, now=NOW,
@@ -810,7 +813,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             branch="autopilot/sha-open",
             start_args={"autopilot": {"repo": str(repo), "base": base_sha, "processed": "ready"}},
         )
-        h_hg_old = hitl.open_item(
+        h_hg_old = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-hg",
             body="Post-merge step stopped.", choices=["accept", "rework"], gate="H4",
             hard_gate=True, admission_class="hard_gate",
@@ -818,7 +821,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                     "failure_code": "sync_failed", "post_merge_sha": "deadbeef"},
             now=NOW - dt.timedelta(minutes=5),
         )
-        h_hg_new = hitl.open_item(
+        h_hg_new = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-hg",
             body="Waiting for review.", choices=["accept", "rework"], gate="H4",
             origin={"kind": "run", "mode": "question", "run_id": "run-hg-new"},
@@ -835,7 +838,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             "run-repro-done", kind="background", status="done", work_item_ref="WI-ft-fail",
             start_args={"autopilot": {"repro": {"id": "WI-ft-fail"}}},
         )
-        h_ft_keep = hitl.open_item(
+        h_ft_keep = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-ft-fail",
             body="needs attention", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-keep", "work_item": "WI-ft-fail"},
@@ -844,7 +847,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.store.create_run(
             "run-real-done", kind="background", status="done", work_item_ref="WI-ft-hg",
         )
-        h_ft_hg = hitl.open_item(
+        h_ft_hg = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Hard gate triage for WI-ft-hg",
             body="safety gate", choices=["retry", "cancel"], gate="failure_triage",
             hard_gate=True, admission_class="hard_gate",
@@ -976,7 +979,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         # Non-list / str / non-dict questions rejected cleanly
         for bad_q in ("not-a-list", ["str-elem"], [123]):
             with self.subTest(bad_q=bad_q), self.assertRaises(hitl.HitlError) as ctx:
-                hitl.open_item(
+                _open_legacy_hitl(
                     self.sr, hitl_type="triage_decision", title="Bad Q",
                     choices=["yes"], questions=bad_q, now=NOW,
                 )
@@ -984,7 +987,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # G1 redaction applied to string fields inside questions
         secret_tok = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-        q_item = hitl.open_item(
+        q_item = _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Redacted Q",
             choices=["yes", "no"], admission_class="human_reply",
             questions=[{"id": "q1", "question": f"Use {secret_tok} for alice@example.com?"}],
@@ -997,7 +1000,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         # Notice invariants: admission_class='notice' must have origin.kind=='notice' and empty choices
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="triage_decision", title="Sneaky notice with choices",
                 choices=["retry"], admission_class="notice", origin={"kind": "notice"},
                 error_code="check_failed", now=NOW,
@@ -1005,7 +1008,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertEqual(ctx.exception.code, "admission_denied")
 
         with self.assertRaises(hitl.HitlError) as ctx:
-            hitl.open_item(
+            _open_legacy_hitl(
                 self.sr, hitl_type="triage_decision", title="Sneaky notice with run origin",
                 choices=[], admission_class="notice", origin={"kind": "run"},
                 error_code="check_failed", now=NOW,
@@ -1019,13 +1022,13 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         import delivery
         import workbench_server
 
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Human decision",
             choices=["yes", "no"], admission_class="human_reply",
             questions=[{"id": "q1", "question": "Approve?"}],
             work_item_id="WI-ui1", run_id="run-ui1", branch_head="1234567", now=NOW,
         )
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="Info digest",
             choices=[], admission_class="notice", origin={"kind": "notice"}, now=NOW,
         )
@@ -1090,7 +1093,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 },
             },
         )
-        h_rec = hitl.open_item(
+        h_rec = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-clean-rec",
             body="It was not applied automatically: review_malformed (bad json).",
             choices=["accept", "rework"], gate="H4",
@@ -1114,7 +1117,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 },
             },
         )
-        h_chk = hitl.open_item(
+        h_chk = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-clean-chk",
             body="It was not applied automatically: check_failed (test failed).",
             choices=["accept", "rework"], gate="H4",
@@ -1266,12 +1269,12 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 code=code, work_item=f"WI-pt-{code}", run_id=f"r-pt-{code}",
                 error_code=code, error_detail=f"post-triage {code}", now=NOW,
             )
-            out_pt: dict = {"failure_hitl_opened": []}
+            out_pt: dict = {"failure_hitl_opened": [], "ops_recovery_opened": []}
             esc = autopilot._open_or_suppress_escalation(
                 self.sr, rec_pt, reason="replan cap reached", out=out_pt, now=NOW, store=self.store,
             )
             self.assertIsNotNone(esc, f"post-triage {code} must not be silently dropped")
-            self.assertEqual(out_pt["failure_hitl_opened"], [esc["id"]])
+            self.assertEqual(out_pt["ops_recovery_opened"], [esc["id"]])
 
     def test_auto_accept_continue_run_respects_auto_continue_disabled_and_loop_detected(self) -> None:
         """WI-a61cc431: auto_accept continue_run honors auto_continue.enabled: false and loop_detected."""
@@ -1494,39 +1497,36 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             self.assertNotIn(secret, serialized)
 
     def test_production_callers_wire_error_code_through_hitl_open_item(self) -> None:
-        """WI-a61cc431: _Items.h4, _Items.h6, and open_escalation_hitl pass error_code through Layer 1."""
+        """WI-a61cc431 / WI-45ba150e: _Items.h4, _Items.h6, and open_escalation_hitl route internal errors to ops_recovery."""
         items = autopilot._Items(self.sr, None, NOW, None)
         row = {"run_id": "run-l1", "work_item_ref": "WI-l1", "branch": "autopilot/l1"}
 
-        # 1. _Items.h4 with internal error_code and without human_review_required/hard_gate is rejected by Layer 1.
-        with self.assertRaises(hitl.HitlError) as ctx_h4:
-            items.h4(row, "/tmp/repo", "main", applied={"ok": False, "code": "review_malformed", "detail": "bad"})
-        self.assertEqual(ctx_h4.exception.code, "admission_denied")
+        # 1. _Items.h4 with internal OPS error_code routes to ops_recovery, not items.jsonl.
+        ops_h4 = items.h4(row, "/tmp/repo", "main", applied={"ok": False, "code": "review_malformed", "detail": "bad"})
+        self.assertEqual(ops_h4["channel"], "ops_recovery")
 
         # Hard-gate H4 succeeds with error_code wired.
         ok_h4 = items.h4(row, "/tmp/repo", "main", applied={"ok": False, "code": "safety_path_requires_human", "detail": "hook"})
         self.assertTrue(ok_h4["hard_gate"])
         self.assertEqual(ok_h4["admission_class"], "hard_gate")
 
-        # 2. _Items.h6 with internal recoverable error_code and no questions is rejected by Layer 1.
-        with self.assertRaises(hitl.HitlError) as ctx_h6:
-            items.h6(row, "check_failed")
-        self.assertEqual(ctx_h6.exception.code, "admission_denied")
+        # 2. _Items.h6 with internal OPS error_code routes to ops_recovery; hard-gate H6 succeeds.
+        ops_h6 = items.h6(row, "runner")
+        self.assertEqual(ops_h6["channel"], "ops_recovery")
 
         # Hard-gate H6 succeeds with hard_gate=True.
         ok_h6 = items.h6(row, "save_failed")
         self.assertTrue(ok_h6["hard_gate"])
         self.assertEqual(ok_h6["admission_class"], "hard_gate")
 
-        # 3. failure_triage.open_escalation_hitl with internal error_code (no question/diagnosis/hard_gate) is rejected.
+        # 3. failure_triage.open_escalation_hitl without question routes to ops_recovery.
         rec_nr = failure_triage.upsert_failure(
             self.sr, source="repro_not_reproduced", primary_id="WI-l1-nr", episode="ep1",
             code="not_reproduced", work_item="WI-l1-nr", run_id="run-l1-nr",
             error_code="not_reproduced", error_detail="nope", now=NOW,
         )
-        with self.assertRaises(hitl.HitlError) as ctx_ft:
-            failure_triage.open_escalation_hitl(self.sr, rec_nr, reason="raw call", now=NOW)
-        self.assertEqual(ctx_ft.exception.code, "admission_denied")
+        ops_ft = failure_triage.open_escalation_hitl(self.sr, rec_nr, reason="raw call", now=NOW)
+        self.assertEqual(ops_ft["channel"], "ops_recovery")
 
         # With explicit question -> passes Layer 1 as human_reply.
         ok_ft = failure_triage.open_escalation_hitl(
@@ -1635,11 +1635,11 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             "run-start-usage-fin", kind="background", status="manual", work_item_ref="WI-su1",
             error_code="start_usage", start_args={"autopilot": {"item": {"id": "WI-su1"}}},
         )
-        # 2. A second manual run with a denied internal code (check_failed) is caught, routed to ops_recovery,
-        #    marked hitl_suppressed + processed, and does not block other runs in the same _finished pass.
+        # 2. A second manual run with an internal OPS code (runner) routes to ops_recovery,
+        #    marked processed, and does not block other runs in the same _finished pass.
         self.store.create_run(
             "run-denied-fin", kind="background", status="manual", work_item_ref="WI-den1",
-            error_code="check_failed", start_args={"autopilot": {"item": {"id": "WI-den1"}}},
+            error_code="malformed_json", start_args={"autopilot": {"item": {"id": "WI-den1"}}},
         )
         self.store.create_run(
             "run-after-denied", kind="background", status="manual", work_item_ref="WI-ok-after",
@@ -1651,19 +1651,16 @@ class TestHitlNoiseCleanup(unittest.TestCase):
 
         su_row = self.store.get_run("run-start-usage-fin")
         self.assertEqual(su_row["start_args"]["autopilot"].get("processed"), "manual")
-        self.assertEqual(len(su_row["start_args"]["autopilot"].get("items") or []), 1)
-        su_item = hitl.get(self.sr, su_row["start_args"]["autopilot"]["items"][0])
-        self.assertEqual(su_item["gate"], "H6")
-        self.assertEqual(su_item["admission_class"], "explicit_review")
+        ops_su = [o for o in hitl.list_ops_recovery(self.sr, status="open")
+                  if (o.get("binding") or {}).get("run_id") == "run-start-usage-fin"]
+        self.assertEqual(len(ops_su), 1)
 
         den_row = self.store.get_run("run-denied-fin")
         self.assertEqual(den_row["start_args"]["autopilot"].get("processed"), "manual")
-        self.assertEqual(den_row["start_args"]["autopilot"].get("hitl_suppressed"), "admission_denied:check_failed")
         self.assertEqual(den_row["start_args"]["autopilot"].get("items") or [], [])
         ops_denied = [o for o in hitl.list_ops_recovery(self.sr, status="open")
                       if (o.get("binding") or {}).get("run_id") == "run-denied-fin"]
         self.assertEqual(len(ops_denied), 1)
-        self.assertEqual(ops_denied[0]["detail"], "admission_denied:check_failed")
 
         after_row = self.store.get_run("run-after-denied")
         self.assertEqual(after_row["start_args"]["autopilot"].get("processed"), "manual")
@@ -1678,7 +1675,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         autopilot._escalate(self.store, items, self.store.get_run("run-start-usage-esc"), "start_usage", out_esc)
         esc_row = self.store.get_run("run-start-usage-esc")
         self.assertEqual(esc_row["status"], "manual")
-        self.assertEqual(len(esc_row["start_args"]["autopilot"].get("items") or []), 1)
+        self.assertEqual(esc_row["start_args"]["autopilot"].get("items") or [], [])
+        self.assertTrue(any((o.get("binding") or {}).get("run_id") == "run-start-usage-esc"
+                            for o in hitl.list_ops_recovery(self.sr, status="open")))
         self.assertEqual(out_esc["manual"], [{"run_id": "run-start-usage-esc", "code": "start_usage"}])
 
         self.store.create_run(
@@ -1689,8 +1688,8 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         autopilot._escalate(self.store, items, self.store.get_run("run-denied-esc"), "malformed_json", out_esc2)
         esc_den = self.store.get_run("run-denied-esc")
         self.assertEqual(esc_den["status"], "manual")
-        self.assertEqual(esc_den["start_args"]["autopilot"].get("hitl_suppressed"), "admission_denied:malformed_json")
-        self.assertEqual(out_esc2["manual"], [])
+        self.assertTrue(any((o.get("binding") or {}).get("run_id") == "run-denied-esc"
+                            for o in hitl.list_ops_recovery(self.sr, status="open")))
 
     def test_manual_already_linked_fetch_failed_opens_h6_without_deadlock(self) -> None:
         """WI-a61cc431: manual already_linked run with error_code=fetch_failed opens H6 instead of deadlocking."""
@@ -1707,10 +1706,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         ap = row["start_args"]["autopilot"]
         self.assertEqual(ap.get("processed"), "manual")
         self.assertIsNone(ap.get("hitl_suppressed"))
-        self.assertEqual(len(ap.get("items") or []), 1)
-        h6 = hitl.get(self.sr, ap["items"][0])
-        self.assertEqual(h6["gate"], "H6")
-        self.assertEqual(h6["status"], "open")
+        ops_fetch = [o for o in hitl.list_ops_recovery(self.sr, status="open")
+                     if (o.get("binding") or {}).get("run_id") == "run-fetch-man"]
+        self.assertEqual(len(ops_fetch), 1)
 
     def test_pre_hitl_guard_excludes_scheduled_plain_workspace_and_internal_kinds_from_empty_worktree(self) -> None:
         """WI-a61cc431: scheduled, plain-workspace, repro, prep, and diagnose runs are excluded from empty_worktree suppression."""
@@ -1740,7 +1738,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         for rid in ("run-sched-wt", "run-plain-wt"):
             after = self.store.get_run(rid)
             self.assertEqual(after["status"], "manual")
-            self.assertEqual(len(after["start_args"]["autopilot"].get("items") or []), 1)
+            self.assertIsNone(after["start_args"]["autopilot"].get("hitl_suppressed"))
+            self.assertTrue(any((o.get("binding") or {}).get("run_id") == rid
+                                for o in hitl.list_ops_recovery(self.sr, status="open")))
 
     def test_close_obsolete_requeue_checks_store_write_before_closing_h4_and_drops_wake(self) -> None:
         """WI-a61cc431: _close_obsolete updates store first (excluding all 4 custody states) and wakes on success."""
@@ -1763,7 +1763,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 start_args={"autopilot": {"item": {"id": wi}, "repo": str(repo),
                                           "branch": "autopilot/obs-c", "base": base_sha, "processed": status}},
             )
-            h4 = hitl.open_item(
+            h4 = _open_legacy_hitl(
                 self.sr, hitl_type="acceptance_release", title=f"Accept {wi}",
                 body="It was not applied automatically: review_quota (limit)",
                 choices=["accept", "rework"], gate="H4", human_review_required=True,
@@ -1806,7 +1806,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             start_args={"autopilot": {"item": {"id": "WI-obs-ok"}, "repo": str(repo),
                                       "branch": "autopilot/obs-c", "base": base_sha, "processed": "ready"}},
         )
-        h4_ok = hitl.open_item(
+        h4_ok = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Accept WI-obs-ok",
             body="It was not applied automatically: review_quota (limit)",
             choices=["accept", "rework"], gate="H4", human_review_required=True,
@@ -1903,7 +1903,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         # open_item sanitizes binding (redacts tokens/emails/home paths, bounds length) while preserving wi-<uuid> & SHAs.
         tok = "ghp_" + "Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2"
         sha = "0123456789abcdef0123456789abcdef01234567"
-        item_ok = hitl.open_item(
+        item_ok = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Review", body="ok",
             choices=["accept", "rework"], gate="H4", human_review_required=True,
             work_item_id=wi_a, run_id="run-20261224160000-123456", branch_head=sha, now=NOW,
@@ -1914,7 +1914,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             "branch_head": sha,
         })
 
-        item_multi = hitl.open_item(
+        item_multi = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Review multi", body="ok",
             choices=["accept", "rework"], gate="H4", human_review_required=True,
             work_item_id=f"{self.home}/secret/alice@example.com/{tok}/" + "x" * 300,
@@ -1948,7 +1948,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         self.assertIsNotNone(item_q)
         self.assertEqual(item_q["admission_class"], "human_reply")
 
-        # 2. Diagnostician returned explicit action='hitl' without rail_reason (no hitl_question).
+        # 2. Diagnostician returned explicit action='hitl' without question -> routed to ops_recovery (no explicit_review backdoor).
         rec_exp = failure_triage.upsert_failure(
             self.sr, source="repro_not_reproduced", primary_id="WI-nr-exp", episode="r-nr-exp",
             code="not_reproduced", work_item="WI-nr-exp", run_id="r-nr-exp",
@@ -1961,10 +1961,10 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             diagnosis={"action": "hitl", "root_cause": "requires owner review", "confidence": "medium"},
         )
         self.assertIsNotNone(item_exp)
-        self.assertEqual(item_exp["admission_class"], "explicit_review")
+        self.assertEqual(item_exp["channel"], "ops_recovery")
 
         # 3. Legacy non-question not_reproduced card (no questions, no explicit diag hitl) still closes.
-        h_legacy = hitl.open_item(
+        h_legacy = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-nr-leg (not_reproduced)",
             body="legacy", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-nr-leg", "work_item": "WI-nr-leg"},
@@ -1975,9 +1975,8 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         autopilot._close_obsolete(self.sr, self.store, obs_out)
 
         self.assertEqual(hitl.get(self.sr, item_q["id"])["status"], "open")
-        self.assertEqual(hitl.get(self.sr, item_exp["id"])["status"], "open")
         self.assertEqual(failure_triage.load_failure(self.sr, rec_q["failure_key"])["state"], "escalated_hitl")
-        self.assertEqual(failure_triage.load_failure(self.sr, rec_exp["failure_key"])["state"], "escalated_hitl")
+        self.assertEqual(failure_triage.load_failure(self.sr, rec_exp["failure_key"])["state"], "resolved")
         self.assertEqual(hitl.get(self.sr, h_legacy["id"])["close_reason"], "not_reproduced_suppressed")
 
     def test_repro_not_reproduced_suppression_defers_when_no_hook_and_diagnose_finished_forwards(self) -> None:
@@ -2210,12 +2209,12 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             code="stop_stall", work_item=wi, run_id=None,
             error_code="stop_stall", error_detail="stalled later", now=later_ts,
         )
-        out_new: dict = {"failure_hitl_opened": []}
+        out_new: dict = {"failure_hitl_opened": [], "ops_recovery_opened": []}
         opened = autopilot._open_or_suppress_escalation(
             self.sr, rec_new, reason="stop stalled", out=out_new, now=later_ts, store=self.store,
         )
         self.assertIsNotNone(opened)
-        self.assertEqual(out_new["failure_hitl_opened"], [opened["id"]])
+        self.assertEqual(out_new["ops_recovery_opened"], [opened["id"]])
 
         # stop_stall created BEFORE the prior done run IS suppressed as work_item_progressed.
         rec_old = failure_triage.upsert_failure(
@@ -2343,33 +2342,46 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 code=err, work_item=wi, run_id=f"r-{src}",
                 error_code=err, error_detail="cli flag error", now=NOW,
             )
-            out: dict = {"failure_hitl_opened": []}
+            out: dict = {"failure_hitl_opened": [], "ops_recovery_opened": []}
             item = autopilot._open_or_suppress_escalation(
                 self.sr, rec, reason="needs operator", out=out, now=NOW, store=self.store,
             )
-            self.assertIsNotNone(item, f"expected escalation HITL for {src}/{err}")
-            self.assertEqual(item["admission_class"], "explicit_review")
-            self.assertEqual(out["failure_hitl_opened"], [item["id"]])
+            self.assertIsNotNone(item, f"expected escalation ops_recovery for {src}/{err}")
+            self.assertEqual(item["channel"], "ops_recovery")
+            self.assertEqual(out["ops_recovery_opened"], [item["id"]])
 
-        # prep_failed with start_usage is still denied by Layer 1 on direct open_escalation_hitl.
+        # prep_failed with start_usage routes to ops_recovery on direct open_escalation_hitl (no explicit_review backdoor).
         rec_prep = failure_triage.upsert_failure(
             self.sr, source="prep_failed", primary_id="WI-prep-su", episode="ep-1",
             code="start_usage", work_item="WI-prep-su", run_id="r-prep-su",
             error_code="start_usage", error_detail="usage", now=NOW,
         )
-        with self.assertRaises(hitl.HitlError) as ctx:
-            failure_triage.open_escalation_hitl(self.sr, rec_prep, reason="raw prep", now=NOW)
-        self.assertEqual(ctx.exception.code, "admission_denied")
+        ops_prep = failure_triage.open_escalation_hitl(self.sr, rec_prep, reason="raw prep", now=NOW)
+        self.assertEqual(ops_prep["channel"], "ops_recovery")
 
-        # hitl.open_item infers resolved_admission before error_code gate (no redundant admission_class needed).
+        # explicit_review with error_code is denied by fail-closed _open_item (backdoor closed).
+        with self.assertRaises(hitl.HitlError) as ctx_rev:
+            hitl.open_item(
+                self.sr, hitl_type="permission_admin", title="Explicit review with error_code",
+                choices=["retry", "cancel"], error_code="start_usage", human_review_required=True, now=NOW,
+            )
+        self.assertEqual(ctx_rev.exception.code, "admission_denied")
         inferred_rev = hitl.open_item(
-            self.sr, hitl_type="permission_admin", title="Explicit review with error_code",
-            choices=["retry", "cancel"], error_code="start_usage", human_review_required=True, now=NOW,
+            self.sr, hitl_type="permission_admin", title="Hard gate with error_code",
+            choices=["retry", "cancel"], error_code="start_usage", hard_gate=True, gate="H6", now=NOW,
         )
-        self.assertEqual(inferred_rev["admission_class"], "explicit_review")
+        self.assertEqual(inferred_rev["admission_class"], "hard_gate")
+        # question with error_code is denied by fail-closed _open_item; without error_code it infers human_reply.
+        with self.assertRaises(hitl.HitlError) as ctx_q:
+            hitl.open_item(
+                self.sr, hitl_type="triage_decision", title="Question with error_code",
+                choices=["yes", "no"], error_code="start_usage",
+                questions=[{"question": "Proceed?"}], now=NOW,
+            )
+        self.assertEqual(ctx_q.exception.code, "admission_denied")
         inferred_q = hitl.open_item(
-            self.sr, hitl_type="triage_decision", title="Question with error_code",
-            choices=["yes", "no"], error_code="start_usage",
+            self.sr, hitl_type="triage_decision", title="Question without error_code",
+            choices=["yes", "no"],
             questions=[{"question": "Proceed?"}], now=NOW,
         )
         self.assertEqual(inferred_q["admission_class"], "human_reply")
@@ -2549,7 +2561,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             "run-empty-ts-done", kind="background", status="done", work_item_ref=wi_empty_ts,
             start_args={"autopilot": {"item": {"id": wi_empty_ts}}},
         )
-        h_empty_ts = hitl.open_item(
+        h_empty_ts = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-ft-empty-ts",
             body="missing created_at", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-empty-ts",
@@ -2573,7 +2585,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             "run-unproc-ready", kind="background", status="ready", work_item_ref=wi_unproc,
             start_args={"autopilot": {"item": {"id": wi_unproc}}},
         )
-        h_unproc = hitl.open_item(
+        h_unproc = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Failure escalation for WI-ft-unproc-ready",
             body="waiting", choices=["retry", "cancel"], gate="failure_triage",
             origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-unproc",
@@ -2617,7 +2629,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                               "branch": "autopilot/h4-cwd", "base": base_sha, "processed": "ready"},
             },
         )
-        h_badcwd = hitl.open_item(
+        h_badcwd = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-h4-badcwd",
             body="It was not applied automatically: check_failed (err).",
             choices=["accept", "rework"], gate="H4", human_review_required=True,
@@ -2636,7 +2648,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                               "orig_prompt_file": str(orig_pf)},
             },
         )
-        h_origpf = hitl.open_item(
+        h_origpf = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Branch ready for WI-h4-origpf",
             body="It was not applied automatically: check_failed (err).",
             choices=["accept", "rework"], gate="H4", human_review_required=True,
@@ -2651,9 +2663,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             autopilot._close_obsolete(self.sr, self.store, obs_out)
 
         self.assertEqual(hitl.get(self.sr, h_hr["id"])["status"], "open")
-        self.assertEqual(hitl.get(self.sr, h_exp["id"])["status"], "open")
+        self.assertEqual(h_exp["channel"], "ops_recovery")
         self.assertEqual(failure_triage.load_failure(self.sr, rec_hr["failure_key"])["state"], "escalated_hitl")
-        self.assertEqual(failure_triage.load_failure(self.sr, rec_exp["failure_key"])["state"], "escalated_hitl")
+        self.assertEqual(failure_triage.load_failure(self.sr, rec_exp["failure_key"])["state"], "resolved")
         self.assertEqual(hitl.get(self.sr, h_empty_ts["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, h_unproc["id"])["status"], "open")
         self.assertEqual(hitl.get(self.sr, h_badcwd["id"])["status"], "open")
@@ -2756,7 +2768,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             worktree=str(wt_q), branch="autopilot/WI-h6-q", error_code="timeout",
             start_args={"autopilot": {"item": {"id": "WI-h6-q"}, "repo": str(repo), "base": "main"}},
         )
-        h_q = hitl.open_item(
+        h_q = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-h6-q needs answer",
             body="timeout", choices=["answer and continue", "keep folder"], gate="H6",
             questions=[{"id": "q1", "question": "Which target should we pick?"}],
@@ -2771,7 +2783,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             worktree=str(wt_hr), branch="autopilot/WI-h6-hr", error_code="runner",
             start_args={"autopilot": {"item": {"id": "WI-h6-hr"}, "repo": str(repo), "base": "main"}},
         )
-        h_hr = hitl.open_item(
+        h_hr = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-h6-hr needs human reply",
             body="runner", choices=["answer and continue", "keep folder"], gate="H6",
             admission_class="human_reply",
@@ -2799,7 +2811,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
                 "outcome": {"outcome": "needs_decision", "needs": [{"id": "q1", "question": "Keep legacy API?"}]},
             }},
         )
-        h_ap = hitl.open_item(
+        h_ap = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-h6-ap needs decision",
             body="timeout", choices=["answer and continue", "keep folder"], gate="H6",
             outcome={"needs": []},
@@ -2819,7 +2831,7 @@ class TestHitlNoiseCleanup(unittest.TestCase):
             worktree=str(wt_disk), branch="autopilot/WI-h6-disk", error_code="runner",
             start_args={"autopilot": {"item": {"id": "WI-h6-disk"}, "repo": str(repo), "base": "main"}},
         )
-        h_disk = hitl.open_item(
+        h_disk = _open_legacy_hitl(
             self.sr, hitl_type="permission_admin", title="Run WI-h6-disk blocked",
             body="runner", choices=["answer and continue", "keep folder"], gate="H6",
             origin={"kind": "run", "mode": "question", "run_id": "run-h6-disk", "purpose": autopilot.NOTICE},

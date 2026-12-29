@@ -62,6 +62,9 @@ def _load_bridge():
     return mod
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class PersistentStopsCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="loome-pstops-")).resolve()
@@ -474,7 +477,7 @@ class PersistentLoopAndGatesTests(PersistentStopsCase):
         stops.set_paused(self.sr, ref, False)
         # 3. Open HITL item passes.
         stops.end_turn(self.sr, "s1")
-        item = hitl.open_item(self.sr, hitl_type="clarification", title="Clarify",
+        item = _open_legacy_hitl(self.sr, hitl_type="clarification", title="Clarify",
                               origin={"kind": hitl.ORIGIN_RECORD, "record_kind": "work_item", "ref": ref})
         self.assertIsNone(self.judge("stop", self.stop_payload("s1")))
         hitl.close_item(self.sr, item["id"], reason="done")

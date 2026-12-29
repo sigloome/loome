@@ -420,10 +420,9 @@ class ResumeTests(Base):
         self.tick()
         row = self.row("r1")
         self.assertEqual((row["status"], row["error_code"]), ("manual", "resume_attempts"))
-        items = self.open_items("H6")
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["hitl_type"], "permission_admin")
-        self.assertIsNone(items[0]["default"])
+        self.assertEqual(self.open_items("H6"), [])
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("code") == "resume_attempts"]
+        self.assertEqual(len(ops), 1)
         self.assertEqual(self.launched, [])
 
     def test_ap_tick_ac6_head_off_the_branch_goes_manual(self):
@@ -435,16 +434,18 @@ class ResumeTests(Base):
         self.assertEqual(self.launched, [])
 
     def test_ap_tick_ac6_unreadable_state_goes_manual(self):
-        """[AP-TICK.AC6] no worktree or branch recorded: the state cannot be read, so manual."""
+        """[AP-TICK.AC6] no worktree or branch recorded: the state cannot be read, so manual + ops_recovery."""
         self.mk("r1", "interrupted", start_args={"cwd": "/nowhere"})
         self.tick()
         self.assertEqual(self.row("r1")["error_code"], "head_unreadable")
-        self.assertEqual(len(self.open_items("H6")), 1)
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertTrue(any(r.get("code") == "head_unreadable" for r in hitl.list_ops_recovery(self.sr, status="open")))
 
     def test_ap_tick_ac7_answered_human_wait_resumes_with_the_answer(self):
         """[AP-TICK.AC7] the answer text becomes the resume prompt; the item is consumed."""
         self.waiting_row()
         item = hitl.open_item(self.sr, hitl_type="clarification", title="which?", choices=["A", "B"],
+                              admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "which?"}],
                               origin={"kind": "run", "mode": "question", "run_id": "r1"})
         hitl.answer(self.sr, item["id"], "A", text="use A because it is smaller", by="owner")
         out = self.tick()
@@ -461,6 +462,7 @@ class ResumeTests(Base):
         """[AP-TICK.AC7] a deferred tool call: the answer file is written, and the run is resumed as a plain question."""
         self.waiting_row()
         item = hitl.open_item(self.sr, hitl_type="permission_admin", title="run tests?", choices=["allow", "deny"],
+                              admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "run tests?"}],
                               origin={"kind": "run", "mode": "deferred_tool", "run_id": "r1"})
         hitl.answer(self.sr, item["id"], "allow", by="owner")
         self.tick()
@@ -490,8 +492,10 @@ class DefaultsTests(Base):
         past = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
         origin = {"kind": "run", "mode": "question", "run_id": "rx"}
         soft = hitl.open_item(self.sr, hitl_type="clarification", title="q", choices=["a", "b"], default="a",
+                              admission_class="human_reply", work_item_id="WI-rx", questions=[{"question": "q?"}],
                               deadline=past, origin=origin)
         hard = hitl.open_item(self.sr, hitl_type="permission_admin", title="push?", choices=["do not", "go"],
+                              admission_class="hard_gate", work_item_id="WI-rx",
                               hard_gate=True, deadline=past, origin=origin)
         return soft, hard
 
@@ -758,11 +762,12 @@ class StartTests(Base):
         for _ in range(5):
             self.tick(**kw)
         self.assertEqual(len(calls), 3)
-        items = self.open_items("H6")
-        self.assertEqual(len(items), 1)
-        self.assertIn("IN-7cd05fe4", items[0]["title"])
-        self.assertIn("IN-7cd05fe4", items[0]["body"])
-        hitl.answer(self.sr, items[0]["id"], "keep waiting", by="owner")
+        self.assertEqual(self.open_items("H6"), [])
+        ops_recs = hitl.list_ops_recovery(self.sr, status="open")
+        self.assertEqual(len(ops_recs), 1)
+        self.assertIn("IN-7cd05fe4", ops_recs[0]["title"])
+        self.assertIn("IN-7cd05fe4", ops_recs[0]["detail"])
+        hitl.resolve_ops_recovery(self.sr, ops_recs[0]["id"], reason="resolved", by="owner")
         self.tick(**kw)
         self.assertEqual(len(calls), 4)
 
@@ -871,7 +876,7 @@ class FinishedTests(Base):
         long_item = [{"id": self.LONG_ID, "alias": "x", "title": "t", "kind": "feature", "summary": "s", "repos": ["repo"]}]
         for _ in range(4):
             self.tick(intake_ready=lambda: long_item, intake_start=boom, resolve_repo=lambda n: repo)
-        titles = [i["title"] for i in self.open_items("H6")]
+        titles = [r["title"] for r in hitl.list_ops_recovery(self.sr, status="open")]
         self.assertEqual(len(titles), 1)
         self.assertNotIn("<id>", titles[0])
         self.assertRegex(titles[0], r"^Item .+ cannot be prepared")
@@ -1178,9 +1183,10 @@ class FinishedTests(Base):
         self.mk("r1", "manual", error_code="quota_attempts", start_args={})
         self.tick()
         self.tick()
-        items = self.open_items("H6")
-        self.assertEqual(len(items), 1)
-        self.assertIn("quota_attempts", items[0]["title"])
+        self.assertEqual(self.open_items("H6"), [])
+        ops = [r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("code") == "quota_attempts"]
+        self.assertEqual(len(ops), 1)
+        self.assertIn("quota_attempts", ops[0]["title"])
 
     def test_ap_tick_nothing_to_do_clean_auto_cleans_without_h6_or_notify(self):
         """[WI-19a49345] clean nothing_to_do with evidence removes empty worktree, marks done, no H6, no queued notify."""
@@ -1599,6 +1605,7 @@ class StatusTests(Base):
         self.mk("r1", "ready", work_item_ref="i1", branch="b", start_args={})
         self.mk("r2", "waiting", wait_reason="human")
         hitl.open_item(self.sr, hitl_type="clarification", title="which?", choices=["A", "B"],
+                       admission_class="human_reply", work_item_id="WI-r2", questions=[{"question": "which?"}],
                        origin={"kind": "run", "mode": "question", "run_id": "r2"})
         self.tick()
         before = tree_hash(self.sr)
@@ -4183,6 +4190,9 @@ class QueueStallFixTests(Base):
             title=f"Run {item_id} manual",
             choices=[autopilot.SAVE_AND_REMOVE, autopilot.KEEP_FOLDER],
             recommended=autopilot.SAVE_AND_REMOVE,
+            admission_class="human_reply",
+            work_item_id=item_id,
+            questions=[{"question": f"Run {item_id} manual?"}],
             origin=autopilot._item_origin(run_id),
             gate="H6",
         )

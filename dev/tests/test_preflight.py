@@ -250,6 +250,10 @@ class OwnerItemTest(tick_tests.Base):
     def report(self, kind, cause, at, source="check"):
         return env_health.report(self.sr, "pool:codex", kind, cause, source, at, self.cfg)
 
+    def _open_env_ops(self):
+        return [r for r in hitl.list_ops_recovery(self.sr, status="open")
+                if r.get("source") == "autopilot:env_health"]
+
     def test_two_runs_with_the_same_config_cause_raise_one_item(self):
         self.report("config", "logged_out", NOW)
         self.report("config", "logged_out", NOW + 5 * MIN)
@@ -274,10 +278,10 @@ class OwnerItemTest(tick_tests.Base):
     def test_transient_failure_raises_nothing_until_it_lasts_past_the_limit(self):
         self.report("transient", "network", NOW)
         self.run_phase(NOW + 30 * MIN)
-        self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual(self._open_env_ops(), [])
         self.report("transient", "network", NOW + 65 * MIN)
         self.run_phase(NOW + 65 * MIN)
-        self.assertEqual(len(self.open_items("H6")), 1)
+        self.assertEqual(len([r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("source") == "autopilot:env_health"]), 1)
 
     def test_a_tick_with_an_environment_item_does_not_trip_on_it(self):
         self.report("config", "logged_out", NOW)
@@ -427,9 +431,10 @@ class Retention(PreflightBase):
         for at, expect in ((NOW + 5 * MIN, 0), (NOW + 70 * MIN, 1)):
             env_health.report(sr, "pool:pa", "transient", "model_not_found", "run", at, self.cfg)
             autopilot._environment_items(sr, autopilot._Items(sr, {}, at), self.cfg, at, {})
-            self.assertEqual(len([i for i in hitl.list_items(sr) if i.get("gate") == "H6"]), expect)
-        body = [i for i in hitl.list_items(sr) if i.get("gate") == "H6"][0]["body"]
-        self.assertNotIn("does not fix", body)
+            ops = [r for r in hitl.list_ops_recovery(sr, status="open") if r.get("source") == "autopilot:env_health"]
+            self.assertEqual(len(ops), expect)
+        detail = [r for r in hitl.list_ops_recovery(sr, status="open") if r.get("source") == "autopilot:env_health"][0]["detail"]
+        self.assertNotIn("does not fix", detail)
 
     def test_pf1_accept_reject_accept_within_minutes_opens_no_items(self):
         sr = self.state
@@ -594,12 +599,14 @@ class ItemHandling(tick_tests.Base):
     def test_pf9_an_item_opened_by_a_crashed_tick_is_adopted_not_duplicated(self):
         env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, self.cfg)
         hitl.open_item(self.sr, hitl_type="permission_admin", title="crashed before saving", gate="H6", now=NOW,
+                       admission_class="hard_gate", hard_gate=True,
                        origin={"kind": "record", "record_kind": "environment", "ref": self.ref("logged_out")})
         self.phase(NOW + MIN)
         self.assertEqual(len(self.open_items("H6")), 1)
 
     def test_pf9_an_item_whose_record_cleared_before_it_was_saved_is_closed(self):
         hitl.open_item(self.sr, hitl_type="permission_admin", title="orphan", gate="H6", now=NOW,
+                       admission_class="hard_gate", hard_gate=True,
                        origin={"kind": "record", "record_kind": "environment", "ref": self.ref("logged_out")})
         self.phase(NOW + MIN)
         self.assertEqual(self.open_items("H6"), [])
@@ -618,6 +625,7 @@ class ItemHandling(tick_tests.Base):
         self.cfg = {**self.cfg, "pools": {"other": {"host": "h"}}}
         self.phase(NOW + MIN)
         self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual([r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("source") == "autopilot:env_health"], [])
 
     def test_pf8_a_crash_resume_checks_the_pool_before_it_charges_its_budget(self):
         wt = self.make_worktree(self.make_repo())
@@ -1023,17 +1031,17 @@ class LastedAndDisabled(tick_tests.Base):
         cfg = {"preflight": {"backoff_min": [5, 20], "owner_after_min": 60}}
         env_health.report(self.sr, "pool:codex", "transient", "model_not_found", "run", NOW, cfg)
         self.phase(cfg, NOW + 3 * 60 * MIN)
-        self.assertEqual(self.open_items("H6"), [])
+        self.assertEqual([r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("source") == "autopilot:env_health"], [])
         env_health.report(self.sr, "pool:codex", "transient", "model_not_found", "run", NOW + 70 * MIN, cfg)
         self.phase(cfg, NOW + 71 * MIN)
-        self.assertEqual(len(self.open_items("H6")), 1)
+        self.assertEqual(len([r for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("source") == "autopilot:env_health"]), 1)
 
     def test_pf16_disabled_preflight_still_tells_the_owner_about_a_failing_fetch(self):
         env_health.report(self.sr, "pool:codex", "config", "logged_out", "check", NOW, {})
         env_health.report(self.sr, "fetch:/r/app", "transient", "fetch_failed", "check", NOW, {})
         env_health.report(self.sr, "fetch:/r/app", "transient", "fetch_failed", "check", NOW + 70 * MIN, {})
         self.phase({"preflight": {"enabled": False, "owner_after_min": 60}}, NOW + 71 * MIN)
-        titles = [i["title"] for i in self.open_items("H6")]
+        titles = [r["title"] for r in hitl.list_ops_recovery(self.sr, status="open") if r.get("source") == "autopilot:env_health"]
         self.assertEqual(len(titles), 1)
         self.assertIn("app", titles[0])
 

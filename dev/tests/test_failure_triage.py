@@ -346,8 +346,8 @@ class FailureTriageStateMachineAndRailsTests(FailureTriageBase):
 
         # 7. open_escalation_hitl is idempotent and recognized by stops.open_items_for()
         tok = "ghp_" + "B" * 36
-        item1 = failure_triage.open_escalation_hitl(self.sr, rec, reason=f"secret {tok}")
-        item2 = failure_triage.open_escalation_hitl(self.sr, rec, reason="second call")
+        item1 = failure_triage.open_escalation_hitl(self.sr, rec, reason=f"secret {tok}", question="How to proceed?")
+        item2 = failure_triage.open_escalation_hitl(self.sr, rec, reason="second call", question="How to proceed?")
         self.assertEqual(item1["id"], item2["id"])
         self.assertNotIn(tok, item1["body"])
         self.assertEqual(item1["origin"]["purpose"], "failure_escalation")
@@ -412,24 +412,26 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         diag_run_id = out1["diagnose_started"][0]["run_id"]
         fkey = out1["diagnose_started"][0]["failure_key"]
 
-        # Diagnostician itself fails with timeout (`manual`, error_code="timeout") -> NEVER self-diagnosed, immediate HITL
+        # Diagnostician itself fails with timeout (`manual`, error_code="timeout") -> NEVER self-diagnosed, routed to ops_recovery
         self.store().transition(diag_run_id, ["running"], "manual", error_code="timeout", error_detail="timed out")
         out2 = self.tick()
         self.assertEqual(out2["diagnose_started"], [])
-        self.assertEqual(len(out2["failure_hitl_opened"]), 1)
+        self.assertEqual(len(out2["ops_recovery_opened"]), 1)
+        self.assertTrue(out2["ops_recovery_opened"][0].startswith("OR-"))
         rec = failure_triage.load_failure(self.sr, fkey)
-        self.assertEqual(rec["state"], "escalated_hitl")
-        hitem = hitl.get(self.sr, rec["hitl_id"])
-        self.assertIn("timeout", hitem["body"])
-        self.assertIn("boom", hitem["body"])
-        self.assertEqual(len(hitl.list_items(self.sr)), 1)
+        self.assertEqual(rec["state"], "resolved")
+        ops_recs = hitl.list_ops_recovery(self.sr, status="open")
+        self.assertEqual(len(ops_recs), 1)
+        self.assertIn("timeout", ops_recs[0]["detail"])
+        self.assertIn("boom", ops_recs[0]["detail"])
+        self.assertEqual(hitl.list_items(self.sr), [])
 
         # Next 3 ticks remain idempotent (no new diag runs, no duplicate HITL)
         self.launched.clear()
         for _ in range(3):
             self.tick()
         self.assertEqual(self.launched, [])
-        self.assertEqual(len(hitl.list_items(self.sr)), 1)
+        self.assertEqual(hitl.list_items(self.sr), [])
 
     def test_meta_failure_missing_pool_and_wait_cap_and_run_store_error(self):
         # 1. Missing/disabled pool -> immediate HITL fallback
@@ -445,7 +447,7 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         }
         out = self.tick(sched_cfg=bad_sched)
         self.assertEqual(self.launched, [])
-        self.assertEqual(len(out["failure_hitl_opened"]), 1)
+        self.assertEqual(len(out["ops_recovery_opened"]), 1)
 
         # 2. Closed admission wait_cap escalation (diagnose_wait_cap_ticks=2)
         self.set_ap_config(enabled=True, diagnose_wait_cap_ticks=2)
@@ -459,8 +461,8 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         self.assertEqual(out_a["admission"]["admit"], False)
         self.assertEqual(len(out_a["failures_swept"]), 1)
         self.assertEqual(out_a["failure_hitl_opened"], [])
-        out_b = self.tick()  # wait_ticks=2 -> cap hit -> immediate HITL!
-        self.assertEqual(len(out_b["failure_hitl_opened"]), 1)
+        out_b = self.tick()  # wait_ticks=2 -> cap hit -> immediate ops_recovery!
+        self.assertEqual(len(out_b["ops_recovery_opened"]), 1)
 
         # 3. RunStore open failure -> direct JSONL blocking HITL
         with mock.patch.object(autopilot, "RunStore", side_effect=RuntimeError("sqlite locked")):
@@ -485,13 +487,13 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         self.tick()
         self.assertTrue(msg.exists())
 
-        # Escalate diag run to HITL
+        # Escalate diag run to ops_recovery
         drow = next(r for r in self.store().list_runs(kind="background")
                     if (r.get("start_args") or {}).get("autopilot", {}).get("diagnose"))
         self.store().transition(drow["run_id"], ["running"], "manual", error_code="runner")
         self.tick()
-        esc_item = hitl.list_items(self.sr, status="open")[0]
-        self.assertEqual(esc_item["origin"]["purpose"], "failure_escalation")
+        ops_recs = hitl.list_ops_recovery(self.sr, status="open")
+        self.assertEqual(len(ops_recs), 1)
         self.assertTrue(msg.exists())
 
         # Backdate created_at > 30 days and run hitl.sweep + autopilot._close_obsolete
@@ -501,10 +503,10 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
             run_status=lambda _rid: "failed",
         )
         self.assertEqual(res_sweep["closed"], [])
-        self.assertEqual(hitl.get(self.sr, esc_item["id"])["status"], "open")
+        self.assertEqual(len(hitl.list_ops_recovery(self.sr, status="open")), 1)
 
-        # Close HITL item -> next tick _prune deletes msg cleanly
-        hitl.close_item(self.sr, esc_item["id"], reason="answered", answer="cancel", by="owner")
+        # Resolve ops_recovery -> next tick _prune deletes msg cleanly
+        hitl.resolve_ops_recovery(self.sr, ops_recs[0]["id"], reason="answered", by="owner")
         self.tick()
         self.assertFalse(msg.exists())
 
@@ -607,6 +609,7 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         )
         h6_ok = hitl.open_item(
             self.sr, hitl_type="triage_decision", title="Manual run", body="b", choices=["discard"],
+            admission_class="human_reply", work_item_id="WI-H6C", questions=[{"question": "Discard?"}],
             origin={"kind": "run", "run_id": "run-h6-closed", "mode": "question"}, gate="H6",
         )
         hitl.close_item(self.sr, h6_ok["id"], reason="answered", answer="discard", by="owner")
@@ -618,6 +621,7 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         )
         h6_sf = hitl.open_item(
             self.sr, hitl_type="triage_decision", title="Save failed", body="b", choices=["keep"],
+            admission_class="human_reply", work_item_id="WI-SF", questions=[{"question": "Keep?"}],
             origin={"kind": "run", "run_id": "run-save-fail", "mode": "question"}, gate="H6",
         )
         hitl.close_item(self.sr, h6_sf["id"], reason="answered", answer="keep", by="owner")
@@ -629,7 +633,7 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
         self.assertNotIn("WI-KEPT", swept_wis)
         self.assertNotIn("WI-H6C", swept_wis)
         self.assertIn("WI-SF", swept_wis)
-        self.assertTrue(out["failure_hitl_opened"])
+        self.assertTrue(out["failure_hitl_opened"] or out["ops_recovery_opened"])
 
     def test_cumulative_max_replans_across_nonces_and_recurring_replanning_escalates(self):
         """Must-Fix #4: cumulative replan_count survives new nonces & recurring same-key replanning re-enters triage."""
@@ -665,9 +669,9 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
                 csa["autopilot"]["nonce"] = f"n{idx + 1}"
                 self.store().transition("run-cum-1", ["queued"], "failed", error_code="runner", start_args=csa)
             else:
-                # 3rd failure carries cumulative replan_count=2 -> bypassed directly to HITL!
+                # 3rd failure carries cumulative replan_count=2 -> bypassed directly to ops_recovery!
                 self.assertEqual(out["diagnose_started"], [])
-                self.assertTrue(out["failure_hitl_opened"])
+                self.assertTrue(out["ops_recovery_opened"])
 
         # (b) Recurring stop_stall under SAME failure_key while in state='replanning' re-enters triage & escalates when capped
         ref = "WI-REC-STALL"
@@ -708,7 +712,7 @@ class MetaFailureAndSweepIntegrationTests(FailureTriageBase):
                 self.tick()
             else:
                 self.assertEqual(os_tick["diagnose_started"], [])
-                self.assertTrue(os_tick["failure_hitl_opened"])
+                self.assertTrue(os_tick["ops_recovery_opened"])
 
     def test_restart_replan_preserves_task_prompt_and_refuses_live_or_abandoned_and_temp_dir_cleanup(self):
         """Must-Fix #5 & #7 + Polish #1: restart keeps prompt_file, refuses live/abandoned, cleans temp diagnose dir."""
@@ -1105,7 +1109,7 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
             self.sr, source="stop_stall", primary_id=ref, episode="ep1", code="stall",
             work_item=ref, checkpoint_ref=ref, error_detail="stalled earlier",
         )
-        hitl_item = failure_triage.open_escalation_hitl(self.sr, rec, reason="earlier escalation")
+        hitl_item = failure_triage.open_escalation_hitl(self.sr, rec, reason="earlier escalation", question="Resume or cancel?")
         failure_triage.update_failure(self.sr, rec["failure_key"], diagnose_attempts=1, wait_ticks=3)
 
         q_out = self.cli("stops", "diagnose", ref)
@@ -1173,7 +1177,7 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
         self.store().set_fields(dr_pf["run_id"], start_args=sa_pf)
         self.store().transition(dr_pf["run_id"], ["running"], "ready")
         out2 = self.tick()
-        self.assertEqual(len(out2["failure_hitl_opened"]), 1)
+        self.assertEqual(len(out2["ops_recovery_opened"]), 1)
         self.assertTrue(self.store().get_run("run-prep-f1")["start_args"]["autopilot"].get("prep_superseded"))
         # Re-insert old prep-attempts entry pointing to superseded run -> Section 3 must NOT re-sweep it!
         autopilot._write_private(autopilot._prep_attempts_path(self.sr), json.dumps({
@@ -1193,6 +1197,7 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
             title="Bug declined notice",
             body="cannot_reproduce notice",
             choices=[],
+            admission_class="notice",
             origin={
                 "kind": hitl.ORIGIN_NOTICE,
                 "record_kind": "failure_triage",
@@ -1207,7 +1212,7 @@ class StopsDiagnoseAndResumePromptCLITests(FailureTriageBase):
         rec = failure_triage.upsert_failure(
             self.sr, source="run_failed", primary_id="r-not", episode="e1", work_item=wi, run_id="r-not",
         )
-        esc = failure_triage.open_escalation_hitl(self.sr, rec, reason="needs human")
+        esc = failure_triage.open_escalation_hitl(self.sr, rec, reason="needs human", question="How to proceed?")
         self.assertEqual([i["id"] for i in stops.open_items_for(self.sr, wi)], [esc["id"]])
 
 

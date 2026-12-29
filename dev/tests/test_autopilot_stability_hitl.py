@@ -44,6 +44,9 @@ def _load_claude_runner():
 CLAUDE_MOD = _load_claude_runner()
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class CrossHostQuotaParsingTest(unittest.TestCase):
     """AC1.1: Structured quota/rate-limit events across claude-code, codex, and antigravity."""
 
@@ -145,11 +148,13 @@ class TransientNetworkBackoffTest(tick_tests.Base):
             self.assertTrue(self.store().transition(rid, ["running"], "manual", wait_reason=None, resume_after=None,
                                                     error_code="transient_network", error_detail="transient_network"))
 
-        # 4th failure exceeds cap (3): stays manual and opens H6 item.
+        # 4th failure exceeds cap (3): stays manual and routes to ops_recovery.
         self.tick(now=NOW)
         row = self.row(rid)
         self.assertEqual(row["status"], "manual")
-        self.assertEqual(len(self.open_items("H6")), 1)
+        self.assertEqual(self.open_items("H6"), [])
+        self.assertTrue(any((r.get("binding") or {}).get("run_id") == rid and r.get("code") == "transient_network"
+                            for r in hitl.list_ops_recovery(self.sr, status="open")))
 
     def test_transient_retries_clears_host_when_no_session_and_skips_chat_or_gated(self):
         # Session-less background run clears host/pool so _resume_claimed re-launches via _launch_first.
@@ -285,16 +290,17 @@ class AgyStreamDropAutoResumeTest(preflight_tests.PreflightBase):
             with mock.patch.object(quota_runs, "_execute", return_value=drop_res):
                 self.resume(now)
 
-        # 4th failure hits the cap (3): stays manual and opens exactly one H6 item.
+        # 4th failure hits the cap (3): stays manual and routes to ops_recovery.
         autopilot.tick(
             self.state, now=now, reader=tick_tests.Reader(),
             launcher=lambda *a: 0, sched_cfg=self.cfg,
         )
         row = self.row(started)
         self.assertEqual((row["status"], row["error_code"]), ("manual", "transient_network"))
-        h6 = [i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"]
-        self.assertEqual(len(h6), 1)
-        self.assertEqual((h6[0].get("origin") or {}).get("run_id"), rid)
+        self.assertEqual([i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"], [])
+        ops = [r for r in hitl.list_ops_recovery(self.state, status="open")
+               if (r.get("binding") or {}).get("run_id") == rid]
+        self.assertEqual(len(ops), 1)
 
 
 class PoolEnvHealthCircuitBreakerTest(preflight_tests.PreflightBase):
@@ -375,11 +381,11 @@ class HitlNoticeSeparationTest(LoomeTestCase):
         self.sr = Path(tempfile.mkdtemp(dir=self.tmp))
 
     def test_hitl_list_and_landscape_separate_notices(self):
-        blocking = hitl.open_item(
+        blocking = _open_legacy_hitl(
             self.sr, hitl_type="acceptance_release", title="Merge branch?",
             choices=["accept", "rework"], origin={"kind": "record", "record_kind": "intake", "ref": "IN-1"},
         )
-        notice = hitl.open_item(
+        notice = _open_legacy_hitl(
             self.sr, hitl_type="triage_decision", title="loome 反馈日报",
             choices=[], origin={"kind": "notice", "record_kind": "feedback", "source": "digest"},
         )

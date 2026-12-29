@@ -79,6 +79,9 @@ def _add_item(
     ))
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class TelemetryTriageTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="loome-tel-triage-"))
@@ -329,7 +332,7 @@ class TelemetryTriageTests(unittest.TestCase):
             repos=["loome"],
         )
 
-        opener = lambda **kw: hitl.open_item(self.sr, now=NOW, **kw)  # noqa: E731
+        opener = lambda **kw: _open_legacy_hitl(self.sr, now=NOW, **kw)  # noqa: E731
         res1 = telemetry_triage.triage(
             self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener,
         )
@@ -388,7 +391,7 @@ class TelemetryTriageTests(unittest.TestCase):
             repos=["loome"],
             received_at=NOW.isoformat(),
         )
-        opener = lambda **kw: hitl.open_item(self.sr, now=NOW, **kw)  # noqa: E731
+        opener = lambda **kw: _open_legacy_hitl(self.sr, now=NOW, **kw)  # noqa: E731
         res1 = telemetry_triage.triage(self.q, sr=self.sr, apply=True, now_dt=NOW, hitl_open=opener)
         self.assertEqual(res1["counts"]["proposals"], 1)
         h_id = res1["proposals"][0]["hitl_id"]
@@ -939,7 +942,7 @@ class TelemetryTriageTests(unittest.TestCase):
         self.assertEqual(diff_reason["error"]["code"], "usage")
 
         # Malformed origin on an open proposal fails BEFORE closing the HITL item.
-        bad_h = hitl.open_item(
+        bad_h = _open_legacy_hitl(
             self.sr,
             hitl_type="triage_decision",
             title="Bad proposal",

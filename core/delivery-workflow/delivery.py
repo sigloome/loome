@@ -2034,9 +2034,14 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             out["kept"].append(hid)
         else:
             offer, repro = row["offer"], work_items.question_key(row, item["prep"])[-1]
-            fields = work_items.hitl_item_fields(row, item["prep"].get("summary"), item["prep"].get("questions"))
-            created = hitl_items.open_item(
-                sr, hitl_type="triage_decision", choices=offer["choices"], recommended=offer["recommended"],
+            raw_qs = item["prep"].get("questions") or []
+            fields = work_items.hitl_item_fields(row, item["prep"].get("summary"), raw_qs)
+            ask_qs = [{"question": str(q)} for q in raw_qs if str(q).strip()] or [
+                {"question": f"Triage {row.get('number') or row.get('alias') or row['id']}: {', '.join(offer['choices'])}"}
+            ]
+            created = hitl_items.ask_human(
+                sr, work_item_id=row["id"], questions=ask_qs,
+                hitl_type="triage_decision", choices=offer["choices"], recommended=offer["recommended"],
                 origin={"kind": "record", "record_kind": "work_item", "ref": row["id"], "basis": basis,
                         "prep_hash": work_items.prep_hash(item["prep"]), "blocked": offer["blocked"],
                         "inputs": offer["inputs"], **({"repro": repro} if repro else {})},
@@ -2049,7 +2054,7 @@ def intake_push(conf, q, sr, a, *, now_dt=None, loome_root=None) -> dict:
             continue
         if q.mark_pushed(row["id"], by=a.by, hitl_id=hid, now_dt=now_dt):
             out["pushed"] += 1
-    overview = hitl_items.open_item(
+    overview = hitl_items.post_notice(
         sr, hitl_type="triage_decision", body=out["message"],
         title=work_items.overview_title(len(rows)) if rows else work_items.declined_title(len(unannounced)),
         quick_replies=work_items.overview_quick_replies(rows), origin={"kind": "notice", "record_kind": "work_item"},
@@ -2090,7 +2095,7 @@ def feedback_open_notice(conf, sr, title, body, *, source="digest", now_dt=None,
             hitl_items.close_item(sr, h["id"], reason="superseded", by="feedback")
         else:
             retry.add(h["id"])
-    notice = hitl_items.open_item(
+    notice = hitl_items.post_notice(
         sr, hitl_type="triage_decision", title=title, body=body,
         origin={"kind": "notice", "record_kind": "feedback", "source": source}, now=now_dt)
     action = hitl_items.notify(sr, notice, **ctx).get("action")
@@ -3201,7 +3206,17 @@ def run(a):
             ctx = _hitl_ctx(a)
 
             def hitl_open_fn(**kw):
-                created = hitl_items.open_item(sr, **kw)
+                orig = kw.get("origin") or {}
+                wi_ref = str(orig.get("ref") or "telemetry")
+                run_ref = str(orig.get("cluster_key") or orig.get("ref") or "telemetry")
+                clean_kw = {k: v for k, v in kw.items() if k not in ("admission_class", "human_review_required")}
+                created = hitl_items.request_acceptance(
+                    sr,
+                    work_item_id=wi_ref,
+                    run_id=run_ref,
+                    gate="telemetry_proposal",
+                    **clean_kw,
+                )
                 hitl_items.notify(sr, created["id"], **ctx)
                 return created
         res = telemetry_triage_mod.triage(

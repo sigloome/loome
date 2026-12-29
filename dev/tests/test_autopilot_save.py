@@ -145,6 +145,7 @@ class DecisionTests(SaveBase):
         """[AP-SAVE.AC2] an H6 item opened before this change only offers "keep waiting": that means keep."""
         path = self.manual()
         old = hitl.open_item(self.sr, hitl_type="permission_admin", title="old", choices=["keep waiting"],
+                             admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "old?"}],
                              origin={"kind": "run", "mode": "question", "run_id": "r1"}, gate="H6")
         store = self.store()
         sa = store.get_run("r1")["start_args"]
@@ -169,6 +170,7 @@ class DecisionTests(SaveBase):
         """[AP-SAVE.AC2] the folder stays while any item of the run is still open."""
         path = self.manual()
         extra = hitl.open_item(self.sr, hitl_type="permission_admin", title="t", choices=["do not"],
+                               admission_class="human_reply", work_item_id="WI-r1", questions=[{"question": "t?"}],
                                origin={"kind": "run", "mode": "question", "run_id": "r1"}, gate="GATE")
         store = self.store()
         sa = store.get_run("r1")["start_args"]
@@ -807,6 +809,7 @@ class NothingToDoAutoCleanTests(SaveBase):
         # Simulate an earlier open H6 question on the same run before it resumed and finished.
         old_h6 = hitl.open_item(
             self.sr, hitl_type="permission_admin", title="earlier", choices=[SAVE, KEEP],
+            admission_class="human_reply", work_item_id="WI-r-clean", questions=[{"question": "earlier?"}],
             origin=autopilot._item_origin("r-clean"), gate="H6",
         )
         out = self.tick()

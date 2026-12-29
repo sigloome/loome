@@ -750,63 +750,91 @@ def open_escalation_hitl(
         clean_rec = None
 
     err_code = str(record.get("error_code") or "").strip() or None
-    is_hard_gate = bool(post_merge_sha or record.get("error_code") in HARD_GATE_ERROR_CODES)
-    explicit_diag_hitl = bool(
-        isinstance(diag, dict)
-        and diag.get("action") == "hitl"
-        and not diag.get("rail_reason")
+    is_hard_gate = bool(
+        post_merge_sha
+        or record.get("source") == "tick_error"
+        or record.get("error_code") in HARD_GATE_ERROR_CODES
     )
-    extra_hitl: dict[str, Any] = {
-        "work_item_id": wi_ref,
+    origin_payload = {
+        "kind": hitl.ORIGIN_RECORD,
+        "record_kind": "failure_triage",
+        "ref": fkey,
+        "work_item": wi_ref,
         "run_id": run_id,
+        "purpose": "failure_escalation",
     }
-    if err_code:
-        extra_hitl["error_code"] = err_code
-    is_prep_transient = (
-        record.get("source") == "prep_failed"
-        and err_code in TRANSIENT_INTERNAL_ERROR_CODES
-    )
+    ft_payload = {
+        "kind": "failure_escalation",
+        "failure_key": fkey,
+        "work_item_ref": str(wi_ref or ""),
+        "run_id": str(run_id or ""),
+        "error_code": str(err_code or ""),
+        "source": str(record.get("source") or ""),
+        "reason": _redact(reason, limit=300),
+        "question": _redact(question.strip(), limit=500) if isinstance(question, str) and question.strip() else "",
+        "evidence": [_redact(str(e), limit=300) for e in ((diag or {}).get("evidence") or [])[:5]] if isinstance(diag, dict) else [],
+    }
     if is_hard_gate:
-        extra_hitl["admission_class"] = "hard_gate"
+        item = hitl.request_hard_gate(
+            sr_path,
+            work_item_id=str(wi_ref or fkey),
+            gate="failure_triage",
+            hitl_type="permission_admin",
+            title=_redact(title_raw, limit=300),
+            body="\n".join(body_lines),
+            choices=clean_opts,
+            recommended=clean_rec,
+            urgency=eff_urgency,
+            origin=origin_payload,
+            payload=ft_payload,
+            error_code=err_code,
+            run_id=run_id,
+            now=now,
+        )
     elif isinstance(question, str) and question.strip():
-        extra_hitl["admission_class"] = "human_reply"
-        extra_hitl["questions"] = [{"question": _redact(question.strip(), limit=500)}]
-    elif explicit_diag_hitl or (not is_prep_transient and err_code != "not_reproduced"):
-        extra_hitl["admission_class"] = "explicit_review"
-        extra_hitl["human_review_required"] = True
-
-    item = hitl.open_item(
-        sr_path,
-        hitl_type="permission_admin",
-        title=_redact(title_raw, limit=300),
-        body="\n".join(body_lines),
-        choices=clean_opts,
-        recommended=clean_rec,
-        urgency=eff_urgency,
-        origin={
-            "kind": hitl.ORIGIN_RECORD,
-            "record_kind": "failure_triage",
-            "ref": fkey,
-            "work_item": wi_ref,
-            "run_id": run_id,
-            "purpose": "failure_escalation",
-        },
-        payload={
-            "kind": "failure_escalation",
-            "failure_key": fkey,
-            "work_item_ref": str(wi_ref or ""),
-            "run_id": str(run_id or ""),
-            "error_code": str(err_code or ""),
-            "source": str(record.get("source") or ""),
-            "reason": _redact(reason, limit=300),
-            "question": _redact(question.strip(), limit=500) if isinstance(question, str) and question.strip() else "",
-            "evidence": [_redact(str(e), limit=300) for e in ((diag or {}).get("evidence") or [])[:5]] if isinstance(diag, dict) else [],
-        },
-        gate="failure_triage",
-        hard_gate=is_hard_gate,
-        now=now,
-        **extra_hitl,
-    )
+        item = hitl.ask_human(
+            sr_path,
+            work_item_id=str(wi_ref or fkey),
+            questions=[{"question": _redact(question.strip(), limit=500)}],
+            hitl_type="permission_admin",
+            title=_redact(title_raw, limit=300),
+            body="\n".join(body_lines),
+            choices=clean_opts,
+            recommended=clean_rec,
+            urgency=eff_urgency,
+            origin=origin_payload,
+            payload=ft_payload,
+            gate="failure_triage",
+            run_id=run_id,
+            now=now,
+        )
+    else:
+        ops_rec = hitl.record_ops_recovery(
+            sr_path,
+            code=err_code or "failure_triage",
+            title=_redact(title_raw, limit=300),
+            detail="\n".join(body_lines),
+            source=f"failure_triage:{record.get('source') or 'unknown'}",
+            action="triage",
+            work_item_id=str(wi_ref or fkey),
+            run_id=run_id,
+            dedupe_key=f"failure_triage:{fkey}",
+            meta={"failure_key": fkey, "reason": _redact(reason, limit=200)},
+            now=now,
+        )
+        try:
+            if load_failure(sr_path, fkey, fail_open=True) is not None:
+                update_failure(
+                    sr_path,
+                    fkey,
+                    state="resolved",
+                    diagnosis=diag if isinstance(diag, dict) else record.get("diagnosis"),
+                    append_trace=[f"ops_recovery: {ops_rec['id']} ({_redact(reason, limit=200)})"],
+                    now=now,
+                )
+        except Exception:  # noqa: BLE001
+            pass
+        return ops_rec
     try:
         hitl.notify(sr_path, item["id"], **(notify_ctx or {}))
     except Exception:  # noqa: BLE001 - outlet notify failure never loses the HITL item

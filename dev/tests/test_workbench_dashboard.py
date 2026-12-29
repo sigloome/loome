@@ -36,6 +36,9 @@ def _load_module(path: Path, name: str):
     return mod
 
 
+
+from _legacy_hitl_helper import open_legacy_hitl as _open_legacy_hitl
+
 class OrcaLinksTests(WorkbenchCase):
     def test_open_with_returns_worktree_command_only_when_present(self):
         mod = _load_module(ORCA_LINKS, "orca_wb_links")
@@ -53,7 +56,7 @@ class DashboardProjectionTests(WorkbenchCase):
     def test_dashboard_projection_splits_blocking_vs_notices_and_reads_evolve(self):
         item = self.seed()
         # Add a zero-choice informational notice
-        hitl.open_item(
+        _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="loome daily digest",
@@ -173,7 +176,7 @@ class DashboardProjectionTests(WorkbenchCase):
     def test_hitl_gate_preserved_and_user_pause_excluded(self):
         self.seed()
         # Zero-choice normal-urgency HITL item WITH gate="H4" must stay in needs_me, not notices
-        h_gate = hitl.open_item(
+        h_gate = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Gate H4",
@@ -254,7 +257,7 @@ class DashboardProjectionTests(WorkbenchCase):
             error_code="needs_decision",
             start_args={},
         )
-        h6 = hitl.open_item(
+        h6 = _open_legacy_hitl(
             self.sr,
             hitl_type="acceptance_release",
             title="Run run-20261208000009-dddddd needs a person (needs_decision)",
@@ -911,7 +914,7 @@ assert.ok(out.includes('data-choice="keep folder">保留目录</button>'));
 
     def test_dashboard_forwards_hitl_payload_and_body_and_ui_renders_all_kinds(self):  # [WI-70ad9db8]
         self.seed()
-        created = hitl.open_item(
+        created = _open_legacy_hitl(
             self.sr,
             hitl_type="triage_decision",
             title="Telemetry proposal: permission:bash:loome (2 signal(s))",
