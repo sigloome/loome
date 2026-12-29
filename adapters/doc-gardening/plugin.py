@@ -68,7 +68,7 @@ def _iter_markdown(roots: list[Path]) -> list[Path]:
         if not root.is_dir():
             continue
         for path in sorted(root.rglob("*.md")):
-            if any(part in _SKIP_DIRS for part in path.parts):
+            if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
                 continue
             files.append(path)
     return files

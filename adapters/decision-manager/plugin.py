@@ -94,14 +94,14 @@ class DecisionManagerPlugin:
             rtype = rec.get("type")
             if rtype == "link_event" and rec.get("rel") == "supersedes":
                 op = rec.get("op")
-                tag = str(rec.get("tag") or "")
+                event_id = str(rec.get("event_id") or "")
                 dst = str(rec.get("dst") or "")
                 src = str(rec.get("src") or "")
                 if op == "add" and dst:
-                    superseded_adds.add((src, dst, tag))
+                    superseded_adds.add((src, dst, event_id))
                 elif op == "remove":
-                    for rtag in (rec.get("removes") or ()):
-                        superseded_rems.add(str(rtag))
+                    for rid in (rec.get("removes") or ()):
+                        superseded_rems.add(str(rid))
                 continue
             if rec.get("kind") != "decision":
                 continue
