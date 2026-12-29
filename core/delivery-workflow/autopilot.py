@@ -13015,7 +13015,8 @@ def _branch_sync_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict) -> None
 
 
 def _worktree_gc_phase(
-    sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any = None, project_root: Path | None = None,
+    sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any = None,
+    project_root: Path | str | Callable[[], Path | str | None] | None = None,
 ) -> None:
     enabled, interval_s = _periodic_cfg(cfg, "worktree_gc", worktree_gc.DEFAULT_INTERVAL_S)
     if not enabled or not _periodic_due(sr, "worktree_gc", interval_s, now):
@@ -13026,7 +13027,9 @@ def _worktree_gc_phase(
         return
     use_qos = bool(cfg.get("maintenance_qos", True))
     wrapper = (lambda argv: _wrap_background_cmd(argv, pinned=True)) if use_qos else None
-    delivery_cfg = delivery_config.load(cwd=project_root).delivery
+    raw_proj = project_root() if callable(project_root) else project_root
+    proj_root = Path(raw_proj) if raw_proj else None
+    delivery_cfg = delivery_config.load(cwd=proj_root).delivery
     res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper, delivery_cfg=delivery_cfg)
     summary = {"counts": res["counts"], "roots": res["roots"]}
     _record_periodic(sr, "worktree_gc", now, summary)

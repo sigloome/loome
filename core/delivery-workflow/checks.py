@@ -14,10 +14,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-_STORE_DIR = Path(__file__).resolve().parent.parent / "store"
-if str(_STORE_DIR) not in sys.path:
-    sys.path.append(str(_STORE_DIR))
-import model as store_model  # noqa: E402
 from data import DataError, label, numbers
 import findings as findings_mod
 import pipeline as pipeline_mod

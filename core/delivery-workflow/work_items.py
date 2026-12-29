@@ -3460,6 +3460,7 @@ class WorkItems:
                 raise WorkItemError(f"{label(ident(item))} is {item['status']}; only intake, needs_info, ready or "
                                     f"deferred items can be edited{hint}", "state")
             ref = a.source_ref or "manual"
+            pre_item = dict(item)
             changed = []
             for field, value in (("title", a.title), ("type", wtype), ("repos", a.repo), ("branch", branch),
                                  ("due", due), ("assignee", a.assignee), ("trigger", trigger),
@@ -3493,8 +3494,10 @@ class WorkItems:
                         item["attachments"] = merged_atts
                         changed.append("attachments")
             if "branch" in changed or "repos" in changed:
-                # Clear previously derived stage so model.validate() re-derives from the updated branch/repos.
-                item.pop("stage", None)
+                # Only clear previously derived stage when pre- or post-edit fields actually derive a stage.
+                if (store_model.derive_stage("work_item", pre_item) is not None
+                        or store_model.derive_stage("work_item", item) is not None):
+                    item.pop("stage", None)
             if parent_val == "":
                 if item.pop("parent", None) is not None:
                     changed.append("parent")

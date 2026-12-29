@@ -14,9 +14,10 @@ import uuid
 
 from model import (BRIEF_TEXT_FIELDS, KINDS, PRIVATE_KINDS, PRIVATE_ONLY_WORK_ITEM_FIELDS,
                    PROMOTED_WORK_ITEM_STATES, STAGE_ORDER, UNSTAGED, UNTYPED, ModelError,
-                   _brief_name_from, alias_of, canonical, deterministic_id, is_private, kind_of,
-                   make_version, matches_project, new_id, now, parse_repo_ref, parse_scope,
-                   user_number, uuid7, validate, validate_id, validate_rel, work_item_projection)
+                   _brief_name_from, alias_of, canonical, derive_stage, deterministic_id,
+                   is_private, kind_of, make_version, matches_project, new_id, now, parse_repo_ref,
+                   parse_scope, user_number, uuid7, validate, validate_id, validate_rel,
+                   work_item_projection)
 
 EXPORT_SCHEMA = 1
 
@@ -121,6 +122,8 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
             and rec["kind"] != "decision"
             and "stage" not in changes
             and any(k in changes for k in ("branch", "repos", "scopes"))
+            and (derive_stage(rec["kind"], cur["data"]) is not None
+                 or derive_stage(rec["kind"], merged) is not None)
         ):
             merged.pop("stage", None)
         prior_actor = None if (replace or "decided_by" in changes) else cur["data"].get("decided_by")

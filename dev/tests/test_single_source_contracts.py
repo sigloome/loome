@@ -325,15 +325,24 @@ class TestSingleSourceContracts(unittest.TestCase):
                 captured.update(kwargs)
                 return {"counts": {}, "roots": []}
 
-            with mock.patch.object(autopilot.worktree_gc, "gc", side_effect=fake_gc):
-                autopilot._worktree_gc_phase(sr, {}, now, out, db=None, project_root=proj)
+            home = Path(tmp) / "home"
+            home.mkdir()
+            env_patch = {"HOME": str(home), "LOOME_PROJECT_CONFIG": ""}
+            with (
+                mock.patch.dict("os.environ", env_patch, clear=False),
+                mock.patch.object(autopilot.worktree_gc, "gc", side_effect=fake_gc),
+            ):
+                autopilot._worktree_gc_phase(sr, {}, now, out, db=None, project_root=lambda: proj)
             self.assertEqual(captured.get("delivery_cfg"), dcfg)
 
             # Corrupt project.json must fail closed instead of silently dropping delivery_cfg.
             (proj / ".loome" / "config" / "project.json").write_text("{corrupt", encoding="utf-8")
-            with mock.patch.object(autopilot, "_periodic_due", return_value=True):
+            with (
+                mock.patch.dict("os.environ", env_patch, clear=False),
+                mock.patch.object(autopilot, "_periodic_due", return_value=True),
+            ):
                 with self.assertRaises(delivery_cfg_mod.ConfigError):
-                    autopilot._worktree_gc_phase(sr, {}, now, {}, db=None, project_root=proj)
+                    autopilot._worktree_gc_phase(sr, {}, now, {}, db=None, project_root=lambda: proj)
 
     def test_branch_sync_does_not_skip_protected_default_branch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -346,6 +355,23 @@ class TestSingleSourceContracts(unittest.TestCase):
             res = branch_sync.sync_repo(work, check_only=True)
             self.assertEqual(res["status"], "up_to_date")
             self.assertEqual(res["default_branch"], "main")
+
+    def test_ops_update_preserves_explicit_stage_on_branchless_repos_update(self):
+        db = open_memory("test-stage-preserve")
+        with db.tx():
+            created = ops.add(db, "work_item", {
+                "title": "Proto item",
+                "status": "intake",
+                "stage": "prototype",
+                "repos": ["app"],
+                "project": "demo",
+            })
+            ident = created["record"]["id"]
+            self.assertEqual(created["record"]["data"].get("stage"), "prototype")
+            updated = ops.update(db, ident, {"repos": ["app", "web"]}, expect_rev=None)
+            self.assertEqual(updated["record"]["data"].get("stage"), "prototype")
+            rederived = ops.update(db, ident, {"repos": ["app:release/v1"]}, expect_rev=None)
+            self.assertEqual(rederived["record"]["data"].get("stage"), "online")
 
 
 if __name__ == "__main__":
