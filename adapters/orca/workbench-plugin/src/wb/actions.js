@@ -306,13 +306,29 @@
     wrap.addEventListener('click', stop);
 
     const DECIDE_LABELS = { accept: '已接受', defer: '已推迟', decline: '已拒绝', needs_info: '已标待补充' };
+    const emitInlineClose = () => {
+      if (typeof document.dispatchEvent !== 'function') return;
+      try {
+        const ev = typeof Event === 'function' ? new Event('wb-inline-close') : { type: 'wb-inline-close' };
+        document.dispatchEvent(ev);
+      } catch (_) { /* minimal DOM harness */ }
+    };
+    const isInlineInput = el => !!(el && el.classList && el.classList.contains(pfx + 'input'));
     const notifyAll = () => {
+      const prevActive = document.activeElement;
+      const wasInlineInput = isInlineInput(prevActive);
       for (const entry of [...s.listeners]) {
         if (entry.wrap !== wrap && entry.wrap.isConnected === false) {
           s.listeners.delete(entry);
           continue;
         }
         entry.render();
+      }
+      // Removing or replacing a focused inline input does not fire focusout in browsers.
+      const curActive = document.activeElement;
+      const stillEditing = curActive && curActive.isConnected !== false && isInlineInput(curActive);
+      if (wasInlineInput && prevActive.isConnected === false && !stillEditing) {
+        emitInlineClose();
       }
     };
     async function submitDecision(decision, extra) {
@@ -426,7 +442,9 @@
         };
         const closeInline = () => {
           s.open = null; s.field = null; s.draft = ''; s.msg = null;
+          if (document.activeElement === inp && typeof inp.blur === 'function') inp.blur();
           notifyAll();
+          emitInlineClose();
         };
         const okBtn = mkBtn('确认', okCls, submit);
         const cancelBtn = mkBtn('取消', '', closeInline);

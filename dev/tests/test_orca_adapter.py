@@ -1220,6 +1220,131 @@ assert.ok(graph.includes('if (firstRender && cy && cy.elements().length)'));
         proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
+    def test_wi_032a4910_deferred_render_flush_and_inline_close(self):
+        """[WI-032a4910] Behavioral node:vm verification for pointer-safe focusout flush, wb-inline-close, and nav updateCounts."""
+        if not shutil.which("node"):
+            self.skipTest("node is required for workbench JS vm test")
+        wb_dir = WORKBENCH_PLUGIN_DIR / "src" / "wb"
+        ov_html = (wb_dir / "overview.html").read_text(encoding="utf-8")
+        wi_html = (wb_dir / "work-items.html").read_text(encoding="utf-8")
+        graph_html = (wb_dir / "graph.html").read_text(encoding="utf-8")
+        actions_js = (wb_dir / "actions.js").read_text(encoding="utf-8")
+        nav_js = (wb_dir / "nav.js").read_text(encoding="utf-8")
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const { OV_HTML, WI_HTML, GRAPH_HTML, ACTIONS_JS, NAV_JS } = process.env;
+const vmSetTimeout = (fn, ms, ...args) => {
+  const t = setTimeout(fn, ms, ...args);
+  if (typeof t.unref === 'function') t.unref();
+  return t;
+};
+(async () => {
+  // 1. overview.html: defer while editing, hold during pointerdown, flush on pointerup and wb-inline-close
+  let ovRenders = 0, ovWatch = null;
+  const ovListeners = {};
+  const ovDoc = {
+    activeElement: { isConnected: true, classList: { contains: c => c === 'ov-qinput' } },
+    addEventListener: (ev, fn) => { (ovListeners[ev] ||= []).push(fn); },
+  };
+  vm.runInNewContext(OV_HTML.slice(OV_HTML.indexOf('let renderPending = false;'), OV_HTML.indexOf('})();', OV_HTML.indexOf('let renderPending = false;'))), {
+    document: ovDoc, state: { snapshot: null }, render: () => { ovRenders++; },
+    WBData: { watch: fn => { ovWatch = fn; } }, setTimeout: vmSetTimeout,
+  });
+  ovWatch({ ok: 1 });
+  assert.equal(ovRenders, 0);
+  for (const fn of ovListeners.pointerdown) fn();
+  ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
+  for (const fn of ovListeners.focusout) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ovRenders, 0, 'overview must not flush mid-click');
+  for (const fn of ovListeners.pointerup) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ovRenders, 1, 'overview must flush after pointerup');
+  ovDoc.activeElement = { isConnected: true, classList: { contains: c => c === 'ov-qinput' } };
+  ovWatch({ ok: 2 });
+  ovDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
+  for (const fn of ovListeners['wb-inline-close']) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ovRenders, 2, 'overview must flush on wb-inline-close');
+
+  // 2. work-items.html: QHOST-only focus renders list immediately, defers detail across pointerdown
+  let wiList = 0, wiDetail = 0;
+  const wiListeners = {};
+  const qChild = { isConnected: true, classList: { contains: () => false } };
+  const wiDoc = {
+    activeElement: qChild,
+    addEventListener: (ev, fn) => { (wiListeners[ev] ||= []).push(fn); },
+    getElementById: () => ({ textContent: '' }),
+  };
+  const wiCtx = {
+    document: wiDoc, Date, DATA: null, WORK_ITEMS: [], AGENTS: [], STANDALONE: [], lastOk: 0, fetchErr: null,
+    QHOST: { contains: el => el === qChild },
+    buildWorkItems: () => [], build: () => [], attachAgentsToWorkItems: () => [], WBQuestions: { update() {} },
+    renderTop() {}, renderBar() {}, renderContent: () => { wiList++; }, renderDetail: () => { wiDetail++; },
+    setTimeout: vmSetTimeout,
+  };
+  vm.runInNewContext(WI_HTML.slice(WI_HTML.indexOf('let listPending = false, detailPending = false;'), WI_HTML.indexOf('setInterval(tickUpdated', WI_HTML.indexOf('let listPending = false, detailPending = false;'))), wiCtx);
+  wiCtx.poll({ ok: 1 });
+  assert.equal(wiList, 1);
+  assert.equal(wiDetail, 0);
+  for (const fn of wiListeners.pointerdown) fn();
+  wiDoc.activeElement = { isConnected: true, classList: { contains: () => false } };
+  for (const fn of wiListeners.focusout) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(wiDetail, 0, 'work-items must not flush detail mid-click');
+  for (const fn of wiListeners.pointerup) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(wiDetail, 1, 'work-items must flush detail after pointerup');
+
+  // 3. graph.html: panelPending deferred while QHOST focused, held during pointerdown, flushed after pointerup
+  let gPanel = 0;
+  const gListeners = {};
+  const gChild = { isConnected: true };
+  const gDoc = {
+    activeElement: gChild,
+    addEventListener: (ev, fn) => { (gListeners[ev] ||= []).push(fn); },
+  };
+  const gCtx = {
+    document: gDoc, QHOST: { contains: el => el === gChild }, selected: 'wi-1',
+    view: () => ({ nodes: [], edges: [], bands: [] }), toEls: () => [],
+    cy: { elements: () => ({ length: 0, remove() {} }), batch: fn => fn(), add() {} },
+    applyDecorations() {}, updateChips() {}, hideTip() {}, runSearch() {}, buildRail() {}, semanticHeaders() {}, buildOutline() {},
+    isCollapsed: () => false, opts: { group: 'none' }, searchState: { q: '', pred: null },
+    hovered: null, V: null, lastHdrZ: 0, $: () => ({ style: {}, textContent: '', disabled: false }),
+    renderPanel: () => { gPanel++; }, setTimeout: vmSetTimeout,
+  };
+  vm.runInNewContext(GRAPH_HTML.slice(GRAPH_HTML.indexOf('let panelPending = false;'), GRAPH_HTML.indexOf('function applyDecorations()', GRAPH_HTML.indexOf('let panelPending = false;'))), gCtx);
+  gCtx.render(false);
+  assert.equal(gPanel, 0);
+  for (const fn of gListeners.pointerdown) fn();
+  gDoc.activeElement = { isConnected: true };
+  for (const fn of gListeners.focusout) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(gPanel, 0, 'graph must not flush panel mid-click');
+  for (const fn of gListeners.pointerup) fn();
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(gPanel, 1, 'graph must flush panel after pointerup');
+
+  // 4. actions.js Escape emits wb-inline-close and nav.js updateCounts handles missing nums.questions
+  assert.ok(ACTIONS_JS.includes('emitInlineClose()'));
+  let fleet = null;
+  const runEl = { textContent: '', title: '' };
+  const navCtx = {
+    window: {}, countQuestions: () => 2, nums: { running: runEl }, renderFleet: d => { fleet = d; },
+    latest: { sessions: [{ status: 'running' }] }, pending: null, revision: 0, consume: null, channel: null,
+    err: null, retrying: false, updateErrorState() {}, Date, String, Boolean, fetch: async () => ({ ok: false }),
+  };
+  vm.runInNewContext(NAV_JS.slice(NAV_JS.indexOf('function updateCounts(d)'), NAV_JS.indexOf('if (channel) channel.onmessage', NAV_JS.indexOf('function updateCounts(d)'))), navCtx);
+  navCtx.window.WBData.watch(() => {});
+  assert.equal(fleet, navCtx.latest);
+  assert.equal(runEl.textContent, '1');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+        env = dict(os.environ, OV_HTML=ov_html, WI_HTML=wi_html, GRAPH_HTML=graph_html, ACTIONS_JS=actions_js, NAV_JS=nav_js)
+        proc = subprocess.run(["node", "-e", script], env=env, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

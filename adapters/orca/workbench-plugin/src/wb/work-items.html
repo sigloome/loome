@@ -1597,11 +1597,22 @@ document.addEventListener('keydown', e => {
 
 /* ---------- polling ---------- */
 let listPending = false, detailPending = false;
+let pointerDown = false, flushAfterPointer = false;
 function isEditingInline(active) {
   return !!(active && active.isConnected !== false && active.classList && (active.classList.contains('wi-qinput') || active.classList.contains('wi-qsel')));
 }
-document.addEventListener('focusout', () => {
+function scheduleDeferredFlush() {
+  // Wait for the current event turn (and any active pointer press) so DOM replacement
+  // never detaches a mousedown target before click is dispatched.
+  if (pointerDown) {
+    flushAfterPointer = true;
+    return;
+  }
   setTimeout(() => {
+    if (pointerDown) {
+      flushAfterPointer = true;
+      return;
+    }
     const active = document.activeElement;
     const editingInline = isEditingInline(active);
     if (listPending && !editingInline) { listPending = false; renderContent(); }
@@ -1609,7 +1620,21 @@ document.addEventListener('focusout', () => {
       detailPending = false; renderDetail(false);
     }
   }, 0);
-});
+}
+function endPointerPress() {
+  pointerDown = false;
+  if (flushAfterPointer) {
+    flushAfterPointer = false;
+    scheduleDeferredFlush();
+  }
+}
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerup', endPointerPress, true);
+  document.addEventListener('pointercancel', endPointerPress, true);
+  document.addEventListener('focusout', scheduleDeferredFlush);
+  document.addEventListener('wb-inline-close', scheduleDeferredFlush);
+}
 function poll(snapshot) {
   try {
     DATA = snapshot;

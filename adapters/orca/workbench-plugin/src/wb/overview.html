@@ -1690,19 +1690,43 @@
   }
 
   let renderPending = false;
+  let pointerDown = false;
+  let flushAfterPointer = false;
   function isEditingQuickInput() {
     const active = document.activeElement;
     return !!(active && active.isConnected !== false && active.classList && active.classList.contains('ov-qinput'));
   }
+  function scheduleDeferredRender() {
+    // Wait for the current event turn (and any active pointer press) so DOM replacement
+    // never detaches a mousedown target before click is dispatched.
+    if (pointerDown) {
+      flushAfterPointer = true;
+      return;
+    }
+    setTimeout(function () {
+      if (pointerDown) {
+        flushAfterPointer = true;
+        return;
+      }
+      if (renderPending && !isEditingQuickInput()) {
+        renderPending = false;
+        render();
+      }
+    }, 0);
+  }
+  function endPointerPress() {
+    pointerDown = false;
+    if (flushAfterPointer) {
+      flushAfterPointer = false;
+      scheduleDeferredRender();
+    }
+  }
   if (typeof document.addEventListener === 'function') {
-    document.addEventListener('focusout', function () {
-      setTimeout(function () {
-        if (renderPending && !isEditingQuickInput()) {
-          renderPending = false;
-          render();
-        }
-      }, 0);
-    });
+    document.addEventListener('pointerdown', function () { pointerDown = true; }, true);
+    document.addEventListener('pointerup', endPointerPress, true);
+    document.addEventListener('pointercancel', endPointerPress, true);
+    document.addEventListener('focusout', scheduleDeferredRender);
+    document.addEventListener('wb-inline-close', scheduleDeferredRender);
   }
 
   WBData.watch(function (snapshot) {

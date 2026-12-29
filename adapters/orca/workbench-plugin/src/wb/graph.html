@@ -971,18 +971,42 @@ function toEls(v) {
 }
 
 let panelPending = false;
+let pointerDown = false, flushAfterPointer = false;
 function isPanelQHostFocused() {
   const active = document.activeElement;
   return !!(active && active.isConnected !== false && QHOST.contains(active));
 }
-document.addEventListener('focusout', () => {
+function schedulePanelFlush() {
+  // Wait for the current event turn (and any active pointer press) so DOM replacement
+  // never detaches a mousedown target before click is dispatched.
+  if (pointerDown) {
+    flushAfterPointer = true;
+    return;
+  }
   setTimeout(() => {
+    if (pointerDown) {
+      flushAfterPointer = true;
+      return;
+    }
     if (panelPending && selected && !isPanelQHostFocused()) {
       panelPending = false;
       renderPanel(selected, true);
     }
   }, 0);
-});
+}
+function endPointerPress() {
+  pointerDown = false;
+  if (flushAfterPointer) {
+    flushAfterPointer = false;
+    schedulePanelFlush();
+  }
+}
+if (typeof document.addEventListener === 'function') {
+  document.addEventListener('pointerdown', () => { pointerDown = true; }, true);
+  document.addEventListener('pointerup', endPointerPress, true);
+  document.addEventListener('pointercancel', endPointerPress, true);
+  document.addEventListener('focusout', schedulePanelFlush);
+}
 function render(fresh) {
   if (fresh) { hideTip(); hovered = null; }
   V = view();
