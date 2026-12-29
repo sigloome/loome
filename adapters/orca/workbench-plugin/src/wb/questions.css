@@ -200,6 +200,7 @@ html.dark .wbq, html.dark .wbq-back, html.dark .wbq-slide {
 .wbq-kind.k-telemetry_proposal { background: var(--q-amber-bg); color: var(--q-amber); }
 .wbq-kind.k-evolve_proposal { background: var(--q-green-bg); color: var(--q-green); }
 .wbq-kind.k-failure_escalation { background: var(--q-red-bg); color: var(--q-red); }
+.wbq-kind.k-cleanup_plan { background: var(--q-red-bg); color: var(--q-red); }
 .wbq-members { margin: 0; padding-left: 16px; display: grid; gap: 3px; font-size: 12px; }
 .wbq-member-row { word-break: break-word; }
 .wbq-what { font-weight: 600; font-size: 13.5px; letter-spacing: -.01em; flex: 1; min-width: 0; word-break: break-word; }

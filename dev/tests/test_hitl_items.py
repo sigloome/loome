@@ -194,11 +194,16 @@ class QuickReplyStoreTests(Base):
         self.assertEqual(saved["cluster_key"], "permission:bash:loome")
         self.assertEqual(saved["members"][0]["id"], "wi-11111111-2222-3333-4444-555555555555")
         self.assertEqual(saved["members"][0]["title"], "email <email>")
-        self.assertIn("payload", hitl.ITEM_FIELDS)
+        self.assertNotIn("payload", hitl.ITEM_FIELDS)
         for bad in ("x", {}, {"kind": ""}, {"kind": 123}):
             with self.assertRaises(hitl.HitlError, msg=bad):
                 self.item(payload=bad)
-        # G1 scan covers payload strings before sending to an outlet.
+        # Projecting an item with a wi-<uuid> in payload through ITEM_FIELDS drops raw payload
+        # so external outlet G1 scans never false-positive on structured IDs.
+        projected = {k: saved_item[k] for k in hitl.ITEM_FIELDS if k in (saved_item := hitl.get(self.sr, it["id"]))}
+        ctx = {"trust_zone": "internal_im", "handoff": {}}
+        self.assertEqual(hitl._findings(projected, ctx), [])
+        # G1 scan still covers payload strings when present directly in a view.
         view = {
             "id": it["id"],
             "hitl_type": "triage_decision",
@@ -208,7 +213,6 @@ class QuickReplyStoreTests(Base):
             "outcome": {"summary": "ok"},
             "payload": {"kind": "telemetry_proposal", "note": "sk-proj-123456789012345678901234567890"},
         }
-        ctx = {"trust_zone": "internal_im", "handoff": {}}
         self.assertTrue(hitl._findings(view, ctx))
         copy_view, findings = hitl._sendable(view, ctx)
         self.assertEqual(findings, [])

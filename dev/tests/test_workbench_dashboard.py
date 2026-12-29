@@ -788,6 +788,9 @@ console.log('OK');
 """
         proc = subprocess.run([node, "-e", driver], env={**os.environ, "FN": html[fn_start:fn_end]}, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+        # evolve_proposal buttons in renderNeeds wire to data-evolve, not data-hitl-id.
+        self.assertIn('data-evolve="${act}"', html)
+        self.assertIn("ch === 'approve' ? 'evolve_approve' : 'evolve_reject'", html)
         self.assertIn("updated_at", item)
         for marker in (
             "hitlKindMeta",

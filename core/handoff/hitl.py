@@ -878,7 +878,7 @@ def due_defaults(state_root: Path, now: dt.datetime | None = None) -> list[dict[
 # -- outlets -----------------------------------------------------------------
 
 ITEM_FIELDS = ("id", "hitl_type", "title", "body", "choices", "recommended", "deadline", "urgency", "quick_replies",
-               "outcome", "payload")
+               "outcome")
 
 
 def load_outlet(loome_root: Path, name: str):

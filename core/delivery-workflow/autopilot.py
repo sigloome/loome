@@ -1547,7 +1547,7 @@ class _Items:
             "auto_continue_attempts": attempts,
             "choice_effects": {
                 "accept": {"label": "接受", "effect": "只关闭这个问题并记下「接受」，不会自动合并、推送或部署分支。", "reversible": True, "next": "仅写 wake 文件"},
-                "rework": {"label": "返工", "effect": "记录「返工」和说明，不会自动重开 run。", "reversible": True, "next": "需手动重试"},
+                "rework": {"label": "返工", "effect": "autopilot 将自动重建工作目录并带着意见与评审必改项继续返工。", "reversible": True, "next": "自动拉起返工 run"},
             },
         }
         return self.open(

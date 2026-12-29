@@ -4034,4 +4034,9 @@ test('questions.js isolates PER_ITEM proposals, cleanup_plan, evolve_proposal no
   for (const kind of ['telemetry_proposal', 'evolve_proposal', 'failure_escalation', 'cleanup_plan']) {
     assert.ok(qJs.includes(`'${kind}'`) && qJs.slice(qJs.indexOf('const PER_ITEM ='), qJs.indexOf(';', qJs.indexOf('const PER_ITEM ='))).includes(kind), `${kind} must be in PER_ITEM`)
   }
+  const qCss = await readFile(path.join('src', 'wb', 'questions.css'), 'utf8')
+  assert.ok(qCss.includes('.wbq-kind.k-cleanup_plan'), 'questions.css must style k-cleanup_plan')
+  assert.ok(qJs.includes("cleanup_plan: {") && qJs.includes("'清理': { effect:") && qJs.includes("rev: 'irrev'"), 'cleanup_plan must mark 清理 as irreversible in EFFECTS')
+  assert.ok(qJs.includes("cleanup_plan: '清理确认'"), 'cleanup_plan must have a KIND_BADGE label')
+  assert.ok(qJs.slice(qJs.indexOf('const GROUP_ORDER ='), qJs.indexOf(';', qJs.indexOf('const GROUP_ORDER ='))).includes('cleanup_plan'), 'cleanup_plan must be in GROUP_ORDER')
 })

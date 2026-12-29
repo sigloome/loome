@@ -292,13 +292,18 @@
     failure_escalation: {
       '*': { effect: '记录你的决定并交给失败分拣流程处理。', rev: 'rev', next: '由失败分拣流程继续', optional: ['text'] },
     },
+    cleanup_plan: {
+      '清理': { effect: '先保存提交引用再清理清单中的分支和工作树。被忽略的文件不保存。', rev: 'irrev', next: '重新执行清理命令时生效' },
+      '不清理': { effect: '保留清单中的所有分支和工作树。', rev: 'safe', next: '无' },
+      'do not': { effect: '保留限制，不清理分支或工作树。', rev: 'safe', next: '无' },
+    },
     chat: { '*': { effect: '答复原样发回聊天线程。已发出的回复无法撤回。', rev: 'irrev', next: 'outlet 回复' } },
     stops: { '*': { effect: '关闭停靠请求并把答案交给 agent，由 agent 读答案决定怎么做。', rev: 'unknown', next: '无自动动作' },
       'do not': { effect: '记录「不要做」，关闭停靠请求。', rev: 'safe', next: '无' } },
     free: { '*': { effect: '把你写的文字作为答案交回。', rev: 'unknown', next: '由来源处理', needs: ['text'] } },
     generic: { '*': { effect: '仅记录你的回答。', rev: 'safe', next: '无' } },
   };
-  const GROUP_ORDER = ['work_item', 'telemetry_proposal', 'evolve_proposal', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'failure_escalation', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
+  const GROUP_ORDER = ['work_item', 'telemetry_proposal', 'evolve_proposal', 'H4', 'H6', 'H6:prepare', 'GATE:hard', 'cleanup_plan', 'failure_escalation', 'H1', 'stops', 'chat', 'free', 'GATE:notice', 'generic', 'notice'];
 
   function inferGate(q) {
     if (q.gate) return q.gate;
@@ -1124,13 +1129,14 @@
       default: return q.body ? clip(q.body.split('\n')[0], 200) : '（没有说明）';
     }
   }
-  const KIND_BADGE = { telemetry_proposal: '遥测提案', evolve_proposal: '演进提案', failure_escalation: '故障升级', H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', work_item: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
+  const KIND_BADGE = { telemetry_proposal: '遥测提案', evolve_proposal: '演进提案', failure_escalation: '故障升级', cleanup_plan: '清理确认', H4: '验收', H6: 'run 卡住', 'H6:prepare': '准备失败', 'GATE:notice': '被拒请求', 'GATE:hard': '硬门', H1: '未复现', work_item: '分拣', notice: '仅通知', stops: '停靠', chat: '聊天', free: '自由回答', generic: '问题' };
   function groupInfo(q) {
     const b = baseKey(q.op.key);
     switch (b) {
       case 'telemetry_proposal': return { label: '遥测提案（需人工确认）', expl: '涉及策略/权限边界的遥测聚类，接受后按低优先级立项，拒绝则归档成员信号。' };
       case 'evolve_proposal': return { label: '演进提案', expl: '' };
       case 'failure_escalation': return { label: '故障升级', expl: '' };
+      case 'cleanup_plan': return { label: '分支/工作树清理确认', expl: '先保存提交引用再执行清理；被忽略的文件不保存。' };
       case 'H6': return { label: routes[runRoute(q)], expl: '' };
       case 'H4': return { label: '交付验收', expl: '' };
       case 'GATE:notice': return { label: '被拒请求（无法归类）', expl: '「知道了」无副作用，可以整批确认。' };

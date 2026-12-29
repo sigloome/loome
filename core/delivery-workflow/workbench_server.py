@@ -608,13 +608,24 @@ function renderNeeds(d) {
         `<div class="row">${metaBadges}</div></div>` +
         `${summaryHtml}${qHtml}${effectsHtml}<input data-note placeholder="补充说明（可选）..." style="margin-top:8px"><div class="row" style="margin-top:8px">${choices}</div></div>`;
     }
-    const choices = (item.choices || []).map(ch => {
-      const ef = effects && effects[ch];
-      const cls = ch === item.recommended ? 'primary' : (ef && ef.reversible === false ? 'danger' : '');
-      const lbl = hitlChoiceLabel(ch, p);
-      const titleAttr = ef && ef.effect ? ` title="${esc(ef.effect)}"` : '';
-      return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}"${titleAttr}>${esc(lbl)}</button>`;
-    }).join(' ');
+    const isEvolveOrigin = km.key === 'evolve_proposal' && (item.origin || {}).kind === 'evolve';
+    const propId = isEvolveOrigin ? ((p && p.proposal_id) || (item.origin || {}).ref || '') : '';
+    const choices = isEvolveOrigin
+      ? (item.choices || []).filter(ch => ch === 'approve' || ch === 'reject').map(ch => {
+          const ef = effects && effects[ch];
+          const cls = ch === 'approve' ? 'primary' : 'danger';
+          const act = ch === 'approve' ? 'evolve_approve' : 'evolve_reject';
+          const lbl = hitlChoiceLabel(ch, p);
+          const titleAttr = ef && ef.effect ? ` title="${esc(ef.effect)}"` : '';
+          return `<button class="${cls}" data-evolve="${act}" data-id="${esc(propId)}"${titleAttr}>${esc(lbl)}</button>`;
+        }).join(' ')
+      : (item.choices || []).map(ch => {
+          const ef = effects && effects[ch];
+          const cls = ch === item.recommended ? 'primary' : (ef && ef.reversible === false ? 'danger' : '');
+          const lbl = hitlChoiceLabel(ch, p);
+          const titleAttr = ef && ef.effect ? ` title="${esc(ef.effect)}"` : '';
+          return `<button class="${cls}" data-hitl-id="${esc(item.id)}" data-choice="${esc(ch)}"${titleAttr}>${esc(lbl)}</button>`;
+        }).join(' ');
     return `<div class="card" data-card-id="${esc(item.id)}" data-hitl-kind="${esc(km.key)}">` +
       `<div class="row between"><div class="card-title"><span class="badge hitl-kind ${km.cls}">${esc(km.label)}</span> ${esc(item.id)} · ${esc(item.title)}</div>` +
       `<span class="badge ${item.urgency === 'blocking' ? 'bad' : 'warn'}">${esc(item.urgency)}</span></div>` +
