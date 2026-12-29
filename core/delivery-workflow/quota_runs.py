@@ -773,6 +773,31 @@ def start_run(state_root: Path, cfg: dict, *, task_type: str | None = None, kind
         raise
 
 
+def _all_rejected_already_attempted(rejected: list[dict] | None) -> bool:
+    """True when rejected has at least one 'already attempted' entry and all others are cross-host review."""
+    if not rejected:
+        return False
+    saw_attempted = False
+    for r in rejected:
+        reason = r.get("reason") or ""
+        if reason == "already attempted":
+            saw_attempted = True
+        elif not reason.startswith("cross-host review:"):
+            return False
+    return saw_attempted
+
+
+def _select_pool_excluding_tried(tt: str, snap: dict | None, cfg: dict, impl_host: str | None,
+                                 now: dt.datetime, tried_exclude: set[str]) -> dict:
+    """Select a pool excluding previously tried pools, falling back only when all eligible pools were tried."""
+    buckets = (snap or {}).get("buckets") or []
+    errors = (snap or {}).get("errors")
+    sel = scheduling.select_pool(tt, buckets, cfg, impl_host, now, errors=errors, exclude=tried_exclude)
+    if sel["pool"] is None and tried_exclude and _all_rejected_already_attempted(sel.get("rejected")):
+        sel = scheduling.select_pool(tt, buckets, cfg, impl_host, now, errors=errors)
+    return sel
+
+
 def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file, work_item, pool, impl_host,
                write_access, dry_run, timeout, tools, now, rng, root, run_id, out, nonce, scheduled,
                adhoc=False, require_binding=False,
@@ -836,12 +861,7 @@ def _start_run(state_root: Path, cfg: dict, *, task_type, kind, cwd, prompt_file
         sel = {"pool": pool, "host": pools[pool].get("host"), "reason": "--pool override", "rejected": []}
     else:
         tried_exclude = {p for p in (prior.get("quota_tried") or ()) if isinstance(p, str)}
-        sel = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
-                                     errors=(snap or {}).get("errors"), exclude=tried_exclude)
-        if (sel["pool"] is None and tried_exclude
-                and all(r.get("reason") == "already attempted" for r in (sel.get("rejected") or []) if r.get("pool") in tried_exclude)):
-            sel = scheduling.select_pool(tt, (snap or {}).get("buckets") or [], cfg, impl_host, now,
-                                         errors=(snap or {}).get("errors"))
+        sel = _select_pool_excluding_tried(tt, snap, cfg, impl_host, now, tried_exclude)
         if sel["pool"] is None and not sel.get("rejected"):
             raise QuotaRunsError(sel["reason"], "invalid")
     try:
@@ -1487,8 +1507,9 @@ def _resume_claimed(store: RunStore, state_root: Path, cfg: dict, row: dict, now
             sel = {"pool": args["pool"], "host": cfg["pools"][args["pool"]]["host"], "reason": "--pool override",
                    "rejected": []}
         else:
-            sel = scheduling.select_pool(row.get("task_type") or "", (snap or {}).get("buckets") or [], cfg,
-                                         args.get("impl_host"), now, errors=(snap or {}).get("errors"))
+            tried_exclude = {p for p in (args.get("quota_tried") or ()) if isinstance(p, str)}
+            sel = _select_pool_excluding_tried(row.get("task_type") or "", snap, cfg,
+                                               args.get("impl_host"), now, tried_exclude)
         if sel["pool"] is None:
             _final(store, run_id, nonce, "waiting", wait_reason="quota", attempts=row["attempts"],
                    resume_after=_wait_without_pool(sel, cfg, now, rng))

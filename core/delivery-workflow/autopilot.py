@@ -2570,7 +2570,7 @@ def _read_prompt_file(path_raw: Any) -> tuple[Path | None, str]:
 
 
 def _build_restart_prompt(sr: Path, row: dict, sa: dict, ap: dict, *, suffix: str,
-                          extra_parts: list[str] = ()) -> str | None:
+                          extra_parts: list[str] | tuple[str, ...] = ()) -> str | None:
     """Build a fresh restart prompt preserving original task, continuation prompts, and extra parts.
 
     Returns the written prompt file path, or None if the original prompt file is missing/unreadable.
@@ -2615,9 +2615,10 @@ def _has_alternate_enabled_pool(sr: Path, row: dict, sched_cfg: dict | None, now
         pcfg = pools.get(name)
         if not isinstance(pcfg, dict) or not pcfg.get("enabled", True):
             continue
+        from core.runner.model_tiers import ModelTierError
         try:
             cand_model = scheduling.model_for_pool(sched_cfg, name, tt, state_root=sr) or None
-        except Exception:  # noqa: BLE001
+        except ModelTierError:
             cand_model = pcfg.get("model") or None
         if env_health.blocked(sr, f"pool:{name}", now, model=cand_model) is not None:
             continue
@@ -12122,22 +12123,16 @@ def _diagnose_finished(
                             reset_pool = _source_pool_invalid(src_row, rec, eff_sched)
                             use_resume = False if reset_pool else bool(_session(src_row))
                             if use_resume:
-                                prompt_text = _resume_text(src_ap, guidance)
-                                ok_prompt = True
+                                prompt_path = _prompt_file(
+                                    sr, f"{src_row['run_id']}-replan{new_rc}", _resume_text(src_ap, guidance)
+                                )
                             else:
-                                try:
-                                    pfile_raw = src_ap.get("orig_prompt_file") or src_sa.get("prompt_file")
-                                    pfile = Path(pfile_raw) if pfile_raw else None
-                                    orig_task = (
-                                        pfile.read_text(encoding="utf-8")
-                                        if pfile is not None and pfile.is_file() and not pfile.is_symlink()
-                                        else ""
-                                    )
-                                except (KeyError, TypeError, OSError, ValueError):
-                                    orig_task = ""
-                                ok_prompt = bool(orig_task.strip())
-                                prompt_text = _resume_text(src_ap, RESUME_PREAMBLE, orig_task, guidance) if ok_prompt else ""
-                            if ok_prompt:
+                                prompt_path = _build_restart_prompt(
+                                    sr, src_row, src_sa, src_ap,
+                                    suffix=f"replan{new_rc}",
+                                    extra_parts=[guidance],
+                                )
+                            if prompt_path:
                                 trans_extra: dict[str, Any] = {}
                                 if reset_pool:
                                     _, clear_fields = _unbind_pool(src_row, src_sa)
@@ -12147,7 +12142,7 @@ def _diagnose_finished(
                                         "error_detail": None,
                                     }
                                 src_ap["resume"] = {
-                                    "prompt_file": _prompt_file(sr, f"{src_row['run_id']}-replan{new_rc}", prompt_text),
+                                    "prompt_file": prompt_path,
                                     "reason": "diagnose_replan" if use_resume else "restart",
                                 }
                                 src_ap.pop("processed", None)
@@ -13299,19 +13294,26 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
             ap["already_linked"] = intake_item.get("status") in ("in_progress", "verifying", "linked")
             extra_fields = {"worktree": None, "branch": None, "session_id": None}
             refreshed = True
+    answered_to_consume: str | None = None
     if (not refreshed and row.get("error_code") in ("model_not_found", "pool_disabled")
             and not sa.get("pinned_pool")):
         answered = _take_answer(sr, row)
         msgs = _queued_messages(sr, run_id)
-        if answered:
-            hitl.mark_consumed(sr, answered["id"])
         restart_prompt = _build_restart_prompt(
             sr, row, sa, ap, suffix="retry-restart", extra_parts=[t for _p, t in msgs],
         )
-        if restart_prompt:
-            sa["prompt_file"] = restart_prompt
         _, clear_fields = _unbind_pool(row, sa)
-        ap.pop("resume", None)
+        if restart_prompt:
+            ap["resume"] = {
+                "prompt_file": restart_prompt,
+                "reason": "restart",
+                "auto_continue": True,
+                **({"messages": [str(p) for p, _t in msgs]} if msgs else {}),
+            }
+            if answered:
+                answered_to_consume = answered["id"]
+        else:
+            ap.pop("resume", None)
         extra_fields.update(clear_fields)
     # Only a recorded session can be resumed; a host whose agent exited before any session
     # (a launch failure) has nothing to resume, so the tick starts the run again.
@@ -13319,7 +13321,7 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
         answered = _take_answer(sr, row)  # an answer no tick has picked up yet goes along
         msgs = _queued_messages(sr, run_id)
         if answered:
-            hitl.mark_consumed(sr, answered["id"])  # it is in the inbox now, whatever happens next
+            answered_to_consume = answered["id"]
         ap["resume"] = {"prompt_file": _prompt_file(sr, f"{run_id}-retry",
                                                     _resume_text(ap, RESUME_PREAMBLE, *(t for _p, t in msgs))),
                         "reason": "retry", **({"messages": [str(p) for p, _t in msgs]} if msgs else {})}
@@ -13339,8 +13341,11 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
                             error_code=None, error_detail=None, retryable=False, start_args=sa,
                             exclude_custody=("abandoned", "releasing", "released"), **extra_fields):
         raise AutopilotError(f"{run_id} changed while retrying; look again", "invalid")
+    if answered_to_consume:
+        hitl.mark_consumed(sr, answered_to_consume)
     wake.drop(sr, f"retry-{run_id}")
-    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": "resume" in ap,
+    is_resume = "resume" in ap and ap["resume"].get("reason") != "restart"
+    return {"run_id": run_id, "from": row["status"], "status": "queued", "resume": is_resume,
             **({"refreshed": True} if refreshed else {})}
 
 
