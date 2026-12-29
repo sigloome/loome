@@ -2806,20 +2806,26 @@ def _is_branch_merged_into_base(
     *,
     base_branch: str | None = None,
 ) -> bool:
-    """Return True when `refs/heads/<branch>` is an ancestor of the resolved target base branch."""
+    """Return True when `refs/heads/<branch>` has landed in its target base ref.
+
+    Reuses `ready_reconcile.target_refs_for_repo` and `ready_reconcile.check_merged` so ancestor,
+    cherry-pick (`patch_equivalent`), and bundled/squashed (`content_equivalent`) merges into
+    feature/integration or default base branches are detected fail-closed.
+    """
     if not (repo and branch):
         return False
     repo_path = Path(repo)
     if not repo_path.is_dir():
         return False
     bproc = _git(repo_path, "rev-parse", "--verify", "-q", f"refs/heads/{branch}^{{commit}}", timeout=15)
-    if bproc is None or bproc.returncode != 0:
+    if bproc is None or bproc.returncode != 0 or not bproc.stdout.strip():
         return False
-    target_ref = _resolve_target_base_ref(repo_path, base=base, base_branch=base_branch)
-    if not target_ref:
+    branch_sha = bproc.stdout.strip()
+    target_refs = ready_reconcile.target_refs_for_repo(repo_path, base=base, base_branch=base_branch)
+    if not target_refs:
         return False
-    proc = _git(repo_path, "merge-base", "--is-ancestor", f"refs/heads/{branch}", target_ref, timeout=15)
-    return proc is not None and proc.returncode == 0
+    is_merged, _reason, _into = ready_reconcile.check_merged(repo_path, branch_sha, target_refs)
+    return is_merged
 
 
 def _h4_target_entries(

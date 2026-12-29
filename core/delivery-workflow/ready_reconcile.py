@@ -3,8 +3,12 @@
 Standard library only; no tool names and no natural-language heuristics.
 Every classification uses pure git facts and store states:
 - `ghost`: worktree does not exist AND local branch does not exist (and no open HITL).
-- `merged`: local branch tip is an ancestor of default/remote main (`git merge-base --is-ancestor`)
-  OR patch-equivalent (`git cherry` has zero `+` commits on a shared history).
+- `merged`: local branch tip is an ancestor of target/default main (`git merge-base --is-ancestor`),
+  patch-equivalent (`git cherry` has zero `+` commits on a shared history), OR content-equivalent
+  (`git merge-tree --write-tree` produces the exact same tree as target on a shared history with
+  non-empty diff on both sides).
+- `accepted`: the run's latest H4 acceptance item was explicitly answered `accept` and no open
+  HITL item remains for the run.
 - `cancelled`: linked work_item has a settled/closed status (`cancelled`, `declined`,
   `duplicate`, `done`, `released`, `archived`) AND no open HITL item remains.
 - `undecided`: local branch still exists with unmerged unique commits and active/open work (or
@@ -13,8 +17,9 @@ Every classification uses pure git facts and store states:
 Safe archival (`apply=True`):
 - Never force-removes dirty worktrees (preserves them and skips archival for that run).
 - Saves a private ref backup (`refs/loome/saved/ready/<slug(run_id)>`) before deleting any
-  branch whose commits are not yet in `HEAD` (including patch-equivalent and cancelled branches).
-- Removes clean non-main worktrees safely (unforced) and deletes merged/cancelled branches.
+  branch whose commits are not yet in `HEAD` (including patch-equivalent, content-equivalent,
+  accepted, and cancelled branches).
+- Removes clean non-main worktrees safely (unforced) and deletes merged/accepted/cancelled branches.
 - Transitions settled runs in `runs.db` from `ready` -> `done` with `archive_reason` metadata.
 """
 
@@ -45,6 +50,7 @@ DEFAULT_INTERVAL_S = 3600
 MAX_RUNS = 100000
 MAX_SUBJECTS = 20
 _COMMIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_TREE_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 class ReconcileError(Exception):
@@ -246,24 +252,194 @@ def _is_zero_commit_branch(
     return False
 
 
+def _ref_commit(repo: Path, ref: str) -> str | None:
+    proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+    if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+def _ref_tree(repo: Path, ref: str) -> str | None:
+    proc = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{tree}}")
+    if proc is not None and proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout.strip()
+    return None
+
+
+def _expand_target_ref_candidates(raw: str) -> list[str]:
+    val = raw.strip()
+    if not val or _COMMIT_SHA_RE.fullmatch(val):
+        return []
+    if val.startswith("refs/"):
+        return [val]
+    if val.startswith("origin/"):
+        short = val[len("origin/"):]
+        return [f"refs/remotes/{val}", f"refs/heads/{short}"] if short else []
+    return [f"refs/remotes/origin/{val}", f"refs/heads/{val}"]
+
+
+def target_refs_for_repo(
+    repo: Path,
+    *,
+    base: str | None = None,
+    base_branch: str | None = None,
+) -> list[str]:
+    """Candidate target branch refs in priority order.
+
+    Explicit `base_branch` (or non-SHA `base`) refs are checked first (remote before local) so
+    runs targeting feature/integration branches are evaluated against that branch before falling
+    back to the repository's default branch refs. Local refs that are equal to or strictly behind
+    their matching `origin/<name>` ref are omitted so stale local branches cannot mask a revert
+    on the remote target.
+    """
+    candidates: list[str] = []
+    if isinstance(base_branch, str):
+        candidates.extend(_expand_target_ref_candidates(base_branch))
+    if isinstance(base, str):
+        candidates.extend(_expand_target_ref_candidates(base))
+    candidates.extend(_default_refs(repo))
+    refs: list[str] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        if cand in seen:
+            continue
+        seen.add(cand)
+        if _ref_commit(repo, cand) is None:
+            continue
+        if cand.startswith("refs/heads/"):
+            short = cand[len("refs/heads/"):]
+            remote = f"refs/remotes/origin/{short}"
+            if remote in refs:
+                anc = _git(repo, "merge-base", "--is-ancestor", cand, remote)
+                if anc is not None and anc.returncode == 0:
+                    continue
+        refs.append(cand)
+    return refs
+
+
+def _check_content_equivalent(repo: Path, branch_sha: str, ref: str, mb_sha: str) -> bool:
+    """Return True only when a clean 3-way merge of `branch_sha` into `ref` leaves `ref`'s tree unchanged.
+
+    Guards against empty/no-op commits and target reverts by requiring both `branch_sha` and `ref`
+    to have a tree distinct from `mb_sha`. Fails closed on any conflict, unexpected output, or
+    unsupported/failing git command.
+    """
+    mb_tree = _ref_tree(repo, mb_sha)
+    branch_tree = _ref_tree(repo, branch_sha)
+    target_tree = _ref_tree(repo, ref)
+    if not (mb_tree and branch_tree and target_tree):
+        return False
+    if branch_tree == mb_tree or target_tree == mb_tree:
+        return False
+    mt = _git(repo, "merge-tree", "--write-tree", f"--merge-base={mb_sha}", ref, branch_sha)
+    if mt is None or mt.returncode != 0:
+        return False
+    lines = [ln.strip() for ln in mt.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1 or not _TREE_SHA_RE.fullmatch(lines[0]):
+        return False
+    return lines[0].lower() == target_tree.lower()
+
+
+def _check_patch_not_reverted(repo: Path, branch_sha: str, ref: str, mb_sha: str) -> bool:
+    """Return False when a clean 3-way merge of a patch-equivalent branch still changes `ref`'s tree.
+
+    Catches commits that were cherry-picked onto `ref` and later reverted: `git cherry` still
+    reports `- ` against the pre-revert commit, whereas `git merge-tree --write-tree` cleanly
+    re-applies the reverted change and produces a tree distinct from `ref^{tree}`.
+    """
+    target_tree = _ref_tree(repo, ref)
+    if not target_tree:
+        return True
+    mt = _git(repo, "merge-tree", "--write-tree", f"--merge-base={mb_sha}", ref, branch_sha)
+    if mt is None or mt.returncode != 0:
+        # Conflict or unsupported git version: keep existing patch-id verdict.
+        return True
+    lines = [ln.strip() for ln in mt.stdout.splitlines() if ln.strip()]
+    if len(lines) != 1 or not _TREE_SHA_RE.fullmatch(lines[0]):
+        return True
+    return lines[0].lower() == target_tree.lower()
+
+
 def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[bool, str | None, str | None]:
-    """Return (is_merged, merge_reason, merged_into_ref)."""
+    """Return (is_merged, merge_reason, merged_into_ref) using 3 fail-closed tiers.
+
+    1. `ancestor`: `branch_sha` is an ancestor of `ref`.
+    2. `patch_equivalent`: `git cherry` reports zero `+` commits on a shared history (and not
+       reverted when `git merge-tree` can verify cleanly).
+    3. `content_equivalent`: clean 3-way `git merge-tree --write-tree` yields `ref`'s exact tree
+       on a shared history with non-empty net diffs on both sides (catches bundled/squashed merges).
+    """
     for ref in target_refs:
         anc = _git(repo, "merge-base", "--is-ancestor", branch_sha, ref)
         if anc is not None and anc.returncode == 0:
             return True, "ancestor", ref
+    merge_bases: list[tuple[str, str]] = []
     for ref in target_refs:
-        # Ensure they share history before trusting `git cherry`.
+        # Ensure they share history before trusting `git cherry` or `git merge-tree`.
         mb = _git(repo, "merge-base", ref, branch_sha)
         if mb is None or mb.returncode != 0 or not mb.stdout.strip():
             continue
+        mb_sha = mb.stdout.strip()
+        merge_bases.append((ref, mb_sha))
         cherry = _git(repo, "cherry", ref, branch_sha)
         if cherry is None or cherry.returncode != 0:
             continue
         lines = [ln.strip() for ln in cherry.stdout.splitlines() if ln.strip()]
         if lines and all(ln.startswith("- ") for ln in lines):
-            return True, "patch_equivalent", ref
+            if _check_patch_not_reverted(repo, branch_sha, ref, mb_sha):
+                return True, "patch_equivalent", ref
+    for ref, mb_sha in merge_bases:
+        if _check_content_equivalent(repo, branch_sha, ref, mb_sha):
+            return True, "content_equivalent", ref
     return False, None, None
+
+
+check_merged = _check_merged
+
+
+def _current_branch_head_binding(targets: list[dict[str, Any]]) -> str | None:
+    """Compute the same branch-head binding used by autopilot H4 items across 1+ repos."""
+    present = [t for t in targets if t.get("branch_exists") and t.get("branch_sha")]
+    if not present:
+        return None
+    if len(present) == 1:
+        return str(present[0]["branch_sha"])
+    ordered = sorted(
+        present,
+        key=lambda t: (str(t.get("repo") or ""), str(t.get("branch") or "")),
+    )
+    parts = [f"{t.get('repo')}|{t.get('branch')}|{t.get('branch_sha')}" for t in ordered]
+    digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
+    return f"multi:{digest}"
+
+
+def _has_accepted_h4(
+    run_hitl: list[dict],
+    open_hitl: list[dict],
+    *,
+    current_branch_head: str | None = None,
+) -> bool:
+    """True when no HITL item is open and the latest H4 item was answered `accept` for current HEAD."""
+    if open_hitl:
+        return False
+    h4_items = [i for i in run_hitl if i.get("gate") == "H4"]
+    if not h4_items:
+        return False
+    latest = max(
+        h4_items,
+        key=lambda i: (
+            str(i.get("created_at") or ""),
+            str(i.get("closed_at") or i.get("updated_at") or ""),
+            str(i.get("id") or ""),
+        ),
+    )
+    if latest.get("status") != "closed" or latest.get("answer") != "accept":
+        return False
+    bound_head = (latest.get("binding") or {}).get("branch_head")
+    if bound_head:
+        if not current_branch_head or str(bound_head) != str(current_branch_head):
+            return False
+    return True
 
 
 class _WorkIndex:
@@ -555,6 +731,9 @@ def _inspect_repo_entry(
     row_branch: str | None,
     resolve_repo: Callable[[str], Path | None] | None,
     observed_entry: dict | None = None,
+    *,
+    fallback_base: str | None = None,
+    fallback_base_branch: str | None = None,
 ) -> dict[str, Any]:
     name = entry.get("name")
     clone_str = entry.get("clone")
@@ -605,8 +784,16 @@ def _inspect_repo_entry(
     if clone_exists and clone_path is not None:
         is_dirty, dirty_files = _worktree_dirty(clone_path)
 
-    target_refs = _default_refs(repo) if repo is not None else []
-    base_ref = target_refs[0] if target_refs else entry.get("base")
+    target_refs = (
+        target_refs_for_repo(
+            repo,
+            base=entry.get("base") or fallback_base,
+            base_branch=entry.get("base_branch") or fallback_base_branch,
+        )
+        if repo is not None
+        else []
+    )
+    base_ref = target_refs[0] if target_refs else (entry.get("base_branch") or entry.get("base") or fallback_base_branch or fallback_base)
     is_merged = False
     merge_reason: str | None = None
     merged_into: str | None = None
@@ -685,15 +872,22 @@ def _inspect_run(
                 branch,
                 resolve_repo,
                 obs_repos[i] if i < len(obs_repos) and isinstance(obs_repos[i], dict) else None,
+                fallback_base=ap.get("base"),
+                fallback_base_branch=ap.get("base_branch"),
             )
             for i, e in enumerate(dict_repos)
         ]
         all_repos_resolved = bool(repo_infos) and all(ri["repo"] is not None for ri in repo_infos)
+        all_branches_known = all_repos_resolved and all(ri["branch_exists"] or ri["branch_absent"] for ri in repo_infos)
         all_branches_absent = all_repos_resolved and all(ri["branch_absent"] for ri in repo_infos)
         existing_branches = [ri for ri in repo_infos if ri["branch_exists"]]
+        h4_accepted = _has_accepted_h4(
+            run_hitl,
+            open_hitl,
+            current_branch_head=_current_branch_head_binding(repo_infos),
+        )
         all_existing_merged = (
-            all_repos_resolved
-            and all(ri["branch_exists"] or ri["branch_absent"] for ri in repo_infos)
+            all_branches_known
             and bool(existing_branches)
             and all(ri["is_merged"] for ri in existing_branches)
             and not any(ri["clone_unmerged"] for ri in repo_infos)
@@ -714,6 +908,8 @@ def _inspect_run(
             classification = "ghost" if not open_hitl else "undecided"
         elif all_existing_merged:
             classification = "merged" if not open_non_h4 else "undecided"
+        elif h4_accepted and all_branches_known:
+            classification = "accepted"
         elif work_settled and not open_hitl:
             classification = "cancelled"
         else:
@@ -818,8 +1014,12 @@ def _inspect_run(
                     wt_is_linked = not wt_is_main
                     break
 
-    target_refs = _default_refs(repo) if repo is not None else []
-    base_ref = target_refs[0] if target_refs else ap.get("base")
+    target_refs = (
+        target_refs_for_repo(repo, base=ap.get("base"), base_branch=ap.get("base_branch"))
+        if repo is not None
+        else []
+    )
+    base_ref = target_refs[0] if target_refs else (ap.get("base_branch") or ap.get("base"))
 
     is_merged = False
     merge_reason = None
@@ -829,6 +1029,7 @@ def _inspect_run(
             is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     is_self_applied = bool(ap.get("applied"))
+    h4_accepted = _has_accepted_h4(run_hitl, open_hitl, current_branch_head=branch_sha if branch_exists else None)
     if pending_msgs is None or pending_msgs > 0 or ap.get("self_apply_pending"):
         classification = "undecided"
     elif is_self_applied and branch_absent and not wt_exists:
@@ -839,6 +1040,8 @@ def _inspect_run(
         classification = "ghost" if not open_hitl else "undecided"
     elif branch_exists and is_merged:
         classification = "merged" if not open_non_h4 else "undecided"
+    elif h4_accepted and repo is not None and (branch_exists or branch_absent):
+        classification = "accepted"
     elif work_settled and not open_hitl:
         classification = "cancelled"
     else:
@@ -884,7 +1087,7 @@ def _apply_multi(sr: Path, store: RunStore, info: dict[str, Any], now: dt.dateti
     wt_path: Path | None = info["wt_path"]
     repo_infos: list[dict[str, Any]] = info["repo_infos"]
 
-    if info["wt_exists"] and info["is_dirty"]:
+    if info["is_dirty"]:
         return "skipped", {
             **base_entry,
             "reason": "dirty_worktree",
@@ -905,7 +1108,11 @@ def _apply_multi(sr: Path, store: RunStore, info: dict[str, Any], now: dt.dateti
         if ri["repo"] is not None and ri["branch_exists"] and ri["branch_sha"]:
             head_anc = _git(ri["repo"], "merge-base", "--is-ancestor", ri["branch_sha"], "HEAD")
             in_head = head_anc is not None and head_anc.returncode == 0
-            need_backup = (not in_head) or (cls == "cancelled") or (ri["merge_reason"] == "patch_equivalent")
+            need_backup = (
+                (not in_head)
+                or (cls in ("cancelled", "accepted"))
+                or (ri["merge_reason"] in ("patch_equivalent", "content_equivalent"))
+            )
             if need_backup:
                 try:
                     ri["saved_ref"] = _save_ready_backup(ri["repo"], run_id, ri["branch_sha"])
@@ -1058,7 +1265,11 @@ def _apply_one(sr: Path, store: RunStore, info: dict[str, Any], now: dt.datetime
     if repo is not None and info["branch_exists"] and branch_sha:
         head_anc = _git(repo, "merge-base", "--is-ancestor", branch_sha, "HEAD")
         in_head = head_anc is not None and head_anc.returncode == 0
-        need_backup = (not in_head) or (cls == "cancelled") or (info["merge_reason"] == "patch_equivalent")
+        need_backup = (
+            (not in_head)
+            or (cls in ("cancelled", "accepted"))
+            or (info["merge_reason"] in ("patch_equivalent", "content_equivalent"))
+        )
         if need_backup:
             try:
                 saved_ref = _save_ready_backup(repo, run_id, branch_sha)
@@ -1429,7 +1640,7 @@ def reconcile(
         return {
             "applied": bool(apply),
             "at": _iso(ts),
-            "counts": {"total": 0, "ghost": 0, "merged": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0},
+            "counts": {"total": 0, "ghost": 0, "merged": 0, "accepted": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0},
             "archived": [],
             "would_archive": [],
             "undecided": [],
@@ -1446,7 +1657,7 @@ def reconcile(
     work_index = _WorkIndex(db)
     hitl_map = _hitl_by_run(sr)
 
-    counts = {"total": len(ready_rows), "ghost": 0, "merged": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0}
+    counts = {"total": len(ready_rows), "ghost": 0, "merged": 0, "accepted": 0, "cancelled": 0, "undecided": 0, "archived": 0, "skipped": 0}
     archived: list[dict[str, Any]] = []
     would_archive: list[dict[str, Any]] = []
     undecided: list[dict[str, Any]] = []
@@ -1510,7 +1721,12 @@ def reconcile(
                 else (info["wt_exists"] and not info["wt_is_main"]
                       and (info["repo"] is None or info["repo"].resolve() == info["wt_path"].resolve()))
             )
-            if info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"]:
+            is_dirty_skip = (
+                info["is_dirty"]
+                if info.get("multi")
+                else (info["wt_exists"] and not info["wt_is_main"] and info["is_dirty"])
+            )
+            if is_dirty_skip:
                 entry["would_skip"] = "dirty_worktree"
                 entry["dirty_files"] = info["dirty_files"]
                 skipped.append({**entry, "reason": "dirty_worktree", "worktree_preserved": True})
