@@ -388,6 +388,45 @@ class DefaultJobsAndNiceTests(unittest.TestCase):
         r = ParallelRunnerTests.run_runner(self, root, "--jobs", "1", env=env)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
+    def test_parallel_workers_use_distinct_isolated_homes(self):
+        """[WI-abed7d02] Each parallel worker subprocess receives its own isolated HOME and LOOME_HOME."""
+        import os
+        out_dir = Path(tempfile.mkdtemp(prefix="loome-worker-homes-")).resolve()
+        self.addCleanup(shutil.rmtree, out_dir, True)
+        root = ParallelRunnerTests.make_tree(self, {
+            "dev/tests/test_homes.py": (
+                "import json, os, pathlib, time, unittest\n"
+                f"OUT = pathlib.Path({str(out_dir)!r})\n"
+                "class H(unittest.TestCase):\n"
+                "    def _record(self, name, other):\n"
+                "        (OUT / f'{name}.json').write_text(json.dumps({\n"
+                "            'pid': os.getpid(),\n"
+                "            'home': os.environ.get('HOME'),\n"
+                "            'loome_home': os.environ.get('LOOME_HOME'),\n"
+                "        }))\n"
+                "        deadline = time.monotonic() + 10.0\n"
+                "        while not (OUT / f'{other}.json').exists() and time.monotonic() < deadline:\n"
+                "            time.sleep(0.01)\n"
+                "    def test_w1(self): self._record('w1', 'w2')\n"
+                "    def test_w2(self): self._record('w2', 'w1')\n"
+            ),
+        })
+        env = dict(os.environ)
+        caller_home = env.get("HOME", "")
+        r = ParallelRunnerTests.run_runner(self, root, "--jobs", "2", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        w1 = json.loads((out_dir / "w1.json").read_text(encoding="utf-8"))
+        w2 = json.loads((out_dir / "w2.json").read_text(encoding="utf-8"))
+        self.assertNotEqual(w1["home"], caller_home)
+        self.assertNotEqual(w2["home"], caller_home)
+        self.assertEqual(w1["loome_home"], str(Path(w1["home"]) / ".loome"))
+        self.assertEqual(w2["loome_home"], str(Path(w2["home"]) / ".loome"))
+        self.assertNotEqual(w1["pid"], w2["pid"])
+        self.assertNotEqual(w1["home"], w2["home"])
+        self.assertNotEqual(w1["loome_home"], w2["loome_home"])
+        self.assertFalse(Path(w1["home"]).exists())
+        self.assertFalse(Path(w2["home"]).exists())
+
 
 if __name__ == "__main__":
     unittest.main()

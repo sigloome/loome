@@ -488,35 +488,52 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
 
     results: list[dict] = []
     lock = threading.Lock()
+    active_workers: set[tuple[subprocess.Popen, object, tempfile.TemporaryDirectory]] = set()
     script = str(Path(__file__).resolve())
     # Strip ambient loome/git/host-home/external-platform overrides so workers never inherit real state roots or credentials;
     # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS and LOOME_TEST_DATA_CLI).
-    isolated_home_ctx = tempfile.TemporaryDirectory(prefix="loome-test-home-")
-    isolated_home = isolated_home_ctx.name
-    worker_env = {
+    base_worker_env = {
         k: v for k, v in os.environ.items()
         if (not k.startswith(("LOOME_", "GIT_", "GITLAB_", "TAPD_", "EXT_SUITE_")) or k.startswith("LOOME_TEST_"))
         and k not in HOST_HOME_VARS
     }
-    worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
-    worker_env["HOME"] = isolated_home
-    worker_env["LOOME_HOME"] = str(Path(isolated_home) / ".loome")
+    base_worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
     num_workers = max(1, min(jobs, len(test_ids)))
 
     def spawn_worker():
-        stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
-        proc = subprocess.Popen(
-            [sys.executable, "-B", script, "--worker", "--tests-dir", str(tests_dir.resolve())],
-            cwd=str(root),
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=stderr_file,
-            text=True,
-            env=worker_env,
-        )
-        return proc, stderr_file
+        # Give each worker its own isolated HOME/LOOME_HOME so concurrent tests never share state.
+        home_ctx = tempfile.TemporaryDirectory(prefix="loome-test-home-")
+        worker_env = dict(base_worker_env)
+        worker_env["HOME"] = home_ctx.name
+        worker_env["LOOME_HOME"] = str(Path(home_ctx.name) / ".loome")
+        stderr_file = None
+        try:
+            stderr_file = tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace")
+            proc = subprocess.Popen(
+                [sys.executable, "-B", script, "--worker", "--tests-dir", str(tests_dir.resolve())],
+                cwd=str(root),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=stderr_file,
+                text=True,
+                env=worker_env,
+            )
+        except BaseException:
+            if stderr_file is not None:
+                try:
+                    stderr_file.close()
+                except OSError:
+                    pass
+            home_ctx.cleanup()
+            raise
+        entry = (proc, stderr_file, home_ctx)
+        with lock:
+            active_workers.add(entry)
+        return entry
 
-    def close_worker(proc, stderr_file) -> str:
+    def close_worker(proc, stderr_file, home_ctx) -> str:
+        with lock:
+            active_workers.discard((proc, stderr_file, home_ctx))
         for stream in (proc.stdin, proc.stdout):
             try:
                 if stream and not stream.closed:
@@ -534,11 +551,14 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
         except OSError:
             err_text = ""
         finally:
-            stderr_file.close()
+            try:
+                stderr_file.close()
+            finally:
+                home_ctx.cleanup()
         return err_text
 
     def worker_loop() -> None:
-        proc, stderr_file = spawn_worker()
+        proc, stderr_file, home_ctx = spawn_worker()
         completed_on_proc = 0
         consecutive_startup_crashes = 0
         try:
@@ -557,7 +577,7 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                     reply = ""
 
                 if not reply:
-                    err_text = close_worker(proc, stderr_file)
+                    err_text = close_worker(proc, stderr_file, home_ctx)
                     code = proc.returncode
                     tb = f"Worker subprocess exited unexpectedly (code {code}) while running {tid}\n"
                     if err_text.strip():
@@ -580,7 +600,7 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                     proc = None
                     if consecutive_startup_crashes >= 2 or work.empty():
                         break
-                    proc, stderr_file = spawn_worker()
+                    proc, stderr_file, home_ctx = spawn_worker()
                     completed_on_proc = 0
                     continue
 
@@ -594,7 +614,7 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                     malformed = f"Invalid JSON from worker: {exc}: {reply[:300]}\n"
 
                 if malformed is not None:
-                    err_text = close_worker(proc, stderr_file)
+                    err_text = close_worker(proc, stderr_file, home_ctx)
                     if err_text.strip():
                         malformed += f"--- worker stderr ---\n{err_text.strip()[-2000:]}\n"
                     with lock:
@@ -611,7 +631,7 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                     proc = None
                     if work.empty():
                         break
-                    proc, stderr_file = spawn_worker()
+                    proc, stderr_file, home_ctx = spawn_worker()
                     completed_on_proc = 0
                     continue
 
@@ -621,7 +641,7 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
                 consecutive_startup_crashes = 0
         finally:
             if proc is not None:
-                close_worker(proc, stderr_file)
+                close_worker(proc, stderr_file, home_ctx)
 
     threads = [threading.Thread(target=worker_loop, daemon=True) for _ in range(num_workers)]
     try:
@@ -630,7 +650,15 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
         for t in threads:
             t.join()
     finally:
-        isolated_home_ctx.cleanup()
+        with lock:
+            leftover = list(active_workers)
+            active_workers.clear()
+        for proc, stderr_file, home_ctx in leftover:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            close_worker(proc, stderr_file, home_ctx)
 
     # Drain any leftover items if every worker died on startup.
     while not work.empty():
