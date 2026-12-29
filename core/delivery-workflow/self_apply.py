@@ -38,6 +38,7 @@ from apply_review import review as review_gate
 CHECK_TIMEOUT = 3600
 CHECK_TIMEOUT_MAX = 7200
 CHECK_SIGTERM_GRACE = 10.0
+DEFAULT_CHECK_TEST_JOBS = "4"
 STEP_TIMEOUT = 600
 NET_RETRIES = 3
 NET_BACKOFF_S = (2.0, 4.0)
@@ -287,12 +288,16 @@ def _run_check(
 
     try:
         with os.fdopen(fd, "wb") as log_fh:
+            check_env = os.environ.copy()
+            if not check_env.get("LOOME_TEST_JOBS", "").strip():
+                check_env["LOOME_TEST_JOBS"] = DEFAULT_CHECK_TEST_JOBS
             proc = subprocess.Popen(
                 argv,
                 cwd=str(cwd) if cwd is not None else None,
                 stdin=subprocess.DEVNULL,
                 stdout=log_fh,
                 stderr=subprocess.STDOUT,
+                env=check_env,
                 start_new_session=True,
             )
         try:

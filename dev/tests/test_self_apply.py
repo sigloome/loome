@@ -993,5 +993,32 @@ class ReviewTests(Base):
         self.assertEqual(self.stub.launches()[0]["model"], "review-tier-model")
 
 
+class RunCheckEnvTests(unittest.TestCase):
+    """`_run_check` caps `LOOME_TEST_JOBS` by default without overriding an explicit caller value."""
+
+    def _child_test_jobs(self) -> str:
+        rc, output, timed_out = self_apply._run_check(
+            [sys.executable, "-c", "import os; print(os.environ.get('LOOME_TEST_JOBS', '<UNSET>'))"],
+            timeout=10,
+        )
+        self.assertFalse(timed_out)
+        self.assertEqual(rc, 0, output)
+        return output.strip()
+
+    def test_run_check_defaults_loome_test_jobs_when_unset_or_blank(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("LOOME_TEST_JOBS", None)
+            self.assertEqual(self._child_test_jobs(), "4")
+
+        for blank in ("", "  "):
+            with self.subTest(blank=blank), mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": blank}):
+                self.assertEqual(self._child_test_jobs(), "4")
+
+    def test_run_check_preserves_explicit_loome_test_jobs(self):
+        for explicit in ("6", "2"):
+            with self.subTest(explicit=explicit), mock.patch.dict(os.environ, {"LOOME_TEST_JOBS": explicit}):
+                self.assertEqual(self._child_test_jobs(), explicit)
+
+
 if __name__ == "__main__":
     unittest.main()
