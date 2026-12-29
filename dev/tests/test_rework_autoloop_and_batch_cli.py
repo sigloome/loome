@@ -717,6 +717,62 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertNotIn("auto_accept", ap)
         self.assertIn("review_malformed", ap.get("reconciler_attempts") or {})
 
+        # Freshly exhausted `review_malformed` with current `escalated_generation` must stay open on the next tick
+        branch_fresh = "autopilot/IT-fresh-rm"
+        tip_fresh = _create_feature_branch(repo, branch_fresh, filename="fresh_rm.txt")
+        fresh_target = [{"name": "loome", "repo": str(repo), "branch": branch_fresh, "base": base_sha, "base_branch": "main"}]
+        fresh_env_health = autopilot._probe_targets_env_health(self.sr, fresh_target)
+        fresh_gen = autopilot._delivery_generation(fresh_target, env_health_map=fresh_env_health)
+        self.store.create_run(
+            "run-rm-fresh",
+            kind="background",
+            status="ready",
+            work_item_ref="IT-fresh-rm",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "gone-wt-rm-fresh"),
+            branch=branch_fresh,
+            start_args={
+                "autopilot": {
+                    "item": {"id": "IT-fresh-rm", "alias": "IT-fresh-rm", "title": "Fresh malformed", "repos": ["loome"]},
+                    "repo": str(repo),
+                    "base": base_sha,
+                    "base_branch": "main",
+                    "branch": branch_fresh,
+                    "processed": "ready",
+                    "cleaned": True,
+                    "brought_back_shas": {str(repo): tip_fresh},
+                    "auto_accept": {
+                        "last_code": "review_malformed",
+                        "escalated_reason": "fetch_retries_exhausted",
+                        "escalated_generation": fresh_gen,
+                    },
+                },
+            },
+        )
+        h4_fresh = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Branch ready for IT-fresh-rm",
+            body="It was not applied automatically: review_malformed",
+            choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-rm-fresh", "failure_code": "review_malformed"},
+            gate="H4",
+            human_review_required=True,
+            work_item_id="IT-fresh-rm",
+            run_id="run-rm-fresh",
+            now=NOW - dt.timedelta(minutes=5),
+        )
+        out_fresh = autopilot.tick(
+            self.sr,
+            now=NOW + dt.timedelta(minutes=1),
+            reader=self.reader,
+            sched_cfg=SCHED,
+            hitl_ctx={"outlets": []},
+            launcher=lambda _a, _r: 0,
+            resolve_repo=lambda name: repo if name == "loome" else None,
+        )
+        self.assertEqual(hitl.get(self.sr, h4_fresh["id"])["status"], "open", out_fresh)
+        self.assertFalse(any(r.get("run_id") == "run-rm-fresh" for r in out_fresh["requeued"]), out_fresh)
+
     def test_main_not_synced_auto_heals_ff_and_fails_closed_on_ahead_diverged_dirty(self) -> None:
         self.assertNotIn("main_not_synced", autopilot._AUTO_ACCEPT_NON_RETRYABLE)
         self.assertIn("main_not_synced", autopilot._AUTO_ACCEPT_ENV_TRANSIENT_CODES)
@@ -828,6 +884,50 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
             ),
             (True, "generation_changed"),
         )
+
+        # Case 4b: transient `fetch_failed` during main_not_synced heal keeps retry_backoff (no immediate H4)
+        self.store.create_run(
+            "run-mns-fetch",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-mns-fetch",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "gone-mns-fetch"),
+            branch=branch_dirty,
+            start_args={
+                "autopilot": {
+                    "item": {"id": "WI-mns-fetch", "alias": "WI-mns-fetch", "title": "Fetch fail main", "repos": ["loome"]},
+                    "repo": str(repo2),
+                    "base": local_head,
+                    "base_branch": "main",
+                    "branch": branch_dirty,
+                    "outcome": run_outcome.clean({"outcome": "done", "summary": "done", "done": ["x"], "left": [], "needs": []}),
+                    "brought_back_shas": {str(repo2): tip_dirty},
+                },
+            },
+        )
+        fetch_row = self.store.get_run("run-mns-fetch")
+        fetch_sa = autopilot._sa(fetch_row)
+        fetch_ap = autopilot._ap(fetch_sa)
+        out_fetch: dict = {"items_opened": [], "warnings": [], "closed_questions": [], "requeued": []}
+        with mock.patch.object(
+            autopilot,
+            "_auto_heal_main_not_synced",
+            return_value={"ok": False, "code": "fetch_failed", "detail": "network unreachable"},
+        ):
+            handled_fetch = autopilot._settle_self_apply_result(
+                self.sr, self.store, autopilot._Items(self.sr, {}, NOW),
+                fetch_row, fetch_sa, fetch_ap,
+                {"enabled": True, "auto_continue": {"enabled": True, "max_attempts": 3}},
+                out_fetch, NOW, None,
+                target_dirty, [target_dirty],
+                {"ok": False, "code": "main_not_synced", "detail": "differ"},
+                None, [], False,
+            )
+        self.assertTrue(handled_fetch, out_fetch)
+        aa_fetch = (self.store.get_run("run-mns-fetch")["start_args"]["autopilot"].get("auto_accept") or {})
+        self.assertTrue(aa_fetch.get("next_retry_at"))
+        self.assertNotIn("escalated_reason", aa_fetch)
+        self.assertEqual(out_fetch["items_opened"], [])
         self.assertEqual(dirty_ap["auto_accept"]["escalated_reason"], "main_sync_failed:main_dirty")
 
         # End-to-end reconciler on historical main_not_synced H4
@@ -1487,6 +1587,77 @@ class CrossProjectWorkItemsTests(BaseIsolatedTest):
             self.assertEqual(dup_app["items"][0]["id"], new_ws_id)
             self.assertTrue(dup_app["items"][0]["duplicate_ref"])
 
+        # apply_all(), auto_dedup_structural(), and archive_stale() on `demo-workspace`
+        # must NOT mutate, dedup, or archive `project="loome"` items.
+        shared_url = "https://git.example.invalid/org/repo/-/issues/4242"
+        loome_rule_res = q_loome.add(SimpleNamespace(
+            source="manual", ref="loome-mut-1", title="Loome shared link item", summary="loome",
+            bucket="work", type="improvement", kind="improvement", repo=["loome"],
+            priority=None, requester="owner", assignee=None, link=[shared_url],
+            received_at="2020-01-01T00:00:00Z", due=None, trigger=None, by="tester",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        ws_rule_res = q_ws.add(SimpleNamespace(
+            source="manual", ref="ws-mut-1", title="Workspace shared link item", summary="ws",
+            bucket="work", type="improvement", kind="improvement", repo=["demo_service"],
+            priority=None, requester="owner", assignee=None, link=[shared_url],
+            received_at="2020-01-01T00:00:00Z", due=None, trigger=None, by="tester",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        loome_sug_res = q_loome.add(SimpleNamespace(
+            source="manual", ref="loome-sug-stale", title="Old loome suggestion", summary="stale",
+            bucket="suggestion", type="improvement", kind="improvement", repo=["loome"],
+            priority="P3", requester="owner", assignee=None, link=[],
+            received_at="2020-01-01T00:00:00Z", due=None, trigger=None, by="tester",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        q_ws_rules = work_items_mod.WorkItems(
+            db,
+            "demo-workspace",
+            {
+                "schema_version": 2,
+                "owner": "owner",
+                "rules": [
+                    {
+                        "id": "r-ws-auto",
+                        "when": {"source": ["manual"]},
+                        "then": {"priority": "P1", "action": "accept"},
+                    }
+                ],
+            },
+        )
+        applied_rules = q_ws_rules.apply_all()
+        applied_ids = {r["id"] for r in applied_rules}
+        self.assertIn(ws_rule_res["id"], applied_ids)
+        self.assertNotIn(loome_rule_res["id"], applied_ids)
+        loome_after_rules, _ = q_loome.load(loome_rule_res["id"])
+        self.assertEqual(loome_after_rules["status"], "intake")
+
+        # auto_dedup_structural on demo-workspace must NOT cross-dedup against loome item sharing the same URL
+        deduped_ws = q_ws_rules.auto_dedup_structural()
+        self.assertEqual(deduped_ws, [])
+        loome_after_dedup, _ = q_loome.load(loome_rule_res["id"])
+        self.assertEqual(loome_after_dedup["status"], "intake")
+
+        # archive_stale on demo-workspace must NOT archive loome suggestions
+        archived_ws = q_ws_rules.archive_stale(
+            bucket="suggestion", days=1, by="tester", dry_run=False,
+            now_dt=NOW + dt.timedelta(days=3650),
+        )
+        archived_ids = {r["id"] for r in archived_ws["archived"]}
+        self.assertNotIn(loome_sug_res["id"], archived_ids)
+        loome_sug_after, _ = q_loome.load(loome_sug_res["id"])
+        self.assertEqual(loome_sug_after["status"], "intake")
+
 
 class HitlBatchRecommendCliTests(BaseIsolatedTest):
     """[D-ad2f1c9b] CLI `delivery.py hitl batch-recommend` dry-run, apply, safety guards, CAS, audit trail."""
@@ -1972,6 +2143,63 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             now=NOW,
         )
 
+        # 2c. Legacy work_item recommending irreversible `decline` or `duplicate` without payload.choice_effects -> MUST BE SKIPPED
+        h_wi_decline = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Legacy decline recommendation",
+            body="Suggested: decline",
+            choices=["accept", "decline"],
+            recommended="decline",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "blocked": {},
+                "repos": ["loome"],
+            },
+            now=NOW,
+        )
+        h_wi_duplicate = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Legacy duplicate recommendation",
+            body="Suggested: duplicate",
+            choices=["accept", "duplicate"],
+            recommended="duplicate",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "blocked": {},
+                "repos": ["loome"],
+            },
+            now=NOW,
+        )
+
+        # 2d. work_item carrying open payload.questions without origin.inputs -> MUST BE SKIPPED
+        h_wi_questions = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Accept with unanswered questions",
+            body="Suggested: accept",
+            choices=["accept", "defer"],
+            recommended="accept",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "blocked": {},
+                "repos": ["loome"],
+            },
+            payload={
+                "kind": "work_item_triage",
+                "questions_open": True,
+                "questions": [{"id": "q1", "question": "Confirm scope?"}],
+            },
+            now=NOW,
+        )
+
         # 3. Eligible telemetry_cluster record -> applied with batch_recommend audit meta
         tel_res = q.add(SimpleNamespace(
             source="telemetry", ref="tel-br-1", title="[tool_error] test noise", summary="Noise event",
@@ -2136,6 +2364,9 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         skipped = {s["id"]: s["reason"] for s in ddata["skipped"]}
         self.assertEqual(skipped[h_wi_blocked["id"]], "decision_blocked:needs_repro")
         self.assertEqual(skipped[h_wi_inputs["id"]], "missing_inputs:priority")
+        self.assertEqual(skipped[h_wi_decline["id"]], "irreversible")
+        self.assertEqual(skipped[h_wi_duplicate["id"]], "irreversible")
+        self.assertEqual(skipped[h_wi_questions["id"]], "unhandled_questions")
         self.assertEqual(skipped[h_tel_nonrev["id"]], "irreversible")
         self.assertEqual(skipped[h_h4["id"]], "acceptance_requires_human")
         self.assertEqual(skipped[h_chat["id"]], "external_outbound_reply")
@@ -2213,7 +2444,8 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertIn("demo_service", al_sb)
 
         for refused_id in (
-            h_wi_blocked["id"], h_wi_inputs["id"], h_tel_nonrev["id"], h_h4["id"], h_chat["id"], h_fe["id"],
+            h_wi_blocked["id"], h_wi_inputs["id"], h_wi_decline["id"], h_wi_duplicate["id"],
+            h_wi_questions["id"], h_tel_nonrev["id"], h_h4["id"], h_chat["id"], h_fe["id"],
             h_unknown_rec["id"], h_deferred["id"], h_tel_multi["id"], h_tel_unscoped["id"],
         ):
             self.assertEqual(hitl.get(self.sr, refused_id)["status"], "open", refused_id)

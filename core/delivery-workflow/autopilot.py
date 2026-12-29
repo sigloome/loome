@@ -3601,6 +3601,8 @@ def _recreate_branch_workspace(
     sa.setdefault("task_type", "implement")
     sa.setdefault("timeout", DEV_TIMEOUT)
     ap["repos"] = cloned_entries
+    ap.pop("repo", None)
+    ap.pop("clone", None)
     return str(wt_dir), cloned_entries
 
 
@@ -5454,23 +5456,29 @@ def _is_protected_escalated_reason(escalated_reason: Any) -> bool:
     return str(escalated_reason).strip().startswith(_PROTECTED_ESCALATION_PREFIXES)
 
 
-def _is_stale_escalated_reason(escalated_reason: str | None, rec_code: str | None) -> bool:
+def _is_stale_escalated_reason(
+    escalated_reason: str | None,
+    rec_code: str | None,
+    *,
+    escalated_generation: str | None = None,
+) -> bool:
     """True when a historical `escalated_reason` on `rec_code` was superseded by newer self-healing rules.
 
-    Never returns True for genuine hard gates, post-merge failures, or explicit human questions."""
+    Never returns True for genuine hard gates, post-merge failures, explicit human questions, or
+    freshly latched `review_malformed` exhaustions that already carry `escalated_generation`."""
     if not rec_code or rec_code not in _RECONCILABLE_STALE_CODES:
         return False
     if rec_code in failure_triage.HARD_GATE_ERROR_CODES:
         return False
     if not escalated_reason:
-        return True
+        return not bool(escalated_generation)
     reason = str(escalated_reason).strip()
     if _is_protected_escalated_reason(reason):
         return False
     if reason in (f"non_retryable:{rec_code}", f"non_recoverable:{rec_code}"):
         return True
     if rec_code == "review_malformed" and reason == "fetch_retries_exhausted":
-        return True
+        return not bool(escalated_generation)
     if rec_code == "rebase_conflict" and reason in (
         "rebase_base_missing_target",
         "head_code:head_unreadable",
@@ -5517,7 +5525,16 @@ def _auto_heal_main_not_synced(
         problem = _verify_clean_main()
         if problem is not None:
             return problem
-        fetched = _git(repo_path, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "origin", "main", timeout=120)
+        fetched = _git(
+            repo_path,
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            "--no-recurse-submodules",
+            "origin",
+            "+refs/heads/main:refs/remotes/origin/main",
+            timeout=120,
+        )
         if fetched is None or fetched.returncode != 0:
             detail = (fetched.stderr or fetched.stdout or "fetch failed").strip()[:200] if fetched else "fetch failed"
             return {"ok": False, "code": "fetch_failed", "detail": detail}
@@ -5792,8 +5809,13 @@ def _reconcile_historical_stalls(
         rec_code = _h4_failure_code(item)
         if rec_code not in _RECONCILABLE_STALE_CODES:
             continue
-        escalated_reason = (ap.get("auto_accept") or {}).get("escalated_reason")
-        if not _is_stale_escalated_reason(escalated_reason, rec_code):
+        aa_state_row = ap.get("auto_accept") or {}
+        escalated_reason = aa_state_row.get("escalated_reason")
+        if not _is_stale_escalated_reason(
+            escalated_reason,
+            rec_code,
+            escalated_generation=aa_state_row.get("escalated_generation"),
+        ):
             continue
         targets = _h4_target_entries(row, ap, resolve_repo=resolve_repo)
         if not targets or _all_branches_merged_into_base(targets):
@@ -11344,7 +11366,7 @@ def _settle_self_apply_result(
             heal_failed: dict | None = None
             if failure_res.get("code") == "main_not_synced" and target.get("repo"):
                 heal = _auto_heal_main_not_synced(target["repo"], sr=sr)
-                if not heal.get("ok"):
+                if not heal.get("ok") and heal.get("code") != "fetch_failed":
                     heal_failed = heal
             if heal_failed is not None:
                 aa_candidate.pop("next_retry_at", None)

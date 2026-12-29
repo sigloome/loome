@@ -2188,6 +2188,10 @@ class WorkItems:
                             allowed.add(proj.strip())
         return allowed
 
+    def _in_own_project(self, item: dict) -> bool:
+        """True when `item` belongs to this queue's own project (never cross-project `loome`/extra items)."""
+        return not self.project or store_model.matches_project(item, self.project, allow_unscoped=True)
+
     # -- reads
     def all(self) -> list[dict]:
         try:
@@ -2583,7 +2587,7 @@ class WorkItems:
                     target_map[tid] = target
         for existing in self.all():
             if (
-                (not self.project or store_model.matches_project(existing, self.project, allow_unscoped=True))
+                self._in_own_project(existing)
                 and existing.get("source") == norm_source
                 and existing.get("ref") == a.ref
             ):
@@ -2617,7 +2621,7 @@ class WorkItems:
                 raise
             found = [
                 i for i in self.all()
-                if (not self.project or store_model.matches_project(i, self.project, allow_unscoped=True))
+                if self._in_own_project(i)
                 and i.get("source") == norm_source
                 and i.get("ref") == a.ref
             ]
@@ -3611,7 +3615,7 @@ class WorkItems:
     def auto_dedup_structural(self, *, by: str = "autopilot:dedup") -> list[dict]:
         """Scan `intake` work items and auto-dedup any deterministic cross-reference matches."""
         deduped: list[dict] = []
-        all_items = self.all()
+        all_items = [i for i in self.all() if self._in_own_project(i)]
         candidates = list(all_items)
         by_id = {c["_id"]: c for c in candidates}
         new_items = [
@@ -4792,6 +4796,8 @@ class WorkItems:
             raise WorkItemError("--days is out of range", "usage") from exc
         candidates: list[dict] = []
         for item in self.all():
+            if not self._in_own_project(item):
+                continue
             ib = item.get("bucket") or DEFAULT_BUCKET
             if bucket != "all" and ib != bucket:
                 continue
@@ -4986,7 +4992,7 @@ class WorkItems:
             raise WorkItemError("apply-rules needs a rules file (config paths.intake_rules or --rules)", "usage")
         changed = []
         for item in self.all():
-            if item["status"] != "intake":
+            if not self._in_own_project(item) or item["status"] != "intake":
                 continue
 
             def fn(cur):
@@ -5071,7 +5077,7 @@ class WorkItems:
         existing_by_ref = {
             (i.get("source"), i.get("ref")): i
             for i in self.all()
-            if not self.project or store_model.matches_project(i, self.project, allow_unscoped=True)
+            if self._in_own_project(i)
         }
         source_summaries: list[dict] = []
         results_items: list[dict] = []

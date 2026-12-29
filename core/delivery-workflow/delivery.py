@@ -3596,10 +3596,10 @@ def _derive_hitl_scope(
 
     wi_project = wi_data.get("project") if isinstance(wi_data.get("project"), str) else None
     wi_lane = wi_data.get("lane") if isinstance(wi_data.get("lane"), str) else None
-    repos_set = set(repos)
+    repos_set = {r.lower() for r in repos}
     if (
-        wi_project == "loome"
-        or wi_lane == "harness"
+        (wi_project and wi_project.lower() == "loome")
+        or (wi_lane and wi_lane.lower() == "harness")
         or (repos_set and repos_set <= {"loome"})
         or ("loome" in repos_set and repos_set <= {"loome", "loome-workspace"})
     ):
@@ -3739,6 +3739,10 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
     if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
         if rec_choice not in work_items.DECISIONS:
             return False, "invalid_recommended", None
+        if rec_choice in ("decline", "duplicate"):
+            return False, "irreversible", None
+        if (payload or {}).get("questions_open") is True or bool((payload or {}).get("questions")):
+            return False, "unhandled_questions", None
         blocked = origin.get("blocked")
         if isinstance(blocked, dict) and rec_choice in blocked:
             return False, f"decision_blocked:{blocked[rec_choice]}", None

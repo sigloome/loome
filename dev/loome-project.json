@@ -222,6 +222,8 @@
           {"from": "core/handoff/hitl\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},
           {"from": "core/workflow/failure_triage\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},
           {"from": "dev/tests/test_hitl_noise_cleanup\\.py", "to": "dev/tests/test_hitl_noise_cleanup.py"},
+          {"from": "core/delivery-workflow/(autopilot|delivery|work_items)\\.py", "to": "dev/tests/test_rework_autoloop_and_batch_cli.py"},
+          {"from": "dev/tests/test_rework_autoloop_and_batch_cli\\.py", "to": "dev/tests/test_rework_autoloop_and_batch_cli.py"},
           {"from": "core/delivery-workflow/autopilot\\.py", "to": "dev/tests/test_autopilot_save.py"},
           {"from": "core/delivery-workflow/(run_outcome|autopilot|quota_runs)\\.py", "to": "dev/tests/test_run_outcome.py"},
           {"from": "core/handoff/hitl\\.py", "to": "dev/tests/test_run_outcome.py"},
