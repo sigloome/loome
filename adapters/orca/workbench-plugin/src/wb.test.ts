@@ -2531,6 +2531,7 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
   assert.match(wiHtml, /\.cards\s*\{[^}]*padding:\s*0\s+16px\s+48px/)
   assert.match(wiHtml, /\.card-group\s*>\s*\.ghead\s*\{[^}]*top:\s*0;\s*margin:\s*0\s+-16px\s+10px/)
   assert.match(wiHtml, /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.tile\[data-s=running\]\s+\.tbar::after/)
+  assert.match(wiHtml, /@media\s*\(max-width:\s*1100px\)\s*\{[\s\S]*?\.app\.detail-open:not\(\.layout-graph\)\s+\.detail\s*\{\s*display:\s*block/)
   assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.main\s*\{\s*grid-template-columns:\s*minmax\(0,\s*1fr\)/)
   assert.match(wiHtml, /@media\s*\(max-width:\s*680px\)\s*\{[\s\S]*?\.app\.layout-card\s+\.detail\s*\{\s*width:\s*100%/)
 
