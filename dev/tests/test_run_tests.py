@@ -453,5 +453,125 @@ class DefaultJobsAndNiceTests(unittest.TestCase):
         self.assertFalse(Path(second["home"]).exists())
 
 
+class TestSlotIntegrationTests(ParallelRunnerTests):
+    """[WI-71bd4285] Integration tests for global flock test-slot pool in dev/run_tests.py (D-e9f65958)."""
+
+    def make_slotted_tree(self, files: dict[str, str]) -> Path:
+        root = self.make_tree(files)
+        wf_dir = root / "core" / "workflow"
+        wf_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy(REPO / "core" / "workflow" / "test_tokens.py", wf_dir / "test_tokens.py")
+        return root
+
+    def test_slotted_default_jobs_capped_and_env_override_preserved(self):
+        from unittest import mock
+        with mock.patch.object(run_tests.os, "cpu_count", return_value=18):
+            with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_MAX_SLOTS": "2"}, clear=False):
+                run_tests.os.environ.pop("LOOME_TEST_JOBS", None)
+                self.assertEqual(run_tests.default_jobs(slotted=True), 4)
+                self.assertEqual(run_tests.default_jobs(slotted=False), 8)
+            with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_MAX_SLOTS": "2", "LOOME_TEST_JOBS": "6"}):
+                self.assertEqual(run_tests.default_jobs(slotted=True), 6)
+
+    def test_worker_receives_slot_held_and_nested_run_does_not_deadlock(self):
+        """[WI-71bd4285] Spike 2: nested dev/run_tests.py inside a worker succeeds even when K=1 is full."""
+        import os
+        slot_dir = Path(tempfile.mkdtemp(prefix="loome-nested-slot-")).resolve()
+        self.addCleanup(shutil.rmtree, slot_dir, True)
+        root = self.make_slotted_tree({
+            "dev/tests/test_inner.py": (
+                "import os, unittest\n"
+                "class Inner(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(os.environ.get('LOOME_TEST_SLOT_HELD'), '1')\n"
+            ),
+            "dev/tests/test_outer.py": (
+                "import os, subprocess, sys, unittest\n"
+                "from pathlib import Path\n"
+                "class Outer(unittest.TestCase):\n"
+                "    def test_nested_runner(self):\n"
+                "        self.assertEqual(os.environ.get('LOOME_TEST_SLOT_HELD'), '1')\n"
+                "        runner = Path.cwd() / 'dev' / 'run_tests.py'\n"
+                "        r = subprocess.run(\n"
+                "            [sys.executable, '-B', str(runner), '--files', 'dev/tests/test_inner.py', '--jobs', '1'],\n"
+                "            capture_output=True, text=True, timeout=10,\n"
+                "        )\n"
+                "        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)\n"
+                "        self.assertIn('OK', r.stdout)\n"
+            ),
+        })
+        env = dict(
+            os.environ,
+            LOOME_TEST_SLOT_DIR=str(slot_dir),
+            LOOME_TEST_MAX_SLOTS="1",
+            LOOME_TEST_SLOT_WAIT_TIMEOUT="2.0",
+        )
+        env.pop("LOOME_TEST_SLOT_HELD", None)
+        env.pop("LOOME_NO_TEST_SLOT", None)
+        r = self.run_runner(root, "--files", "dev/tests/test_outer.py", "--jobs", "1", env=env)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Ran 1 test in ", r.stdout)
+        self.assertIn("\nOK\n", r.stdout)
+
+    def test_no_slot_flag_and_env_bypass_full_pool(self):
+        import os
+        slot_dir = Path(tempfile.mkdtemp(prefix="loome-noslot-")).resolve()
+        self.addCleanup(shutil.rmtree, slot_dir, True)
+        root = self.make_slotted_tree({
+            "dev/tests/test_pass.py": (
+                "import unittest\n"
+                "class P(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertTrue(True)\n"
+            ),
+        })
+        sys.path.insert(0, str(REPO / "core" / "workflow"))
+        import test_tokens
+        base_env = dict(
+            os.environ,
+            LOOME_TEST_SLOT_DIR=str(slot_dir),
+            LOOME_TEST_MAX_SLOTS="1",
+            LOOME_TEST_SLOT_WAIT_TIMEOUT="0.15",
+        )
+        base_env.pop("LOOME_TEST_SLOT_HELD", None)
+        base_env.pop("LOOME_NO_TEST_SLOT", None)
+        with test_tokens.acquire_test_slot(slot_dir=slot_dir, max_slots=1, env={}):
+            # Without bypass: times out cleanly with non-zero exit and single wait notice.
+            r_wait = self.run_runner(root, "--jobs", "1", env=base_env)
+            self.assertEqual(r_wait.returncode, 1, r_wait.stdout + r_wait.stderr)
+            self.assertIn("waiting for test slot (1/1 busy", r_wait.stderr)
+            self.assertIn("timed out", r_wait.stderr)
+
+            # With --no-slot: bypasses pool and passes.
+            r_flag = self.run_runner(root, "--no-slot", "--jobs", "1", env=base_env)
+            self.assertEqual(r_flag.returncode, 0, r_flag.stdout + r_flag.stderr)
+
+            # With LOOME_NO_TEST_SLOT=1: bypasses pool and passes.
+            env_bypass = dict(base_env, LOOME_NO_TEST_SLOT="1")
+            r_env = self.run_runner(root, "--jobs", "1", env=env_bypass)
+            self.assertEqual(r_env.returncode, 0, r_env.stdout + r_env.stderr)
+
+    def test_symlink_slot_dir_fails_closed(self):
+        import os
+        base = Path(tempfile.mkdtemp(prefix="loome-slot-symlink-")).resolve()
+        self.addCleanup(shutil.rmtree, base, True)
+        real_dir = base / "real"
+        real_dir.mkdir()
+        link_dir = base / "link"
+        link_dir.symlink_to(real_dir)
+        root = self.make_slotted_tree({
+            "dev/tests/test_pass.py": (
+                "import unittest\n"
+                "class P(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertTrue(True)\n"
+            ),
+        })
+        env = dict(os.environ, LOOME_TEST_SLOT_DIR=str(link_dir), LOOME_TEST_MAX_SLOTS="2")
+        env.pop("LOOME_TEST_SLOT_HELD", None)
+        env.pop("LOOME_NO_TEST_SLOT", None)
+        r = self.run_runner(root, "--jobs", "1", env=env)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("symlink", r.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

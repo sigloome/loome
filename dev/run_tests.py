@@ -21,6 +21,7 @@ sys.dont_write_bytecode = True
 
 import argparse  # noqa: E402
 import contextlib  # noqa: E402
+import importlib.util  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
@@ -62,6 +63,22 @@ STATIC_GUARDRAILS = (
     "dev/tests/test_always_on_rules.py",
 )
 HOST_HOME_VARS = ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")
+_TEST_TOKENS_PATH = Path(__file__).resolve().parents[1] / "core" / "workflow" / "test_tokens.py"
+
+
+def _load_test_tokens():
+    if not _TEST_TOKENS_PATH.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("loome_test_tokens", _TEST_TOKENS_PATH)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_test_tokens = _load_test_tokens()
 
 
 # -- glob & git helpers (same semantics as core/delivery-workflow/testing.py)
@@ -469,17 +486,19 @@ def run_worker(tests_dir: Path) -> int:
 
 # -- coordinator
 
-def default_jobs() -> int:
+def default_jobs(*, slotted: bool = False) -> int:
     cpus = max(1, os.cpu_count() or 4)
     env_val = os.environ.get("LOOME_TEST_JOBS", "").strip()
     if env_val.isascii() and env_val.isdigit():
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))
+    if slotted and _test_tokens is not None:
+        return _test_tokens.slotted_default_jobs(cpus)
     return max(1, min(cpus, 8, max(4, cpus // 2)))
 
 
-def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) -> list[dict]:
+def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int, *, slot_held: bool = False) -> list[dict]:
     if not test_ids:
         return []
     work: queue.Queue[str] = queue.Queue()
@@ -492,13 +511,15 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int) ->
     active_workers: set[tuple[subprocess.Popen, object, tempfile.TemporaryDirectory]] = set()
     script = str(Path(__file__).resolve())
     # Strip ambient loome/git/host-home/external-platform overrides so workers never inherit real state roots or credentials;
-    # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS and LOOME_TEST_DATA_CLI).
+    # keep LOOME_TEST_* knobs (such as LOOME_TEST_JOBS, LOOME_TEST_SLOT_HELD, and LOOME_TEST_DATA_CLI).
     base_worker_env = {
         k: v for k, v in os.environ.items()
         if (not k.startswith(("LOOME_", "GIT_", "GITLAB_", "TAPD_", "EXT_SUITE_")) or k.startswith("LOOME_TEST_"))
         and k not in HOST_HOME_VARS
     }
     base_worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if slot_held:
+        base_worker_env["LOOME_TEST_SLOT_HELD"] = "1"
     num_workers = max(1, min(jobs, len(test_ids)))
 
     def _cleanup_resources(stderr_file, home_ctx) -> None:
@@ -802,6 +823,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     esc_grp.add_argument("--no-escalate", dest="escalate", action="store_false",
                          help="Defer full_triggers/unmapped changes to the batched full suite.")
     p.add_argument("--jobs", "-j", type=int, default=None, help="Number of parallel worker processes.")
+    p.add_argument("--no-slot", dest="no_slot", action="store_true", default=False,
+                   help="Bypass the global flock test-suite slot pool (same as LOOME_NO_TEST_SLOT=1).")
     p.add_argument("--dry-run", "--list", dest="dry_run", action="store_true",
                    help="Print selected test files and exit without running tests.")
     p.add_argument("--timings", action="store_true", help="Print the top 5 slowest tests.")
@@ -823,8 +846,7 @@ def main(argv: list[str] | None = None) -> int:
         print("error: --files and --changed cannot be used together", file=sys.stderr)
         return 2
 
-    jobs = args.jobs if args.jobs is not None else default_jobs()
-    if jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         print("error: --jobs must be >= 1", file=sys.stderr)
         return 2
 
@@ -855,11 +877,23 @@ def main(argv: list[str] | None = None) -> int:
             print(f)
         return 0
 
-    t0 = time.monotonic()
-    test_ids, load_errors = discover_tests(root, tests_dir, selected_files)
-    results = run_parallel(root, tests_dir, test_ids, jobs)
-    elapsed = time.monotonic() - t0
-    return print_report(results, load_errors, elapsed, show_timings=args.timings)
+    def _run_with_lease(slot_acquired: bool) -> int:
+        jobs = args.jobs if args.jobs is not None else default_jobs(slotted=slot_acquired)
+        t0 = time.monotonic()
+        test_ids, load_errors = discover_tests(root, tests_dir, selected_files)
+        results = run_parallel(root, tests_dir, test_ids, jobs, slot_held=slot_acquired)
+        elapsed = time.monotonic() - t0
+        return print_report(results, load_errors, elapsed, show_timings=args.timings)
+
+    if _test_tokens is None:
+        return _run_with_lease(False)
+
+    try:
+        with _test_tokens.acquire_test_slot(bypass=args.no_slot, label="dev/run_tests.py") as lease:
+            return _run_with_lease(lease.acquired)
+    except _test_tokens.TestSlotError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
