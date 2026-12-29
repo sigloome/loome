@@ -597,9 +597,9 @@ def propagate_decision_supersede(
         return {"updated": [], "scanned": 0}
 
     try:
-        all_wis = db.q(kind="work_item", limit=10000)
+        all_wis = db.q(kind="work_item", limit=0)
     except Exception:  # noqa: BLE001 - uninitialized or unrelated store skips cleanly
-        return {"updated": [], "scanned": 0}
+        return {"updated": [], "scanned": 0, "failed": []}
 
     cand_ids = [
         r["id"] for r in all_wis
@@ -608,10 +608,11 @@ def propagate_decision_supersede(
         and (r.get("data") or {}).get("status") in STALE_PROPAGATION_STATES
     ]
     if not cand_ids:
-        return {"updated": [], "scanned": 0}
+        return {"updated": [], "scanned": 0, "failed": []}
 
     full_map = _fetch_records_map(db, cand_ids)
     updated: list[dict] = []
+    failed: list[dict] = []
     for wi_id in cand_ids:
         rec = full_map.get(wi_id)
         if not rec:
@@ -627,12 +628,15 @@ def propagate_decision_supersede(
                 })
         if not matched_entries:
             continue
-        res = _update_work_item_stale_decision(
-            db, wi_id, matched_entries, by=by, invalidate_prep=True, now_iso=ts,
-        )
-        if res is not None:
-            updated.append(res)
-    return {"updated": updated, "scanned": len(cand_ids)}
+        try:
+            res = _update_work_item_stale_decision(
+                db, wi_id, matched_entries, by=by, invalidate_prep=True, now_iso=ts,
+            )
+            if res is not None:
+                updated.append(res)
+        except Exception as exc:  # noqa: BLE001 - isolate per-item conflicts/errors so remaining items still update
+            failed.append({"id": wi_id, "error": f"{type(exc).__name__}: {exc}"})
+    return {"updated": updated, "scanned": len(cand_ids), "failed": failed}
 
 
 def propagate_from_data_write(
@@ -674,16 +678,26 @@ def propagate_from_data_write(
     _PROPAGATION_GUARD.active = True
     try:
         updated: list[dict] = []
+        failed: list[dict] = []
         scanned = 0
         for new_ref, old_refs, relation in tasks:
-            res = propagate_decision_supersede(
-                db, new_decision_ref=new_ref, old_decision_refs=old_refs, relation=relation,
-            )
-            updated.extend(res.get("updated") or [])
-            scanned = max(scanned, int(res.get("scanned") or 0))
-        return {"updated": updated, "scanned": scanned}
-    except Exception:  # noqa: BLE001 - decision writes must never fail due to propagation scan
-        return None
+            try:
+                res = propagate_decision_supersede(
+                    db, new_decision_ref=new_ref, old_decision_refs=old_refs, relation=relation,
+                )
+                updated.extend(res.get("updated") or [])
+                failed.extend(res.get("failed") or [])
+                scanned = max(scanned, int(res.get("scanned") or 0))
+            except Exception as exc:  # noqa: BLE001 - isolate each task so sibling relations still propagate
+                failed.append({
+                    "relation": relation,
+                    "old_decision_refs": list(old_refs),
+                    "error": f"{type(exc).__name__}: {exc}",
+                })
+        out: dict[str, Any] = {"updated": updated, "scanned": scanned}
+        if failed:
+            out["failed"] = failed
+        return out
     finally:
         _PROPAGATION_GUARD.active = False
 
@@ -942,14 +956,29 @@ def reconcile_merged_items(
                         break
             if not hit_commits:
                 continue
+            prev_shas = {
+                str(c["sha"]) for c in (prev_entry.get("matched_commits") or [])
+                if isinstance(c, dict) and c.get("sha")
+            }
+            hit_shas = {str(c["sha"]) for c in hit_commits if isinstance(c, dict) and c.get("sha")}
+            if prev_entry.get("branch") == target_ref and hit_shas <= prev_shas:
+                continue
+            merged_commits = list(hit_commits)
+            seen_c_shas = {c["sha"] for c in merged_commits if c.get("sha")}
+            for old_c in (prev_entry.get("matched_commits") or []):
+                if isinstance(old_c, dict) and old_c.get("sha") and old_c["sha"] not in seen_c_shas:
+                    merged_commits.append(old_c)
+                    seen_c_shas.add(old_c["sha"])
+                    if len(merged_commits) >= 20:
+                        break
             if primary_repo is None:
                 primary_repo = repo_name
             repo_updates[repo_name] = {
                 "branch": target_ref,
                 "target_head": target_head,
-                "matched_commits": hit_commits,
+                "matched_commits": merged_commits,
             }
-            new_hits_flat.extend(hit_commits)
+            new_hits_flat.extend(c for c in hit_commits if c.get("sha") not in prev_shas)
 
         if not repo_updates or primary_repo is None:
             continue
@@ -975,17 +1004,35 @@ def reconcile_merged_items(
                     cur_sd.get("repos")
                     if isinstance(cur_sd, dict) and isinstance(cur_sd.get("repos"), dict)
                     else ({str(cur_sd["repo"]): {"branch": cur_sd.get("branch"),
-                                                 "target_head": cur_sd.get("target_head")}}
+                                                 "target_head": cur_sd.get("target_head"),
+                                                 "matched_commits": list(cur_sd.get("matched_commits") or [])}}
                           if isinstance(cur_sd, dict) and cur_sd.get("repo") else {})
                 )
-                if all(
-                    (cur_repos.get(rk) or {}).get("branch") == rv["branch"]
-                    and (cur_repos.get(rk) or {}).get("target_head") == rv["target_head"]
-                    for rk, rv in _updates.items()
-                ):
+                effective_updates: dict[str, dict] = {}
+                effective_new_shas: list[str] = []
+                for rk, rv in _updates.items():
+                    prev_r = cur_repos.get(rk) or {}
+                    prev_r_shas = {
+                        str(c["sha"]) for c in (prev_r.get("matched_commits") or [])
+                        if isinstance(c, dict) and c.get("sha")
+                    }
+                    rv_shas = {
+                        str(c["sha"]) for c in (rv.get("matched_commits") or [])
+                        if isinstance(c, dict) and c.get("sha")
+                    }
+                    if prev_r.get("branch") == rv["branch"] and (
+                        prev_r.get("target_head") == rv["target_head"] or rv_shas <= prev_r_shas
+                    ):
+                        continue
+                    effective_updates[rk] = rv
+                    effective_new_shas.extend(
+                        str(c["sha"]) for c in (rv.get("matched_commits") or [])
+                        if isinstance(c, dict) and c.get("sha") and str(c["sha"]) not in prev_r_shas
+                    )
+                if not effective_updates:
                     return {"_unchanged": True}
                 stripped = cur.get("auto_start") is True
-                merged_cur = {**cur_repos, **_updates}
+                merged_cur = {**cur_repos, **effective_updates}
                 cur["suspected_done"] = {**_rec, "repos": merged_cur}
                 if stripped:
                     cur["auto_start"] = False
@@ -996,10 +1043,10 @@ def reconcile_merged_items(
                     "by": "autopilot:reconcile-merged",
                     "event": "suspected_done",
                     "repo": _repo,
-                    "repos": sorted(_updates),
+                    "repos": sorted(effective_updates),
                     "branch": _primary["branch"],
                     "target_head": _primary["target_head"][:12],
-                    "commits": [c["sha"] for c in _hits[:5]],
+                    "commits": (effective_new_shas or [c["sha"] for c in _hits])[:5],
                     **({"auto_start_stripped": True} if stripped else {}),
                 })
                 return {"changed": True, "auto_start_stripped": stripped}

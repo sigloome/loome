@@ -438,6 +438,42 @@ class Method1PrepPreInjectionTests(GuardrailBase):
         self.assertFalse(res["closed"])
         self.assertEqual(self.q.load(wi_info["id"])[0]["status"], "needs_info")
 
+    def test_prep_finished_auto_closes_zero_repo_item_when_prep_backfills_repos(self):
+        wi = self.add_wi("zero-repo", "Already shipped no repo", repos=[], status="ready", priority="P2", auto_start=True)
+        launch_basis = work_items.fingerprint(self.q.load(wi["id"])[0])
+        store = RunStore(default_db_path(self.sr))
+        payload = {
+            "type": "feature",
+            "summary": "Discovered repo svc; already implemented in abc1234.",
+            "confidence": "high",
+            "repos": ["svc"],
+            "already_implemented": True,
+            "already_implemented_evidence": "abc1234 (svc/feature.py)",
+            "decision_superseded": [],
+            "questions": [],
+        }
+        store.create_run("r-zero", kind="background", status="ready", work_item_ref=wi["id"],
+                         task_type="research", start_args={
+                             "last_result": {"text": f"```json\n{json.dumps(payload)}\n```", "error": None},
+                             "autopilot": {"prep": {
+                                 "id": wi["id"], "alias": wi["alias"], "label": wi["alias"],
+                                 "status": "ready", "prep_kind": "feature", "title": "Already shipped no repo",
+                                 "repos": [], "basis": launch_basis,
+                             }},
+                         })
+        out = {"warnings": [], "prepped": [], "auto_deduped": [], "auto_closed": [], "stale_decisions": []}
+        autopilot._prep_finished(
+            self.sr, store.get_run("r-zero"), "ready",
+            lambda iid, data: self.q.prep_record(SimpleNamespace(id=iid, data=data, by="autopilot:prep")),
+            out,
+            intake_close_nothing_to_do=lambda iid, **kw: self.q.close_nothing_to_do(iid, **kw),
+        )
+        self.assertEqual(len(out["auto_closed"]), 1)
+        loaded = self.q.load(wi["id"])[0]
+        self.assertEqual(loaded["status"], "done")
+        self.assertEqual(loaded["repos"], ["svc"])
+        self.assertEqual(loaded["reason_code"], work_items.ALREADY_IMPLEMENTED)
+
 
 class Method3DecisionSupersedePropagationTests(GuardrailBase):
     """[M3] Lightweight decision-supersede propagation marks open items stale without auto-closing."""
@@ -610,6 +646,35 @@ class Method3DecisionSupersedePropagationTests(GuardrailBase):
         )
         self.assertIsNone(race_res)
         self.assertTrue(self.q.load(wi_race["id"])[0]["auto_start"])
+
+    def test_propagate_isolates_per_item_and_per_task_errors(self):
+        old_sup = _add_decision(self.db, "Old err sup", decision="v1", legacy=["6.0.0/D-701"])
+        old_rev = _add_decision(self.db, "Old err rev", decision="v1", legacy=["6.0.0/D-702"])
+        new_d = _add_decision(self.db, "New err combined", decision="v2", legacy=["6.0.0/D-703"])
+        wi_bad = self.add_wi("w-bad", "Bad item 6.0.0/D-701", status="ready", priority="P2", auto_start=True)
+        wi_good = self.add_wi("w-good", "Good item 6.0.0/D-701", status="ready", priority="P2", auto_start=True)
+        wi_rev = self.add_wi("w-rev2", "Good item 6.0.0/D-702", status="ready", priority="P2", auto_start=True)
+
+        orig_update = stale_guardrails._update_work_item_stale_decision
+
+        def _flaky_update(db, wi_id, entries, **kw):
+            if wi_id == wi_bad["id"]:
+                raise RuntimeError("simulated conflict on bad work item")
+            return orig_update(db, wi_id, entries, **kw)
+
+        with mock.patch.object(stale_guardrails, "_update_work_item_stale_decision", side_effect=_flaky_update):
+            res = stale_guardrails.propagate_from_data_write(
+                self.db, op="update", kind="decision", record=new_d,
+                payload={"supersedes": [old_sup["id"]], "revises": [old_rev["id"]]},
+            )
+        self.assertIsNotNone(res)
+        updated_ids = {u["id"] for u in res["updated"]}
+        self.assertIn(wi_good["id"], updated_ids)
+        self.assertIn(wi_rev["id"], updated_ids)
+        self.assertFalse(self.q.load(wi_good["id"])[0]["auto_start"])
+        self.assertFalse(self.q.load(wi_rev["id"])[0]["auto_start"])
+        self.assertTrue(self.q.load(wi_bad["id"])[0]["auto_start"])
+        self.assertTrue(any(f["id"] == wi_bad["id"] for f in res.get("failed", [])))
 
 
 class Method4CleanupFollowupTests(TickBase):
@@ -899,6 +964,18 @@ class Method5ReconcileMergedTests(GuardrailBase):
             self.q, resolve_repo=rr, busy_ids={wi_busy["id"]}, apply=True, min_age_hours=24, now_dt=now_dt,
         )
         self.assertEqual(res2["flagged"], [])
+
+        # Advancing target_head with an unrelated commit must NOT re-flag or bump prep_epoch!
+        epoch_before_unrelated = self.q.load(wi_match["id"])[0]["prep_epoch"]
+        hist_before_unrelated = len(self.q.load(wi_match["id"])[0]["history"])
+        self.commit_file(repo, "unrelated.py", "u=1\n", "chore: unrelated maintenance commit")
+        res3 = stale_guardrails.reconcile_merged_items(
+            self.q, resolve_repo=rr, busy_ids={wi_busy["id"]}, apply=True, min_age_hours=24, now_dt=now_dt,
+        )
+        self.assertEqual(res3["flagged"], [])
+        reloaded_after = self.q.load(wi_match["id"])[0]
+        self.assertEqual(reloaded_after["prep_epoch"], epoch_before_unrelated)
+        self.assertEqual(len(reloaded_after["history"]), hist_before_unrelated)
 
     def test_reconcile_merged_cli_dry_run_and_apply_and_config_validation(self):
         repo = self.make_repo("svc")

@@ -4674,10 +4674,16 @@ def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
     arg_list = list(args)
-    non_dry_write = (
-        "--dry-run" not in arg_list
-        and any(tok in ("add", "update", "link") for tok in arg_list[:6])
-    )
+    i = 0
+    while i < len(arg_list):
+        if arg_list[i] == "--db" and i + 1 < len(arg_list):
+            i += 2
+        elif arg_list[i].startswith("--db=") or arg_list[i] == "--no-sync":
+            i += 1
+        else:
+            break
+    subcmd = arg_list[i] if i < len(arg_list) else ""
+    non_dry_write = "--dry-run" not in arg_list and subcmd in ("add", "update", "link")
     if non_dry_write:
         proc = subprocess.run(
             [sys.executable, "-B", str(data_mod.cli_path()), *arg_list],

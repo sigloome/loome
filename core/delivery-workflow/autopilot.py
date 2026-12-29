@@ -8027,7 +8027,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
             else:
                 try:
                     _write_prep_detail(sr, safe_ref, raw, item, prep_data)
-                    intake_prep_record(item["id"], prep_data)
+                    prep_rec = intake_prep_record(item["id"], prep_data)
                     succeeded = True
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
                     superseded_list = prep_data.get("decision_superseded") or []
@@ -8064,6 +8064,12 @@ def _prep_finished(sr: Path, row: dict, status: str,
                             and item.get("status") in ("intake", "ready")
                             and intake_close_nothing_to_do is not None):
                         try:
+                            close_basis = item.get("basis")
+                            if (isinstance(prep_rec, dict)
+                                    and prep_rec.get("pre_basis") == close_basis
+                                    and isinstance(prep_rec.get("prep"), dict)
+                                    and prep_rec["prep"].get("basis")):
+                                close_basis = prep_rec["prep"]["basis"]
                             closed = intake_close_nothing_to_do(
                                 item["id"],
                                 by="autopilot:prep",
@@ -8071,7 +8077,7 @@ def _prep_finished(sr: Path, row: dict, status: str,
                                 evidence=prep_data["already_implemented_evidence"],
                                 allowed_statuses=("intake", "ready"),
                                 reject_stale_decision=True,
-                                expected_basis=item.get("basis"),
+                                expected_basis=close_basis,
                             )
                             if closed and closed.get("closed") is not False:
                                 auto_closed = True

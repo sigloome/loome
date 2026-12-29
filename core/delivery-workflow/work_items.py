@@ -4548,6 +4548,7 @@ class WorkItems:
                 raise WorkItemError("a ready item is already decided: digest decision and priority must be empty",
                                     "usage")
             ts = dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+            pre_basis = fingerprint(item)
             hist_entry: dict[str, object] = {"at": ts, "by": by, "event": "prep_recorded"}
             backfilled = False
             if data.get("repos") and not item.get("repos"):
@@ -4565,7 +4566,8 @@ class WorkItems:
             prep.update(at=ts, by=by, host=socket.gethostname(), basis=fingerprint(item))
             item["prep"] = prep
             item["history"].append(hist_entry)
-            return {**ident(item), "status": item["status"], "prep_state": "fresh", "prep": prep}
+            return {**ident(item), "status": item["status"], "prep_state": "fresh",
+                    "pre_basis": pre_basis, "prep": prep}
 
         return self.mutate(a.id, fn)
 
