@@ -95,14 +95,17 @@ def _default_env_rules_path() -> tuple[Path | None, bool]:
         return None, False
     if isinstance(person, str) and person.strip():
         cand = Path(person) / "intake-rules.json"
-        if cand.is_file():
-            return cand, False
+        try:
+            if cand.is_file():
+                return cand, False
+        except (OSError, ValueError):
+            pass
     try:
         landed = install_ext.person_dir(scope_root) / "intake-rules.json"
+        if landed.is_file():
+            return landed, False
     except (OSError, ValueError):
         return None, False
-    if landed.is_file():
-        return landed, False
     return None, False
 
 

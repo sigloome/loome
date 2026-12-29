@@ -767,7 +767,7 @@ def workflow_checks(scope: Scope, code_root: Path | None = None) -> tuple[list[s
                             problems.append(
                                 f"workflow ({ir_path}): unsupported schema_version {sv!r} (expected 1 or 2)"
                             )
-                    if "actor_aliases" in ir_data and ir_data["actor_aliases"] is not None:
+                    if "actor_aliases" in ir_data:
                         aa = ir_data["actor_aliases"]
                         if not isinstance(aa, dict) or not all(
                             isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
