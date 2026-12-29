@@ -834,6 +834,16 @@ class DeliveryAuditTests(unittest.TestCase):
         self._add_run("run-landed-rework", branch="autopilot/WI-landed-blk", ap={"repo": str(repo)})
         self._add_h4("run-landed-rework", answer="rework", consumed=False)
 
+        # 26. Multi-repo with worktree=None, all parent branches absent, but standalone clone unmerged -> NOT GHOST/Tier 1.
+        self._add_run(
+            "run-multi-ghost-clone-unmerged",
+            ap={
+                "repos": [
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-clone-unm", "clone": str(unmerged_clone)},
+                ],
+            },
+        )
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -889,6 +899,8 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-landed-rework"]["primary_drift"], "ALL_TARGETS_LANDED")
         self.assertEqual(by_run["run-landed-rework"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-landed-rework"]["recommended_action"], "owner_review_blocked_archive")
+        self.assertNotEqual(by_run["run-multi-ghost-clone-unmerged"]["primary_drift"], "GHOST_OR_EMPTY")
+        self.assertEqual(by_run["run-multi-ghost-clone-unmerged"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")

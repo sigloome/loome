@@ -351,6 +351,7 @@ def _classify_run_record(
     repo_infos = info.get("repo_infos") or []
     all_repos_resolved = bool(info.get("all_repos_resolved", True))
     has_clone_unmerged = any(bool(ri.get("clone_unmerged")) for ri in repo_infos)
+    has_any_clone = bool(info.get("wt_exists")) or any(bool(t["clone_exists"]) for t in targets)
     is_self_applied = bool(ap.get("applied"))
     all_landed = bool(
         all_repos_resolved
@@ -358,7 +359,7 @@ def _classify_run_record(
         and not has_clone_unmerged
         and (
             (present_targets and len(landed_targets) == len(present_targets) and not unmerged_targets)
-            or (is_self_applied and not present_targets and not info.get("wt_exists"))
+            or (is_self_applied and not present_targets and not has_any_clone)
         )
     )
     partial_landed = bool(info["multi"] and landed_targets and unmerged_targets)
@@ -406,6 +407,8 @@ def _classify_run_record(
     is_ghost = bool(
         (info.get("classification") == "ghost"
          or (not info.get("branch") and not info.get("wt_exists") and info.get("repo") is None and not info["multi"]))
+        and not has_clone_unmerged
+        and not has_any_clone
         and (env_code is None or work_settled)
     )
 
@@ -517,7 +520,7 @@ def _classify_run_record(
         )
         if (
             not present_targets
-            and not info.get("wt_exists")
+            and not has_any_clone
             and head_matches
             and env_code is None
             and not accepted_blocked
