@@ -654,19 +654,6 @@ def _maintenance_view(raw: dict | None, now: dt.datetime | None = None,
 WEIGHT_BG = 1
 WEIGHT_SELF_APPLY = 1
 WEIGHT_FULL_SUITE = 2
-TASKPOLICY_BIN = "/usr/sbin/taskpolicy"
-SYNC_BUDGET_PHASES = ("telemetry_triage", "ready_reconcile", "branch_sync", "worktree_gc", "evolve")
-
-
-def _maintenance_qos_cmd(cmd: list[str], cfg: dict | None = None) -> list[str]:
-    """Prefix deferrable maintenance subprocess argv with `/usr/sbin/taskpolicy -b` on macOS.
-
-    BG runs and `self_apply` stay on `nice +10` without `taskpolicy -b` (preserving D-66b2d77d throughput).
-    """
-    enabled = True if cfg is None else bool(cfg.get("maintenance_qos", True))
-    if enabled and sys.platform == "darwin" and os.path.isfile(TASKPOLICY_BIN) and os.access(TASKPOLICY_BIN, os.X_OK):
-        return [TASKPOLICY_BIN, "-b", *cmd]
-    return list(cmd)
 
 
 def _read_active_batched_full_suites(sr: Path, now: dt.datetime | None = None) -> list[dict]:
@@ -709,7 +696,9 @@ def _compute_budget(
     if isinstance(override, int) and not isinstance(override, bool) and override >= 1:
         total = override
     else:
-        total = max(int(bg_limit), 1)
+        sa_cfg = (cfg or {}).get("self_apply") if isinstance(cfg, dict) else None
+        sa_max = int(sa_cfg.get("max_parallel") or 1) if isinstance(sa_cfg, dict) else 1
+        total = max(int(bg_limit), sa_max, 1)
     bg = max(0, int(bg_running))
     sa = max(0, int(self_apply_count))
     fs = max(0, int(full_suite_count))
@@ -740,14 +729,25 @@ def _admission_state(admission_payload: dict | None, budget: dict | None) -> str
     return "ok"
 
 
-def _refresh_out_budget(out: dict, *, self_apply_count: int | None = None, full_suite_delta: int = 0) -> None:
+def _refresh_out_budget(
+    out: dict,
+    *,
+    bg_running: int | None = None,
+    self_apply_count: int | None = None,
+    full_suite_count: int | None = None,
+    full_suite_delta: int = 0,
+) -> None:
     """Update `out['budget']` and `out['admission']['state']` in-place when budget tracking is active."""
     b = out.get("budget")
     if not isinstance(b, dict):
         return
+    if bg_running is not None:
+        b["bg"] = max(0, int(bg_running))
     if self_apply_count is not None:
         b["self_apply"] = max(0, int(self_apply_count))
-    if full_suite_delta:
+    if full_suite_count is not None:
+        b["full_suite"] = max(0, int(full_suite_count))
+    elif full_suite_delta:
         b["full_suite"] = max(0, int(b.get("full_suite") or 0) + int(full_suite_delta))
     b["used"] = (
         int(b.get("bg") or 0) * WEIGHT_BG
@@ -10809,13 +10809,8 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
                                 _budget_now = out.get("budget")
-                                _explicit_wb = (
-                                    isinstance((cfg or {}).get("weight_budget"), int)
-                                    and not isinstance((cfg or {}).get("weight_budget"), bool)
-                                )
                                 _budget_blocks_sa = (
                                     isinstance(_budget_now, dict)
-                                    and (_explicit_wb or int(_budget_now.get("full_suite") or 0) > 0)
                                     and int(_budget_now.get("available") or 0) < WEIGHT_SELF_APPLY
                                 )
                                 if (
@@ -11591,13 +11586,8 @@ def _recover_stranded_ready_runs(
         ap["stranded_recovery_last_at"] = _iso(now)
         if _should_run_self_apply_async(self_apply, str(repo_path), name=target.get("name")):
             _budget_now = out.get("budget")
-            _explicit_wb = (
-                isinstance((cfg or {}).get("weight_budget"), int)
-                and not isinstance((cfg or {}).get("weight_budget"), bool)
-            )
             _budget_blocks_sa = (
                 isinstance(_budget_now, dict)
-                and (_explicit_wb or int(_budget_now.get("full_suite") or 0) > 0)
                 and int(_budget_now.get("available") or 0) < WEIGHT_SELF_APPLY
             )
             if (not admit or run_id in active_by_run_id
@@ -11721,7 +11711,9 @@ def _worktree_gc_phase(sr: Path, cfg: dict, now: dt.datetime, out: dict, db: Any
         out["worktree_gc"] = {"skipped": True, "reason": "deferred_throttled"}
         _log(sr, "worktree_gc_deferred", reason="deferred_throttled")
         return
-    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg)
+    use_qos = bool(cfg.get("maintenance_qos", True))
+    wrapper = (lambda argv: _wrap_background_cmd(argv, pinned=True)) if use_qos else None
+    res = worktree_gc.gc(sr, db=db, apply=True, now=now, config=cfg, cmd_wrapper=wrapper)
     summary = {"counts": res["counts"], "roots": res["roots"]}
     _record_periodic(sr, "worktree_gc", now, summary)
     out["worktree_gc"] = summary
@@ -12341,10 +12333,9 @@ def _launch_batched_full_suite_async(
         **({"jobs": jobs} if isinstance(jobs, int) and not isinstance(jobs, bool) and jobs > 0 else {}),
     }
     _write_private_nofollow(spec_path, json.dumps(spec, ensure_ascii=False))
-    cmd = _maintenance_qos_cmd(
-        [sys.executable, "-B", str(HERE / "autopilot.py"), "--batched-full-suite-worker", str(spec_path)],
-        cfg,
-    )
+    raw_cmd = [sys.executable, "-B", str(HERE / "autopilot.py"), "--batched-full-suite-worker", str(spec_path)]
+    use_qos = True if cfg is None else bool(cfg.get("maintenance_qos", True))
+    cmd = _wrap_background_cmd(raw_cmd, pinned=True) if use_qos else raw_cmd
     env = {**os.environ, "LOOME_STATE_ROOT": str(sr), "PYTHONDONTWRITEBYTECODE": "1"}
     log_fd = os.open(str(log_path), os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(log_fd, "ab") as log_fh:
@@ -12622,13 +12613,14 @@ def _batched_full_suite_phase(
     live_repos = _poll_batched_full_suite_workers(
         sr, targets_by_name, ready_reconcile_db, now, summary, project_slug=host_project
     )
-    if (out.get("admission") or {}).get("level") == "throttled":
+    _refresh_out_budget(out, full_suite_count=len(live_repos))
+    due = _periodic_due(sr, "batched_full_suite", interval_s, now)
+    if due and (out.get("admission") or {}).get("level") == "throttled":
         summary["deferred"] = True
         summary["reason"] = "deferred_throttled"
         _log(sr, "batched_full_suite_deferred", reason="deferred_throttled")
         out["batched_full_suite"] = summary
         return
-    due = _periodic_due(sr, "batched_full_suite", interval_s, now)
     if not due and not summary["ran"] and not summary["failed"]:
         return
 
@@ -12653,10 +12645,12 @@ def _batched_full_suite_phase(
                 summary["skipped"].append({"repo": repo_name, "reason": decision["reason"]})
                 continue
             budget_now = out.get("budget")
-            if isinstance(budget_now, dict) and int(budget_now.get("available") or 0) < WEIGHT_FULL_SUITE:
-                summary["repos"][repo_name] = {"action": "skip", "reason": "deferred_budget", "head": head_sha}
-                summary["skipped"].append({"repo": repo_name, "reason": "deferred_budget"})
-                continue
+            if isinstance(budget_now, dict):
+                idle_slot = int(budget_now.get("used") or 0) == 0 and int(budget_now.get("full_suite") or 0) == 0
+                if not idle_slot and int(budget_now.get("available") or 0) < WEIGHT_FULL_SUITE:
+                    summary["repos"][repo_name] = {"action": "skip", "reason": "deferred_budget", "head": head_sha}
+                    summary["skipped"].append({"repo": repo_name, "reason": "deferred_budget"})
+                    continue
 
             full_cmd = str((rc.get("commands") or {}).get("full") or "")
             timeout_s = int(decision["timings"]["full_timeout_s"])
@@ -12758,9 +12752,9 @@ def _evolve_phase(
         or (out.get("admission") or {}).get("level")
         or "ok"
     )
-    if adm_level == "throttled":
-        out["evolve"] = {"skipped": True, "reason": "deferred_throttled"}
-        _log(sr, "evolve_deferred", reason="deferred_throttled")
+    if adm_level in ("throttled", "paused"):
+        out["evolve"] = {"skipped": True, "reason": f"deferred_{adm_level}"}
+        _log(sr, "evolve_deferred", reason=f"deferred_{adm_level}")
         return
     section = cfg.get("evolve") if isinstance(cfg.get("evolve"), dict) else {}
     idle_only = bool(section.get("idle_only", True))
@@ -14656,19 +14650,23 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         )
         sizing_snap = _phase(out, sr, "slot_sizing", _record_slot_sizing, sr, store, cfg, decision, now, reader,
                              intake_ready, resolve_repo, quota_cap, sizing_readings)
-        bg_limit_eff = slot_sizing.limit(
-            "background", state_root=sr, config=cfg, readings=sizing_readings, quota_cap=quota_cap
-        )
-        bg_running_now = store.count("background")
-        tick_sa_active = _read_active_self_applies(sr, now=now, reader=reader)
-        tick_fs_active = _read_active_batched_full_suites(sr, now=now)
-        tick_budget = _compute_budget(
-            cfg,
-            bg_limit=bg_limit_eff,
-            bg_running=bg_running_now,
-            self_apply_count=len(tick_sa_active),
-            full_suite_count=len(tick_fs_active),
-        )
+
+        def _compute_tick_budget() -> dict[str, Any]:
+            bg_limit_eff = slot_sizing.limit(
+                "background", state_root=sr, config=cfg, readings=sizing_readings, quota_cap=quota_cap
+            )
+            bg_running_now = store.count("background")
+            tick_sa_active = _read_active_self_applies(sr, now=now, reader=reader)
+            tick_fs_active = _read_active_batched_full_suites(sr, now=now)
+            return _compute_budget(
+                cfg,
+                bg_limit=bg_limit_eff,
+                bg_running=bg_running_now,
+                self_apply_count=len(tick_sa_active),
+                full_suite_count=len(tick_fs_active),
+            )
+
+        tick_budget = _phase(out, sr, "budget", _compute_tick_budget)
         out["budget"] = tick_budget
         if decision is not None and isinstance(out.get("admission"), dict):
             out["admission"]["state"] = _admission_state(out["admission"], tick_budget)
@@ -14682,7 +14680,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.quota_cap = quota_cap
             c.ready_items_once = (sizing_snap or {}).get("ready_items")
             c.max_background_slots = decision.max_background_slots
-            c.weight_budget_bg_cap = bg_running_now + tick_budget["available"]
+            if isinstance(tick_budget, dict):
+                c.weight_budget_bg_cap = int(tick_budget["bg"]) + int(tick_budget["available"])
             _phase(out, sr, "pool_model_retries", _pool_model_retries, sr, store, cfg, sched_cfg, now, out)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
@@ -14690,6 +14689,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 _phase(out, sr, "new_work", _new_background, c)
             else:
                 _phase(out, sr, "new_work", _new_fair_work, c)
+            _refresh_out_budget(out, bg_running=store.count("background"))
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
@@ -14713,7 +14713,10 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 c_diag.readings = sizing_readings
                 c_diag.quota_cap = quota_cap
                 c_diag.max_background_slots = decision.max_background_slots
+                if isinstance(out.get("budget"), dict):
+                    c_diag.weight_budget_bg_cap = store.count("background") + int(out["budget"]["available"])
                 _phase(out, sr, "new_diagnose", _new_diagnose, c_diag)
+                _refresh_out_budget(out, bg_running=store.count("background"))
             else:
                 _phase(
                     out, sr, "diagnose_wait_cap",

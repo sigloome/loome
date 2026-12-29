@@ -15,6 +15,7 @@ Standard library only; zero hardcoded tool names.
 
 from __future__ import annotations
 
+import contextvars
 import datetime as dt
 import importlib.util
 import json
@@ -76,22 +77,25 @@ def _git_env() -> dict[str, str]:
     return env
 
 
-TASKPOLICY_BIN = "/usr/sbin/taskpolicy"
-_USE_MAINTENANCE_QOS = False
+_CMD_WRAPPER: contextvars.ContextVar[Callable[[list[str]], list[str]] | None] = contextvars.ContextVar(
+    "worktree_gc_cmd_wrapper", default=None
+)
 
 
-def _maintenance_qos_cmd(cmd: list[str], *, enabled: bool | None = None) -> list[str]:
-    """Prefix subprocess argv with `/usr/sbin/taskpolicy -b` on macOS when maintenance QoS is enabled."""
-    active = _USE_MAINTENANCE_QOS if enabled is None else bool(enabled)
-    if active and sys.platform == "darwin" and os.path.isfile(TASKPOLICY_BIN) and os.access(TASKPOLICY_BIN, os.X_OK):
-        return [TASKPOLICY_BIN, "-b", *cmd]
+def _wrap_cmd(cmd: list[str]) -> list[str]:
+    wrapper = _CMD_WRAPPER.get()
+    if callable(wrapper):
+        try:
+            return list(wrapper(list(cmd)))
+        except Exception:  # noqa: BLE001 - graceful fallback to unwrapped argv
+            return list(cmd)
     return list(cmd)
 
 
 def _git(cwd: Path | str, *args: str, timeout: int = 30) -> subprocess.CompletedProcess | None:
     try:
         return subprocess.run(
-            _maintenance_qos_cmd([
+            _wrap_cmd([
                 "git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                 "-c", "protocol.ext.allow=never", "-C", str(cwd), *args,
             ]),
@@ -121,7 +125,7 @@ def _trash_path(path: Path, trasher: Callable[[Path], Any] | None = None) -> tup
         return False, "trash_unavailable"
     try:
         proc = subprocess.run(
-            _maintenance_qos_cmd([trash_bin, str(path)]),
+            _wrap_cmd([trash_bin, str(path)]),
             capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1250,14 +1254,13 @@ def gc(
     home: Path | None = None,
     stale_days: float | None = None,
     artifact_strip_days: float | None = None,
+    cmd_wrapper: Callable[[list[str]], list[str]] | None = None,
 ) -> dict[str, Any]:
     """Run 3-pass worktree lifecycle reclamation and periodic GC across discovered roots."""
     sr = Path(state_root)
     ts = _utcnow(now)
     cfg = _load_cfg(sr, config)
-    global _USE_MAINTENANCE_QOS
-    prev_qos = _USE_MAINTENANCE_QOS
-    _USE_MAINTENANCE_QOS = bool(cfg.get("maintenance_qos", False)) if isinstance(config, dict) else False
+    token = _CMD_WRAPPER.set(cmd_wrapper)
     try:
         return _gc_inner(
             sr, ts=ts, cfg=cfg, db=db, apply=apply, roots=roots,
@@ -1265,7 +1268,7 @@ def gc(
             stale_days=stale_days, artifact_strip_days=artifact_strip_days,
         )
     finally:
-        _USE_MAINTENANCE_QOS = prev_qos
+        _CMD_WRAPPER.reset(token)
 
 
 def _gc_inner(

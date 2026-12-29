@@ -638,7 +638,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             t_change = dt.datetime.fromisoformat(state_after_merge["last_change_at"].replace("Z", "+00:00"))
             t_drain = t_change + dt.timedelta(seconds=90)
 
-            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}, "maintenance_qos": False}
+            ap_cfg = {"batched_full_suite": {"enabled": True, "interval_s": 0}}
             store = autopilot.RunStore(autopilot.default_db_path(sr))
 
             # 1) Failing run opens a single deduped regression work item
@@ -804,6 +804,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             self.assertEqual(st_final["last_full_sha"], head_sha)
 
     def test_batched_full_suite_deferred_when_throttled(self) -> None:
+        """[WI-e7412f3f] [D-e9f65958] Defer batched full suite when admission level is throttled."""
         import autopilot
 
         with tempfile.TemporaryDirectory() as td:
@@ -825,6 +826,7 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             runner.assert_not_called()
 
     def test_batched_full_suite_deferred_when_budget_insufficient(self) -> None:
+        """[WI-e7412f3f] [D-e9f65958] Defer batched full suite when weight budget is insufficient, allow when idle."""
         import autopilot
 
         with tempfile.TemporaryDirectory() as td:
@@ -880,7 +882,27 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
             self.assertEqual(out["batched_full_suite"]["repos"]["app"]["reason"], "deferred_budget")
             runner.assert_not_called()
 
+            # Completely idle default slots.background=1 (total=1, used=0, full_suite=0) must NOT starve.
+            out_idle: dict = {
+                "admission": {"admit": True, "level": "ok"},
+                "budget": {"total": 1, "used": 0, "available": 1, "bg": 0, "self_apply": 0, "full_suite": 0, "busy": False},
+                "warnings": [],
+                "errors": [],
+            }
+            runner_idle = mock.MagicMock(return_value={"outcome": "passed", "duration_s": 1.0, "tail": ""})
+            autopilot._batched_full_suite_phase(
+                sr, {"batched_full_suite": {"enabled": True, "interval_s": 0}}, store,
+                t0 + dt.timedelta(seconds=120), out_idle,
+                admit=True,
+                resolve_repo=lambda name: proj if name == "app" else None,
+                project_root=proj,
+                runner=runner_idle,
+            )
+            self.assertEqual(out_idle["batched_full_suite"]["repos"]["app"]["outcome"], "passed")
+            runner_idle.assert_called_once()
+
     def test_batched_full_suite_launch_uses_maintenance_qos(self) -> None:
+        """[WI-e7412f3f] [D-e9f65958] Delegate batched full-suite QoS wrapping to _wrap_background_cmd."""
         import autopilot
 
         with tempfile.TemporaryDirectory() as td:
@@ -902,9 +924,10 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
                 captured_cmds.append(list(cmd))
                 return _FakeProc()
 
-            with mock.patch.object(autopilot.sys, "platform", "darwin"), \
-                 mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
-                 mock.patch.object(autopilot.os, "access", return_value=True), \
+            def _fake_wrap(argv, *, pinned=False):
+                return ["WRAPPED", *argv] if pinned else list(argv)
+
+            with mock.patch.object(autopilot, "_wrap_background_cmd", side_effect=_fake_wrap), \
                  mock.patch.object(autopilot.subprocess, "Popen", side_effect=_fake_popen), \
                  mock.patch.object(autopilot.liveness, "process_started_at", return_value="123"):
                 autopilot._launch_batched_full_suite_async(
@@ -917,8 +940,8 @@ class BatchedFullSuiteIntegrationTests(unittest.TestCase):
                     count_pattern=None, decision={"reason": "drain"}, state={}, now=t0,
                     cfg={"maintenance_qos": False},
                 )
-            self.assertEqual(captured_cmds[0][:2], ["/usr/sbin/taskpolicy", "-b"])
-            self.assertNotEqual(captured_cmds[1][:2], ["/usr/sbin/taskpolicy", "-b"])
+            self.assertEqual(captured_cmds[0][0], "WRAPPED")
+            self.assertNotEqual(captured_cmds[1][0], "WRAPPED")
 
 
 if __name__ == "__main__":

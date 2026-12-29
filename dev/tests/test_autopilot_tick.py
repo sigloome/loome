@@ -4799,31 +4799,92 @@ class PlanBPhase2B3ATests(Base):
         import worktree_gc
 
         cmd = ["python3", "-B", "worker.py"]
-        with mock.patch.object(autopilot.sys, "platform", "darwin"), \
-             mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
-             mock.patch.object(autopilot.os, "access", return_value=True):
-            self.assertEqual(
-                autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": True}),
-                ["/usr/sbin/taskpolicy", "-b", *cmd],
-            )
-            self.assertEqual(autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": False}), cmd)
+        with mock.patch.object(autopilot, "_wrap_background_cmd", return_value=["WRAPPED", *cmd]) as mock_wrap:
+            sr = self.sr
+            repo = sr / "app"
+            repo.mkdir(exist_ok=True)
+            t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+            with mock.patch.object(autopilot.subprocess, "Popen") as mock_popen, \
+                 mock.patch.object(autopilot.liveness, "process_started_at", return_value="123"):
+                mock_popen.return_value.pid = 999999
+                autopilot._launch_batched_full_suite_async(
+                    sr, "app", repo, "abc123", "true", 60,
+                    count_pattern=None, decision={"reason": "drain"}, state={}, now=t0,
+                    cfg={"maintenance_qos": True},
+                )
+                self.assertEqual(mock_wrap.call_count, 1)
+                self.assertEqual(mock_popen.call_args_list[0].args[0][0], "WRAPPED")
+                autopilot._launch_batched_full_suite_async(
+                    sr, "app", repo, "abc123", "true", 60,
+                    count_pattern=None, decision={"reason": "drain"}, state={}, now=t0,
+                    cfg={"maintenance_qos": False},
+                )
+                self.assertEqual(mock_wrap.call_count, 1)
 
-        with mock.patch.object(autopilot.sys, "platform", "linux"), \
-             mock.patch.object(autopilot.os.path, "isfile", return_value=True), \
-             mock.patch.object(autopilot.os, "access", return_value=True):
-            self.assertEqual(autopilot._maintenance_qos_cmd(cmd, {"maintenance_qos": True}), cmd)
+        # worktree_gc uses thread-safe contextvar cmd_wrapper rather than hardcoded platform tools.
+        wrapped_calls: list[list[str]] = []
 
-        with mock.patch.object(worktree_gc.sys, "platform", "darwin"), \
-             mock.patch.object(worktree_gc.os.path, "isfile", return_value=True), \
-             mock.patch.object(worktree_gc.os, "access", return_value=True):
-            self.assertEqual(
-                worktree_gc._maintenance_qos_cmd(["git", "status"], enabled=True),
-                ["/usr/sbin/taskpolicy", "-b", "git", "status"],
+        def _fake_wrapper(argv: list[str]) -> list[str]:
+            wrapped_calls.append(list(argv))
+            return ["WRAPPED", *argv]
+
+        token = worktree_gc._CMD_WRAPPER.set(_fake_wrapper)
+        try:
+            self.assertEqual(worktree_gc._wrap_cmd(["git", "status"]), ["WRAPPED", "git", "status"])
+        finally:
+            worktree_gc._CMD_WRAPPER.reset(token)
+        self.assertEqual(worktree_gc._wrap_cmd(["git", "status"]), ["git", "status"])
+        self.assertEqual(wrapped_calls, [["git", "status"]])
+
+    def test_read_active_batched_full_suites_real_files_and_symlink(self) -> None:
+        bfs_dir = autopilot._batched_full_suite_dir(self.sr)
+        bfs_dir.mkdir(parents=True, exist_ok=True)
+        alive_path = bfs_dir / "alive.json"
+        alive_path.write_text(json.dumps({"repo_name": "alive", "pid": os.getpid()}), encoding="utf-8")
+        dead_path = bfs_dir / "dead.json"
+        dead_path.write_text(json.dumps({"repo_name": "dead", "pid": 99999999}), encoding="utf-8")
+        link_path = bfs_dir / "link.json"
+        link_path.symlink_to(alive_path)
+
+        with mock.patch.object(
+            autopilot.liveness,
+            "check_process",
+            side_effect=lambda pid, *_a, **_kw: "live" if pid == os.getpid() else "exited",
+        ):
+            active = autopilot._read_active_batched_full_suites(self.sr)
+        self.assertEqual([r["repo_name"] for r in active], ["alive"])
+
+    def test_tick_budget_caps_bg_and_diagnose_and_refreshes_mid_tick(self) -> None:
+        self.config(enabled=True, slots={"background": 4, "chat": 2, "scheduled": 1}, weight_budget=4)
+        fake_sa = [{"run_id": "sa-1", "branch": "feat/a", "pid": os.getpid()}]
+        fake_fs = [{"repo_name": "loome", "pid": os.getpid()}]
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        self.mk("bg-1", "running")
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=fake_sa), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=fake_fs), \
+             mock.patch.object(autopilot, "_poll_self_apply_all", return_value=(fake_sa, [])), \
+             mock.patch.object(autopilot, "_poll_batched_full_suite_workers", return_value={"loome"}):
+            out = self.tick(
+                now=t0,
+                reader=self.reader,
+                intake_ready=lambda: [{"id": "WI-1", "title": "blocked by budget"}],
+                resolve_repo=lambda _n: None,
             )
-            self.assertEqual(
-                worktree_gc._maintenance_qos_cmd(["git", "status"], enabled=False),
-                ["git", "status"],
-            )
+        # bg(1) + self_apply(1) + full_suite(2) == 4 -> available == 0, busy == True, nothing launched.
+        self.assertEqual(out["budget"]["used"], 4)
+        self.assertEqual(out["budget"]["available"], 0)
+        self.assertTrue(out["budget"]["busy"])
+        self.assertEqual(out["admission"]["state"], "busy")
+        self.assertEqual(out["started"], [])
+
+    def test_tick_budget_malformed_slots_isolated_in_errors(self) -> None:
+        cfg_path = self.sr / "config" / "autopilot.json"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(json.dumps({"enabled": True, "slots": {"background": "bad"}}), encoding="utf-8")
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        out = self.tick(now=t0, reader=self.reader, intake_ready=lambda: [], resolve_repo=lambda _n: None)
+        self.assertTrue(any(e.get("phase") == "budget" for e in out["errors"]))
+        self.assertIsNone(out["budget"])
 
     def test_tick_phase_timings_and_sync_budget_yield(self) -> None:
         import time as _time
