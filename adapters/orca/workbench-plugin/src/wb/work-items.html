@@ -745,7 +745,7 @@ function renderTop() {
   const validAdm = new Set(['ok', 'busy', 'throttled', 'paused']);
   let admState = (typeof adm.state === 'string' && validAdm.has(adm.state)) ? adm.state : '';
   if (!admState) {
-    if (adm.admit === false || adm.level === 'paused') admState = 'paused';
+    if (!adm.admit || adm.level === 'paused') admState = 'paused';
     else if (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = 'throttled';
     else {
       const bud = (adm.budget && typeof adm.budget === 'object') ? adm.budget : ((L.budget && typeof L.budget === 'object') ? L.budget : null);
@@ -775,7 +775,7 @@ function renderTop() {
   };
   const admUi = admUiMap[admState] || admUiMap.ok;
   if (L.enabled === false) kids.push(h('span', { class: 'pill off', title: '自动驾驶已关闭' }, '自动驾驶 关'));
-  else kids.push(h('span', { class: 'pill ' + admUi.cls, title: tipParts.length ? tipParts.join(' · ') : '准入：正常' }, admUi.text));
+  else kids.push(h('span', { class: 'pill ' + admUi.cls, title: tipParts.length ? tipParts.join(' · ') : (admState === 'ok' ? '准入：正常' : admUi.text) }, admUi.text));
   // slots
   const slots = L.slots || {};
   for (const [k, lbl] of [['background', '后台'], ['chat', '对话']]) {

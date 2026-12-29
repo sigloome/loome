@@ -1602,6 +1602,97 @@ const fleet = find(bar, 'wbn-fleet');
         proc = subprocess.run([node, "-e", script], env={**os.environ, "NAV_JS": nav_js}, capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
 
+        # Behavioral VM tests for swarm.html (#sys admission block) and work-items.html (#top admission block)
+        swarm_start = swarm_html.index("  // system\n")
+        swarm_end = swarm_html.index("  const slots = L.slots || {};", swarm_start)
+        swarm_block = swarm_html[swarm_start:swarm_end]
+
+        wi_start = wi_html.index("  // admission\n")
+        wi_end = wi_html.index("  // slots\n", wi_start)
+        wi_block = wi_html[wi_start:wi_end]
+
+        pages_script = r"""
+const vm = require('node:vm');
+const assert = require('node:assert/strict');
+function h(tag, attrs, ...kids) {
+  return { tag, attrs: attrs || {}, text: kids.flat().map(k => (k && typeof k === 'object') ? (k.text || '') : String(k ?? '')).join('') };
+}
+function runSwarm(L) {
+  let rendered = null;
+  const sysEl = { replaceChildren() {}, append(...ns) { rendered = ns[0]; } };
+  const ctx = { L, $: () => sysEl, h, Set, Array, Object, Number, Boolean, String, JSON };
+  vm.runInNewContext('(function(){\n' + process.env.SWARM_BLOCK + '\n})();', ctx);
+  // sysEl.append(h("div", {class:"blk"}, h("span", {class:"cap"}, "准入"), pill))
+  const pill = rendered;
+  return ctx;
+}
+function evalSwarm(L) {
+  const kidsCap = [];
+  function h2(tag, attrs, ...kids) {
+    const node = { tag, attrs: attrs || {}, kids: kids.flat() };
+    return node;
+  }
+  let top = null;
+  const sysEl = { replaceChildren() {}, append(n) { top = n; } };
+  vm.runInNewContext('(function(){\n' + process.env.SWARM_BLOCK + '\n})();', {
+    L, $: () => sysEl, h: h2, Set, Array, Object, Number, Boolean, String, JSON,
+  });
+  return top.kids[1];
+}
+function evalWi(L) {
+  const kids = [];
+  function h2(tag, attrs, ...cs) { return { tag, attrs: attrs || {}, text: cs.flat().join('') }; }
+  const clip = (s, n) => String(s || '').slice(0, n);
+  vm.runInNewContext('(function(){\n' + process.env.WI_BLOCK + '\n})();', {
+    L, kids, h: h2, clip, Set, Array, Object, Number, Boolean, String, JSON,
+  });
+  return kids[0];
+}
+for (const [name, fn, okCls, okText] of [
+  ['swarm', evalSwarm, 'pill ok', '准入 ✓'],
+  ['work-items', evalWi, 'pill ok', '准入 ✓'],
+]) {
+  // fail-closed when admission is missing, null, or omits admit
+  for (const emptyL of [{}, { enabled: true }, { enabled: true, admission: null }, { enabled: true, admission: {} }]) {
+    const p = fn(emptyL);
+    assert.equal(p.attrs.class, 'pill bad', name + ' must fail closed for ' + JSON.stringify(emptyL));
+  }
+  // ok (with active_maintenance but bg not full)
+  let p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 1, limit: 2 } } });
+  assert.equal(p.attrs.class, okCls, name + ' ok class');
+  // busy via active_maintenance + full bg
+  p = fn({ enabled: true, admission: { admit: true, level: 'ok' }, active_maintenance: { kind: 'self-apply' }, slots: { background: { used: 2, limit: 2 } } });
+  assert.equal(p.attrs.class, 'pill busy', name + ' busy class');
+  assert.notEqual(p.attrs.title, '准入：正常', name + ' busy title must not say 准入：正常');
+  // throttled beats busy + top_processes tooltip
+  p = fn({
+    enabled: true,
+    budget: { busy: true },
+    admission: { admit: true, state: 'invalid', level: 'throttled', throttle_reasons: ['热压力 Heavy'], top_processes: [{ name: 'run_tests.py', cpu_pct: 91.2 }] },
+  });
+  assert.equal(p.attrs.class, 'pill warn', name + ' throttled class');
+  assert.ok(p.attrs.title.includes('热压力 Heavy') && p.attrs.title.includes('run_tests.py (91%)'), name + ' throttled tooltip: ' + p.attrs.title);
+  // paused beats throttled & busy + top_processes tooltip
+  p = fn({
+    enabled: true,
+    budget: { busy: true },
+    admission: { admit: false, level: 'paused', reasons: ['swap high'], throttle_reasons: ['热压力 Heavy'], top_processes: [{ name: 'java', cpu_pct: 88 }] },
+  });
+  assert.equal(p.attrs.class, 'pill bad', name + ' paused class');
+  assert.ok(p.attrs.title.includes('swap high') && p.attrs.title.includes('java (88%)'), name + ' paused tooltip: ' + p.attrs.title);
+}
+console.log('OK');
+"""
+        proc2 = subprocess.run(
+            [node, "-e", pages_script],
+            env={**os.environ, "SWARM_BLOCK": swarm_block, "WI_BLOCK": wi_block},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc2.returncode, 0, proc2.stdout + "\n" + proc2.stderr)
+        self.assertIn("OK", proc2.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

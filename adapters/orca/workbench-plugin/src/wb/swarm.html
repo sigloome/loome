@@ -831,7 +831,7 @@ function renderTop(agents, L){
   const validAdm = new Set(["ok","busy","throttled","paused"]);
   let admState = (typeof adm.state === "string" && validAdm.has(adm.state)) ? adm.state : "";
   if (!admState) {
-    if (adm.admit === false || adm.level === "paused") admState = "paused";
+    if (!adm.admit || adm.level === "paused") admState = "paused";
     else if (adm.level === "throttled" || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length)) admState = "throttled";
     else {
       const bud = (adm.budget && typeof adm.budget === "object") ? adm.budget : ((L.budget && typeof L.budget === "object") ? L.budget : null);
