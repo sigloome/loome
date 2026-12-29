@@ -542,6 +542,15 @@ def _open_owner_notice(
     if state_root is None or hitl_mod is None:
         return None
     try:
+        extra: dict[str, Any] = {}
+        if choices:
+            extra["admission_class"] = "human_reply"
+            extra["questions"] = [{"question": title[:160]}]
+            wi = origin.get("work_item_ref") or origin.get("wait_id") or origin.get("owner_id")
+            if wi:
+                extra["work_item_id"] = str(wi)
+        else:
+            extra["admission_class"] = "notice"
         item = hitl_mod.open_item(
             Path(state_root),
             hitl_type=hitl_type,
@@ -551,6 +560,7 @@ def _open_owner_notice(
             recommended=recommended,
             urgency=urgency,
             origin=origin,
+            **extra,
         )
         return item.get("id")
     except Exception:  # noqa: BLE001
