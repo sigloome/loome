@@ -3213,6 +3213,7 @@ test('submit closes inline form before WBData.changed() and pages flush deferred
   assert.equal(watched, navCtx.latest, 'WBData.watch must immediately replay cached latest snapshot')
   assert.equal(fleetSeen, navCtx.latest, 'WBData.watch with cached latest must invoke renderFleet')
   assert.equal(runningEl.textContent, '1', 'WBData.watch with cached latest must update running count')
+})
 
 test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref_map XSS safety, WI-6cd09c65 outcome, batch recommend guardrail, archive lane', async () => {
   const qJs = await readFile(path.join('src', 'wb', 'questions.js'), 'utf8')
