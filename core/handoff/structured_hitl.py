@@ -7,6 +7,7 @@ Standard library only.
 
 from __future__ import annotations
 
+import math
 from typing import Any, Callable
 
 REVIEW_STATUSES = ("pass", "fail", "ops_error", "unknown")
@@ -47,6 +48,8 @@ def _clean_str_list(value: Any, redact: Callable[[Any, int], str], *, max_items:
 
 def _clean_int(value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if isinstance(value, float) and not math.isfinite(value):
         return 0
     return max(0, int(value))
 

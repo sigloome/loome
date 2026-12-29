@@ -30,12 +30,14 @@ class StructuredHitlTests(unittest.TestCase):
                 json.dumps({
                     "code": "must_fix",
                     "detail": "4 issues",
-                    "must_fix": [
-                        {"file": "a.py", "message": "missing guard"},
-                        {"file": "b.py", "message": "wrong status"},
-                        "third issue",
-                        "fourth issue omitted from top 3",
-                    ],
+                    "verdict": {
+                        "must_fix": [
+                            {"location": "a.py:12", "issue": "missing guard"},
+                            {"location": "b.py:44", "issue": "wrong status"},
+                            {"location": "c.py:3", "issue": "third issue"},
+                            {"location": "d.py:9", "issue": "fourth issue omitted from top 3"},
+                        ]
+                    },
                 }),
                 encoding="utf-8",
             )
@@ -58,7 +60,7 @@ class StructuredHitlTests(unittest.TestCase):
             self.assertEqual(d_mf["code"], "must_fix")
             self.assertEqual(d_mf["must_fix_count"], 4)
             self.assertEqual(len(d_mf["must_fix_summary"]), 3)
-            self.assertEqual(d_mf["must_fix_summary"][0], "a.py: missing guard")
+            self.assertEqual(d_mf["must_fix_summary"][0], "a.py:12: missing guard")
             self.assertIn("4 条必改项", d_mf["reason"])
 
             self.assertEqual(acceptance._aggregate_status(["pass", "ops_error"]), "ops_error")
