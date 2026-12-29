@@ -330,6 +330,11 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--include-work", action="store_true")
     s.add_argument("--confirm", action="store_true")
 
+    s = _wi_sub("reconcile-merged", help="scan aged open intake/ready items for strong target-branch commit matches")
+    s.add_argument("--dry-run", action="store_true", help="report candidate matches without mutating records")
+    s.add_argument("--min-age-hours", type=float, default=24.0, help="only inspect items older than N hours (default: 24)")
+    s.add_argument("--commit-window", type=int, default=1000, help="bounded git log commits per repo (default: 1000)")
+
     s = _wi_sub("triage-telemetry", help="auto-archive noise, cluster similar telemetry items, and promote loome clusters at low priority")
     s.add_argument("--stale-days", type=int, help="archive idle telemetry older than N days (default: config or 30)")
     s.add_argument("--priority", choices=work_items.PRIORITIES, help="promotion priority (default: config or P3)")
@@ -3155,6 +3160,31 @@ def run(a):
         if do_sync and not a.dry_run and res.get("archived"):
             warnings.extend(work_item_sync.after_write(a.db))
         return res, warnings
+    if a.icmd == "reconcile-merged":
+        import stale_guardrails
+        if a.min_age_hours < 0:
+            raise work_items.WorkItemError("--min-age-hours must be >= 0", "usage")
+        if a.commit_window < 1:
+            raise work_items.WorkItemError("--commit-window must be >= 1", "usage")
+        busy_ids: set[str] = set()
+        if sr is not None:
+            rstore_path = autopilot_mod.default_db_path(sr)
+            if rstore_path.is_file():
+                try:
+                    busy_ids = autopilot_mod._busy(autopilot_mod.RunStore(rstore_path, read_only=True))
+                except Exception:  # noqa: BLE001
+                    busy_ids = set()
+        res = stale_guardrails.reconcile_merged_items(
+            q,
+            resolve_repo=lambda name: resolve_repo(conf.root, name),
+            busy_ids=busy_ids,
+            apply=not a.dry_run,
+            min_age_hours=a.min_age_hours,
+            commit_window=a.commit_window,
+        )
+        if do_sync and not a.dry_run and res.get("flagged"):
+            warnings.extend(work_item_sync.after_write(a.db))
+        return res, warnings
     if a.icmd == "triage-telemetry":
         if a.stale_days is not None and a.stale_days < 1:
             raise work_items.WorkItemError("--stale-days must be an integer >= 1", "usage")
@@ -3927,6 +3957,52 @@ def autopilot_hooks(a) -> dict:
                 pass
         return res
 
+    def close_nothing_to_do(item_id: str, **kw) -> dict:
+        with _deadline(60, "work-item close-nothing-to-do"):
+            res = project()["q"].close_nothing_to_do(item_id, **kw)
+        if res.get("closed"):
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    def create_cleanups(parent_id: str, cleanups: list[dict], **kw) -> list[dict]:
+        with _deadline(60, "work-item create-cleanups"):
+            res = project()["q"].create_cleanup_followups(parent_id, cleanups, **kw)
+        if res:
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    def mark_stale_decision(item_id: str, entries: list[dict], **kw) -> dict:
+        with _deadline(60, "work-item mark-stale-decision"):
+            res = project()["q"].mark_stale_decision(item_id, entries=entries, **kw)
+        if res.get("changed"):
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
+    def reconcile_merged(**kw) -> dict:
+        import stale_guardrails
+        p = project()
+        with _deadline(120, "work-item reconcile-merged"):
+            res = stale_guardrails.reconcile_merged_items(p["q"], **kw)
+        if res.get("flagged"):
+            try:
+                with _deadline(60, "work-item sync"):
+                    work_item_sync.after_write(a.db)
+            except Exception:  # noqa: BLE001
+                pass
+        return res
+
     try:
         _collect_project = cfg.load(a.config).project
     except Exception:  # noqa: BLE001
@@ -3940,7 +4016,9 @@ def autopilot_hooks(a) -> dict:
             "intake_auto_dedup": auto_dedup, "intake_telemetry_triage": triage_telemetry, "intake_label": label,
             "self_apply": self_apply_mod.for_tick, "accept": accept, "on_completed": on_completed,
             "ready_reconcile_db": data_mod.Data(a.db, no_sync=True), "intake_collect": collect_intake,
-            "intake_archive_stale": archive_stale_items, "intake_split": split_work_item}
+            "intake_archive_stale": archive_stale_items, "intake_split": split_work_item,
+            "intake_close_nothing_to_do": close_nothing_to_do, "intake_create_cleanups": create_cleanups,
+            "intake_mark_stale_decision": mark_stale_decision, "intake_reconcile_merged": reconcile_merged}
 
 
 def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
@@ -4592,6 +4670,12 @@ def passthrough(args) -> int:
     """`delivery.py data …`: the same command line, envelope and exit code as `loome data`."""
     import subprocess
     proc = subprocess.run([sys.executable, "-B", str(data_mod.cli_path()), *args])
+    if proc.returncode == 0:
+        try:
+            import stale_guardrails
+            stale_guardrails.propagate_from_data_cli_args(None, list(args))
+        except Exception:  # noqa: BLE001 - propagation never alters passthrough exit or stdout
+            pass
     return proc.returncode
 
 

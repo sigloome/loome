@@ -129,7 +129,8 @@ PREP_SUMMARY_MAX = 300
 # Open questions for the owner: shown in the HITL item and answered with `hitl answer --text`.
 PREP_QUESTIONS_MAX = 5
 PREP_QUESTION_CHARS = 200
-PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "questions", "repos", "branch")
+PREP_KEYS = ("type", "summary", "confidence", "path", "commits", "digest", "questions", "repos", "branch",
+             "already_implemented", "already_implemented_evidence", "decision_superseded")
 # Set by the CLI; values in the input are ignored.
 PREP_SERVER_KEYS = ("at", "by", "host", "basis")
 DIGEST_KEYS = ("group", "duplicate_of", "attach_to", "relates", "derived_from", "depends_on",
@@ -155,10 +156,11 @@ BLOCKED = {
 }
 BLOCKED_LABELS = {"state": "当前状态不允许", "needs_repro": "还没有复现记录", "no_one_to_ask": "没有可以询问的人",
                   "no_duplicate_target": "没有可归并的条目", "duplicate_target_closed": "要归并到的条目已关闭"}
-# Structured reason of an automatic decline or stale archive (`reason_code` on the item and in its history).
+# Structured reason of an automatic decline, stale archive, or already-implemented closure.
 CANNOT_REPRODUCE = "cannot_reproduce"
 STALE_SUGGESTION = "stale_suggestion"
-REASON_CODES = (CANNOT_REPRODUCE, STALE_SUGGESTION)
+ALREADY_IMPLEMENTED = "already_implemented"
+REASON_CODES = (CANNOT_REPRODUCE, STALE_SUGGESTION, ALREADY_IMPLEMENTED)
 # How the one automatic repro run of a bug ended. Only `not_reproduced` declines the item.
 REPRO_OUTCOMES = ("reproduced", "not_reproduced", "blocked", "failed")
 REPRO_WAITING = "waiting"  # the autopilot still has to reproduce it: not put to the owner yet
@@ -963,6 +965,8 @@ def fingerprint(item: dict) -> str:
     )
     if att_keys:
         basis["attachments"] = att_keys
+    if item.get("prep_epoch"):
+        basis["prep_epoch"] = int(item["prep_epoch"])
     text = json.dumps(basis, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -3606,6 +3610,158 @@ class WorkItems:
 
         return self.mutate(a.id, fn)
 
+    def close_nothing_to_do(self, ref: str, *, by: str, summary: str, evidence: str,
+                            reason_code: str = ALREADY_IMPLEMENTED) -> dict:
+        """Close an already-landed work item cleanly as `done` (`nothing_to_do`)."""
+        clean_summary = (summary or "").strip()
+        clean_evidence = (evidence or "").strip()
+        if not clean_summary:
+            raise WorkItemError("close_nothing_to_do needs a non-empty summary", "usage")
+        result = f"{clean_summary} (Evidence: {clean_evidence})" if clean_evidence else clean_summary
+        allowed = ("intake", "needs_info", "ready", "in_progress", "verifying")
+
+        def fn(item):
+            if item["status"] not in allowed:
+                return {"_unchanged": True, **ident(item), "status": item["status"], "closed": False}
+            ts = now()
+            item["auto_start"] = False
+            item["reason_code"] = reason_code
+            transition(item, "done", by, at=ts, result=result, reason_code=reason_code)
+            item["history"].append({
+                "at": ts, "by": by, "event": "nothing_to_do_closed",
+                "reason_code": reason_code, **({"evidence": clean_evidence[:300]} if clean_evidence else {}),
+            })
+            return {**ident(item), "status": "done", "done_at": item["done_at"],
+                    "reason_code": reason_code, "result": result, "closed": True}
+
+        return self.mutate(ref, fn)
+
+    def mark_stale_decision(self, ref: str, *, entries: list[dict], by: str = "loome:decision-sync",
+                            invalidate_prep: bool = True) -> dict:
+        """Record superseded/revised decision conflicts on an item and strip `auto_start`."""
+        ts = now()
+
+        def fn(item):
+            existing = [dict(x) for x in (item.get("stale_decision") or []) if isinstance(x, dict)]
+            existing_keys = {
+                (str(x.get("old_decision") or ""), str(x.get("new_decision") or ""), str(x.get("relation") or ""))
+                for x in existing
+            }
+            added: list[dict] = []
+            for entry in entries or []:
+                if not isinstance(entry, dict):
+                    continue
+                old_d = str(entry.get("old_decision") or "").strip()
+                new_d = str(entry.get("new_decision") or "").strip()
+                rel = str(entry.get("relation") or "supersedes").strip() or "supersedes"
+                key = (old_d, new_d, rel)
+                if not old_d or key in existing_keys:
+                    continue
+                existing_keys.add(key)
+                rec = {
+                    "old_decision": old_d,
+                    "new_decision": new_d,
+                    "relation": rel,
+                    "detected_at": str(entry.get("detected_at") or ts),
+                }
+                if entry.get("reason"):
+                    rec["reason"] = str(entry["reason"])[:300]
+                added.append(rec)
+            stripped = item.get("auto_start") is True
+            if not added and not stripped:
+                return {"_unchanged": True, **ident(item), "changed": False}
+            if added:
+                item["stale_decision"] = [*existing, *added]
+            if stripped:
+                item["auto_start"] = False
+            if invalidate_prep:
+                item["prep_epoch"] = int(item.get("prep_epoch") or 0) + 1
+            item["updated_at"] = ts
+            item["history"].append({
+                "at": ts, "by": by, "event": "stale_decision",
+                **({"entries": added} if added else {}),
+                **({"auto_start_stripped": True} if stripped else {}),
+                **({"prep_invalidated": True} if invalidate_prep else {}),
+            })
+            return {**ident(item), "changed": True, "added": added, "auto_start_stripped": stripped}
+
+        return self.mutate(ref, fn)
+
+    def create_cleanup_followups(self, parent_ref: str, cleanups: list[dict], *,
+                                 by: str = "autopilot:cleanup_followup") -> list[dict]:
+        """Create deduplicated derived `intake` cleanup items from a `nothing_to_do` run."""
+        if not cleanups:
+            return []
+        parent_item, _ = self.load(parent_ref)
+        parent_id = parent_item["_id"]
+        parent_label = label(ident(parent_item))
+        open_titles = {
+            " ".join(str(i.get("title") or "").casefold().split())
+            for i in self.all()
+            if i.get("status") in (*OPEN_STATES, "in_progress", "verifying") and i.get("title")
+        }
+        created: list[dict] = []
+        for entry in cleanups[:5]:
+            if not isinstance(entry, dict):
+                continue
+            title = " ".join(str(entry.get("title") or "").split()).strip()
+            if not title:
+                continue
+            norm_title = title.casefold()
+            if norm_title in open_titles:
+                continue
+            open_titles.add(norm_title)
+            slug_hash = hashlib.sha256(norm_title.encode("utf-8")).hexdigest()[:10]
+            ref_id = f"cleanup:{parent_id}:{slug_hash}"
+            summary_parts = []
+            if entry.get("summary"):
+                summary_parts.append(str(entry["summary"]).strip())
+            if entry.get("reason"):
+                summary_parts.append(f"Reason: {str(entry['reason']).strip()}")
+            rel_decs = [str(r).strip() for r in (entry.get("related_decisions") or []) if isinstance(r, str) and r.strip()]
+            if rel_decs:
+                summary_parts.append(f"Related decisions: {', '.join(rel_decs)}")
+            summary_parts.append(f"Derived from {parent_label} during nothing_to_do cleanup separation.")
+            derived_refs = [parent_id]
+            for dref in rel_decs:
+                try:
+                    drec = self.data.get(dref)
+                    if drec.get("kind") in LINK_TARGETS["derived_from"] and drec["id"] not in derived_refs:
+                        derived_refs.append(drec["id"])
+                except DataError:
+                    bare = dref.split("/", 1)[1] if "/" in dref else ""
+                    if bare:
+                        try:
+                            drec = self.data.get(bare)
+                            if drec.get("kind") in LINK_TARGETS["derived_from"] and drec["id"] not in derived_refs:
+                                derived_refs.append(drec["id"])
+                        except DataError:
+                            pass
+            raw_repos = [
+                str(r).strip() for r in (entry.get("repos") or parent_item.get("repos") or [])
+                if isinstance(r, str) and r.strip()
+            ]
+            repos = list(dict.fromkeys(raw_repos))
+            res = self.add(SimpleNamespace(
+                source="other", ref=ref_id, title=title, summary="\n".join(summary_parts),
+                requester=parent_item.get("requester"), assignee=None, type="chore",
+                parent=None, visibility="private", status="intake", repo=repos,
+                priority="P3", link=[], attachment=[], received_at=None, due=None,
+                trigger=None, derived_from=derived_refs, depends_on=[],
+                blocks_release=[], warns_release=[], blocks_completion=[],
+                unblock_delay=None, pre_release=[], pre_release_mode=None,
+                subject_version=None, bucket="work", channel_origin=None, callback=[],
+                input_id=None, by=by,
+            ))
+            def _stamp_origin(cur, _by=by):
+                if cur.get("origin_source") == _by:
+                    return {"_unchanged": True}
+                cur["origin_source"] = _by
+                return {"ok": True}
+            self.mutate(res["id"], _stamp_origin)
+            created.append({**res, "ref": label(res), "title": title})
+        return created
+
     def _cleanup_pre_release_modes_after_unlink(self, src_id: str) -> None:
         after_rec = self.data.get(src_id)
         remaining_dsts = {
@@ -4311,6 +4467,33 @@ class WorkItems:
             if not isinstance(branch, str) or not is_safe_branch_name(branch.strip()):
                 raise WorkItemError("prep branch must be a safe non-empty git branch name", "usage")
             data["branch"] = branch.strip()
+        if "already_implemented" in data and data["already_implemented"] is not None:
+            if not isinstance(data["already_implemented"], bool):
+                raise WorkItemError("prep already_implemented must be a boolean", "usage")
+        if "already_implemented_evidence" in data and data["already_implemented_evidence"] is not None:
+            ev = data["already_implemented_evidence"]
+            if not isinstance(ev, str) or not ev.strip():
+                data.pop("already_implemented_evidence", None)
+            else:
+                data["already_implemented_evidence"] = ev.strip()[:500]
+        if "decision_superseded" in data and data["decision_superseded"] is not None:
+            raw_ds = data["decision_superseded"]
+            if not isinstance(raw_ds, list):
+                raise WorkItemError("prep decision_superseded must be a list", "usage")
+            cleaned_ds: list[dict] = []
+            for entry in raw_ds[:10]:
+                if isinstance(entry, str) and entry.strip():
+                    cleaned_ds.append({"old_decision": entry.strip()[:120], "new_decision": "", "reason": ""})
+                elif isinstance(entry, dict) and str(entry.get("old_decision") or "").strip():
+                    cleaned_ds.append({
+                        "old_decision": str(entry.get("old_decision") or "").strip()[:120],
+                        "new_decision": str(entry.get("new_decision") or "").strip()[:120],
+                        "reason": str(entry.get("reason") or "").strip()[:300],
+                    })
+            if cleaned_ds:
+                data["decision_superseded"] = cleaned_ds
+            else:
+                data.pop("decision_superseded", None)
         digest = data.get("digest")
         if digest is not None:
             if not isinstance(digest, dict):

@@ -75,6 +75,7 @@ import evolve as evolve_mod  # noqa: E402
 import media as media_mod  # noqa: E402
 import ready_reconcile  # noqa: E402
 import run_outcome  # noqa: E402
+import stale_guardrails  # noqa: E402
 import telemetry_triage  # noqa: E402
 import worktree_bind  # noqa: E402
 import worktree_gc  # noqa: E402
@@ -225,9 +226,21 @@ Rules for this run:
     "questions": ["<at most 5 concise open questions for owner, each <= 200 chars>"],
     "suggested_decision": null,
     "suggested_priority": null,
+    "already_implemented": false,
+    "already_implemented_evidence": null,
+    "decision_superseded": [],
     "repro_steps": "<for bugs: concise steps or unit test idea to reproduce; else null>",
     "detail_markdown": "<concise markdown notes on code locations, suspects/options, and evidence (<= 1500 chars)>"}}
 - Only reference work_item IDs explicitly listed in Context above; leave ref lists empty if unsure.
+- Check `Matched target-branch commits` and `Referenced decisions status` in Context (if present) against
+  the actual files in this workspace:
+  - Set `already_implemented` to `true`, `already_implemented_evidence` to the concrete commit SHA / file paths,
+    and `confidence` to `"high"` when the item's core requirement is already implemented on the target branch
+    and no referenced decision has a blocking supersede conflict.
+  - When any referenced decision is marked superseded/deprecated/revoked or revised with conflicting direction,
+    populate `decision_superseded` (`[{{"old_decision": "D-...", "new_decision": "D-...", "reason": "..."}}]`),
+    do NOT mark the item as auto-closable without surfacing the conflict, and add a concise question in
+    `questions` explaining the conflict.
 - Lateral sibling survey (mandatory): proactively inspect the same module, other clients/ends, and related interfaces in this workspace (plus `Open and active work items` in Context) for sibling or duplicate issues. Because this read-only run has no shell or external tools, note external task platform verification as unchecked in `detail_markdown` when it cannot be inspected here.
 - Check `Open and active work items` for duplicates: if this item reports the same bug/request
   or references the same external issue URL/ref as an existing open or active `in_progress`/`verifying` item, set
@@ -5351,7 +5364,8 @@ class _Ctx:
 
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
                  sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None,
-                 intake_prep_pending=None, repo_branches=None, available_repos=None, intake_repro=None):
+                 intake_prep_pending=None, repo_branches=None, available_repos=None, intake_repro=None,
+                 decision_db=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
@@ -5362,6 +5376,7 @@ class _Ctx:
         self.intake_prep_pending = intake_prep_pending
         self.repo_branches = repo_branches
         self.available_repos = available_repos
+        self.decision_db = decision_db
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
@@ -6303,7 +6318,18 @@ def _prepare_prep_row(c: _Ctx, row: dict, sa: dict) -> None:
             for it in parents[:20]:
                 leg = f" legacy={','.join(it['legacy'])}" if it.get("legacy") else ""
                 ctx_lines.append(f"- {it.get('ref')} [{it.get('status')}]{leg}: {it.get('title')}")
+    # Method 1: host-side read-only fact pre-injection (never fails prep, zero shell in prep agent).
+    ref_tokens = stale_guardrails.extract_item_ref_tokens(item)
+    commit_matches = stale_guardrails.match_target_branch_commits(entries, ref_tokens)
+    dec_refs = stale_guardrails.extract_decision_refs(item)
+    dec_statuses = (
+        stale_guardrails.lookup_decision_statuses(c.decision_db, dec_refs)
+        if c.decision_db is not None and dec_refs else []
+    )
+    host_context = stale_guardrails.format_prep_host_context(commit_matches, dec_statuses)
     context_block = ("\n".join(ctx_lines) + "\n") if ctx_lines else ""
+    if host_context:
+        context_block = (context_block + "\n" if context_block else "") + host_context
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], PREP_PROMPT.format(
         ref=item.get("label") or item.get("alias") or item["id"],
@@ -7667,6 +7693,27 @@ def _sanitize_prep_data(raw: dict, item: dict, rel_path: str, commits: dict | No
         qs = [q for q in (_clip_str(x, work_items_mod.PREP_QUESTION_CHARS) for x in raw_qs) if q][:work_items_mod.PREP_QUESTIONS_MAX]
         if qs:
             out_data["questions"] = qs
+    if isinstance(raw.get("already_implemented"), bool):
+        out_data["already_implemented"] = raw["already_implemented"]
+    ev_str = _clip_str(raw.get("already_implemented_evidence"), 500)
+    if ev_str:
+        out_data["already_implemented_evidence"] = ev_str
+    raw_ds = raw.get("decision_superseded")
+    if isinstance(raw_ds, list):
+        cleaned_ds: list[dict[str, str]] = []
+        for entry in raw_ds[:10]:
+            if isinstance(entry, str) and entry.strip():
+                cleaned_ds.append({"old_decision": entry.strip()[:120], "new_decision": "", "reason": ""})
+            elif isinstance(entry, dict):
+                old_d = _clip_str(entry.get("old_decision"), 120)
+                if old_d:
+                    cleaned_ds.append({
+                        "old_decision": old_d,
+                        "new_decision": _clip_str(entry.get("new_decision"), 120) or "",
+                        "reason": _clip_str(entry.get("reason"), 300) or "",
+                    })
+        if cleaned_ds:
+            out_data["decision_superseded"] = cleaned_ds
     digest_in = dict(raw.get("digest")) if isinstance(raw.get("digest"), dict) else {}
     if "decision" not in digest_in and raw.get("suggested_decision") is not None:
         digest_in["decision"] = raw.get("suggested_decision")
@@ -7730,6 +7777,16 @@ def _write_prep_detail(sr: Path, safe_ref: str, raw: dict, item: dict, prep_data
         lines.append("")
         lines.extend(f"{idx}. {q}" for idx, q in enumerate(prep_data["questions"], 1))
         lines.append("")
+    if prep_data.get("already_implemented"):
+        lines.extend(["## Already Implemented", "", prep_data.get("already_implemented_evidence") or "Yes", ""])
+    if prep_data.get("decision_superseded"):
+        lines.append("## Superseded Decisions")
+        lines.append("")
+        for d in prep_data["decision_superseded"]:
+            newer = f" -> {d['new_decision']}" if d.get("new_decision") else ""
+            reason = f": {d['reason']}" if d.get("reason") else ""
+            lines.append(f"- {d.get('old_decision')}{newer}{reason}")
+        lines.append("")
     if prep_data.get("digest"):
         lines.extend(["## Digest", "", "```json", json.dumps(prep_data["digest"], ensure_ascii=False, indent=2), "```", ""])
     _write_private(target, "\n".join(lines))
@@ -7788,7 +7845,8 @@ def _auto_dedup(sr: Path, items: _Items, out: dict,
         _dedup_notice(items, deduped)
 
 
-def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_worktree: bool = True) -> dict:
+def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_worktree: bool = True,
+                           follow_up_refs: list[str] | None = None) -> dict:
     """Open a concise non-blocking notice when a clean `nothing_to_do` run is auto-cleaned."""
     ref = items.ref(row)
     parts = []
@@ -7796,6 +7854,8 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
         parts.append(str(outcome["summary"]).strip())
     if outcome.get("evidence"):
         parts.append(f"Evidence: {str(outcome['evidence']).strip()}")
+    if follow_up_refs:
+        parts.append(f"Derived cleanup follow-up(s): {', '.join(follow_up_refs)}")
     tail = (
         "clean worktree was removed automatically."
         if removed_worktree
@@ -7905,7 +7965,9 @@ def _prep_finished(sr: Path, row: dict, status: str,
                    intake_prep_record: Callable[[str, dict], Any] | None, out: dict,
                    resolve_repo: Callable[[str], Path | None] | None = None,
                    items: _Items | None = None,
-                   intake_auto_dedup: Callable[..., Any] | None = None) -> bool:
+                   intake_auto_dedup: Callable[..., Any] | None = None,
+                   intake_close_nothing_to_do: Callable[..., Any] | None = None,
+                   intake_mark_stale_decision: Callable[..., Any] | None = None) -> bool:
     """Record a finished read-only prep run without opening H4/H6 or calling `intake_push`.
 
     Returns True only after `intake_prep_record` succeeds."""
@@ -7952,7 +8014,60 @@ def _prep_finished(sr: Path, row: dict, status: str,
                     intake_prep_record(item["id"], prep_data)
                     succeeded = True
                     out["prepped"].append({"run_id": row["run_id"], "item": item["id"], "type": prep_data["type"]})
-                    if intake_auto_dedup is not None:
+                    superseded_list = prep_data.get("decision_superseded") or []
+                    if superseded_list:
+                        if intake_mark_stale_decision is not None:
+                            try:
+                                stale_entries = [
+                                    {
+                                        "old_decision": d.get("old_decision") or "",
+                                        "new_decision": d.get("new_decision") or "",
+                                        "relation": "supersedes",
+                                        **({"reason": d["reason"]} if d.get("reason") else {}),
+                                    }
+                                    for d in superseded_list if isinstance(d, dict) and d.get("old_decision")
+                                ]
+                                if stale_entries:
+                                    intake_mark_stale_decision(
+                                        item["id"], stale_entries,
+                                        by="autopilot:prep", invalidate_prep=False,
+                                    )
+                                    out.setdefault("stale_decisions", []).append(
+                                        {"run_id": row["run_id"], "item": item["id"], "decisions": stale_entries}
+                                    )
+                            except Exception as exc:  # noqa: BLE001
+                                out["warnings"].append(
+                                    f"{row['run_id']}: marking stale_decision for {ref} failed: {type(exc).__name__}: {exc}"
+                                )
+                    elif (prep_data.get("already_implemented") is True
+                            and prep_data.get("confidence") == "high"
+                            and not prep_data.get("questions")
+                            and prep_data.get("already_implemented_evidence")
+                            and item.get("status") in ("intake", "ready")
+                            and intake_close_nothing_to_do is not None):
+                        try:
+                            closed = intake_close_nothing_to_do(
+                                item["id"],
+                                by="autopilot:prep",
+                                summary=prep_data["summary"],
+                                evidence=prep_data["already_implemented_evidence"],
+                            )
+                            if closed and closed.get("closed") is not False:
+                                out.setdefault("auto_closed", []).append(
+                                    {"run_id": row["run_id"], "item": item["id"], "reason_code": "already_implemented"}
+                                )
+                                if items is not None:
+                                    _nothing_to_do_notice(
+                                        items, row,
+                                        {"summary": prep_data["summary"],
+                                         "evidence": prep_data["already_implemented_evidence"]},
+                                        removed_worktree=False,
+                                    )
+                        except Exception as exc:  # noqa: BLE001
+                            out["warnings"].append(
+                                f"{row['run_id']}: auto-close already_implemented for {ref} failed: {type(exc).__name__}: {exc}"
+                            )
+                    if intake_auto_dedup is not None and not superseded_list:
                         try:
                             digest = prep_data.get("digest") or {}
                             target_ref = digest.get("duplicate_of") or digest.get("attach_to")
@@ -9664,7 +9779,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
               resolve_repo: Callable[[str], Path | None] | None = None,
               intake_auto_dedup: Callable[..., Any] | None = None,
               cfg: dict | None = None,
-              reader: Any = None) -> None:
+              reader: Any = None,
+              intake_close_nothing_to_do: Callable[..., Any] | None = None,
+              intake_create_cleanups: Callable[..., Any] | None = None,
+              intake_mark_stale_decision: Callable[..., Any] | None = None) -> None:
     """Rows that ended since the last tick: denials -> one GATE item, ready -> H4 (after the branch
     check), manual -> H6. A run that stopped for the owner (`run_outcome.ASKING`) is manual whatever it
     committed. A ready branch of loome's own repository with `delivery.repositories.<repo>.auto_accept`
@@ -9710,8 +9828,12 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 if ap.get("prep_done"):
                     continue
                 opened = [] if ap.get("processed") == status else _raise_denials(row, sa, items, out)
-                prep_succeeded = _prep_finished(sr, row, status, intake_prep_record, out, resolve_repo,
-                                                items=items, intake_auto_dedup=intake_auto_dedup)
+                prep_succeeded = _prep_finished(
+                    sr, row, status, intake_prep_record, out, resolve_repo,
+                    items=items, intake_auto_dedup=intake_auto_dedup,
+                    intake_close_nothing_to_do=intake_close_nothing_to_do,
+                    intake_mark_stale_decision=intake_mark_stale_decision,
+                )
                 ap["items"] = [*ap.get("items", []), *opened]
                 ap["processed"], ap["cleaned"], ap["prep_done"] = status, True, True
                 if prep_succeeded and status == "ready" and not row.get("error_code"):
@@ -9907,8 +10029,24 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                         sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
                                         reason="done", now=now,
                                     )
+                                    followup_refs: list[str] = []
+                                    raw_cleanups = (ap.get("outcome") or {}).get("follow_up_cleanups") or []
+                                    if raw_cleanups and intake_create_cleanups is not None:
+                                        try:
+                                            created_fu = intake_create_cleanups(
+                                                ap["item"]["id"], raw_cleanups, by="autopilot:cleanup_followup",
+                                            ) or []
+                                            for fu in created_fu:
+                                                fu_ref = fu.get("full_number") or fu.get("number") or fu.get("alias") or fu.get("id")
+                                                if fu_ref:
+                                                    followup_refs.append(str(fu_ref))
+                                            out.setdefault("cleanup_followups", []).extend(created_fu)
+                                        except Exception as exc:  # noqa: BLE001 - cleanup filing never blocks settlement
+                                            _log(sr, "cleanup_followup_failed", run_id=row["run_id"],
+                                                 item=ap["item"]["id"], error=f"{type(exc).__name__}: {exc}")
                                     opened.append(_nothing_to_do_notice(
                                         items, row, ap["outcome"], removed_worktree=had_dir,
+                                        follow_up_refs=followup_refs or None,
                                     )["id"])
                                     if on_completed is not None:
                                         vshots = _ingest_outcome_screenshots(sr, row, ap, out)
@@ -9929,10 +10067,22 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                                 "nothing_to_do": True,
                                                 "verified": False,
                                                 **({"verification_screenshots": vshots} if vshots else {}),
+                                                **({"follow_up_cleanups": followup_refs} if followup_refs else {}),
                                             })
                                         except Exception as exc:  # noqa: BLE001 - a callback issue never blocks completion
                                             _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
                                                  callback_event="work_item.accepted", error=f"{type(exc).__name__}: {exc}")
+                                    if intake_close_nothing_to_do is not None:
+                                        try:
+                                            intake_close_nothing_to_do(
+                                                ap["item"]["id"],
+                                                by="autopilot:nothing_to_do",
+                                                summary=str((ap.get("outcome") or {}).get("summary") or "nothing to do"),
+                                                evidence=evidence,
+                                            )
+                                        except Exception as exc:  # noqa: BLE001 - closing failure never breaks run settlement
+                                            _log(sr, "nothing_to_do_close_failed", run_id=row["run_id"],
+                                                 item=ap["item"]["id"], error=f"{type(exc).__name__}: {exc}")
                                     code = None
                     if code:
                         if not store.transition(row["run_id"], ["ready"], "manual", error_code=code, error_detail=code,
@@ -10777,6 +10927,36 @@ def _recover_stranded_ready_runs(
         _settle_stranded_self_apply(
             sr, store, items, row, sa, ap, cfg, out, now, target, applied, on_completed=on_completed,
         )
+
+
+def _reconcile_merged_phase(
+    sr: Path, cfg: dict, now: dt.datetime, out: dict, store: RunStore,
+    resolve_repo: Callable[[str], Path | None] | None = None,
+    intake_reconcile_merged: Callable[..., dict | None] | None = None,
+) -> None:
+    if intake_reconcile_merged is None:
+        return
+    enabled, interval_s = _periodic_cfg(cfg, "reconcile_merged", stale_guardrails.DEFAULT_RECONCILE_MERGED_INTERVAL_S)
+    if not enabled or not _periodic_due(sr, "reconcile_merged", interval_s, now):
+        return
+    rm_cfg = cfg.get("reconcile_merged") if isinstance(cfg.get("reconcile_merged"), dict) else {}
+    min_age_hours = float(rm_cfg.get("min_age_hours", stale_guardrails.DEFAULT_RECONCILE_MERGED_MIN_AGE_HOURS))
+    commit_window = int(rm_cfg.get("commit_window", stale_guardrails.DEFAULT_RECONCILE_MERGED_COMMIT_WINDOW))
+    busy = _busy(store)
+    res = intake_reconcile_merged(
+        resolve_repo=resolve_repo, busy_ids=busy, apply=True,
+        min_age_hours=min_age_hours, commit_window=commit_window, now_dt=now,
+    )
+    if not isinstance(res, dict):
+        return
+    summary = {
+        "scanned": int(res.get("scanned") or 0),
+        "matched": int(res.get("matched") or 0),
+        "flagged": len(res.get("flagged") or []),
+        "skipped": int(res.get("skipped") or 0),
+    }
+    _record_periodic(sr, "reconcile_merged", now, summary)
+    out["reconcile_merged"] = summary
 
 
 def _ready_reconcile_phase(
@@ -13096,7 +13276,11 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_split: Callable[[str, list[dict]], list[dict]] | None = None,
          available_repos: Callable[[], list[dict]] | None = None,
          intake_telemetry_triage: Callable[..., dict | None] | None = None,
-         batched_full_suite_runner: Callable[..., dict | None] | None = None) -> dict:
+         batched_full_suite_runner: Callable[..., dict | None] | None = None,
+         intake_close_nothing_to_do: Callable[..., Any] | None = None,
+         intake_create_cleanups: Callable[..., Any] | None = None,
+         intake_mark_stale_decision: Callable[..., Any] | None = None,
+         intake_reconcile_merged: Callable[..., dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -13114,7 +13298,9 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
                      self_apply, accept, on_completed, ready_reconcile_db, intake_collect, project_root,
                      intake_prep_pending, intake_prep_record, repo_branches, intake_auto_dedup,
                      intake_archive_stale, intake_split, available_repos,
-                     intake_telemetry_triage, batched_full_suite_runner)
+                     intake_telemetry_triage, batched_full_suite_runner,
+                     intake_close_nothing_to_do, intake_create_cleanups,
+                     intake_mark_stale_decision, intake_reconcile_merged)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -13565,14 +13751,16 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           intake_prep_pending=None, intake_prep_record=None, repo_branches=None,
           intake_auto_dedup=None, intake_archive_stale=None, intake_split=None,
           available_repos=None, intake_telemetry_triage=None,
-          batched_full_suite_runner=None) -> dict:
+          batched_full_suite_runner=None,
+          intake_close_nothing_to_do=None, intake_create_cleanups=None,
+          intake_mark_stale_decision=None, intake_reconcile_merged=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
-        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "applied": [], "accepted": [],
+        "started": [], "skipped": [], "denials": [], "items_opened": [], "t2_exceptions": [], "reproduced": [], "prepped": [], "auto_deduped": [], "auto_closed": [], "cleanup_followups": [], "stale_decisions": [], "applied": [], "accepted": [],
         "auto_declined": [], "repro_open": [], "closed_questions": [], "expired_notices": [], "archived_suggestions": None,
         "failures_swept": [], "diagnose_started": [], "diagnose_finished": [], "failure_hitl_opened": [],
-        "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "branch_sync": None,
+        "intake_collect": None, "quota_refreshed": False, "ready_reconcile": None, "reconcile_merged": None, "branch_sync": None,
         "worktree_gc": None, "evolve": None, "active_maintenance": None, "active_self_applies": [],
         "starvation": None, "telemetry_triage": None, "batched_full_suite": None,
         "quota_resume": None, "admission": None, "warnings": [], "errors": []}
@@ -13652,7 +13840,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         if decision is not None and decision.admit:
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
-                     intake_prep_pending, repo_branches, available_repos)
+                     intake_prep_pending, repo_branches, available_repos, decision_db=ready_reconcile_db)
             launch_ctx = c
             c.readings = sizing_readings
             c.quota_cap = quota_cap
@@ -13668,7 +13856,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
-        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup, cfg, reader)
+        _phase(out, sr, "finished", _finished, sr, store, items, out, intake_repro, self_apply, accept, sched_cfg, now, on_completed, intake_prep_record, resolve_repo, intake_auto_dedup, cfg, reader,
+               intake_close_nothing_to_do, intake_create_cleanups, intake_mark_stale_decision)
         _phase(out, sr, "settle_repro", _settle_repro, sr, store, items, out, intake_repro_pending, intake_repro)
         _phase(out, sr, "environment", _environment_items, sr, items, sched_cfg, now, out)
         _phase(out, sr, "denial_summary", _denial_summary, sr, items, out)
@@ -13696,6 +13885,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     ),
                 )
         _phase(out, sr, "ready_reconcile", _ready_reconcile_phase, sr, cfg, now, out, ready_reconcile_db, resolve_repo)
+        _phase(out, sr, "reconcile_merged", _reconcile_merged_phase, sr, cfg, now, out, store, resolve_repo, intake_reconcile_merged)
         if not intake_only:
             _phase(
                 out, sr, "stranded_recovery",

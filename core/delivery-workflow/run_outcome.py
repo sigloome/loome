@@ -41,6 +41,7 @@ ASKING = ("blocked", "needs_decision")          # the run stopped for the owner,
 NEED_KINDS = ("decision", "info", "access", "permission")
 ANSWER_AND_CONTINUE = "answer and continue"
 MAX_NEEDS, MAX_OPTIONS, MAX_LINES = 6, 6, 12
+MAX_FOLLOW_UPS = 5
 MAX_SUMMARY, MAX_QUESTION, MAX_LINE, MAX_OPTION = 600, 500, 300, 160
 MAX_SCREENSHOTS = 10
 MAX_MESSAGE = 4000
@@ -94,6 +95,8 @@ RULES = """\
    "summary": "<one or two sentences: where this stands and, if it stopped, the actual problem>",
    "done": ["<what is finished>"], "left": ["<what is not>"], "evidence": "<for nothing_to_do: what shows it>",
    "screenshots": ["<relative path to post-fix verification screenshot, if captured>"],
+   "follow_up_cleanups": [{{"title": "<short cleanup item>", "summary": "<what remains outside scope>",
+                           "repos": ["<repo>"], "related_decisions": ["D-..."], "reason": "<why deferred>"}}],
    "needs": [{{"kind": "decision" | "info" | "access" | "permission", "question": "<one question>",
               "why": "<what depends on it>", "options": ["<answer>"], "recommended": "<one of the options>"}}]}}
   The owner reads only this and answers each question right there, so write it in the language of the item
@@ -106,7 +109,13 @@ RULES = """\
   recorded decisions and the item's record. Before you report work as missing, check the existing branches and
   iterations for it. When the work is already done, the outcome is `nothing_to_do`, and `evidence` names
   the branch, commit or record.
-""".format(result=RESULT_FILE, needs=MAX_NEEDS)
+- If the item's own original goal is already landed on the target branch, and you encounter a newer decision
+  that deprecated one of its sub-decisions whose cleanup spans outside this item's scope or across multiple
+  modules, do NOT stall in `needs_decision` asking whether to delete unrelated modules: return
+  `outcome: "nothing_to_do"` with up to {follow_ups} entries in `follow_up_cleanups` so the original item
+  closes cleanly and derived cleanup intake item(s) are filed separately. If the item's OWN requirement is NOT
+  yet implemented and conflicts with a newer decision, keep `outcome: "needs_decision"` and ask the owner.
+""".format(result=RESULT_FILE, needs=MAX_NEEDS, follow_ups=MAX_FOLLOW_UPS)
 
 
 def _line(value: Any, limit: int) -> str:
@@ -174,6 +183,21 @@ def _screenshots(value: Any) -> list[str]:
     return out
 
 
+def _follow_up_cleanup(value: Any) -> dict | None:
+    if not isinstance(value, dict):
+        return None
+    title = _line(value.get("title"), MAX_LINE)
+    if not title:
+        return None
+    return {
+        "title": title,
+        "summary": _line(value.get("summary"), MAX_SUMMARY),
+        "repos": _lines(value.get("repos"), MAX_LINES, MAX_OPTION),
+        "related_decisions": _lines(value.get("related_decisions"), MAX_LINES, MAX_OPTION),
+        "reason": _line(value.get("reason"), MAX_LINE),
+    }
+
+
 def clean(data: Any) -> dict | None:
     """The bounded record of a result file; None when its outcome or summary is missing or invalid."""
     if not isinstance(data, dict) or not isinstance(data.get("outcome"), str) or data["outcome"] not in OUTCOMES:
@@ -183,11 +207,16 @@ def clean(data: Any) -> dict | None:
         return None
     raw = data.get("needs")
     needs = [n for n in map(_need, raw if isinstance(raw, list) else []) if n][:MAX_NEEDS]
+    raw_cleanups = data.get("follow_up_cleanups")
+    cleanups = [
+        c for c in map(_follow_up_cleanup, raw_cleanups if isinstance(raw_cleanups, list) else []) if c
+    ][:MAX_FOLLOW_UPS]
     return {"structured": True, "outcome": data["outcome"], "summary": summary,
             "done": _lines(data.get("done"), MAX_LINES, MAX_LINE), "left": _lines(data.get("left"), MAX_LINES, MAX_LINE),
             "evidence": _line(data.get("evidence"), MAX_SUMMARY),
             "screenshots": _screenshots(data.get("screenshots")),
-            "needs": [{"id": f"q{i}", **n} for i, n in enumerate(needs, 1)], "message": "", "error": None}
+            "needs": [{"id": f"q{i}", **n} for i, n in enumerate(needs, 1)],
+            "follow_up_cleanups": cleanups, "message": "", "error": None}
 
 
 def last_result(text: str = "", code: str = "", message: str = "", *, max_text: int = MAX_MESSAGE) -> dict:
@@ -204,7 +233,7 @@ def build(file_data: Any, last: Any) -> dict:
     out = clean(file_data)
     if out is None:
         out = {"structured": False, "outcome": None, "summary": "", "done": [], "left": [], "evidence": "",
-               "screenshots": [], "needs": [], "message": str(last.get("text") or "")[:MAX_MESSAGE], "error": None}
+               "screenshots": [], "needs": [], "follow_up_cleanups": [], "message": str(last.get("text") or "")[:MAX_MESSAGE], "error": None}
     error = last.get("error")
     if isinstance(error, dict):
         out["error"] = {"code": error.get("code"), "message": str(error.get("message") or "")[:MAX_ERROR],

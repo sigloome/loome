@@ -83,7 +83,18 @@ class Data:
             args += ["--op-id", op_id]
         if key:
             args += ["--key", key]
-        return self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
+        res = self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
+        if (not self.no_sync and kind == "decision" and isinstance(res, dict)
+                and (data.get("supersedes") or data.get("revises")
+                     or data.get("status") in ("superseded", "deprecated", "revoked"))):
+            try:
+                import stale_guardrails
+                stale_guardrails.propagate_from_data_write(
+                    self, op="add", kind=kind, payload=data, record=res.get("record"),
+                )
+            except Exception:  # noqa: BLE001 - propagation never breaks store writes
+                pass
+        return res
 
     def update(self, ref: str, data: dict, expect_rev: int | None = None, replace: bool = False) -> dict:
         args = ["update", ref, "--data", "-"]
@@ -91,7 +102,18 @@ class Data:
             args += ["--expect-rev", str(expect_rev)]
         if replace:
             args.append("--replace")
-        return self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
+        res = self.run(*args, stdin=json.dumps(data, ensure_ascii=False))
+        if (not self.no_sync and isinstance(res, dict)
+                and (data.get("supersedes") or data.get("revises")
+                     or data.get("status") in ("superseded", "deprecated", "revoked"))):
+            try:
+                import stale_guardrails
+                stale_guardrails.propagate_from_data_write(
+                    self, op="update", ref=ref, payload=data, record=res.get("record"),
+                )
+            except Exception:  # noqa: BLE001 - propagation never breaks store writes
+                pass
+        return res
 
     def get(self, ref: str) -> dict:
         return self.run("get", ref)
@@ -123,7 +145,14 @@ class Data:
         return self.run(*args)
 
     def link(self, src: str, rel: str, dst: str) -> dict:
-        return self.run("link", src, rel, dst)
+        res = self.run("link", src, rel, dst)
+        if not self.no_sync and rel in ("supersedes", "revises") and isinstance(res, dict) and res.get("changed"):
+            try:
+                import stale_guardrails
+                stale_guardrails.propagate_from_data_write(self, op="link", ref=src, rel=rel, dst=dst)
+            except Exception:  # noqa: BLE001 - propagation never breaks store writes
+                pass
+        return res
 
     def unlink(self, src: str, rel: str, dst: str) -> dict:
         return self.run("unlink", src, rel, dst)

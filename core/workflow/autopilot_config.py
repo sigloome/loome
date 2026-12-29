@@ -82,6 +82,12 @@ DEFAULTS: dict[str, Any] = {
         "stale_days": 21,
         "artifact_strip_days": 7,
     },
+    "reconcile_merged": {
+        "enabled": True,
+        "interval_s": 21600,
+        "min_age_hours": 24,
+        "commit_window": 1000,
+    },
     "telemetry_triage": {
         "enabled": True,
         "interval_s": 3600,
@@ -120,7 +126,7 @@ _SECTION_TYPES = {
     "models": dict,
     "ceiling": str, "gates": dict, "outlets": list, "outlet_settings": dict,
     "intake_collect_enabled": bool, "self_apply": dict, "batched_full_suite": dict,
-    "worktree_gc": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict,
+    "worktree_gc": dict, "reconcile_merged": dict, "telemetry_triage": dict, "evolve": dict, "bot": dict,
 }
 
 
@@ -278,6 +284,28 @@ def load(state_root: Path | str) -> dict[str, Any]:
                     raise AutopilotConfigError(
                         f"autopilot config {path}: 'worktree_gc.{day_key}' must be a positive finite number"
                     )
+    if "reconcile_merged" in data:
+        rm = data["reconcile_merged"]
+        if "enabled" in rm and not isinstance(rm["enabled"], bool):
+            raise AutopilotConfigError(f"autopilot config {path}: 'reconcile_merged.enabled' must be bool")
+        if "interval_s" in rm:
+            iv = rm["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'reconcile_merged.interval_s' must be a finite non-negative number"
+                )
+        if "min_age_hours" in rm:
+            mah = rm["min_age_hours"]
+            if isinstance(mah, bool) or not isinstance(mah, (int, float)) or not math.isfinite(mah) or mah < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'reconcile_merged.min_age_hours' must be a finite non-negative number"
+                )
+        if "commit_window" in rm:
+            cw = rm["commit_window"]
+            if isinstance(cw, bool) or not isinstance(cw, int) or cw < 1:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'reconcile_merged.commit_window' must be a positive integer"
+                )
     if "evolve" in data:
         ev = data["evolve"]
         if "enabled" in ev and not isinstance(ev["enabled"], bool):
