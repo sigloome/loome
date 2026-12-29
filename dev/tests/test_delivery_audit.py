@@ -42,8 +42,10 @@ class DeliveryAuditTests(unittest.TestCase):
             json.dumps({"delivery": {"project": "demo"}}), encoding="utf-8",
         )
         self.env = {
-            **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LOOME_"))},
+            **{k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "LOOME_", "CODEX_HOME", "CLAUDE_CONFIG_DIR"))},
             "HOME": str(self.home),
+            "CODEX_HOME": str(self.home / ".codex"),
+            "CLAUDE_CONFIG_DIR": str(self.home / ".claude"),
             "LOOME_STATE_ROOT": str(self.sr),
             "LOOME_DATA_DB": str(self.sr / "data" / "loome.db"),
             "LOOME_PROJECT_CONFIG": str(self.proj / ".loome" / "config" / "project.json"),
@@ -345,6 +347,7 @@ class DeliveryAuditTests(unittest.TestCase):
             roots=[ext_root],
             limit=None,
             stale_behind=3,
+            home=self.home,
         )
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -495,17 +498,27 @@ class DeliveryAuditTests(unittest.TestCase):
         )
 
         # 5. External `--state-root` without `--db` must NOT leak LOOME_DATA_DB.
-        env_no_db = {k: v for k, v in self.env.items() if k != "LOOME_DATA_DB"}
+        wi_leak = self._add_work_item("leak-done", status="done")
         other_sr = self.tmp / "other-state"
         other_sr.mkdir()
+        other_store = RunStore(default_db_path(other_sr))
+        with other_store._connect() as conn:  # noqa: SLF001
+            conn.execute(
+                "INSERT INTO runs (run_id, status, branch, worktree, work_item_ref, start_args, created_at, updated_at, kind) "
+                "VALUES (?, 'ready', NULL, NULL, ?, '{}', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z', 'autopilot')",
+                ("run-other-sr", wi_leak),
+            )
         proc_other = subprocess.run(
             [sys.executable, "-B", str(DELIVERY), "delivery", "audit", "--state-root", str(other_sr)],
-            capture_output=True, text=True, env=env_no_db, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, env=self.env, stdin=subprocess.DEVNULL,
         )
         self.assertEqual(proc_other.returncode, 0, proc_other.stderr)
-        self.assertEqual(json.loads(proc_other.stdout)["data"]["summary"]["runs_scanned"], 0)
+        other_runs = json.loads(proc_other.stdout)["data"]["runs"]
+        self.assertEqual(len(other_runs), 1)
+        self.assertIsNone(other_runs[0]["work_item_status"])
+        self.assertNotEqual(other_runs[0]["primary_drift"], "WORK_ITEM_SETTLED_LEFTOVER")
 
-        report = delivery_audit.audit(self.sr, db=self.db, limit=None)
+        report = delivery_audit.audit(self.sr, db=self.db, limit=None, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
         self.assertEqual(by_run["run-acc-moved"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
@@ -549,7 +562,7 @@ class DeliveryAuditTests(unittest.TestCase):
                 for p in (db_path, wal_path, Path(f"{db_path}-shm"))
                 if p.is_file()
             }
-            report = delivery_audit.audit(self.sr, db=self.db, limit=None)
+            report = delivery_audit.audit(self.sr, db=self.db, limit=None, home=self.home)
             after = {
                 str(p): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in (db_path, wal_path, Path(f"{db_path}-shm"))
@@ -561,6 +574,121 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(before, after, "live WAL audit must not modify original DB/WAL/SHM")
         ids = {r["run_id"] for r in report["runs"]}
         self.assertIn("run-wal-only", ids)
+
+    def test_decision_table_guards_and_boundaries(self):
+        """WI-c03f746a: covers blocked archives, stale actions, empty gitdir, symlink DB, boundary flags, and CLEAN verdict."""
+        repo, _ = self._make_repo("dt-repo")
+
+        # Advance main by 5 commits for stale-behind checks.
+        self.git(repo, "checkout", "-b", "autopilot/WI-stale-acc", "main")
+        sha_sa = self._commit_file(repo, "sa.txt", "sa\n", "sa")
+        self.git(repo, "checkout", "-b", "autopilot/WI-stale-env", "main")
+        self._commit_file(repo, "se.txt", "se\n", "se")
+        self.git(repo, "checkout", "-b", "autopilot/WI-stale-orph", "main")
+        sha_so1 = self._commit_file(repo, "so1.txt", "1\n", "so1")
+        self._commit_file(repo, "so2.txt", "2\n", "so2")
+        self.git(repo, "checkout", "main")
+        for i in range(5):
+            self._commit_file(repo, f"m_{i}.txt", f"{i}\n", f"m {i}")
+        self.git(repo, "push", "origin", "main")
+
+        # 1. Stale H4_ACCEPTED_UNCONSUMED -> owner_decide_stale_accepted.
+        self._add_run("run-stale-acc", branch="autopilot/WI-stale-acc", ap={"repo": str(repo)})
+        self._add_h4("run-stale-acc", answer="accept", branch_head=sha_sa, consumed=False)
+
+        # 2. Stale ENV_PREREQ_BLOCKED -> owner_decide_stale_env_blocked.
+        self._add_run("run-stale-env", status="manual", branch="autopilot/WI-stale-env", error_code="main_not_synced", ap={"repo": str(repo)})
+
+        # 3. Stale HEAD_CHANGED_ORPHAN -> owner_decide_stale_orphan.
+        self._add_run("run-stale-orph", branch="autopilot/WI-stale-orph", ap={"repo": str(repo)})
+        self._add_h4("run-stale-orph", close_reason="superseded", branch_head=sha_so1)
+
+        # 4. Branchless run with env_code -> ENV_PREREQ_BLOCKED (NOT GHOST_OR_EMPTY).
+        self._add_run("run-branchless-env", status="manual", error_code="fetch_failed", ap={})
+
+        # 5. Fresh H4_REWORK_UNCONSUMED -> Tier 2 rematerialize_and_rework.
+        self.git(repo, "checkout", "-b", "autopilot/WI-fresh-rw", "main")
+        sha_frw = self._commit_file(repo, "frw.txt", "frw\n", "frw")
+        self.git(repo, "checkout", "main")
+        self._add_run("run-fresh-rw", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo)})
+        self._add_h4("run-fresh-rw", answer="rework", branch_head=sha_frw, consumed=False)
+
+        # 6. ALL_TARGETS_LANDED blocked by open non-H4 (tests merge_reason_masked re-check) and self_apply_pending.
+        self.git(repo, "checkout", "-b", "autopilot/WI-landed-blk", "main")
+        self._commit_file(repo, "lb.txt", "lb\n", "lb")
+        self.git(repo, "checkout", "main")
+        self.git(repo, "merge", "--ff-only", "autopilot/WI-landed-blk")
+        self.git(repo, "push", "origin", "main")
+        self._add_run("run-landed-h6", branch="autopilot/WI-landed-blk", ap={"repo": str(repo)})
+        hitl.open_item(
+            self.sr,
+            hitl_type="clarification",
+            title="Need decision",
+            body="Question",
+            origin={"kind": "autopilot", "run_id": "run-landed-h6"},
+            gate="H6",
+            questions=[{"id": "q1", "text": "Which way?"}],
+            run_id="run-landed-h6",
+        )
+        self._add_run("run-landed-sap", branch="autopilot/WI-landed-blk", ap={"repo": str(repo), "self_apply_pending": True})
+
+        # 7. self_apply landed run (ap.applied set, branch absent, wt absent).
+        self._add_run("run-applied", branch="autopilot/WI-already-applied", ap={"repo": str(repo), "applied": "abc1234"})
+
+        # 8. Accepted H4 with branch_absent but wt_exists=True -> must NOT be Tier 1.
+        leftover_wt = self.tmp / "leftover-acc-wt"
+        leftover_wt.mkdir()
+        (leftover_wt / ".git").mkdir()
+        self._add_run("run-acc-wt-exists", branch="autopilot/WI-gone-br", worktree=str(leftover_wt), ap={"repo": str(repo)})
+        self._add_h4("run-acc-wt-exists", answer="accept", consumed=False)
+
+        # 9. DRIFT_UNDECIDED (fresh unmerged, no H4/env/settled).
+        self._add_run("run-undecided", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo)})
+
+        # 10. Malformed empty `gitdir:` file detected as broken via worktree_gc._is_broken_gitfile.
+        ext_root = self.tmp / "bad-gitfile-root"
+        ext_root.mkdir()
+        empty_gd = ext_root / "wt-empty-gd"
+        empty_gd.mkdir()
+        (empty_gd / ".git").write_text("gitdir:\n", encoding="utf-8")
+
+        report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
+        by_run = {r["run_id"]: r for r in report["runs"]}
+
+        self.assertEqual(by_run["run-stale-acc"]["recommended_action"], "owner_decide_stale_accepted")
+        self.assertEqual(by_run["run-stale-env"]["recommended_action"], "owner_decide_stale_env_blocked")
+        self.assertEqual(by_run["run-stale-orph"]["recommended_action"], "owner_decide_stale_orphan")
+        self.assertEqual(by_run["run-branchless-env"]["primary_drift"], "ENV_PREREQ_BLOCKED")
+        self.assertNotIn("GHOST_OR_EMPTY", by_run["run-branchless-env"]["drift_codes"])
+        self.assertEqual(by_run["run-fresh-rw"]["tier"], "auto_advance_candidate")
+        self.assertEqual(by_run["run-fresh-rw"]["recommended_action"], "rematerialize_and_rework")
+        self.assertEqual(by_run["run-landed-h6"]["primary_drift"], "ALL_TARGETS_LANDED")
+        self.assertEqual(by_run["run-landed-h6"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-landed-sap"]["primary_drift"], "ALL_TARGETS_LANDED")
+        self.assertEqual(by_run["run-landed-sap"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-applied"]["primary_drift"], "ALL_TARGETS_LANDED")
+        self.assertEqual(by_run["run-applied"]["tier"], "auto_archive_safe")
+        self.assertNotEqual(by_run["run-acc-wt-exists"]["tier"], "auto_archive_safe")
+        self.assertEqual(by_run["run-undecided"]["primary_drift"], "UNDECIDED")
+        self.assertEqual(report["summary"]["unbound_worktrees"]["broken_gitdir_count"], 1)
+
+        # Boundary CLI flags: --limit 0 and --stale-behind -1 exit 2.
+        self.assertEqual(self.cli("delivery", "audit", "--state-root", str(self.sr), "--limit", "0", check=False).returncode, 2)
+        self.assertEqual(self.cli("delivery", "audit", "--state-root", str(self.sr), "--stale-behind", "-1", check=False).returncode, 2)
+
+        # Clean empty state prints Verdict: CLEAN.
+        clean_sr = self.tmp / "clean-state"
+        clean_sr.mkdir()
+        clean_report = delivery_audit.audit(clean_sr, home=self.home)
+        self.assertIn("Verdict: CLEAN", delivery_audit.format_text(clean_report))
+
+        # Symlinked runs.db fails closed with DeliveryAuditError.
+        sym_sr = self.tmp / "sym-state"
+        sym_db = default_db_path(sym_sr)
+        sym_db.parent.mkdir(parents=True)
+        sym_db.symlink_to(default_db_path(self.sr))
+        with self.assertRaises(delivery_audit.DeliveryAuditError):
+            delivery_audit.audit(sym_sr, home=self.home)
 
 
 if __name__ == "__main__":

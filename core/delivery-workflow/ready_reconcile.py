@@ -1146,6 +1146,7 @@ def _inspect_run(
         "branch": branch,
         "branch_sha": branch_sha,
         "branch_exists": branch_exists,
+        "branch_absent": branch_absent,
         "wt_path": wt_path,
         "wt_exists": wt_exists,
         "wt_is_main": wt_is_main,

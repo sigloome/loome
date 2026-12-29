@@ -7,8 +7,8 @@ or any git repository, ref, or worktree.
 Reuses:
 - `ready_reconcile.py` for target-branch resolution, fail-closed 3-tier landing equivalence
   (`ancestor`, `patch_equivalent`, `content_equivalent`), work-item lookup, and HITL loading.
-- `worktree_bind.py` for read-only binding loading.
-- `worktree_gc.py` for read-only worktree root discovery.
+- `worktree_gc.py` for strict read-only binding loading, broken gitfile checks, and worktree
+  root discovery.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import ready_reconcile
-import worktree_bind
 import worktree_gc
 from core.workflow.run_store import default_db_path
 
@@ -57,7 +56,7 @@ ENV_PREREQ_CODES = frozenset({
     "environment",
 })
 EPHEMERAL_TASK_TYPES = frozenset({"prep", "repro"})
-ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "waiting"})
+ACTIVE_RUN_STATUSES = frozenset({"queued", "running", "waiting", "interrupted"})
 DEFAULT_LIMIT = 50
 DEFAULT_STALE_BEHIND = 20
 MAX_RUNS = 100000
@@ -156,7 +155,7 @@ def _load_runs_readonly(sr: Path, statuses: tuple[str, ...] = AUDIT_RUN_STATUSES
             (*statuses, MAX_RUNS),
         )
         matched = [_row_to_dict(r) for r in cur.fetchall()]
-        # Lightweight index for binding ephemeral-leftover detection (no extra full start_args scan unless needed).
+        # Index all runs (including start_args) for binding ephemeral-leftover detection.
         cur_all = conn.execute(
             "SELECT run_id, status, task_type, work_item_ref, start_args FROM runs LIMIT ?",
             (MAX_RUNS,),
@@ -287,7 +286,7 @@ def _build_target_details(info: dict[str, Any]) -> list[dict[str, Any]]:
         landing_status = str(merge_reason)
     elif branch_exists:
         landing_status = "unmerged"
-    elif repo is not None and branch:
+    elif info.get("branch_absent"):
         landing_status = "branch_absent"
     else:
         landing_status = "unknown"
@@ -371,6 +370,13 @@ def _classify_run_record(
     unconsumed_h4_entry: dict[str, Any] | None = None
     superseded_entry: dict[str, Any] | None = None
 
+    env_code = _env_block_code(row, ap)
+    is_ghost = bool(
+        (info.get("classification") == "ghost"
+         or (not info.get("branch") and not info.get("wt_exists") and info.get("repo") is None and not info["multi"]))
+        and (env_code is None or work_settled)
+    )
+
     if latest_h4 is not None:
         bound_head = (latest_h4.get("binding") or {}).get("branch_head")
         head_matches = (not bound_head) or (bool(valid_heads) and str(bound_head) in valid_heads)
@@ -405,7 +411,7 @@ def _classify_run_record(
             and not open_h4
             and not all_landed
             and not work_settled
-            and info.get("classification") != "ghost"
+            and not is_ghost
         ):
             superseded_entry = {
                 "hitl_id": latest_h4.get("id"),
@@ -419,12 +425,6 @@ def _classify_run_record(
                 "repo": str(info["repo"]) if info.get("repo") is not None else None,
                 "updated_at": latest_h4.get("updated_at"),
             }
-
-    env_code = _env_block_code(row, ap)
-    is_ghost = bool(
-        info.get("classification") == "ghost"
-        or (not info.get("branch") and not info.get("wt_exists") and info.get("repo") is None and not info["multi"])
-    )
 
     drift_codes: list[str] = []
     if all_landed:
@@ -471,7 +471,16 @@ def _classify_run_record(
             recommended_action = "backup_and_archive"
     elif primary == DRIFT_H4_ACCEPTED_UNCONSUMED:
         head_matches = bool(unconsumed_h4_entry and unconsumed_h4_entry.get("head_matches"))
-        if (all_landed or (not present_targets and all_repos_resolved and not unknown_targets and not has_clone_unmerged)) and not archive_blocked_by_state and not open_non_h4:
+        if (
+            not present_targets
+            and not info.get("wt_exists")
+            and head_matches
+            and all_repos_resolved
+            and not unknown_targets
+            and not has_clone_unmerged
+            and not archive_blocked_by_state
+            and not open_non_h4
+        ):
             tier = TIER_1_ARCHIVE
             recommended_action = "archive_accepted"
         elif not head_matches:
@@ -615,20 +624,15 @@ def _audit_bindings(sr: Path, runs_by_id: dict[str, dict[str, Any]]) -> tuple[di
 
 
 def _is_git_worktree_dir(path: Path) -> tuple[bool, bool | None]:
-    """Return `(is_worktree_dir, gitdir_target_exists)` without mutating or invoking git."""
+    """Return `(is_worktree_dir, gitdir_target_ok)` reusing `worktree_gc._is_broken_gitfile`."""
     git_marker = path / ".git"
-    try:
-        if git_marker.is_file() and not git_marker.is_symlink():
-            first = git_marker.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
-            if first.startswith("gitdir:"):
-                raw_gd = first[len("gitdir:"):].strip()
-                gd = Path(raw_gd) if os.path.isabs(raw_gd) else (path / raw_gd)
-                return True, gd.exists()
-            return False, None
-        if git_marker.is_dir() and not git_marker.is_symlink():
-            return True, True
-    except (OSError, IndexError):
+    if git_marker.is_symlink():
         return False, None
+    if git_marker.is_file():
+        broken, _reason = worktree_gc._is_broken_gitfile(path)  # noqa: SLF001
+        return True, not broken
+    if git_marker.is_dir():
+        return True, True
     return False, None
 
 
@@ -701,9 +705,15 @@ def _audit_unbound_worktrees(
             home=home,
             bindings=bindings,
         )
-    except Exception:  # noqa: BLE001 - missing autopilot config must not break read-only audit
-        discovered = [Path(r).expanduser() for r in (roots or [])]
-        main_repo_roots = set()
+    except worktree_gc.WorktreeGcError as exc:
+        raise DeliveryAuditError(str(exc), "state") from exc
+
+    explicit_root_keys: set[str] = set()
+    for r in roots or []:
+        try:
+            explicit_root_keys.add(str(Path(r).expanduser().resolve()))
+        except OSError:
+            explicit_root_keys.add(str(Path(r).expanduser()))
 
     # Never treat self-referential autopilot clone paths as main repos when scanning roots.
     for path_key, entry in bindings.items():
@@ -744,7 +754,11 @@ def _audit_unbound_worktrees(
     broken_count = 0
     for r in scan_roots:
         info = _scan_root_worktrees(r, bound_resolved, main_repo_roots)
-        if info["total"] == 0 and not roots:
+        try:
+            r_key = str(r.resolve())
+        except OSError:
+            r_key = str(r)
+        if info["total"] == 0 and r_key not in explicit_root_keys:
             continue
         by_root.append(info)
         total += info["total"]
