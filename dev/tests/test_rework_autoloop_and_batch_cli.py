@@ -32,7 +32,6 @@ import data as data_mod  # noqa: E402
 import run_outcome  # noqa: E402
 import work_items as work_items_mod  # noqa: E402
 from core.handoff import hitl  # noqa: E402
-from core.workflow import wake  # noqa: E402
 from core.workflow.run_store import RunStore, default_db_path  # noqa: E402
 
 GIB = 1024 ** 3
@@ -474,6 +473,18 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         )
         self.assertEqual(h4_stage_b["review"]["status"], "pass")
         self.assertNotIn("detail", h4_stage_b["review"])
+
+        # Falsy applied/accepted with empty or missing `code` routes to ask_human cleanly instead of crashing request_acceptance
+        h4_empty_code = items_helper.h4(
+            row, str(repo), base_sha,
+            applied={"ok": False, "code": "", "detail": "unclassified apply failure"},
+            outcome=run_outcome.clean({
+                "outcome": "done", "summary": "Added new_mod", "done": ["new_mod.py"], "left": [], "needs": [],
+            }),
+        )
+        self.assertEqual(h4_empty_code["gate"], "H4")
+        self.assertEqual(h4_empty_code["admission_class"], "human_reply")
+        self.assertTrue(h4_empty_code["apply_status"]["not_applied"])
 
     def test_should_defer_wake_handles_done_rework_and_excludes_stopped_custody(self) -> None:
         """`_should_defer_wake` defers `done` runs with pending H4 rework and ignores `stopped` custody."""
@@ -1658,11 +1669,39 @@ class CrossProjectWorkItemsTests(BaseIsolatedTest):
         loome_after_rules, _ = q_loome.load(loome_rule_res["id"])
         self.assertEqual(loome_after_rules["status"], "intake")
 
-        # auto_dedup_structural on demo-workspace must NOT cross-dedup against loome item sharing the same URL
+        # auto_dedup_structural and direct auto_dedup_item on demo-workspace must NOT cross-dedup against loome item sharing the same URL
         deduped_ws = q_ws_rules.auto_dedup_structural()
         self.assertEqual(deduped_ws, [])
+        self.assertIsNone(q_ws_rules.auto_dedup_item(ws_rule_res["id"]))
         loome_after_dedup, _ = q_loome.load(loome_rule_res["id"])
         self.assertEqual(loome_after_dedup["status"], "intake")
+
+        # telemetry_triage.triage on demo-workspace must NOT archive or promote project="loome" telemetry items
+        import telemetry_triage as telemetry_triage_mod
+
+        loome_tel_res = q_loome.add(SimpleNamespace(
+            source="telemetry", ref="telemetry:loome-only-sig-1", title="[tool_error] loome hook timeout",
+            summary="loome telemetry event",
+            bucket="telemetry", type="bug", kind="bug", repo=["loome"],
+            priority=None, requester="telemetry", assignee=None, link=[],
+            received_at="2026-12-29T10:00:00Z", due=None, trigger=None, by="telemetry",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        triage_res = telemetry_triage_mod.triage(
+            q_ws_rules,
+            config={"enabled": True, "min_cluster_items": 1, "max_active_clusters": 5, "auto_promote_kinds": ["tool_error"]},
+            apply=True,
+            by="autopilot:telemetry",
+            now_dt=NOW,
+        )
+        self.assertEqual(triage_res["promoted"], [], triage_res)
+        self.assertEqual(triage_res["proposals"], [], triage_res)
+        self.assertEqual(triage_res["archived"], [], triage_res)
+        loome_tel_after, _ = q_loome.load(loome_tel_res["id"])
+        self.assertEqual(loome_tel_after["status"], "intake")
 
         # archive_stale on demo-workspace must NOT archive loome suggestions
         archived_ws = q_ws_rules.archive_stale(

@@ -2192,6 +2192,10 @@ class WorkItems:
         """True when `item` belongs to this queue's own project (never cross-project `loome`/extra items)."""
         return not self.project or store_model.matches_project(item, self.project, allow_unscoped=True)
 
+    def own_project_items(self) -> list[dict]:
+        """Return only work items belonging to this queue's own project (excluding cross-project harness items)."""
+        return [i for i in self.all() if self._in_own_project(i)]
+
     # -- reads
     def all(self) -> list[dict]:
         try:
@@ -3561,7 +3565,7 @@ class WorkItems:
         if target is None:
             match = find_structural_duplicate(
                 item,
-                _candidates if _candidates is not None else self.all(),
+                _candidates if _candidates is not None else self.own_project_items(),
                 active_linked=self._is_active_linked,
             )
             if match is None:

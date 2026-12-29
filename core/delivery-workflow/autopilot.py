@@ -1788,11 +1788,21 @@ class _Items:
         wi_ref = str(row.get("work_item_ref") or row["run_id"])
         bhead = _branch_heads_binding(h4_targets)
         rev_status = str(review_info["review_status"]) if isinstance(review_info, dict) and review_info.get("review_status") else None
+        fail_is_review = bool(
+            fail_code and (
+                fail_code.startswith("review_")
+                or fail_code in ("must_fix", "malformed", "empty", "quota", "timeout", "unavailable")
+            )
+        )
         rev_path = (
             (str(review_info["review_path"]) if isinstance(review_info, dict) and review_info.get("review_path") else None)
             or (str(fail_obj["review"]) if isinstance(fail_obj, dict) and fail_obj.get("review") else None)
             or (str(accepted["review"]) if isinstance(accepted, dict) and accepted.get("review") else None)
-            or (_ap(_sa(row)).get("review") if isinstance(_ap(_sa(row)).get("review"), str) else None)
+            or (
+                _ap(_sa(row)).get("review")
+                if (fail_obj is None or fail_is_review) and isinstance(_ap(_sa(row)).get("review"), str)
+                else None
+            )
         )
         body_text = run_outcome.body(outcome or _outcome(self.sr, row), None, details + state)
         h4_structured: dict[str, Any] = {}
@@ -1804,12 +1814,6 @@ class _Items:
                 "not_applied": not bool(fail_obj.get("sha")),
                 "review_must_fix": fail_code == "review_must_fix",
             }
-        fail_is_review = bool(
-            fail_code and (
-                fail_code.startswith("review_")
-                or fail_code in ("must_fix", "malformed", "empty", "quota", "timeout", "unavailable")
-            )
-        )
         rev_code = (
             fail_code
             if fail_is_review
@@ -1905,7 +1909,7 @@ class _Items:
                 branch_head=bhead,
                 now=self.now,
             )
-        if fail_code or is_fail_rev:
+        if fail_obj is not None or is_fail_rev:
             return self.ask_human(
                 work_item_id=wi_ref,
                 questions=[{"question": f"Branch {ref} ({fail_code or norm_rs or 'failed'}): accept or rework?"}],

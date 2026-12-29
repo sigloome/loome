@@ -517,8 +517,8 @@ def triage(
     )
     stale_ids = {a.get("id") for a in (stale_res.get("archived") or []) if a.get("id")}
 
-    # 2. Load remaining open telemetry intake items and existing cluster items.
-    all_items = q.all()
+    # 2. Load remaining open telemetry intake items and existing cluster items (own project only).
+    all_items = q.own_project_items() if hasattr(q, "own_project_items") else q.all()
     ref_by_id = {it["_id"]: it.get("ref") for it in all_items}
     for entry in stale_res.get("archived") or []:
         eid = entry.get("id")
