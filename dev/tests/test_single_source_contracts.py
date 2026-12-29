@@ -372,6 +372,121 @@ class TestSingleSourceContracts(unittest.TestCase):
             self.assertEqual(updated["record"]["data"].get("stage"), "prototype")
             rederived = ops.update(db, ident, {"repos": ["app:release/v1"]}, expect_rev=None)
             self.assertEqual(rederived["record"]["data"].get("stage"), "online")
+            # Single-string repos/scopes must normalize cleanly before derive_stage.
+            single_str = ops.update(db, ident, {"repos": "app:proto/x"}, expect_rev=None)
+            self.assertEqual(single_str["record"]["data"].get("repos"), ["app:proto/x"])
+            self.assertEqual(single_str["record"]["data"].get("stage"), "prototype")
+            # Invalid repos type must raise ModelError("invalid", ...), not TypeError.
+            with self.assertRaises(model.ModelError) as cm:
+                ops.update(db, ident, {"repos": 123}, expect_rev=None)
+            self.assertEqual(cm.exception.code, "invalid")
+
+    def test_work_items_edit_stage_rederivation_and_model_error_wrapping(self):
+        import work_items
+        from data import Data
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            sr = Path(tmp) / "sr"
+            sr.mkdir()
+            db_path = Path(tmp) / "store.db"
+            data = Data(db=str(db_path), home=home, no_sync=True)
+            data.run("init")
+            wi = work_items.WorkItems(data, "demo", None, state_root=sr)
+            created = data.add("work_item", {
+                "title": "Edit stage item",
+                "status": "intake",
+                "stage": "prototype",
+                "repos": ["app"],
+                "project": "demo",
+            })
+            ident = created["record"]["id"]
+            # Branchless repo edit preserves explicit stage.
+            args_branchless = SimpleNamespace(
+                id=ident, title=None, type=None, repo=["app", "web"], branch=None,
+                due=None, assignee=None, trigger=None, unblock_delay=None, fixed_in=None,
+                link=None, attachment=None, parent=None, clear_trigger=False,
+                clear_unblock_delay=False, source_ref="test", note=None, retry=False,
+                summary=None, requester=None, clear_due=False, clear_assignee=False,
+                clear_fixed_in=False, priority=None, project=None, review=False, by="test",
+            )
+            wi.edit(args_branchless)
+            self.assertEqual(data.get(ident)["data"].get("stage"), "prototype")
+            # Cross-stage branch+repo edit on branchless item raises WorkItemError, not raw ModelError.
+            c2 = data.add("work_item", {
+                "title": "Conflict edit",
+                "status": "intake",
+                "repos": ["app"],
+                "project": "demo",
+            })
+            wi2_id = c2["record"]["id"]
+            args_conflict = SimpleNamespace(**{
+                **vars(args_branchless),
+                "id": wi2_id,
+                "branch": "proto/x",
+                "repo": ["app:main"],
+            })
+            with self.assertRaises(work_items.WorkItemError):
+                wi.edit(args_conflict)
+            # Valid cross-stage branch update re-derives stage.
+            args_valid = SimpleNamespace(**{
+                **vars(args_branchless),
+                "id": ident,
+                "branch": "feat/new",
+                "repo": ["app"],
+            })
+            wi.edit(args_valid)
+            self.assertEqual(data.get(ident)["data"].get("stage"), "dev")
+
+    def test_personal_main_status_excludes_protected_branch_on_git_repo(self):
+        import personal_main
+        with tempfile.TemporaryDirectory() as tmp:
+            remote = Path(tmp) / "origin.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(remote)], check=True, capture_output=True)
+            work = Path(tmp) / "myapp"
+            _init_git_repo(work)
+            subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(remote)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/hold-1"], check=True, capture_output=True)
+            (work / "hold.txt").write_text("hold\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(work), "add", "hold.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "commit", "-m", "hold"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(work), "checkout", "main"], check=True, capture_output=True)
+            conf = delivery_cfg_mod.Config(
+                data={"delivery": {"branches": {"protect": ["feat/hold-*"]}}}, path=None, root=work,
+            )
+            st = personal_main.status(conf, repo_arg=str(work))
+            st_dict = st[0] if isinstance(st, tuple) else st
+            names = [b["branch"] for b in (st_dict.get("branches") or [])]
+            self.assertNotIn("feat/hold-1", names)
+
+    def test_worktree_gc_preserves_branch_matched_by_delivery_protect(self):
+        import worktree_gc
+        with tempfile.TemporaryDirectory() as tmp:
+            sr = Path(tmp) / "sr"
+            sr.mkdir()
+            repo = Path(tmp) / "repo"
+            _init_git_repo(repo)
+            wt_root = Path(tmp) / "wts"
+            wt_root.mkdir()
+            wt = wt_root / "wt-hold"
+            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-b", "feat/hold-gc", str(wt)],
+                           check=True, capture_output=True)
+            empty_home = Path(tmp) / "home"
+            empty_home.mkdir()
+            res = worktree_gc.gc(
+                sr, roots=[wt_root], home=empty_home, apply=True, stale_days=0.001,
+                now=dt.datetime.now(dt.timezone.utc) + dt.timedelta(days=1),
+                delivery_cfg={"branches": {"protect": ["feat/hold-*"]}},
+            )
+            matched = [e for e in (res.get("reclaimed") or []) if Path(e.get("path", "")).resolve() == wt.resolve()]
+            self.assertTrue(matched, f"expected {wt} in {res.get('reclaimed')!r}")
+            self.assertFalse(matched[0].get("branch_deleted"))
+            branch_list = subprocess.run(
+                ["git", "-C", str(repo), "branch", "--list", "feat/hold-gc"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            self.assertIn("feat/hold-gc", branch_list)
 
 
 if __name__ == "__main__":

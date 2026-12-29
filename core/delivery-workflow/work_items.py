@@ -3495,9 +3495,12 @@ class WorkItems:
                         changed.append("attachments")
             if "branch" in changed or "repos" in changed:
                 # Only clear previously derived stage when pre- or post-edit fields actually derive a stage.
-                if (store_model.derive_stage("work_item", pre_item) is not None
-                        or store_model.derive_stage("work_item", item) is not None):
-                    item.pop("stage", None)
+                try:
+                    if (store_model.derive_stage("work_item", pre_item) is not None
+                            or store_model.derive_stage("work_item", item) is not None):
+                        item.pop("stage", None)
+                except store_model.ModelError as exc:
+                    raise WorkItemError(str(exc), exc.code) from exc
             if parent_val == "":
                 if item.pop("parent", None) is not None:
                     changed.append("parent")

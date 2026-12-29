@@ -117,17 +117,21 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
                              current_rev=cur["rev"], current=view(db, rec))
         merged = dict(changes) if replace else {**cur["data"], **changes}
         merged = {k: v for k, v in merged.items() if v is not None}
-        if (
+        rederive_stage = (
             not replace
             and rec["kind"] != "decision"
             and "stage" not in changes
             and any(k in changes for k in ("branch", "repos", "scopes"))
-            and (derive_stage(rec["kind"], cur["data"]) is not None
-                 or derive_stage(rec["kind"], merged) is not None)
-        ):
+        )
+        prior_stage = cur["data"].get("stage") if rederive_stage else None
+        if rederive_stage:
             merged.pop("stage", None)
         prior_actor = None if (replace or "decided_by" in changes) else cur["data"].get("decided_by")
         clean = validate(rec["kind"], merged, allow_legacy_decided_by=prior_actor)
+        if rederive_stage and prior_stage is not None:
+            # Preserve explicit stage when neither pre- nor post-edit normalized fields derive a stage.
+            if derive_stage(rec["kind"], cur["data"]) is None and derive_stage(rec["kind"], clean) is None:
+                clean["stage"] = prior_stage
         old_stage = cur["data"].get("stage")
         new_stage = clean.get("stage")
         if rec["kind"] == "decision" and old_stage is not None and new_stage != old_stage:
