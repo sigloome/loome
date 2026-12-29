@@ -3620,6 +3620,10 @@ def _messages(sr: Path, store: RunStore, out: dict, run_ids: list[str] | set[str
                             "reason": reason, "messages": [str(p) for p, _t in msgs]}
             ap.pop("processed", None)
             ap.pop("denials_gate_raised", None)
+            ap.pop("accepted", None)
+            ap.pop("pre_review", None)
+            ap.pop("review", None)
+            ap.pop("reviews", None)
             ap.pop("auto_accept", None)
             ap.pop("auto_continue_not_resumable", None)
             if store.transition(row["run_id"], [status], "queued", wait_reason=None, start_args=sa,
@@ -8686,6 +8690,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                 opened = []
                 ap["phase"] = "review"
                 ap.pop("accepted", None)
+                ap.pop("pre_review", None)
+                ap.pop("review", None)
+                ap.pop("reviews", None)
                 if _settle_self_apply_result(
                     sr, store, items, row, sa, ap, cfg, out, now, on_completed,
                     target, changed, applied, None, opened, gate_raised,
@@ -8757,6 +8764,9 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                     else:
                         ap["phase"] = "review"
                         ap.pop("accepted", None)
+                        ap.pop("pre_review", None)
+                        ap.pop("review", None)
+                        ap.pop("reviews", None)
                         ap.pop("safety_paths", None)
                         folder = f"no git repository; the run directory stays at {row.get('worktree')}."
                         allow, block_reason = pre_hitl_guard(
@@ -8972,6 +8982,10 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     ap["items"] = [*ap.get("items", []), *opened]
                                     ap["denials_gate_raised"] = gate_raised
                                     ap["phase"] = "self_apply"
+                                    ap.pop("accepted", None)
+                                    ap.pop("pre_review", None)
+                                    ap.pop("review", None)
+                                    ap.pop("reviews", None)
                                     ap["self_apply_pending"] = True
                                     ap["self_apply_target"] = target
                                     ap["self_apply_changed"] = changed
@@ -12224,6 +12238,10 @@ def send(state_root: Path | str, run_id: str, text: str) -> dict:
         ap.pop("hold_messages", None)
         ap.pop("save", None)
         ap.pop("cleaned", None)
+        ap.pop("accepted", None)
+        ap.pop("pre_review", None)
+        ap.pop("review", None)
+        ap.pop("reviews", None)
         ap.pop("auto_accept", None)
         ap.pop("auto_continue_not_resumable", None)
         ap["resume"] = {
@@ -12383,6 +12401,10 @@ def retry(state_root: Path | str, run_id: str, *, intake_item: dict | None = Non
     ap.pop("denials_gate_raised", None)
     ap.pop("hold_messages", None)
     ap.pop("save", None)  # a kept folder may be saved when the run ends manual again
+    ap.pop("accepted", None)
+    ap.pop("pre_review", None)
+    ap.pop("review", None)
+    ap.pop("reviews", None)
     ap.pop("auto_accept", None)
     ap.pop("auto_continue_not_resumable", None)
     if not store.transition(run_id, [row["status"]], "queued", wait_reason=None, resume_after=None,

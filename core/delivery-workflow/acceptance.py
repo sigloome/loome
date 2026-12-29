@@ -92,8 +92,9 @@ def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
     own_matches = [gates.match_review_gate_detail(policy, r) for r in own]
     if any(src == "own" for _mode, src, _rule in own_matches):
         return "auto" if all(mode == "auto" for mode, _src, _rule in own_matches) else "required"
-    if any(src == "rule" and mode == "auto" and "type" in ((rule or {}).get("when") or {})
-           for mode, src, rule in own_matches):
+    if (all(mode == "auto" for mode, _src, _rule in own_matches)
+            and any(src == "rule" and mode == "auto" and "type" in ((rule or {}).get("when") or {})
+                    for mode, src, rule in own_matches)):
         other_matches = [gates.match_review_gate_detail(policy, r) for r in others]
         if any(mode == "required" and src == "own" for mode, src, _rule in other_matches):
             return "required"

@@ -514,6 +514,59 @@ class TickTests(TickBase):
         self.assertIsNotNone(m)
         self.assertEqual(m.group(1), "review_must_fix")
 
+        # Detached async self_apply_pending failure (no review key) clears prior cycle's clean review.
+        self.item_row("r-async-stale", "ready", branch="autopilot/astale",
+                      start_args={"autopilot": {
+                          "self_apply_pending": True,
+                          "self_apply_target": {"repo": str(self.tmp / "src-r-async-stale"),
+                                                "branch": "autopilot/astale", "base": "main"},
+                          "review": rel_old,
+                          "reviews": [rel_old],
+                          "pre_review": {"review_status": "clean", "review_path": rel_old},
+                      }})
+        self.tick()
+        ap_async = self.row("r-async-stale")["start_args"]["autopilot"]
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, ap_async)
+        h4_async = next(i for i in self.open_items("H4") if i["origin"]["run_id"] == "r-async-stale")
+        groups_async = acceptance.group_h4_items([h4_async], {"r-async-stale": self.row("r-async-stale")}, [],
+                                                 state_root=self.sr)
+        self.assertEqual(groups_async[0]["items"][0]["review_status"], "unknown")
+        self.assertNotIn("review_verdict", groups_async[0]["items"][0])
+        self.assertNotIn("review_path", groups_async[0]["items"][0])
+
+        # Re-queue paths (_messages, send on done, retry) also clear stale review/reviews/pre_review.
+        self.item_row("r-msg-stale", "ready", branch="autopilot/msgstale", session_id="sess-msg",
+                      start_args={"autopilot": {
+                          "review": rel_old,
+                          "reviews": [rel_old],
+                          "pre_review": {"review_status": "clean", "review_path": rel_old},
+                      }})
+        autopilot.send(self.sr, "r-msg-stale", "follow up")
+        autopilot._messages(self.sr, self.store(), {"messages": [], "held_messages": [], "warnings": []})
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, self.row("r-msg-stale")["start_args"]["autopilot"])
+
+        self.item_row("r-done-stale", "done", branch="autopilot/donestale", session_id="sess-done",
+                      start_args={"autopilot": {
+                          "review": rel_old,
+                          "reviews": [rel_old],
+                          "pre_review": {"review_status": "clean", "review_path": rel_old},
+                      }})
+        autopilot.send(self.sr, "r-done-stale", "reopen")
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, self.row("r-done-stale")["start_args"]["autopilot"])
+
+        self.item_row("r-retry-stale", "manual", branch="autopilot/retrystale", session_id="sess-retry",
+                      start_args={"autopilot": {
+                          "review": rel_old,
+                          "reviews": [rel_old],
+                          "pre_review": {"review_status": "clean", "review_path": rel_old},
+                      }})
+        autopilot.retry(self.sr, "r-retry-stale")
+        for key in ("review", "reviews", "pre_review"):
+            self.assertNotIn(key, self.row("r-retry-stale")["start_args"]["autopilot"])
+
 
 class HookTests(DeliveryTestCase):
     def test_review_gate_ac12_the_cli_tick_judges_every_iteration_the_item_is_linked_to(self):
