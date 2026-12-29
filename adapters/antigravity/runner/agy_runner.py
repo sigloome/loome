@@ -31,7 +31,9 @@ QUOTA_NUMERIC = frozenset({429})
 NO_WINDOW_TIME = "1970-01-01T00:00:00Z"
 _GO_DURATION_RE = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
 _TRANSPORT_RE = re.compile(
-    r"tls handshake (?:eof|timeout)|stream disconnected before completion|connection reset by peer|"
+    r"tls handshake (?:eof|timeout)|stream disconnected before completion|"
+    r"the connection to the agent was interrupted before the response finished|"
+    r"conversation update stream lost|connection reset by peer|"
     r"unexpected eof|socket hang up|\b(?:get|post|put|delete|head)\s+\"[a-z][a-z0-9+.-]*://[^\"\n]+\":\s*eof\b|"
     r"\b(?:econnreset|etimedout|econnrefused|epipe|enetunreach|eai_again)\b",
     re.IGNORECASE,

@@ -172,6 +172,131 @@ class TransientNetworkBackoffTest(tick_tests.Base):
         self.assertEqual(self.row("r-gated")["status"], "manual")
 
 
+class AgyStreamDropAutoResumeTest(preflight_tests.PreflightBase):
+    """[WI-83e4191b] End-to-end auto-resume on Antigravity stream-loss / agent interruption."""
+
+    def _init_dirty_worktree(self) -> tuple[str, Path]:
+        import subprocess
+
+        branch = "autopilot/WI-f3829af8"
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test",
+                        "init", "-q", "-b", branch, str(self.work)], check=True)
+        base_file = self.work / "tracked.txt"
+        base_file.write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.work), "add", "tracked.txt"], check=True)
+        subprocess.run(["git", "-C", str(self.work), "-c", "user.name=t", "-c", "user.email=t@example.test",
+                        "commit", "-q", "-m", "init"], check=True)
+        base_file.write_text("uncommitted edit\n", encoding="utf-8")
+        return branch, base_file
+
+    def _enable_autopilot(self) -> None:
+        cfg_dir = self.state / "config"
+        cfg_dir.mkdir(exist_ok=True)
+        (cfg_dir / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "resume": {"max_attempts": 3}}), encoding="utf-8",
+        )
+
+    def _stream_drop_result(self, session_id: str) -> RunnerResult:
+        payload = json.dumps({
+            "conversation_id": session_id,
+            "status": "ERROR",
+            "response": "Waiting for the vitest run to finish.",
+            "error": (
+                "the connection to the agent was interrupted before the response finished: "
+                "conversation update stream lost: subscriber fell behind updates, stalled for 7s"
+            ),
+            "usage": {"input_tokens": 120, "output_tokens": 30},
+        })
+        return agy_runner.parse_json(payload, exit_code=1)
+
+    def test_agy_stream_drop_auto_resumes_same_session_without_losing_edits_or_opening_h6(self):
+        branch, dirty_file = self._init_dirty_worktree()
+        self._enable_autopilot()
+        sess_id = "20bb842c-acb7-4961-866e-3a8267ee6e29"
+
+        drop_res = self._stream_drop_result(sess_id)
+        with mock.patch.object(quota_runs, "_execute", return_value=drop_res):
+            started = self.start(pool="pa")
+        rid = started["run"]["run_id"]
+        row = self.row(started)
+        self.assertEqual(
+            (row["status"], row["error_code"], row["error_detail"], row["session_id"]),
+            ("manual", "transient_network", "exit_1", sess_id),
+        )
+        self.assertNotIn("pool:pa", env_health.entries(self.state))
+
+        # Tick retries automatically with backoff, preserving session/host/pool and opening no H6.
+        tick_out = autopilot.tick(
+            self.state, now=preflight_tests.NOW, reader=tick_tests.Reader(),
+            launcher=lambda *a: 0, sched_cfg=self.cfg,
+        )
+        row = self.row(started)
+        self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "environment"))
+        self.assertEqual((row["session_id"], row["host"], row["pool"], row["branch"]),
+                         (sess_id, "hosta", "pa", branch))
+        self.assertEqual(row["start_args"]["autopilot"]["transient_attempts"], 1)
+        self.assertTrue(any(r["run_id"] == rid and r.get("reason") == "transient_network"
+                            for r in tick_out["requeued"]))
+        self.assertEqual([i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"], [])
+        self.assertEqual(dirty_file.read_text(encoding="utf-8"), "uncommitted edit\n")
+
+        # Once backoff elapses, resume_due continues the exact same session in the dirty worktree.
+        resume_at = dt.datetime.fromisoformat(row["resume_after"].replace("Z", "+00:00")) + MIN
+        seen_requests = []
+
+        def _fake_resume_exec(_runner, request, _on_pid):
+            seen_requests.append(request)
+            return RunnerResult(
+                text="finished tests and committed", session_id=sess_id,
+                exit_code=0, status="done", is_error=False,
+            )
+
+        with mock.patch.object(quota_runs, "_execute", side_effect=_fake_resume_exec):
+            res_out = self.resume(resume_at)
+        self.assertIsNotNone(res_out["resumed"])
+        self.assertEqual(len(seen_requests), 1)
+        self.assertEqual(seen_requests[0].resume_session_id, sess_id)
+        self.assertEqual(seen_requests[0].cwd.resolve(), self.work.resolve())
+        self.assertEqual(dirty_file.read_text(encoding="utf-8"), "uncommitted edit\n")
+        row = self.row(started)
+        self.assertEqual(row["status"], "ready")
+        self.assertEqual([i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"], [])
+
+    def test_agy_stream_drop_escalates_to_h6_after_retry_cap(self):
+        self._init_dirty_worktree()
+        self._enable_autopilot()
+        sess_id = "20bb842c-acb7-4961-866e-3a8267ee6e29"
+
+        drop_res = self._stream_drop_result(sess_id)
+        with mock.patch.object(quota_runs, "_execute", return_value=drop_res):
+            started = self.start(pool="pa")
+        rid = started["run"]["run_id"]
+        now = preflight_tests.NOW
+        for expected in (1, 2, 3):
+            autopilot.tick(
+                self.state, now=now, reader=tick_tests.Reader(),
+                launcher=lambda *a: 0, sched_cfg=self.cfg,
+            )
+            row = self.row(started)
+            self.assertEqual((row["status"], row["wait_reason"]), ("waiting", "environment"))
+            self.assertEqual(row["start_args"]["autopilot"]["transient_attempts"], expected)
+            self.assertEqual([i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"], [])
+            now = dt.datetime.fromisoformat(row["resume_after"].replace("Z", "+00:00")) + MIN
+            with mock.patch.object(quota_runs, "_execute", return_value=drop_res):
+                self.resume(now)
+
+        # 4th failure hits the cap (3): stays manual and opens exactly one H6 item.
+        autopilot.tick(
+            self.state, now=now, reader=tick_tests.Reader(),
+            launcher=lambda *a: 0, sched_cfg=self.cfg,
+        )
+        row = self.row(started)
+        self.assertEqual((row["status"], row["error_code"]), ("manual", "transient_network"))
+        h6 = [i for i in hitl.list_items(self.state, status="open") if i.get("gate") == "H6"]
+        self.assertEqual(len(h6), 1)
+        self.assertEqual((h6[0].get("origin") or {}).get("run_id"), rid)
+
+
 class PoolEnvHealthCircuitBreakerTest(preflight_tests.PreflightBase):
     """AC1.3: Config/auth/billing errors trip env_health immediately and consolidate to one pool H6."""
 

@@ -545,6 +545,83 @@ class AgyRunnerTest(unittest.TestCase):
             "unsupported_model",
         )
 
+    def test_stream_drop_and_agent_interruption_classified_as_transient_network(self):
+        """[WI-83e4191b] Exact run-20261228105901-e0dce7 stream-loss error maps to transient_network."""
+        stream_err = (
+            "the connection to the agent was interrupted before the response finished: "
+            "conversation update stream lost: subscriber fell behind updates, stalled for 7s"
+        )
+        # Exact JSON shape from run-20261228105901-e0dce7: session_id + partial response + exit_code=1.
+        payload = json.dumps({
+            "conversation_id": "20bb842c-acb7-4961-866e-3a8267ee6e29",
+            "status": "ERROR",
+            "response": "Waiting for the vitest run to finish.",
+            "error": stream_err,
+            "usage": {"input_tokens": 100, "output_tokens": 20},
+        })
+        res = agy_runner.parse_json(payload, exit_code=1)
+        self.assertEqual(
+            (res.status, res.is_error, res.error_code, res.exit_code, res.session_id, res.text),
+            ("failed", True, "transient_network", 1, "20bb842c-acb7-4961-866e-3a8267ee6e29",
+             "Waiting for the vitest run to finish."),
+        )
+
+        # Dict error with non-mapped code (UNKNOWN / INTERNAL) still classifies via message.
+        for code in ("UNKNOWN", "INTERNAL"):
+            dict_res = agy_runner.parse_json(json.dumps({
+                "conversation_id": "c-stream",
+                "status": "ERROR",
+                "error": {"code": code, "message": stream_err},
+            }), exit_code=1)
+            self.assertEqual(dict_res.error_code, "transient_network")
+
+        # Standalone inner phrase and outer prefix with a different inner cause on JSON and stderr.
+        r = agy_runner.AgyRunner()
+        for msg in (
+            "conversation update stream lost: subscriber fell behind updates, stalled for 12s",
+            "the connection to the agent was interrupted before the response finished: unexpected close",
+        ):
+            self.assertEqual(
+                agy_runner.parse_json(json.dumps({"status": "ERROR", "error": msg}), exit_code=1).error_code,
+                "transient_network",
+            )
+            self.assertEqual(r.parse_error_stream(msg), "transient_network")
+
+        # Structured quota, config, and populated model_not_found errors still take precedence.
+        quota_res = agy_runner.parse_json(json.dumps({
+            "status": "RESOURCE_EXHAUSTED",
+            "error": {"message": stream_err},
+        }), exit_code=1)
+        self.assertEqual(quota_res.status, "quota")
+        for svc_code, expected in (
+            ("UNAUTHENTICATED", "logged_out"),
+            ("PERMISSION_DENIED", "auth_error"),
+            ("BILLING_ERROR", "billing_error"),
+        ):
+            svc_res = agy_runner.parse_json(json.dumps({
+                "status": "ERROR",
+                "error": {"code": svc_code, "message": stream_err},
+            }), exit_code=1)
+            self.assertEqual(svc_res.error_code, expected)
+        model_res = agy_runner.parse_json(json.dumps({
+            "status": "ERROR",
+            "error": (
+                f"{stream_err}\n"
+                'invalid model selection (--model "bad" --effort ""): '
+                "model bad is not recognized as a known model or custom model in settings\n"
+                "Available models:\n  Gemini Helium (Medium)"
+            ),
+        }), exit_code=1)
+        self.assertEqual(model_res.error_code, "model_not_found")
+
+        # Unrelated free text without exact CLI transport phrases stays uncoded.
+        for unrelated in ("subscriber stalled", "the connection failed", "update interrupted"):
+            self.assertEqual(
+                agy_runner.parse_json(json.dumps({"status": "ERROR", "error": unrelated}), exit_code=1).error_code,
+                "",
+            )
+            self.assertEqual(r.parse_error_stream(unrelated), "")
+
     def test_parse_success(self):
         out = json.dumps({"conversation_id": "c-9", "status": "SUCCESS", "response": "done!",
                           "usage": {"input_tokens": 3}})
