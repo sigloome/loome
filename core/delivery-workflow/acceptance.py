@@ -414,7 +414,12 @@ def _must_fix_summary(verdict: dict) -> tuple[int, list[str]]:
     return len(items), items[:3]
 
 
-def _extract_review_detail(run: dict | None, state_root: Path | str | None = None) -> dict:
+def _extract_review_detail(
+    run: dict | None,
+    state_root: Path | str | None = None,
+    *,
+    include_fallbacks: bool = True,
+) -> dict:
     """Return G1-redacted structured review verdict separating `ops_error` from code `fail`."""
     empty_res = {
         "status": "unknown",
@@ -454,6 +459,8 @@ def _extract_review_detail(run: dict | None, state_root: Path | str | None = Non
         return {"status": "fail", "code": code, "reason": reason, "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
     if classified == "fail":
         return {"status": "fail", "code": code, "reason": detail or f"评审未通过（{code}）", "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
+    if not include_fallbacks:
+        return empty_res
     if ap.get("accepted") == "agent":
         return {"status": "pass", "code": "accepted_agent", "reason": "已通过自动验收", "must_fix_count": 0, "must_fix_summary": []}
     if ap.get("auto_continue_stopped"):
@@ -487,13 +494,16 @@ def _extract_review_details(
     binding = (item or {}).get("binding") if isinstance((item or {}).get("binding"), dict) else {}
     details: dict = {}
 
-    # Persisted apply_review verdict file is authoritative when present; fall back to item['review'].
-    file_review = _extract_review_detail(run, state_root=state_root)
+    # Precedence: persisted verdict file -> item['review'] -> accepted/auto_continue_stopped -> pre_review/outcome/binding.
+    file_review = _extract_review_detail(run, state_root=state_root, include_fallbacks=False)
     if file_review.get("status") != "unknown":
         review_obj = file_review
     else:
         norm_item_review = structured_mod.normalize_review((item or {}).get("review"), hitl_mod.redact)
-        review_obj = norm_item_review if (norm_item_review and norm_item_review.get("status") != "unknown") else file_review
+        if norm_item_review and norm_item_review.get("status") != "unknown":
+            review_obj = norm_item_review
+        else:
+            review_obj = _extract_review_detail(run, state_root=state_root, include_fallbacks=True)
     details["review"] = review_obj
 
     r_status = review_obj.get("status") or "unknown"
@@ -541,10 +551,7 @@ def _extract_review_details(
         cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
         if isinstance(cand_path, str) and cand_path.strip():
             cand = cand_path.strip()
-            rel = Path(cand)
-            if not rel.is_absolute() and ".." not in rel.parts and (
-                state_root is None or _is_review_path_safe(state_root, cand)
-            ):
+            if _is_relative_safe(cand) and (state_root is None or _is_review_path_safe(state_root, cand)):
                 details["review_path"] = cand
     summary = pre.get("review_summary") or outcome.get("review_summary")
     if isinstance(summary, str) and summary.strip():

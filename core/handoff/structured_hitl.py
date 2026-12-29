@@ -115,27 +115,29 @@ def normalize_apply_status(value: Any, redact: Callable[[Any, int], str]) -> dic
     reasons = [s.lower() for s in _clean_str_list(value.get("reasons"), redact, max_items=10, limit=100)]
     if not code and reasons:
         code = reasons[0]
-    review_must_fix = bool(value.get("review_must_fix")) or code == "review_must_fix" or "review_must_fix" in reasons
+    all_codes = {c for c in (code, *reasons) if c}
+    refusal_codes = {"safety_path_requires_human", "check_failed", "check_timeout"}
+    warning_codes = set(OPS_ERROR_CODES) | {"rebase_conflict", "main_not_synced"}
+    review_must_fix = bool(value.get("review_must_fix")) or "review_must_fix" in all_codes
     safety_paths = (
         bool(value.get("safety_paths"))
-        or code in ("safety_paths", "safety_path_requires_human")
-        or "safety_paths" in reasons
-        or "safety_path_requires_human" in reasons
+        or "safety_paths" in all_codes
+        or "safety_path_requires_human" in all_codes
     )
     not_applied = (
         bool(value.get("not_applied"))
         or raw_state == "not_applied"
         or review_must_fix
-        or code in ("safety_path_requires_human", "check_failed", "check_timeout")
+        or bool(all_codes & refusal_codes)
     )
     if raw_state in APPLY_STATES:
         state = raw_state
     elif not_applied:
         state = "not_applied"
+    elif safety_paths or bool(all_codes & warning_codes):
+        state = "warning"
     elif code in ("ok", "applied", "clean"):
         state = "applied"
-    elif safety_paths or code in OPS_ERROR_CODES or code in ("rebase_conflict", "main_not_synced"):
-        state = "warning"
     else:
         state = "unknown"
     if not (code or reason or detail or reasons or review_must_fix or safety_paths or not_applied or raw_state in APPLY_STATES):

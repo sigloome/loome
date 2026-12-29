@@ -65,6 +65,12 @@ class StructuredHitlTests(unittest.TestCase):
         self.assertEqual(ro_fail["code"], "check_failed")
         self.assertTrue(ro_fail["not_applied"])
         self.assertEqual(ro_fail["state"], "not_applied")
+        ro_multi = structured_hitl.normalize_apply_status({"reasons": ["safety_paths", "check_failed"]}, r)
+        self.assertTrue(ro_multi["safety_paths"])
+        self.assertTrue(ro_multi["not_applied"])
+        self.assertEqual(ro_multi["state"], "not_applied")
+        ro_ok_warn = structured_hitl.normalize_apply_status({"code": "ok", "reasons": ["check_failed"]}, r)
+        self.assertEqual(ro_ok_warn["state"], "not_applied")
 
         # normalize_denials preserves kind & path_class, drops missing tool, caps at 50
         den = structured_hitl.normalize_denials([
@@ -261,6 +267,16 @@ class StructuredHitlTests(unittest.TestCase):
             self.assertEqual(res["review_status"], "fail")
             self.assertEqual(res["review_verdict"], "must_fix")
             self.assertEqual(res["review"]["must_fix_count"], 1)
+
+            # Precedence: item['review'] overrides auto_continue_stopped fallback when no persisted verdict file exists
+            stopped_run = {"start_args": {"autopilot": {"auto_continue_stopped": True}}}
+            stopped_res = acceptance._extract_review_details(
+                stopped_run,
+                item={"review": {"code": "malformed", "reason": "评审器输出格式异常"}},
+                state_root=sr,
+            )
+            self.assertEqual(stopped_res["review_verdict"], "ops_error")
+            self.assertEqual(stopped_res["review"]["status"], "ops_error")
 
             # Unsafe relative/absolute rev_path must be rejected even when state_root is None
             for bad_path in ("../../outside.json", "/etc/passwd"):
