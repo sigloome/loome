@@ -189,7 +189,7 @@ UI evidence fields (checked):
 - `render.case_count > 0` (render assertions or smoke cases, with screenshot paths).
 - `design_check.complete = true` and `unresolved_omissions = 0` (each page's differences classified from the render screenshots; an incomplete comparison doesn't pass).
 - `proposals.path`: the improvement-proposal table in the design's UI chapter, including "found during development" rows. The file must exist; a relative path resolves against the evidence file's folder.
-- With no UI change, all four give `no_ui_reason`, still with `status: "passed"`.
+- With no UI change **and** no input issue, bug report, or requirement raised on or specifying a UI/user-visible surface, all four give `no_ui_reason`, still with `status: "passed"`. `no_ui_reason` does not apply when the input issue or requirement was raised on a UI surface, even if the diff touches no frontend files (D-42c54d5c, `DP-11` / `UV-1`).
 
 UI evidence is bound to fingerprints like tests: after new commits past `verified`, rerun `render` and update `design_check` before test deployment. See [tech-design-doc.md](tech-design-doc.md).
 

@@ -33,7 +33,7 @@ Bugs and features share one workflow: the same `work_item` record (`type: bug`),
    - By default, list about two candidate fixes and run a small benchmark on the repro test and related tests, following the trial and benchmark steps of the technology-selection practice.
    - When one fix is obvious you may skip the comparison, but write down why.
    - Record the chosen fix and why.
-5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test. `delivery.py test status <bug>` shows `red_then_green: true`; the bug is fixed exactly when that holds and the item's tests pass ([test-rubric.md](test-rubric.md), TD-4 and TD-5).
+5. **Implement and verify.** As for features. Also: the repro test that failed now passes and stays in the test suite as a regression test. `delivery.py test status <bug>` shows `red_then_green: true`; the bug is fixed exactly when that holds, the item's tests pass ([test-rubric.md](test-rubric.md), TD-4 and TD-5), and verification passes on the surface where the bug was reported (`DP-11` / `UV-1`, D-42c54d5c). For a UI-reported bug, `red_then_green` unit, API, or DB tests alone never close the bug even when the fix is backend-only, config-only, or a DB/data migration; attach real-UI proof or keep it explicitly unverified.
 6. **Release and tell the reporter.** After release, notify the reporter and keep a record of it; only then is it done.
 
 ## Bugs found while walking through unfinished work

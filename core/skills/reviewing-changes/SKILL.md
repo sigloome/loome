@@ -44,9 +44,9 @@ Before every commit of code, review the diff against each relevant in-force deci
 
 ## UI verification
 
-Every change that affects what a person sees is verified in the real surface before review passes (loome decision D-e0db09d7).
+Every change that affects what a person sees, and every issue, bug report, or requirement raised on or specifying a UI/user-visible surface, is verified in the real surface before review passes (loome decisions D-e0db09d7, D-42c54d5c).
 
 | ID | Check: passes when | When | Level |
 | --- | --- | --- | --- |
-| UV-1 | When the change affects anything a person sees (web, app or mini-program pages and components, styles or on-screen copy, chat bot messages and cards, emails, notifications), it was rendered in the real surface after its last UI-affecting edit (browser, device or simulator, or one test message to the owner) and the conclusion carries the proof: a screenshot path, or the owner's confirmation in their own words. Without proof the conclusion says "UI not verified" and does not pass | R | Must-fix |
+| UV-1 | When the change affects anything a person sees (web, app or mini-program pages and components, styles or on-screen copy, chat bot messages and cards, emails, notifications), or when the input issue, bug report, or requirement was raised on or specifies a UI/user-visible surface (even if the root cause or fix is backend-only, config-only, or a DB/data migration), it was rendered and verified in the real surface after its last relevant edit (browser, device or simulator, or one test message to the owner) and the conclusion carries the proof: a screenshot path, or the owner's confirmation in their own words. Lower-layer checks (unit tests, DB/SQL queries, single-API checks, logs) complement but never substitute for real-UI proof. Without proof the conclusion says "UI not verified" and does not pass | R | Must-fix |
 | UV-2 | The verification covers each changed state a person can see (for example empty, long content, error, each message variant), or the conclusion names the states left unchecked | R | Suggestion |
