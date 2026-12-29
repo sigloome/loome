@@ -129,7 +129,12 @@ def _offline_pass1_judge(obs: dict) -> dict:
     else:
         form = digest_router._select_cheapest_form(obs, owner)
 
-    return {"owner": owner, "trust_zone": zone, "form": form}
+    return {
+        "owner": owner,
+        "trust_zone": zone,
+        "form": form,
+        "mentions_internal_data": bool(hints.get("mentions_internal_data")),
+    }
 
 
 def _offline_pass2_judge(obs: dict, _owner: str, form: str, cand_objs: list[dict]) -> dict:

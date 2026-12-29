@@ -57,6 +57,8 @@ _TERMINAL_STATUSES = frozenset({
     "duplicate",
     "rejected",
     "declined",
+    "done",
+    "released",
 })
 
 _KIND_TO_FORM = {
@@ -81,9 +83,20 @@ def last_digest_path(state_root: Path) -> Path:
 
 
 def _normalize_repo(repo: str) -> str:
-    """Strip optional branch qualifier from repo refs (e.g. 'loome:main' -> 'loome')."""
+    """Strip optional branch qualifier from repo refs (e.g. 'loome:main' or 'loome@main' -> 'loome')."""
     text = (repo or "").strip()
-    return text.split(":", 1)[0] if ":" in text else text
+    if ":" in text:
+        text = text.split(":", 1)[0]
+    if "@" in text:
+        text = text.split("@", 1)[0]
+    return text
+
+
+def _scope_repo_prefix(scope: str) -> str:
+    """Extract normalized repo prefix from `<repo>:<glob>` or `<repo>@<branch>:<glob>`."""
+    if not isinstance(scope, str) or ":" not in scope:
+        return ""
+    return _normalize_repo(scope.split(":", 1)[0])
 
 
 def tokenize(text: str) -> list[str]:
@@ -177,10 +190,7 @@ def _enforce_ownership_boundary(obs: dict, *, harness_repos: set[str] | None = N
     suggested = obs.get("suggested_owner") or "project"
 
     has_personal_scope = any(isinstance(s, str) and s.startswith("personal:") for s in scopes)
-    is_harness = bool(repos & h_repos) or any(
-        isinstance(s, str) and any(s.startswith(f"{hr}:") for hr in h_repos)
-        for s in scopes
-    )
+    is_harness = bool(repos & h_repos) or any(_scope_repo_prefix(s) in h_repos for s in scopes)
 
     # Personal preferences and personal:* scopes never leave local_private.
     if has_personal_scope or suggested == "personal":
@@ -243,14 +253,16 @@ def _default_pass2_dedup(
 
 
 def _derive_target_owner(data: dict, *, harness_repos: set[str] | None = None) -> str:
-    """Derive ownership tier for a store record from scope, project, and normalized repos."""
+    """Derive ownership tier for a store record from scope, project, repos, and scopes."""
     h_repos = harness_repos if harness_repos is not None else {"loome"}
     scope = str(data.get("scope") or "").strip().lower()
-    if scope == "person":
+    scopes = list(data.get("scopes") or [])
+    if scope == "person" or any(isinstance(s, str) and s.startswith("personal:") for s in scopes):
         return "personal"
     project = str(data.get("project") or "").strip().lower()
     repos = {_normalize_repo(r) for r in (data.get("repos") or []) if isinstance(r, str)}
-    if scope in h_repos or project in h_repos or bool(repos & h_repos):
+    scope_repos = {_scope_repo_prefix(s) for s in scopes if _scope_repo_prefix(s)}
+    if scope in h_repos or project in h_repos or bool((repos | scope_repos) & h_repos):
         return "framework"
     return "project"
 
@@ -325,8 +337,8 @@ def _reconcile_pass1_verdict(
         elif owner in ("project", "framework"):
             zone = "internal_git" if cand_zone == "public_oss" else cand_zone
         elif owner == "external":
-            # External items clamped to internal zones cannot be widened to public_oss.
-            if base_zone != "public_oss" and cand_zone == "public_oss":
+            # Only permit public_oss on external items when explicitly cleared as free of internal data.
+            if cand_zone == "public_oss" and p1.get("mentions_internal_data") is not False:
                 zone = base_zone
             else:
                 zone = cand_zone

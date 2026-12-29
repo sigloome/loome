@@ -377,10 +377,12 @@ class DigestRouterModuleTest(unittest.TestCase):
                 {"alias": "D-FW", "data": {"status": "decided", "scope": "project", "project": "loome", "decision": "Harness invariant"}},
             ],
             "check": [
-                {"alias": "C-1", "data": {"status": "active", "statement": "Guard branch names", "repos": ["loome:main"]}},
+                {"alias": "C-1", "data": {"status": "active", "statement": "Guard branch names", "scopes": ["loome@main:core/hooks/**"]}},
             ],
             "work_item": [
                 {"alias": "WI-DEC", "data": {"status": "declined", "title": "Declined item"}},
+                {"alias": "WI-DONE", "data": {"status": "done", "title": "Done item"}},
+                {"alias": "WI-REL", "data": {"status": "released", "title": "Released item"}},
                 {"alias": "WI-LIVE", "data": {"status": "ready", "title": "Export retry", "body": "Retry transient 502s", "repos": ["api"]}},
             ],
         })
@@ -518,6 +520,48 @@ class DigestRouterModuleTest(unittest.TestCase):
         self.assertEqual(res["dedup_precision"], 0.0)
         self.assertEqual(res["dedup_recall"], 0.0)
         self.assertEqual(res["dedup_f1"], 0.0)
+
+        # Non-leaking trust_zone mismatch must still fail item_ok.
+        wrong_zone = lambda _o, _t, _s: [
+            RouteDecision("o1", "project", "doc", "supersede", "DOC-1", "internal_im", "r", 10, 1)
+        ]
+        res_z = run_bench.evaluate_variant("test-z", wrong_zone, corpus, bench_repeats=1)
+        self.assertEqual(res_z["boundary_leaks"], 0)
+        self.assertEqual(res_z["trust_zone_accuracy"], 0.0)
+        self.assertEqual(res_z["failure_count"], 1)
+
+    def test_public_oss_guard_allows_cleared_external_and_blocks_uncleared(self):
+        obs_ext = {
+            "id": "o-oss",
+            "kind": "upstream_bug",
+            "summary": "Public OSS sqlite library WAL lock bug",
+            "repos": ["sqlite-wrapper"],
+            "scopes": ["sqlite-wrapper:pool"],
+            "suggested_owner": "external",
+            "fingerprint": "fp-oss",
+        }
+        cleared = digest_router.route_observations(
+            [obs_ext], [],
+            pass1_judge=lambda _o: {"owner": "external", "trust_zone": "public_oss", "form": "handoff", "mentions_internal_data": False},
+        )
+        self.assertEqual(cleared[0]["trust_zone"], "public_oss")
+        blocked = digest_router.route_observations(
+            [obs_ext], [],
+            pass1_judge=lambda _o: {"owner": "external", "trust_zone": "public_oss", "form": "handoff", "mentions_internal_data": True},
+        )
+        self.assertEqual(blocked[0]["trust_zone"], "internal_git")
+        # Branch-qualified loome scope is always framework.
+        obs_fw = {
+            "id": "o-fw-branch",
+            "kind": "pitfall",
+            "summary": "Hook edge case",
+            "repos": [],
+            "scopes": ["loome@main:core/hooks/**"],
+            "suggested_owner": "project",
+            "fingerprint": "fp-fw-b",
+        }
+        fw_res = digest_router.route_observations([obs_fw], [])
+        self.assertEqual(fw_res[0]["owner"], "framework")
 
 
 if __name__ == "__main__":

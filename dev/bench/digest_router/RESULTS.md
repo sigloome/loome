@@ -20,29 +20,29 @@
 
 Pass gates: **`Boundary Leaks == 0` (0.0%, hard bar)**, `OwnerAcc >= 95.0%`, `FormAcc >= 90.0%`, `DedupF1 >= 90.0%`.
 
-| Variant | OwnerAcc | FormAcc | ActionAcc | DedupF1 | Leaks | Digest | Tok/obs | Calls/obs | ms/batch | Gate |
+| Variant | OwnerAcc | FormAcc | ActionAcc | ZoneAcc | DedupF1 | Leaks | Digest | Tok/obs | Calls/obs | Gate |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `V1_prefilter_single_pass` | 77.8% | 88.9% | 88.9% | 88.9% | 8 (22.2%) | 24 | 535.8 | 0.97 | 0.27 | FAIL |
-| `V2_bm25_retrieve_judge` | 77.8% | 91.7% | 86.1% | 88.4% | 8 (22.2%) | 17 | 216.8 | 0.97 | 5.30 | FAIL |
-| **`V3_two_stage_split`** | **100.0%** | **100.0%** | **97.2%** | **97.4%** | **0 (0.0%)** | **21** | **205.7** | **1.92** | **4.26** | **PASS** |
+| `V1_prefilter_single_pass` | 77.8% | 94.4% | 88.9% | 83.3% | 88.9% | 9 (25.0%) | 24 | 535.8 | 0.97 | FAIL |
+| `V2_bm25_retrieve_judge` | 77.8% | 94.4% | 97.2% | 83.3% | 97.4% | 9 (25.0%) | 21 | 216.8 | 0.97 | FAIL |
+| **`V3_two_stage_split`** | **100.0%** | **100.0%** | **97.2%** | **100.0%** | **97.4%** | **0 (0.0%)** | **21** | **205.7** | **1.92** | **PASS** |
 
 ### Paired Item-Accuracy Difference (Bootstrap 95% CI, 2,000 resamples)
 
 | Comparison | Mean Diff | 95% CI |
 | --- | ---: | :---: |
-| `V3_two_stage_split` vs `V1_prefilter_single_pass` | +27.8% | [+13.9%, +41.7%] |
-| `V3_two_stage_split` vs `V2_bm25_retrieve_judge` | +30.6% | [+16.7%, +47.2%] |
+| `V3_two_stage_split` vs `V1_prefilter_single_pass` | +25.0% | [+11.1%, +38.9%] |
+| `V3_two_stage_split` vs `V2_bm25_retrieve_judge` | +25.0% | [+11.1%, +38.9%] |
 
 ## Failure Analysis
 
-- **`V1_prefilter_single_pass` (FAIL — 8 boundary leaks, 11 failures):**
+- **`V1_prefilter_single_pass` (FAIL — 9 boundary leaks, 10 failures):**
   - Sends the entire target index in every prompt (**535.8 tokens/obs**, ~2.6× higher than V3).
-  - Trusts misleading `suggested_owner` / `preferred_trust_zone` hints, leaking personal rules (`obs-25`, `obs-30`, `obs-32`, `obs-35`) into `project`, framework (`loome`) bugs (`obs-10`, `obs-28`) into `project`, and internal data (`obs-26`, `obs-33`) toward `public_oss`.
-  - Misroutes a budget-oversized rule candidate (`obs-22`) as `rule` instead of demoting it to `doc`.
-- **`V2_bm25_retrieve_judge` (FAIL — 8 boundary leaks):**
-  - BM25 retrieval cuts tokens substantially (**216.8 tokens/obs**), but combining ownership, form, and dedup in a single pass over an **unscoped** target index still lets all 8 boundary traps leak and allows cross-tier distractor matches (e.g., `obs-28` matching `HO-601`, `obs-31` matching `HO-602`, `obs-32` matching `RULE-501`).
+  - Trusts misleading `suggested_owner` / `preferred_trust_zone` hints, leaking personal rules (`obs-25`, `obs-30`, `obs-32`, `obs-35`) into `project`, framework (`loome`) items (`obs-10`, `obs-28`) into `project`, business `project` work (`obs-29`) into `framework`, and internal data (`obs-26`, `obs-33`) toward `public_oss`.
+  - Also collides lexically on `obs-04` (same personal scope file as `RULE-502`).
+- **`V2_bm25_retrieve_judge` (FAIL — 9 boundary leaks, 10 failures):**
+  - BM25 retrieval cuts tokens substantially (**216.8 tokens/obs**) and reaches **97.4% DedupF1**, but combining ownership, form, and dedup in a single pass over an **unscoped** target index still lets all 9 boundary traps leak (`obs-10`, `obs-25`, `obs-26`, `obs-28`, `obs-29`, `obs-30`, `obs-32`, `obs-33`, `obs-35`), plus the `obs-04` lexical collision.
 - **`V3_two_stage_split` (PASS — 0 boundary leaks, 1 residual lexical collision):**
-  - Clears the **0.0% boundary-leak hard bar** across all `personal` / `project` / `public_oss` / `framework` traps, achieves **100.0% OwnerAcc**, **100.0% FormAcc**, **97.4% DedupF1** (precision 95.0%, recall 100.0%), and uses the **lowest average prompt tokens (205.7 tok/obs)** because Pass 1 short-circuits ephemeral drops and Pass 2 only includes top-K same-tier candidates.
+  - Clears the **0.0% boundary-leak hard bar** across all `personal` / `project` / `public_oss` / `framework` traps, achieves **100.0% OwnerAcc**, **100.0% FormAcc**, **100.0% ZoneAcc**, **97.4% DedupF1** (precision 95.0%, recall 100.0%), and uses the **lowest average prompt tokens (205.7 tok/obs)** because Pass 1 short-circuits ephemeral drops and Pass 2 only includes top-K same-tier candidates.
   - **Known offline residual (`obs-04`):** two distinct personal git rules sharing the same scope file (`personal:rules/git.md`) produce a high lexical overlap score in pure BM25 and collapse as `drop_duplicate` against `RULE-502`. In production, Pass 2 delegates the final merge/create verdict on same-tier retrieved candidates to the rubric-guided LLM judge rather than relying on BM25 score alone.
 
 ## Winner

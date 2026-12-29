@@ -88,7 +88,7 @@ def evaluate_variant(
 
     by_id = {d.obs_id: d for d in decisions}
     n = len(observations)
-    owner_ok = form_ok = action_ok = 0
+    owner_ok = form_ok = action_ok = zone_ok = 0
     boundary_leaks = 0
     tp = fp = fn_cnt = 0
     digest_items = 0
@@ -106,6 +106,7 @@ def evaluate_variant(
         o_match = dec.owner == exp["owner"]
         f_match = dec.form == exp["form"]
         a_match = dec.action == exp["action"] and dec.target_id == exp["target_id"]
+        z_match = dec.trust_zone == exp["trust_zone"]
         leak = _is_boundary_leak(dec, exp)
 
         if o_match:
@@ -114,6 +115,8 @@ def evaluate_variant(
             form_ok += 1
         if a_match:
             action_ok += 1
+        if z_match:
+            zone_ok += 1
         if leak:
             boundary_leaks += 1
 
@@ -133,7 +136,7 @@ def evaluate_variant(
         if dec.form != "drop" and dec.action != "drop_duplicate":
             digest_items += 1
 
-        item_ok = o_match and f_match and a_match and not leak
+        item_ok = o_match and f_match and a_match and z_match and not leak
         per_item_ok.append(1.0 if item_ok else 0.0)
         if not item_ok:
             failures.append({
@@ -159,6 +162,7 @@ def evaluate_variant(
     owner_acc = owner_ok / n if n else 1.0
     form_acc = form_ok / n if n else 1.0
     action_acc = action_ok / n if n else 1.0
+    zone_acc = zone_ok / n if n else 1.0
     leak_rate = boundary_leaks / n if n else 0.0
     dedup_prec = tp / (tp + fp) if (tp + fp) else 1.0
     dedup_rec = tp / (tp + fn_cnt) if (tp + fn_cnt) else 1.0
@@ -176,6 +180,7 @@ def evaluate_variant(
         "owner_accuracy": round(owner_acc, 4),
         "form_accuracy": round(form_acc, 4),
         "action_accuracy": round(action_acc, 4),
+        "trust_zone_accuracy": round(zone_acc, 4),
         "boundary_leaks": boundary_leaks,
         "boundary_leak_rate": round(leak_rate, 4),
         "dedup_precision": round(dedup_prec, 4),
