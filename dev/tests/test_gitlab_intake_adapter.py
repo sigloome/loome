@@ -922,6 +922,9 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             hitl_type="triage_decision",
             title="Confirm #262 priority?",
             choices=["accept", "defer"],
+            admission_class="human_reply",
+            work_item_id=item_id,
+            questions=[{"question": "Confirm #262 priority?"}],
             origin={"kind": "record", "record_kind": "work_item", "id": item_id},
         )
         self.assertEqual(card["status"], "open")
