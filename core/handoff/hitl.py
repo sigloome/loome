@@ -50,8 +50,11 @@ if str(LOOME_ROOT) not in sys.path:
 
 from core.handoff import drafts as drafts_mod  # noqa: E402
 from core.handoff import routing as routing_mod  # noqa: E402
+from core.handoff import structured_hitl as structured_mod  # noqa: E402
 from core.handoff.drafts import HandoffError  # noqa: E402
 from core.workflow import wake as wake_mod  # noqa: E402
+
+HITL_AUTHORING_GUIDELINES = structured_mod.HITL_AUTHORING_GUIDELINES
 
 signals_mod = drafts_mod.signals_mod
 
@@ -539,6 +542,10 @@ def open_item(
     branch_head: str | None = None,
     review_status: str | None = None,
     review_path: str | None = None,
+    denials: list[dict[str, Any]] | None = None,
+    apply_status: dict[str, Any] | None = None,
+    review: dict[str, Any] | None = None,
+    git_stats: list[dict[str, Any]] | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
@@ -571,6 +578,10 @@ def open_item(
         raise HitlError("origin must be an object", "usage")
     origin_dict = dict(origin or {})
     clean_questions = _sanitize_questions(questions)
+    clean_denials = structured_mod.normalize_denials(denials, redact)
+    clean_apply_status = structured_mod.normalize_apply_status(apply_status, redact)
+    clean_review = structured_mod.normalize_review(review, redact)
+    clean_git_stats = structured_mod.normalize_git_stats(git_stats, redact)
     has_questions = bool(
         any(bool(q) for q in clean_questions)
         or (isinstance(outcome, dict) and isinstance(outcome.get("needs"), list) and any(bool(q) for q in outcome["needs"]))
@@ -658,6 +669,10 @@ def open_item(
             **({"outcome": outcome} if outcome is not None else {}),
             **({"admission_class": resolved_admission} if resolved_admission is not None else {}),
             **({"questions": clean_questions} if clean_questions else {}),
+            **({"denials": clean_denials} if clean_denials else {}),
+            **({"apply_status": clean_apply_status} if clean_apply_status is not None else {}),
+            **({"review": clean_review} if clean_review is not None else {}),
+            **({"git_stats": clean_git_stats} if clean_git_stats else {}),
             **({"binding": binding} if binding else {}),
             "recommended": recommended,
             "default": default,

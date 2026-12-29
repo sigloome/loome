@@ -340,8 +340,8 @@ def _is_review_path_safe(state_root: Path | str | None, rel_path: str | None) ->
         return False
 
 
-def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
-    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
+def _read_review_verdict(state_root: Path | str | None, rel_path: str | None) -> dict | None:
+    """Safely read a persisted review verdict JSON object under `state_root`."""
     if not _is_review_path_safe(state_root, rel_path):
         return None
     try:
@@ -364,7 +364,13 @@ def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | Non
         data = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
-    if not isinstance(data, dict):
+    return data if isinstance(data, dict) else None
+
+
+def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
+    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
+    data = _read_review_verdict(state_root, rel_path)
+    if not data:
         return None
     code = data.get("code")
     return str(code).strip().lower() if isinstance(code, str) and code.strip() else None
@@ -383,50 +389,132 @@ def _autopilot_of_run(run: dict | None) -> dict:
     return ap if isinstance(ap, dict) else {}
 
 
+def _must_fix_summary(verdict: dict) -> tuple[int, list[str]]:
+    """Extract total count and top 3 concise must-fix items from apply_review's persisted JSON."""
+    nested = verdict.get("verdict") if isinstance(verdict.get("verdict"), dict) else {}
+    raw = (
+        nested.get("must_fix")
+        or verdict.get("must_fix")
+        or verdict.get("issues")
+        or verdict.get("findings")
+        or []
+    )
+    if not isinstance(raw, list):
+        return 0, []
+    items: list[str] = []
+    for entry in raw:
+        if isinstance(entry, str) and entry.strip():
+            items.append(" ".join(entry.split())[:240])
+        elif isinstance(entry, dict):
+            msg = (
+                entry.get("issue")
+                or entry.get("summary")
+                or entry.get("message")
+                or entry.get("detail")
+                or entry.get("title")
+                or ""
+            )
+            loc = entry.get("location") or entry.get("path") or entry.get("file") or ""
+            text = f"{loc}: {msg}".strip(": ") if loc else str(msg).strip()
+            if text:
+                items.append(" ".join(text.split())[:240])
+    return len(items), items[:3]
+
+
+_OPS_REVIEW_REASONS = {
+    "malformed": "评审器输出格式异常（未返回合法 JSON 结论）",
+    "empty": "评审器未返回有效结论",
+    "quota": "评审器配额不足",
+    "timeout": "评审器超时",
+    "unavailable": "评审器暂不可用",
+}
+
+
+def _extract_review_detail(run: dict | None, state_root: Path | str | None = None) -> dict:
+    """Return structured review/acceptance verdict separating `ops_error` from code `fail`."""
+    empty_res = {
+        "status": "unknown",
+        "code": None,
+        "reason": "",
+        "must_fix_count": 0,
+        "must_fix_summary": [],
+    }
+    ap = _autopilot_of_run(run)
+    if not ap:
+        return empty_res
+    rev_path = ap.get("review")
+    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
+        return empty_res
+    verdict = _read_review_verdict(state_root, rev_path)
+    code = None
+    detail = ""
+    must_fix_count = 0
+    must_fix_summary: list[str] = []
+    if verdict:
+        raw_code = verdict.get("code")
+        if isinstance(raw_code, str) and raw_code.strip():
+            code = raw_code.strip().lower()
+        raw_detail = verdict.get("detail")
+        if isinstance(raw_detail, str) and raw_detail.strip():
+            detail = " ".join(raw_detail.split())[:300]
+        must_fix_count, must_fix_summary = _must_fix_summary(verdict)
+    if code == "clean":
+        return {"status": "pass", "code": code, "reason": "评审通过", "must_fix_count": 0, "must_fix_summary": [], **({"detail": detail} if detail else {})}
+    if code in _OPS_REVIEW_REASONS:
+        return {"status": "ops_error", "code": code, "reason": _OPS_REVIEW_REASONS[code], "must_fix_count": 0, "must_fix_summary": [], **({"detail": detail} if detail else {})}
+    if code == "must_fix":
+        reason = f"评审发现 {must_fix_count} 条必改项" if must_fix_count else "评审发现必改项"
+        return {"status": "fail", "code": code, "reason": reason, "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
+    if code in ("mismatch", "incomplete", "error", "failed", "fail"):
+        return {"status": "fail", "code": code, "reason": detail or f"评审未通过（{code}）", "must_fix_count": must_fix_count, "must_fix_summary": must_fix_summary, **({"detail": detail} if detail else {})}
+    if ap.get("accepted") == "agent":
+        return {"status": "pass", "code": "accepted_agent", "reason": "已通过自动验收", "must_fix_count": 0, "must_fix_summary": []}
+    if ap.get("auto_continue_stopped"):
+        return {"status": "fail", "code": "auto_continue_stopped", "reason": "自动续跑已停止", "must_fix_count": 0, "must_fix_summary": []}
+    return empty_res
+
+
 def _extract_review_details(
     run: dict | None,
     item: dict | None = None,
     state_root: Path | str | None = None,
-) -> dict[str, str]:
-    """Extract normalized review status (`pass`/`fail`/`unknown`) plus verdict and path metadata."""
+) -> dict:
+    """Extract normalized review status (`pass`/`fail`/`ops_error`/`unknown`), structured review dict, and path metadata."""
     ap = _autopilot_of_run(run)
     rev_path = ap.get("review")
     pre = ap.get("pre_review") if isinstance(ap.get("pre_review"), dict) else {}
     outcome = (item or {}).get("outcome") if isinstance((item or {}).get("outcome"), dict) else {}
     binding = (item or {}).get("binding") if isinstance((item or {}).get("binding"), dict) else {}
-    details: dict[str, str] = {}
-    if isinstance(rev_path, str) and rev_path.strip():
-        if state_root is not None and not _is_review_path_safe(state_root, rev_path):
-            return {"review_status": "unknown"}
-        code = _read_review_verdict_code(state_root, rev_path)
-        if code == "clean":
-            details["review_status"] = "pass"
+    details: dict = {}
+    review_obj = (item or {}).get("review") if isinstance((item or {}).get("review"), dict) else _extract_review_detail(run, state_root=state_root)
+    details["review"] = review_obj
+    if isinstance(rev_path, str) and rev_path.strip() and state_root is not None and not _is_review_path_safe(state_root, rev_path):
+        details["review_status"] = "unknown"
+        return details
+    if review_obj.get("status") != "unknown":
+        details["review_status"] = review_obj["status"]
+        code = review_obj.get("code")
+        if code == "clean" or review_obj["status"] == "pass":
             details["review_verdict"] = "clean"
-            details["review_path"] = rev_path.strip()
-        elif code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail",
-                      "timeout", "quota", "empty", "unavailable"):
-            details["review_status"] = "fail"
-            details["review_verdict"] = "must_fix" if code == "must_fix" else "failed"
+        elif code == "must_fix":
+            details["review_verdict"] = "must_fix"
+        elif review_obj["status"] in ("fail", "ops_error"):
+            details["review_verdict"] = "ops_error" if review_obj["status"] == "ops_error" else "failed"
+        if isinstance(rev_path, str) and rev_path.strip():
             details["review_path"] = rev_path.strip()
     if "review_status" not in details:
-        if ap.get("accepted") == "agent":
+        raw_status = (
+            pre.get("review_status")
+            or outcome.get("review_status")
+            or binding.get("review_status")
+        )
+        norm = str(raw_status or "").strip().lower()
+        if norm in ("clean", "pass", "passed"):
             details["review_status"] = "pass"
             details["review_verdict"] = "clean"
-        elif ap.get("auto_continue_stopped"):
+        elif norm in ("must_fix", "failed", "fail", "error"):
             details["review_status"] = "fail"
-        else:
-            raw_status = (
-                pre.get("review_status")
-                or outcome.get("review_status")
-                or binding.get("review_status")
-            )
-            norm = str(raw_status or "").strip().lower()
-            if norm in ("clean", "pass", "passed"):
-                details["review_status"] = "pass"
-                details["review_verdict"] = "clean"
-            elif norm in ("must_fix", "failed", "fail", "error"):
-                details["review_status"] = "fail"
-                details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
+            details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
     if "review_path" not in details:
         cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
         if isinstance(cand_path, str) and cand_path.strip():
@@ -457,10 +545,13 @@ def _aggregate_status(values: list[str]) -> str:
         return "unknown"
     norm = [str(v).strip().lower() if v else "unknown" for v in values]
     fail_set = {"fail", "failed", "error", "blocked", "changes_requested"}
+    ops_set = {"ops_error", "malformed", "empty"}
     pending_set = {"pending", "running", "in_progress", "queued", "waiting"}
     pass_set = {"pass", "passed", "ok", "clean", "approved", "accepted"}
     if any(v in fail_set for v in norm):
         return "fail"
+    if any(v in ops_set for v in norm):
+        return "ops_error"
     if any(v in pending_set for v in norm):
         return "pending"
     if all(v in pass_set for v in norm):
@@ -512,6 +603,7 @@ def _child_entry(
         "repos": repos,
         "test_status": _extract_test_status(wi, wi_ref, testruns_by_target),
         "review_status": rev_details["review_status"],
+        "review": rev_details["review"],
         **({"review_verdict": rev_details["review_verdict"]} if rev_details.get("review_verdict") else {}),
         **({"review_path": rev_details["review_path"]} if rev_details.get("review_path") else {}),
         **({"review_summary": rev_details["review_summary"]} if rev_details.get("review_summary") else {}),
