@@ -33,7 +33,7 @@ import personal_main  # noqa: E402
 import testing  # noqa: E402
 import work_items  # noqa: E402
 import worktree_gc  # noqa: E402
-from adapters.sqlite.store.backend import open_memory  # noqa: E402
+from adapters.sqlite.store.backend import open_memory, open_store  # noqa: E402
 
 
 def _load_module(name: str, path: Path):
@@ -508,7 +508,22 @@ class TestSingleSourceContracts(unittest.TestCase):
             self.assertIn("feat/hold-gc", branch_list)
 
     def test_legacy_stage_conflict_repair_and_safe_backfill(self):
-        """Repairing conflicting legacy repos+branch succeeds in ops.update."""
+        """Repairing conflicting legacy repos+branch succeeds in ops.update and WorkItems.edit,
+        and repro_result/prep_record skip stage-conflicting backfills while still succeeding."""
+        from data import Data
+
+        def _inject_legacy_conflict(store_db, ref, branch="feat/x"):
+            rec = store_db.get_record(ref)
+            cur = store_db.get_version(rec["head"])
+            legacy_data = {**cur["data"], "branch": branch}
+            v = model.make_version(
+                ref, "work_item", [cur["hash"]], [cur["rev"]],
+                legacy_data, store_db.device_id(), context=True,
+            )
+            store_db.put_version(v)
+            store_db.set_head(ref, "work_item", rec["alias"], v["hash"])
+
+        # (1) ops.update: both matched-branch repair and branchless repair succeed.
         db = open_memory("dev-test")
         try:
             added = ops.add(
@@ -516,19 +531,140 @@ class TestSingleSourceContracts(unittest.TestCase):
                 {"title": "Legacy item", "status": "intake", "repos": ["app:proto/edu-1"], "stage": "prototype"},
             )
             ref = added["record"]["id"]
-            # Simulate a legacy stored record whose branch conflicts with repos.
-            rec = db.get_record(ref)
-            cur = db.get_version(rec["head"])
-            legacy_data = {**cur["data"], "branch": "feat/x"}
-            v = model.make_version(ref, "work_item", [cur["hash"]], [cur["rev"]], legacy_data, db.device_id(), context=True)
-            db.put_version(v)
-            db.set_head(ref, "work_item", rec["alias"], v["hash"])
-            # Repairing branch to match repos succeeds instead of aborting on pre-edit conflict.
+            _inject_legacy_conflict(db, ref, branch="feat/x")
             repaired = ops.update(db, ref, {"branch": "proto/edu-1"}, expect_rev=None)
             self.assertEqual(repaired["record"]["data"]["stage"], "prototype")
             self.assertEqual(repaired["record"]["data"]["branch"], "proto/edu-1")
+
+            # Branchless post-edit state hits `if derive_stage(rec["kind"], clean) is None:`
+            # and guards pre-edit derivation against ModelError.
+            added_bl = ops.add(
+                db, "work_item",
+                {"title": "Legacy branchless", "status": "intake", "repos": ["app:proto/edu-1"], "stage": "prototype"},
+            )
+            ref_bl = added_bl["record"]["id"]
+            _inject_legacy_conflict(db, ref_bl, branch="feat/x")
+            cleared = ops.update(db, ref_bl, {"repos": ["app"], "branch": None}, expect_rev=None)
+            self.assertIsNone(cleared["record"]["data"].get("stage"))
+            self.assertIsNone(cleared["record"]["data"].get("branch"))
+            self.assertEqual(cleared["record"]["data"]["repos"], ["app"])
         finally:
             db.close()
+
+        # (2) WorkItems.edit legacy-conflict repair & (3) repro_result/prep_record safe backfill.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            home.mkdir()
+            sr = Path(tmp) / "sr"
+            sr.mkdir()
+            db_path = Path(tmp) / "store.db"
+            data = Data(db=str(db_path), home=home, no_sync=True)
+            data.run("init")
+            wi = work_items.WorkItems(data, "demo", None, state_root=sr)
+
+            # (2) WorkItems.edit repairing conflicting legacy repos+branch.
+            c_edit = data.add("work_item", {
+                "title": "Legacy edit item",
+                "status": "intake",
+                "repos": ["app:proto/edu-1"],
+                "stage": "prototype",
+                "project": "demo",
+            })
+            edit_id = c_edit["record"]["id"]
+            file_db = open_store(db_path)
+            try:
+                with file_db.tx():
+                    _inject_legacy_conflict(file_db, edit_id, branch="feat/x")
+            finally:
+                file_db.close()
+
+            args_repair = SimpleNamespace(
+                id=edit_id, title=None, type=None, repo=None, branch="proto/edu-1",
+                due=None, assignee=None, trigger=None, unblock_delay=None, fixed_in=None,
+                link=None, attachment=None, parent=None, clear_trigger=False,
+                clear_unblock_delay=False, source_ref="test", note=None, retry=False,
+                summary=None, requester=None, clear_due=False, clear_assignee=False,
+                clear_fixed_in=False, priority=None, project=None, review=False, by="test",
+            )
+            wi.edit(args_repair)
+            repaired_item = data.get(edit_id)["data"]
+            self.assertEqual(repaired_item.get("stage"), "prototype")
+            self.assertEqual(repaired_item.get("branch"), "proto/edu-1")
+
+            # (3a) repro_result skips conflicting branch backfill and still records reproduced.
+            c_repro_br = data.add("work_item", {
+                "title": "Repro branch conflict",
+                "type": "bug",
+                "status": "intake",
+                "repos": ["app:proto/edu-1"],
+                "project": "demo",
+            })
+            repro_br_id = c_repro_br["record"]["id"]
+            res_br = wi.repro_result(
+                repro_br_id,
+                {"outcome": "reproduced", "run_id": "run-br-1", "evidence": "repro ok"},
+                by="test",
+                branch="feat/x",
+            )
+            self.assertTrue(res_br["recorded"])
+            repro_br_data = data.get(repro_br_id)["data"]
+            self.assertNotIn("branch", repro_br_data)
+            self.assertEqual(repro_br_data.get("repos"), ["app:proto/edu-1"])
+
+            # (3b) repro_result skips conflicting repos backfill and still records reproduced.
+            c_repro_repo = data.add("work_item", {
+                "title": "Repro repo conflict",
+                "type": "bug",
+                "status": "intake",
+                "branch": "proto/edu-1",
+                "project": "demo",
+            })
+            repro_repo_id = c_repro_repo["record"]["id"]
+            res_repo = wi.repro_result(
+                repro_repo_id,
+                {"outcome": "reproduced", "run_id": "run-repo-1", "evidence": "repro ok"},
+                by="test",
+                repos=["app:main"],
+            )
+            self.assertTrue(res_repo["recorded"])
+            repro_repo_data = data.get(repro_repo_id)["data"]
+            self.assertEqual(repro_repo_data.get("repos"), [])
+            self.assertEqual(repro_repo_data.get("branch"), "proto/edu-1")
+
+            # (3c) prep_record skips conflicting repos/branch backfill and still records prep.
+            c_prep_br = data.add("work_item", {
+                "title": "Prep branch conflict",
+                "status": "intake",
+                "repos": ["app:proto/edu-1"],
+                "project": "demo",
+            })
+            prep_br_id = c_prep_br["record"]["id"]
+            prep_br_res = wi.prep_record(SimpleNamespace(
+                id=prep_br_id,
+                by="test",
+                data=json.dumps({"type": "feature", "summary": "prep ok", "branch": "feat/x"}),
+            ))
+            self.assertEqual(prep_br_res["prep_state"], "fresh")
+            prep_br_data = data.get(prep_br_id)["data"]
+            self.assertNotIn("branch", prep_br_data)
+            self.assertEqual(prep_br_data.get("repos"), ["app:proto/edu-1"])
+
+            c_prep_repo = data.add("work_item", {
+                "title": "Prep repo conflict",
+                "status": "intake",
+                "branch": "proto/edu-1",
+                "project": "demo",
+            })
+            prep_repo_id = c_prep_repo["record"]["id"]
+            prep_repo_res = wi.prep_record(SimpleNamespace(
+                id=prep_repo_id,
+                by="test",
+                data=json.dumps({"type": "feature", "summary": "prep ok", "repos": ["app:main"]}),
+            ))
+            self.assertEqual(prep_repo_res["prep_state"], "fresh")
+            prep_repo_data = data.get(prep_repo_id)["data"]
+            self.assertEqual(prep_repo_data.get("repos"), [])
+            self.assertEqual(prep_repo_data.get("branch"), "proto/edu-1")
 
 
 if __name__ == "__main__":
