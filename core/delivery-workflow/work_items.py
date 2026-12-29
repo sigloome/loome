@@ -760,15 +760,6 @@ def rule_matches(rule: dict, item: dict, owner: str | None,
     return True
 
 
-def _is_guardrail_rule(rule: dict) -> bool:
-    then = rule.get("then") or {}
-    return bool(
-        rule.get("_layer") == "env"
-        or rule.get("guardrail") is True
-        or then.get("action") in ("triage", "block_auto_start")
-    )
-
-
 def apply_rules(item: dict, rules: dict | None, *, at: str | None = None) -> str | None:
     """Auto-accept an `intake` item if a rule matches. Returns the matched rule id or None.
 
@@ -876,7 +867,7 @@ def normalize(rec: dict, fb_data: dict | None = None) -> tuple[dict, int]:
     item.setdefault(
         "visibility",
         "private"
-        if (item.get("project") == store_model.PERSONAL_SPACE
+        if (store_model.matches_project(item, store_model.PERSONAL_SPACE, allow_unscoped=False)
             or item["status"] in ("intake", "needs_info", "deferred", "declined", "duplicate")
             or item.get("bucket") in ("telemetry", "suggestion"))
         else "shared",
@@ -3908,7 +3899,11 @@ class WorkItems:
             if ext_refs:
                 cur["external_refs"] = list(dict.fromkeys([*(cur.get("external_refs") or []), *ext_refs]))
             cur["phase"] = cur.get("phase") or "selected"
-            cur["visibility"] = "private" if cur.get("project") == store_model.PERSONAL_SPACE else "shared"
+            cur["visibility"] = (
+                "private"
+                if store_model.matches_project(cur, store_model.PERSONAL_SPACE, allow_unscoped=False)
+                else "shared"
+            )
             if cur["status"] != target_status:
                 transition(cur, target_status, a.by, reason=f"started ({target_status})")
             else:
@@ -4513,11 +4508,54 @@ class WorkItems:
         target_space = (to_space or "").strip()
         if not target_space:
             raise WorkItemError("--to-space must be a non-empty Space slug", "usage")
+        clean_lane = lane.strip() if isinstance(lane, str) and lane.strip() else None
+        if priority is not None and priority not in PRIORITIES:
+            raise WorkItemError(f"unknown priority {priority!r}; expected: {', '.join(PRIORITIES)}", "usage")
         self.data.ensure()
         src_item, _ = self.load(ref)
         src_id = src_item["_id"]
         src_ref = label(ident(src_item))
         src_space = src_item.get("project")
+        norm_type = wtype or src_item.get("type") or DEFAULT_TYPE
+        if norm_type not in TYPES:
+            raise WorkItemError(f"unknown type {norm_type!r}; expected: {', '.join(TYPES)}", "usage")
+        eff_priority = priority or src_item.get("priority")
+        if eff_priority is not None and eff_priority not in PRIORITIES:
+            raise WorkItemError(f"unknown priority {eff_priority!r}; expected: {', '.join(PRIORITIES)}", "usage")
+        aliases = load_actor_aliases(self.rules)
+        norm_by = store_model.normalize_actor(by, aliases) or by
+        ts = now()
+        spawned_ref = f"spawn:{hashlib.sha256(f'{src_id}:{target_space}:{ts}'.encode('utf-8')).hexdigest()[:16]}"
+        new_data: dict = {
+            "title": (title or "").strip() or f"[{target_space}] Sanitized derived item",
+            "summary": (summary or "").strip(),
+            "project": target_space,
+            "source": "manual",
+            "bucket": DEFAULT_BUCKET,
+            "ref": spawned_ref,
+            "requester": store_model.normalize_actor(src_item.get("requester"), aliases),
+            "type": norm_type,
+            "repos": list(repos or []),
+            "priority": eff_priority,
+            "links": [],
+            "received_at": ts,
+            "created_at": ts,
+            "updated_at": ts,
+            "status": "intake",
+            "visibility": "private",
+            "auto_start": False,
+            "history": [{
+                "at": ts,
+                "by": norm_by,
+                "state": "intake",
+                "reason": f"spawned sanitized into space {target_space}",
+            }],
+        }
+        if clean_lane:
+            new_data["lane"] = clean_lane
+        added = self.data.add("work_item", new_data)
+        new_rec = added["record"] if isinstance(added, dict) and isinstance(added.get("record"), dict) else added
+        new_id = new_rec["id"]
         raw_context = {
             "source_work_item": src_id,
             "source_ref": src_ref,
@@ -4526,8 +4564,9 @@ class WorkItems:
             "raw_summary": src_item.get("summary"),
             "raw_ref": src_item.get("ref"),
             "raw_links": list(src_item.get("links") or []),
+            "spawned_id": new_id,
             "spawned_to_space": target_space,
-            "spawned_at": now(),
+            "spawned_at": ts,
         }
         existing_fb = load_feedback_for(self.data, src_id)
         existing_rc = (existing_fb.get("data") or {}).get("raw_context") if existing_fb else None
@@ -4545,43 +4584,6 @@ class WorkItems:
             src_item.get("title") or src_ref,
             fb_patch,
         )
-        aliases = load_actor_aliases(self.rules)
-        norm_by = store_model.normalize_actor(by, aliases) or by
-        norm_type = wtype or src_item.get("type") or DEFAULT_TYPE
-        if norm_type not in TYPES:
-            raise WorkItemError(f"unknown type {norm_type!r}; expected: {', '.join(TYPES)}", "usage")
-        ts = now()
-        spawned_ref = f"spawn:{src_id}:{target_space}"
-        new_data: dict = {
-            "title": (title or "").strip() or f"[{target_space}] Derived from {src_ref}",
-            "summary": (summary or "").strip(),
-            "project": target_space,
-            "source": "manual",
-            "bucket": DEFAULT_BUCKET,
-            "ref": spawned_ref,
-            "requester": store_model.normalize_actor(src_item.get("requester"), aliases),
-            "type": norm_type,
-            "repos": list(repos or []),
-            "priority": priority or src_item.get("priority"),
-            "links": [],
-            "received_at": ts,
-            "created_at": ts,
-            "updated_at": ts,
-            "status": "intake",
-            "visibility": "private",
-            "auto_start": False,
-            "history": [{
-                "at": ts,
-                "by": norm_by,
-                "state": "intake",
-                "reason": f"spawned sanitized from {src_ref} ({src_space or 'unscoped'}) to space {target_space}",
-            }],
-        }
-        if lane:
-            new_data["lane"] = lane.strip()
-        added = self.data.add("work_item", new_data)
-        new_rec = added["record"] if isinstance(added, dict) and isinstance(added.get("record"), dict) else added
-        new_id = new_rec["id"]
         self.data.link(new_id, "derived_from", src_id)
         if depends_on:
             self.data.link(src_id, "depends_on", new_id)

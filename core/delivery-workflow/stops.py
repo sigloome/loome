@@ -644,7 +644,6 @@ def _work_item(db, ref, project, *, parent=False, allow_done=False):
     closed = status in store.CLOSED_STATUSES and not (allow_done and status == "done")
     if closed or record.get("conflicts"):
         raise StopsError(f"{ref} is closed or in conflict; check its current record")
-    from core.store import model as store_model
     if project and not store_model.matches_project(fields, project, allow_unscoped=True):
         raise StopsError(f"{ref} belongs to another project; run from its project directory")
     return record
@@ -842,7 +841,6 @@ def _register(db, project, session, held, issues, args, *, renames: list[tuple[s
             "title": title,
             "type": wi_type,
             "status": "in_progress",
-            "visibility": "shared",
             "acceptance": [c["text"] for c in criteria],
         }
         if parent:
@@ -850,6 +848,7 @@ def _register(db, project, session, held, issues, args, *, renames: list[tuple[s
             project = parent["data"].get("project") or project
         if project:
             fields["project"] = project
+        fields["visibility"] = "private" if store_model.matches_project(fields, store_model.PERSONAL_SPACE, allow_unscoped=False) else "shared"
         if args.dry_run:
             return None, {"dry_run": True, "create": "work_item", "data": fields}
         # Deterministic on retry, without exporting a raw session ID to the project.

@@ -403,7 +403,7 @@ def validate(
             if pkey in out and out[pkey] is None:
                 del out[pkey]
         vis = out.get("visibility")
-        is_personal = out.get("project") == PERSONAL_SPACE
+        is_personal = matches_project(out, PERSONAL_SPACE, allow_unscoped=False)
         if vis is None:
             has_private_fields = any(pkey in out for pkey in PRIVATE_ONLY_WORK_ITEM_FIELDS)
             if (is_personal

@@ -83,16 +83,19 @@ def _default_env_rules_path() -> Path | None:
     override = os.environ.get("LOOME_ENV_RULES", "").strip()
     if override:
         return Path(override)
+    install_dir = str(LOOME_ROOT / "install")
+    if install_dir not in sys.path:
+        sys.path.insert(0, install_dir)
+    from loome_install import extensions as install_ext  # noqa: PLC0415
+    from loome_install.common import user_scope  # noqa: PLC0415
     try:
-        from install.loome_install import extensions as install_ext  # noqa: PLC0415
-        from install.loome_install.layout import user_scope  # noqa: PLC0415
         person = install_ext.environment(user_scope().root).get("person_dir")
-        if isinstance(person, str) and person.strip():
-            cand = Path(person) / "intake-rules.json"
-            if cand.is_file():
-                return cand
-    except Exception:  # noqa: BLE001 - optional person layer may not exist in tests or fresh installs
-        pass
+    except (OSError, ValueError):
+        return None
+    if isinstance(person, str) and person.strip():
+        cand = Path(person) / "intake-rules.json"
+        if cand.is_file():
+            return cand
     return None
 
 

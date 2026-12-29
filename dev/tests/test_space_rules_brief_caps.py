@@ -72,7 +72,7 @@ class FakeData:
         rec = self.get(ref)
         rec["data"] = dict(data) if replace else {**rec["data"], **data}
         rec["rev"] = rec.get("rev", 1) + 1
-        return rec
+        return {"record": rec}
 
     def link(self, src: str, rel: str, dst: str):
         self.links.append({"src": src, "rel": rel, "dst": dst})
@@ -391,6 +391,10 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
 
     def _init_cli_env(self, tmp: str, *, project: str = "space-a", env_rules: dict | None = None, proj_rules: dict | None = None):
         root = Path(tmp)
+        fake_home = root / "home"
+        fake_home.mkdir(parents=True, exist_ok=True)
+        fake_codex = root / "codex"
+        fake_codex.mkdir(parents=True, exist_ok=True)
         db_path = root / "loome.db"
         cfg_path = root / "project.json"
         env_path = root / "env-intake-rules.json"
@@ -404,11 +408,17 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
             "delivery": {"project": project, "state_root": str(root / "state")},
         }
         cfg_path.write_text(json.dumps(cfg_data), encoding="utf-8")
-        env = {**os.environ, "LOOME_STATE_ROOT": str(root / "state")}
+        env = {
+            k: v for k, v in os.environ.items()
+            if not k.startswith("LOOME_") and not k.startswith("GIT_")
+        }
+        env.update({
+            "HOME": str(fake_home),
+            "CODEX_HOME": str(fake_codex),
+            "LOOME_STATE_ROOT": str(root / "state"),
+        })
         if env_rules is not None:
             env["LOOME_ENV_RULES"] = str(env_path)
-        else:
-            env.pop("LOOME_ENV_RULES", None)
         return cfg_path, db_path, env
 
     def _run_cli(self, cfg_path: Path, db_path: Path, env: dict, *args: str) -> dict:
@@ -492,20 +502,61 @@ class SpaceRulesBriefCapsTest(unittest.TestCase):
             self.assertEqual(ps["data"]["visibility"], "private")
             self.assertEqual(ps["data"]["status"], "in_progress")
 
-            # 4) _load_effective_rules loads LOOME_ENV_RULES cleanly for CLI & autopilot hooks.
+            # 4) _default_env_rules_path() auto-discovers person_dir/intake-rules.json without LOOME_ENV_RULES.
+            fake_install_local = Path(tmp) / "fake_home" / ".loome" / "local"
+            person_dir = Path(tmp) / "person_env"
+            person_dir.mkdir(parents=True, exist_ok=True)
+            (person_dir / "intake-rules.json").write_text(json.dumps(env_rules), encoding="utf-8")
+            fake_install_local.mkdir(parents=True, exist_ok=True)
+            (fake_install_local / "environment.json").write_text(json.dumps({"person_dir": str(person_dir)}), encoding="utf-8")
             old_env = os.environ.get("LOOME_ENV_RULES")
+            old_home = os.environ.get("HOME")
             try:
-                os.environ["LOOME_ENV_RULES"] = env["LOOME_ENV_RULES"]
+                os.environ.pop("LOOME_ENV_RULES", None)
+                os.environ["HOME"] = str(Path(tmp) / "fake_home")
+                discovered = delivery_mod._default_env_rules_path()
+                self.assertEqual(discovered, person_dir / "intake-rules.json")
                 loaded = delivery_mod._load_effective_rules(Path(tmp) / "intake-rules.json")
                 self.assertIn("env-block-self", [r["id"] for r in loaded["rules"]])
-                # Also verify autopilot_hooks.collect_intake sees Layer-1 env rules.
+                # Invoke lazy project() closure through autopilot_hooks.
                 hooks = delivery_mod.autopilot_hooks(SimpleNamespace(config=str(cfg_path), db=str(db_path)))
-                self.assertIsNotNone(hooks)
+                self.assertIsInstance(hooks["intake_ready"](), list)
             finally:
                 if old_env is None:
                     os.environ.pop("LOOME_ENV_RULES", None)
                 else:
                     os.environ["LOOME_ENV_RULES"] = old_env
+                if old_home is None:
+                    os.environ.pop("HOME", None)
+                else:
+                    os.environ["HOME"] = old_home
+
+            # restore.PERSON_PARTS allows intake-rules.json in loome-env.
+            install_dir = str(ROOT / "install")
+            if install_dir not in sys.path:
+                sys.path.insert(0, install_dir)
+            from loome_install import restore as restore_mod
+            self.assertIn("intake-rules.json", restore_mod.PERSON_PARTS)
+
+            # Multi-project personal Space must also reject visibility='shared'.
+            with self.assertRaises(store_model.ModelError):
+                store_model.validate(
+                    "work_item",
+                    {"title": "bad mp share", "project": "space-a", "projects": ["personal", "space-a"],
+                     "status": "ready", "visibility": "shared"},
+                )
+
+            # spawn() validates wtype/priority before mutating sidecar and leaks no src_space/src_ref/src_id.
+            wi_cli = work_items.WorkItems(db, "space-a", None)
+            pre_fb = work_items.load_feedback_for(db, r1["data"]["id"])
+            with self.assertRaises(work_items.WorkItemError):
+                wi_cli.spawn(r1["data"]["id"], to_space="loome", wtype="invalid_type", title="Bad")
+            post_fb = work_items.load_feedback_for(db, r1["data"]["id"])
+            self.assertEqual(post_fb["data"]["raw_context"], pre_fb["data"]["raw_context"])
+            spawned_json = json.dumps(spawned_rec["data"])
+            self.assertNotIn("space-a", spawned_json)
+            self.assertNotIn(r1["data"]["id"], spawned_rec["data"]["ref"])
+            self.assertNotIn(r1["data"]["id"], spawned_rec["data"]["history"][0]["reason"])
 
             # 5) Multi-project stops.sync_done_status updates status to done.
             mp = db.add("work_item", {
