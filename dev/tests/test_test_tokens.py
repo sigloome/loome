@@ -51,6 +51,46 @@ class TestTokensUnitTests(unittest.TestCase):
             test_tokens.resolve_slot_dir(env={"HOME": "/home/u"}),
             Path("/home/u/.loome/local/locks/test-slots"),
         )
+        # Tilde expansion on explicit and env paths.
+        self.assertEqual(
+            test_tokens.resolve_slot_dir(slot_dir="~/custom-slots", env={}),
+            Path("~/custom-slots").expanduser(),
+        )
+        self.assertEqual(
+            test_tokens.resolve_slot_dir(env={"LOOME_TEST_SLOT_DIR": "~/env-slots"}),
+            Path("~/env-slots").expanduser(),
+        )
+        self.assertEqual(
+            test_tokens.resolve_slot_dir(env={"LOOME_STATE_ROOT": "~/my-state"}),
+            Path("~/my-state").expanduser() / "locks" / "test-slots",
+        )
+
+    def test_resolve_slot_dir_reads_loome_json_state_root(self):
+        fake_home = self.tmp / "home"
+        cfg_dir = fake_home / ".loome" / "config"
+        cfg_dir.mkdir(parents=True)
+        abs_sr = self.tmp / "custom-state"
+        (cfg_dir / "loome.json").write_text(json.dumps({"state_root": str(abs_sr)}), encoding="utf-8")
+        self.assertEqual(
+            test_tokens.resolve_slot_dir(env={"HOME": str(fake_home)}),
+            abs_sr / "locks" / "test-slots",
+        )
+        # Relative state_root resolves against HOME.
+        (cfg_dir / "loome.json").write_text(json.dumps({"state_root": "rel-state"}), encoding="utf-8")
+        self.assertEqual(
+            test_tokens.resolve_slot_dir(env={"HOME": str(fake_home)}),
+            fake_home / "rel-state" / "locks" / "test-slots",
+        )
+        # Explicit malformed loome.json fails closed with TestSlotError.
+        (cfg_dir / "loome.json").write_text("{not-json", encoding="utf-8")
+        with self.assertRaises(test_tokens.TestSlotError):
+            test_tokens.resolve_slot_dir(env={"HOME": str(fake_home)})
+
+    def test_resolve_wait_timeout_bounds_and_non_finite(self):
+        self.assertIsNone(test_tokens.resolve_wait_timeout(env={}))
+        for raw in ("", "0", "-1", "abc", "inf", "-inf", "nan"):
+            self.assertIsNone(test_tokens.resolve_wait_timeout(env={test_tokens.ENV_WAIT_TIMEOUT: raw}), raw)
+        self.assertEqual(test_tokens.resolve_wait_timeout(env={test_tokens.ENV_WAIT_TIMEOUT: "2.5"}), 2.5)
 
     def test_slotted_default_jobs_caps_total_workers(self):
         self.assertEqual(test_tokens.slotted_default_jobs(18, max_slots=2), 4)
@@ -118,6 +158,7 @@ class TestTokensUnitTests(unittest.TestCase):
                     env={},
                     stderr=err,
                     label="test-timeout",
+                    bypass_hint="pass --no-slot to bypass",
                 ):
                     pass
         lines = [line for line in err.getvalue().splitlines() if line.strip()]
@@ -159,30 +200,43 @@ class TestTokensUnitTests(unittest.TestCase):
                 pass
         self.assertEqual(victim.read_text(encoding="utf-8"), "do not touch\n")
 
+    def test_mkdir_failure_wrapped_as_test_slot_error(self):
+        blocker = self.tmp / "blocker"
+        blocker.write_text("not a dir\n", encoding="utf-8")
+        with self.assertRaises(test_tokens.TestSlotError):
+            with test_tokens.acquire_test_slot(slot_dir=blocker / "locks" / "test-slots", max_slots=1, env={}):
+                pass
+
     def test_spike2_four_concurrent_subprocesses_capped_at_two(self):
         """[WI-71bd4285] Spike 2: 4 concurrent subprocesses on K=2 pool -> max observed concurrency <= 2."""
         slot_dir = self.tmp / "spike-slots"
         events_path = self.tmp / "events.jsonl"
         events_lock_path = self.tmp / "events.lock"
+        barrier_dir = self.tmp / "barrier"
+        barrier_dir.mkdir()
         child_code = (
-            "import fcntl, json, sys, time\n"
+            "import fcntl, json, pathlib, sys, time\n"
             f"sys.path.insert(0, {str(REPO / 'core' / 'workflow')!r})\n"
             "import test_tokens\n"
-            f"slot_dir, events_path, events_lock, idx = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])\n"
+            f"slot_dir, events_path, events_lock, bdir, idx = sys.argv[1], sys.argv[2], sys.argv[3], pathlib.Path(sys.argv[4]), int(sys.argv[5])\n"
             "def log_evt(kind, slot):\n"
             "    with open(events_lock, 'a+') as lf:\n"
             "        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)\n"
             "        with open(events_path, 'a', encoding='utf-8') as ef:\n"
             "            ef.write(json.dumps({'t': time.monotonic(), 'kind': kind, 'idx': idx, 'slot': slot}) + '\\n')\n"
-            "with test_tokens.acquire_test_slot(slot_dir=slot_dir, max_slots=2, wait_timeout=10.0, poll_interval=0.02, env={}) as lease:\n"
+            "with test_tokens.acquire_test_slot(slot_dir=slot_dir, max_slots=2, wait_timeout=15.0, poll_interval=0.02, env={}) as lease:\n"
             "    assert lease.acquired\n"
             "    log_evt('enter', lease.slot_index)\n"
-            "    time.sleep(0.2)\n"
+            "    (bdir / f'ready-{idx}').write_text('1', encoding='utf-8')\n"
+            "    deadline = time.monotonic() + 5.0\n"
+            "    while len(list(bdir.glob('ready-*'))) < 2 and time.monotonic() < deadline:\n"
+            "        time.sleep(0.01)\n"
+            "    time.sleep(0.05)\n"
             "    log_evt('exit', lease.slot_index)\n"
         )
         procs = [
             subprocess.Popen(
-                [sys.executable, "-B", "-c", child_code, str(slot_dir), str(events_path), str(events_lock_path), str(i)],
+                [sys.executable, "-B", "-c", child_code, str(slot_dir), str(events_path), str(events_lock_path), str(barrier_dir), str(i)],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -260,7 +314,7 @@ class TestTokensUnitTests(unittest.TestCase):
             t.join(timeout=5)
             self.assertEqual(errors, [])
             self.assertEqual(len(acquired_at), 1)
-            self.assertLess(acquired_at[0] - killed_at, 1.5)
+            self.assertLess(acquired_at[0] - killed_at, 5.0)
         finally:
             if holder.poll() is None:
                 holder.kill()

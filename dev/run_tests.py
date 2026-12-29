@@ -493,12 +493,21 @@ def default_jobs(*, slotted: bool = False) -> int:
         parsed = int(env_val)
         if parsed > 0:
             return max(1, min(parsed, cpus))
+    unslotted = max(1, min(cpus, 8, max(4, cpus // 2)))
     if slotted and _test_tokens is not None:
-        return _test_tokens.slotted_default_jobs(cpus)
-    return max(1, min(cpus, 8, max(4, cpus // 2)))
+        return min(unslotted, _test_tokens.slotted_default_jobs(cpus))
+    return unslotted
 
 
-def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int, *, slot_held: bool = False) -> list[dict]:
+def run_parallel(
+    root: Path,
+    tests_dir: Path,
+    test_ids: list[str],
+    jobs: int,
+    *,
+    slot_held: bool = False,
+    slot_bypassed: bool = False,
+) -> list[dict]:
     if not test_ids:
         return []
     work: queue.Queue[str] = queue.Queue()
@@ -520,6 +529,8 @@ def run_parallel(root: Path, tests_dir: Path, test_ids: list[str], jobs: int, *,
     base_worker_env["PYTHONDONTWRITEBYTECODE"] = "1"
     if slot_held:
         base_worker_env["LOOME_TEST_SLOT_HELD"] = "1"
+    if slot_bypassed:
+        base_worker_env["LOOME_NO_TEST_SLOT"] = "1"
     num_workers = max(1, min(jobs, len(test_ids)))
 
     def _cleanup_resources(stderr_file, home_ctx) -> None:
@@ -877,11 +888,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f)
         return 0
 
-    def _run_with_lease(slot_acquired: bool) -> int:
-        jobs = args.jobs if args.jobs is not None else default_jobs(slotted=slot_acquired)
+    def _run_with_lease(slot_active: bool, *, slot_bypassed: bool = False) -> int:
+        jobs = args.jobs if args.jobs is not None else default_jobs(slotted=slot_active)
         t0 = time.monotonic()
         test_ids, load_errors = discover_tests(root, tests_dir, selected_files)
-        results = run_parallel(root, tests_dir, test_ids, jobs, slot_held=slot_acquired)
+        results = run_parallel(
+            root,
+            tests_dir,
+            test_ids,
+            jobs,
+            slot_held=slot_active,
+            slot_bypassed=slot_bypassed,
+        )
         elapsed = time.monotonic() - t0
         return print_report(results, load_errors, elapsed, show_timings=args.timings)
 
@@ -889,8 +907,13 @@ def main(argv: list[str] | None = None) -> int:
         return _run_with_lease(False)
 
     try:
-        with _test_tokens.acquire_test_slot(bypass=args.no_slot, label="dev/run_tests.py") as lease:
-            return _run_with_lease(lease.acquired)
+        with _test_tokens.acquire_test_slot(
+            bypass=args.no_slot,
+            label="dev/run_tests.py",
+            bypass_hint=f"pass --no-slot or set {_test_tokens.ENV_NO_SLOT}=1 to bypass",
+        ) as lease:
+            slot_active = lease.acquired or lease.reason == "reentrant"
+            return _run_with_lease(slot_active, slot_bypassed=(lease.reason == "bypassed"))
     except _test_tokens.TestSlotError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

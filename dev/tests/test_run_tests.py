@@ -472,6 +472,82 @@ class TestSlotIntegrationTests(ParallelRunnerTests):
                 self.assertEqual(run_tests.default_jobs(slotted=False), 8)
             with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_MAX_SLOTS": "2", "LOOME_TEST_JOBS": "6"}):
                 self.assertEqual(run_tests.default_jobs(slotted=True), 6)
+        # On 6-core and 10-core hosts with K=1, slotted default never exceeds unslotted default.
+        for cpus, expected in ((6, 4), (10, 5)):
+            with mock.patch.object(run_tests.os, "cpu_count", return_value=cpus):
+                with mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_MAX_SLOTS": "1"}, clear=False):
+                    run_tests.os.environ.pop("LOOME_TEST_JOBS", None)
+                    self.assertEqual(run_tests.default_jobs(slotted=True), expected)
+
+    def test_reentrant_main_keeps_slotted_jobs_cap(self):
+        """[WI-71bd4285] Reentrant LOOME_TEST_SLOT_HELD=1 run keeps slotted default_jobs cap."""
+        from unittest import mock
+        seen_jobs: list[int] = []
+        root = self.make_slotted_tree({
+            "dev/tests/test_one.py": (
+                "import unittest\n"
+                "class T(unittest.TestCase):\n"
+                "    def test_ok(self): self.assertTrue(True)\n"
+            ),
+        })
+
+        def fake_run_parallel(_root, _tests_dir, _ids, jobs, *, slot_held=False, slot_bypassed=False):
+            seen_jobs.append(jobs)
+            self.assertTrue(slot_held)
+            self.assertFalse(slot_bypassed)
+            return [{"id": "test_one.T.test_ok", "status": "ok", "tests_run": 1, "duration": 0.0,
+                     "skip_reason": "", "failures": [], "errors": [], "unexpected_successes": []}]
+
+        with mock.patch.object(run_tests.os, "cpu_count", return_value=18), \
+                mock.patch.dict(run_tests.os.environ, {"LOOME_TEST_SLOT_HELD": "1", "LOOME_TEST_MAX_SLOTS": "2"}, clear=False), \
+                mock.patch.object(run_tests, "run_parallel", side_effect=fake_run_parallel):
+            run_tests.os.environ.pop("LOOME_TEST_JOBS", None)
+            run_tests.os.environ.pop("LOOME_NO_TEST_SLOT", None)
+            rc = run_tests.main(["--root", str(root), "--files", "dev/tests/test_one.py"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(seen_jobs, [4])
+
+    def test_bypassed_run_propagates_no_slot_to_nested_runner(self):
+        """[WI-71bd4285] --no-slot propagates LOOME_NO_TEST_SLOT=1 so nested runner does not contend on a full pool."""
+        import os
+        slot_dir = Path(tempfile.mkdtemp(prefix="loome-bypass-nested-")).resolve()
+        self.addCleanup(shutil.rmtree, slot_dir, True)
+        root = self.make_slotted_tree({
+            "dev/tests/test_inner.py": (
+                "import os, unittest\n"
+                "class Inner(unittest.TestCase):\n"
+                "    def test_ok(self):\n"
+                "        self.assertEqual(os.environ.get('LOOME_NO_TEST_SLOT'), '1')\n"
+            ),
+            "dev/tests/test_outer.py": (
+                "import os, subprocess, sys, unittest\n"
+                "from pathlib import Path\n"
+                "class Outer(unittest.TestCase):\n"
+                "    def test_nested_bypass(self):\n"
+                "        self.assertEqual(os.environ.get('LOOME_NO_TEST_SLOT'), '1')\n"
+                "        runner = Path.cwd() / 'dev' / 'run_tests.py'\n"
+                "        r = subprocess.run(\n"
+                "            [sys.executable, '-B', str(runner), '--files', 'dev/tests/test_inner.py', '--jobs', '1'],\n"
+                "            capture_output=True, text=True, timeout=10,\n"
+                "        )\n"
+                "        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)\n"
+                "        self.assertIn('OK', r.stdout)\n"
+            ),
+        })
+        sys.path.insert(0, str(REPO / "core" / "workflow"))
+        import test_tokens
+        env = dict(
+            os.environ,
+            LOOME_TEST_SLOT_DIR=str(slot_dir),
+            LOOME_TEST_MAX_SLOTS="1",
+            LOOME_TEST_SLOT_WAIT_TIMEOUT="0.2",
+        )
+        env.pop("LOOME_TEST_SLOT_HELD", None)
+        env.pop("LOOME_NO_TEST_SLOT", None)
+        with test_tokens.acquire_test_slot(slot_dir=slot_dir, max_slots=1, env={}):
+            r = self.run_runner(root, "--no-slot", "--files", "dev/tests/test_outer.py", "--jobs", "1", env=env)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("\nOK\n", r.stdout)
 
     def test_worker_receives_slot_held_and_nested_run_does_not_deadlock(self):
         """[WI-71bd4285] Spike 2: nested dev/run_tests.py inside a worker succeeds even when K=1 is full."""

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import errno
 import fcntl
+import json
+import math
 import os
 import stat
 import sys
@@ -87,25 +89,48 @@ def resolve_wait_timeout(wait_timeout: float | None = None, env: Mapping[str, st
         val = float(raw)
     except ValueError:
         return None
+    if not math.isfinite(val):
+        return None
     return val if val > 0 else None
+
+
+def _resolve_path(base: Path, raw: str) -> Path:
+    p = Path(raw).expanduser()
+    return p if p.is_absolute() else base / p
+
+
+def _configured_state_root(loome_root: Path, host_base: Path) -> Path | None:
+    cfg_path = loome_root / "config" / "loome.json"
+    if not cfg_path.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise TestSlotError(f"cannot read {cfg_path}: {exc}") from exc
+    value = cfg.get("state_root") if isinstance(cfg, dict) else None
+    if isinstance(value, str) and value.strip():
+        return _resolve_path(host_base, value.strip())
+    return None
 
 
 def resolve_slot_dir(slot_dir: Path | str | None = None, env: Mapping[str, str] | None = None) -> Path:
     if slot_dir is not None:
-        return Path(slot_dir)
+        return Path(slot_dir).expanduser()
     src = os.environ if env is None else env
     explicit = src.get(ENV_SLOT_DIR, "").strip()
     if explicit:
-        return Path(explicit)
+        return Path(explicit).expanduser()
+    home_raw = src.get("HOME", "").strip()
+    host_base = Path(home_raw).expanduser() if home_raw else Path.home()
     state_root = src.get("LOOME_STATE_ROOT", "").strip()
     if state_root:
-        return Path(state_root) / "locks" / "test-slots"
+        return _resolve_path(host_base, state_root) / "locks" / "test-slots"
     loome_home = src.get("LOOME_HOME", "").strip()
-    if loome_home:
-        return Path(loome_home) / "local" / "locks" / "test-slots"
-    home = src.get("HOME", "").strip()
-    base = Path(home) if home else Path.home()
-    return base / ".loome" / "local" / "locks" / "test-slots"
+    loome_root = Path(loome_home).expanduser() if loome_home else (host_base / ".loome")
+    configured = _configured_state_root(loome_root, host_base)
+    if configured is not None:
+        return configured / "locks" / "test-slots"
+    return loome_root / "local" / "locks" / "test-slots"
 
 
 def slotted_default_jobs(
@@ -134,14 +159,16 @@ def _ensure_secure_dir(target_dir: Path) -> None:
     # Also guard the immediate parent `locks` directory if it exists as a symlink.
     if target_dir.parent.name == "locks":
         _check_not_symlink(target_dir.parent, "parent directory")
-    target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    _check_not_symlink(target_dir, "directory")
     try:
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _check_not_symlink(target_dir, "directory")
         st = os.lstat(target_dir)
         if not stat.S_ISDIR(st.st_mode):
             raise TestSlotError(f"test slot path is not a directory: {target_dir}")
         if st.st_uid == os.getuid() and (stat.S_IMODE(st.st_mode) & 0o077):
             os.chmod(target_dir, 0o700)
+    except SlotSymlinkError:
+        raise
     except OSError as exc:
         raise TestSlotError(f"cannot secure test slot directory {target_dir}: {exc}") from exc
 
@@ -205,7 +232,8 @@ def acquire_test_slot(
     bypass: bool = False,
     env: Mapping[str, str] | None = None,
     stderr: TextIO | None = None,
-    label: str = "dev/run_tests.py",
+    label: str = "test-runner",
+    bypass_hint: str | None = None,
 ) -> Iterator[TestSlotLease]:
     """Acquire one global test slot for the duration of the context manager.
 
@@ -248,10 +276,11 @@ def acquire_test_slot(
             elapsed = now - start
             if not warned:
                 out = sys.stderr if stderr is None else stderr
+                hint = bypass_hint if bypass_hint is not None else f"set {ENV_NO_SLOT}=1 to bypass"
                 try:
                     out.write(
                         f"[{label}] waiting for test slot ({resolved_max}/{resolved_max} busy "
-                        f"in {target_dir}; pass --no-slot or set {ENV_NO_SLOT}=1 to bypass)\n"
+                        f"in {target_dir}; {hint})\n"
                     )
                     out.flush()
                 except OSError:
