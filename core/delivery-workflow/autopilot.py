@@ -3986,11 +3986,77 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
             continue
         if item["id"] in opened_this_tick or ap.get("h4_recovery_requeued"):
             continue  # never immediately requeue an H4 just opened in this tick or already requeued once
-        if (ap.get("auto_continue_stopped")
-                or ap.get("auto_continue_not_resumable")
-                or (ap.get("auto_accept") or {}).get("escalated_reason")):
-            continue  # already exhausted automatic recovery budget or explicitly escalated
+        esc_reason = (ap.get("auto_accept") or {}).get("escalated_reason")
+        esc_broken_reason: str | None = None
+        if esc_reason:
+            env_health_map = _probe_targets_env_health(sr, targets)
+            cur_gen = _delivery_generation(
+                targets,
+                h4_answer_id=_latest_h4_answer_id(sr, row.get("run_id")),
+                env_health_map=env_health_map,
+            )
+            can_break, esc_broken_reason = _should_break_escalation_latch(
+                ap, current_generation=cur_gen, env_health_map=env_health_map,
+            )
+            if not can_break:
+                continue  # same generation or non-breakable escalation
+        elif ap.get("auto_continue_stopped") or ap.get("auto_continue_not_resumable"):
+            continue  # already exhausted automatic recovery budget or non-resumable
+        if esc_broken_reason and row.get("status") in ("ready", "done"):
+            if _effective_liveness(row) != "exited":
+                continue
+            if ap.get("custody") not in ("abandoned", "releasing", "released", "stopped") and targets:
+                all_present = all(
+                    _branch_head_sha(t.get("repo"), t.get("branch")) is not None
+                    for t in targets
+                )
+                if all_present:
+                    next_sa = copy.deepcopy(sa)
+                    next_ap = _ap(next_sa)
+                    _clear_escalation_latch(next_ap)
+                    next_ap.pop("processed", None)
+                    next_ap.pop("accepted", None)
+                    next_ap.pop("pre_review", None)
+                    next_ap.pop("review", None)
+                    next_ap.pop("reviews", None)
+                    next_ap.pop("safety_paths", None)
+                    next_ap.pop("auto_accept", None)
+                    excluded_custody = ("abandoned", "releasing", "released", "stopped")
+                    if row["status"] != "ready":
+                        updated = store.transition(
+                            row["run_id"], [row["status"]], "ready",
+                            error_code=None, error_detail=None, start_args=next_sa,
+                            exclude_custody=excluded_custody,
+                        )
+                    else:
+                        updated = store.set_fields_if_custody_not(
+                            row["run_id"], "ready", excluded_custody, start_args=next_sa,
+                        )
+                    if updated:
+                        if esc_broken_reason == "env_recovered":
+                            _resolve_ops_recovery_for_run(
+                                sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"),
+                                reason="env_recovered",
+                            )
+                        close_rsn = f"requeued_{esc_broken_reason}"
+                        try:
+                            hitl.close_item(sr, item["id"], reason=close_rsn, by="autopilot")
+                        except hitl.HitlError:
+                            pass
+                        else:
+                            out["closed_questions"].append({
+                                "id": item["id"],
+                                "run_id": row["run_id"],
+                                "reason": close_rsn,
+                            })
+                        wake.drop(sr, f"h4-recovery-{row['run_id']}")
+                        out["requeued"].append({"run_id": row["run_id"], "reason": f"h4_recovery:{esc_broken_reason}"})
+            continue
         rec_code = _h4_failure_code(item)
+        if rec_code in _AUTO_ACCEPT_ENV_TRANSIENT_CODES:
+            env_health_map = _probe_targets_env_health(sr, targets)
+            if not env_health_map or any(v.get("status") != "ok" for v in env_health_map.values()):
+                continue  # environment still blocked: do not churn H4 card
         if rec_code and rec_code in _H4_RECOVERABLE_CODES and row.get("status") in ("ready", "done"):
             if _effective_liveness(row) != "exited":
                 continue
@@ -8697,7 +8763,15 @@ def _auto_accept_policy_many(changed: list[dict]) -> dict:
     }
 
 
-_H4_BACKOFF_RETRY_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"])
+_AUTO_ACCEPT_ENV_TRANSIENT_CODES = frozenset({
+    "main_dirty",
+    "main_not_synced",
+    "fetch_failed",
+})
+_H4_BACKOFF_RETRY_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["backoff_on"]) | {
+    "main_dirty",
+    "main_not_synced",
+}
 _H4_SYNC_REBASE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["rebase_on"])
 _H4_CONTINUE_CODES = frozenset(delivery_config.AUTO_ACCEPT_DEFAULTS["continue_on"]) | {
     "rebase_conflict",
@@ -8707,9 +8781,246 @@ _H4_RECOVERABLE_CODES = _H4_BACKOFF_RETRY_CODES | _H4_SYNC_REBASE_CODES | _H4_CO
 
 _AUTO_ACCEPT_NON_RETRYABLE = frozenset({
     "main_not_checked_out",
+})
+
+_AUTO_ACCEPT_LEGACY_ENV_REASONS = frozenset({
     "main_dirty",
     "main_not_synced",
+    "fetch_failed",
+    "non_retryable:main_dirty",
+    "non_retryable:main_not_synced",
+    "fetch_retries_exhausted",
 })
+
+
+def _probe_repo_env_health(
+    sr: Path,
+    repo: str | Path | None,
+    base_branch: str | None = None,
+    *,
+    repo_name: str | None = None,
+    now: dt.datetime | None = None,
+) -> dict[str, Any]:
+    """Read-only probe of repository environment health for generation-based latch evaluation."""
+    if not repo:
+        return {
+            "main_clean": False,
+            "main_synced": False,
+            "fetch_ok": False,
+            "checked_out_branch": "",
+            "target_sha": "",
+            "status": "unavailable",
+        }
+    repo_path = Path(repo)
+    if not repo_path.is_dir():
+        return {
+            "main_clean": False,
+            "main_synced": False,
+            "fetch_ok": False,
+            "checked_out_branch": "",
+            "target_sha": "",
+            "status": "unavailable",
+        }
+    check_now = now or _utcnow()
+    fetch_ok = True
+    for key in (f"fetch:{repo_name}" if repo_name else "", f"fetch:{repo_path}", f"fetch:{repo_path.name}"):
+        if key and env_health.blocked(sr, key, check_now) is not None:
+            fetch_ok = False
+            break
+    main_clean = True
+    main_synced = True
+    checked_out = ""
+    target_sha = ""
+    if (repo_path / ".git").exists():
+        st = _git_cmd(repo_path, "status", "--porcelain")
+        main_clean = st is not None and st.returncode == 0 and not st.stdout.strip()
+        br = _git_cmd(repo_path, "symbolic-ref", "--short", "-q", "HEAD")
+        checked_out = br.stdout.strip() if (br is not None and br.returncode == 0) else ""
+        target_br = str(base_branch or checked_out or "main").strip()
+        if target_br:
+            loc = _git_cmd(repo_path, "rev-parse", "--verify", f"refs/heads/{target_br}")
+            local_sha = loc.stdout.strip() if (loc is not None and loc.returncode == 0) else ""
+            rem = _git_cmd(repo_path, "rev-parse", "--verify", f"refs/remotes/origin/{target_br}")
+            remote_sha = rem.stdout.strip() if (rem is not None and rem.returncode == 0) else ""
+            target_sha = local_sha or remote_sha
+            if local_sha and remote_sha and local_sha != remote_sha:
+                main_synced = False
+    issues: list[str] = []
+    if not main_clean:
+        issues.append("main_dirty")
+    if not main_synced:
+        issues.append("main_not_synced")
+    if not fetch_ok:
+        issues.append("fetch_failed")
+    return {
+        "main_clean": main_clean,
+        "main_synced": main_synced,
+        "fetch_ok": fetch_ok,
+        "checked_out_branch": checked_out,
+        "target_sha": target_sha,
+        "status": "ok" if not issues else ",".join(issues),
+    }
+
+
+def _git_cmd(repo: Path, *args: str, timeout: int = 10) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *args],
+            capture_output=True, text=True, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _probe_targets_env_health(
+    sr: Path,
+    targets: list[dict] | None,
+    *,
+    now: dt.datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build `{repo_key: env_health}` across all targets (read-only)."""
+    out: dict[str, dict[str, Any]] = {}
+    for t in targets or ():
+        if not isinstance(t, dict):
+            continue
+        repo_str = str(t.get("repo") or t.get("name") or "")
+        if not repo_str or repo_str in out:
+            continue
+        out[repo_str] = _probe_repo_env_health(
+            sr,
+            t.get("repo"),
+            base_branch=t.get("base_branch"),
+            repo_name=t.get("name"),
+            now=now,
+        )
+    return out
+
+
+def _latest_h4_answer_id(sr: Path, run_id: str | None) -> str:
+    """Return the latest closed/answered H4 item ID for a run, or empty string."""
+    if not run_id:
+        return ""
+    try:
+        matched = [
+            i for i in hitl.list_items(sr, include_notices=False)
+            if i.get("gate") == "H4"
+            and (i.get("origin") or {}).get("run_id") == run_id
+            and (i.get("status") == "closed" or i.get("answer") is not None)
+        ]
+    except Exception:  # noqa: BLE001
+        return ""
+    if not matched:
+        return ""
+    latest = max(
+        matched,
+        key=lambda i: (
+            str(i.get("answered_at") or i.get("closed_at") or i.get("updated_at") or i.get("created_at") or ""),
+            str(i.get("id") or ""),
+        ),
+    )
+    return str(latest.get("id") or "")
+
+
+def _delivery_generation(
+    targets: list[dict] | None,
+    *,
+    h4_answer_id: str | None = None,
+    env_health_map: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Compute a deterministic optimistic-lock generation token (D-a7075474 / WI-cd882558).
+
+    Keyed on `(repo, source_sha, target_sha, h4_answer_id, env_health)` across sorted targets so
+    the same generation never re-disturbs, while environment recovery or external fact changes
+    change the generation and automatically break stale escalation latches.
+    """
+    ans_id = str(h4_answer_id or "")
+    tuples: list[tuple[str, str, str, str, str]] = []
+    for t in targets or ():
+        if not isinstance(t, dict):
+            continue
+        repo_str = str(t.get("repo") or t.get("name") or "")
+        branch = str(t.get("branch") or "")
+        source_sha = str(t.get("source_sha") or _branch_head_sha(t.get("repo"), branch) or "")
+        env_info = (env_health_map or {}).get(repo_str) or {}
+        target_sha = str(t.get("target_sha") or env_info.get("target_sha") or t.get("base") or "")
+        env_status = str(env_info.get("status") or "unknown")
+        tuples.append((repo_str, source_sha, target_sha, ans_id, env_status))
+    tuples.sort()
+    payload = json.dumps(tuples, separators=(",", ":"), ensure_ascii=True)
+    return "sha256:" + hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _is_env_transient_escalation(reason: str | None) -> bool:
+    if not isinstance(reason, str):
+        return False
+    r = reason.strip()
+    return (
+        r in _AUTO_ACCEPT_LEGACY_ENV_REASONS
+        or r.startswith("env_blocked:")
+        or r.startswith("env_transient:")
+    )
+
+
+def _is_non_breakable_escalation(reason: str | None) -> bool:
+    if not isinstance(reason, str):
+        return False
+    r = reason.strip()
+    return (
+        r.startswith("hard_gate:")
+        or r == "post_merge_sha"
+        or r.startswith("outcome_asks:")
+        or r.startswith("non_retryable:")
+    ) and r not in ("non_retryable:main_dirty", "non_retryable:main_not_synced")
+
+
+def _should_break_escalation_latch(
+    ap: dict,
+    *,
+    current_generation: str,
+    env_health_map: dict[str, dict[str, Any]],
+) -> tuple[bool, str | None]:
+    """Decide whether an `auto_accept.escalated_reason` latch should break for re-evaluation.
+
+    Returns `(should_break, reason)` where `reason` is `"env_recovered"`, `"generation_changed"`,
+    or `None`. Never breaks hard-gate, post-merge, outcome-asks, or `main_not_checked_out` latches.
+    Legacy latches without `escalated_generation` are only broken for env-transient reasons once
+    the environment recovers (preserving D-a7075474 Q3 against reviving old non-env branches).
+    """
+    aa = ap.get("auto_accept")
+    if not isinstance(aa, dict):
+        return False, None
+    esc_reason = aa.get("escalated_reason")
+    if not esc_reason:
+        return False, None
+    if _is_non_breakable_escalation(esc_reason):
+        return False, None
+    esc_gen = str(aa.get("escalated_generation") or "")
+    all_env_ok = bool(env_health_map) and all(
+        str(v.get("status") or "") == "ok" for v in env_health_map.values()
+    )
+    if _is_env_transient_escalation(esc_reason):
+        if all_env_ok:
+            return True, "env_recovered"
+        return False, None
+    if esc_gen and current_generation and current_generation != esc_gen:
+        return True, "generation_changed"
+    return False, None
+
+
+def _clear_escalation_latch(ap: dict) -> None:
+    """Clear stale latch fields from `start_args.autopilot.auto_accept`."""
+    aa = ap.get("auto_accept")
+    if not isinstance(aa, dict):
+        return
+    for key in (
+        "escalated_reason",
+        "env_block_code",
+        "escalated_generation",
+        "escalated_env_health",
+        "next_retry_at",
+        "fetch_attempts",
+    ):
+        aa.pop(key, None)
 
 
 def _recoverable_h4_policy(code: str) -> dict:
@@ -8719,7 +9030,7 @@ def _recoverable_h4_policy(code: str) -> dict:
     base["continue_on"] = sorted(_H4_CONTINUE_CODES)
     base["rebase_on"] = sorted(_H4_SYNC_REBASE_CODES)
     base["backoff_on"] = sorted(_H4_BACKOFF_RETRY_CODES)
-    if code in _H4_BACKOFF_RETRY_CODES:
+    if code in _H4_BACKOFF_RETRY_CODES or code in _AUTO_ACCEPT_ENV_TRANSIENT_CODES:
         base["fetch_retries"] = max(int(base.get("fetch_retries") or 0), 3)
     return base
 
@@ -8734,10 +9045,13 @@ def _auto_accept_recovery(
     """Decide how to recover from a failed auto-accept check/review/apply.
 
     Returns `(action, info)` where `action` is one of:
-    - `"retry_backoff"`: transient error (e.g. `fetch_failed`), defer until exponential backoff expires
+    - `"retry_backoff"`: transient error (e.g. `fetch_failed`, `main_dirty`, `main_not_synced`),
+      defer until exponential backoff expires
+    - `"env_wait"`: environment transient retry budget exhausted; latch with generation and route to
+      `ops_recovery` (no human H4 per D-9b711ba7) until environment recovers or facts change
     - `"retry_rebase"`: `main_moved`, retry rebase + check + review on the next tick
     - `"continue_run"`: recoverable failure (e.g. `check_failed`, `review_must_fix`), resume run with feedback
-    - `"hitl"`: hard gate or retry budget exhausted; escalate to H4
+    - `"hitl"`: hard gate or non-env retry budget exhausted; escalate to H4
     """
     if not failure or failure.get("ok") is True:
         return "hitl", {"reason": "no_failure"}
@@ -8751,6 +9065,26 @@ def _auto_accept_recovery(
         return "hitl", {"reason": f"hard_gate:{code}"}
     if code in _AUTO_ACCEPT_NON_RETRYABLE:
         return "hitl", {"reason": f"non_retryable:{code}"}
+    if code in _AUTO_ACCEPT_ENV_TRANSIENT_CODES:
+        used = int(aa_state.get("fetch_attempts") or 0)
+        limit = int(policy.get("fetch_retries") or 0)
+        if used < limit:
+            base = int(policy.get("retry_backoff_seconds") or 0)
+            cap = int(policy.get("max_backoff_seconds") or base)
+            delay = min(cap, base * (2 ** used))
+            next_at = _iso(now + dt.timedelta(seconds=delay))
+            aa_state["fetch_attempts"] = used + 1
+            aa_state["next_retry_at"] = next_at
+            aa_state["last_code"] = code
+            return "retry_backoff", {
+                "attempt": used + 1,
+                "limit": limit,
+                "delay_seconds": delay,
+                "next_retry_at": next_at,
+                "env_transient": True,
+            }
+        aa_state["last_code"] = code
+        return "env_wait", {"reason": f"env_blocked:{code}", "code": code, "env_transient": True}
     if code in (policy.get("backoff_on") or ()):
         used = int(aa_state.get("fetch_attempts") or 0)
         limit = int(policy.get("fetch_retries") or 0)
@@ -8992,12 +9326,55 @@ def _settle_self_apply_result(
     else:
         ap.pop("auto_accept", None)
     if not ac_stopped_now and aa_enabled and failure_res is not None:
+        env_health_map = _probe_targets_env_health(sr, changed, now=cur_now)
+        current_gen = _delivery_generation(
+            changed,
+            h4_answer_id=_latest_h4_answer_id(sr, row.get("run_id")),
+            env_health_map=env_health_map,
+        )
+        env_health_summary = {k: str(v.get("status") or "unknown") for k, v in env_health_map.items()}
         aa_candidate = dict(aa_state)
         prior_continue_attempts = int(aa_state.get("continue_attempts") or 0)
         action, aa_info = _auto_accept_recovery(
             aa_policy, aa_candidate, failure_res, ap.get("outcome"), cur_now,
         )
+        if action == "env_wait":
+            env_code = str(aa_info.get("code") or failure_res.get("code") or "env_blocked")
+            aa_candidate["escalated_reason"] = aa_info.get("reason") or f"env_blocked:{env_code}"
+            aa_candidate["env_block_code"] = env_code
+            aa_candidate["escalated_generation"] = current_gen
+            aa_candidate["escalated_env_health"] = env_health_summary
+            ap["auto_accept"] = aa_candidate
+            ap["processed"] = "ready"
+            ap["phase"] = "settled"
+            ap["items"] = [*ap.get("items", []), *opened]
+            ap["denials_gate_raised"] = gate_raised
+            try:
+                hitl.record_ops_recovery(
+                    sr,
+                    code=env_code,
+                    title=f"Environment blocked auto-accept ({env_code}) for {row.get('work_item_ref') or row['run_id']}",
+                    detail=str(failure_res.get("detail") or ""),
+                    source="auto_accept_env",
+                    action="env_wait",
+                    work_item_id=row.get("work_item_ref"),
+                    run_id=row["run_id"],
+                    meta={"generation": current_gen},
+                    now=cur_now,
+                )
+            except Exception:  # noqa: BLE001 - best-effort ops channel never blocks tick
+                pass
+            out.setdefault("env_blocked", []).append({
+                "run_id": row["run_id"],
+                "code": env_code,
+                "generation": current_gen,
+            })
+            store.set_fields_if_custody_not(
+                row["run_id"], "ready", ("abandoned", "releasing", "released", "stopped"), start_args=sa,
+            )
+            return True
         if action in ("retry_backoff", "retry_rebase"):
+            aa_candidate["last_generation"] = current_gen
             ap["auto_accept"] = aa_candidate
             ap.pop("processed", None)
             ap["items"] = [*ap.get("items", []), *opened]
@@ -9047,6 +9424,8 @@ def _settle_self_apply_result(
             if rebase_prep_error is not None:
                 aa_state["last_code"] = aa_code
                 aa_state["escalated_reason"] = rebase_prep_error
+                aa_state["escalated_generation"] = current_gen
+                aa_state["escalated_env_health"] = env_health_summary
                 ap["auto_accept"] = aa_state
                 ac_res = "not_continued"
                 skip_reasons = [rebase_prep_error]
@@ -9094,10 +9473,14 @@ def _settle_self_apply_result(
             )
             aa_state["last_code"] = aa_code
             aa_state["escalated_reason"] = blocked_reason
+            aa_state["escalated_generation"] = current_gen
+            aa_state["escalated_env_health"] = env_health_summary
             ap["auto_accept"] = aa_state
         else:
             # Non-recoverable, hard gate, or retries exhausted -> fall through to H4
             aa_candidate["escalated_reason"] = aa_info.get("reason") or "auto_accept_escalated"
+            aa_candidate["escalated_generation"] = current_gen
+            aa_candidate["escalated_env_health"] = env_health_summary
             ap["auto_accept"] = aa_candidate
     elif (not ac_stopped_now and applied is not None and not applied.get("ok") and not applied.get("sha")
           and applied.get("code") in AUTO_CONTINUE_SELF_APPLY_CODES):
@@ -10230,8 +10613,7 @@ def _recover_stranded_ready_runs(
             continue
         if ap.get("auto_continue_not_resumable") or ap.get("diagnose"):
             continue
-        if (ap.get("auto_accept") or {}).get("escalated_reason"):
-            continue
+        has_escalated_latch = bool((ap.get("auto_accept") or {}).get("escalated_reason"))
         if ap.get("denials_gate_raised") or any(
             classify_denial(d) in ("EQ", "GATE") for d in (sa.get("denials") or []) if isinstance(d, dict)
         ):
@@ -10284,6 +10666,26 @@ def _recover_stranded_ready_runs(
         target = _stranded_target_for_row(row, ap, resolve_repo)
         if target is None:
             continue
+        if has_escalated_latch:
+            env_health_map = _probe_targets_env_health(sr, [target], now=now)
+            cur_gen = _delivery_generation(
+                [target],
+                h4_answer_id=_latest_h4_answer_id(sr, run_id),
+                env_health_map=env_health_map,
+            )
+            can_break, break_reason = _should_break_escalation_latch(
+                ap, current_generation=cur_gen, env_health_map=env_health_map,
+            )
+            if not can_break:
+                continue
+            _clear_escalation_latch(ap)
+            if break_reason == "env_recovered":
+                _resolve_ops_recovery_for_run(
+                    sr, run_id=run_id, work_item_id=wi_ref, reason="env_recovered", now=now,
+                )
+            out.setdefault("requeued", []).append({
+                "run_id": run_id, "reason": f"stranded_latch_broken:{break_reason}",
+            })
         branch = target["branch"]
         if branch in ready_reconcile.PROTECTED_BRANCHES:
             continue

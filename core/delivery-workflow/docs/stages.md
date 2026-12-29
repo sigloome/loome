@@ -96,7 +96,8 @@ AI auto-accept is configured per repository under `delivery.repositories.<repo>.
   - `continue_on` (`check_failed`, `check_timeout`, `review_must_fix`, `rebase_conflict`): resumes the run with failure details and review record path (for `rebase_conflict`, fetching the base branch into `refs/loome/rebase-base` in the remoteless worktree), up to `max_retries` (subject to `_maybe_auto_continue` liveness, loop detection, and `auto_continue.enabled`).
   - `rebase_on` (`main_moved`): retries rebase, check and review on the next tick, up to `rebase_retries`.
   - `backoff_on` (`fetch_failed`, `review_quota`, `review_malformed`, `review_empty`, `review_unavailable`, `review_timeout`, `review_failed`): retries with exponential backoff (`retry_backoff_seconds` doubling up to `max_backoff_seconds`), up to `fetch_retries`.
-- Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, dirty/unsynced `main`: `main_not_checked_out`, `main_dirty`, `main_not_synced`) and exhausted retry budgets escalate immediately to H4.
+  - Environment transient blockers (`main_dirty`, `main_not_synced`, `fetch_failed`; D-a7075474 / D-9b711ba7): retry with exponential backoff up to `fetch_retries`; once exhausted, route to `ops_recovery` (`env_wait`, no human H4) latched on a generation token computed from `(repo, source_sha, target_sha, h4_answer_id, env_health)`. The same generation is an idempotent no-op; environment recovery or external fact change breaks the latch automatically and re-enqueues the run.
+- Hard gates (`safety_path_requires_human`, `needs_decision`/`blocked` outcomes, post-merge failures with `sha`, `main_not_checked_out`) and exhausted non-environment retry budgets escalate to H4.
 
 ## Checking and advancing
 

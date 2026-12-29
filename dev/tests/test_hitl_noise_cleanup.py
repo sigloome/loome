@@ -121,8 +121,9 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         act_sync, info_sync = autopilot._auto_accept_recovery(
             policy, {}, {"ok": False, "code": "main_not_synced", "detail": "differ"}, None, NOW,
         )
-        self.assertEqual(act_sync, "hitl")
-        self.assertEqual(info_sync["reason"], "non_retryable:main_not_synced")
+        # D-a7075474 / WI-cd882558: main_not_synced is decoupled as a retryable env transient.
+        self.assertEqual(act_sync, "retry_backoff")
+        self.assertTrue(info_sync.get("env_transient"))
 
         act_moved, _ = autopilot._auto_accept_recovery(
             policy, {}, {"ok": False, "code": "main_moved", "detail": "moved"}, None, NOW,

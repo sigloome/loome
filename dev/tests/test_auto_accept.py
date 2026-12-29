@@ -471,15 +471,14 @@ class RecoveryDecisionTests(unittest.TestCase):
         action, info = autopilot._auto_accept_recovery(
             self.policy, f_state, {"ok": False, "code": "fetch_failed"}, None, self.now,
         )
-        self.assertEqual((action, info["reason"]), ("hitl", "fetch_retries_exhausted"))
+        # D-a7075474 / D-9b711ba7: env transients route to env_wait/ops_recovery instead of human H4.
+        self.assertEqual((action, info["reason"]), ("env_wait", "env_blocked:fetch_failed"))
 
     def test_wi_d69febf5_hard_gates_escalate_immediately(self):
         cases = [
             ({"ok": False, "code": "sync_failed", "sha": "a" * 40}, None, "post_merge_sha"),
             ({"ok": False, "code": "safety_path_requires_human"}, None, "hard_gate:safety_path_requires_human"),
             ({"ok": False, "code": "main_not_checked_out"}, None, "non_retryable:main_not_checked_out"),
-            ({"ok": False, "code": "main_dirty"}, None, "non_retryable:main_dirty"),
-            ({"ok": False, "code": "main_not_synced"}, None, "non_retryable:main_not_synced"),
             ({"ok": False, "code": "worktree_failed"}, None, "non_recoverable:worktree_failed"),
             ({"ok": False, "code": "check_failed"}, {"outcome": "needs_decision", "needs": [{"question": "Q"}]},
              "outcome_asks:needs_decision"),
@@ -493,6 +492,14 @@ class RecoveryDecisionTests(unittest.TestCase):
                 )
                 self.assertEqual(action, "hitl")
                 self.assertEqual(info["reason"], expected_reason)
+        # D-a7075474 / WI-cd882558: main_dirty and main_not_synced are decoupled as env transients.
+        for code in ("main_dirty", "main_not_synced"):
+            with self.subTest(env_transient=code):
+                action, info = autopilot._auto_accept_recovery(
+                    self.policy, {}, {"ok": False, "code": code}, None, self.now,
+                )
+                self.assertEqual(action, "retry_backoff")
+                self.assertTrue(info.get("env_transient"))
 
     def test_wi_d69febf5_zero_limit_policy_boundaries(self):
         zero_policy = cfg_mod.validate_auto_accept({
@@ -501,16 +508,18 @@ class RecoveryDecisionTests(unittest.TestCase):
             "rebase_retries": 0,
             "fetch_retries": 0,
         })
-        for code, expected_reason in (
-            ("check_failed", "max_retries_exhausted"),
-            ("main_moved", "rebase_retries_exhausted"),
-            ("fetch_failed", "fetch_retries_exhausted"),
+        for code, expected in (
+            ("check_failed", ("hitl", "max_retries_exhausted")),
+            ("main_moved", ("hitl", "rebase_retries_exhausted")),
+            ("fetch_failed", ("env_wait", "env_blocked:fetch_failed")),
+            ("main_dirty", ("env_wait", "env_blocked:main_dirty")),
+            ("main_not_synced", ("env_wait", "env_blocked:main_not_synced")),
         ):
             with self.subTest(code=code):
                 action, info = autopilot._auto_accept_recovery(
                     zero_policy, {}, {"ok": False, "code": code}, None, self.now,
                 )
-                self.assertEqual((action, info["reason"]), ("hitl", expected_reason))
+                self.assertEqual((action, info["reason"]), expected)
 
 
 class FinishedLoopTests(unittest.TestCase):
@@ -648,14 +657,21 @@ class FinishedLoopTests(unittest.TestCase):
         self.assertEqual(self._open_h4(), [])
         self.assertEqual(len(out2["auto_accept_waiting"]), 1)
 
-        # After backoff expires: retries and hits limit -> opens H4
-        self._run_finished(
+        # After backoff expires: retries and hits limit -> routes to ops_recovery env_wait (no human H4)
+        out3 = self._run_finished(
             lambda _r, _b: {"ok": False, "code": "fetch_failed", "detail": "still down"},
             now=self.now + dt.timedelta(seconds=61),
         )
-        self.assertEqual(len(self._open_h4()), 1)
+        self.assertEqual(self._open_h4(), [])
+        self.assertEqual(len(out3["env_blocked"]), 1)
+        self.assertEqual(out3["env_blocked"][0]["code"], "fetch_failed")
         row = self.store.get_run("r1")
-        self.assertEqual(row["start_args"]["autopilot"]["auto_accept"]["escalated_reason"], "fetch_retries_exhausted")
+        aa = row["start_args"]["autopilot"]["auto_accept"]
+        self.assertEqual(aa["escalated_reason"], "env_blocked:fetch_failed")
+        self.assertEqual(aa["env_block_code"], "fetch_failed")
+        self.assertTrue(str(aa.get("escalated_generation") or "").startswith("sha256:"))
+        ops_items = hitl.list_ops_recovery(self.sr, status="open")
+        self.assertTrue(any(i.get("code") == "fetch_failed" and i.get("action") == "env_wait" for i in ops_items))
 
     def test_wi_d69febf5_hard_gate_escalates_immediately_to_h4(self):
         self._make_row("r1")
@@ -1340,6 +1356,142 @@ class SociableChainTests(unittest.TestCase):
         self.assertEqual(self.store.get_run("r-nonloome-nocon")["status"], "ready")
         aa2 = self.store.get_run("r-nonloome-nocon")["start_args"]["autopilot"]["auto_accept"]
         self.assertEqual(aa2["escalated_reason"], "non_recoverable:review_must_fix")
+
+
+class GenerationLatchTests(unittest.TestCase):
+    """WI-cd882558 / D-a7075474 / D-9b711ba7: env-transient decoupling & generation optimistic lock."""
+
+    def test_env_transient_codes_decoupled_from_non_retryable(self):
+        for code in ("main_dirty", "main_not_synced", "fetch_failed"):
+            self.assertNotIn(code, autopilot._AUTO_ACCEPT_NON_RETRYABLE)
+            self.assertIn(code, autopilot._AUTO_ACCEPT_ENV_TRANSIENT_CODES)
+            self.assertIn(code, autopilot._H4_BACKOFF_RETRY_CODES)
+        self.assertIn("main_not_checked_out", autopilot._AUTO_ACCEPT_NON_RETRYABLE)
+
+    def test_delivery_generation_tracks_all_five_inputs(self):
+        base_target = [{"repo": "/r/a", "branch": "autopilot/x", "source_sha": "111", "target_sha": "aaa"}]
+        base_env = {"/r/a": {"status": "ok", "target_sha": "aaa"}}
+        g0 = autopilot._delivery_generation(base_target, h4_answer_id="", env_health_map=base_env)
+        g_same = autopilot._delivery_generation(base_target, h4_answer_id="", env_health_map=base_env)
+        self.assertEqual(g0, g_same)
+        self.assertTrue(g0.startswith("sha256:"))
+
+        variants = [
+            ("repo", [{"repo": "/r/b", "branch": "autopilot/x", "source_sha": "111", "target_sha": "aaa"}], "", {"/r/b": {"status": "ok", "target_sha": "aaa"}}),
+            ("source_sha", [{"repo": "/r/a", "branch": "autopilot/x", "source_sha": "222", "target_sha": "aaa"}], "", base_env),
+            ("target_sha", [{"repo": "/r/a", "branch": "autopilot/x", "source_sha": "111", "target_sha": "bbb"}], "", {"/r/a": {"status": "ok", "target_sha": "bbb"}}),
+            ("h4_answer_id", base_target, "H-12345678", base_env),
+            ("env_health", base_target, "", {"/r/a": {"status": "main_not_synced", "target_sha": "aaa"}}),
+        ]
+        for label, targets, ans_id, env_map in variants:
+            with self.subTest(changed=label):
+                g_var = autopilot._delivery_generation(targets, h4_answer_id=ans_id, env_health_map=env_map)
+                self.assertNotEqual(g0, g_var)
+
+    def test_should_break_escalation_latch_matrix(self):
+        ok_env = {"/r/a": {"status": "ok"}}
+        dirty_env = {"/r/a": {"status": "main_dirty"}}
+
+        # Same generation stays latched (idempotent noop).
+        ap_same = {"auto_accept": {"escalated_reason": "max_retries_exhausted", "escalated_generation": "sha256:aaa"}}
+        self.assertEqual(
+            autopilot._should_break_escalation_latch(ap_same, current_generation="sha256:aaa", env_health_map=ok_env),
+            (False, None),
+        )
+        # Changed generation breaks recoverable non-env latch.
+        self.assertEqual(
+            autopilot._should_break_escalation_latch(ap_same, current_generation="sha256:bbb", env_health_map=ok_env),
+            (True, "generation_changed"),
+        )
+        # Legacy non-env latch without generation stays latched (D-a7075474 Q3).
+        ap_legacy_non_env = {"auto_accept": {"escalated_reason": "max_retries_exhausted"}}
+        self.assertEqual(
+            autopilot._should_break_escalation_latch(ap_legacy_non_env, current_generation="sha256:bbb", env_health_map=ok_env),
+            (False, None),
+        )
+        # Env-transient latches stay latched while env is still unhealthy, break once ok.
+        for reason in ("env_blocked:main_not_synced", "main_not_synced", "non_retryable:main_dirty", "fetch_retries_exhausted"):
+            with self.subTest(env_reason=reason):
+                ap_env = {"auto_accept": {"escalated_reason": reason, "escalated_generation": "sha256:aaa"}}
+                self.assertEqual(
+                    autopilot._should_break_escalation_latch(ap_env, current_generation="sha256:bbb", env_health_map=dirty_env),
+                    (False, None),
+                )
+                self.assertEqual(
+                    autopilot._should_break_escalation_latch(ap_env, current_generation="sha256:aaa", env_health_map=ok_env),
+                    (True, "env_recovered"),
+                )
+        # Hard-gate / post-merge / outcome_asks / main_not_checked_out NEVER break.
+        for reason in ("hard_gate:safety_path_requires_human", "post_merge_sha", "outcome_asks:blocked", "non_retryable:main_not_checked_out"):
+            with self.subTest(non_breakable=reason):
+                ap_hg = {"auto_accept": {"escalated_reason": reason, "escalated_generation": "sha256:aaa"}}
+                self.assertEqual(
+                    autopilot._should_break_escalation_latch(ap_hg, current_generation="sha256:bbb", env_health_map=ok_env),
+                    (False, None),
+                )
+
+    def test_close_obsolete_unlocks_legacy_main_not_synced_only_when_env_recovers(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        sr = root / "state"
+        sr.mkdir()
+        repo = root / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "T"], check=True, capture_output=True)
+        (repo / "f.txt").write_text("base\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+        base_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+        subprocess.run(["git", "-C", str(repo), "checkout", "-b", "autopilot/WI-env"], check=True, capture_output=True)
+        (repo / "f.txt").write_text("feat\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "feat"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "checkout", "main"], check=True, capture_output=True)
+
+        # Simulate main_not_synced: origin/main points to a different commit.
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", base_sha], check=True, capture_output=True)
+        (repo / "other.txt").write_text("ahead\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "ahead"], check=True, capture_output=True)
+        ahead_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
+
+        store = RunStore(sr / "runs.db")
+        store.create_run(
+            run_id="r-env-legacy", task_type="dev", kind="background", status="ready",
+            worktree=str(repo), branch="autopilot/WI-env", work_item_ref="WI-env",
+            start_args={"autopilot": {
+                "repo": str(repo), "branch": "autopilot/WI-env", "base": base_sha, "base_branch": "main",
+                "processed": "ready", "phase": "settled",
+                "auto_accept": {"escalated_reason": "non_retryable:main_not_synced"},
+            }},
+        )
+        h4 = hitl.open_item(
+            sr, hitl_type="permission_admin", title="H4",
+            body="It was not applied automatically: main_not_synced (differ);",
+            choices=["accept", "rework"], recommended="accept", urgency="normal",
+            origin={"kind": "run", "mode": "question", "run_id": "r-env-legacy", "failure_code": "main_not_synced"},
+            gate="H4", human_review_required=True,
+        )
+
+        # While origin/main is still out of sync -> latch holds (no requeue, H4 stays open).
+        out1 = {"closed_questions": [], "requeued": [], "cleaned": []}
+        autopilot._close_obsolete(sr, store, out1)
+        self.assertEqual(out1["requeued"], [])
+        self.assertEqual(len([i for i in hitl.list_items(sr, status="open") if i["id"] == h4["id"]]), 1)
+
+        # Sync origin/main -> env recovers -> latch breaks automatically & H4 closes.
+        subprocess.run(["git", "-C", str(repo), "update-ref", "refs/remotes/origin/main", ahead_sha], check=True, capture_output=True)
+        out2 = {"closed_questions": [], "requeued": [], "cleaned": []}
+        autopilot._close_obsolete(sr, store, out2)
+        self.assertEqual(out2["requeued"], [{"run_id": "r-env-legacy", "reason": "h4_recovery:env_recovered"}])
+        self.assertEqual(out2["closed_questions"][0]["reason"], "requeued_env_recovered")
+        self.assertEqual([i for i in hitl.list_items(sr, status="open") if i["id"] == h4["id"]], [])
+        after_ap = store.get_run("r-env-legacy")["start_args"]["autopilot"]
+        self.assertNotIn("auto_accept", after_ap)
+        self.assertNotIn("processed", after_ap)
 
 
 if __name__ == "__main__":
