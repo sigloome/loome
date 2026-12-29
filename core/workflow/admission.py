@@ -1,4 +1,4 @@
-"""Admission: pause new starts while the machine is under pressure (standard library only).
+"""Admission: pause or throttle new starts while the machine is under pressure (standard library only).
 
 A reader (a plugin under `adapters/*/admission/reader.py`) supplies raw readings:
 
@@ -9,25 +9,34 @@ A reader (a plugin under `adapters/*/admission/reader.py`) supplies raw readings
                "uptime_s": float | None,
                "cpu_ticks": [user, system, idle, nice] | None,
                "cpu_pct": float | None,
+               "all_cpu_active_pct": float | None,
+               "top_tier_active_pct": float | None,
                "p_core_pct": float | None, "e_core_pct": float | None,
+               "throttle_ratio": float | None,
                "p_core_count": int | None, "e_core_count": int | None,
                "thermal_level": int | None,
+               "thermal_pressure": int | None,
+               "thermal_pressure_label": str | None,
                "soc_temp_c": float | None, "package_watts": float | None}
 
 A reader may take an optional `state_root` keyword so the disk reading follows the
-state root's volume, and an optional `top_processes(limit=5)` method to attribute
-pauses to the busiest processes. Core only applies thresholds; it never reads system
-state itself.
+state root's volume, an optional `top_processes(limit=5)` method to attribute pauses
+or throttles to the busiest processes, and an optional `sample_short_cpu_pct()` method
+to recover from a stale tick baseline. Core only applies thresholds; it never reads
+system state itself.
 
-Fail closed: a reading that is None for an enabled signal is itself a pause reason, and
-so is an unusable reader, a bad reading type or a bad config value (optional load/uptime/
-CPU keys omitted by older custom readers are skipped when absent; unreadable CPU% stays
-paused if a CPU hysteresis pause is already active, warms up on a valid initial
-`cpu_ticks` baseline, and otherwise falls back to `load_max_per_core` when configured with
-`load_1m` present, failing closed when that fallback is unavailable or disabled — which is the
-default since D-47d31506). Only a
-disabled threshold (set to null in config, or 0 for boot_cooldown_sec) skips a signal.
-A run that is already running is never stopped by this module.
+Safety gate (`level="paused"`, `admit=False`) is fail closed for crash-protection
+signals: disk free, compressed memory (when enabled), swap ceiling/growth, memory
+pressure, boot cooldown, thermal pressure >= `thermal_pause_level` (with hysteresis
+resuming at <= `thermal_resume_level`; unreadable `thermal_pressure` keeps an active
+thermal pause latched), opt-in load-average thresholds (disabled by default since
+D-47d31506), and unreadable required signals or reader/config errors. Pure active
+CPU% and thermal pressure at `thermal_throttle_level` never hard-pause admission
+(D-e9f65958); they apply elastic throttling (`level="throttled"`, `admit=True`,
+`max_background_slots=1`), and an unreadable CPU% while CPU throttle hysteresis is
+active stays throttled. Only a disabled threshold (set to null in config, or 0 for
+boot_cooldown_sec) skips a signal. A run that is already running is never stopped by
+this module.
 """
 
 from __future__ import annotations
@@ -492,28 +501,40 @@ def _evaluate(
         if isinstance(tp_raw, bool) or not isinstance(tp_raw, int) or tp_raw < 0:
             raise TypeError(f"thermal_pressure must be a non-negative integer, got {tp_raw!r}")
         st = _ensure_state()
-        was_tp_paused = bool(st.get("thermal_paused", False))
-        resume_lvl = tp_resume_cfg if tp_resume_cfg is not None else (tp_pause_cfg if tp_pause_cfg is not None else 1)
         tp_label = _thermal_label(tp_raw, readings)
-        if was_tp_paused:
-            if tp_raw <= resume_lvl:
-                st["thermal_paused"] = False
+        if tp_pause_cfg is not None:
+            was_tp_paused = bool(st.get("thermal_paused", False))
+            resume_lvl = tp_resume_cfg if tp_resume_cfg is not None else tp_pause_cfg
+            if was_tp_paused:
+                if tp_raw <= resume_lvl:
+                    st["thermal_paused"] = False
+                    state_dirty = True
+                else:
+                    reasons.append(
+                        f"thermal pressure is {tp_label} (level {tp_raw}, resume at <= {resume_lvl})"
+                    )
+            elif tp_raw >= tp_pause_cfg:
+                st["thermal_paused"] = True
                 state_dirty = True
-            else:
                 reasons.append(
-                    f"thermal pressure is {tp_label} (level {tp_raw}, resume at <= {resume_lvl})"
+                    f"thermal pressure is {tp_label} (level {tp_raw} >= pause level {tp_pause_cfg})"
                 )
-        elif tp_pause_cfg is not None and tp_raw >= tp_pause_cfg:
-            st["thermal_paused"] = True
+        elif st.get("thermal_paused"):
+            st["thermal_paused"] = False
             state_dirty = True
-            reasons.append(
-                f"thermal pressure is {tp_label} (level {tp_raw} >= pause level {tp_pause_cfg})"
-            )
         if not st.get("thermal_paused") and tp_throttle_cfg is not None and tp_raw >= tp_throttle_cfg:
             throttle_reasons.append(
                 f"thermal pressure is {tp_label} (level {tp_raw} >= throttle level {tp_throttle_cfg})"
             )
             max_background_slots = 1
+    elif "thermal_pressure" in readings:
+        st = _ensure_state()
+        if tp_pause_cfg is None:
+            if st.get("thermal_paused"):
+                st["thermal_paused"] = False
+                state_dirty = True
+        elif st.get("thermal_paused"):
+            reasons.append("thermal pressure unreadable while thermal pause hysteresis is active")
 
     cpu_pause = cfg.get("cpu_pause_pct")
     cpu_signal_valid = False
@@ -580,18 +601,19 @@ def _evaluate(
                 signal_pct = _pct(raw_sig, key)
                 break
         if signal_pct is None:
-            if cpu_pct_val is not None:
-                signal_label, signal_pct = "CPU", cpu_pct_val
-            elif readings.get("cpu_pct") is not None:
-                signal_label, signal_pct = "CPU", _pct(readings.get("cpu_pct"), "cpu_pct")
-            elif stale_ticks and reader is not None and callable(getattr(reader, "sample_short_cpu_pct", None)):
+            if stale_ticks and reader is not None and callable(getattr(reader, "sample_short_cpu_pct", None)):
                 try:
                     short_pct = reader.sample_short_cpu_pct()
-                except Exception:
+                except Exception as exc:
                     short_pct = None
+                    notes.append(f"short CPU sample failed: {exc}")
                 if short_pct is not None:
                     signal_label, signal_pct = "CPU", _pct(short_pct, "cpu_pct")
                     target_readings["cpu_pct"] = signal_pct
+            if signal_pct is None and cpu_pct_val is not None:
+                signal_label, signal_pct = "CPU", cpu_pct_val
+            elif signal_pct is None and readings.get("cpu_pct") is not None:
+                signal_label, signal_pct = "CPU", _pct(readings.get("cpu_pct"), "cpu_pct")
 
         cpu_signal_valid = signal_pct is not None
 
@@ -799,15 +821,17 @@ def read_readings(state_root: Path | str, reader: Any = None) -> dict[str, Any]:
 def early_pressure(
     cfg: dict[str, Any], readings: dict[str, Any], state_root: Path | str, now: Any = None,
 ) -> list[str]:
-    """Signs that the machine is heading towards a pause, before admission would deny.
+    """Signs that the machine is heading towards a pause or throttle, before admission denies.
 
     Pressure "critical" (when `pause_on_pressure` is active); compressed memory at 75% of the
     admission threshold (when configured); swap used at 75% of `swap_used_max_gib` (when
     configured); swap growth at 50% of the admission swap threshold (over the same sample
-    window); active CPU hysteresis pause or CPU% at or above `cpu_step_down_pct` (when
-    `cpu_pause_pct` is active). `cfg` is the `admission` config section. Reads the samples
-    and state files, never writes them. A disabled threshold, a missing reading or a bad value
-    contributes no sign (admission itself fails closed on those).
+    window); thermal pressure at or above `thermal_throttle_level` (when configured and valid);
+    active CPU throttle hysteresis or active CPU% (`top_tier_active_pct`/`p_core_pct`/
+    `all_cpu_active_pct`/`cpu_pct`) at or above `cpu_step_down_pct` (when `cpu_pause_pct` is
+    active). `cfg` is the `admission` config section. Reads the samples and state files, never
+    writes them. A disabled threshold, a missing reading or a bad value contributes no sign
+    (admission itself fails closed on those).
     """
     signs: list[str] = []
     try:
@@ -835,9 +859,16 @@ def early_pressure(
                     signs.append(f"swap grew {_fmt_gib(growth)}, at 50% of its limit")
         tp_throttle_cfg = cfg.get("thermal_throttle_level")
         tp_raw = readings.get("thermal_pressure")
-        if tp_throttle_cfg is not None and tp_raw is not None:
-            if not isinstance(tp_raw, bool) and isinstance(tp_raw, int) and tp_raw >= int(tp_throttle_cfg):
-                signs.append(f"thermal pressure is {_thermal_label(tp_raw, readings)} (level {tp_raw})")
+        if (
+            not isinstance(tp_throttle_cfg, bool)
+            and isinstance(tp_throttle_cfg, int)
+            and tp_throttle_cfg >= 0
+            and not isinstance(tp_raw, bool)
+            and isinstance(tp_raw, int)
+            and tp_raw >= 0
+            and tp_raw >= tp_throttle_cfg
+        ):
+            signs.append(f"thermal pressure is {_thermal_label(tp_raw, readings)} (level {tp_raw})")
         if cfg.get("cpu_pause_pct") is not None:
             if cfg.get("enabled", True) is not False:
                 st, _symlinked = _load_state(_state_path(Path(state_root)), [])

@@ -293,6 +293,7 @@ class SchedulingHistoryUnitTests(unittest.TestCase):
         self.assertEqual(summary["total_ticks"], 4)
         self.assertEqual(summary["admission"]["admitted"], 2)
         self.assertEqual(summary["admission"]["paused"], 2)
+        self.assertEqual(summary["admission"]["throttled"], 0)
         self.assertEqual(summary["admission"]["pause_rate"], 0.5)
         self.assertEqual(summary["admission"]["early_pressure_ticks"], 1)
         self.assertEqual(summary["admission"]["reasons"]["1m load average 9.00 is at or above 6.80"], 2)
@@ -305,6 +306,45 @@ class SchedulingHistoryUnitTests(unittest.TestCase):
         self.assertEqual(summary["quota_cap"], {"seen": 2, "min": 4, "max": 5})
         self.assertEqual(len(summary["records"]), 2)
         self.assertEqual(summary["records"][-1]["timestamp"], "2026-12-23T23:50:00Z")
+
+    def test_summarize_counts_throttled_and_admission_payload_forwards_level(self):
+        """[WI-71bd4285][D-e9f65958] summarize counts throttled ticks; _admission_payload forwards level/throttle_reasons."""
+        from core.workflow import admission
+
+        base = dt.datetime(2026, 12, 24, 2, 0, 0, tzinfo=dt.timezone.utc)
+        for idx, (admit, lvl, tr) in enumerate((
+            (True, "ok", []),
+            (True, "throttled", ["thermal pressure is heavy (level 2 >= throttle level 2)"]),
+            (True, "throttled", ["CPU 90.0% is at or above step-down threshold 60.0%"]),
+            (False, "paused", []),
+        )):
+            rec = scheduling_history.build_record(
+                now=base + dt.timedelta(minutes=idx),
+                admit=admit,
+                level=lvl,
+                throttle_reasons=tr,
+                reasons=["disk low"] if not admit else [],
+            )
+            scheduling_history.append_record(self.sr, rec)
+
+        summary = scheduling_history.summarize(self.sr, window_min=60, now=base + dt.timedelta(minutes=10))
+        self.assertEqual(summary["admission"]["admitted"], 3)
+        self.assertEqual(summary["admission"]["throttled"], 2)
+        self.assertEqual(summary["admission"]["paused"], 1)
+
+        dec = admission.Decision(
+            admit=True,
+            reasons=[],
+            readings={},
+            max_background_slots=1,
+            level="throttled",
+            throttle_reasons=["thermal pressure is heavy (level 2 >= throttle level 2)"],
+        )
+        payload = autopilot._admission_payload(True, dec)
+        self.assertEqual(payload["level"], "throttled")
+        self.assertEqual(payload["throttle_reasons"], ["thermal pressure is heavy (level 2 >= throttle level 2)"])
+        self.assertEqual(payload["max_background_slots"], 1)
+        self.assertEqual(payload["admit"], True)
 
     def test_slot_sizing_limit_detail_tracks_aimd_events(self):
         cfg = {

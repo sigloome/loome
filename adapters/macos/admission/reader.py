@@ -36,12 +36,14 @@ _CPU_STATE_NICE = 3
 _CPU_STATE_MAX = 4
 
 _COLD_START_SAMPLE_S = 0.2
+_STALE_TICKS_S = 120.0
 _MACMON_TIMEOUT_S = 2.0
 _MACMON_INTERVAL_MS = 200
 _MACMON_ENV = "LOOME_MACMON_BIN"
 _NO_MACMON_ENV = "LOOME_NO_MACMON"
 
 _last_cpu_ticks: tuple[int, int, int, int] | None = None
+_last_cpu_ticks_t: float | None = None
 _libc: Any = None
 _libc_checked = False
 
@@ -323,7 +325,8 @@ def parse_macmon_json(text: str) -> dict[str, float]:
         p_pct = _ratio_to_pct(p_ratio)
         if p_pct is not None:
             out["p_core_pct"] = p_pct
-            out["top_tier_active_pct"] = p_pct
+            if _ratio_to_pct(p_active) is not None:
+                out["top_tier_active_pct"] = p_pct
         tr = _throttle_ratio(p_active, p_scaled)
         if tr is not None:
             out["throttle_ratio"] = tr
@@ -624,17 +627,25 @@ def _uptime_seconds() -> float | None:
 
 
 def read(state_root: str | Path | None = None) -> dict[str, Any]:
-    global _last_cpu_ticks
+    global _last_cpu_ticks, _last_cpu_ticks_t
     root = Path(state_root) if state_root else Path(os.environ.get("LOOME_STATE_ROOT") or Path.home())
     free, total = _disk(root)
 
+    now_t = time.time()
     prev_ticks = _last_cpu_ticks
+    prev_t = _last_cpu_ticks_t
+    need_short_sample = (
+        prev_ticks is None
+        or prev_t is None
+        or now_t < prev_t
+        or (now_t - prev_t) > _STALE_TICKS_S
+    )
     t1 = read_mach_cpu_ticks()
     macmon = _read_macmon()
 
     t2 = t1
-    if t1 is not None and prev_ticks is None:
-        # On a cold call, either macmon already elapsed ~200ms or we sleep briefly for a delta.
+    if t1 is not None and need_short_sample:
+        # On a cold or stale baseline, either macmon already elapsed ~200ms or we sleep briefly for a delta.
         if not macmon:
             time.sleep(_COLD_START_SAMPLE_S)
         t2 = read_mach_cpu_ticks() or t1
@@ -644,6 +655,7 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
 
     if t2 is not None:
         _last_cpu_ticks = t2
+        _last_cpu_ticks_t = now_t
     if cpu_pct is None and "cpu_pct" in macmon:
         cpu_pct = macmon["cpu_pct"]
 

@@ -750,7 +750,9 @@ class MacosCpuAndMacmonTests(unittest.TestCase):
 
             # Warm read() uses _last_cpu_ticks without sleeping and forwards macmon keys.
             self.mod._last_cpu_ticks = (1000, 500, 8500, 0)
+            self.mod._last_cpu_ticks_t = 1000.0
             with mock.patch.object(self.mod, "read_mach_cpu_ticks", return_value=(1200, 700, 9100, 0)), \
+                    mock.patch.object(self.mod.time, "time", return_value=1060.0), \
                     mock.patch.object(self.mod.time, "sleep") as sleep_mock, \
                     mock.patch.object(self.mod, "_run_bounded", side_effect=lambda argv, timeout: (
                         valid_json if argv[0] == "/fake/macmon" else None
@@ -1443,14 +1445,209 @@ class AdmissionCpuHysteresisTests(TmpCase):
         cfg = autopilot_config.load(self.root)
         # Seed baseline at t=1000.
         self.check(reading(cpu_ticks=[1000, 0, 9000, 0]), config=cfg, now=1000.0)
-        # 30 minutes later (t=2800), cumulative ticks average to 10%, but short sample is 95%.
-        r = _ShortSampleReader(reading(cpu_ticks=[2000, 0, 18000, 0]), short_pct=95.0)
+        # 30 minutes later (t=2800), cumulative ticks average to 10%, stale readings['cpu_pct'] is 10%,
+        # but sample_short_cpu_pct() must take precedence and return 95%.
+        r = _ShortSampleReader(reading(cpu_ticks=[2000, 0, 18000, 0], cpu_pct=10.0), short_pct=95.0)
         d = admission.check("background", state_root=self.root, config=cfg, reader=r, now=2800.0)
         self.assertEqual(r.short_calls, 1)
         self.assertTrue(d.admit)
         self.assertEqual(d.readings["cpu_pct"], 95.0)
         self.assertEqual(d.max_background_slots, 1)
         self.assertTrue(any("stale" in n for n in d.notes))
+
+        # Exact boundary (120s age) is NOT stale; cpu_stale_sec=None disables stale check.
+        d_boundary = admission.check(
+            "background", state_root=self.root, config=cfg,
+            reader=_ShortSampleReader(reading(cpu_ticks=[2100, 0, 18900, 0]), short_pct=99.0),
+            now=2920.0,
+        )
+        self.assertTrue(d_boundary.admit)
+        self.assertFalse(any("stale" in n for n in d_boundary.notes))
+
+        cfg_no_stale = autopilot_config.load(self.root)
+        cfg_no_stale["admission"]["cpu_stale_sec"] = None
+        r_no_stale = _ShortSampleReader(reading(cpu_ticks=[3000, 0, 27000, 0]), short_pct=99.0)
+        admission.check("background", state_root=self.root, config=cfg_no_stale, reader=r_no_stale, now=5000.0)
+        self.assertEqual(r_no_stale.short_calls, 0)
+
+    def test_thermal_hysteresis_fail_closed_disable_and_validation(self):
+        """[WI-71bd4285][D-e9f65958] thermal_paused latches on None, clears when disabled, and validates inputs."""
+        cfg = autopilot_config.load(self.root)
+        # Level 4 (sleeping) latches thermal_paused=True.
+        d_sleep = self.check(reading(cpu_pct=30.0, thermal_pressure=4), config=cfg, now=1000.0)
+        self.assertFalse(d_sleep.admit)
+        self.assertEqual(d_sleep.level, "paused")
+        self.assertTrue(any("sleeping" in r for r in d_sleep.safety_reasons))
+
+        # Transient None reading MUST keep thermal pause latched (fail closed).
+        d_none = self.check(reading(cpu_pct=30.0, thermal_pressure=None), config=cfg, now=1060.0)
+        self.assertFalse(d_none.admit)
+        self.assertEqual(d_none.level, "paused")
+        self.assertTrue(any("thermal pressure unreadable" in r for r in d_none.safety_reasons))
+
+        # Setting thermal_pause_level=None disables thermal pausing and clears the latch.
+        cfg_off = autopilot_config.load(self.root)
+        cfg_off["admission"]["thermal_pause_level"] = None
+        d_off = self.check(reading(cpu_pct=30.0, thermal_pressure=4), config=cfg_off, now=1120.0)
+        self.assertTrue(d_off.admit)
+        self.assertEqual(d_off.level, "throttled")  # still >= thermal_throttle_level=2
+
+        # Invalid thermal/stale config and reading types fail closed.
+        for bad_cfg in (
+            {"thermal_pause_level": -1},
+            {"thermal_pause_level": False},
+            {"thermal_resume_level": -1},
+            {"thermal_resume_level": True},
+            {"thermal_pause_level": 2, "thermal_resume_level": 3},
+            {"thermal_throttle_level": -1},
+            {"thermal_throttle_level": False},
+            {"cpu_stale_sec": -1},
+        ):
+            with self.subTest(bad_cfg=bad_cfg):
+                c = autopilot_config.load(self.root)
+                c["admission"].update(bad_cfg)
+                d = self.check(reading(cpu_pct=30.0, thermal_pressure=0), config=c, record=False, now=1200.0)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
+
+        for bad_tp in (-1, True, "heavy"):
+            with self.subTest(bad_tp=bad_tp):
+                d = self.check(reading(cpu_pct=30.0, thermal_pressure=bad_tp), config=cfg, record=False, now=1200.0)
+                self.assertFalse(d.admit)
+                self.assertIn("admission check failed", d.reasons[0])
+
+    def test_early_pressure_thermal_and_active_tiers_validation(self):
+        """[WI-71bd4285][D-e9f65958] early_pressure validates bool/negative thermal values and honors active tier keys."""
+        adm = autopilot_config.load(self.root)["admission"]
+        # Valid heavy thermal triggers early_pressure.
+        signs_tp = admission.early_pressure(adm, reading(cpu_pct=20.0, thermal_pressure=2), self.root, 1000.0)
+        self.assertTrue(any("thermal pressure is heavy" in s for s in signs_tp))
+        # bool / negative thermal_throttle_level or thermal_pressure emit NO sign.
+        self.assertEqual(
+            admission.early_pressure({**adm, "thermal_throttle_level": False}, reading(cpu_pct=20.0, thermal_pressure=0), self.root, 1000.0),
+            [],
+        )
+        self.assertEqual(
+            admission.early_pressure({**adm, "thermal_throttle_level": -1}, reading(cpu_pct=20.0, thermal_pressure=0), self.root, 1000.0),
+            [],
+        )
+        self.assertEqual(
+            admission.early_pressure(adm, reading(cpu_pct=20.0, thermal_pressure=-1), self.root, 1000.0),
+            [],
+        )
+        self.assertEqual(
+            admission.early_pressure(adm, reading(cpu_pct=20.0, thermal_pressure=True), self.root, 1000.0),
+            [],
+        )
+        # top_tier_active_pct and all_cpu_active_pct trigger step-down early_pressure.
+        self.assertTrue(admission.early_pressure(adm, reading(cpu_pct=20.0, top_tier_active_pct=75.0), self.root, 1000.0))
+        self.assertTrue(admission.early_pressure(adm, reading(cpu_pct=20.0, all_cpu_active_pct=65.0), self.root, 1000.0))
+
+    def test_macos_reader_thermal_short_sample_and_m5_chain(self):
+        """[WI-71bd4285][D-e9f65958] unit tests for reader thermal/short-sample helpers and M5 Pro -> admission chain."""
+        import importlib.util
+
+        path = REPO / "adapters" / "macos" / "admission" / "reader.py"
+        spec = importlib.util.spec_from_file_location("macos_reader_tp_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # thermal_pressure_label mapping & invalid inputs
+        self.assertEqual(mod.thermal_pressure_label(0), "nominal")
+        self.assertEqual(mod.thermal_pressure_label(2), "heavy")
+        self.assertEqual(mod.thermal_pressure_label(4), "sleeping")
+        self.assertIsNone(mod.thermal_pressure_label(True))
+        self.assertIsNone(mod.thermal_pressure_label(99))
+
+        # read_thermal_pressure success + notify_cancel called
+        cancelled = []
+
+        class _FakeLib:
+            def __init__(self, reg_rc=0, get_rc=0, state=2):
+                self._reg_rc = reg_rc
+                self._get_rc = get_rc
+                self._state = state
+
+            def notify_register_check(self, name, token_ptr):
+                token_ptr._obj.value = 7
+                return self._reg_rc
+
+            def notify_get_state(self, token, state_ptr):
+                state_ptr._obj.value = self._state
+                return self._get_rc
+
+            def notify_cancel(self, token):
+                cancelled.append(token.value if hasattr(token, "value") else token)
+                return 0
+
+        with mock.patch.object(mod, "_load_libc", return_value=_FakeLib(0, 0, 2)):
+            self.assertEqual(mod.read_thermal_pressure(), 2)
+        self.assertEqual(cancelled, [7])
+        with mock.patch.object(mod, "_load_libc", return_value=_FakeLib(reg_rc=1)):
+            self.assertIsNone(mod.read_thermal_pressure())
+        with mock.patch.object(mod, "_load_libc", return_value=_FakeLib(0, get_rc=1)):
+            self.assertIsNone(mod.read_thermal_pressure())
+        self.assertEqual(cancelled, [7, 7])
+        with mock.patch.object(mod, "_load_libc", return_value=None):
+            self.assertIsNone(mod.read_thermal_pressure())
+
+        # sample_short_cpu_pct delta calculation
+        with mock.patch.object(mod, "read_mach_cpu_ticks", side_effect=[(100, 0, 900, 0), (190, 0, 910, 0)]), \
+                mock.patch.object(mod.time, "sleep", return_value=None):
+            self.assertAlmostEqual(mod.sample_short_cpu_pct(0.05), 90.0)
+
+        # read() stale _last_cpu_ticks_t triggers short sample instead of stale delta
+        mod._last_cpu_ticks = (100, 0, 900, 0)
+        mod._last_cpu_ticks_t = 1000.0
+        with mock.patch.dict(os.environ, {"LOOME_NO_MACMON": "1"}), \
+                mock.patch.object(mod.time, "time", return_value=2800.0), \
+                mock.patch.object(mod.time, "sleep", return_value=None), \
+                mock.patch.object(mod, "read_mach_cpu_ticks", side_effect=[(200, 0, 1800, 0), (295, 0, 1805, 0)]), \
+                mock.patch.object(mod, "_run", return_value=None), \
+                mock.patch.object(mod, "read_thermal_pressure", return_value=2):
+            stale_out = mod.read(tempfile.gettempdir())
+        self.assertAlmostEqual(stale_out["cpu_pct"], 95.0)
+        self.assertEqual(stale_out["thermal_pressure"], 2)
+        self.assertEqual(stale_out["thermal_pressure_label"], "heavy")
+
+        # Sociable chain: M5 Pro cpu_tiers (scaled_ratio=0.625, active_ratio=1.0) + thermal=2 -> throttled
+        m5_hot = json.dumps({
+            "cpu_active_ratio": 1.0,
+            "cpu_tiers": [
+                {"label": "P", "freq_mhz": 3876, "active_ratio": 1.0, "scaled_ratio": 0.88, "cores": [{}] * 12},
+                {"label": "S", "freq_mhz": 2880, "active_ratio": 1.0, "scaled_ratio": 0.625, "cores": [{}] * 6},
+            ],
+            "temp": {"cpu_temp_avg": 83.0},
+            "chip_power": 47.0,
+        })
+        def _fake_run(*argv):
+            if "hw.memsize" in argv:
+                return str(64 * GIB)
+            if "vm.swapusage" in argv:
+                return "total = 4096.00M  used = 0.00M  free = 4096.00M"
+            if "kern.memorystatus_vm_pressure_level" in argv:
+                return "1"
+            if "kern.boottime" in argv:
+                return "{ sec = 1000, usec = 0 }"
+            return None
+        cfg = autopilot_config.load(self.root)
+        with mock.patch.dict(os.environ, {"LOOME_MACMON_BIN": "/fake/macmon"}), \
+                mock.patch.object(mod, "_run", side_effect=_fake_run), \
+                mock.patch.object(mod, "_run_bounded", return_value=m5_hot), \
+                mock.patch.object(mod, "_disk", return_value=(200 * GIB, 500 * GIB)), \
+                mock.patch.object(mod, "read_mach_cpu_ticks", return_value=(2000, 0, 2000, 0)), \
+                mock.patch.object(mod, "read_thermal_pressure", return_value=2), \
+                mock.patch.object(mod.os, "getloadavg", return_value=(120.0, 50.0, 20.0)), \
+                mock.patch.object(mod.os, "cpu_count", return_value=18), \
+                mock.patch.object(mod.time, "time", return_value=3000.0):
+            os.environ.pop("LOOME_NO_MACMON", None)
+            d = admission.check("background", state_root=self.root, config=cfg, reader=mod, now=3000.0)
+        self.assertTrue(d.admit)
+        self.assertEqual(d.level, "throttled")
+        self.assertEqual(d.max_background_slots, 1)
+        self.assertEqual(d.readings["top_tier_active_pct"], 100.0)
+        self.assertAlmostEqual(d.readings["throttle_ratio"], 0.625, places=3)
+        self.assertEqual(d.readings["thermal_pressure"], 2)
 
 
 class StarvationMonitorTests(TmpCase):
