@@ -657,7 +657,7 @@
         op: { key: 'work_item', table: 'work_item', gate: null },
         parsed,
         blocked: {},
-        rec: rc ? { choice: rc, why } : null,
+        rec: (rc && !rawItem.hard_gate) ? { choice: rc, why } : null,
         answerable: true,
         triage: null,
         lane: rawItem.lane || 'owner',
@@ -713,6 +713,7 @@
     const cs = choicesOf(q);
     if (dr && dr.u === q.updated_at && !(dr.choice && q.blocked && q.blocked[dr.choice])) return dr;
     if (!q.answerable) return null;
+    if (q.hard_gate || q.batch_eligible === false || (q.parsed && Array.isArray(q.parsed.asks) && q.parsed.asks.length > 0)) return null;
     const c = q.rec ? q.rec.choice : null;
     if (q.op.table === 'H6' && (c === 'save and remove' || (c === CONT && needsOf(q).length > 0) || (q.context.review && q.choices.length > 1))) return null;
     // Pre-select only reversible recommendations; an irreversible one must be picked by the owner.

@@ -142,10 +142,15 @@
     if (window.WBQuestions && WBQuestions.count) { try { return WBQuestions.count(d); } catch (e) { /* fall through */ } }
     return (d.questions || []).filter(q => {
       if (q.status !== 'open' || !(q.choices || []).length) return false;
-      const triQ = q.context && q.context.triage && q.context.triage.queue;
-      if (triQ === 'internal' || triQ === 'restricted' || triQ === 'ops') return false;
-      if (q.lane) return q.lane === 'owner';
-      if (q.review && q.review.status === 'ops_error') return false;
+      const ctx = q.context && typeof q.context === 'object' ? q.context : null;
+      const triQ = ctx && ctx.triage && ctx.triage.queue;
+      if (triQ === 'internal' || triQ === 'restricted') return false;
+      if (q.lane === 'owner' || q.lane === 'ops' || q.lane === 'info') return q.lane === 'owner';
+      if (triQ === 'ops') return false;
+      const run = ctx && ctx.run && typeof ctx.run === 'object' ? ctx.run : null;
+      if ((q.review && q.review.status === 'ops_error')
+        || (ctx && ctx.review && ctx.review.status === 'ops_error')
+        || (run && run.review && run.review.status === 'ops_error')) return false;
       if (q.origin && q.origin.failure_code === 'review_malformed') return false;
       return true;
     }).length;

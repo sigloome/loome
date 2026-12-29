@@ -1411,6 +1411,15 @@ test('WI-bc9a714d: questions.js supports d.loome.h4_groups, persists details ope
       dispatch(ev: string) {
         for (const fn of this.listeners[ev] || []) fn({})
       },
+      replaceWith(next: El) {
+        if (!el.parentNode) return
+        const idx = el.parentNode.children.indexOf(el)
+        if (idx >= 0) {
+          next.parentNode = el.parentNode
+          el.parentNode.children[idx] = next
+        }
+        el.parentNode = null
+      },
       remove() {}
     })
     return el
@@ -1759,6 +1768,15 @@ test('WI-74b49af0: H6 structured outcome.needs renders accurate title, visible m
         this.value = val
         const ev = { target: this, stopPropagation() {} }
         for (const fn of this.listeners.input || []) fn(ev)
+      },
+      replaceWith(next: El) {
+        if (!el.parentNode) return
+        const idx = el.parentNode.children.indexOf(el)
+        if (idx >= 0) {
+          next.parentNode = el.parentNode
+          el.parentNode.children[idx] = next
+        }
+        el.parentNode = null
       },
       remove() {}
     })
@@ -3362,6 +3380,15 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
         ;(el as unknown as { _text: string })._text = ''
         el.append(...nodes)
       },
+      replaceWith(next: El) {
+        if (!el.parentNode) return
+        const idx = el.parentNode.children.indexOf(el)
+        if (idx >= 0) {
+          next.parentNode = el.parentNode
+          el.parentNode.children[idx] = next
+        }
+        el.parentNode = null
+      },
       remove() {
         if (el.parentNode) el.parentNode.children = el.parentNode.children.filter((c) => c !== el)
         el.parentNode = null
@@ -3754,4 +3781,30 @@ test('D-ad2f1c9b P1 Needs-You redesign: unified filter bar, badge exclusion, ref
   assert.ok(inst6.head.querySelector('.wbq-batchbar')!.textContent.includes('0 条可安全按推荐处理'))
   assert.ok(inst6.head.querySelector('.wbq-lane-btn[data-lane="ops"]')!.textContent.includes('0'))
   assert.ok(inst6.head.querySelector('.wbq-lane-btn[data-lane="info"]')!.textContent.includes('1'))
+  // Blocked / ask-bearing unpushed work items are NOT auto-pre-selected into the footer
+  assert.ok(inst6.root.querySelector('.wbq-foot')!.textContent.includes('已选 0 项'))
+
+  // 8. Interactive owner-lane flows: .wbq-safe-toggle, live .wbq-search (renderListOnly + replaceWith), and per-card .wbq-fill-rec
+  storage.delete('wbq-pref:v1')
+  const c7 = makeEl('div')
+  body.append(c7)
+  const inst7 = WBQ.mount(c7, data, { mode: 'inline', outline: false, keyboard: false })
+  // Toggle 仅看可安全按推荐 -> narrows from 3 owner items to 2 eligible items (H-c9109479 hidden)
+  assert.equal(inst7.list.querySelectorAll('.wbq-card').length, 3)
+  inst7.head.querySelector('.wbq-safe-toggle')!.click()
+  assert.equal(inst7.list.querySelectorAll('.wbq-card').length, 2)
+  assert.equal(inst7.list.querySelector('.wbq-card[data-id="H-c9109479"]'), null)
+  // Toggle off & search owner lane -> updates list and batch bar via replaceWith
+  inst7.head.querySelector('.wbq-safe-toggle')!.click()
+  const ownerSearch = inst7.head.querySelector('.wbq-search')!
+  ownerSearch.value = '课程字段'
+  for (const fn of ownerSearch.listeners.input || []) fn({ target: ownerSearch })
+  assert.equal(inst7.list.querySelectorAll('.wbq-card').length, 1)
+  assert.ok(inst7.head.querySelector('.wbq-batchbar')!.textContent.includes('共 1 条'))
+  // Per-card 填入推荐 populates H6 sub-question answer
+  const cpCard = inst7.list.querySelector('.wbq-card[data-id="H-cp-1"]')!
+  assert.equal(cpCard.querySelector('.wbq-qa-prog')!.textContent, '已答 0 / 1')
+  cpCard.querySelector('.wbq-fill-rec')!.click()
+  const cpCardAfter = inst7.list.querySelector('.wbq-card[data-id="H-cp-1"]')!
+  assert.equal(cpCardAfter.querySelector('.wbq-qa-prog')!.textContent, '已答 1 / 1')
 })

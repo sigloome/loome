@@ -367,11 +367,14 @@ export function formatWbStatusBar(data: unknown): {
     const ctx = qr.context && typeof qr.context === 'object' ? (qr.context as Record<string, unknown>) : null
     const tri = ctx && ctx.triage && typeof ctx.triage === 'object' ? (ctx.triage as Record<string, unknown>) : null
     const triQ = typeof tri?.queue === 'string' ? tri.queue : ''
-    if (triQ === 'internal' || triQ === 'restricted' || triQ === 'ops') {
+    if (triQ === 'internal' || triQ === 'restricted') {
       return false
     }
-    if (typeof qr.lane === 'string' && qr.lane) {
+    if (qr.lane === 'owner' || qr.lane === 'ops' || qr.lane === 'info') {
       return qr.lane === 'owner'
+    }
+    if (triQ === 'ops') {
+      return false
     }
     const rev = qr.review && typeof qr.review === 'object' ? (qr.review as Record<string, unknown>) : null
     const ctxRev = ctx && ctx.review && typeof ctx.review === 'object' ? (ctx.review as Record<string, unknown>) : null
@@ -405,6 +408,7 @@ export function formatWbStatusBar(data: unknown): {
   const openWorkItemTriage = workItemTriage.filter((item) => {
     const ir = item && typeof item === 'object' ? (item as Record<string, unknown>) : null
     if (!ir) return false
+    if (typeof ir.lane === 'string' && ir.lane && ir.lane !== 'owner') return false
     if (isAutoHandledWorkItem(ir)) return false
     const id = typeof ir.id === 'string' ? ir.id : ''
     const alias = typeof ir.alias === 'string' ? ir.alias : ''

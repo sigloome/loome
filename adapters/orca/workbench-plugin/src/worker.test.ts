@@ -113,14 +113,16 @@ test('formatWbStatusBar summarizes open questions and running sessions', () => {
       { id: 'H-ops-err', status: 'open', choices: ['accept'], review: { status: 'ops_error' } },
       { id: 'H-malformed', status: 'open', choices: ['accept'], origin: { failure_code: 'review_malformed', record_kind: 'work_item', ref: 'wi-covered' } },
       { id: 'H-managed', status: 'open', lane: 'owner', choices: ['accept'], context: { triage: { queue: 'internal' } } },
+      { id: 'H-explicit-owner', status: 'open', lane: 'owner', choices: ['accept'], context: { triage: { queue: 'ops' } } },
       { id: 'H-info', status: 'open', lane: 'info', choices: ['noted'] }
     ],
     work_item_triage: [
-      { id: 'wi-covered', status: 'intake' }
+      { id: 'wi-covered', status: 'intake' },
+      { id: 'wi-ops-lane', status: 'intake', lane: 'ops' }
     ],
     sessions: []
   })
-  assert.equal(laneBar.text, 'loome: 1 待决策')
+  assert.equal(laneBar.text, 'loome: 2 待决策')
   assert.equal(laneBar.tone, 'warning')
 })
 
