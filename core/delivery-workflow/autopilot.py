@@ -2626,6 +2626,23 @@ def _has_alternate_enabled_pool(sr: Path, row: dict, sched_cfg: dict | None, now
     return False
 
 
+def _has_resolved_h6_disposition(sr: Path, ap: dict) -> bool:
+    """True when a manual run has a Pre-HITL suppression, save/keep disposition, or answered/closed H6 item."""
+    if ap.get("hitl_suppressed"):
+        return True
+    save = ap.get("save")
+    if isinstance(save, dict) and (save.get("state") in ("kept", "saved") or save.get("reason") == "keep_chosen"):
+        return True
+    for item_id in ap.get("items") or ():
+        try:
+            item = hitl.get(sr, item_id)
+        except Exception:  # noqa: BLE001 - unreadable item conservatively blocks auto-recovery
+            return True
+        if isinstance(item, dict) and item.get("gate") == "H6" and item.get("status") in ("answered", "closed", "resolved"):
+            return True
+    return False
+
+
 def _pool_model_retries(
     sr: Path,
     store: RunStore,
@@ -2653,6 +2670,7 @@ def _pool_model_retries(
         ap = _ap(sa)
         if (ap.get("diagnose") or ap.get("cleaned")
                 or ap.get("custody") in ("abandoned", "releasing", "released", "stopped")
+                or _has_resolved_h6_disposition(sr, ap)
                 or sa.get("pinned_pool") or quota_runs._quota_gate(sa)):
             continue
         if _effective_liveness(row) != "exited":
@@ -12144,6 +12162,7 @@ def _diagnose_finished(
                                 src_ap["resume"] = {
                                     "prompt_file": prompt_path,
                                     "reason": "diagnose_replan" if use_resume else "restart",
+                                    **({} if use_resume else {"auto_continue": True}),
                                 }
                                 src_ap.pop("processed", None)
                                 src_ap.pop("hold_messages", None)
