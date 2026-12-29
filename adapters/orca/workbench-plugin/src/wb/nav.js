@@ -93,17 +93,68 @@
   if (typeof ResizeObserver === 'function') new ResizeObserver(syncNavHeight).observe(bar);
   window.addEventListener('resize', syncNavHeight);
 
+  const VALID_ADM_STATES = new Set(['ok', 'busy', 'throttled', 'paused']);
+  const ADM_UI = {
+    ok: { cls: 'ok', label: '准入 ✓' },
+    busy: { cls: 'busy', label: '测试/维护占用' },
+    throttled: { cls: 'warn', label: '降档限流' },
+    paused: { cls: 'bad', label: '暂停' },
+  };
+  function formatTopProcs(adm) {
+    const raw = (adm && Array.isArray(adm.top_processes) && adm.top_processes)
+      || (adm && adm.readings && Array.isArray(adm.readings.top_processes) && adm.readings.top_processes)
+      || [];
+    const parts = [];
+    for (const p of raw.slice(0, 3)) {
+      if (!p || typeof p !== 'object' || !p.name) continue;
+      const name = String(p.name);
+      if (typeof p.cpu_pct === 'number' && Number.isFinite(p.cpu_pct)) {
+        parts.push(name + ' (' + Math.round(p.cpu_pct) + '%)');
+      } else {
+        parts.push(name);
+      }
+    }
+    return parts.join(', ');
+  }
+  function deriveAdmissionState(l) {
+    const adm = l.admission && typeof l.admission === 'object' ? l.admission : null;
+    if (adm && typeof adm.state === 'string' && VALID_ADM_STATES.has(adm.state)) return adm.state;
+    const admit = adm ? adm.admit !== false : l.enabled !== false;
+    if (!admit || (adm && adm.level === 'paused')) return 'paused';
+    if (adm && (adm.level === 'throttled' || (Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length > 0))) {
+      return 'throttled';
+    }
+    const budget = (adm && adm.budget && typeof adm.budget === 'object') ? adm.budget
+      : (l.budget && typeof l.budget === 'object' ? l.budget : null);
+    if (budget && budget.busy === true) return 'busy';
+    const hasMaint = Boolean(l.active_maintenance)
+      || (Array.isArray(l.active_self_applies) && l.active_self_applies.length > 0);
+    const bg = l.slots && l.slots.background;
+    if (hasMaint && bg && typeof bg.used === 'number' && typeof bg.limit === 'number' && bg.used >= bg.limit) {
+      return 'busy';
+    }
+    return 'ok';
+  }
   function renderFleet(d) {
     fleet.replaceChildren();
     const l = d && d.loome;
     if (!l || typeof l !== 'object') { brandDot.classList.remove('off'); return; }
-    const adm = l.admission;
-    const admit = adm && typeof adm === 'object' ? adm.admit !== false : l.enabled !== false;
-    brandDot.classList.toggle('off', !admit);
+    const adm = l.admission && typeof l.admission === 'object' ? l.admission : null;
+    const admState = deriveAdmissionState(l);
+    brandDot.classList.toggle('off', admState === 'paused');
     if (adm || typeof l.enabled === 'boolean') {
-      const p = el('span', 'wbn-pill ' + (admit ? 'ok' : 'bad'));
-      p.append(el('span', 'wbn-pdot'), el('span', null, admit ? '准入 ✓' : '暂停'));
-      if (!admit && adm && Array.isArray(adm.reasons) && adm.reasons.length) p.title = adm.reasons.join('；');
+      const ui = ADM_UI[admState] || ADM_UI.ok;
+      const p = el('span', 'wbn-pill ' + ui.cls);
+      p.append(el('span', 'wbn-pdot'), el('span', null, ui.label));
+      const tipParts = [];
+      if (admState === 'paused' && adm && Array.isArray(adm.reasons) && adm.reasons.length) {
+        tipParts.push(adm.reasons.join('；'));
+      } else if (admState === 'throttled' && adm && Array.isArray(adm.throttle_reasons) && adm.throttle_reasons.length) {
+        tipParts.push(adm.throttle_reasons.join('；'));
+      }
+      const topStr = (admState === 'paused' || admState === 'throttled') ? formatTopProcs(adm) : '';
+      if (topStr) tipParts.push('top: ' + topStr);
+      if (tipParts.length) p.title = tipParts.join(' · ');
       fleet.append(p);
     }
     const bg = l.slots && l.slots.background;

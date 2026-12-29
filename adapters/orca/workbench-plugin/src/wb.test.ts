@@ -4040,3 +4040,214 @@ test('questions.js isolates PER_ITEM proposals, cleanup_plan, evolve_proposal no
   assert.ok(qJs.includes("cleanup_plan: '清理确认'"), 'cleanup_plan must have a KIND_BADGE label')
   assert.ok(qJs.slice(qJs.indexOf('const GROUP_ORDER ='), qJs.indexOf(';', qJs.indexOf('const GROUP_ORDER ='))).includes('cleanup_plan'), 'cleanup_plan must be in GROUP_ORDER')
 })
+
+test('D-e9f65958 WI-e7412f3f: nav.js renders 4 admission states with attribution tooltips and brandDot only off on paused', async () => {
+  const navJs = await readFile(path.join('src', 'wb', 'nav.js'), 'utf8')
+  const navCss = await readFile(path.join('src', 'wb', 'nav.css'), 'utf8')
+  assert.match(navCss, /\.wbnav\s+\.wbn-pill\.busy\b/)
+  assert.match(navCss, /\.wbnav\s+\.wbn-pill\.warn\b/)
+  assert.match(navCss, /\.wbnav\s+\.wbn-pill\.ok\b/)
+  assert.match(navCss, /\.wbnav\s+\.wbn-pill\.bad\b/)
+  assert.equal(navJs.includes('innerHTML'), false, 'nav.js must stay XSS-safe without innerHTML')
+
+  type MockEl = {
+    tagName: string
+    className: string
+    title: string
+    hidden: boolean
+    style: Record<string, string>
+    children: MockEl[]
+    _text: string
+    textContent: string
+    classList: {
+      add: (...cls: string[]) => void
+      remove: (...cls: string[]) => void
+      toggle: (cls: string, force?: boolean) => void
+      contains: (cls: string) => boolean
+    }
+    setAttribute: (k: string, v: string) => void
+    append: (...nodes: MockEl[]) => void
+    replaceChildren: (...nodes: MockEl[]) => void
+    getBoundingClientRect: () => { height: number }
+  }
+
+  const makeEl = (tag: string): MockEl => {
+    const el: MockEl = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      title: '',
+      hidden: false,
+      style: {},
+      children: [],
+      _text: '',
+      get textContent() {
+        if (this.children.length) return this.children.map((c) => c.textContent).join('')
+        return this._text
+      },
+      set textContent(v: string) {
+        this.children = []
+        this._text = v == null ? '' : String(v)
+      },
+      classList: {
+        add(...cls: string[]) {
+          const set = new Set(el.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) set.add(c)
+          el.className = Array.from(set).join(' ')
+        },
+        remove(...cls: string[]) {
+          const removeSet = new Set(cls)
+          el.className = el.className.split(/\s+/).filter((c) => c && !removeSet.has(c)).join(' ')
+        },
+        toggle(cls: string, force?: boolean) {
+          const has = el.classList.contains(cls)
+          const next = force === undefined ? !has : Boolean(force)
+          if (next) el.classList.add(cls)
+          else el.classList.remove(cls)
+        },
+        contains(cls: string) {
+          return el.className.split(/\s+/).includes(cls)
+        }
+      },
+      setAttribute() {},
+      append(...nodes: MockEl[]) {
+        this.children.push(...nodes)
+      },
+      replaceChildren(...nodes: MockEl[]) {
+        this.children = [...nodes]
+      },
+      getBoundingClientRect() {
+        return { height: 40 }
+      }
+    }
+    return el
+  }
+
+  const findByClass = (root: MockEl, cls: string): MockEl | null => {
+    if (root.classList.contains(cls)) return root
+    for (const child of root.children) {
+      const hit = findByClass(child, cls)
+      if (hit) return hit
+    }
+    return null
+  }
+
+  let navBar: MockEl | null = null
+  let currentPayload: Record<string, unknown> = {}
+  const mockWindow: Record<string, unknown> = { addEventListener() {} }
+  const sandbox: Record<string, unknown> = {
+    window: mockWindow,
+    document: {
+      activeElement: null,
+      documentElement: { classList: { add() {}, toggle() {} }, style: { setProperty() {} } },
+      body: { prepend(node: MockEl) { navBar = node } },
+      createElement: makeEl,
+      addEventListener() {}
+    },
+    location: { pathname: '/decide.html', search: '', href: '' },
+    fetch: async () => ({ ok: true, json: async () => currentPayload }),
+    setInterval: () => 1,
+    setTimeout,
+    Date,
+    Set,
+    Array,
+    Object,
+    Number,
+    Boolean,
+    String
+  }
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(navJs, sandbox, { filename: 'nav.js' })
+  const bar = navBar as unknown as MockEl
+  const wbData = mockWindow.WBData as { poll: () => Promise<unknown>; changed: (b?: boolean) => Promise<unknown> }
+  const bdot = findByClass(bar, 'wbn-bdot')!
+  const fleet = findByClass(bar, 'wbn-fleet')!
+
+  // 1. ok
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: { enabled: true, admission: { admit: true, level: 'ok', reasons: [] } }
+  }
+  await wbData.changed(false)
+  let pill = fleet.children[0]
+  assert.equal(pill.classList.contains('ok'), true)
+  assert.equal(pill.textContent, '准入 ✓')
+  assert.equal(bdot.classList.contains('off'), false)
+
+  // 2. busy via budget.busy=true
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: { enabled: true, admission: { admit: true, level: 'ok' }, budget: { busy: true } }
+  }
+  await wbData.changed(false)
+  pill = fleet.children[0]
+  assert.equal(pill.classList.contains('busy'), true)
+  assert.equal(pill.textContent, '测试/维护占用')
+  assert.equal(bdot.classList.contains('off'), false, 'brandDot must not turn off on busy')
+
+  // 3. busy via active_maintenance + full background slots (backcompat before Phase 2B)
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: {
+      enabled: true,
+      admission: { admit: true, level: 'ok' },
+      active_maintenance: { kind: 'self-apply' },
+      slots: { background: { used: 2, limit: 2 } }
+    }
+  }
+  await wbData.changed(false)
+  pill = fleet.children[0]
+  assert.equal(pill.classList.contains('busy'), true)
+  assert.equal(pill.textContent, '测试/维护占用')
+  assert.equal(bdot.classList.contains('off'), false)
+
+  // 4. throttled with throttle_reasons + top_processes tooltip
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: {
+      enabled: true,
+      admission: {
+        admit: true,
+        level: 'throttled',
+        throttle_reasons: ['热压力 Heavy'],
+        readings: { top_processes: [{ name: 'run_tests.py', cpu_pct: 91.4 }, { name: 'git', cpu_pct: 12.1 }] }
+      }
+    }
+  }
+  await wbData.changed(false)
+  pill = fleet.children[0]
+  assert.equal(pill.classList.contains('warn'), true)
+  assert.equal(pill.textContent, '降档限流')
+  assert.equal(pill.title, '热压力 Heavy · top: run_tests.py (91%), git (12%)')
+  assert.equal(bdot.classList.contains('off'), false, 'brandDot must not turn off on throttled')
+
+  // 5. paused with safety reasons + top_processes tooltip + brandDot.off
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: {
+      enabled: true,
+      admission: {
+        admit: false,
+        level: 'paused',
+        reasons: ['swap high'],
+        top_processes: [{ name: 'java', cpu_pct: 120.0 }]
+      }
+    }
+  }
+  await wbData.changed(false)
+  pill = fleet.children[0]
+  assert.equal(pill.classList.contains('bad'), true)
+  assert.equal(pill.textContent, '暂停')
+  assert.equal(pill.title, 'swap high · top: java (120%)')
+  assert.equal(bdot.classList.contains('off'), true, 'brandDot must turn off on paused')
+
+  // 6. explicit state='busy' overrides derived state
+  currentPayload = {
+    questions: [], sessions: [], errors: {},
+    loome: { enabled: true, admission: { admit: true, state: 'busy', level: 'ok' } }
+  }
+  await wbData.changed(false)
+  pill = fleet.children[0]
+  assert.equal(pill.classList.contains('busy'), true)
+  assert.equal(pill.textContent, '测试/维护占用')
+})

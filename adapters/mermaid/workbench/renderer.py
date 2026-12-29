@@ -117,6 +117,66 @@ def _work_item_command(ref: str) -> str:
     return code(f"{DELIVERY} stops report --work-item {shlex.quote(ref)}")
 
 
+_VALID_ADM_STATES = ("ok", "busy", "throttled", "paused")
+
+
+def _top_processes_text(adm: dict, limit: int = 3) -> str:
+    raw = adm.get("top_processes")
+    if not isinstance(raw, list):
+        readings = adm.get("readings")
+        raw = readings.get("top_processes") if isinstance(readings, dict) else None
+    if not isinstance(raw, list):
+        return ""
+    parts: list[str] = []
+    for p in raw[:limit]:
+        if not isinstance(p, dict) or not p.get("name"):
+            continue
+        name = str(p["name"]).strip()
+        if not name:
+            continue
+        cpu = p.get("cpu_pct")
+        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+            parts.append(f"{name} ({round(cpu)}%)")
+        else:
+            parts.append(name)
+    return ", ".join(parts)
+
+
+def _admission_state(snap: dict) -> tuple[str, list[str], str]:
+    adm = snap.get("admission") or {}
+    if not isinstance(adm, dict):
+        adm = {}
+    explicit = adm.get("state")
+    if isinstance(explicit, str) and explicit in _VALID_ADM_STATES:
+        state = explicit
+    elif not adm.get("admit") or adm.get("level") == "paused":
+        state = "paused"
+    elif adm.get("level") == "throttled" or (isinstance(adm.get("throttle_reasons"), list) and adm.get("throttle_reasons")):
+        state = "throttled"
+    else:
+        budget = adm.get("budget") if isinstance(adm.get("budget"), dict) else snap.get("budget")
+        has_maint = bool(snap.get("active_maintenance")) or bool(snap.get("active_self_applies"))
+        bg = (snap.get("slots") or {}).get("background") or {}
+        bg_used, bg_limit = bg.get("used"), bg.get("limit")
+        bg_full = (
+            isinstance(bg_used, (int, float)) and not isinstance(bg_used, bool)
+            and isinstance(bg_limit, (int, float)) and not isinstance(bg_limit, bool)
+            and bg_used >= bg_limit
+        )
+        if (isinstance(budget, dict) and budget.get("busy") is True) or (has_maint and bg_full):
+            state = "busy"
+        else:
+            state = "ok"
+    if state == "paused":
+        reasons = list(adm.get("reasons") or [])
+    elif state == "throttled":
+        reasons = list(adm.get("throttle_reasons") or [])
+    else:
+        reasons = []
+    top_str = _top_processes_text(adm) if state in ("paused", "throttled") else ""
+    return state, reasons, top_str
+
+
 def _waiting_rows(snap: dict) -> list[str]:
     runs = {r["run_id"]: r for r in _all_runs(snap)}
     rows: list[str] = []
@@ -127,9 +187,13 @@ def _waiting_rows(snap: dict) -> list[str]:
         rows.extend(_more(len(items), TABLE_CAP, "items"))
 
     adm = snap.get("admission") or {}
-    if snap.get("enabled") and adm and not adm.get("admit"):
-        why = "; ".join(adm.get("reasons") or []) or "paused"
-        rows.append(f"| Autopilot paused | {cell(why)} | now | {code(DELIVERY + ' autopilot status')} |")
+    if snap.get("enabled") and adm:
+        adm_state, adm_reasons, adm_top = _admission_state(snap)
+        if adm_state == "paused":
+            why = "; ".join(adm_reasons) or "paused"
+            if adm_top:
+                why = f"{why} · top: {adm_top}"
+            rows.append(f"| Autopilot paused | {cell(why)} | now | {code(DELIVERY + ' autopilot status')} |")
 
     def hitl_row(h: dict) -> str:
         origin = h.get("origin") or {}
@@ -403,10 +467,24 @@ def _fence(lines: list[str]) -> list[str]:
 
 
 def _capacity(snap: dict) -> list[str]:
-    adm = snap.get("admission") or {}
+    adm_state, adm_reasons, adm_top = _admission_state(snap)
+    if adm_state == "paused":
+        detail = "; ".join(adm_reasons)
+        if adm_top:
+            detail = f"{detail} · top: {adm_top}" if detail else f"top: {adm_top}"
+        adm_text = f"PAUSE {cell(detail)}" if detail else "PAUSE"
+    elif adm_state == "throttled":
+        detail = "; ".join(adm_reasons)
+        if adm_top:
+            detail = f"{detail} · top: {adm_top}" if detail else f"top: {adm_top}"
+        adm_text = f"THROTTLED {cell(detail)}" if detail else "THROTTLED"
+    elif adm_state == "busy":
+        adm_text = "busy"
+    else:
+        adm_text = "admit"
     slots = ", ".join(f"{k} {v['used']}/{v['limit']}" for k, v in (snap.get("slots") or {}).items())
     out = [f"- Autopilot: {'enabled' if snap.get('enabled') else 'disabled'}; admission: "
-           f"{'admit' if adm.get('admit') else 'PAUSE ' + cell('; '.join(adm.get('reasons') or []))}; slots: {cell(slots)}"]
+           f"{adm_text}; slots: {cell(slots)}"]
     am = snap.get("active_maintenance")
     if isinstance(am, dict):
         elapsed = am.get("elapsed_s")

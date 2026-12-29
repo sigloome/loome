@@ -457,6 +457,42 @@ class RendererTests(unittest.TestCase):
         self.assertNotIn("```mermaid", empty)
         self.assertEqual(empty.count("Nothing to show."), 4)
 
+    def test_d_e9f65958_renderer_four_admission_states(self):
+        """[D-e9f65958, WI-e7412f3f] renderer shows ok/busy/throttled/paused accurately without false pause rows."""
+        base = {"generated_at": "2026-12-29T12:00:00Z", "enabled": True, "slots": {"background": {"used": 1, "limit": 2}}}
+
+        ok_page = self.mod.render({**base, "admission": {"admit": True, "level": "ok"}})
+        self.assertIn("admission: admit;", ok_page)
+        self.assertNotIn("Autopilot paused", ok_page)
+
+        busy_page = self.mod.render({**base, "admission": {"admit": True, "level": "ok"}, "budget": {"busy": True}})
+        self.assertIn("admission: busy;", busy_page)
+        self.assertNotIn("Autopilot paused", busy_page)
+
+        throt_page = self.mod.render({
+            **base,
+            "admission": {
+                "admit": True,
+                "level": "throttled",
+                "throttle_reasons": ["热压力 Heavy"],
+                "readings": {"top_processes": [{"name": "run_tests.py", "cpu_pct": 91.2}]},
+            },
+        })
+        self.assertIn("admission: THROTTLED 热压力 Heavy · top: run_tests.py \\(91%\\);", throt_page)
+        self.assertNotIn("Autopilot paused", throt_page)
+
+        pause_page = self.mod.render({
+            **base,
+            "admission": {
+                "admit": False,
+                "level": "paused",
+                "reasons": ["disk low"],
+                "readings": {"top_processes": [{"name": "java", "cpu_pct": 88.0}]},
+            },
+        })
+        self.assertIn("admission: PAUSE disk low · top: java \\(88%\\);", pause_page)
+        self.assertIn("| Autopilot paused | disk low · top: java \\(88%\\) | now |", pause_page)
+
 
 class CliTests(WorkbenchCase):
     def test_wb_ac12_render_writes_one_page_under_the_state_root_by_default(self):

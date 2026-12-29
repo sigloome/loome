@@ -163,6 +163,8 @@
   flex: none;
 }
 .wbnav .wbn-pill.ok { color: var(--lin-ok, #15803d); }
+.wbnav .wbn-pill.busy { color: var(--lin-info, #2563eb); background: var(--lin-info-bg, rgba(37, 99, 235, .11)); border-color: rgba(37, 99, 235, .32); }
+.wbnav .wbn-pill.warn { color: var(--lin-warn, #c26a00); background: var(--lin-warn-bg, rgba(217, 119, 6, .12)); border-color: var(--lin-warn-line, rgba(217, 119, 6, .35)); }
 .wbnav .wbn-pill.bad { color: var(--lin-bad, #dc2626); background: var(--lin-bad-bg, rgba(220, 38, 38, .11)); border-color: var(--lin-bad-line, rgba(220, 38, 38, .35)); }
 .wbnav .wbn-pdot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 

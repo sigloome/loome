@@ -288,6 +288,103 @@ class DashboardProjectionTests(WorkbenchCase):
         self.assertEqual(entry["outcome"]["summary"], "Need format confirmation before continuing.")
         self.assertEqual(len(entry["outcome"]["needs"]), 1)
 
+    def test_d_e9f65958_fleet_admission_four_states_and_backcompat(self):
+        """[D-e9f65958, WI-e7412f3f] fleet.admission projects ok/busy/throttled/paused + top_processes."""
+        base_snap = {
+            "generated_at": "2026-12-29T12:00:00Z",
+            "enabled": True,
+            "slots": {"background": {"used": 1, "limit": 2}},
+            "runs": {},
+            "hitl": [],
+            "work_items": {"open": []},
+            "quota": {"pools": {}},
+        }
+        # 1. ok
+        d_ok = dashboard.from_snapshot(
+            {**base_snap, "admission": {"admit": True, "level": "ok", "reasons": []}},
+            self.sr,
+        )
+        self.assertEqual(d_ok["fleet"]["admission"]["state"], "ok")
+        self.assertEqual(d_ok["fleet"]["admission"]["level"], "ok")
+        self.assertNotIn("top_processes", d_ok["fleet"]["admission"])
+
+        # 2. busy via budget.busy=True
+        d_busy_budget = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "admission": {"admit": True, "level": "ok", "reasons": []},
+                "budget": {"busy": True, "used": 4, "limit": 4},
+            },
+            self.sr,
+        )
+        self.assertEqual(d_busy_budget["fleet"]["admission"]["state"], "busy")
+        self.assertEqual(d_busy_budget["fleet"]["admission"]["budget"], {"busy": True, "used": 4, "limit": 4})
+
+        # 3. busy via active_maintenance + full background slots (backcompat before Phase 2B)
+        d_busy_maint = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "slots": {"background": {"used": 2, "limit": 2}},
+                "active_maintenance": {"kind": "self-apply", "branch": "feat/x"},
+                "admission": {"admit": True, "level": "ok", "reasons": []},
+            },
+            self.sr,
+        )
+        self.assertEqual(d_busy_maint["fleet"]["admission"]["state"], "busy")
+
+        # 4. throttled with readings.top_processes compacted to top 3
+        d_throt = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "admission": {
+                    "admit": True,
+                    "level": "throttled",
+                    "reasons": [],
+                    "throttle_reasons": ["热压力 Heavy"],
+                    "max_background_slots": 1,
+                    "readings": {
+                        "top_processes": [
+                            {"pid": 1, "name": "run_tests.py", "cpu_pct": 91.2, "rss_mib": 100, "class": "loome_test"},
+                            {"pid": 2, "name": "python3", "cpu_pct": 45.0, "rss_mib": 80, "class": "external"},
+                            {"pid": 3, "name": "git", "cpu_pct": 12.4, "rss_mib": 20, "class": "external"},
+                            {"pid": 4, "name": "ignored", "cpu_pct": 5.0, "rss_mib": 10, "class": "external"},
+                        ]
+                    },
+                },
+            },
+            self.sr,
+        )
+        adm_t = d_throt["fleet"]["admission"]
+        self.assertEqual(adm_t["state"], "throttled")
+        self.assertEqual(adm_t["level"], "throttled")
+        self.assertTrue(adm_t["admit"])
+        self.assertEqual(adm_t["throttle_reasons"], ["热压力 Heavy"])
+        self.assertEqual(adm_t["max_background_slots"], 1)
+        self.assertEqual(len(adm_t["top_processes"]), 3)
+        self.assertEqual(adm_t["top_processes"][0], {"name": "run_tests.py", "cpu_pct": 91.2})
+
+        # 5. paused via admit=False + explicit state override preserved
+        d_pause = dashboard.from_snapshot(
+            {
+                **base_snap,
+                "admission": {
+                    "admit": False,
+                    "level": "paused",
+                    "reasons": ["swap high"],
+                    "readings": {"top_processes": [{"name": "java", "cpu_pct": 120.0}]},
+                },
+            },
+            self.sr,
+        )
+        self.assertEqual(d_pause["fleet"]["admission"]["state"], "paused")
+        self.assertEqual(d_pause["fleet"]["admission"]["top_processes"], [{"name": "java", "cpu_pct": 120.0}])
+
+        d_explicit = dashboard.from_snapshot(
+            {**base_snap, "admission": {"admit": True, "state": "busy", "level": "ok", "reasons": []}},
+            self.sr,
+        )
+        self.assertEqual(d_explicit["fleet"]["admission"]["state"], "busy")
+
 
 class WorkbenchServerTests(WorkbenchCase):
     _OVERRIDE_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_HOME", "ANTIGRAVITY_CLI_HOME")

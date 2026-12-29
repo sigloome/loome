@@ -16,6 +16,61 @@ import landscape
 
 URGENCY_ORDER = {"blocking": 0, "normal": 1}
 ACTIVE_RUN_STATUSES = ("queued", "running", "waiting", "ready", "manual", "failed")
+VALID_ADMISSION_STATES = ("ok", "busy", "throttled", "paused")
+
+
+def _compact_top_processes(admission: dict, limit: int = 3) -> list[dict[str, Any]]:
+    """Extract up to `limit` compact process attributions from admission or readings."""
+    raw = admission.get("top_processes")
+    if not isinstance(raw, list):
+        readings = admission.get("readings")
+        raw = readings.get("top_processes") if isinstance(readings, dict) else None
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw[:limit]:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        entry: dict[str, Any] = {"name": name.strip()}
+        cpu = item.get("cpu_pct")
+        if isinstance(cpu, (int, float)) and not isinstance(cpu, bool):
+            entry["cpu_pct"] = round(float(cpu), 1)
+        out.append(entry)
+    return out
+
+
+def _derive_admission_state(
+    admission: dict,
+    slots: dict,
+    budget: Any,
+    active_maintenance: Any,
+    active_self_applies: Any,
+) -> str:
+    """Return the 4-state admission status: ok | busy | throttled | paused."""
+    explicit = admission.get("state")
+    if isinstance(explicit, str) and explicit in VALID_ADMISSION_STATES:
+        return explicit
+    if not admission.get("admit") or admission.get("level") == "paused":
+        return "paused"
+    throttle_reasons = admission.get("throttle_reasons")
+    if admission.get("level") == "throttled" or (isinstance(throttle_reasons, list) and len(throttle_reasons) > 0):
+        return "throttled"
+    if isinstance(budget, dict) and budget.get("busy") is True:
+        return "busy"
+    has_maint = bool(active_maintenance) or bool(active_self_applies)
+    bg = slots.get("background") if isinstance(slots, dict) else None
+    if has_maint and isinstance(bg, dict):
+        used, limit = bg.get("used"), bg.get("limit")
+        if (
+            isinstance(used, (int, float)) and not isinstance(used, bool)
+            and isinstance(limit, (int, float)) and not isinstance(limit, bool)
+            and used >= limit
+        ):
+            return "busy"
+    return "ok"
 
 
 def _is_notice(item: dict) -> bool:
@@ -487,6 +542,30 @@ def from_snapshot(
 
     admission = linked.get("admission") or {"admit": False, "reasons": []}
     slots = linked.get("slots") or {}
+    budget = admission.get("budget") if isinstance(admission.get("budget"), dict) else linked.get("budget")
+    adm_state = _derive_admission_state(
+        admission,
+        slots,
+        budget,
+        linked.get("active_maintenance"),
+        linked.get("active_self_applies"),
+    )
+    adm_level = admission.get("level") or (
+        "paused" if adm_state == "paused" else ("throttled" if adm_state == "throttled" else "ok")
+    )
+    top_procs = _compact_top_processes(admission)
+    admission_out: dict[str, Any] = {
+        "admit": bool(admission.get("admit")),
+        "state": adm_state,
+        "level": adm_level,
+        "reasons": list(admission.get("reasons") or []),
+        "throttle_reasons": list(admission.get("throttle_reasons") or []),
+        "max_background_slots": admission.get("max_background_slots"),
+    }
+    if isinstance(budget, dict):
+        admission_out["budget"] = dict(budget)
+    if top_procs:
+        admission_out["top_processes"] = top_procs
     running_agents = len(runs_map.get("running") or [])
     pending_upgrades = sum(1 for u in upgrades if u.get("status") == "pending")
 
@@ -494,10 +573,7 @@ def from_snapshot(
         "generated_at": linked.get("generated_at"),
         "enabled": bool(linked.get("enabled")),
         "fleet": {
-            "admission": {
-                "admit": bool(admission.get("admit")),
-                "reasons": list(admission.get("reasons") or []),
-            },
+            "admission": admission_out,
             "slots": slots,
             "pools": pools_out,
             "quota_stale": bool(quota.get("stale")),
