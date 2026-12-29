@@ -143,6 +143,16 @@ class TestCallbackMedia(unittest.TestCase):
         self.assertIsNone(media_mod.resolve_media_file(self.sr, {**desc, "sha256": "0" * 64}))
         self.assertIsNone(media_mod.resolve_media_file(self.sr, {**desc, "role": "input"}))
 
+        # Real symlink inside attachments dir must be rejected
+        outside = self.tmp / "outside.png"
+        outside.write_bytes(VALID_PNG)
+        sym_name = "sym-link.png"
+        sym_path = Path(ver["local_path"]).parent / sym_name
+        os.symlink(outside, sym_path)
+        self.assertIsNone(media_mod.resolve_media_file(self.sr, {
+            **desc, "name": sym_name, "sha256": hashlib.sha256(VALID_PNG).hexdigest(),
+        }))
+
     def test_draft_g1_g3_and_public_oss_hard_block(self) -> None:
         item_ref = "WI-gate1234"
         ver = self._store_img(item_ref, "verify-01.png", VALID_PNG, role="verification", alt="All green")
@@ -660,6 +670,7 @@ class TestCallbackMedia(unittest.TestCase):
             '<img src="data:image/png;base64,aaaa" />',
             '<img src="/tfl/ok.png" /><iframe src="https://evil.example"></iframe>',
             '<img src="//evil.example/x.png" />',
+            '<img data-src="/tfl/ok.png" />',
         ):
             htp = _HandlerTapdClient(evil_html)
             res_ev = tapd_handler.deliver(
@@ -1031,6 +1042,76 @@ class TestCallbackMedia(unittest.TestCase):
         self.assertEqual(tp_seen, ["verify-after.png"])
         self.assertIn('<img src="/tfl/verify-after.png" />', tp_c.desc)
         self.assertTrue(any("--msg-type=file" in c and "--file=./verify-after.png" in c for c in dt_cmds))
+
+    def test_max_callback_media_count_and_autopilot_reingest_key(self) -> None:
+        # 1. MAX_CALLBACK_MEDIA_COUNT caps list_verification_images at 5
+        item_ref = "WI-cap001"
+        atts = [
+            self._store_img(item_ref, f"v{i}.png", VALID_PNG + bytes([i]), role="verification")
+            for i in range(7)
+        ]
+        descs = media_mod.list_verification_images(self.sr, item_ref, atts)
+        self.assertEqual(len(descs), 5)
+
+        # 2. _ingest_outcome_screenshots re-ingests when worktree or screenshots list changes
+        wt1 = self.tmp / "wt-re1"
+        wt2 = self.tmp / "wt-re2"
+        wt1.mkdir(parents=True)
+        wt2.mkdir(parents=True)
+        (wt1 / "first.png").write_bytes(VALID_PNG)
+        (wt2 / "second.png").write_bytes(VALID_PNG_2)
+        ap = {
+            "item": {"id": "WI-re1", "alias": "WI-re1"},
+            "outcome": {"outcome": "done", "summary": "ok", "left": [], "screenshots": ["first.png"]},
+        }
+        out: dict = {"warnings": []}
+        res1 = autopilot_mod._ingest_outcome_screenshots(self.sr, {"run_id": "r1", "worktree": str(wt1)}, ap, out)
+        self.assertEqual(len(res1), 1)
+        self.assertEqual(res1[0]["name"], "first.png")
+
+        ap["outcome"]["screenshots"] = ["second.png"]
+        res2 = autopilot_mod._ingest_outcome_screenshots(self.sr, {"run_id": "r1", "worktree": str(wt2)}, ap, out)
+        self.assertEqual(len(res2), 1)
+        self.assertEqual(res2[0]["name"], "second.png")
+
+    def test_sync_relay_media_materialization_error_handling(self) -> None:
+        remote = _make_git_repo(self.tmp / "remote-mat.git", bare=True)
+        repo_a = _make_git_repo(self.tmp / "mat-a")
+        (repo_a / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_a), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "commit", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "push", "-u", "origin", "main"], check=True)
+
+        repo_b = self.tmp / "mat-b"
+        subprocess.run(["git", "clone", str(remote), str(repo_b)], check=True, capture_output=True)
+
+        rid = "cr-materr01"
+        sr_a = self.tmp / "sr-mat-a"
+        sr_b = self.tmp / "sr-mat-b"
+        for sr_x in (sr_a, sr_b):
+            cb = sr_x / "callbacks"
+            cb.mkdir(parents=True)
+            (cb / "relay_queue.jsonl").write_text(json.dumps({"relay_id": rid}) + "\n", encoding="utf-8")
+        d = sr_a / "callbacks" / "relay_media" / rid
+        d.mkdir(parents=True)
+        (d / "verify.png").write_bytes(VALID_PNG)
+
+        scope_a = _FakeScope(self.tmp / "mat-ra", sr_a)
+        scope_b = _FakeScope(self.tmp / "mat-rb", sr_b)
+        with mock.patch.object(sync_mod, "resolve_state_root", side_effect=lambda u: (u.state_root, False)):
+            _n, errs_a = sync_mod._sync_relay_media(scope_a, repo_a, export=True, pull=True, push=True)
+            self.assertEqual(errs_a, [])
+
+            # OSError during materialization is recorded in errors (not swallowed silently)
+            with mock.patch.object(sync_mod.os, "replace", side_effect=OSError("disk full")):
+                _nb, errs_b = sync_mod._sync_relay_media(scope_b, repo_b, export=False, pull=True, push=False)
+            self.assertTrue(any("materialize" in e and "disk full" in e for e in errs_b))
+
+            # KeyboardInterrupt is NOT swallowed (re-raised cleanly)
+            with mock.patch.object(sync_mod.os, "replace", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    sync_mod._sync_relay_media(scope_b, repo_b, export=False, pull=True, push=False)
 
 
 if __name__ == "__main__":

@@ -774,18 +774,29 @@ def _sync_relay_media(
             dest.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(dest.parent, 0o700)
             fd, tmp_name = tempfile.mkstemp(prefix=f".{name}.", dir=str(dest.parent))
+            fd_owned = True
             try:
                 os.chmod(tmp_name, 0o600)
                 with os.fdopen(fd, "wb") as fh:
+                    fd_owned = False
                     fh.write(data)
                 os.replace(tmp_name, dest)
                 os.chmod(dest, 0o600)
                 pulled_count += 1
-            except BaseException:
+            except BaseException as exc:
+                if fd_owned:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
                 try:
                     os.unlink(tmp_name)
                 except OSError:
                     pass
+                if isinstance(exc, OSError):
+                    errors.append(f"materialize {rid}/{name}: {exc}")
+                else:
+                    raise
         if pulled_count:
             notes.append(f"materialized {pulled_count} relay media file(s) from {RELAY_MEDIA_BRANCH}")
 

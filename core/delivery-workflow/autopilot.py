@@ -5129,8 +5129,6 @@ def _work_report(row: dict, ap: dict) -> dict | None:
 
 def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> list[dict]:
     """Ingest post-fix verification screenshots declared in `.loome-result.json` strictly from `worktree`."""
-    if ap.get("verification_screenshots_ingested"):
-        return list(ap.get("verification_screenshots") or [])
     outcome = ap.get("outcome") if isinstance(ap.get("outcome"), dict) else {}
     raw_shots = outcome.get("screenshots")
     if not isinstance(raw_shots, list) or not raw_shots:
@@ -5141,17 +5139,17 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
         return []
     wt_raw = row.get("worktree")
     if not isinstance(wt_raw, str) or not wt_raw.strip():
-        ap["verification_screenshots_ingested"] = True
         return []
     wt_path = Path(wt_raw)
     if wt_path.is_symlink() or not wt_path.is_dir():
-        ap["verification_screenshots_ingested"] = True
         return []
     try:
         wt_root = wt_path.resolve(strict=True)
     except OSError:
-        ap["verification_screenshots_ingested"] = True
         return []
+    shots_key = [str(wt_root), [str(s) for s in raw_shots[:10]]]
+    if ap.get("verification_screenshots_key") == shots_key:
+        return list(ap.get("verification_screenshots") or [])
     # Never re-ingest a file whose SHA-256 matches an existing non-verification (input) attachment.
     input_shas: set[str] = set()
     for att in item_info.get("attachments") or []:
@@ -5194,9 +5192,10 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
             out.setdefault("warnings", []).append(
                 f"{row.get('run_id')}: verification screenshot skipped ({exc})"
             )
+    ap["verification_screenshots_key"] = shots_key
     ap["verification_screenshots_ingested"] = True
+    ap["verification_screenshots"] = ingested
     if ingested:
-        ap["verification_screenshots"] = ingested
         _log(sr, "verification_screenshots_ingested", run_id=row.get("run_id"),
              item=item_ref, count=len(ingested))
     return ingested
@@ -6395,6 +6394,9 @@ def _launch_row(c: _Ctx, row: dict) -> str:
     ap.pop("processed", None)
     ap.pop("launcher", None)
     ap.pop("outcome", None)
+    ap.pop("verification_screenshots_ingested", None)
+    ap.pop("verification_screenshots_key", None)
+    ap.pop("verification_screenshots", None)
     ap.pop("auto_continue_stopped", None)
     sa.pop("last_result", None)
     kind = _slot_kind(row)
@@ -10337,6 +10339,9 @@ def _recover_stranded_ready_runs(
                 out["active_self_applies"] = list(active_maint_list)
                 out["active_maintenance"] = active_maint_list[0]
                 ap.pop("processed", None)
+                ap.pop("verification_screenshots_ingested", None)
+                ap.pop("verification_screenshots_key", None)
+                ap.pop("verification_screenshots", None)
                 ap["phase"] = "self_apply"
                 ap["self_apply_pending"] = True
                 ap["stranded_self_apply"] = True

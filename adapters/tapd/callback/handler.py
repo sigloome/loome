@@ -456,7 +456,7 @@ def _resolve_and_upload_media(
             if isinstance(html_code, str) and re.fullmatch(r"\s*<img\b[^<>]*?/?>\s*", html_code, re.IGNORECASE):
                 import html as html_mod  # noqa: PLC0415
 
-                src_match = re.search(r"""\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", html_code, re.IGNORECASE)
+                src_match = re.search(r"""(?<=\s)src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>`]+))""", html_code, re.IGNORECASE)
                 raw_src = (src_match.group(1) if src_match.group(1) is not None else (
                     src_match.group(2) if src_match.group(2) is not None else src_match.group(3)
                 )) if src_match else ""
