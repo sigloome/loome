@@ -138,6 +138,38 @@ BODY_TEMPLATES: dict[str, tuple[tuple[re.Pattern[str], str], ...]] = {
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。分支上有提交，尚未推送、合并或部署；"
          "运行目录已保留（{code}，详见 autopilot status）。"),
         (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review passed \(clean\): (?P<detail>.*); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审通过（clean：{detail}），等待人工验收。"
+         "尚未推送、合并或部署，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review passed \(clean\): (?P<detail>.*); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; its uncommitted work was saved as (?P<ref>\S+) "
+                    r"and the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审通过（clean：{detail}），等待人工验收。"
+         "尚未推送、合并或部署，未提交的改动已先保存为 {ref}，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review passed \(clean\): (?P<detail>.*); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; the run directory was kept \((?P<kept>.+)\)\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审通过（clean：{detail}），等待人工验收。"
+         "尚未推送、合并或部署，运行目录已保留（{kept}，详见 autopilot status）。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review did not pass: (?P<code>\w+) \((?P<detail>.*)\); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审未通过（{code}）：{detail}，等待人工验收。"
+         "尚未推送、合并或部署，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review did not pass: (?P<code>\w+) \((?P<detail>.*)\); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; its uncommitted work was saved as (?P<ref>\S+) "
+                    r"and the run directory was removed\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审未通过（{code}）：{detail}，等待人工验收。"
+         "尚未推送、合并或部署，未提交的改动已先保存为 {ref}，运行目录已清理。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
+                    r"Pre-review did not pass: (?P<code>\w+) \((?P<detail>.*)\); waiting for human acceptance; "
+                    r"nothing was pushed, merged or deployed; the run directory was kept \((?P<kept>.+)\)\.$", re.S),
+         "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。预评审未通过（{code}）：{detail}，等待人工验收。"
+         "尚未推送、合并或部署，运行目录已保留（{kept}，详见 autopilot status）。"),
+        (re.compile(r"^Run (?P<run>.+) finished: branch (?P<br>.+) in (?P<repo>.+), base (?P<base>.+)\. "
                     r"loome did not accept it: (?P<code>\w+) \((?P<detail>.*)\); nothing was pushed, merged or deployed; "
                     r"the run directory was removed\.$", re.S),
          "任务 {run} 已完成：仓库 {repo} 的分支 {br}，基线 {base}。loome 自动验收未通过（{code}）：{detail}。"

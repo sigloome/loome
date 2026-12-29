@@ -72,14 +72,8 @@ def require(condition, message, code="gate"):
         raise GateError(code, message)
 
 
-def review_gate(policies: dict, work_items) -> str:
-    """Who accepts work of these work_item records: `required` (a person) or `auto` (loome).
-
-    Per work_item: its own `review_gate` field, else the first rule whose `when.work_item` (or legacy
-    `when.iteration`) globs match its number, alias or legacy ids, else `default`. One `required` is
-    enough. No work_item, or no policy: `required`. `human_acceptance_before_merge` is the older key,
-    read when `review_gate` is absent.
-    """
+def validate_review_gate_policy(policies: dict) -> dict:
+    """Validate and return the normalized `delivery.policies.review_gate` policy object."""
     require(isinstance(policies, dict), "delivery.policies must be an object", "invalid")
     policy = policies.get("review_gate")
     if policy is None:
@@ -91,29 +85,67 @@ def review_gate(policies: dict, work_items) -> str:
     require(isinstance(rules, list), f"{where}.rules must be a list", "invalid")
     for rule in rules:
         when = rule.get("when") if isinstance(rule, dict) else None
-        key = None
-        if isinstance(when, dict) and len(when) == 1:
-            if "work_item" in when:
-                key = "work_item"
-            elif "iteration" in when:
-                key = "iteration"
-        globs = when.get(key) if key else None
-        require(isinstance(globs, list) and globs and all(isinstance(g, str) and g for g in globs)
-                and rule.get("gate") in REVIEW_GATES,
-                f"{where} rule needs when.work_item (a list of globs) and gate (required or auto): {rule!r}", "invalid")
-    modes = set()
-    for rec in work_items:
-        data = rec["data"]
-        own = data.get("review_gate")
-        require(own is None or own in REVIEW_GATES, f"review_gate {own!r} must be required or auto", "invalid")
+        ok_when = (
+            isinstance(when, dict)
+            and bool(when)
+            and set(when) <= {"work_item", "iteration", "type"}
+            and not ("work_item" in when and "iteration" in when)
+        )
+        require(ok_when and rule.get("gate") in REVIEW_GATES,
+                f"{where} rule needs when.work_item (globs) and/or when.type (non-empty strings), and gate "
+                f"(required or auto): {rule!r}", "invalid")
+        for key in ("work_item", "iteration"):
+            if key in when:
+                globs = when[key]
+                require(isinstance(globs, list) and globs and all(isinstance(g, str) and g for g in globs),
+                        f"{where} rule needs when.{key} as a non-empty list of non-empty globs: {rule!r}", "invalid")
+        if "type" in when:
+            types = when["type"]
+            require(isinstance(types, list) and types and all(isinstance(t, str) and t.strip() for t in types),
+                    f"{where} rule needs when.type as a non-empty list of non-empty strings: {rule!r}", "invalid")
+    return {"default": policy["default"], "rules": rules}
+
+
+def _rule_matches(rule: dict, rec: dict) -> bool:
+    """True when every condition key in `rule['when']` matches `rec`."""
+    when = rule["when"]
+    data = rec["data"]
+    if "work_item" in when or "iteration" in when:
+        gl = when.get("work_item") or when.get("iteration") or []
         names = [n for n in (rec.get("number"), rec.get("alias"), *(data.get("legacy") or [])) if n]
-        matched = None
-        for r in rules:
-            gl = r["when"].get("work_item") or r["when"].get("iteration") or []
-            if any(fnmatch.fnmatchcase(n, g) for g in gl for n in names):
-                matched = r["gate"]
-                break
-        modes.add(own or matched or policy["default"])
+        if not any(fnmatch.fnmatchcase(n, g) for g in gl for n in names):
+            return False
+    if "type" in when:
+        item_type = data.get("type")
+        allowed = {t.strip().lower() for t in when["type"]}
+        if not (isinstance(item_type, str) and item_type.strip().lower() in allowed):
+            return False
+    return True
+
+
+def match_review_gate_record(policy: dict, rec: dict) -> tuple[str, str]:
+    """Return `(gate, source)` for one work_item record; `source` is `own`, `rule`, or `default`."""
+    data = rec["data"]
+    own = data.get("review_gate")
+    require(own is None or own in REVIEW_GATES, f"review_gate {own!r} must be required or auto", "invalid")
+    if own is not None:
+        return own, "own"
+    for r in policy["rules"]:
+        if _rule_matches(r, rec):
+            return r["gate"], "rule"
+    return policy["default"], "default"
+
+
+def review_gate(policies: dict, work_items) -> str:
+    """Who accepts work of these work_item records: `required` (a person) or `auto` (loome).
+
+    Per work_item: its own `review_gate` field, else the first rule whose `when.work_item` (or legacy
+    `when.iteration`) globs and/or `when.type` match, else `default`. One `required` is enough.
+    No work_item, or no policy: `required`. `human_acceptance_before_merge` is the older key, read
+    when `review_gate` is absent.
+    """
+    policy = validate_review_gate_policy(policies)
+    modes = {match_review_gate_record(policy, rec)[0] for rec in work_items}
     return "auto" if modes == {"auto"} else "required"
 
 

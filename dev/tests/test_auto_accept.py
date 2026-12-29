@@ -244,7 +244,7 @@ class ConfigValidationTests(unittest.TestCase):
             self.assertEqual(res, {"ok": True, "review": "r.json"})
             self.assertEqual(m_rev.call_count, 1)
 
-            # 1b. Repo auto_accept: true still respects explicit item-level review_gate: "required".
+            # 1b. Repo auto_accept: true still respects explicit item-level review_gate: "required" (pre-review only).
             rec_req = {
                 "id": "wi-req",
                 "alias": "WI-REQ",
@@ -252,12 +252,12 @@ class ConfigValidationTests(unittest.TestCase):
                 "data": {"title": "Sensitive", "summary": "Needs human", "review_gate": "required"},
             }
             db_req = _FakeDB([rec_req])
-            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "req.json"}) as m_rev:
                 res = acceptance.for_tick(conf_true, db_req, "wi-req", str(biz), "autopilot/x", "main")
-            self.assertIsNone(res)
-            self.assertEqual(m_rev.call_count, 0)
+            self.assertEqual(res, {"ok": True, "review": "req.json", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(m_rev.call_count, 1)
 
-            # 1c. Repo auto_accept: true still respects parent & linked review_gate: "required" when own gate is unset.
+            # 1c. Repo auto_accept: true still respects parent & linked review_gate: "required" (pre-review only).
             parent_req = {
                 "id": "wi-parent",
                 "alias": "WI-PARENT",
@@ -271,10 +271,10 @@ class ConfigValidationTests(unittest.TestCase):
                 "data": {"title": "Child", "parent": "wi-parent"},
             }
             db_parent = _FakeDB([parent_req, child_unset])
-            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "p.json"}) as m_rev:
                 res = acceptance.for_tick(conf_true, db_parent, "wi-child", str(biz), "autopilot/x", "main")
-            self.assertIsNone(res)
-            self.assertEqual(m_rev.call_count, 0)
+            self.assertEqual(res, {"ok": True, "review": "p.json", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(m_rev.call_count, 1)
 
             linked_req = {
                 "id": "wi-linked-req",
@@ -283,10 +283,10 @@ class ConfigValidationTests(unittest.TestCase):
                 "data": {"title": "Linked", "review_gate": "required"},
             }
             db_linked = _FakeDB([rec, linked_req], linked={"wi-1": [linked_req]})
-            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "l.json"}) as m_rev:
                 res = acceptance.for_tick(conf_true, db_linked, "wi-1", str(biz), "autopilot/x", "main")
-            self.assertIsNone(res)
-            self.assertEqual(m_rev.call_count, 0)
+            self.assertEqual(res, {"ok": True, "review": "l.json", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(m_rev.call_count, 1)
 
             # 1d. Repo auto_accept: true runs AI acceptance when item-level review_gate is explicitly "auto".
             rec_auto = {
@@ -325,10 +325,10 @@ class ConfigValidationTests(unittest.TestCase):
             conf_fallback_req = cfg_mod.Config(None, {
                 "delivery": {"policies": {"review_gate": {"default": "required"}}},
             }, biz)
-            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True}) as m_rev:
+            with mock.patch.object(acceptance, "review_branch", return_value={"ok": True, "review": "fb.json"}) as m_rev:
                 res = acceptance.for_tick(conf_fallback_req, db, "wi-1", str(biz), "autopilot/x", "main")
-            self.assertIsNone(res)
-            self.assertEqual(m_rev.call_count, 0)
+            self.assertEqual(res, {"ok": True, "review": "fb.json", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(m_rev.call_count, 1)
 
     def test_wi_a61cc431_accept_hook_forwards_logical_repo_name_and_supports_legacy_hooks(self):
         """WI-a61cc431: autopilot._accept and delivery.autopilot_hooks.accept forward logical repo `name`."""

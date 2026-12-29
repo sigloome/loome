@@ -32,6 +32,13 @@ from review_stub import CONFIG, ReviewStub  # noqa: E402
 
 CHECKER = REPO / "core" / "skills" / "development-workflow" / "scripts" / "check_gate.py"
 POLICY = {"default": "auto", "rules": [{"when": {"iteration": ["[0-9]*.[0-9]*.[0-9]*"]}, "gate": "required"}]}
+TYPE_POLICY = {
+    "default": "auto",
+    "rules": [
+        {"when": {"type": ["bug", "improvement"]}, "gate": "auto"},
+        {"when": {"iteration": ["[0-9]*.[0-9]*.[0-9]*"]}, "gate": "required"},
+    ],
+}
 
 
 def it(*names, **data):
@@ -73,11 +80,35 @@ class PolicyTests(unittest.TestCase):
                     {"default": "auto", "rules": [{"when": {"iteration": "1.1.2"}, "gate": "required"}]},
                     {"default": "auto", "rules": [{"when": {"iterations": ["1.1.2"]}, "gate": "required"}]},
                     {"default": "auto", "rules": [{"when": {"iteration": ["1.1.2"]}, "gate": "yes"}]},
+                    {"default": "auto", "rules": [{"when": {"type": []}, "gate": "auto"}]},
+                    {"default": "auto", "rules": [{"when": {"type": "bug"}, "gate": "auto"}]},
+                    {"default": "auto", "rules": [{"when": {"type": [""]}, "gate": "auto"}]},
+                    {"default": "auto", "rules": [{"when": {"type": ["   "]}, "gate": "auto"}]},
+                    {"default": "auto", "rules": [{"when": {"work_item": ["1.1.2"], "iteration": ["1.1.2"]}, "gate": "required"}]},
+                    {"default": "auto", "rules": [{"when": {}, "gate": "auto"}]},
                     {"default": "auto", "rule": []}):
             with self.subTest(bad=bad), self.assertRaises(gates.GateError):
                 self.mode({"review_gate": bad}, it("IN-1"))
         with self.assertRaises(gates.GateError):
             self.mode({"review_gate": POLICY}, it("IN-1", review_gate="no"))
+
+    def test_review_gate_when_type_rules(self):
+        """[REVIEW-GATE.AC16] when.type matches work_item type and composes cleanly with when.work_item."""
+        p = {"review_gate": TYPE_POLICY}
+        self.assertEqual(self.mode(p, it("1.1.2", type="bug")), "auto")
+        self.assertEqual(self.mode(p, it("1.1.2", type="improvement")), "auto")
+        self.assertEqual(self.mode(p, it("1.1.2", type="feature")), "required")
+        self.assertEqual(self.mode(p, it("1.1.2", type="epic")), "required")
+        self.assertEqual(self.mode(p, it("1.1.2", type="task")), "required")
+        self.assertEqual(self.mode(p, it("1.1.2")), "required")
+        self.assertEqual(self.mode(p, it("1.1.2", type="bug", review_gate="required")), "required")
+        combo = {"review_gate": {
+            "default": "auto",
+            "rules": [{"when": {"work_item": ["1.1.*"], "type": ["feature", "epic"]}, "gate": "required"}],
+        }}
+        self.assertEqual(self.mode(combo, it("1.1.2", type="feature")), "required")
+        self.assertEqual(self.mode(combo, it("1.1.2", type="bug")), "auto")
+        self.assertEqual(self.mode(combo, it("IN-1", type="feature")), "auto")
 
 
 class GateCliTests(DeliveryTestCase):
@@ -150,7 +181,48 @@ class GateCliTests(DeliveryTestCase):
         self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"], other["id"]]}))
         self.fails("gate", "check", "--evidence", f, error="gate")  # shared by two items: the field is not one item's own
         self.data_cli("update", "IN-9", "--data", json.dumps({"sources": [item["id"]]}))
-        self.ok("gate", "advance", "IN-9", "--phase", "accepted", "--evidence", f, "--by", "agent")
+        self.ok("gate", "advance", "IN-9", "--phase", "accepted", "--evidence",
+                self.evidence("IN-9", agent_acceptance=self.AGENT), "--by", "agent")
+
+    def test_review_gate_when_type_child_exemption_under_versioned_iteration(self):
+        """[REVIEW-GATE.AC16] bug/improvement children under 1.1.2 resolve to auto; feature/epic/task stay required."""
+        self.policies(review_gate=TYPE_POLICY)
+        parent_id = self.data_cli("get", "1.1.2")["id"]
+        for wi_type, expect_auto in (("bug", True), ("improvement", True),
+                                     ("feature", False), ("epic", False), ("task", False)):
+            rid = f"CHILD-{wi_type}"
+            self.data_cli("add", "work_item", "--title", rid, "--data", json.dumps({
+                "legacy": [rid], "project": "demo", "type": wi_type,
+                "parent": parent_id, "phase": "test_deployed", "status": "verifying",
+            }))
+            ev = self.evidence(rid, agent_acceptance=self.AGENT)
+            with self.subTest(wi_type=wi_type):
+                if expect_auto:
+                    self.ok("gate", "check", "--evidence", ev)
+                else:
+                    msg = self.fails("gate", "check", "--evidence", ev, error="gate")["message"]
+                    self.assertIn("human_acceptance", msg)
+        # Explicit review_gate=required on a bug child still keeps the person.
+        self.data_cli("add", "work_item", "--title", "CHILD-bug-req", "--data", json.dumps({
+            "legacy": ["CHILD-bug-req"], "project": "demo", "type": "bug",
+            "parent": parent_id, "review_gate": "required",
+            "phase": "test_deployed", "status": "verifying",
+        }))
+        msg = self.fails("gate", "check", "--evidence",
+                         self.evidence("CHILD-bug-req", agent_acceptance=self.AGENT), error="gate")["message"]
+        self.assertIn("human_acceptance", msg)
+        # Explicit review_gate=required on parent itself still guards bug child unless child overrides own field.
+        self.data_cli("add", "work_item", "--title", "EXPLICIT-PARENT", "--data", json.dumps({
+            "legacy": ["EXPLICIT-PARENT"], "project": "demo", "type": "epic", "review_gate": "required",
+        }))
+        exp_parent_id = self.data_cli("get", "EXPLICIT-PARENT")["id"]
+        self.data_cli("add", "work_item", "--title", "CHILD-bug-exp-parent", "--data", json.dumps({
+            "legacy": ["CHILD-bug-exp-parent"], "project": "demo", "type": "bug",
+            "parent": exp_parent_id, "phase": "test_deployed", "status": "verifying",
+        }))
+        msg = self.fails("gate", "check", "--evidence",
+                         self.evidence("CHILD-bug-exp-parent", agent_acceptance=self.AGENT), error="gate")["message"]
+        self.assertIn("human_acceptance", msg)
 
     def test_review_gate_ac8_the_commit_gate_script_uses_the_same_rule(self):
         """[REVIEW-GATE.AC8] check_gate.py (the hook's entry) agrees with `gate check`; a bad config keeps the person."""
@@ -218,6 +290,95 @@ class TickTests(TickBase):
                   accept=lambda *_a: self.fail("accept must not run"))
         self.assertEqual(len(self.open_items("H4")), 1)
 
+    def test_review_gate_ac17_pre_review_clean_opens_h4_with_review_status(self):
+        """[REVIEW-GATE.AC17] required branch pre-review CLEAN still opens H4 (never auto-accepts) with review info."""
+        import acceptance
+        rev_dir = self.sr / "autopilot" / "reviews"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        rel = "autopilot/reviews/pre-clean.json"
+        (self.sr / rel).write_text(json.dumps({"code": "clean", "verdict": {"must_fix": [], "other": []}}),
+                                   encoding="utf-8")
+        self.item_row("r-pre", "ready", branch="autopilot/pre")
+        out = self.tick(accept=lambda *_a: {
+            "ok": True, "review": rel, "pre_review": True, "review_gate": "required",
+        })
+        self.assertEqual(out["accepted"], [])
+        ap = self.row("r-pre")["start_args"]["autopilot"]
+        self.assertNotIn("accepted", ap)
+        self.assertEqual(ap["review"], rel)
+        self.assertEqual(ap["pre_review"]["review_status"], "clean")
+        h4 = self.open_items("H4")
+        self.assertEqual(len(h4), 1)
+        item = h4[0]
+        self.assertIn("Pre-review passed (clean)", item["body"])
+        self.assertIn(rel, item["body"])
+        self.assertEqual(item["outcome"]["review_status"], "clean")
+        self.assertEqual(item["outcome"]["review_path"], rel)
+        self.assertEqual(item["binding"]["review_status"], "clean")
+        self.assertEqual(item["binding"]["review_path"], rel)
+        groups = acceptance.group_h4_items(h4, {"r-pre": self.row("r-pre")}, [], state_root=self.sr)
+        self.assertEqual(groups[0]["items"][0]["review_status"], "pass")
+        self.assertEqual(groups[0]["items"][0]["review_verdict"], "clean")
+        self.assertEqual(groups[0]["items"][0]["review_path"], rel)
+        self.assertEqual(groups[0]["summary"]["review"], "pass")
+
+    def test_review_gate_ac18_pre_review_must_fix_auto_continues_then_opens_clean_h4(self):
+        """[REVIEW-GATE.AC18] required pre-review must_fix auto-continues rework, then CLEAN retry opens H4."""
+        rev_dir = self.sr / "autopilot" / "reviews"
+        rev_dir.mkdir(parents=True, exist_ok=True)
+        rel1 = "autopilot/reviews/pre-mf.json"
+        rel2 = "autopilot/reviews/pre-clean2.json"
+        (self.sr / rel1).write_text(json.dumps({
+            "code": "must_fix",
+            "verdict": {"must_fix": [{"location": "a.py:1", "issue": "handle null"}], "other": []},
+        }), encoding="utf-8")
+        (self.sr / rel2).write_text(json.dumps({"code": "clean", "verdict": {"must_fix": [], "other": []}}),
+                                    encoding="utf-8")
+        clone = self.item_row("r-pre2", "ready", branch="autopilot/pre2", session_id="sess-pre2")
+        out1 = self.tick(accept=lambda *_a: {
+            "ok": False, "code": "review_must_fix", "detail": "1 must-fix: a.py:1: handle null",
+            "review": rel1, "pre_review": True, "review_gate": "required",
+        })
+        self.assertEqual(self.open_items("H4"), [])
+        self.assertEqual(self.row("r-pre2")["status"], "queued")
+        self.assertEqual(out1["auto_continued"][0]["reason"], "accept_review_must_fix")
+        self.assertTrue(clone.exists())
+        prompt = Path(self.row("r-pre2")["start_args"]["autopilot"]["resume"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("handle null", prompt)
+        # Simulate resumed agent committing fix and reaching ready again.
+        (clone / "fix.txt").write_text("fixed\n", encoding="utf-8")
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "add", "."],
+                       cwd=clone, check=True, capture_output=True)
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-q", "-m", "fix"],
+                       cwd=clone, check=True, capture_output=True)
+        self.store().transition("r-pre2", ["queued"], "ready")
+        out2 = self.tick(accept=lambda *_a: {
+            "ok": True, "review": rel2, "pre_review": True, "review_gate": "required",
+        })
+        self.assertEqual(out2["accepted"], [])
+        h4 = self.open_items("H4")
+        self.assertEqual(len(h4), 1)
+        self.assertEqual(h4[0]["outcome"]["review_status"], "clean")
+        self.assertEqual(h4[0]["outcome"]["review_path"], rel2)
+        self.assertEqual(h4[0]["binding"]["review_status"], "clean")
+        self.assertEqual(h4[0]["binding"]["review_path"], rel2)
+
+    def test_review_gate_ac19_pre_review_failed_opens_h4_with_failed_status(self):
+        """[REVIEW-GATE.AC19] non-retryable/exhausted required pre-review opens H4 with failed/must_fix status."""
+        self.item_row("r-fail", "ready", branch="autopilot/fail")
+        out = self.tick(accept=lambda *_a: {
+            "ok": False, "code": "branch_missing", "detail": "branch missing in repo",
+            "review": "autopilot/reviews/fail.json", "pre_review": True, "review_gate": "required",
+        })
+        self.assertEqual(out["accepted"], [])
+        h4 = self.open_items("H4")
+        self.assertEqual(len(h4), 1)
+        self.assertIn("Pre-review did not pass: branch_missing", h4[0]["body"])
+        self.assertEqual(h4[0]["outcome"]["review_status"], "failed")
+        self.assertEqual(h4[0]["outcome"]["review_path"], "autopilot/reviews/fail.json")
+        self.assertEqual(h4[0]["binding"]["review_status"], "failed")
+        self.assertEqual(h4[0]["binding"]["review_path"], "autopilot/reviews/fail.json")
+
 
 class HookTests(DeliveryTestCase):
     def test_review_gate_ac12_the_cli_tick_judges_every_iteration_the_item_is_linked_to(self):
@@ -245,11 +406,14 @@ class HookTests(DeliveryTestCase):
         with mock.patch.dict(os.environ, self.env), mock.patch.object(
                 acceptance, "review_branch", lambda *a: seen.append(a) or {"ok": True, "review": "v"}):
             hook = delivery.autopilot_hooks(SimpleNamespace(config=None, db=None))["accept"]
-            self.assertIsNone(hook(mall["id"], "/r", "autopilot/b", "c0"))
-            self.assertEqual(seen, [])
+            self.assertEqual(hook(mall["id"], "/r", "autopilot/b", "c0"),
+                             {"ok": True, "review": "v", "pre_review": True, "review_gate": "required"})
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(seen[0][:3], ("/r", "autopilot/b", "c0"))
+            seen.clear()
             self.assertEqual(hook(small["id"], "/r", "autopilot/a", "c0"), {"ok": True, "review": "v"})
             self.data_cli("update", "IN-1", "--set", "review_gate=auto")
-            self.assertIsNotNone(hook(mall["id"], "/r", "autopilot/b", "c0"))
+            self.assertEqual(hook(mall["id"], "/r", "autopilot/b", "c0"), {"ok": True, "review": "v"})
             seen.pop()
         (repo, branch, base, task), = seen
         self.assertEqual((repo, branch, base), ("/r", "autopilot/a", "c0"))

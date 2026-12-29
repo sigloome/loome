@@ -1405,14 +1405,22 @@ class _Items:
            folder: str | None = None, accepted: dict | None = None, outcome: dict | None = None,
            *, changed: list[dict] | None = None, plain_workspace: bool = False,
            auto_continue_stopped: str | None = None, auto_continue_attempts: int = 0,
-           auto_accept: dict | None = None, human_review_required: bool = False) -> dict:
+           auto_accept: dict | None = None, human_review_required: bool = False,
+           review_info: dict | None = None) -> dict:
         """`outcome`: what the run says it did, shown first. `applied`: the failed self-apply result of a loome
-        branch (`self_apply.apply`), `accepted`: the failed acceptance of another one (`acceptance.for_tick`);
+        branch (`self_apply.apply`), `accepted`: the acceptance/pre-review result of another one (`acceptance.for_tick`);
         either is said in the body.
         `folder`: what became of the run directory when it was not simply removed (its work saved, or kept)."""
         ref = self.ref(row)
         gone = folder or "the run directory was removed."
-        if accepted is not None:
+        if accepted is not None and accepted.get("pre_review"):
+            if accepted.get("ok") is True:
+                state = (f"Pre-review passed (clean): {accepted.get('review') or '-'}; waiting for human acceptance; "
+                         f"nothing was pushed, merged or deployed; {gone}")
+            else:
+                state = (f"Pre-review did not pass: {accepted.get('code')} ({accepted.get('detail') or '-'}); "
+                         f"waiting for human acceptance; nothing was pushed, merged or deployed; {gone}")
+        elif accepted is not None:
             state = (f"loome did not accept it: {accepted.get('code')} ({accepted.get('detail') or '-'}); "
                      f"nothing was pushed, merged or deployed; {gone}")
         elif applied is None:
@@ -1479,6 +1487,11 @@ class _Items:
             "run_id": row["run_id"],
             "branch_head": _branch_heads_binding(h4_targets),
         }
+        if isinstance(review_info, dict):
+            if review_info.get("review_status"):
+                h4_extra["review_status"] = str(review_info["review_status"])
+            if review_info.get("review_path"):
+                h4_extra["review_path"] = str(review_info["review_path"])
         if fail_code:
             h4_extra["error_code"] = fail_code
         if is_hard_gate:
@@ -3281,7 +3294,7 @@ def pre_hitl_guard(
 
 
 _H4_BODY_CODE_RE = re.compile(
-    r"(?:It was not applied automatically|loome did not accept it):\s*([a-z0-9_]+)"
+    r"(?:It was not applied automatically|loome did not accept it|Pre-review did not pass):\s*([a-z0-9_]+)"
 )
 
 
@@ -7621,13 +7634,44 @@ def _accept_many(accept: Callable[[str, str, str, str], dict | None] | None, row
     if accept is None:
         return None
     reviews: list[str] = []
+    pre_review = False
+    review_gate_val: str | None = None
     for entry in changed:
         res = _accept(accept, row, entry)
         if res is None or res.get("ok") is not True:
             return res
+        if res.get("pre_review"):
+            pre_review = True
+        if res.get("review_gate") == "required":
+            review_gate_val = "required"
         if res.get("review"):
             reviews.append(res["review"])
-    return {"ok": True, "review": reviews[-1] if reviews else None, "reviews": reviews}
+    out: dict[str, Any] = {"ok": True, "review": reviews[-1] if reviews else None, "reviews": reviews}
+    if pre_review:
+        out["pre_review"] = True
+    if review_gate_val:
+        out["review_gate"] = review_gate_val
+    return out
+
+
+def _review_info_from_result(res: dict | None) -> dict[str, Any] | None:
+    """Extract normalized review metadata (`review_status`, `review_path`, `review_summary`) from an accept/self-apply result."""
+    if not isinstance(res, dict) or not (
+        res.get("pre_review") or res.get("review") or str(res.get("code") or "").startswith("review_")
+    ):
+        return None
+    if res.get("ok") is True:
+        status = "clean"
+        summary = hitl.redact(str(res.get("detail") or "clean").strip(), 500)
+    else:
+        code = str(res.get("code") or "")
+        status = "must_fix" if code == "review_must_fix" else "failed"
+        summary = hitl.redact(str(res.get("detail") or code or "review failed").strip(), 500)
+    info: dict[str, Any] = {"review_status": status, "review_summary": summary}
+    rev_path = res.get("review")
+    if isinstance(rev_path, str) and rev_path.strip():
+        info["review_path"] = rev_path.strip()
+    return info
 
 
 def _auto_continue_settings(cfg: dict | None) -> tuple[bool, int]:
@@ -7910,6 +7954,7 @@ def _maybe_auto_continue(sr: Path, store: RunStore, row: dict, sa: dict, ap: dic
     next_ap.pop("processed", None)
     next_ap.pop("denials_gate_raised", None)
     next_ap.pop("accepted", None)
+    next_ap.pop("pre_review", None)
     next_ap.pop("safety_paths", None)
     next_ap.pop("hold_messages", None)
     next_ap.pop("auto_continue_stopped", None)
@@ -8199,6 +8244,9 @@ def _settle_self_apply_result(
             ap["review"] = res["review"]
         if res and res.get("reviews"):
             ap["reviews"] = res["reviews"]
+    review_info = _review_info_from_result(accepted if accepted is not None else applied)
+    if isinstance(accepted, dict) and accepted.get("pre_review") and review_info is not None:
+        ap["pre_review"] = review_info
     if changed:
         ap["brought_back_entries"] = [
             {
@@ -8427,7 +8475,7 @@ def _settle_self_apply_result(
             except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                 _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
                      callback_event="work_item.merged", error=f"{type(exc).__name__}: {exc}")
-    elif accepted is not None and accepted.get("ok"):
+    elif accepted is not None and accepted.get("ok") and not accepted.get("pre_review"):
         ap["accepted"] = "agent"
         out["accepted"].append({
             "run_id": row["run_id"],
@@ -8486,13 +8534,17 @@ def _settle_self_apply_result(
                 )
             return False
         human_review_required = not is_hard_gate
+        h4_outcome = ap["outcome"]
+        if review_info is not None:
+            h4_outcome = {**(ap["outcome"] if isinstance(ap.get("outcome"), dict) else {}), **review_info}
         h4_item = items.h4(
             row, target["repo"], target["base"], applied, folder, accepted,
-            ap["outcome"], changed=changed if len(changed) > 1 else None,
+            h4_outcome, changed=changed if len(changed) > 1 else None,
             auto_continue_stopped=ap.get("auto_continue_stopped"),
             auto_continue_attempts=int(ap.get("auto_continue_attempts") or 0),
             auto_accept=ap.get("auto_accept"),
             human_review_required=human_review_required,
+            review_info=review_info,
         )
         opened.append(h4_item["id"])
         if applied is not None and applied.get("sha"):
@@ -8899,11 +8951,13 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                         repo_name=target.get("name"),
                                     )
                                 ap.pop("accepted", None)  # an earlier verdict was on other commits
+                                ap.pop("pre_review", None)
                                 accepted = _accept(accept, row, target) if applied is None else None
                         else:
                             target = changed[0]
                             applied = None  # NEVER do partial self_apply when multiple repos changed
                             ap.pop("accepted", None)
+                            ap.pop("pre_review", None)
                             accepted = _accept_many(accept, row, changed)
                         if _settle_self_apply_result(
                             sr, store, items, row, sa, ap, cfg, out, now, on_completed,

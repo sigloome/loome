@@ -439,6 +439,11 @@ class AutopilotTranslationTests(unittest.TestCase):
         for folder in (None, "its uncommitted work was saved as refs/loome/saved/r-1 and the run directory was removed.",
                        "the run directory was kept (secret_path)."):
             its.h4(row, "svc", "c0", None, folder, {"ok": False, "code": "review_must_fix", "detail": "缺少导出"})
+            its.h4(row, "svc", "c0", None, folder,
+                   {"ok": True, "review": "autopilot/reviews/ok.json", "pre_review": True, "review_gate": "required"})
+            its.h4(row, "svc", "c0", None, folder,
+                   {"ok": False, "code": "review_must_fix", "detail": "缺少测试", "pre_review": True,
+                    "review_gate": "required"})
         its.gate(row, [{"tool": "Bash", "_class": "GATE", "source": "host", "command_prefix": "git push", "path_class": "outside"}])
         ap._summary_add(self.sr, row, "IN-9", "2026-12-05", [
             {"tool": "Bash", "command_prefix": "npm", "kind": "unknown"}, {"tool": "Read", "path_class": "relative"}])

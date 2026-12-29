@@ -47,15 +47,22 @@ Bugs add `root_cause` and `fix_decision` (planned on), `regression_test` (verifi
 `delivery.policies.review_gate` decides per iteration whether a person accepts the work (`required`) or loome does (`auto`). It changes only who accepts: tests, review, the other evidence and the authorization to merge into a shared main, deploy or release stay as they are.
 
 ```json
-"review_gate": {"default": "auto", "rules": [{"when": {"work_item": ["1.1.2"]}, "gate": "required"}]}
+"review_gate": {
+  "default": "auto",
+  "rules": [
+    {"when": {"type": ["bug", "improvement"]}, "gate": "auto"},
+    {"when": {"work_item": ["1.1.2"]}, "gate": "required"}
+  ]
+}
 ```
 
-- Order: the work item's own `review_gate` field, else the first rule with a glob in `when.work_item` (or legacy `when.iteration`) that matches its number, alias or requirement ids, else `default`.
+- Order: the work item's own `review_gate` field, else the first matching rule in `rules`, else `default`. Each rule's `when` object may specify `work_item` (or legacy `iteration`) globs matched against number, alias or requirement ids, and/or `type` (a non-empty list of work-item types such as `["bug", "improvement"]`). When multiple keys appear in one `when` object, all of them must match.
 - A large business iteration that no rule matches gets the field when it is created: `delivery.py data update <iteration> --set review_gate=required`. The same field set to `auto` exempts one requirement; only the user decides that.
-- An intake item linked to several iterations needs a person when any of them does, also for the iteration started from it. A `review_gate` field on that own iteration decides alone.
+- An intake item linked to several iterations needs a person when any of them does, also for the iteration started from it. A `review_gate` field on that own iteration decides alone. When a child work item's own record explicitly matches a rule whose `gate` is `auto` (for example a `when.type` rule matching `bug` or `improvement`), a parent or linked iteration's rule match does not override that child back to `required`; an explicit `review_gate: "required"` field on the parent/linked record still guards it unless the child sets its own `review_gate: "auto"`.
 - Without a policy, or when the requirement is not in the store, a person accepts. A malformed policy blocks. The older `human_acceptance_before_merge` is read only when `review_gate` is absent (`true`: `required`; `false`: `auto`).
 - **`agent_acceptance`** is the verdict of an agent that did not implement the work: it goes through every acceptance criterion on the matching test version (runs the app, browser or device, or compares screenshots, as the criterion needs) and keeps the evidence. A criterion it cannot verify, or a failed one, is not a pass: fix it, or ask the person for that criterion. `human_acceptance` is also enough under `auto`.
 - A ready autopilot branch under `auto` is accepted by an independent read-only review against the intake item (`acceptance.py`). This replaces only the branch-ready question (H4): it reads the code and runs nothing, so it is not `agent_acceptance` evidence for the `accepted` phase, which still needs the verification above on the test version. The verdict stays on the run, with what could not be judged listed in its record, and nothing is merged; a verdict that is not clean opens H4.
+- A ready autopilot branch under `required` (unless the repository explicitly sets `auto_accept: false`) still runs the same independent read-only pre-review (`acceptance.review_branch`) before opening H4. A `review_must_fix` verdict auto-continues rework up to the configured retry budget instead of handing an unreviewed buggy branch to the owner. Once review finishes `clean` (or retries are exhausted / non-retryable failure occurs), H4 always opens for human acceptance (never auto-accepted or skipped) with `review_status` (`clean`, `must_fix`, or `failed`), the verdict summary, and the saved review JSON path attached in `outcome`, `binding`, and the H4 body (surfaced in `hitl list` and `h4_groups`).
 
 ### Per-repo auto-accept (`D-332f350e`)
 

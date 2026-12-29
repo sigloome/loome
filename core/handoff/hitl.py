@@ -537,6 +537,8 @@ def open_item(
     work_item_id: str | None = None,
     run_id: str | None = None,
     branch_head: str | None = None,
+    review_status: str | None = None,
+    review_path: str | None = None,
     now: dt.datetime | None = None,
 ) -> dict[str, Any]:
     """Record a new open HITL item; `title`, `body`, `choices` and `quick_replies` are G1-redacted.
@@ -628,6 +630,8 @@ def open_item(
             ("work_item_id", resolved_wi_id),
             ("run_id", resolved_run_id),
             ("branch_head", branch_head),
+            ("review_status", review_status),
+            ("review_path", review_path),
         ) if v
     }
     if callback_token is not None:

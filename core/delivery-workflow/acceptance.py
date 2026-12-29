@@ -73,28 +73,40 @@ def of_work_item(policies: dict, db, rec: dict) -> str:
     for src in sources:
         for r in db.q(kind="work_item", linked=src):
             _add_other(r)
-    return _judge(policies, [rec], others) if len(sources) <= 1 and not parent_id else gates.review_gate(policies, [rec, *others])
+    return _judge(policies, [rec], others) if len(sources) <= 1 else gates.review_gate(policies, [rec, *others])
 
 
 of_iteration = of_work_item
 
 
 def _judge(policies: dict, own: list[dict], others: list[dict]) -> str:
-    """A `review_gate` field on the item's own work_item was set for this requirement, so it decides alone
-    (one shared by several items is not `own`)."""
-    if any(r["data"].get("review_gate") for r in own):
-        others = []
+    """A `review_gate` field on the item's own work_item decides alone (one shared by several items
+    is not `own`). When the item's own record explicitly matches a rule with `gate: "auto"` (such as
+    `when.type`), parent/linked rule matches do not override it back to `required`; explicit
+    `review_gate: "required"` fields on parent/linked records still guard it."""
+    policy = gates.validate_review_gate_policy(policies)
+    own_matches = [gates.match_review_gate_record(policy, r) for r in own]
+    if any(src == "own" for _mode, src in own_matches):
+        return "auto" if all(mode == "auto" for mode, _src in own_matches) else "required"
+    if any(src == "rule" and mode == "auto" for mode, src in own_matches):
+        other_matches = [gates.match_review_gate_record(policy, r) for r in others]
+        if any(mode == "required" and src == "own" for mode, src in other_matches):
+            return "required"
+        return "auto"
     return gates.review_gate(policies, [*own, *others])
 
 
 def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str,
              *, name: str | None = None) -> dict | None:
-    """The tick's hook for a ready branch: None when a person accepts it, else the review's result.
+    """The tick's hook for a ready branch: None when `auto_accept` is explicitly disabled, else the
+    independent review's result.
 
     Respects per-repo `delivery.repositories.<repo>.auto_accept` when explicitly configured
-    (`enabled: true` enables AI acceptance unless an explicit item/parent/linked `review_gate: "required"`
-    guard requires a person; `enabled: false` disables AI acceptance and opens H4). When
-    `auto_accept` is not configured for `repo`, falls back to `delivery.policies.review_gate`.
+    (`enabled: false` disables review and opens H4 directly; `enabled: true` enables AI acceptance
+    unless `review_gate` resolves to `required`). When `review_gate` resolves to `required` (and
+    `auto_accept` is not explicitly `false`), still runs read-only pre-review and tags the result
+    with `pre_review: True, review_gate: "required"` so autopilot can auto-continue `must_fix` and
+    attach the real verdict before opening H4 (never auto-accepting or skipping H4).
     """
     rec = db.get(item_id)
     if rec.get("kind") != "work_item":
@@ -123,17 +135,18 @@ def for_tick(conf, db, item_id: str, repo: str, branch: str, base: str,
             eff_policies = {**policies, "review_gate": {**rg_policy, "default": "auto"}}
         else:
             eff_policies = policies
-        if _judge(eff_policies, own, others) == "required":
-            return None
+        requires_human = _judge(eff_policies, own, others) == "required"
     else:
-        if _judge(policies, own, others) == "required":
-            return None
+        requires_human = _judge(policies, own, others) == "required"
     item = rec["data"]
     lines = [f"Item: {data_mod.label(rec)}", f"Title: {item.get('title') or '-'}", "", item.get("summary") or ""]
     criteria = list(item.get("acceptance") or [])
     if criteria:
         lines += ["", "Acceptance criteria:", *(f"- {c.get('text') or c if isinstance(c, dict) else c}" for c in criteria)]
-    return review_branch(repo, branch, base, "\n".join(lines) + "\n")
+    res = review_branch(repo, branch, base, "\n".join(lines) + "\n")
+    if requires_human and isinstance(res, dict):
+        return {**res, "pre_review": True, "review_gate": "required"}
+    return res
 
 
 def review_branch(repo: str, branch: str, base: str, task: str) -> dict:
@@ -301,23 +314,33 @@ def _extract_test_status(wi: dict | None, wi_ref: str | None, testruns_by_target
     return "unknown"
 
 
-def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
-    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
+def _is_review_path_safe(state_root: Path | str | None, rel_path: str | None) -> bool:
+    """True when `rel_path` is a non-absolute, symlink-free path strictly inside `state_root`."""
     if state_root is None or not isinstance(rel_path, str) or not rel_path.strip():
-        return None
+        return False
     rel = Path(rel_path)
     if rel.is_absolute():
-        return None
+        return False
     try:
         base = Path(state_root).resolve()
         cur = base
         for part in rel.parts:
             cur = cur / part
             if cur.is_symlink():
-                return None
+                return False
         target = (base / rel).resolve()
-        if base not in target.parents:
-            return None
+        return base in target.parents
+    except OSError:
+        return False
+
+
+def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | None) -> str | None:
+    """Safely read the `code` field from a persisted review verdict JSON under `state_root`."""
+    if not _is_review_path_safe(state_root, rel_path):
+        return None
+    try:
+        base = Path(state_root).resolve()
+        target = (base / Path(str(rel_path))).resolve()
         fd = os.open(str(target), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         try:
             st = os.fstat(fd)
@@ -341,10 +364,9 @@ def _read_review_verdict_code(state_root: Path | str | None, rel_path: str | Non
     return str(code).strip().lower() if isinstance(code, str) and code.strip() else None
 
 
-def _extract_review_status(run: dict | None, state_root: Path | str | None = None) -> str:
-    """Return structural review/acceptance verdict from persisted review verdict or `start_args.autopilot`."""
+def _autopilot_of_run(run: dict | None) -> dict:
     if not isinstance(run, dict):
-        return "unknown"
+        return {}
     sa = run.get("start_args")
     if isinstance(sa, str):
         try:
@@ -352,18 +374,70 @@ def _extract_review_status(run: dict | None, state_root: Path | str | None = Non
         except ValueError:
             sa = None
     ap = sa.get("autopilot") if isinstance(sa, dict) else None
-    if not isinstance(ap, dict):
-        return "unknown"
-    code = _read_review_verdict_code(state_root, ap.get("review"))
-    if code == "clean":
-        return "pass"
-    if code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail"):
-        return "fail"
-    if ap.get("accepted") == "agent":
-        return "pass"
-    if ap.get("auto_continue_stopped"):
-        return "fail"
-    return "unknown"
+    return ap if isinstance(ap, dict) else {}
+
+
+def _extract_review_details(
+    run: dict | None,
+    item: dict | None = None,
+    state_root: Path | str | None = None,
+) -> dict[str, str]:
+    """Extract normalized review status (`pass`/`fail`/`unknown`) plus verdict and path metadata."""
+    ap = _autopilot_of_run(run)
+    rev_path = ap.get("review")
+    pre = ap.get("pre_review") if isinstance(ap.get("pre_review"), dict) else {}
+    outcome = (item or {}).get("outcome") if isinstance((item or {}).get("outcome"), dict) else {}
+    binding = (item or {}).get("binding") if isinstance((item or {}).get("binding"), dict) else {}
+    details: dict[str, str] = {}
+    if isinstance(rev_path, str) and rev_path.strip():
+        if state_root is not None and not _is_review_path_safe(state_root, rev_path):
+            return {"review_status": "unknown"}
+        code = _read_review_verdict_code(state_root, rev_path)
+        if code == "clean":
+            details["review_status"] = "pass"
+            details["review_verdict"] = "clean"
+            details["review_path"] = rev_path.strip()
+        elif code in ("must_fix", "malformed", "mismatch", "incomplete", "error", "failed", "fail"):
+            details["review_status"] = "fail"
+            details["review_verdict"] = "must_fix" if code == "must_fix" else "failed"
+            details["review_path"] = rev_path.strip()
+    if "review_status" not in details:
+        if ap.get("accepted") == "agent":
+            details["review_status"] = "pass"
+            details["review_verdict"] = "clean"
+        elif ap.get("auto_continue_stopped"):
+            details["review_status"] = "fail"
+        else:
+            raw_status = (
+                pre.get("review_status")
+                or outcome.get("review_status")
+                or binding.get("review_status")
+            )
+            norm = str(raw_status or "").strip().lower()
+            if norm in ("clean", "pass", "passed"):
+                details["review_status"] = "pass"
+                details["review_verdict"] = "clean"
+            elif norm in ("must_fix", "failed", "fail", "error"):
+                details["review_status"] = "fail"
+                details["review_verdict"] = "must_fix" if norm == "must_fix" else "failed"
+    if "review_path" not in details:
+        cand_path = pre.get("review_path") or outcome.get("review_path") or binding.get("review_path")
+        if isinstance(cand_path, str) and cand_path.strip():
+            details["review_path"] = cand_path.strip()
+    summary = pre.get("review_summary") or outcome.get("review_summary")
+    if isinstance(summary, str) and summary.strip():
+        details["review_summary"] = summary.strip()
+    details.setdefault("review_status", "unknown")
+    return details
+
+
+def _extract_review_status(
+    run: dict | None,
+    state_root: Path | str | None = None,
+    item: dict | None = None,
+) -> str:
+    """Return structural review/acceptance verdict from persisted review verdict, `start_args.autopilot`, or H4 item."""
+    return _extract_review_details(run, item=item, state_root=state_root)["review_status"]
 
 
 def _aggregate_status(values: list[str]) -> str:
@@ -407,6 +481,7 @@ def _child_entry(
     wi_refs = _wi_refs(wi, wi_ref)
     repos = list((wi or {}).get("repos") or [])
     branch = (run or {}).get("branch")
+    rev_details = _extract_review_details(run, item=item, state_root=state_root)
     return {
         "item_id": item["id"],
         "title": item.get("title"),
@@ -424,7 +499,10 @@ def _child_entry(
         "branch": branch,
         "repos": repos,
         "test_status": _extract_test_status(wi, wi_ref, testruns_by_target),
-        "review_status": _extract_review_status(run, state_root=state_root),
+        "review_status": rev_details["review_status"],
+        **({"review_verdict": rev_details["review_verdict"]} if rev_details.get("review_verdict") else {}),
+        **({"review_path": rev_details["review_path"]} if rev_details.get("review_path") else {}),
+        **({"review_summary": rev_details["review_summary"]} if rev_details.get("review_summary") else {}),
         "created_at": item.get("created_at"),
         "updated_at": item.get("updated_at") or item.get("created_at"),
         "superseded_ids": list(superseded_ids),

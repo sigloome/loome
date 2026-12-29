@@ -232,6 +232,22 @@ class H4GroupingUnitTests(unittest.TestCase):
             self.assertEqual(acceptance._extract_review_status(r_stopped, state_root=sr), "fail")
             self.assertEqual(acceptance._extract_review_status(r_agent, state_root=sr), "pass")
 
+            # H4 item outcome/binding and ap.pre_review surface real review_status without overriding traversal rejection.
+            h4_clean_item = {
+                "id": "H-pre-clean", "hitl_type": "acceptance_release", "gate": "H4", "status": "open",
+                "choices": ["accept", "rework"], "origin": {"kind": "run", "mode": "question", "run_id": "r-pre"},
+                "outcome": {"review_status": "clean", "review_path": "autopilot/reviews/x.json", "review_summary": "clean"},
+                "binding": {"review_status": "clean", "review_path": "autopilot/reviews/x.json"},
+                "created_at": "2026-12-29T01:00:00Z",
+            }
+            groups = acceptance.group_h4_items([h4_clean_item], {"r-pre": {"run_id": "r-pre", "branch": "feat/x"}}, [],
+                                               state_root=sr)
+            self.assertEqual(groups[0]["items"][0]["review_status"], "pass")
+            self.assertEqual(groups[0]["items"][0]["review_verdict"], "clean")
+            self.assertEqual(groups[0]["items"][0]["review_path"], "autopilot/reviews/x.json")
+            self.assertEqual(groups[0]["summary"]["review"], "pass")
+            self.assertEqual(acceptance._extract_review_status(r_trav, state_root=sr, item=h4_clean_item), "unknown")
+
 
 class H4CliAndDashboardTests(unittest.TestCase):
     def setUp(self):
