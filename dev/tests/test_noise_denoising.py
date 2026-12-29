@@ -14,7 +14,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -550,8 +549,6 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         self.assertEqual(res["trigger_files_pruned"]["removed_files"], 1)
         self.assertEqual(res["triggers_gc_removed"], 1)
         act_map = {a["action"]: a for a in res["next_actions"]}
-        self.assertNotIn("audit_permission_prompts", act_map)
-        self.assertNotIn("derive_checks_from_signals", act_map)
         self.assertEqual(res["backlog_review_count"], 1)
         self.assertEqual(res["backlog_counts"], {"derive_checks_for_decisions": 1})
         self.assertTrue(act_map["derive_checks_for_decisions"]["backlog"])
@@ -576,13 +573,37 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         self.assertNotIn("Feedback review:", notice_quiet or "")
 
     def test_declining_permission_proposal_archives_with_keep_gate(self) -> None:
+        now = dt.datetime(2026, 12, 25, 6, 0, 0, tzinfo=dt.timezone.utc)
+        old_ts = (now - dt.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_ts = (now - dt.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        declined_fp = signals_mod.fingerprint(
+            "permission", {"tool": "Bash", "mech": "permission", "command_head": "git push"}
+        )
+        control_fp = signals_mod.fingerprint(
+            "permission", {"tool": "Bash", "mech": "permission", "command_head": "ssh prod"}
+        )
+        for sess in ("s1", "s2", "s3"):
+            signals_mod.append_event(self.sr, {
+                "at": new_ts, "host": "claude", "session": sess, "repo": "loome",
+                "kind": "permission",
+                "features": {"tool": "Bash", "mech": "permission", "command_head": "git push"},
+                "detail": "permission requested for Bash (git push)",
+            }, now_dt=now)
+            signals_mod.append_event(self.sr, {
+                "at": new_ts, "host": "claude", "session": sess, "repo": "loome",
+                "kind": "permission",
+                "features": {"tool": "Bash", "mech": "permission", "command_head": "ssh prod"},
+                "detail": "permission requested for Bash (ssh prod)",
+            }, now_dt=now)
+
         q = work_items_mod.WorkItems(self.db, "demo", None)
         item = q.add(SimpleNamespace(
-            source="telemetry", ref="fp:permabc123", title="[permission] Bash: git push",
-            summary="Signal group fp:permabc123: 3 events across 2 session(s) (hosts: claude).",
+            source="telemetry", ref=f"fp:{declined_fp}", title="[permission] Bash: git push",
+            summary=f"Signal group fp:{declined_fp}: 3 events across 3 session(s) (hosts: claude).",
             requester="reconcile", assignee=None, type="bug", bucket="telemetry",
             visibility="private", status="intake", repo=["loome"], priority=None, link=[],
-            received_at="2026-12-25T00:00:00Z", due=None, trigger=None,
+            received_at=old_ts, due=None, trigger=None,
             derived_from=[], depends_on=[], subject_version=None, by="reconcile",
         ))
         res = telemetry_triage.apply_proposal_answer(
@@ -592,11 +613,39 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
             "decline",
             by="owner",
             text="Keep gate",
+            now_dt=now - dt.timedelta(hours=3),
         )
         self.assertEqual(res["archived_ids"], [item["id"]])
         loaded = q.load(item["id"])[0]
         self.assertEqual(loaded["status"], "archived")
         self.assertEqual(loaded["reason_code"], "keep_gate")
+
+        # End-to-end reconcile check: declined keep_gate permission is suppressed while control appears.
+        conf = SimpleNamespace(
+            root=self.main_repo,
+            path=None,
+            project="demo",
+            workdir=self.sr / "requirements",
+            rules_path=None,
+            delivery={"project": "demo", "pipeline": {"preset": "full@1"}},
+        )
+        (self.user_root / "local" / "environment.json").write_text(
+            json.dumps({"delivery": {"pipeline": {"sessions": False}}}), encoding="utf-8"
+        )
+        rec = feedback_mod.reconcile(
+            conf, self.db, self.sr,
+            user_root=self.user_root,
+            env={"HOME": str(self.home)},
+            now_dt=now,
+        )
+        self.assertEqual(q.load(item["id"])[0]["status"], "archived")
+        act_map = {a["action"]: a for a in rec["next_actions"]}
+        audit_fps = {it["fingerprint"] for it in act_map["audit_permission_prompts"]["items"]}
+        derive_fps = {it["fingerprint"] for it in act_map["derive_checks_from_signals"]["items"]}
+        self.assertNotIn(declined_fp, audit_fps)
+        self.assertNotIn(declined_fp, derive_fps)
+        self.assertIn(control_fp, audit_fps)
+        self.assertIn(control_fp, derive_fps)
 
 
 if __name__ == "__main__":

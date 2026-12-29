@@ -395,8 +395,8 @@ def append_entry(state_root: Path, entry: dict, *, retention_days: int = RETENTI
 
 def read_entries(state_root: Path, *, max_age_days: int | None = RETENTION_DAYS,
                  now_dt: datetime | None = None, include_noise: bool = False) -> list[dict]:
-    """Ledger entries, oldest first. A `user_prompt` that is noise (captured before its wrapper was
-    known) is left out, so it is neither reviewed nor recorded as the user's words; `include_noise` keeps it."""
+    """Ledger entries, oldest first. Machine/autopilot/noise `user_prompt` and `ask_user_question`
+    entries are left out, so they are neither reviewed nor recorded as the user's words; `include_noise` keeps them."""
     path = ledger_path(state_root)
     if path.is_symlink() or not path.is_file():
         return []
