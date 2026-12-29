@@ -3686,14 +3686,17 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
     ):
         return False, "irreversible", None
 
-    if item.get("human_review_required") is True or item.get("admission_class") == "explicit_review":
+    if acceptance.is_h4_item(item) or item.get("hitl_type") == "acceptance_release":
+        return False, "acceptance_requires_human", None
+
+    is_telemetry_cluster = origin.get("kind") == "record" and origin.get("record_kind") == "telemetry_cluster"
+    if (not is_telemetry_cluster) and (
+        item.get("human_review_required") is True or item.get("admission_class") == "explicit_review"
+    ):
         return False, "human_review_required", None
 
     if origin.get("purpose") == "failure_escalation":
         return False, "failure_escalation", None
-
-    if acceptance.is_h4_item(item) or item.get("hitl_type") == "acceptance_release":
-        return False, "acceptance_requires_human", None
 
     if origin.get("kind") == hitl_items.ORIGIN_CHAT:
         return False, "external_outbound_reply", None
@@ -3789,12 +3792,12 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
         }
 
     # Fail closed for any remaining unhandled item kinds at this write boundary.
-    if needs or questions:
-        return False, "unhandled_questions", None
     if origin.get("kind") == hitl_items.ORIGIN_RECORD:
         return False, "unsupported_record_kind", None
     if origin.get("kind") == hitl_items.ORIGIN_RUN:
         return False, "unsupported_run_item", None
+    if needs or questions:
+        return False, "unhandled_questions", None
     if origin.get("kind") in hitl_items.EMPTY_ORIGIN_KINDS and choices == ["noted"] and rec_choice == "noted":
         return True, None, {"kind": "generic", "choice": rec_choice, "answers": []}
     return False, "unsupported_item_type", None

@@ -436,7 +436,7 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         self.assertEqual(gate_item["denials"][0]["target"], "origin/main")
         self.assertEqual(gate_item["denials"][0]["detail"], "remote push denied")
 
-        # `review_*` fail_code takes precedence over generic review_info['review_status']='failed' -> ops_error
+        # `review_malformed` (in OPS_ERROR_CODES) routes to ops_recovery instead of opening a human H4 card
         h4_ops = items_helper.h4(
             row, str(repo), base_sha,
             applied={"ok": False, "code": "review_malformed", "detail": "invalid json"},
@@ -446,9 +446,21 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
             human_review_required=True,
             review_info={"review_status": "failed", "review_path": None},
         )
-        self.assertEqual(h4_ops["review"]["status"], "ops_error")
-        self.assertEqual(h4_ops["review"]["code"], "review_malformed")
-        self.assertTrue(h4_ops["review"]["reason"])
+        self.assertEqual(h4_ops["channel"], "ops_recovery")
+        self.assertEqual(h4_ops["code"], "review_malformed")
+
+        # `review_must_fix` fail_code takes precedence over generic review_info['review_status']='failed'
+        h4_rev_mf = items_helper.h4(
+            row, str(repo), base_sha,
+            applied={"ok": False, "code": "review_must_fix", "detail": "1 must-fix"},
+            outcome=run_outcome.clean({
+                "outcome": "done", "summary": "Added new_mod", "done": ["new_mod.py"], "left": [], "needs": [],
+            }),
+            human_review_required=True,
+            review_info={"review_status": "failed", "review_path": rev_rel},
+        )
+        self.assertEqual(h4_rev_mf["review"]["status"], "fail")
+        self.assertEqual(h4_rev_mf["review"]["code"], "review_must_fix")
 
         # Non-review Stage B failure detail does not leak onto a clean review object
         h4_stage_b = items_helper.h4(
@@ -770,8 +782,11 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
             launcher=lambda _a, _r: 0,
             resolve_repo=lambda name: repo if name == "loome" else None,
         )
-        self.assertEqual(hitl.get(self.sr, h4_fresh["id"])["status"], "open", out_fresh)
+        # Freshly exhausted `review_malformed` with current `escalated_generation` is NOT requeued by Pass 1
+        # (and its ops-error card is migrated to ops_recovery rather than requeued_auto_recovery)
         self.assertFalse(any(r.get("run_id") == "run-rm-fresh" for r in out_fresh["requeued"]), out_fresh)
+        self.assertFalse(any(r.get("run_id") == "run-rm-fresh" for r in out_fresh["reconciled"]), out_fresh)
+        self.assertEqual(hitl.get(self.sr, h4_fresh["id"])["close_reason"], "migrated_ops_recovery", out_fresh)
 
     def test_main_not_synced_auto_heals_ff_and_fails_closed_on_ahead_diverged_dirty(self) -> None:
         self.assertNotIn("main_not_synced", autopilot._AUTO_ACCEPT_NON_RETRYABLE)
@@ -1217,9 +1232,10 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
             hitl_ctx={"outlets": []}, launcher=lambda _a, _r: 0,
             resolve_repo=lambda name: repo if name == "loome" else None,
         )
-        # Must stay open (loop prevented for unchanged branch head!)
-        self.assertEqual(hitl.get(self.sr, h_lg2["id"])["status"], "open", out2)
+        # Loop prevented for unchanged branch head (never requeued or reconciled again; ops-error card migrated to ops_recovery)
         self.assertFalse(any(r.get("run_id") == "run-lg-1" for r in out2["requeued"]), out2)
+        self.assertFalse(any(r.get("run_id") == "run-lg-1" for r in out2["reconciled"]), out2)
+        self.assertEqual(hitl.get(self.sr, h_lg2["id"])["close_reason"], "migrated_ops_recovery", out2)
 
     def test_reconciler_respects_auto_continue_disabled_for_rebase_conflict(self) -> None:
         """When auto_continue.enabled is False, reconciler does not close H4 or spawn rebase agent."""
@@ -1831,6 +1847,8 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             recommended=run_outcome.ANSWER_AND_CONTINUE,
             origin={"kind": "run", "mode": "question", "run_id": "run-br-insuff"},
             gate="H6",
+            admission_class="human_reply",
+            questions=[{"question": "How should this stop proceed?"}],
             outcome={"structured": False, "outcome": None, "summary": "", "needs": []},
             work_item_id="WI-insuff1",
             run_id="run-br-insuff",
@@ -2087,8 +2105,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         }), encoding="utf-8")
         q.prep_record(SimpleNamespace(id=wi_ok_id, data=f"@{prep_file}", by="prep-bot"))
         wi_ok_loaded, _ = q.load(wi_ok_id)
-        h_wi_ok = hitl.open_item(
+        h_wi_ok = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": f"Triage {wi_ok_id}: accept, defer, decline"}],
             hitl_type="triage_decision",
             title="Triage: Improve loome CLI help",
             body="Suggested: accept P2",
@@ -2102,13 +2122,14 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
                 "prep_hash": work_items_mod.prep_hash(wi_ok_loaded["prep"]),
                 "blocked": {},
             },
-            work_item_id=wi_ok_id,
             now=NOW,
         )
 
         # 2. Blocked work_item record (e.g. needs_repro) -> MUST BE SKIPPED
-        h_wi_blocked = hitl.open_item(
+        h_wi_blocked = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": "Triage bug missing repro"}],
             hitl_type="triage_decision",
             title="Triage: Bug missing repro",
             body="Suggested: accept",
@@ -2125,8 +2146,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 2b. work_item record requiring human inputs (`origin.inputs[rec_choice]`) -> MUST BE SKIPPED
-        h_wi_inputs = hitl.open_item(
+        h_wi_inputs = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": "Triage accept missing priority"}],
             hitl_type="triage_decision",
             title="Triage: Accept missing priority",
             body="Suggested: accept (needs priority)",
@@ -2144,8 +2167,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 2c. Legacy work_item recommending irreversible `decline` or `duplicate` without payload.choice_effects -> MUST BE SKIPPED
-        h_wi_decline = hitl.open_item(
+        h_wi_decline = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": "Triage legacy decline"}],
             hitl_type="triage_decision",
             title="Triage: Legacy decline recommendation",
             body="Suggested: decline",
@@ -2160,8 +2185,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             },
             now=NOW,
         )
-        h_wi_duplicate = hitl.open_item(
+        h_wi_duplicate = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": "Triage legacy duplicate"}],
             hitl_type="triage_decision",
             title="Triage: Legacy duplicate recommendation",
             body="Suggested: duplicate",
@@ -2178,8 +2205,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 2d. work_item carrying open payload.questions without origin.inputs -> MUST BE SKIPPED
-        h_wi_questions = hitl.open_item(
+        h_wi_questions = hitl.ask_human(
             self.sr,
+            work_item_id=wi_ok_id,
+            questions=[{"question": "Confirm scope?"}],
             hitl_type="triage_decision",
             title="Triage: Accept with unanswered questions",
             body="Suggested: accept",
@@ -2211,8 +2240,11 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             subject_version=None, derived_from=[], depends_on=[],
             blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
         ))
-        h_tel = hitl.open_item(
+        h_tel = hitl.request_acceptance(
             self.sr,
+            work_item_id="cluster-br-1",
+            run_id="cluster-br-1",
+            gate="telemetry_proposal",
             hitl_type="triage_decision",
             title="Telemetry cluster: dismiss noise",
             body="Cluster proposal",
@@ -2231,8 +2263,11 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 3b. Multi-repo and unscoped telemetry_cluster proposals -> excluded from `--scope loome`
-        h_tel_multi = hitl.open_item(
+        h_tel_multi = hitl.request_acceptance(
             self.sr,
+            work_item_id="cluster-br-multi",
+            run_id="cluster-br-multi",
+            gate="telemetry_proposal",
             hitl_type="triage_decision",
             title="Telemetry cluster: cross-repo noise",
             body="Cross-repo cluster proposal",
@@ -2249,8 +2284,11 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             },
             now=NOW,
         )
-        h_tel_unscoped = hitl.open_item(
+        h_tel_unscoped = hitl.request_acceptance(
             self.sr,
+            work_item_id="cluster-br-unscoped",
+            run_id="cluster-br-unscoped",
+            gate="telemetry_proposal",
             hitl_type="triage_decision",
             title="Telemetry cluster: unscoped noise",
             body="Unscoped cluster proposal",
@@ -2269,8 +2307,11 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 3c. Structured per-choice non-reversible effect (`payload.choice_effects[rec]['reversible'] is False`) -> MUST BE SKIPPED
-        h_tel_nonrev = hitl.open_item(
+        h_tel_nonrev = hitl.request_acceptance(
             self.sr,
+            work_item_id="cluster-br-nonrev",
+            run_id="cluster-br-nonrev",
+            gate="telemetry_proposal",
             hitl_type="triage_decision",
             title="Telemetry cluster: irreversible decline",
             body="Cluster proposal with non-reversible recommended decline",
@@ -2296,8 +2337,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 4. H4 acceptance_release -> MUST BE SKIPPED (acceptance_requires_human)
-        h_h4 = hitl.open_item(
+        h_h4 = hitl.request_acceptance(
             self.sr,
+            work_item_id="WI-h4",
+            run_id="r-h4",
             hitl_type="acceptance_release",
             title="Branch ready for WI-h4",
             body="Accept branch",
@@ -2309,8 +2352,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 5. chat_thread outbound reply -> MUST BE SKIPPED (external_outbound_reply)
-        h_chat = hitl.open_item(
+        h_chat = hitl.ask_human(
             self.sr,
+            work_item_id="WI-chat",
+            questions=[{"question": "Send reply?"}],
             hitl_type="triage_decision",
             title="Reply to external thread",
             body="Outbound reply",
@@ -2321,8 +2366,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 6. failure_escalation -> MUST BE SKIPPED (failure_escalation)
-        h_fe = hitl.open_item(
+        h_fe = hitl.ask_human(
             self.sr,
+            work_item_id="WI-fe",
+            questions=[{"question": "Retry escalated failure?"}],
             hitl_type="permission_admin",
             title="Escalated failure",
             body="Diagnostician escalated",
@@ -2333,8 +2380,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 7. Unknown record_kind -> MUST FAIL CLOSED (unsupported_record_kind)
-        h_unknown_rec = hitl.open_item(
+        h_unknown_rec = hitl.ask_human(
             self.sr,
+            work_item_id="WI-unk",
+            questions=[{"question": "Approve unknown record?"}],
             hitl_type="triage_decision",
             title="Unknown record proposal",
             body="Unknown handler",
@@ -2345,8 +2394,10 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         )
 
         # 8. deferred_tool run wait -> MUST FAIL CLOSED (unsupported_run_item)
-        h_deferred = hitl.open_item(
+        h_deferred = hitl.ask_human(
             self.sr,
+            work_item_id="WI-def",
+            questions=[{"question": "Allow deferred tool?"}],
             hitl_type="permission_admin",
             title="Deferred tool wait",
             body="Approve tool call",

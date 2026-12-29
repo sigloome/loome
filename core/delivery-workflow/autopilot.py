@@ -4978,21 +4978,39 @@ def _close_obsolete(sr: Path, store: RunStore, out: dict,
                 if not legacy_code:
                     legacy_code = str((ft_rec_mig or {}).get("error_code") or (ft_rec_mig or {}).get("code") or "failure_triage").strip()
             h4_eligible = False
+            h4_stale_reconcilable = False
             if gate == "H4" and origin.get("run_id"):
                 h4_row_mig = store.get_run(origin["run_id"])
                 if h4_row_mig is not None and h4_row_mig.get("status") in ("ready", "done"):
                     h4_ap_mig = _ap(_sa(h4_row_mig))
+                    h4_aa_mig = h4_ap_mig.get("auto_accept") or {}
+                    h4_rec_code = _h4_failure_code(item)
                     if not (
                         h4_ap_mig.get("h4_recovery_requeued")
                         or h4_ap_mig.get("auto_continue_stopped")
                         or h4_ap_mig.get("auto_continue_not_resumable")
-                        or (h4_ap_mig.get("auto_accept") or {}).get("escalated_reason")
+                        or h4_aa_mig.get("escalated_reason")
                     ):
                         h4_eligible = True
+                    elif (
+                        h4_rec_code in _RECONCILABLE_STALE_CODES
+                        and _is_stale_escalated_reason(
+                            h4_aa_mig.get("escalated_reason"),
+                            h4_rec_code,
+                            escalated_generation=h4_aa_mig.get("escalated_generation"),
+                        )
+                        and not (h4_ap_mig.get("reconciler_attempts") or {}).get(h4_rec_code)
+                    ):
+                        h4_stale_reconcilable = True
             skip_h4_requeue = bool(
                 gate == "H4"
-                and h4_eligible
-                and (legacy_code in _H4_RECOVERABLE_CODES or _h4_failure_code(item) in _H4_RECOVERABLE_CODES)
+                and (
+                    h4_stale_reconcilable
+                    or (
+                        h4_eligible
+                        and (legacy_code in _H4_RECOVERABLE_CODES or _h4_failure_code(item) in _H4_RECOVERABLE_CODES)
+                    )
+                )
             )
             ft_meta = (ft_rec_mig or {}).get("meta") or {}
             is_hard_legacy = bool(
