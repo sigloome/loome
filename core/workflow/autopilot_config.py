@@ -25,8 +25,9 @@ DEFAULTS: dict[str, Any] = {
         "swap_growth_gib": 1,
         "swap_window_min": 15,
         "swap_used_max_gib": 12,
-        "load_max_per_core": 0.85,
-        "load_extreme_per_core": 2.0,
+        # D-47d31506: load-average gates disabled by default; set numeric thresholds to opt in.
+        "load_max_per_core": None,
+        "load_extreme_per_core": None,
         "cpu_pause_pct": 85.0,
         "cpu_resume_pct": 65.0,
         "cpu_consecutive_samples": 2,

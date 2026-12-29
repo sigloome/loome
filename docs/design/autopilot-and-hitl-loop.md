@@ -123,7 +123,7 @@ Phase-1 CLI: `delivery.py autopilot tick`, `delivery.py autopilot status [--json
 | Compressed memory | off (`null`; configurable as % of RAM) |
 | Swap growth | ≥ 1 GiB over 15 minutes |
 | Total swap used | ≥ 12 GiB (`swap_used_max_gib`; early sign at 75%; `null` disables) |
-| 1-minute load average per core | ≥ 0.85 × CPU cores (`load_max_per_core`; `null` disables) |
+| 1-minute load average per core | off (`null` for both `load_max_per_core` and `load_extreme_per_core` per `D-47d31506`; configurable as numeric load per core) |
 | Post-boot cooldown | uptime < 240s (`boot_cooldown_sec`; `null` or `0` disables) |
 | Memory pressure level | critical |
 

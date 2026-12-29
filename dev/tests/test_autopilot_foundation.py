@@ -532,7 +532,8 @@ class CrashProtectionAdmissionTests(TmpCase):
     def test_defaults_include_crash_protection_thresholds(self):
         cfg = autopilot_config.load(self.root)
         self.assertEqual(cfg["admission"]["swap_used_max_gib"], 12)
-        self.assertAlmostEqual(cfg["admission"]["load_max_per_core"], 0.85)
+        self.assertIsNone(cfg["admission"]["load_max_per_core"])
+        self.assertIsNone(cfg["admission"]["load_extreme_per_core"])
         self.assertEqual(cfg["admission"]["boot_cooldown_sec"], 240)
         self.assertIsNone(cfg["admission"]["compressed_max_pct_of_ram"])
 
@@ -558,7 +559,14 @@ class CrashProtectionAdmissionTests(TmpCase):
         self.assertTrue(self.check(reading(swap_used=20 * GIB), config=cfg, record=False).admit)
 
     def test_load_max_per_core_gate_unreadable_and_disable(self):
+        # D-47d31506: off by default; even extreme load admits unless configured.
+        default_cfg = autopilot_config.load(self.root)
+        self.assertTrue(
+            self.check(reading(load_1m=201.9, cpu_count=18), config=default_cfg, record=False).admit
+        )
+
         cfg = autopilot_config.load(self.root)
+        cfg["admission"]["load_max_per_core"] = 0.85
         # 18 cores * 0.85 = 15.3
         self.assertTrue(self.check(reading(load_1m=15.2, cpu_count=18), config=cfg, record=False).admit)
         d = self.check(reading(load_1m=15.3, cpu_count=18), config=cfg, record=False)
@@ -606,6 +614,8 @@ class CrashProtectionAdmissionTests(TmpCase):
                 self.assertTrue(self.check(reading(uptime_s=None), config=cfg, record=False).admit)
 
     def test_crash_protection_invalid_boundaries_fail_closed(self):
+        load_cfg = autopilot_config.load(self.root)
+        load_cfg["admission"]["load_max_per_core"] = 0.85
         for bad_read in (
             reading(load_1m=float("nan"), cpu_count=18),
             reading(load_1m=float("inf"), cpu_count=18),
@@ -614,7 +624,7 @@ class CrashProtectionAdmissionTests(TmpCase):
             reading(uptime_s=-5.0),
         ):
             with self.subTest(bad_read=bad_read):
-                d = self.check(bad_read, record=False)
+                d = self.check(bad_read, config=load_cfg, record=False)
                 self.assertFalse(d.admit)
                 self.assertIn("admission check failed", d.reasons[0])
 
@@ -866,12 +876,57 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertEqual(adm["cpu_resume_pct"], 65.0)
         self.assertEqual(adm["cpu_consecutive_samples"], 2)
         self.assertEqual(adm["cpu_step_down_pct"], 60.0)
-        self.assertEqual(adm["load_extreme_per_core"], 2.0)
+        self.assertIsNone(adm["load_extreme_per_core"])
         self.assertEqual(adm["starvation_threshold_min"], 30)
 
-    def test_load_1m_demoted_when_cpu_pct_valid(self):
-        """[WI-55bbcdff] load_1m spike admits when cpu_pct is low; extreme load >= 2.0 * cores still halts."""
+    def test_wi71bd4285_default_config_disables_load_gates(self):
+        """[WI-71bd4285] default config ignores extreme load_1m when CPU% is readable, fails closed when CPU% is unreadable, and honors explicit opt-in."""
         cfg = autopilot_config.load(self.root)
+        self.assertIsNone(cfg["admission"]["load_max_per_core"])
+        self.assertIsNone(cfg["admission"]["load_extreme_per_core"])
+
+        # (a) Extreme load_1m admits under default config when cpu_pct is below pause threshold.
+        d_extreme = self.check(
+            reading(load_1m=201.9, cpu_count=18, cpu_pct=35.0),
+            config=cfg, now=1000.0,
+        )
+        self.assertTrue(d_extreme.admit)
+        self.assertEqual(d_extreme.reasons, [])
+
+        # Unreadable CPU% (non-warmup) still fails closed cleanly under default config.
+        d_unreadable = self.check(
+            reading(cpu_pct=None, cpu_ticks=None, load_1m=1.0, cpu_count=18),
+            config=cfg, record=False, now=1060.0,
+        )
+        self.assertFalse(d_unreadable.admit)
+        self.assertIn("CPU utilization unreadable", d_unreadable.reasons)
+
+        # (b) Explicit numeric overrides still gate admission when opted in.
+        opt_in = autopilot_config.load(self.root)
+        opt_in["admission"]["load_max_per_core"] = 0.85
+        opt_in["admission"]["load_extreme_per_core"] = 2.0
+        d_opt_in_extreme = self.check(
+            reading(load_1m=36.0, cpu_count=18, cpu_pct=35.0),
+            config=opt_in, now=1120.0,
+        )
+        self.assertFalse(d_opt_in_extreme.admit)
+        self.assertTrue(any("load average 36.00" in r for r in d_opt_in_extreme.reasons))
+
+        opt_in_no_cpu = autopilot_config.load(self.root)
+        opt_in_no_cpu["admission"]["load_max_per_core"] = 0.85
+        opt_in_no_cpu["admission"]["cpu_pause_pct"] = None
+        d_opt_in_base = self.check(
+            reading(load_1m=15.3, cpu_count=18, cpu_pct=35.0),
+            config=opt_in_no_cpu, record=False, now=1180.0,
+        )
+        self.assertFalse(d_opt_in_base.admit)
+        self.assertTrue(any("load average 15.30" in r for r in d_opt_in_base.reasons))
+
+    def test_load_1m_demoted_when_cpu_pct_valid(self):
+        """[WI-55bbcdff] configured load_1m demotes to load_extreme_per_core when cpu_pct is valid."""
+        cfg = autopilot_config.load(self.root)
+        cfg["admission"]["load_max_per_core"] = 0.85
+        cfg["admission"]["load_extreme_per_core"] = 2.0
         d_spike = self.check(
             reading(load_1m=25.0, cpu_count=18, cpu_pct=40.0),
             config=cfg, now=1000.0,
@@ -899,9 +954,10 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertIn("CPU utilization unreadable", d.reasons)
 
     def test_cpu_pause_null_does_not_demote_load_and_active_pause_fails_closed(self):
-        """[WI-55bbcdff] cpu_pause_pct=None keeps load_max_per_core=0.85; active pause stays paused on None CPU."""
+        """[WI-55bbcdff] cpu_pause_pct=None keeps configured load_max_per_core=0.85; active pause stays paused on None CPU."""
         cfg_off = autopilot_config.load(self.root)
         cfg_off["admission"]["cpu_pause_pct"] = None
+        cfg_off["admission"]["load_max_per_core"] = 0.85
         # 18 cores * 0.85 = 15.3; load 20.0 MUST pause even with valid cpu_pct=30.0.
         d_off = self.check(
             reading(load_1m=20.0, cpu_count=18, cpu_pct=30.0),
@@ -999,6 +1055,7 @@ class AdmissionCpuHysteresisTests(TmpCase):
     def test_cpu_clock_skew_and_tick_wraparound(self):
         """[WI-55bbcdff] backward clock skew and counter wraparound do not cause false pauses or clear active pause."""
         cfg = autopilot_config.load(self.root)
+        cfg["admission"]["load_max_per_core"] = 0.85
         self.assertTrue(self.check(reading(cpu_ticks=[1000, 500, 8500, 0]), config=cfg, now=1000.0).admit)
         # Backward clock skew (t_now=900 < prev_t=1000) -> skips delta cleanly.
         d_skew = self.check(reading(cpu_ticks=[2000, 1000, 8500, 0], load_1m=1.0, cpu_count=18), config=cfg, now=900.0)
@@ -1156,8 +1213,9 @@ class AdmissionCpuHysteresisTests(TmpCase):
         self.assertAlmostEqual(d3.readings["cpu_pct"], 90.0)
 
     def test_legacy_reader_without_cpu_pct_preserves_load_max_per_core(self):
-        """[WI-55bbcdff] legacy reader omitting cpu_pct keeps exact load_max_per_core=0.85 behavior."""
+        """[WI-55bbcdff] legacy reader omitting cpu_pct keeps configured load_max_per_core=0.85 behavior."""
         cfg = autopilot_config.load(self.root)
+        cfg["admission"]["load_max_per_core"] = 0.85
         self.assertTrue(self.check(reading(load_1m=15.2, cpu_count=18), config=cfg, record=False).admit)
         d = self.check(reading(load_1m=15.3, cpu_count=18), config=cfg, record=False)
         self.assertFalse(d.admit)
@@ -1166,6 +1224,7 @@ class AdmissionCpuHysteresisTests(TmpCase):
     def test_throttle_attaches_bounded_sanitized_top_processes(self):
         """[WI-55bbcdff] paused decision attaches top <= 5 sanitized processes; admit does not query."""
         cfg = autopilot_config.load(self.root)
+        cfg["admission"]["load_extreme_per_core"] = 2.0
         fake_top = [
             {"pid": i, "ppid": 1, "cpu_pct": 100.0 - i, "rss_mib": 128.0,
              "name": f"/secret/path/proc{i}?token=xyz", "class": "loome_run" if i == 1 else "bogus"}

@@ -23,8 +23,9 @@ Fail closed: a reading that is None for an enabled signal is itself a pause reas
 so is an unusable reader, a bad reading type or a bad config value (optional load/uptime/
 CPU keys omitted by older custom readers are skipped when absent; unreadable CPU% stays
 paused if a CPU hysteresis pause is already active, warms up on a valid initial
-`cpu_ticks` baseline, and otherwise falls back to `load_max_per_core` when enabled with
-`load_1m` present, failing closed when that fallback is unavailable or disabled). Only a
+`cpu_ticks` baseline, and otherwise falls back to `load_max_per_core` when configured with
+`load_1m` present, failing closed when that fallback is unavailable or disabled — which is the
+default since D-47d31506). Only a
 disabled threshold (set to null in config, or 0 for boot_cooldown_sec) skips a signal.
 A run that is already running is never stopped by this module.
 """
@@ -529,9 +530,9 @@ def _evaluate(
             except OSError as exc:
                 notes.append(f"admission state not saved: {exc}")
 
-    # 1-minute load average per CPU core.
-    # Demoted to `load_extreme_per_core` only when CPU% gating is active and valid; otherwise
-    # keeps the legacy `load_max_per_core` threshold for older readers, disabled CPU%, or unreadable CPU%.
+    # 1-minute load average per CPU core (off by default per D-47d31506; opt in via config).
+    # Uses `load_extreme_per_core` when CPU% gating is active and valid; otherwise
+    # uses `load_max_per_core` for older readers, disabled CPU%, or unreadable CPU%.
     if cpu_pause is not None and cpu_signal_valid:
         load_key = "load_extreme_per_core"
         load_max = cfg.get("load_extreme_per_core")
