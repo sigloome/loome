@@ -892,10 +892,23 @@ class TestCallbackMedia(unittest.TestCase):
 
         wi_store.mutate(ref, _strip_role)
 
-        # Attaching identical bytes as role='verification' MUST fail closed
+        # Attaching identical bytes as role='verification' MUST fail closed (both API and CLI)
         with self.assertRaises(media_mod.MediaError) as ctx:
             wi_store.media_attach(ref, [str(inp_file)], role="verification")
         self.assertEqual(ctx.exception.code, "invalid")
+
+        err_buf = _io.StringIO()
+        with contextlib.redirect_stdout(err_buf):
+            rc_dup = delivery_mod.main([
+                "--db", str(db_path),
+                "work-item", "media", "attach", ref,
+                "--file", str(inp_file), "--role", "verification",
+                "--no-sync",
+            ])
+        self.assertNotEqual(rc_dup, 0)
+        err_payload = json.loads(err_buf.getvalue().strip().splitlines()[-1])
+        self.assertFalse(err_payload["ok"])
+        self.assertEqual(err_payload["error"]["code"], "invalid")
 
         # Attaching a distinct verification screenshot succeeds via CLI
         rc = delivery_mod.main([

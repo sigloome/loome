@@ -4629,7 +4629,7 @@ def main(argv=None) -> int:
         return {"usage": EXIT_USAGE, "partial": EXIT_CONFLICT}.get(exc.code, EXIT_ERROR)
     except (testing.TestsError, checks_mod.ChecksError, self_apply_mod.SelfApplyError, evolve_mod.EvolveError,
             model_tiers_mod.ModelTierError, media_mod.MediaError) as exc:
-        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})
+        emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **(getattr(exc, "extra", None) or {})}})
         return EXIT_USAGE if exc.code == "usage" else EXIT_ERROR
     except leases.LeaseError as exc:
         emit({"schema": 1, "ok": False, "error": {"code": exc.code, "message": str(exc), **exc.extra}})

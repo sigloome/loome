@@ -95,9 +95,10 @@ _HTML_MEDIA_TAG_RE = re.compile(
 
 
 class MediaError(ValueError):
-    def __init__(self, message: str, code: str = "invalid"):
+    def __init__(self, message: str, code: str = "invalid", extra: dict[str, Any] | None = None):
         super().__init__(message)
         self.code = code
+        self.extra = extra or {}
 
 
 def sniff_image_bytes(data: bytes) -> str | None:

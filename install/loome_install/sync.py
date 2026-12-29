@@ -713,8 +713,6 @@ def _sync_relay_media(
     if not has_remote and not rm_root.is_dir() and not _git_ref_exists(repo, local_ref):
         return notes, errors
 
-    pending_ids = _pending_relay_ids(state_root)
-    sent_ids = _relay_sent_ids(state_root)
     fetched_oid: str | None = _git_ref_oid(repo, remote_ref) if has_remote else None
     fetch_ok = not has_remote or not pull
 
