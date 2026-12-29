@@ -61,6 +61,10 @@ class StructuredHitlTests(unittest.TestCase):
         ro = structured_hitl.normalize_apply_status({"reasons": ["safety_paths"]}, r)
         self.assertTrue(ro["safety_paths"])
         self.assertEqual(ro["state"], "warning")
+        ro_fail = structured_hitl.normalize_apply_status({"reasons": ["check_failed"]}, r)
+        self.assertEqual(ro_fail["code"], "check_failed")
+        self.assertTrue(ro_fail["not_applied"])
+        self.assertEqual(ro_fail["state"], "not_applied")
 
         # normalize_denials preserves kind & path_class, drops missing tool, caps at 50
         den = structured_hitl.normalize_denials([

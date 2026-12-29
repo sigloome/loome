@@ -113,6 +113,8 @@ def normalize_apply_status(value: Any, redact: Callable[[Any, int], str]) -> dic
     detail = _clean_str(value.get("detail"), redact, 400)
     raw_state = _clean_str(value.get("state"), redact, 40).lower()
     reasons = [s.lower() for s in _clean_str_list(value.get("reasons"), redact, max_items=10, limit=100)]
+    if not code and reasons:
+        code = reasons[0]
     review_must_fix = bool(value.get("review_must_fix")) or code == "review_must_fix" or "review_must_fix" in reasons
     safety_paths = (
         bool(value.get("safety_paths"))
