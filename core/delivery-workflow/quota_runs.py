@@ -788,7 +788,7 @@ def _all_rejected_already_attempted(rejected: list[dict] | None) -> bool:
 
 
 def _select_pool_excluding_tried(tt: str, snap: dict | None, cfg: dict, impl_host: str | None,
-                                 now: dt.datetime, tried_exclude: set[str]) -> dict:
+                                 now: datetime.datetime, tried_exclude: set[str]) -> dict:
     """Select a pool excluding previously tried pools, falling back only when all eligible pools were tried."""
     buckets = (snap or {}).get("buckets") or []
     errors = (snap or {}).get("errors")

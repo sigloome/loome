@@ -411,14 +411,29 @@ class AutopilotPoolModelRecoveryTests(tick_tests.Base):
             "r-h6-answered", "manual", host="hosta", pool="pa", model="m-a",
             error_code="pool_disabled",
             start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile),
-                        "autopilot": {"items": [item["id"]]}},
+                        "autopilot": {"processed": "manual", "items": [item["id"]]}},
+        )
+        # Historical H6 closed by run_resumed from a prior episode must NOT block recovery on the next pool.
+        old_item = autopilot.hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Old manual run",
+            body="choose", choices=["keep folder", "save and remove"],
+            recommended="save and remove", gate="H6",
+            origin=autopilot._item_origin("r-h6-prior-episode"),
+        )
+        autopilot.hitl.close_item(self.sr, old_item["id"], reason="run_resumed", by="autopilot")
+        self.mk(
+            "r-h6-prior-episode", "manual", host="hosta", pool="pa", model="m-a",
+            error_code="pool_disabled",
+            start_args={"cwd": str(self.tmp), "task_type": "implement", "prompt_file": str(pfile),
+                        "autopilot": {"items": [old_item["id"]]}},
         )
         out = {"requeued": []}
         with mock.patch.object(autopilot, "_head_code", return_value=None):
             autopilot._pool_model_retries(self.sr, self.store(), {"resume": {"max_attempts": 3}}, sched, NOW, out)
         for rid in ("r-suppressed", "r-kept", "r-h6-answered"):
             self.assertEqual(self.row(rid)["status"], "manual", rid)
-        self.assertEqual(out["requeued"], [])
+        self.assertEqual(self.row("r-h6-prior-episode")["status"], "queued")
+        self.assertEqual([x["run_id"] for x in out["requeued"]], ["r-h6-prior-episode"])
 
     def test_diagnose_finished_clears_disabled_pool_and_forces_restart(self):
         sched = self._sched_two_pools(pa_enabled=False, pb_enabled=True)

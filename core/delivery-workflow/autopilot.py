@@ -2626,20 +2626,33 @@ def _has_alternate_enabled_pool(sr: Path, row: dict, sched_cfg: dict | None, now
     return False
 
 
+_RECOVERABLE_H6_CLOSE_REASONS = frozenset(("run_resumed", "superseded", "run_ready", "run_done", "run_failed"))
+
+
 def _has_resolved_h6_disposition(sr: Path, ap: dict) -> bool:
-    """True when a manual run has a Pre-HITL suppression, save/keep disposition, or answered/closed H6 item."""
+    """True when a manual run has a Pre-HITL suppression, save/keep disposition, or a resolved H6 for this stop."""
     if ap.get("hitl_suppressed"):
         return True
     save = ap.get("save")
     if isinstance(save, dict) and (save.get("state") in ("kept", "saved") or save.get("reason") == "keep_chosen"):
         return True
-    for item_id in ap.get("items") or ():
+    if ap.get("processed") != "manual":
+        return False
+    ids = ap.get("items") or ()
+    for item_id in reversed(ids):
         try:
             item = hitl.get(sr, item_id)
         except Exception:  # noqa: BLE001 - unreadable item conservatively blocks auto-recovery
             return True
-        if isinstance(item, dict) and item.get("gate") == "H6" and item.get("status") in ("answered", "closed", "resolved"):
-            return True
+        if not isinstance(item, dict) or item.get("gate") != "H6":
+            continue
+        if item.get("status") not in ("answered", "closed", "resolved"):
+            return False
+        if item.get("close_reason") in _RECOVERABLE_H6_CLOSE_REASONS:
+            return False
+        if item.get("answer") == run_outcome.ANSWER_AND_CONTINUE:
+            return False
+        return True
     return False
 
 
