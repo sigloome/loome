@@ -16758,7 +16758,7 @@ def _safe_env_name(raw: Any) -> tuple[str, str | None]:
     return name, None
 
 
-def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
+def _read_plugin_layers(sr: Path, *, project_root: Path | None = None) -> tuple[list[plugins.Layer], list[str]]:
     layers: list[plugins.Layer] = []
     warnings: list[str] = []
     env_name = "local"
@@ -16770,7 +16770,7 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     else:
         import config as delivery_config
         try:
-            proj_cfg = delivery_config.load()
+            proj_cfg = delivery_config.load(cwd=project_root) if project_root is not None else delivery_config.load()
             if proj_cfg.path is not None and not proj_cfg.path.is_symlink() and proj_cfg.path.is_file():
                 pdata = json.loads(proj_cfg.path.read_text(encoding="utf-8"))
                 if isinstance(pdata, dict) and "plugins" in pdata:
@@ -16830,9 +16830,13 @@ def _read_plugin_layers(sr: Path) -> tuple[list[plugins.Layer], list[str]]:
     return layers, warnings
 
 
-def _plugin_roots_and_layers(sr: Path) -> tuple[list[tuple[str, Path]], list[plugins.Layer], list[str]]:
+def _plugin_roots_and_layers(
+    sr: Path,
+    *,
+    project_root: Path | None = None,
+) -> tuple[list[tuple[str, Path]], list[plugins.Layer], list[str]]:
     adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
-    plugin_layers, warnings = _read_plugin_layers(sr)
+    plugin_layers, warnings = _read_plugin_layers(sr, project_root=project_root)
     plugin_roots: list[tuple[str, Path]] = [("adapters", adapters_dir)]
     for label, pdir in (
         ("user", Path.home() / ".loome" / "user" / "plugins"),
@@ -16869,7 +16873,7 @@ def _maintenance_phase(
     elif project_root:
         resolved_root = Path(project_root)
 
-    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr)
+    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr, project_root=resolved_root)
     res = plugins.load(plugin_roots, plugin_layers)
     load_warnings = list(layer_warnings or [])
     for prob in (getattr(res, "problems", None) or ()):
