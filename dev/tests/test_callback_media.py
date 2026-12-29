@@ -390,6 +390,247 @@ class TestCallbackMedia(unittest.TestCase):
             remote_blobs_after = sync_mod._list_tree_blobs(remote, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}")
             self.assertEqual(remote_blobs_after, {})
 
+    def test_send_draft_forwards_state_root_to_adapters(self) -> None:
+        item_ref = "WI-sd1234"
+        v1 = self._store_img(item_ref, "shot.png", VALID_PNG, role="verification")
+        descs = media_mod.list_verification_images(self.sr, item_ref, [v1])
+        cfg = {"allowed_targets": {"adapters": ["gitlab", "tapd", "dingtalk"], "repos": ["g/p", "123:bug"], "groups": ["cid1"]}}
+
+        # 1. GitLab
+        gl_seen: list[str] = []
+
+        class _GLClient:
+            def upload_file(self, *, project_id, file_path):
+                gl_seen.append(Path(file_path).name)
+                return {"markdown": "![shot](/uploads/s/shot.png)", "url": "/uploads/s/shot.png"}
+
+            def create_issue_note(self, *, project_id, issue_iid, body):
+                self.body = body
+                return {"id": 1}
+
+        gl_c = _GLClient()
+        d_gl = handoff_drafts.create_draft(
+            self.sr, adapter="gitlab", target_kind="issue", target="g/p#1",
+            body="Done", trust_zone="internal_git", media=descs, handoff_cfg=cfg,
+        )
+        res_gl = handoff_drafts.send_draft(
+            self.sr, d_gl["id"], confirm=True, sha256=d_gl["payload_sha256"],
+            sender=lambda d, dry_run=False, state_root=None: gl_handler.deliver(d, client=gl_c, dry_run=dry_run, state_root=state_root),
+            handoff_cfg=cfg,
+        )
+        self.assertTrue(res_gl["sent"])
+        self.assertEqual(gl_seen, ["shot.png"])
+        self.assertIn("![shot](/uploads/s/shot.png)", gl_c.body)
+
+        # 2. TAPD sender shim forwards state_root
+        from adapters.tapd.handoff import sender as tapd_sender
+        tapd_seen: list[str] = []
+
+        class _TapdClient:
+            def upload_image(self, *, workspace_id, options):
+                tapd_seen.append(Path(options["file_path"]).name)
+                return {"status": 1, "data": {"html_code": '<img src="/tfl/shot.png" />'}}
+
+            def create_comments(self, *, workspace_id, options):
+                self.desc = options["description"]
+                return {"id": "c1"}
+
+        tp_c = _TapdClient()
+        d_tp = handoff_drafts.create_draft(
+            self.sr, adapter="tapd", target_kind="issue", target="123:bug:45",
+            body="Fixed", trust_zone="internal_git", media=descs, handoff_cfg=cfg,
+            metadata={"target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "45"}},
+        )
+        res_tp = handoff_drafts.send_draft(
+            self.sr, d_tp["id"], confirm=True, sha256=d_tp["payload_sha256"],
+            sender=lambda d, dry_run=False, state_root=None: tapd_sender.send(d, client=tp_c, dry_run=dry_run, state_root=state_root),
+            handoff_cfg=cfg,
+        )
+        self.assertTrue(res_tp["sent"])
+        self.assertEqual(tapd_seen, ["shot.png"])
+        self.assertIn('<img src="/tfl/shot.png" />', tp_c.desc)
+
+        # 3. DingTalk bot sender via send_draft
+        dt_cmds: list[list[str]] = []
+
+        def _fake_dt_run(cmd, **kw):
+            dt_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout='{"ok": true, "processQueryKey": "k1"}', stderr="")
+
+        d_dt = handoff_drafts.create_draft(
+            self.sr, adapter="dingtalk", target_kind="group", target="cid1",
+            body="Done", trust_zone="internal_im", media=descs, handoff_cfg=cfg,
+        )
+        res_dt = handoff_drafts.send_draft(
+            self.sr, d_dt["id"], confirm=True, sha256=d_dt["payload_sha256"],
+            sender=lambda d, dry_run=False, state_root=None: dt_sender.send(
+                d, dry_run=dry_run, run_cmd=_fake_dt_run, dws_bin="dws",
+                send_mode="bot", robot_code="rob1", state_root=state_root,
+            ),
+            handoff_cfg=cfg,
+        )
+        self.assertTrue(res_dt["sent"])
+        self.assertTrue(any("--msg-type=file" in c for c in dt_cmds))
+
+    def test_autopilot_rejects_input_screenshot_reingest_and_no_att_dir_fallback(self) -> None:
+        item_ref = "WI-iso001"
+        inp = self._store_img(item_ref, "bug-input.png", VALID_PNG, role="input")
+
+        wt = self.tmp / "wt-iso"
+        wt.mkdir(parents=True)
+        # Copy identical bytes of input image into worktree and declare it in screenshots.
+        (wt / "copied-input.png").write_bytes(VALID_PNG)
+        # Also declare the input attachment filename directly (must NOT fall back to attachments dir).
+        row = {"run_id": "run-iso", "worktree": str(wt), "work_item_ref": item_ref}
+        ap = {
+            "item": {"id": item_ref, "alias": item_ref, "attachments": [inp]},
+            "outcome": {"outcome": "done", "summary": "ok", "left": [], "screenshots": ["copied-input.png", "bug-input.png"]},
+        }
+        out: dict = {"warnings": []}
+        ingested = autopilot_mod._ingest_outcome_screenshots(self.sr, row, ap, out)
+        self.assertEqual(ingested, [])
+
+    def test_draft_edit_and_normalize_fail_closed_and_origin_g1(self) -> None:
+        # _normalize_media_descriptors fails closed on missing role or role='input'
+        self.assertEqual(handoff_drafts._normalize_media_descriptors([{"name": "a.png", "item_ref": "WI-1"}]), [])
+        self.assertEqual(handoff_drafts._normalize_media_descriptors([{"name": "a.png", "item_ref": "WI-1", "role": "input"}]), [])
+        self.assertEqual(handoff_drafts._normalize_media_descriptors([{"name": "a\nb.png", "item_ref": "WI-1", "role": "verification"}]), [])
+        self.assertEqual(handoff_drafts._normalize_media_descriptors([{"name": "a.png", "item_ref": "../WI-1", "role": "verification"}]), [])
+
+        item_ref = "WI-ed1234"
+        v1 = self._store_img(item_ref, "verify.png", VALID_PNG, role="verification", alt="token=ghp_1234567890abcdefghijklmnopqrstuvwxyz")
+        desc = media_mod.list_verification_images(self.sr, item_ref, [v1])[0]
+        cfg = {"allowed_targets": {"adapters": ["gitlab"], "repos": ["g/p"]}}
+
+        # edit_draft re-scans media alt and keeps G1 dirty
+        d = handoff_drafts.create_draft(
+            self.sr, adapter="gitlab", target_kind="issue", target="g/p#1",
+            body="Done", trust_zone="internal_git", media=[desc], handoff_cfg=cfg,
+        )
+        self.assertFalse(d["g1_scan"]["clean"])
+        d_ed = handoff_drafts.edit_draft(self.sr, d["id"], body="Updated clean body", handoff_cfg=cfg)
+        self.assertFalse(d_ed["g1_scan"]["clean"])
+
+        # _dispatch_notify origin auto-send blocks secret in media.alt
+        origin_item = {"id": item_ref, "alias": item_ref, "repos": ["g/p"]}
+        cb = {"id": "cb-test", "kind": "notify", "on": ["work_item.done"], "target": "origin"}
+        entry = callbacks_mod._dispatch_notify(
+            self.sr, cb=cb, eff_mode="auto", event_name="work_item.done", idem="idem-g1-media",
+            ts="2026-12-29T00:00:00Z", item=origin_item, parent_rec=None,
+            adapter_name="dingtalk", target_kind="group", target_val="cid-1",
+            title="Done", body="All done", trust_zone="internal_im", mentions=[],
+            channel_origin={"adapter": "dingtalk", "conversation_type": "group", "conversation_id": "cid-1"},
+            media=[desc],
+            handoff_cfg={"allow_origin_targets": True},
+        )
+        self.assertEqual(entry["status"], "blocked")
+        self.assertEqual(entry["blocked_by"], "g1")
+
+    def test_relay_media_git_dir_isolation_offline_and_concurrent_hosts(self) -> None:
+        # Set up a bogus git repo for GIT_DIR hook-simulation check
+        bogus = _make_git_repo(self.tmp / "bogus-project")
+        (bogus / "file.txt").write_text("x\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(bogus), "add", "file.txt"], check=True)
+        subprocess.run(["git", "-C", str(bogus), "commit", "-m", "bogus"], check=True)
+
+        remote = _make_git_repo(self.tmp / "remote-conc.git", bare=True)
+        repo_a = _make_git_repo(self.tmp / "conc-a")
+        (repo_a / "README.md").write_text("init\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo_a), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "commit", "-m", "init"], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "remote", "add", "origin", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(repo_a), "push", "-u", "origin", "main"], check=True)
+
+        repo_b = self.tmp / "conc-b"
+        subprocess.run(["git", "clone", str(remote), str(repo_b)], check=True, capture_output=True)
+
+        sr_a = self.tmp / "sr-conc-a"
+        sr_b = self.tmp / "sr-conc-b"
+        for sr_x, rid, data in ((sr_a, "cr-hosta001", VALID_PNG), (sr_b, "cr-hostb002", VALID_PNG_2)):
+            cb = sr_x / "callbacks"
+            cb.mkdir(parents=True)
+            (cb / "relay_queue.jsonl").write_text(json.dumps({"relay_id": rid}) + "\n", encoding="utf-8")
+            d = cb / "relay_media" / rid
+            d.mkdir(parents=True)
+            (d / "verify.png").write_bytes(data)
+
+        scope_a = _FakeScope(self.tmp / "ra", sr_a)
+        scope_b = _FakeScope(self.tmp / "rb", sr_b)
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(bogus / ".git"), "GIT_WORK_TREE": str(bogus)}):
+            with mock.patch.object(sync_mod, "resolve_state_root", side_effect=lambda u: (u.state_root, False)):
+                # pull=False, push=False (pre-commit / --no-push) does not touch remote
+                _n0, e0 = sync_mod._sync_relay_media(scope_a, repo_a, export=True, pull=False, push=False)
+                self.assertEqual(e0, [])
+                self.assertFalse(sync_mod._git_ref_exists(remote, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}"))
+
+                # Host A pushes cr-hosta001 (with GIT_DIR still poisoned!)
+                _na, ea = sync_mod._sync_relay_media(scope_a, repo_a, export=True, pull=True, push=True)
+                self.assertEqual(ea, [])
+                # Host B pushes cr-hostb002 WITHOUT knowing about cr-hosta001 in its queue — must preserve both!
+                _nb, eb = sync_mod._sync_relay_media(scope_b, repo_b, export=True, pull=True, push=True)
+                self.assertEqual(eb, [])
+                blobs = sync_mod._list_tree_blobs(remote, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}")
+                self.assertIn("cr-hosta001/verify.png", blobs)
+                self.assertIn("cr-hostb002/verify.png", blobs)
+
+                # Bogus repo must be untouched
+                self.assertFalse(sync_mod._git_ref_exists(bogus, f"refs/heads/{sync_mod.RELAY_MEDIA_BRANCH}"))
+
+                # Offline remote degrades cleanly with zero errors
+                subprocess.run(
+                    ["git", "-C", str(repo_a), "remote", "set-url", "origin", str(self.tmp / "missing.git")],
+                    check=True, env=sync_mod._clean_env(),
+                )
+                n_off, e_off = sync_mod._sync_relay_media(scope_a, repo_a, export=True, pull=True, push=True)
+                self.assertEqual(e_off, [])
+                self.assertTrue(any("offline/unavailable" in n for n in n_off))
+
+    def test_gitlab_and_tapd_sanitization(self) -> None:
+        item_ref = "WI-san01"
+        v1 = self._store_img(item_ref, "ok.png", VALID_PNG, role="verification", alt="bad]alt\nnewline")
+        desc = media_mod.list_verification_images(self.sr, item_ref, [v1])[0]
+
+        class _EvilGLClient:
+            def __init__(self):
+                self.notes = []
+
+            def upload_file(self, *, project_id, file_path):
+                return {"markdown": "![x](javascript:alert(1))", "url": "javascript:alert(1)"}
+
+            def create_issue_note(self, *, project_id, issue_iid, body):
+                self.notes.append(body)
+                return {"id": 1}
+
+        egl = _EvilGLClient()
+        res_gl = gl_handler.deliver(
+            {"target": "g/p#1", "body": "Done", "media": [desc], "metadata": {"target_meta": {"project": "g/p", "iid": 1}}},
+            client=egl, state_root=self.sr,
+        )
+        self.assertEqual(res_gl["media_failed"], ["ok.png"])
+        self.assertNotIn("javascript:alert", egl.notes[0])
+
+        class _EvilTapdClient:
+            def __init__(self):
+                self.comments = []
+
+            def upload_image(self, *, workspace_id, options):
+                return {"status": 1, "data": {"html_code": "<script>alert(1)</script>"}}
+
+            def create_comments(self, *, workspace_id, options):
+                self.comments.append(options["description"])
+                return {"id": "c1"}
+
+        etp = _EvilTapdClient()
+        bad_desc = {**desc, "name": "<img onerror=1>.png"}
+        res_tp = tapd_handler.deliver(
+            {"target": "123:bug:1", "body": "Done", "media": [bad_desc],
+             "metadata": {"target_meta": {"workspace_id": "123", "entity_type": "bug", "entity_id": "1"}}},
+            client=etp, state_root=self.sr,
+        )
+        self.assertEqual(len(res_tp["media_failed"]), 1)
+        self.assertNotIn("<script>", etp.comments[0])
+        self.assertIn("&lt;img onerror=1&gt;.png", etp.comments[0])
+
 
 if __name__ == "__main__":
     unittest.main()

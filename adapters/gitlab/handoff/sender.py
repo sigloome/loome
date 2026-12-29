@@ -223,15 +223,41 @@ class GitLabRestClient:
 
     def upload_file(self, *, project_id: str, file_path: str | Path) -> dict[str, Any]:
         """Upload a local image file to GitLab (`POST /projects/:id/uploads`) via stdlib multipart/form-data."""
-        import mimetypes  # noqa: PLC0415
+        import stat  # noqa: PLC0415
         import uuid  # noqa: PLC0415
 
+        dw_dir = str(LOOME_ROOT / "core" / "delivery-workflow")
+        if dw_dir not in sys.path:
+            sys.path.append(dw_dir)
+        import media as media_mod  # noqa: PLC0415
+
         path = Path(file_path)
-        if path.is_symlink() or not path.is_file():
-            raise HandoffError(f"GitLab upload refused: {path.name} is missing or a symlink", "send_failed")
-        data = path.read_bytes()
-        mime = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-        safe_name = path.name.replace('"', "_").replace("\r", "").replace("\n", "")
+        if path.is_symlink():
+            raise HandoffError(f"GitLab upload refused: {path.name} is a symlink", "send_failed")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(str(path), flags)
+        except OSError as exc:
+            raise HandoffError(f"GitLab upload refused: cannot open {path.name}: {exc}", "send_failed") from None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > media_mod.MAX_CALLBACK_MEDIA_BYTES:
+                raise HandoffError(f"GitLab upload refused: {path.name} invalid size or type", "send_failed")
+            with os.fdopen(fd, "rb") as fh:
+                fd = -1
+                data = fh.read(media_mod.MAX_CALLBACK_MEDIA_BYTES + 1)
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if not data or len(data) > media_mod.MAX_CALLBACK_MEDIA_BYTES:
+            raise HandoffError(f"GitLab upload refused: {path.name} exceeds size limit", "send_failed")
+        mime = media_mod.sniff_image_bytes(data)
+        if mime is None:
+            raise HandoffError(f"GitLab upload refused: {path.name} failed image magic-byte check", "send_failed")
+        safe_name = "".join(
+            ch for ch in path.name
+            if ch not in ('"', "\\", ";", "\r", "\n") and ord(ch) >= 0x20 and ord(ch) != 0x7F
+        ) or "screenshot.png"
         boundary = f"----loome-{uuid.uuid4().hex}"
         parts = [
             f"--{boundary}\r\n".encode("ascii"),

@@ -598,6 +598,7 @@ def ack_relay(
             relay_id=rid,
             now_dt=now_dt,
         )
+        prune_relay_media(sr, rid)
         return {
             "relay_id": rid,
             "idempotency_key": idem,
@@ -698,4 +699,7 @@ def sync_sent_receipts_to_handoff(state_root: Path) -> int:
         )
         if not res.get("already_sent"):
             synced += 1
+        eff_rid = rid or item.get("relay_id")
+        if eff_rid:
+            prune_relay_media(sr, str(eff_rid))
     return synced

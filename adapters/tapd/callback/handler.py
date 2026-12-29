@@ -453,7 +453,11 @@ def _resolve_and_upload_media(
         if isinstance(res, dict) and str(res.get("status")) == "1":
             data = res.get("data")
             html_code = data.get("html_code") if isinstance(data, dict) else None
-            if isinstance(html_code, str) and html_code.strip():
+            if (
+                isinstance(html_code, str)
+                and html_code.strip().lower().startswith("<img ")
+                and "<script" not in html_code.lower()
+            ):
                 html_tags.append(html_code.strip())
                 uploaded.append(name)
                 continue
@@ -590,10 +594,13 @@ def deliver(
         draft, ws_int, client, state_root=state_root, relay_id=relay_id,
     )
     if media_html or media_failed:
+        import html  # noqa: PLC0415
+
         extra_parts = ["<p><b>Verification Screenshots</b></p>"]
         extra_parts.extend(media_html)
         if media_failed:
-            extra_parts.append(f"<p><i>Failed to attach screenshot(s): {', '.join(media_failed)}</i></p>")
+            escaped_failed = ", ".join(html.escape(n, quote=True) for n in media_failed)
+            extra_parts.append(f"<p><i>Failed to attach screenshot(s): {escaped_failed}</i></p>")
         body = f"{body}\n\n" + "\n".join(extra_parts)
         comment_options["description"] = body
 

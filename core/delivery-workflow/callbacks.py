@@ -1260,10 +1260,37 @@ def _resolve_auto_sender(
         client = ctx["client"]
     if client is not None:
         base_send = handoff_drafts.load_sender(loome_root or LOOME_ROOT, adapter_name)
-        return lambda d, dry_run=False, _s=base_send, _c=client: _s(d, dry_run=dry_run, client=_c)
+
+        def _client_sender(d, dry_run=False, state_root=None, _s=base_send, _c=client, **kw):
+            accepts_sr = False
+            try:
+                sig = inspect.signature(_s)
+                accepts_sr = "state_root" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_sr = False
+            extra = {"state_root": state_root} if accepts_sr and state_root is not None else {}
+            return _s(d, dry_run=dry_run, client=_c, **extra)
+
+        return _client_sender
     auto_fn = getattr(handler, "auto_deliver", None) if handler is not None else None
     if callable(auto_fn):
-        return lambda d, dry_run=False, _fn=auto_fn: _fn(d, dry_run=dry_run)
+
+        def _auto_sender(d, dry_run=False, state_root=None, _fn=auto_fn, **kw):
+            accepts_sr = False
+            try:
+                sig = inspect.signature(_fn)
+                accepts_sr = "state_root" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_sr = False
+            if accepts_sr and state_root is not None:
+                return _fn(d, dry_run=dry_run, state_root=state_root)
+            return _fn(d, dry_run=dry_run)
+
+        return _auto_sender
     return None
 
 
@@ -1753,8 +1780,13 @@ def _dispatch_notify(
         return entry
 
     norm_repos = [r.strip() for r in repos if isinstance(r, str) and r.strip()]
-    combined = handoff_drafts.combined_g1_text(title, body, mentions, draft_meta)
+    norm_media = handoff_drafts._normalize_media_descriptors(media)
+    combined = handoff_drafts.combined_g1_text(title, body, mentions, draft_meta, norm_media)
     g1 = handoff_drafts.scan_trust_zone(combined, trust_zone, handoff_cfg=handoff_cfg, repos=norm_repos)
+    if trust_zone == "public_oss" and norm_media:
+        g1["clean"] = False
+        if "public_oss_media_forbidden" not in g1["findings"]:
+            g1["findings"].append("public_oss_media_forbidden")
     g2 = handoff_drafts.check_allowlist(
         adapter_name, target_kind, target_val, handoff_cfg=handoff_cfg, channel_origin=channel_origin,
         trust_zone=trust_zone,
@@ -1846,12 +1878,12 @@ def _dispatch_notify(
         }
         if draft_meta:
             draft_shape["metadata"] = draft_meta
-        if media:
-            draft_shape["media"] = media
+        if norm_media:
+            draft_shape["media"] = norm_media
         sha = handoff_drafts.payload_hash(draft_shape)
         send_exc: Exception | None = None
         try:
-            send_res = send_fn(draft_shape, dry_run=False)
+            send_res = handoff_drafts._call_sender(send_fn, draft_shape, dry_run=False, state_root=sr)
         except handoff_drafts.HandoffError as exc:
             if exc.code not in ("adapter_missing", "client_missing") or delivery_mode == "local":
                 send_exc = exc

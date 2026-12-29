@@ -502,8 +502,10 @@ def _sniff_relay_image_bytes(data: bytes) -> bool:
 
 
 def _safe_relay_media_rel(rel: str) -> tuple[str, str] | None:
-    """Validate `<relay_id>/<filename>` strictly (no traversal, dotfiles, or non-image extensions)."""
+    """Validate `<relay_id>/<filename>` strictly (no traversal, dotfiles, control chars, or non-images)."""
     if not isinstance(rel, str) or "\x00" in rel or "\\" in rel:
+        return None
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in rel):
         return None
     parts = rel.split("/")
     if len(parts) != 2:
@@ -522,15 +524,27 @@ def _safe_relay_media_rel(rel: str) -> tuple[str, str] | None:
     return rid, name
 
 
-def _pending_relay_ids(state_root: Path) -> set[str]:
-    """Return relay_ids present in `relay_queue.jsonl` without a `sent` receipt in `relay_receipts.jsonl`."""
-    q_rows = _read_jsonl_safe(state_root / CALLBACKS_RELAY_QUEUE_REL)
+def _relay_sent_ids(state_root: Path) -> set[str]:
+    """Return relay_ids confirmed sent in `relay_receipts.jsonl` or `handoff/sent.jsonl`."""
     r_rows = _read_jsonl_safe(state_root / CALLBACKS_RELAY_RECEIPTS_REL)
     sent_ids = {
         str(r.get("relay_id") or "").strip()
         for r in r_rows
         if isinstance(r, dict) and r.get("status") == "sent" and r.get("relay_id")
     }
+    h_rows = _read_jsonl_safe(state_root / "handoff" / "sent.jsonl")
+    sent_ids.update(
+        str(r.get("relay_id") or "").strip()
+        for r in h_rows
+        if isinstance(r, dict) and r.get("relay_id")
+    )
+    return sent_ids
+
+
+def _pending_relay_ids(state_root: Path) -> set[str]:
+    """Return relay_ids present in `relay_queue.jsonl` without a confirmed `sent` receipt."""
+    q_rows = _read_jsonl_safe(state_root / CALLBACKS_RELAY_QUEUE_REL)
+    sent_ids = _relay_sent_ids(state_root)
     return {
         str(q.get("relay_id") or "").strip()
         for q in q_rows
@@ -538,42 +552,145 @@ def _pending_relay_ids(state_root: Path) -> set[str]:
     }
 
 
-def _git_has_remote(repo: Path, remote: str = "origin") -> bool:
-    p = subprocess.run(
-        ["git", "-C", str(repo), "remote", "get-url", remote],
-        capture_output=True, text=True, check=False,
+def _relay_git_env(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """Clean env for relay-media git subprocesses: strip repo-local GIT_* vars and mark ACTIVE."""
+    env = {**_clean_env(), ACTIVE: "1"}
+    env.setdefault("GIT_AUTHOR_NAME", "loome-sync")
+    env.setdefault("GIT_AUTHOR_EMAIL", "loome-sync@localhost")
+    env.setdefault("GIT_COMMITTER_NAME", "loome-sync")
+    env.setdefault("GIT_COMMITTER_EMAIL", "loome-sync@localhost")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _relay_git(repo: Path, *args: str, text: bool = True,
+               extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True, text=text, check=False,
+        env=_relay_git_env(extra_env), stdin=subprocess.DEVNULL,
     )
+
+
+def _git_has_remote(repo: Path, remote: str = "origin") -> bool:
+    p = _relay_git(repo, "remote", "get-url", remote)
     return p.returncode == 0 and bool(p.stdout.strip())
 
 
+def _git_ref_oid(repo: Path, ref: str) -> str | None:
+    p = _relay_git(repo, "rev-parse", "--verify", "--quiet", ref)
+    if p.returncode != 0:
+        return None
+    oid = p.stdout.strip()
+    return oid if oid else None
+
+
 def _git_ref_exists(repo: Path, ref: str) -> bool:
-    p = subprocess.run(
-        ["git", "-C", str(repo), "show-ref", "--verify", "--quiet", ref],
-        capture_output=True, check=False,
-    )
-    return p.returncode == 0
+    return _git_ref_oid(repo, ref) is not None
 
 
 def _list_tree_blobs(repo: Path, ref: str) -> dict[str, str]:
     """Return `{rel_path: blob_sha}` for a git ref."""
-    p = subprocess.run(
-        ["git", "-C", str(repo), "ls-tree", "-r", ref],
-        capture_output=True, text=True, check=False,
-    )
+    return {rel: sha for rel, (sha, _size) in _list_tree_blobs_sized(repo, ref).items()}
+
+
+def _list_tree_blobs_sized(repo: Path, ref: str) -> dict[str, tuple[str, int]]:
+    """Return `{rel_path: (blob_sha, byte_size)}` for a git ref using `ls-tree -r -l`."""
+    p = _relay_git(repo, "ls-tree", "-r", "-l", ref)
     if p.returncode != 0:
         return {}
-    out: dict[str, str] = {}
+    out: dict[str, tuple[str, int]] = {}
     for line in p.stdout.splitlines():
         if "\t" not in line:
             continue
         meta, rel = line.split("\t", 1)
         fields = meta.split()
-        if len(fields) == 3 and fields[1] == "blob":
-            out[rel] = fields[2]
+        if len(fields) >= 4 and fields[1] == "blob":
+            try:
+                size = int(fields[3])
+            except ValueError:
+                continue
+            out[rel] = (fields[2], size)
     return out
 
 
-def _sync_relay_media(user: Scope, repo: Path, *, export: bool = True) -> tuple[list[str], list[str]]:
+def _read_local_relay_file(fpath: Path) -> bytes | None:
+    """Read a local non-symlink regular relay media file with O_NOFOLLOW and size cap."""
+    import stat as stat_mod  # noqa: PLC0415
+
+    if fpath.is_symlink():
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(fpath), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat_mod.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > RELAY_MEDIA_MAX_BYTES:
+            return None
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            data = fh.read(RELAY_MEDIA_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if not data or len(data) > RELAY_MEDIA_MAX_BYTES or not _sniff_relay_image_bytes(data):
+        return None
+    return data
+
+
+def _is_missing_remote_ref_error(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return "couldn't find remote ref" in low or "does not appear to be a git ref" in low or "no such ref" in low
+
+
+def _build_orphan_relay_commit(repo: Path, desired_blobs: dict[str, str], local_ref: str) -> tuple[str | None, str | None]:
+    """Create a single-commit orphan tree in `local_ref` using an isolated temp GIT_INDEX_FILE."""
+    with tempfile.NamedTemporaryFile(prefix="loome-relay-media-idx-", delete=False) as tf:
+        idx_path = tf.name
+    try:
+        os.unlink(idx_path)
+        idx_env = {"GIT_INDEX_FILE": idx_path}
+        for rel, bsha in sorted(desired_blobs.items()):
+            ui = _relay_git(
+                repo, "update-index", "--add", "--cacheinfo", f"100644,{bsha},{rel}",
+                extra_env=idx_env,
+            )
+            if ui.returncode != 0:
+                return None, f"relay media update-index failed for {rel}: {ui.stderr.strip()}"
+        wt = _relay_git(repo, "write-tree", extra_env=idx_env)
+        if wt.returncode != 0 or not wt.stdout.strip():
+            return None, f"relay media write-tree failed: {wt.stderr.strip()}"
+        tree_sha = wt.stdout.strip()
+        msg = f"loome relay-media snapshot ({len(desired_blobs)} file(s))"
+        # No -p flag => strictly an orphan commit (never shares history with main).
+        ct = _relay_git(repo, "commit-tree", tree_sha, "-m", msg, extra_env=idx_env)
+        if ct.returncode != 0 or not ct.stdout.strip():
+            return None, f"relay media commit-tree failed: {ct.stderr.strip()}"
+        commit_sha = ct.stdout.strip()
+        ur = _relay_git(repo, "update-ref", local_ref, commit_sha)
+        if ur.returncode != 0:
+            return None, f"relay media update-ref failed: {ur.stderr.strip()}"
+        return commit_sha, None
+    finally:
+        try:
+            os.unlink(idx_path)
+        except OSError:
+            pass
+
+
+def _sync_relay_media(
+    user: Scope,
+    repo: Path,
+    *,
+    export: bool = True,
+    pull: bool = True,
+    push: bool = True,
+) -> tuple[list[str], list[str]]:
     """Sync `<state-root>/callbacks/relay_media/` with `env_repo`'s orphan branch `loome/relay-media`.
 
     Uses git plumbing and a temporary index file so `env_repo`'s working tree and `main` history
@@ -597,39 +714,50 @@ def _sync_relay_media(user: Scope, repo: Path, *, export: bool = True) -> tuple[
         return notes, errors
 
     pending_ids = _pending_relay_ids(state_root)
-    if has_remote:
-        fetch_res = subprocess.run(
-            ["git", "-C", str(repo), "fetch", "--no-tags", "origin",
-             f"+refs/heads/{RELAY_MEDIA_BRANCH}:{remote_ref}"],
-            capture_output=True, text=True, check=False,
+    sent_ids = _relay_sent_ids(state_root)
+    fetched_oid: str | None = _git_ref_oid(repo, remote_ref) if has_remote else None
+    fetch_ok = not has_remote or not pull
+
+    if has_remote and pull:
+        fetch_res = _relay_git(
+            repo, "fetch", "--no-tags", "origin",
+            f"+refs/heads/{RELAY_MEDIA_BRANCH}:{remote_ref}",
         )
-        # Missing remote branch is expected before any media has been relayed.
-        if fetch_res.returncode != 0 and _git_ref_exists(repo, remote_ref):
-            pass
+        if fetch_res.returncode == 0:
+            fetched_oid = _git_ref_oid(repo, remote_ref)
+            fetch_ok = True
+        elif _is_missing_remote_ref_error(fetch_res.stderr):
+            # Missing remote branch is expected before any media has been relayed.
+            fetched_oid = None
+            fetch_ok = True
+        else:
+            # Offline or network error: degrade gracefully without pushing over stale refs.
+            notes.append(f"relay media fetch skipped (offline/unavailable: {fetch_res.stderr.strip()[:120]})")
+            fetch_ok = False
 
     source_ref = remote_ref if _git_ref_exists(repo, remote_ref) else (
-        local_ref if _git_ref_exists(repo, local_ref) else None
+        None if has_remote else (local_ref if _git_ref_exists(repo, local_ref) else None)
     )
-    remote_blobs = _list_tree_blobs(repo, source_ref) if source_ref else {}
+    remote_sized = _list_tree_blobs_sized(repo, source_ref) if source_ref else {}
+    remote_blobs = {rel: sha for rel, (sha, _size) in remote_sized.items()}
 
     # 1. Materialize pending un-acked blobs from orphan branch into local relay_media/.
     pulled_count = 0
-    for rel, blob_sha in sorted(remote_blobs.items()):
+    for rel, (blob_sha, blob_size) in sorted(remote_sized.items()):
         parsed = _safe_relay_media_rel(rel)
         if parsed is None:
             continue
         rid, name = parsed
         if rid not in pending_ids:
             continue
+        if blob_size <= 0 or blob_size > RELAY_MEDIA_MAX_BYTES:
+            continue
         dest = rm_root / rid / name
         if dest.is_symlink() or dest.parent.is_symlink():
             continue
         if dest.is_file():
             continue
-        cat = subprocess.run(
-            ["git", "-C", str(repo), "cat-file", "blob", blob_sha],
-            capture_output=True, check=False,
-        )
+        cat = _relay_git(repo, "cat-file", "blob", blob_sha, text=False)
         if cat.returncode != 0:
             continue
         data = cat.stdout
@@ -662,14 +790,14 @@ def _sync_relay_media(user: Scope, repo: Path, *, export: bool = True) -> tuple[
         for child in list(rm_root.iterdir()):
             if child.is_symlink() or not child.is_dir():
                 continue
-            if child.name not in pending_ids:
+            if child.name in sent_ids or child.name not in pending_ids:
                 shutil.rmtree(child, ignore_errors=True)
 
     if not export or (not has_remote and not rm_root.is_dir() and not remote_blobs):
         return notes, errors
 
-    # 3. Collect currently pending local relay media files (≤1 MiB, valid image magic bytes).
-    desired_files: dict[str, Path] = {}
+    # 3. Collect currently pending local relay media files (O_NOFOLLOW, <=1 MiB, valid magic bytes).
+    local_blobs: dict[str, str] = {}
     if rm_root.is_dir():
         for rid_dir in sorted(rm_root.iterdir()):
             if rid_dir.is_symlink() or not rid_dir.is_dir():
@@ -682,99 +810,75 @@ def _sync_relay_media(user: Scope, repo: Path, *, export: bool = True) -> tuple[
                 rel = f"{rid_dir.name}/{fpath.name}"
                 if _safe_relay_media_rel(rel) is None:
                     continue
-                try:
-                    st = fpath.stat()
-                    if st.st_size <= 0 or st.st_size > RELAY_MEDIA_MAX_BYTES:
-                        continue
-                    data = fpath.read_bytes()
-                except OSError:
+                if _read_local_relay_file(fpath) is None:
                     continue
-                if not _sniff_relay_image_bytes(data):
-                    continue
-                desired_files[rel] = fpath
+                hp = _relay_git(repo, "hash-object", "-w", str(fpath))
+                if hp.returncode == 0 and hp.stdout.strip():
+                    local_blobs[rel] = hp.stdout.strip()
 
-    # Hash desired files to check whether orphan branch actually needs an update.
-    desired_blobs: dict[str, str] = {}
-    for rel, fpath in desired_files.items():
-        hp = subprocess.run(
-            ["git", "-C", str(repo), "hash-object", "-w", str(fpath)],
-            capture_output=True, text=True, check=False,
-        )
-        if hp.returncode == 0 and hp.stdout.strip():
-            desired_blobs[rel] = hp.stdout.strip()
+    def _merge_desired(base_remote: dict[str, str]) -> dict[str, str]:
+        merged = dict(local_blobs)
+        # Preserve ALL remote blobs unless confirmed sent (prevents clobbering other hosts' pending items).
+        for rel, bsha in base_remote.items():
+            parsed = _safe_relay_media_rel(rel)
+            if parsed is None:
+                continue
+            if parsed[0] in sent_ids:
+                continue
+            merged.setdefault(rel, bsha)
+        return merged
 
-    # Keep un-acked remote blobs we haven't pruned (in case another host pushed them while we didn't materialize).
-    for rel, bsha in remote_blobs.items():
-        parsed = _safe_relay_media_rel(rel)
-        if parsed and parsed[0] in pending_ids and rel not in desired_blobs:
-            desired_blobs[rel] = bsha
-
-    if desired_blobs == remote_blobs:
+    desired_blobs = _merge_desired(remote_blobs)
+    if desired_blobs == remote_blobs or (not desired_blobs and not remote_blobs):
         return notes, errors
 
-    if not desired_blobs and not remote_blobs:
+    commit_sha, build_err = _build_orphan_relay_commit(repo, desired_blobs, local_ref)
+    if build_err is not None or commit_sha is None:
+        if build_err:
+            errors.append(build_err)
         return notes, errors
 
-    # Build a single-commit orphan tree using an isolated temporary GIT_INDEX_FILE.
-    with tempfile.NamedTemporaryFile(prefix="loome-relay-media-idx-", delete=False) as tf:
-        idx_path = tf.name
-    try:
-        os.unlink(idx_path)
-        env = dict(os.environ)
-        env["GIT_INDEX_FILE"] = idx_path
-        for rel, bsha in sorted(desired_blobs.items()):
-            ui = subprocess.run(
-                ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"100644,{bsha},{rel}"],
-                env=env, capture_output=True, text=True, check=False,
+    if not has_remote or not push or not fetch_ok:
+        return notes, errors
+
+    # Push orphan branch with --force-with-lease (NEVER bare --force, NEVER main), one retry on lease conflict.
+    for attempt in range(2):
+        lease_arg = f"--force-with-lease=refs/heads/{RELAY_MEDIA_BRANCH}:{fetched_oid or ''}"
+        push_res = _relay_git(
+            repo, "push", lease_arg, "origin",
+            f"{local_ref}:refs/heads/{RELAY_MEDIA_BRANCH}",
+        )
+        if push_res.returncode == 0:
+            notes.append(f"pushed {len(desired_blobs)} relay media file(s) to {RELAY_MEDIA_BRANCH}")
+            break
+        if attempt == 0 and pull:
+            refetch = _relay_git(
+                repo, "fetch", "--no-tags", "origin",
+                f"+refs/heads/{RELAY_MEDIA_BRANCH}:{remote_ref}",
             )
-            if ui.returncode != 0:
-                errors.append(f"relay media update-index failed for {rel}: {ui.stderr.strip()}")
-                return notes, errors
-        wt = subprocess.run(
-            ["git", "-C", str(repo), "write-tree"],
-            env=env, capture_output=True, text=True, check=False,
-        )
-        if wt.returncode != 0 or not wt.stdout.strip():
-            errors.append(f"relay media write-tree failed: {wt.stderr.strip()}")
-            return notes, errors
-        tree_sha = wt.stdout.strip()
-        msg = f"loome relay-media snapshot ({len(desired_blobs)} file(s))"
-        # No -p flag => strictly an orphan commit (never shares history with main).
-        ct = subprocess.run(
-            ["git", "-C", str(repo), "commit-tree", tree_sha, "-m", msg],
-            env=env, capture_output=True, text=True, check=False,
-        )
-        if ct.returncode != 0 or not ct.stdout.strip():
-            errors.append(f"relay media commit-tree failed: {ct.stderr.strip()}")
-            return notes, errors
-        commit_sha = ct.stdout.strip()
-        ur = subprocess.run(
-            ["git", "-C", str(repo), "update-ref", local_ref, commit_sha],
-            capture_output=True, text=True, check=False,
-        )
-        if ur.returncode != 0:
-            errors.append(f"relay media update-ref failed: {ur.stderr.strip()}")
-            return notes, errors
-        if has_remote:
-            # Force-push ONLY the dedicated orphan branch `loome/relay-media` (NEVER main).
-            push_res = subprocess.run(
-                ["git", "-C", str(repo), "push", "--force", "origin",
-                 f"{local_ref}:refs/heads/{RELAY_MEDIA_BRANCH}"],
-                capture_output=True, text=True, check=False,
-            )
-            if push_res.returncode != 0:
-                errors.append(f"relay media push to {RELAY_MEDIA_BRANCH} failed: {push_res.stderr.strip()[-200:]}")
-            else:
-                notes.append(f"pushed {len(desired_blobs)} relay media file(s) to {RELAY_MEDIA_BRANCH}")
-    finally:
-        try:
-            os.unlink(idx_path)
-        except OSError:
-            pass
+            if refetch.returncode == 0:
+                fetched_oid = _git_ref_oid(repo, remote_ref)
+                new_remote = _list_tree_blobs(repo, remote_ref)
+                desired_blobs = _merge_desired(new_remote)
+                commit_sha, build_err = _build_orphan_relay_commit(repo, desired_blobs, local_ref)
+                if build_err is not None or commit_sha is None:
+                    if build_err:
+                        errors.append(build_err)
+                    break
+                continue
+        errors.append(f"relay media push to {RELAY_MEDIA_BRANCH} failed: {push_res.stderr.strip()[-200:]}")
+        break
     return notes, errors
 
 
-def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> tuple[bool, list[str], list[str]]:
+def _sync_person_callbacks(
+    user: Scope,
+    repo: Path,
+    *,
+    export: bool = True,
+    pull: bool = True,
+    push: bool = True,
+) -> tuple[bool, list[str], list[str]]:
     """Union-merge private callback archive/relay JSONL files between `<state-root>/callbacks/` and `env_repo`."""
     state_root = resolve_state_root(user)[0]
     state_cb_dir = state_root / CALLBACKS_DIRNAME
@@ -822,7 +926,7 @@ def _sync_person_callbacks(user: Scope, repo: Path, *, export: bool = True) -> t
     if receipts_updated or (state_root / CALLBACKS_RELAY_RECEIPTS_REL).is_file():
         errors.extend(_sync_sent_receipts_to_handoff(user, state_root))
 
-    rm_notes, rm_errors = _sync_relay_media(user, repo, export=export)
+    rm_notes, rm_errors = _sync_relay_media(user, repo, export=export, pull=pull, push=push)
     notes.extend(rm_notes)
     errors.extend(rm_errors)
 
@@ -2264,7 +2368,9 @@ def records_sync(user: Scope, *, pull_only: bool = False, no_push: bool = False,
         if person is not None:
             def _person_core(*, merge: bool = True, export: bool = True) -> tuple[bool, list[str], list[str]]:
                 ch, n, e = _records_core(user, person, "user", export=export, merge=merge)
-                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=export) if (merge or export) else (False, [], [])
+                cb_ch, cb_n, cb_e = _sync_person_callbacks(
+                    user, person, export=export, pull=(not export), push=(export and not pull_only and not no_push and cfg["push"]),
+                ) if (merge or export) else (False, [], [])
                 return (ch or cb_ch), (n + cb_n), (e + cb_e)
 
             def _person_files() -> list[str]:
@@ -2519,7 +2625,7 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
             label = USER_RECORDS if part == "user" else PROJECT_RECORDS
             n_conflicts = _conflict_count(r / label)
             if part == "user":
-                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, r, export=True)
+                cb_ch, cb_n, cb_e = _sync_person_callbacks(user, r, export=True, pull=pulling, push=pushing)
                 changed = changed or cb_ch
                 notes += cb_n
                 problems.extend(cb_e)
@@ -2584,7 +2690,7 @@ def _run_locked(source: Path, user: Scope, repo: Path | None, hook: str | None, 
                 now_ts = time.time()
                 write_records_sync_state(user, last_pull_at=now_ts, last_push_at=now_ts, last_error=None)
                 if git(r, "rev-parse", "HEAD").stdout.strip() != head_before_push:
-                    _ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=False)
+                    _ch, cb_n, cb_e = _sync_person_callbacks(user, person, export=False, pull=pulling, push=False)
                     for note in cb_n:
                         say(f"records {note}")
                     problems.extend(cb_e)

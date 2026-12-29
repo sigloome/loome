@@ -199,21 +199,39 @@ def _validate_draft_id(draft_id: str) -> str:
     return draft_id.strip()
 
 
+def _is_safe_media_name(name: str) -> bool:
+    if not name or "\x00" in name or name.startswith(".") or "/" in name or "\\" in name or ".." in name:
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
+        return False
+    return Path(name).name == name
+
+
+_SAFE_MEDIA_ITEM_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+
+
 def _normalize_media_descriptors(media: Any) -> list[dict[str, Any]]:
-    """Keep only portable verification-image descriptor fields (never raw local paths)."""
+    """Keep only portable verification-image descriptor fields (fail-closed; never raw local paths)."""
     if not isinstance(media, list) or not media:
         return []
     out: list[dict[str, Any]] = []
     for raw in media[:10]:
         if not isinstance(raw, dict):
             continue
+        # Fail closed: require explicit role == "verification" (never default missing/empty role).
+        role = str(raw.get("role") or "").strip().lower()
+        if role != "verification":
+            continue
         name = str(raw.get("name") or "").strip()
-        if not name:
+        if not _is_safe_media_name(name):
+            continue
+        raw_ref = str(raw.get("item_ref") or "").strip()
+        if raw_ref and (not _SAFE_MEDIA_ITEM_REF_RE.fullmatch(raw_ref) or ".." in raw_ref):
             continue
         desc: dict[str, Any] = {
-            "item_ref": str(raw.get("item_ref") or "").strip(),
+            "item_ref": raw_ref,
             "name": name,
-            "role": str(raw.get("role") or "verification").strip().lower(),
+            "role": "verification",
         }
         for k in ("sha256", "mime", "alt"):
             v = raw.get(k)
@@ -224,6 +242,29 @@ def _normalize_media_descriptors(media: Any) -> list[dict[str, Any]]:
             desc["bytes"] = b
         out.append(desc)
     return out
+
+
+def _call_sender(
+    send_fn: Callable[..., dict[str, Any]],
+    draft: dict[str, Any],
+    *,
+    dry_run: bool,
+    state_root: Path | None = None,
+) -> dict[str, Any]:
+    """Invoke `send_fn`, forwarding `state_root` when accepted (keeps legacy test lambdas working)."""
+    import inspect  # noqa: PLC0415
+
+    accepts_sr = False
+    try:
+        sig = inspect.signature(send_fn)
+        accepts_sr = "state_root" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_sr = False
+    if accepts_sr:
+        return send_fn(draft, dry_run=dry_run, state_root=state_root)
+    return send_fn(draft, dry_run=dry_run)
 
 
 def payload_hash(draft: dict[str, Any]) -> str:
@@ -695,10 +736,18 @@ def edit_draft(
             else:
                 draft.pop("metadata", None)
         eff_repos = repos if repos is not None else draft.get("repos")
-        combined = _g1_text(draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"))
-        draft["g1_scan"] = scan_trust_zone(
+        draft_media = draft.get("media") if isinstance(draft.get("media"), list) else []
+        combined = _g1_text(
+            draft.get("title"), draft.get("body"), draft.get("mention"), draft.get("metadata"), draft_media,
+        )
+        g1 = scan_trust_zone(
             combined, draft.get("trust_zone") or "internal_im", handoff_cfg=handoff_cfg, repos=eff_repos,
         )
+        if (draft.get("trust_zone") or "internal_im") == "public_oss" and draft_media:
+            g1["clean"] = False
+            if "public_oss_media_forbidden" not in g1["findings"]:
+                g1["findings"].append("public_oss_media_forbidden")
+        draft["g1_scan"] = g1
         draft["payload_sha256"] = payload_hash(draft)
         draft["updated_at"] = _iso_now(now_dt)
         draft["edited_by"] = by
@@ -1095,7 +1144,7 @@ def send_draft(
             if not use_relay:
                 assert send_fn is not None
                 try:
-                    preview = send_fn(draft, dry_run=True)
+                    preview = _call_sender(send_fn, draft, dry_run=True, state_root=state_root)
                     return {
                         "dry_run": True,
                         "draft_id": draft_id,
@@ -1136,7 +1185,7 @@ def send_draft(
         if not use_relay:
             assert send_fn is not None
             try:
-                send_res = send_fn(draft, dry_run=False)
+                send_res = _call_sender(send_fn, draft, dry_run=False, state_root=state_root)
             except HandoffError as exc:
                 if relay_fallback and exc.code in ("adapter_missing", "client_missing"):
                     use_relay = True

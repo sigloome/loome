@@ -3811,6 +3811,25 @@ def autopilot_hooks(a) -> dict:
             return None
         p = project()
         db_cb = data_mod.Data(a.db, no_sync=True)
+        eff_ctx = dict(ctx) if isinstance(ctx, dict) else {}
+        vshots = eff_ctx.get("verification_screenshots")
+        if isinstance(vshots, list) and vshots:
+            item_cur, _ = p["q"].load(item_id)
+            item_ref = item_cur.get("_alias") or item_cur["_id"]
+            valid_vshots = [
+                s for s in vshots
+                if isinstance(s, dict)
+                and str(s.get("role") or "").strip().lower() == "verification"
+                and media_mod.is_contained_attachment_path(sr_cb, item_ref, s.get("local_path"))
+            ]
+            if valid_vshots:
+                def _persist_vshots(cur):
+                    cur_raw = list(cur.get("attachments") or [])
+                    cur_clean = media_mod.strip_uncontained_paths(sr_cb, item_ref, cur_raw)
+                    cur["attachments"] = media_mod.merge_attachments(cur_clean, valid_vshots)
+                    cur["updated_at"] = work_items.now()
+                    return {"count": len(valid_vshots)}
+                p["q"].mutate(item_id, _persist_vshots)
         item, _ = p["q"].load(item_id)
         parent_rec = None
         parent_id = item.get("parent")
@@ -3820,7 +3839,6 @@ def autopilot_hooks(a) -> dict:
             except data_mod.DataError:
                 parent_rec = None
         eff_event = event_name
-        eff_ctx = dict(ctx) if isinstance(ctx, dict) else {}
         if eff_ctx.get("nothing_to_do"):
             # Gate status transitions on actual deployment phase (D-acbc2106).
             wi_phase = item.get("phase")

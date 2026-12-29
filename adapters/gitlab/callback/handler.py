@@ -379,6 +379,32 @@ def _build_mcp_update_args(project: str, iid: int, proposed: dict[str, Any]) -> 
     return args if len(args) > 2 else None
 
 
+def _sanitize_md_alt(text: str) -> str:
+    return "".join(ch for ch in str(text or "") if ch not in "[]\r\n" and ord(ch) >= 0x20 and ord(ch) != 0x7F).strip() or "Verification screenshot"
+
+
+def _is_safe_gitlab_url(url: str) -> bool:
+    if not isinstance(url, str) or not url:
+        return False
+    if any(ch.isspace() or ch in "()<>" or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        return False
+    return url.startswith("/") or url.startswith("https://") or url.startswith("http://")
+
+
+def _safe_gitlab_markdown(res: Any, desc: dict[str, Any], name: str) -> str | None:
+    import re  # noqa: PLC0415
+
+    alt = _sanitize_md_alt(str(desc.get("alt") or name))
+    md = res.get("markdown") if isinstance(res, dict) else (res if isinstance(res, str) else None)
+    if isinstance(md, str) and "\n" not in md and "\r" not in md:
+        m = re.fullmatch(r"!\[([^\]]*)\]\(([^)\s]+)\)", md.strip())
+        if m and _is_safe_gitlab_url(m.group(2)):
+            return f"![{_sanitize_md_alt(m.group(1) or alt)}]({m.group(2)})"
+    if isinstance(res, dict) and isinstance(res.get("url"), str) and _is_safe_gitlab_url(res["url"].strip()):
+        return f"![{alt}]({res['url'].strip()})"
+    return None
+
+
 def _resolve_and_upload_media(
     draft: dict[str, Any],
     project: str,
@@ -424,12 +450,9 @@ def _resolve_and_upload_media(
         except Exception:  # noqa: BLE001 - per-image failure degrades gracefully
             failed.append(name)
             continue
-        md = res.get("markdown") if isinstance(res, dict) else (res if isinstance(res, str) else None)
-        if not md and isinstance(res, dict) and res.get("url"):
-            alt = str(desc.get("alt") or name)
-            md = f"![{alt}]({res['url']})"
-        if isinstance(md, str) and md.strip():
-            md_lines.append(md.strip())
+        safe_md = _safe_gitlab_markdown(res, desc, name)
+        if safe_md is not None:
+            md_lines.append(safe_md)
             uploaded.append(name)
         else:
             failed.append(name)

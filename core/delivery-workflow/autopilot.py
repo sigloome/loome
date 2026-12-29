@@ -5128,7 +5128,7 @@ def _work_report(row: dict, ap: dict) -> dict | None:
 
 
 def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> list[dict]:
-    """Ingest post-fix verification screenshots declared in `.loome-result.json` before worktree removal."""
+    """Ingest post-fix verification screenshots declared in `.loome-result.json` strictly from `worktree`."""
     if ap.get("verification_screenshots_ingested"):
         return list(ap.get("verification_screenshots") or [])
     outcome = ap.get("outcome") if isinstance(ap.get("outcome"), dict) else {}
@@ -5140,7 +5140,25 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
     if not item_ref:
         return []
     wt_raw = row.get("worktree")
-    wt_root = Path(wt_raw).resolve() if isinstance(wt_raw, str) and wt_raw.strip() and Path(wt_raw).exists() else None
+    if not isinstance(wt_raw, str) or not wt_raw.strip():
+        ap["verification_screenshots_ingested"] = True
+        return []
+    wt_path = Path(wt_raw)
+    if wt_path.is_symlink() or not wt_path.is_dir():
+        ap["verification_screenshots_ingested"] = True
+        return []
+    try:
+        wt_root = wt_path.resolve(strict=True)
+    except OSError:
+        ap["verification_screenshots_ingested"] = True
+        return []
+    # Never re-ingest a file whose SHA-256 matches an existing non-verification (input) attachment.
+    input_shas: set[str] = set()
+    for att in item_info.get("attachments") or []:
+        if isinstance(att, dict) and str(att.get("role") or "input").strip().lower() != "verification":
+            sha = att.get("sha256")
+            if isinstance(sha, str) and sha.strip():
+                input_shas.add(sha.strip().lower())
     ingested: list[dict] = []
     for rel in raw_shots[:10]:
         if not isinstance(rel, str) or not rel.strip():
@@ -5149,29 +5167,27 @@ def _ingest_outcome_screenshots(sr: Path, row: dict, ap: dict, out: dict) -> lis
         if cleaned.startswith("/") or cleaned.startswith("~") or "\x00" in cleaned:
             continue
         parts = cleaned.split("/")
-        if any(p in ("", "..") for p in parts):
+        if any(p in ("", ".", "..") for p in parts):
             continue
+        cand = wt_root.joinpath(*parts)
         resolved_src: Path | None = None
-        if wt_root is not None:
-            cand = wt_root.joinpath(*parts)
-            try:
-                if not cand.is_symlink() and cand.is_file():
-                    res = cand.resolve(strict=True)
-                    if res.is_relative_to(wt_root) and all(
-                        not wt_root.joinpath(*parts[:i + 1]).is_symlink() for i in range(len(parts))
-                    ):
-                        resolved_src = res
-            except OSError:
-                resolved_src = None
+        try:
+            if not cand.is_symlink() and cand.is_file():
+                res = cand.resolve(strict=True)
+                if res.is_relative_to(wt_root) and all(
+                    not wt_root.joinpath(*parts[:i + 1]).is_symlink() for i in range(len(parts))
+                ):
+                    resolved_src = res
+        except OSError:
+            resolved_src = None
         if resolved_src is None:
-            try:
-                att_dir = media_mod.attachments_dir_for(sr, item_ref)
-                cand = att_dir / Path(cleaned).name
-                if media_mod.is_contained_attachment_path(sr, item_ref, cand):
-                    resolved_src = cand.resolve(strict=True)
-            except (OSError, media_mod.MediaError):
-                resolved_src = None
-        if resolved_src is None:
+            continue
+        read_res = media_mod._read_verified_image_bytes(resolved_src, media_mod.MAX_CALLBACK_MEDIA_BYTES)
+        if read_res is None:
+            continue
+        raw_bytes, _mime = read_res
+        import hashlib  # noqa: PLC0415
+        if hashlib.sha256(raw_bytes).hexdigest().lower() in input_shas:
             continue
         try:
             recs = media_mod.ingest_local_attachments(
@@ -9123,6 +9139,7 @@ def _settle_self_apply_result(
             sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"), reason="applied", now=cur_now,
         )
         if on_completed is not None:
+            vshots = _ingest_outcome_screenshots(sr, row, ap, out)
             try:
                 on_completed(ap["item"]["id"], "work_item.merged", {
                     "run_id": row["run_id"],
@@ -9134,6 +9151,7 @@ def _settle_self_apply_result(
                     "summary": (ap.get("outcome") or {}).get("summary"),
                     "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
                     "verified": True,
+                    **({"verification_screenshots": vshots} if vshots else {}),
                 })
             except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                 _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
@@ -9149,6 +9167,7 @@ def _settle_self_apply_result(
             sr, run_id=row["run_id"], work_item_id=row.get("work_item_ref"), reason="accepted", now=cur_now,
         )
         if on_completed is not None:
+            vshots = _ingest_outcome_screenshots(sr, row, ap, out)
             try:
                 cb_repo = (target["repo"] if len(changed) == 1
                            else ", ".join(e["name"] for e in changed))
@@ -9165,6 +9184,7 @@ def _settle_self_apply_result(
                     "summary": (ap.get("outcome") or {}).get("summary"),
                     "verification": [v for v in [accepted.get("review")] if v],
                     "verified": True,
+                    **({"verification_screenshots": vshots} if vshots else {}),
                 })
             except Exception as exc:  # noqa: BLE001 - a callback issue never blocks autopilot completion
                 _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
@@ -9493,6 +9513,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                         items, row, ap["outcome"], removed_worktree=had_dir,
                                     )["id"])
                                     if on_completed is not None:
+                                        vshots = _ingest_outcome_screenshots(sr, row, ap, out)
                                         cb_repo = (
                                             entries[0].get("name") or entries[0].get("repo")
                                             if len(entries) == 1
@@ -9509,6 +9530,7 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                                 "evidence": (ap.get("outcome") or {}).get("evidence"),
                                                 "nothing_to_do": True,
                                                 "verified": False,
+                                                **({"verification_screenshots": vshots} if vshots else {}),
                                             })
                                         except Exception as exc:  # noqa: BLE001 - a callback issue never blocks completion
                                             _log(sr, "callback_failed", run_id=row["run_id"], item=ap["item"]["id"],
@@ -10022,6 +10044,7 @@ def _settle_stranded_self_apply(
         out["applied"].append({"run_id": run_id, "sha": applied["sha"], **notes})
         _resolve_ops_recovery_for_run(sr, run_id=run_id, work_item_id=wi_ref, reason="applied", now=now)
         if on_completed is not None and (ap.get("item") or {}).get("id"):
+            vshots = _ingest_outcome_screenshots(sr, row, ap, out)
             try:
                 on_completed(ap["item"]["id"], "work_item.merged", {
                     "run_id": run_id, "repo": str(repo_path), "branch": branch,
@@ -10030,6 +10053,7 @@ def _settle_stranded_self_apply(
                     "summary": (ap.get("outcome") or {}).get("summary"),
                     "verification": [v for v in [applied.get("check"), applied.get("review")] if v],
                     "verified": True,
+                    **({"verification_screenshots": vshots} if vshots else {}),
                 })
             except Exception as exc:  # noqa: BLE001
                 _log(sr, "callback_failed", run_id=run_id, item=ap["item"]["id"],

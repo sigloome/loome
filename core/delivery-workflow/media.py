@@ -855,8 +855,10 @@ def format_media_prompt(
 
 
 def _is_safe_basename(name: str | None) -> bool:
-    """True when `name` is a single non-hidden filename with no path traversal or separators."""
+    """True when `name` is a single non-hidden filename with no path traversal, separators, or control chars."""
     if not isinstance(name, str) or not name or "\x00" in name:
+        return False
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in name):
         return False
     if name.startswith(".") or "/" in name or "\\" in name or ".." in name:
         return False
@@ -1113,11 +1115,16 @@ def _compress_image_to_limit(src_path: Path, data: bytes, max_bytes: int) -> tup
     except Exception:  # noqa: BLE001 - optional Pillow not installed or corrupt image
         pass
 
-    # Attempt 2: macOS `sips` CLI (no external dependencies)
+    # Attempt 2: macOS `sips` CLI (no external dependencies); write bytes to temp dir first to avoid TOCTOU.
     sips_bin = shutil.which("sips")
     if sips_bin:
         with tempfile.TemporaryDirectory(prefix="loome-sips-") as td:
+            in_path = Path(td) / f"input{ext if ext in CALLBACK_MEDIA_EXTENSIONS else '.img'}"
             out_path = Path(td) / "compressed.jpg"
+            try:
+                in_path.write_bytes(data)
+            except OSError:
+                return None
             for max_dim, quality in ((1600, 75), (1280, 65), (1024, 55), (800, 45)):
                 try:
                     proc = subprocess.run(
@@ -1126,7 +1133,7 @@ def _compress_image_to_limit(src_path: Path, data: bytes, max_bytes: int) -> tup
                             "-s", "format", "jpeg",
                             "-s", "formatOptions", str(quality),
                             "-Z", str(max_dim),
-                            str(src_path),
+                            str(in_path),
                             "--out", str(out_path),
                         ],
                         stdin=subprocess.DEVNULL,
@@ -1174,11 +1181,11 @@ def stage_relay_media(
         if src is None:
             skipped.append(f"{raw_name}: skipped (file missing or failed validation)")
             continue
-        try:
-            raw_data = src.read_bytes()
-        except OSError:
-            skipped.append(f"{raw_name}: skipped (unreadable)")
+        read_res = _read_verified_image_bytes(src, MAX_CALLBACK_MEDIA_BYTES)
+        if read_res is None:
+            skipped.append(f"{raw_name}: skipped (unreadable or failed image validation)")
             continue
+        raw_data, _mime = read_res
         compressed = _compress_image_to_limit(src, raw_data, max_bytes)
         if compressed is None:
             skipped.append(f"{raw_name}: skipped (exceeds {max_bytes} bytes and could not be compressed)")
