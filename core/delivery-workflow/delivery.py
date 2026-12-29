@@ -3636,15 +3636,21 @@ def _derive_hitl_scope(
         else:
             scope = "unscoped"
 
-    aliases.add(scope.lower())
+    scope_l = scope.lower()
+    aliases.add(scope_l)
     for r in repos:
         rl = r.lower()
-        # Do not attach `loome` alias to a multi-repo business item whose resolved scope is not `loome`.
-        if rl == "loome" and scope.lower() != "loome":
+        # Do not attach `loome` alias to a non-loome item, or `loome-workspace` alias to a `loome` item.
+        if rl == "loome" and scope_l != "loome":
+            continue
+        if rl == "loome-workspace" and scope_l == "loome":
             continue
         aliases.add(rl)
     if wi_project:
-        aliases.add(wi_project.lower())
+        proj_l = wi_project.lower()
+        # Do not leak workspace project aliases onto loome/loome-workspace harness items.
+        if scope_l not in ("loome", "loome-workspace") or proj_l == scope_l:
+            aliases.add(proj_l)
     return scope, aliases, str(wi_ref) if wi_ref else None, repos
 
 
@@ -3722,6 +3728,13 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
     choices = list(item.get("choices") or [])
     if choices and rec_choice not in choices:
         return False, "invalid_recommended", None
+
+    payload = item.get("payload") if isinstance(item.get("payload"), dict) else None
+    choice_effects = (payload or {}).get("choice_effects")
+    if isinstance(choice_effects, dict):
+        eff = choice_effects.get(rec_choice)
+        if isinstance(eff, dict) and eff.get("reversible") is False:
+            return False, "irreversible", None
 
     if origin.get("kind") == "record" and origin.get("record_kind") == "work_item":
         if rec_choice not in work_items.DECISIONS:

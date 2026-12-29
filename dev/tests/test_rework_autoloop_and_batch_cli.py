@@ -2040,6 +2040,33 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
             now=NOW,
         )
 
+        # 3c. Structured per-choice non-reversible effect (`payload.choice_effects[rec]['reversible'] is False`) -> MUST BE SKIPPED
+        h_tel_nonrev = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Telemetry cluster: irreversible decline",
+            body="Cluster proposal with non-reversible recommended decline",
+            choices=["accept", "decline"],
+            recommended="decline",
+            origin={
+                "kind": "record",
+                "record_kind": "telemetry_cluster",
+                "ref": "cluster-br-nonrev",
+                "cluster_key": "cluster-br-nonrev",
+                "target_repo": "loome",
+                "member_ids": [tel_res["id"]],
+                "count": 1,
+            },
+            payload={
+                "kind": "telemetry_cluster",
+                "choice_effects": {
+                    "accept": {"reversible": True},
+                    "decline": {"reversible": False},
+                },
+            },
+            now=NOW,
+        )
+
         # 4. H4 acceptance_release -> MUST BE SKIPPED (acceptance_requires_human)
         h_h4 = hitl.open_item(
             self.sr,
@@ -2109,6 +2136,7 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         skipped = {s["id"]: s["reason"] for s in ddata["skipped"]}
         self.assertEqual(skipped[h_wi_blocked["id"]], "decision_blocked:needs_repro")
         self.assertEqual(skipped[h_wi_inputs["id"]], "missing_inputs:priority")
+        self.assertEqual(skipped[h_tel_nonrev["id"]], "irreversible")
         self.assertEqual(skipped[h_h4["id"]], "acceptance_requires_human")
         self.assertEqual(skipped[h_chat["id"]], "external_outbound_reply")
         self.assertEqual(skipped[h_fe["id"]], "failure_escalation")
@@ -2143,8 +2171,49 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         self.assertEqual(sc_biz, "demo_service")
         self.assertNotIn("loome", al_biz)
 
+        # Shared workspace project must NOT leak onto loome / loome-workspace scoped items,
+        # and loome-workspace repo alias must NOT leak onto a loome-scoped item.
+        wi_shared_loome = {
+            "id": "wi-shared-loome",
+            "data": {"project": "demo-workspace", "repos": ["loome", "loome-workspace"]},
+        }
+        wi_shared_ws = {
+            "id": "wi-shared-ws",
+            "data": {"project": "demo-workspace", "repos": ["loome-workspace"]},
+        }
+        wi_shared_biz = {
+            "id": "wi-shared-biz",
+            "data": {"project": "demo-workspace", "repos": ["demo_service"]},
+        }
+        wi_map = {
+            "wi-shared-loome": wi_shared_loome,
+            "wi-shared-ws": wi_shared_ws,
+            "wi-shared-biz": wi_shared_biz,
+        }
+        sc_sl, al_sl, _, _ = delivery_mod._derive_hitl_scope(
+            {"origin": {"kind": "record", "record_kind": "work_item", "ref": "wi-shared-loome"}}, {}, wi_map,
+        )
+        self.assertEqual(sc_sl, "loome")
+        self.assertEqual(al_sl, {"loome"})
+        self.assertNotIn("demo-workspace", al_sl)
+        self.assertNotIn("loome-workspace", al_sl)
+
+        sc_sw, al_sw, _, _ = delivery_mod._derive_hitl_scope(
+            {"origin": {"kind": "record", "record_kind": "work_item", "ref": "wi-shared-ws"}}, {}, wi_map,
+        )
+        self.assertEqual(sc_sw, "loome-workspace")
+        self.assertEqual(al_sw, {"loome-workspace"})
+        self.assertNotIn("demo-workspace", al_sw)
+
+        sc_sb, al_sb, _, _ = delivery_mod._derive_hitl_scope(
+            {"origin": {"kind": "record", "record_kind": "work_item", "ref": "wi-shared-biz"}}, {}, wi_map,
+        )
+        self.assertEqual(sc_sb, "demo_service")
+        self.assertIn("demo-workspace", al_sb)
+        self.assertIn("demo_service", al_sb)
+
         for refused_id in (
-            h_wi_blocked["id"], h_wi_inputs["id"], h_h4["id"], h_chat["id"], h_fe["id"],
+            h_wi_blocked["id"], h_wi_inputs["id"], h_tel_nonrev["id"], h_h4["id"], h_chat["id"], h_fe["id"],
             h_unknown_rec["id"], h_deferred["id"], h_tel_multi["id"], h_tel_unscoped["id"],
         ):
             self.assertEqual(hitl.get(self.sr, refused_id)["status"], "open", refused_id)
