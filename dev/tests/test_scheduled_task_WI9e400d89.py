@@ -111,7 +111,8 @@ class ContractAndRegistrationTests(unittest.TestCase):
         self.assertFalse(req.write_access)
         self.assertTrue(req.restricted)
         self.assertTrue(req.disable_slash_commands)
-        self.assertEqual(req.tools, ("Read", "Grep"))
+        self.assertEqual(req.tools, ())
+        self.assertEqual(req.allowed_tools, ())
         self.assertEqual(req.timeout, 120)
 
     def test_all_four_aspect_plugins_load_and_conform(self):
@@ -209,15 +210,19 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(len(third["digest"]["items"]), 1)
 
     def test_state_transition_guards_readonly_tools_and_symlink_parent(self):
-        # DeferredTask strips non-read-only tools.
+        # DeferredTask builds a host-neutral read-only RunnerRequest (no hardcoded host tools or allowed_tools).
         dt_task = scheduled_task.DeferredTask(
             task_id="t", plugin_id="p", prompt="check",
             tools=("Read", "Bash", "Write", "Edit", "Grep"),
         )
         req = dt_task.to_runner_request()
-        self.assertEqual(req.tools, ("Read", "Grep"))
-        self.assertEqual(req.allowed_tools, ("Read", "Grep"))
+        self.assertEqual(req.tools, ())
+        self.assertEqual(req.allowed_tools, ())
         self.assertFalse(req.write_access)
+        self.assertTrue(req.restricted)
+        req_ro = dt_task.to_runner_request(read_only_tools=("read_file",))
+        self.assertEqual(req_ro.tools, ("read_file",))
+        self.assertEqual(req_ro.allowed_tools, ())
 
         # Rejecting with bool suppress_days raises usage error.
         prop = scheduled_task.Proposal("fp-guard", "doc-gardening", "Guard test")
@@ -233,6 +238,14 @@ class SchedulerTests(unittest.TestCase):
         with self.assertRaises(scheduled_task.ScheduledTaskError) as cm2:
             scheduled_task.approve_proposal(self.sr, pid, by="owner", now=self.now)
         self.assertEqual(cm2.exception.code, "invalid_state")
+
+        # Failed proposal is preserved across rescans (audit history not wiped back to pending).
+        p_fail = _StubPlugin("doc-gardening", proposals=[scheduled_task.Proposal("fp-fail-rescan", "doc-gardening", "Fail rescan")], apply_ok=False)
+        r_fail = scheduled_task.run_maintenance_cycle(self.sr, [("doc-gardening", p_fail)], now=self.now, force=True)
+        fail_pid = [it["id"] for it in r_fail["digest"]["items"] if it["fingerprint"] == "fp-fail-rescan"][0]
+        scheduled_task.approve_proposal(self.sr, fail_pid, by="owner", providers=[("doc-gardening", p_fail)], now=self.now)
+        r_fail2 = scheduled_task.run_maintenance_cycle(self.sr, [("doc-gardening", p_fail)], now=self.now, force=True)
+        self.assertFalse(any(it["id"] == fail_pid for it in r_fail2["digest"]["items"]))
 
         # max_per_tick=0 runs zero plugins.
         zero = scheduled_task.run_maintenance_cycle(

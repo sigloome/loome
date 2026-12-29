@@ -16873,7 +16873,10 @@ def _maintenance_phase(
     res = plugins.load(plugin_roots, plugin_layers)
     load_warnings = list(layer_warnings or [])
     for prob in (getattr(res, "problems", None) or ()):
-        load_warnings.append(str(prob))
+        msg = str(prob)
+        if "providers.orchestration" in msg and "'local'" in msg:
+            continue
+        load_warnings.append(msg)
     if load_warnings:
         out.setdefault("warnings", []).extend(load_warnings)
 

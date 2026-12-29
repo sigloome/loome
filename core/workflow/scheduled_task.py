@@ -111,9 +111,6 @@ class ScanFinding:
     auto_fixable: bool = False
 
 
-READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
-
-
 @dataclass(frozen=True)
 class DeferredTask:
     """Read-only analysis task to dispatch through `core/runner` when quota and load allow."""
@@ -122,20 +119,19 @@ class DeferredTask:
     plugin_id: str
     prompt: str
     cwd: Path | str = "."
-    tools: tuple[str, ...] = ("Read", "Grep", "Glob")
+    tools: tuple[str, ...] = ()
     timeout: int = 480
     findings: tuple[str, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
 
-    def to_runner_request(self, *, model: str = "") -> RunnerRequest:
-        """Build a strictly read-only, restricted `RunnerRequest`."""
-        safe_tools = tuple(t for t in self.tools if t in READ_ONLY_TOOLS) or ("Read", "Grep", "Glob")
+    def to_runner_request(self, *, model: str = "", read_only_tools: tuple[str, ...] = ()) -> RunnerRequest:
+        """Build a host-neutral read-only, restricted `RunnerRequest`."""
         return RunnerRequest(
             prompt=self.prompt,
             cwd=Path(self.cwd),
             model=model,
-            tools=safe_tools,
-            allowed_tools=safe_tools,
+            tools=tuple(read_only_tools) if read_only_tools else (),
+            allowed_tools=(),
             restricted=True,
             write_access=False,
             persist_session=False,
@@ -765,7 +761,7 @@ def run_maintenance_cycle(
                     continue
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
-                if existing and existing.get("status") in ("approved", "applied"):
+                if existing and existing.get("status") in ("approved", "applied", "failed"):
                     continue
                 if existing and existing.get("status") == "pending":
                     rec["created_at"] = existing.get("created_at", ts)
