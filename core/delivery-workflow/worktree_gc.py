@@ -1284,6 +1284,7 @@ def gc(
             sr, ts=ts, cfg=cfg, db=db, apply=apply, roots=roots,
             adapters_root=adapters_root, trasher=trasher, home=home,
             stale_days=stale_days, artifact_strip_days=artifact_strip_days,
+            delivery_cfg=delivery_cfg,
         )
     finally:
         _CMD_WRAPPER.reset(token)
@@ -1302,6 +1303,7 @@ def _gc_inner(
     home: Path | None = None,
     stale_days: float | None = None,
     artifact_strip_days: float | None = None,
+    delivery_cfg: dict | None = None,
 ) -> dict[str, Any]:
     wgc_cfg = cfg.get("worktree_gc") if isinstance(cfg.get("worktree_gc"), dict) else {}
 
