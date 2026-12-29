@@ -52,6 +52,7 @@ SAMPLES_NAME = "admission-samples.jsonl"
 STATE_NAME = "admission-state.json"
 READER_ENV = "LOOME_ADMISSION_READER"
 _PRESSURE_RANK = {"normal": 0, "warning": 1, "critical": 2}
+_THERMAL_PRESSURE_LABELS = {0: "nominal", 1: "moderate", 2: "heavy", 3: "trapping", 4: "sleeping"}
 _PROCESS_CLASSES = {"loome_self_apply", "loome_run", "loome_test", "external"}
 LOOME_ROOT = Path(__file__).resolve().parents[2]
 
@@ -66,7 +67,10 @@ class Decision:
     reasons: list[str] = field(default_factory=list)
     readings: dict[str, Any] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)  # non-pausing remarks (e.g. samples not saved)
-    max_background_slots: int | None = None  # stepped concurrency cap when CPU is elevated
+    max_background_slots: int | None = None  # stepped concurrency cap when CPU/thermal is elevated
+    level: str = "ok"  # "ok" | "throttled" | "paused"
+    safety_reasons: list[str] = field(default_factory=list)
+    throttle_reasons: list[str] = field(default_factory=list)
 
 
 def installed_readers(adapters_root: Path | None = None) -> list[Path]:
@@ -161,6 +165,7 @@ def _load_state(path: Path, notes: list[str]) -> tuple[dict[str, Any], bool]:
         "cpu_paused": False,
         "cpu_last_ticks": None,
         "cpu_last_t": None,
+        "thermal_paused": False,
     }
     if path.is_symlink() or path.parent.is_symlink():
         notes.append(f"admission state file is a symlink, ignored: {path}")
@@ -175,6 +180,7 @@ def _load_state(path: Path, notes: list[str]) -> tuple[dict[str, Any], bool]:
     if isinstance(consec, bool) or not isinstance(consec, int) or consec < 0:
         consec = 0
     paused = bool(raw.get("cpu_paused")) if isinstance(raw.get("cpu_paused"), bool) else False
+    thermal_paused = bool(raw.get("thermal_paused")) if isinstance(raw.get("thermal_paused"), bool) else False
     ticks = raw.get("cpu_last_ticks")
     if not _valid_ticks(ticks):
         ticks = None
@@ -186,6 +192,7 @@ def _load_state(path: Path, notes: list[str]) -> tuple[dict[str, Any], bool]:
         "cpu_paused": paused,
         "cpu_last_ticks": [int(v) for v in ticks] if ticks is not None else None,
         "cpu_last_t": float(last_t) if last_t is not None else None,
+        "thermal_paused": thermal_paused,
     }, False
 
 
@@ -336,12 +343,35 @@ def _pct(value: Any, name: str) -> float:
     return out
 
 
+def _pick_cpu_signal(readings: dict[str, Any]) -> tuple[str | None, float | None]:
+    """Select the primary active CPU% signal, preferring tier active residency over legacy keys."""
+    for key, label in (
+        ("top_tier_active_pct", "P-core CPU"),
+        ("p_core_pct", "P-core CPU"),
+        ("all_cpu_active_pct", "CPU"),
+        ("cpu_pct", "CPU"),
+    ):
+        raw = readings.get(key)
+        if raw is not None:
+            return label, _pct(raw, key)
+    return None, None
+
+
+def _thermal_label(level: int, readings: dict[str, Any]) -> str:
+    raw = readings.get("thermal_pressure_label")
+    if isinstance(raw, str) and raw:
+        return raw
+    return _THERMAL_PRESSURE_LABELS.get(level, f"level {level}")
+
+
 def _evaluate(
     cfg: dict[str, Any], readings: dict[str, Any], state_root: Path, t_now: float,
     record: bool, notes: list[str], out_readings: dict[str, Any] | None = None,
-) -> tuple[list[str], int | None]:
-    """Apply thresholds; returns `(reasons, max_background_slots)`. May raise on bad types."""
+    reader: Any = None,
+) -> tuple[list[str], list[str], int | None]:
+    """Apply thresholds; returns `(safety_reasons, throttle_reasons, max_background_slots)`."""
     reasons: list[str] = []
+    throttle_reasons: list[str] = []
     max_background_slots: int | None = None
     target_readings = out_readings if out_readings is not None else readings
 
@@ -426,7 +456,65 @@ def _evaluate(
                     except OSError as exc:
                         notes.append(f"swap samples not saved: {exc}")
 
-    # Real CPU% with hysteresis and stepped concurrency (optional keys when omitted by older readers).
+    # Real CPU% (elastic throttle, never a hard safety pause per D-e9f65958) and thermal pressure.
+    state_p = _state_path(state_root)
+    state_loaded = False
+    state: dict[str, Any] = {}
+    state_symlinked = False
+    state_dirty = False
+
+    def _ensure_state() -> dict[str, Any]:
+        nonlocal state_loaded, state, state_symlinked
+        if not state_loaded:
+            state, state_symlinked = _load_state(state_p, notes)
+            state_loaded = True
+        return state
+
+    tp_pause_cfg = cfg.get("thermal_pause_level")
+    tp_resume_cfg = cfg.get("thermal_resume_level")
+    tp_throttle_cfg = cfg.get("thermal_throttle_level")
+    if tp_pause_cfg is not None:
+        if isinstance(tp_pause_cfg, bool) or not isinstance(tp_pause_cfg, int) or tp_pause_cfg < 0:
+            raise ValueError(f"thermal_pause_level must be a non-negative integer or null, got {tp_pause_cfg!r}")
+    if tp_resume_cfg is not None:
+        if isinstance(tp_resume_cfg, bool) or not isinstance(tp_resume_cfg, int) or tp_resume_cfg < 0:
+            raise ValueError(f"thermal_resume_level must be a non-negative integer or null, got {tp_resume_cfg!r}")
+        if tp_pause_cfg is not None and tp_resume_cfg > tp_pause_cfg:
+            raise ValueError(
+                f"thermal_resume_level ({tp_resume_cfg}) must be <= thermal_pause_level ({tp_pause_cfg})"
+            )
+    if tp_throttle_cfg is not None:
+        if isinstance(tp_throttle_cfg, bool) or not isinstance(tp_throttle_cfg, int) or tp_throttle_cfg < 0:
+            raise ValueError(f"thermal_throttle_level must be a non-negative integer or null, got {tp_throttle_cfg!r}")
+
+    tp_raw = readings.get("thermal_pressure")
+    if tp_raw is not None:
+        if isinstance(tp_raw, bool) or not isinstance(tp_raw, int) or tp_raw < 0:
+            raise TypeError(f"thermal_pressure must be a non-negative integer, got {tp_raw!r}")
+        st = _ensure_state()
+        was_tp_paused = bool(st.get("thermal_paused", False))
+        resume_lvl = tp_resume_cfg if tp_resume_cfg is not None else (tp_pause_cfg if tp_pause_cfg is not None else 1)
+        tp_label = _thermal_label(tp_raw, readings)
+        if was_tp_paused:
+            if tp_raw <= resume_lvl:
+                st["thermal_paused"] = False
+                state_dirty = True
+            else:
+                reasons.append(
+                    f"thermal pressure is {tp_label} (level {tp_raw}, resume at <= {resume_lvl})"
+                )
+        elif tp_pause_cfg is not None and tp_raw >= tp_pause_cfg:
+            st["thermal_paused"] = True
+            state_dirty = True
+            reasons.append(
+                f"thermal pressure is {tp_label} (level {tp_raw} >= pause level {tp_pause_cfg})"
+            )
+        if not st.get("thermal_paused") and tp_throttle_cfg is not None and tp_raw >= tp_throttle_cfg:
+            throttle_reasons.append(
+                f"thermal pressure is {tp_label} (level {tp_raw} >= throttle level {tp_throttle_cfg})"
+            )
+            max_background_slots = 1
+
     cpu_pause = cfg.get("cpu_pause_pct")
     cpu_signal_valid = False
     if cpu_pause is not None:
@@ -441,14 +529,20 @@ def _evaluate(
             raise ValueError(f"cpu_consecutive_samples must be an integer >= 1, got {consec_req_cfg!r}")
         step_down_cfg = cfg.get("cpu_step_down_pct")
         step_down_pct = _pct(step_down_cfg, "cpu_step_down_pct") if step_down_cfg is not None else None
+        stale_sec_cfg = cfg.get("cpu_stale_sec", 120)
+        stale_sec = _num(stale_sec_cfg, "cpu_stale_sec") if stale_sec_cfg is not None else None
+        if stale_sec is not None and stale_sec < 0:
+            raise ValueError(f"cpu_stale_sec must be >= 0, got {stale_sec_cfg!r}")
 
-        has_cpu_keys = any(k in readings for k in ("cpu_pct", "p_core_pct", "cpu_ticks"))
-        state_p = _state_path(state_root)
-        state, state_symlinked = _load_state(state_p, notes) if has_cpu_keys else ({}, False)
-        state_dirty = False
+        has_cpu_keys = any(
+            k in readings for k in ("top_tier_active_pct", "p_core_pct", "all_cpu_active_pct", "cpu_pct", "cpu_ticks")
+        )
+        if has_cpu_keys:
+            state = _ensure_state()
 
         cpu_pct_val: float | None = None
         warming_up_ticks = False
+        stale_ticks = False
         if "cpu_ticks" in readings and readings.get("cpu_ticks") is not None:
             curr_ticks = readings.get("cpu_ticks")
             if not _valid_ticks(curr_ticks):
@@ -456,7 +550,11 @@ def _evaluate(
             curr_list = [int(v) for v in curr_ticks]
             prev_ticks = state.get("cpu_last_ticks")
             prev_t = state.get("cpu_last_t")
-            if prev_ticks is not None and (prev_t is None or t_now >= prev_t):
+            if prev_ticks is not None and prev_t is not None and stale_sec is not None and (t_now - prev_t) > stale_sec:
+                # Baseline is stale (e.g. after a long blocked tick or sleep); never average over 30m.
+                stale_ticks = True
+                notes.append(f"cpu tick baseline stale ({t_now - prev_t:.0f}s > {stale_sec:.0f}s); using fresh reading")
+            elif prev_ticks is not None and (prev_t is None or t_now >= prev_t):
                 delta_pct = _cpu_pct_from_ticks(prev_ticks, curr_list)
                 if delta_pct is not None:
                     cpu_pct_val = delta_pct
@@ -467,15 +565,34 @@ def _evaluate(
             state["cpu_last_t"] = t_now
             state_dirty = True
 
-        if cpu_pct_val is None and readings.get("cpu_pct") is not None:
-            cpu_pct_val = _pct(readings.get("cpu_pct"), "cpu_pct")
+        # Pick highest-priority active residency signal from reader; if baseline was stale and
+        # no fresh CPU percentage is present, request a short-window sample from the reader.
+        signal_label: str | None = None
+        signal_pct: float | None = None
+        for key, label in (
+            ("top_tier_active_pct", "P-core CPU"),
+            ("p_core_pct", "P-core CPU"),
+            ("all_cpu_active_pct", "CPU"),
+        ):
+            raw_sig = readings.get(key)
+            if raw_sig is not None:
+                signal_label = label
+                signal_pct = _pct(raw_sig, key)
+                break
+        if signal_pct is None:
+            if cpu_pct_val is not None:
+                signal_label, signal_pct = "CPU", cpu_pct_val
+            elif readings.get("cpu_pct") is not None:
+                signal_label, signal_pct = "CPU", _pct(readings.get("cpu_pct"), "cpu_pct")
+            elif stale_ticks and reader is not None and callable(getattr(reader, "sample_short_cpu_pct", None)):
+                try:
+                    short_pct = reader.sample_short_cpu_pct()
+                except Exception:
+                    short_pct = None
+                if short_pct is not None:
+                    signal_label, signal_pct = "CPU", _pct(short_pct, "cpu_pct")
+                    target_readings["cpu_pct"] = signal_pct
 
-        p_core_pct_val: float | None = None
-        if readings.get("p_core_pct") is not None:
-            p_core_pct_val = _pct(readings.get("p_core_pct"), "p_core_pct")
-
-        signal_pct: float | None = p_core_pct_val if p_core_pct_val is not None else cpu_pct_val
-        signal_label = "P-core CPU" if p_core_pct_val is not None else "CPU"
         cpu_signal_valid = signal_pct is not None
 
         if has_cpu_keys and signal_pct is not None:
@@ -486,19 +603,21 @@ def _evaluate(
                     new_paused, new_consec = False, 0
                 else:
                     new_paused, new_consec = True, max(consec, consec_req_cfg)
-                    reasons.append(
+                    throttle_reasons.append(
                         f"{signal_label} {signal_pct:.1f}% is above resume threshold {resume_pct:.1f}% "
-                        f"(CPU hysteresis pause)"
+                        f"(CPU throttle hysteresis)"
                     )
+                    max_background_slots = 1
             else:
                 if signal_pct >= pause_pct:
                     new_consec = consec + 1
                     if new_consec >= consec_req_cfg:
                         new_paused = True
-                        reasons.append(
+                        throttle_reasons.append(
                             f"{signal_label} {signal_pct:.1f}% is at or above {pause_pct:.1f}% "
                             f"({new_consec}/{consec_req_cfg} consecutive samples)"
                         )
+                        max_background_slots = 1
                     else:
                         new_paused = False
                         notes.append(
@@ -515,20 +634,25 @@ def _evaluate(
 
             if not new_paused and step_down_pct is not None and signal_pct >= step_down_pct:
                 max_background_slots = 1
+                throttle_reasons.append(
+                    f"{signal_label} {signal_pct:.1f}% is at or above step-down threshold {step_down_pct:.1f}%"
+                )
         elif has_cpu_keys and signal_pct is None:
             if state.get("cpu_paused"):
-                reasons.append("CPU utilization unreadable while CPU hysteresis pause is active")
+                throttle_reasons.append("CPU utilization unreadable while CPU throttle hysteresis is active")
+                max_background_slots = 1
             elif (
                 not warming_up_ticks
+                and not stale_ticks
                 and not (cfg.get("load_max_per_core") is not None and "load_1m" in readings)
             ):
                 reasons.append("CPU utilization unreadable")
 
-        if record and has_cpu_keys and state_dirty and not state_symlinked:
-            try:
-                _write_state(state_p, state)
-            except OSError as exc:
-                notes.append(f"admission state not saved: {exc}")
+    if record and state_loaded and state_dirty and not state_symlinked:
+        try:
+            _write_state(state_p, state)
+        except OSError as exc:
+            notes.append(f"admission state not saved: {exc}")
 
     # 1-minute load average per CPU core (off by default per D-47d31506; opt in via config).
     # Uses `load_extreme_per_core` when CPU% gating is active and valid; otherwise
@@ -596,7 +720,7 @@ def _evaluate(
                 reasons.append(f"memory pressure reading {pressure!r} not recognised")
             elif _PRESSURE_RANK[pressure] >= _PRESSURE_RANK[level]:
                 reasons.append(f"memory pressure is {pressure} (pause at {level})")
-    return reasons, (None if reasons else max_background_slots)
+    return reasons, throttle_reasons, (None if reasons else max_background_slots)
 
 
 def check(
@@ -623,29 +747,42 @@ def check(
         if "enabled" in cfg and not isinstance(cfg["enabled"], bool):
             raise TypeError(f"admission.enabled must be bool, got {type(cfg['enabled']).__name__}")
         if cfg.get("enabled") is False:
-            return Decision(True, [], {}, ["admission disabled"])
+            return Decision(True, [], {}, ["admission disabled"], level="ok")
         t_now = _epoch(now)
     except Exception as exc:
-        return Decision(False, [f"config unavailable: {exc}"], {})
+        msg = f"config unavailable: {exc}"
+        return Decision(False, [msg], {}, level="paused", safety_reasons=[msg])
     try:
         if reader is None:
             reader = load_reader()
         readings = _call_read(reader, state_root)
     except Exception as exc:  # fail closed: any reader problem pauses admission
-        return Decision(False, [f"reader unavailable: {exc}"], {})
+        msg = f"reader unavailable: {exc}"
+        return Decision(False, [msg], {}, level="paused", safety_reasons=[msg])
 
     notes: list[str] = []
     out_readings = dict(readings)
     try:
-        reasons, max_background_slots = _evaluate(
-            cfg, readings, state_root, t_now, record, notes, out_readings=out_readings,
+        safety_reasons, throttle_reasons, max_background_slots = _evaluate(
+            cfg, readings, state_root, t_now, record, notes, out_readings=out_readings, reader=reader,
         )
     except Exception as exc:  # bad reading types or config values
         _attach_top_processes(reader, out_readings)
-        return Decision(False, [f"admission check failed: {exc}"], out_readings, notes)
-    if reasons:
+        msg = f"admission check failed: {exc}"
+        return Decision(False, [msg], out_readings, notes, level="paused", safety_reasons=[msg])
+    if safety_reasons or throttle_reasons:
         _attach_top_processes(reader, out_readings)
-    return Decision(not reasons, reasons, out_readings, notes, max_background_slots=max_background_slots)
+    level = "paused" if safety_reasons else ("throttled" if throttle_reasons else "ok")
+    return Decision(
+        not safety_reasons,
+        safety_reasons,
+        out_readings,
+        notes,
+        max_background_slots=max_background_slots,
+        level=level,
+        safety_reasons=safety_reasons,
+        throttle_reasons=throttle_reasons,
+    )
 
 
 def read_readings(state_root: Path | str, reader: Any = None) -> dict[str, Any]:
@@ -696,17 +833,19 @@ def early_pressure(
                 growth = int(_num(swap, "swap_used")) - min(s["swap_used"] for s in kept)
                 if growth >= 0.5 * _num(growth_gib, "swap_growth_gib") * GIB:
                     signs.append(f"swap grew {_fmt_gib(growth)}, at 50% of its limit")
+        tp_throttle_cfg = cfg.get("thermal_throttle_level")
+        tp_raw = readings.get("thermal_pressure")
+        if tp_throttle_cfg is not None and tp_raw is not None:
+            if not isinstance(tp_raw, bool) and isinstance(tp_raw, int) and tp_raw >= int(tp_throttle_cfg):
+                signs.append(f"thermal pressure is {_thermal_label(tp_raw, readings)} (level {tp_raw})")
         if cfg.get("cpu_pause_pct") is not None:
             if cfg.get("enabled", True) is not False:
                 st, _symlinked = _load_state(_state_path(Path(state_root)), [])
                 if st.get("cpu_paused"):
-                    signs.append("CPU hysteresis pause is active")
-            p_raw = readings.get("p_core_pct")
-            c_raw = readings.get("cpu_pct")
-            sig_label, sig_raw = ("P-core CPU", p_raw) if p_raw is not None else ("CPU", c_raw)
+                    signs.append("CPU throttle hysteresis is active")
+            sig_label, sig_pct = _pick_cpu_signal(readings)
             step_cfg = cfg.get("cpu_step_down_pct")
-            if sig_raw is not None and step_cfg is not None:
-                sig_pct = _pct(sig_raw, "p_core_pct" if p_raw is not None else "cpu_pct")
+            if sig_pct is not None and sig_label is not None and step_cfg is not None:
                 step_pct = _pct(step_cfg, "cpu_step_down_pct")
                 if sig_pct >= step_pct:
                     signs.append(f"{sig_label} {sig_pct:.1f}% is at or above step-down threshold {step_pct:.1f}%")

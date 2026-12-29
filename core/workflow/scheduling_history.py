@@ -126,10 +126,20 @@ def _compact_host(readings: dict[str, Any] | None) -> dict[str, Any]:
         if load_1m is not None and cpu_count is not None and cpu_count > 0
         else None
     )
+    tp_label = r.get("thermal_pressure_label")
     return {
         "load_1m": load_1m,
         "cpu_count": cpu_count,
         "load_per_core": load_per_core,
+        "cpu_pct": _safe_float(r.get("cpu_pct"), 2),
+        "p_core_pct": _safe_float(r.get("p_core_pct"), 2),
+        "top_tier_active_pct": _safe_float(r.get("top_tier_active_pct"), 2),
+        "e_core_pct": _safe_float(r.get("e_core_pct"), 2),
+        "throttle_ratio": _safe_float(r.get("throttle_ratio"), 3),
+        "thermal_pressure": _safe_int(r.get("thermal_pressure")),
+        "thermal_pressure_label": str(tp_label) if isinstance(tp_label, str) and tp_label else None,
+        "soc_temp_c": _safe_float(r.get("soc_temp_c"), 2),
+        "package_watts": _safe_float(r.get("package_watts"), 2),
         "ram": _safe_int(r.get("ram")),
         "swap_used": _safe_int(r.get("swap_used")),
         "compressed": _safe_int(r.get("compressed")),
@@ -193,6 +203,8 @@ def build_record(
     started: int = 0,
     skipped: int = 0,
     quota_cap: int | None = None,
+    level: str | None = None,
+    throttle_reasons: list[str] | None = None,
 ) -> dict[str, Any]:
     """Build one compact, non-sensitive scheduling history record for an autopilot tick."""
     ts_ms = _to_epoch_ms(now)
@@ -203,6 +215,7 @@ def build_record(
     }
     total_running = sum(v["running"] for v in by_kind.values())
     total_waiting = sum(v["waiting"] for v in by_kind.values())
+    eff_level = level if level in ("ok", "throttled", "paused") else ("paused" if not admit else "ok")
     return {
         "schema": SCHEMA_VERSION,
         "timestamp": _utc_iso(ts_ms),
@@ -212,7 +225,9 @@ def build_record(
         "admission": {
             "enabled": bool(admission_enabled),
             "admit": bool(admit),
+            "level": eff_level,
             "reasons": [str(x) for x in (reasons or [])],
+            "throttle_reasons": [str(x) for x in (throttle_reasons or [])],
             "early_pressure": [str(x) for x in (early_pressure or [])],
         },
         "slot_sizing": compact_slots,
@@ -399,6 +414,7 @@ def summarize(
     total = len(records)
     admitted = 0
     paused = 0
+    throttled = 0
     early_ticks = 0
     reason_counts: Counter[str] = Counter()
     early_counts: Counter[str] = Counter()
@@ -421,6 +437,8 @@ def summarize(
             paused += 1
         else:
             admitted += 1
+            if adm.get("level") == "throttled":
+                throttled += 1
         for r in adm.get("reasons") or []:
             reason_counts[str(r)] += 1
         ep = adm.get("early_pressure") or []
@@ -498,6 +516,7 @@ def summarize(
         "admission": {
             "admitted": admitted,
             "paused": paused,
+            "throttled": throttled,
             "pause_rate": round(paused / total, 4) if total > 0 else 0.0,
             "early_pressure_ticks": early_ticks,
             "reasons": dict(reason_counts.most_common()),

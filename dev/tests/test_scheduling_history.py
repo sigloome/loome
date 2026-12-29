@@ -66,6 +66,15 @@ class SchedulingHistoryUnitTests(unittest.TestCase):
             readings={
                 "load_1m": 4.0,
                 "cpu_count": 8,
+                "cpu_pct": 88.5,
+                "p_core_pct": 95.0,
+                "top_tier_active_pct": 95.0,
+                "e_core_pct": 82.0,
+                "throttle_ratio": 0.625,
+                "thermal_pressure": 2,
+                "thermal_pressure_label": "heavy",
+                "soc_temp_c": 83.2,
+                "package_watts": 47.5,
                 "ram": 64 * GIB,
                 "swap_used": 1 * GIB,
                 "compressed": 2 * GIB,
@@ -78,6 +87,8 @@ class SchedulingHistoryUnitTests(unittest.TestCase):
             admit=True,
             reasons=[],
             early_pressure=["compressed memory 2.0 GiB is at 75% of its limit"],
+            level="throttled",
+            throttle_reasons=["thermal pressure is heavy (level 2 >= throttle level 2)"],
             slot_sizing_info={
                 "background": {
                     "mode": "auto",
@@ -101,6 +112,17 @@ class SchedulingHistoryUnitTests(unittest.TestCase):
         self.assertEqual(rec["ts_ms"], int(now.timestamp() * 1000))
         self.assertEqual(rec["source"], "autopilot_tick")
         self.assertEqual(rec["host"]["load_per_core"], 0.5)
+        self.assertEqual(rec["host"]["cpu_pct"], 88.5)
+        self.assertEqual(rec["host"]["p_core_pct"], 95.0)
+        self.assertEqual(rec["host"]["top_tier_active_pct"], 95.0)
+        self.assertEqual(rec["host"]["e_core_pct"], 82.0)
+        self.assertEqual(rec["host"]["throttle_ratio"], 0.625)
+        self.assertEqual(rec["host"]["thermal_pressure"], 2)
+        self.assertEqual(rec["host"]["thermal_pressure_label"], "heavy")
+        self.assertEqual(rec["host"]["soc_temp_c"], 83.2)
+        self.assertEqual(rec["host"]["package_watts"], 47.5)
+        self.assertEqual(rec["admission"]["level"], "throttled")
+        self.assertEqual(rec["admission"]["throttle_reasons"], ["thermal pressure is heavy (level 2 >= throttle level 2)"])
         self.assertEqual(rec["host"]["uptime_s"], 1234.6)
         self.assertEqual(rec["slot_sizing"]["background"]["event"], "grow")
         self.assertEqual(rec["slot_sizing"]["background"]["level_before"], 2)

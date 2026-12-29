@@ -28,6 +28,10 @@ DEFAULTS: dict[str, Any] = {
         # D-47d31506: load-average gates disabled by default; set numeric thresholds to opt in.
         "load_max_per_core": None,
         "load_extreme_per_core": None,
+        "thermal_pause_level": 3,
+        "thermal_resume_level": 1,
+        "thermal_throttle_level": 2,
+        "cpu_stale_sec": 120,
         "cpu_pause_pct": 85.0,
         "cpu_resume_pct": 65.0,
         "cpu_consecutive_samples": 2,

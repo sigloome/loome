@@ -12763,8 +12763,11 @@ def _admission_payload(adm_enabled: bool, decision: admission.Decision) -> dict[
     payload: dict[str, Any] = {
         "enabled": adm_enabled,
         "admit": decision.admit,
+        "level": decision.level,
         "reasons": decision.reasons,
     }
+    if decision.throttle_reasons:
+        payload["throttle_reasons"] = decision.throttle_reasons
     if decision.max_background_slots is not None:
         payload["max_background_slots"] = decision.max_background_slots
     top = decision.readings.get("top_processes") if isinstance(decision.readings, dict) else None
@@ -13082,6 +13085,8 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                     started=len(out["started"]),
                     skipped=len(out["skipped"]),
                     quota_cap=quota_cap,
+                    level=decision.level,
+                    throttle_reasons=decision.throttle_reasons,
                 )
                 scheduling_history.append_record(sr, hist_rec)
 

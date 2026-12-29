@@ -23,6 +23,9 @@ SYSCTL = "/usr/sbin/sysctl"
 PS = "/bin/ps"
 _UNITS = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3, "T": 1024 ** 4}
 _PRESSURE_LEVELS = {1: "normal", 2: "warning", 4: "critical"}
+_THERMAL_PRESSURE_LABELS = {0: "nominal", 1: "moderate", 2: "heavy", 3: "trapping", 4: "sleeping"}
+_THERMAL_NOTIFY_NAME = b"com.apple.system.thermalpressurelevel"
+_TIER_RANK = {"S": 3, "P": 2, "E": 1}
 
 # Mach host_processor_info constants.
 _PROCESSOR_CPU_LOAD_INFO = 2
@@ -32,7 +35,7 @@ _CPU_STATE_IDLE = 2
 _CPU_STATE_NICE = 3
 _CPU_STATE_MAX = 4
 
-_COLD_START_SAMPLE_S = 0.1
+_COLD_START_SAMPLE_S = 0.2
 _MACMON_TIMEOUT_S = 2.0
 _MACMON_INTERVAL_MS = 200
 _MACMON_ENV = "LOOME_MACMON_BIN"
@@ -44,7 +47,7 @@ _libc_checked = False
 
 
 def _load_libc() -> Any:
-    """Load libSystem lazily on Darwin with Mach CPU-load signatures configured."""
+    """Load libSystem lazily on Darwin with Mach CPU-load and notify signatures configured."""
     global _libc, _libc_checked
     if _libc_checked:
         return _libc
@@ -67,10 +70,67 @@ def _load_libc() -> Any:
         lib.vm_deallocate.restype = ctypes.c_int
         lib.mach_port_deallocate.argtypes = [ctypes.c_uint32, ctypes.c_uint32]
         lib.mach_port_deallocate.restype = ctypes.c_int
+        try:
+            lib.notify_register_check.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+            lib.notify_register_check.restype = ctypes.c_uint32
+            lib.notify_get_state.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_uint64)]
+            lib.notify_get_state.restype = ctypes.c_uint32
+            lib.notify_cancel.argtypes = [ctypes.c_int]
+            lib.notify_cancel.restype = ctypes.c_uint32
+        except AttributeError:
+            pass
         _libc = lib
     except (OSError, AttributeError):
         _libc = None
     return _libc
+
+
+def thermal_pressure_label(level: int | None) -> str | None:
+    """Map Darwin `com.apple.system.thermalpressurelevel` integer (0..4) to a label."""
+    if isinstance(level, bool) or not isinstance(level, int):
+        return None
+    return _THERMAL_PRESSURE_LABELS.get(level)
+
+
+def read_thermal_pressure() -> int | None:
+    """Read Darwin `com.apple.system.thermalpressurelevel` via libSystem (no subprocess, no sudo).
+
+    Returns 0 (nominal), 1 (moderate), 2 (heavy), 3 (trapping), 4 (sleeping), or None on error/non-Darwin.
+    """
+    lib = _load_libc()
+    if lib is None:
+        return None
+    try:
+        register = lib.notify_register_check
+        get_state = lib.notify_get_state
+        cancel = lib.notify_cancel
+    except AttributeError:
+        return None
+    token = ctypes.c_int(0)
+    try:
+        if register(_THERMAL_NOTIFY_NAME, ctypes.byref(token)) != 0:
+            return None
+        try:
+            state = ctypes.c_uint64(0)
+            if get_state(token, ctypes.byref(state)) != 0:
+                return None
+            return int(state.value)
+        finally:
+            cancel(token)
+    except Exception:
+        return None
+
+
+def sample_short_cpu_pct(duration_s: float = _COLD_START_SAMPLE_S) -> float | None:
+    """Take a short Mach CPU tick delta over `duration_s` seconds (for stale baseline recovery)."""
+    t1 = read_mach_cpu_ticks()
+    if t1 is None:
+        return None
+    time.sleep(max(0.01, float(duration_s)))
+    t2 = read_mach_cpu_ticks()
+    if t2 is None:
+        return None
+    return cpu_pct_from_ticks(t1, t2)
 
 
 def read_mach_cpu_ticks() -> tuple[int, int, int, int] | None:
@@ -160,11 +220,41 @@ def _finite_float(value: Any) -> float | None:
     return round(num, 2)
 
 
+def _tier_core_count(tier: dict[str, Any]) -> int:
+    cores = tier.get("cores")
+    if isinstance(cores, list) and len(cores) > 0:
+        return len(cores)
+    n_cores = tier.get("n_cores")
+    if not isinstance(n_cores, bool) and isinstance(n_cores, int) and n_cores > 0:
+        return n_cores
+    return 1
+
+
+def _tier_sort_key(tier: dict[str, Any]) -> tuple[int, float]:
+    label = str(tier.get("label") or "").upper()
+    freq = _finite_float(tier.get("freq_mhz"))
+    return (_TIER_RANK.get(label, 0), freq if freq is not None else 0.0)
+
+
+def _throttle_ratio(active_ratio: Any, scaled_ratio: Any) -> float | None:
+    if isinstance(active_ratio, bool) or not isinstance(active_ratio, (int, float)):
+        return None
+    if isinstance(scaled_ratio, bool) or not isinstance(scaled_ratio, (int, float)):
+        return None
+    active = float(active_ratio)
+    scaled = float(scaled_ratio)
+    if not (math.isfinite(active) and math.isfinite(scaled)) or active <= 0.05 or scaled < 0:
+        return None
+    return round(scaled / active, 3)
+
+
 def parse_macmon_json(text: str) -> dict[str, float]:
     """Parse one `macmon pipe` JSON sample into optional enrichment keys.
 
-    `macmon` reports CPU ratios in `[0.0, 1.0]`, temperature under `temp.cpu_temp_avg`,
-    and power in watts under `chip_power` (falling back to `all_power` / `cpu_power`).
+    Prefers `cpu_tiers[*].active_ratio` (busy residency) over `scaled_ratio` so thermal
+    throttling never inverts CPU utilization on Apple Silicon (e.g. M5 Pro S/P tiers).
+    Falls back cleanly to legacy `pcpu_active_ratio` / `ecpu_active_ratio`, and only as
+    a last resort to `pcpu_usage[1]` / `pcpu_scaled_ratio`.
     """
     raw: dict[str, Any] | None = None
     for line in reversed(text.splitlines()):
@@ -181,29 +271,72 @@ def parse_macmon_json(text: str) -> dict[str, float]:
     if raw is None:
         return {}
     out: dict[str, float] = {}
-    cpu_pct = _ratio_to_pct(raw.get("cpu_usage_pct"))
-    if cpu_pct is not None:
-        out["cpu_pct"] = cpu_pct
 
-    p_ratio: Any = None
-    p_usage = raw.get("pcpu_usage")
-    if isinstance(p_usage, list) and len(p_usage) >= 2:
-        p_ratio = p_usage[1]
-    elif raw.get("pcpu_scaled_ratio") is not None:
-        p_ratio = raw.get("pcpu_scaled_ratio")
-    p_pct = _ratio_to_pct(p_ratio)
-    if p_pct is not None:
-        out["p_core_pct"] = p_pct
+    raw_tiers = raw.get("cpu_tiers")
+    valid_tiers = (
+        [t for t in raw_tiers if isinstance(t, dict) and _ratio_to_pct(t.get("active_ratio")) is not None]
+        if isinstance(raw_tiers, list)
+        else []
+    )
+    if valid_tiers:
+        ordered = sorted(valid_tiers, key=_tier_sort_key, reverse=True)
+        top = ordered[0]
+        top_pct = _ratio_to_pct(top.get("active_ratio"))
+        if top_pct is not None:
+            out["top_tier_active_pct"] = top_pct
+            out["p_core_pct"] = top_pct
+        tr = _throttle_ratio(top.get("active_ratio"), top.get("scaled_ratio"))
+        if tr is not None:
+            out["throttle_ratio"] = tr
+        if len(ordered) >= 2:
+            lower_pct = _ratio_to_pct(ordered[-1].get("active_ratio"))
+            if lower_pct is not None:
+                out["e_core_pct"] = lower_pct
+        weighted_sum = 0.0
+        total_cores = 0
+        for tier in ordered:
+            count = _tier_core_count(tier)
+            weighted_sum += float(tier["active_ratio"]) * count
+            total_cores += count
+        if total_cores > 0:
+            all_pct = _ratio_to_pct(weighted_sum / total_cores)
+            if all_pct is not None:
+                out["all_cpu_active_pct"] = all_pct
+                out["cpu_pct"] = all_pct
+    else:
+        cpu_ratio = raw.get("cpu_active_ratio")
+        cpu_pct = _ratio_to_pct(cpu_ratio)
+        if cpu_pct is not None:
+            out["all_cpu_active_pct"] = cpu_pct
+            out["cpu_pct"] = cpu_pct
+        else:
+            legacy_cpu = _ratio_to_pct(raw.get("cpu_usage_pct"))
+            if legacy_cpu is not None:
+                out["cpu_pct"] = legacy_cpu
 
-    e_ratio: Any = None
-    e_usage = raw.get("ecpu_usage")
-    if isinstance(e_usage, list) and len(e_usage) >= 2:
-        e_ratio = e_usage[1]
-    elif raw.get("ecpu_scaled_ratio") is not None:
-        e_ratio = raw.get("ecpu_scaled_ratio")
-    e_pct = _ratio_to_pct(e_ratio)
-    if e_pct is not None:
-        out["e_core_pct"] = e_pct
+        p_active = raw.get("pcpu_active_ratio")
+        p_scaled = raw.get("pcpu_scaled_ratio")
+        p_usage = raw.get("pcpu_usage")
+        if p_scaled is None and isinstance(p_usage, list) and len(p_usage) >= 2:
+            p_scaled = p_usage[1]
+        p_ratio = p_active if _ratio_to_pct(p_active) is not None else p_scaled
+        p_pct = _ratio_to_pct(p_ratio)
+        if p_pct is not None:
+            out["p_core_pct"] = p_pct
+            out["top_tier_active_pct"] = p_pct
+        tr = _throttle_ratio(p_active, p_scaled)
+        if tr is not None:
+            out["throttle_ratio"] = tr
+
+        e_active = raw.get("ecpu_active_ratio")
+        e_scaled = raw.get("ecpu_scaled_ratio")
+        e_usage = raw.get("ecpu_usage")
+        if e_scaled is None and isinstance(e_usage, list) and len(e_usage) >= 2:
+            e_scaled = e_usage[1]
+        e_ratio = e_active if _ratio_to_pct(e_active) is not None else e_scaled
+        e_pct = _ratio_to_pct(e_ratio)
+        if e_pct is not None:
+            out["e_core_pct"] = e_pct
 
     temp = raw.get("temp")
     if isinstance(temp, dict):
@@ -514,6 +647,8 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
     if cpu_pct is None and "cpu_pct" in macmon:
         cpu_pct = macmon["cpu_pct"]
 
+    thermal_pressure = read_thermal_pressure()
+    xcpm_thermal = _sub(parse_int, SYSCTL, "-n", "machdep.xcpm.cpu_thermal_level")
     result: dict[str, Any] = {
         "disk_free": free,
         "disk_total": total,
@@ -528,9 +663,11 @@ def read(state_root: str | Path | None = None) -> dict[str, Any]:
         "cpu_pct": cpu_pct,
         "p_core_count": _sub(parse_int, SYSCTL, "-n", "hw.perflevel0.logicalcpu"),
         "e_core_count": _sub(parse_int, SYSCTL, "-n", "hw.perflevel1.logicalcpu"),
-        "thermal_level": _sub(parse_int, SYSCTL, "-n", "machdep.xcpm.cpu_thermal_level"),
+        "thermal_level": xcpm_thermal if xcpm_thermal is not None else thermal_pressure,
+        "thermal_pressure": thermal_pressure,
+        "thermal_pressure_label": thermal_pressure_label(thermal_pressure),
     }
-    for key in ("p_core_pct", "e_core_pct", "soc_temp_c", "package_watts"):
+    for key in ("top_tier_active_pct", "all_cpu_active_pct", "p_core_pct", "e_core_pct", "throttle_ratio", "soc_temp_c", "package_watts"):
         if key in macmon:
             result[key] = macmon[key]
     return result
