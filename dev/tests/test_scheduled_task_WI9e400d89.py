@@ -438,6 +438,37 @@ class AutopilotMaintenancePhaseTests(unittest.TestCase):
                 self.assertTrue(out2["maintenance"]["enabled"])
                 self.assertEqual(out2["maintenance"]["providers"], 0)
 
+                # End-to-end chain test: real decision-manager plugin reading multi-revision records.loome.jsonl.
+                loome_dir = proj / ".loome"
+                loome_dir.mkdir(parents=True, exist_ok=True)
+                jsonl_lines = [
+                    # Old revision (missing labels/user_words) must be ignored in favor of head!
+                    json.dumps({"type": "version", "hash": "h-old", "id": "dec-1", "kind": "decision", "data": {"status": "decided", "question": "Which db?"}}),
+                    # Current head revision (complete labels & user_words) -> zero findings for dec-1.
+                    json.dumps({"type": "version", "hash": "h-cur", "id": "dec-1", "kind": "decision", "data": {"status": "decided", "type": "technical", "scope": "project", "question": "Which db?", "user_words": "use sqlite"}}),
+                    json.dumps({"type": "head", "id": "dec-1", "kind": "decision", "alias": "D-1", "head": "h-cur"}),
+                    # Second decision missing user_words -> triggers finding & digest entry.
+                    json.dumps({"type": "version", "hash": "h-2", "id": "dec-2", "kind": "decision", "data": {"status": "decided", "type": "product", "scope": "project", "question": "UI layout?"}}),
+                    json.dumps({"type": "head", "id": "dec-2", "kind": "decision", "alias": "D-2", "head": "h-2"}),
+                ]
+                (loome_dir / "records.loome.jsonl").write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+                proj_cfg_file = root / "project.json"
+                proj_cfg_file.write_text(json.dumps({"plugins": {"enabled": ["decision-manager"]}}), encoding="utf-8")
+                os.environ["LOOME_PROJECT_CONFIG"] = str(proj_cfg_file)
+                os.environ["LOOME_ADAPTERS_ROOT"] = str(Path(__file__).resolve().parents[2] / "adapters")
+                out3: dict = {}
+                cfg3 = {**autopilot_config.DEFAULTS, "maintenance": {"enabled": True, "max_per_tick": 4}}
+                autopilot_mod._maintenance_phase(
+                    sr, store, cfg3, admission.Decision(True), None, now, out3, lambda: proj
+                )
+                self.assertTrue(out3["maintenance"]["enabled"])
+                self.assertTrue(any(r["plugin_id"] == "decision-manager" for r in out3["maintenance"]["ran"]), out3["maintenance"])
+                digest = scheduled_task.load_digest(sr)
+                titles = [it["title"] for it in digest.get("items", [])]
+                self.assertTrue(any("D-2" in t for t in titles), titles)
+                self.assertFalse(any("D-1" in t for t in titles), titles)
+                os.environ["LOOME_ADAPTERS_ROOT"] = str(empty_adapters)
+
                 # Invalid maintenance config sub-fields are rejected by autopilot_config.load().
                 cfg_path = autopilot_config.config_path(sr)
                 cfg_path.parent.mkdir(parents=True, exist_ok=True)

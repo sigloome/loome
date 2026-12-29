@@ -8,7 +8,10 @@ duplicate normalized questions across active `decided` records.
 from __future__ import annotations
 
 import hashlib
+import json
+import os
 import re
+from pathlib import Path
 from typing import Any
 
 from core.workflow.scheduled_task import (
@@ -64,21 +67,49 @@ class DecisionManagerPlugin:
         proj = extra.get("project_root") or getattr(ctx, "project_root", None)
         if not proj:
             return []
-        import json as _json
         rec_path = Path(proj) / ".loome" / "records.loome.jsonl"
         if rec_path.parent.is_symlink() or rec_path.is_symlink() or not rec_path.is_file():
             return []
-        rows: list[dict[str, Any]] = []
-        for line in rec_path.read_text(encoding="utf-8").splitlines():
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(rec_path, flags)
+            with os.fdopen(fd, "r", encoding="utf-8") as fh:
+                raw_lines = fh.read().splitlines()
+        except OSError:
+            return []
+        versions: dict[str, dict[str, Any]] = {}
+        heads: dict[str, dict[str, Any]] = {}
+        flat: list[dict[str, Any]] = []
+        for line in raw_lines:
             if not line.strip():
                 continue
             try:
-                rec = _json.loads(line)
+                rec = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(rec, dict) and rec.get("kind") == "decision":
-                rows.append(rec)
-        return rows
+            if not isinstance(rec, dict) or rec.get("kind") != "decision":
+                continue
+            rtype = rec.get("type")
+            if rtype == "version" and isinstance(rec.get("hash"), str):
+                versions[rec["hash"]] = rec
+            elif rtype == "head" and isinstance(rec.get("id"), str):
+                heads[rec["id"]] = rec
+            elif rtype is None and isinstance(rec.get("data"), dict):
+                flat.append(rec)
+        if heads or versions:
+            rows: list[dict[str, Any]] = []
+            for hrec in heads.values():
+                ver = versions.get(str(hrec.get("head") or ""))
+                if ver is None or not isinstance(ver.get("data"), dict):
+                    continue
+                rows.append({
+                    "id": hrec["id"],
+                    "alias": hrec.get("alias") or ver.get("alias") or hrec["id"],
+                    "kind": "decision",
+                    "data": ver["data"],
+                })
+            return rows
+        return flat
 
     def scan(self, ctx: Any) -> list[ScanFinding]:
         extra = _extra(ctx)
