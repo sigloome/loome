@@ -330,14 +330,15 @@ def _classify_run_record(
     ap = info["ap"]
     run_id = str(info["run_id"])
     targets = _build_target_details(info)
-    behind_vals = [t["commits_behind"] for t in targets if isinstance(t.get("commits_behind"), int)]
-    max_behind = max(behind_vals) if behind_vals else None
     is_dirty = bool(info.get("is_dirty")) or any(t["is_dirty"] for t in targets)
 
     landed_targets = [t for t in targets if t["landing_status"] in LANDED_STATUSES]
     unmerged_targets = [t for t in targets if t["landing_status"] == "unmerged"]
     unknown_targets = [t for t in targets if t["landing_status"] == "unknown"]
     present_targets = [t for t in targets if t["branch_exists"]]
+    behind_vals = [t["commits_behind"] for t in present_targets if isinstance(t.get("commits_behind"), int)]
+    # Fail closed to None when any present target lacks a known commits_behind count.
+    max_behind = max(behind_vals) if (present_targets and len(behind_vals) == len(present_targets)) else None
     repo_infos = info.get("repo_infos") or []
     all_repos_resolved = bool(info.get("all_repos_resolved", True))
     has_clone_unmerged = any(bool(ri.get("clone_unmerged")) for ri in repo_infos)
@@ -526,6 +527,7 @@ def _classify_run_record(
         is_branchless_single = bool(not info.get("branch") and not info["multi"])
         can_requeue_env = bool(
             not env_blocked_by_state
+            and not has_clone_unmerged
             and (
                 (is_branchless_single and max_behind is None)
                 or (
@@ -549,6 +551,7 @@ def _classify_run_record(
         orphan_blocked_by_state = bool(open_hitl or archive_blocked_by_state)
         can_reconcile_orphan = bool(
             not orphan_blocked_by_state
+            and not has_clone_unmerged
             and present_targets
             and all_repos_resolved
             and not unknown_targets

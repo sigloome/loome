@@ -769,6 +769,58 @@ class DeliveryAuditTests(unittest.TestCase):
         self._add_run("run-orph-unresolved", branch="autopilot/WI-orph-unres", ap={})
         self._add_h4("run-orph-unresolved", close_reason="superseded", branch_head="0" * 40)
 
+        # 22. Multi-repo where repo B has present branch with commits_behind=None -> max_behind is None (Tier 3).
+        repo_noref = self.tmp / "repo-noref"
+        repo_noref.mkdir(parents=True)
+        self.git(repo_noref, "init", "-b", "custom-only")
+        self._commit_file(repo_noref, "x.txt", "x\n", "init custom")
+        self.git(repo_noref, "checkout", "-b", "autopilot/WI-unknown-behind")
+        self._commit_file(repo_noref, "y.txt", "y\n", "change")
+        self._add_run(
+            "run-multi-unknown-behind",
+            status="manual",
+            branch="autopilot/WI-fresh-rw",
+            error_code="main_not_synced",
+            ap={
+                "repos": [
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-fresh-rw"},
+                    {"name": "repo-noref", "repo": str(repo_noref), "branch": "autopilot/WI-unknown-behind"},
+                ],
+            },
+        )
+
+        # 23. Multi-repo with branch_absent + standalone clone_unmerged -> ENV/ORPHAN must stay Tier 3.
+        unmerged_clone = self.tmp / "unmerged-multi-clone"
+        subprocess.run(
+            ["git", "clone", str(repo), str(unmerged_clone)],
+            check=True, capture_output=True, env=self.env, stdin=subprocess.DEVNULL,
+        )
+        self.git(unmerged_clone, "checkout", "-b", "autopilot/WI-clone-unm")
+        self._commit_file(unmerged_clone, "u.txt", "u\n", "unmerged clone commit")
+        self._add_run(
+            "run-env-clone-unmerged",
+            status="manual",
+            branch="autopilot/WI-fresh-rw",
+            error_code="main_not_synced",
+            ap={
+                "repos": [
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-fresh-rw"},
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-clone-unm", "clone": str(unmerged_clone)},
+                ],
+            },
+        )
+        self._add_run(
+            "run-orph-clone-unmerged",
+            branch="autopilot/WI-fresh-rw",
+            ap={
+                "repos": [
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-fresh-rw"},
+                    {"name": "dt-repo", "repo": str(repo), "branch": "autopilot/WI-clone-unm", "clone": str(unmerged_clone)},
+                ],
+            },
+        )
+        self._add_h4("run-orph-clone-unmerged", close_reason="superseded", branch_head="0" * 40)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -812,6 +864,12 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-orph-open-h6"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-orph-unresolved"]["primary_drift"], "HEAD_CHANGED_ORPHAN")
         self.assertEqual(by_run["run-orph-unresolved"]["tier"], "owner_batch_decision")
+        self.assertIsNone(by_run["run-multi-unknown-behind"]["max_commits_behind"])
+        self.assertEqual(by_run["run-multi-unknown-behind"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-env-clone-unmerged"]["primary_drift"], "ENV_PREREQ_BLOCKED")
+        self.assertEqual(by_run["run-env-clone-unmerged"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-orph-clone-unmerged"]["primary_drift"], "HEAD_CHANGED_ORPHAN")
+        self.assertEqual(by_run["run-orph-clone-unmerged"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")
