@@ -111,6 +111,9 @@ class ScanFinding:
     auto_fixable: bool = False
 
 
+READ_ONLY_TOOLS = frozenset({"Read", "Grep", "Glob"})
+
+
 @dataclass(frozen=True)
 class DeferredTask:
     """Read-only analysis task to dispatch through `core/runner` when quota and load allow."""
@@ -126,12 +129,13 @@ class DeferredTask:
 
     def to_runner_request(self, *, model: str = "") -> RunnerRequest:
         """Build a strictly read-only, restricted `RunnerRequest`."""
+        safe_tools = tuple(t for t in self.tools if t in READ_ONLY_TOOLS) or ("Read", "Grep", "Glob")
         return RunnerRequest(
             prompt=self.prompt,
             cwd=Path(self.cwd),
             model=model,
-            tools=tuple(self.tools),
-            allowed_tools=tuple(self.tools),
+            tools=safe_tools,
+            allowed_tools=safe_tools,
             restricted=True,
             write_access=False,
             persist_session=False,
@@ -252,11 +256,17 @@ def _lock(state_root: Path):
 
 
 def _read_json(path: Path, default: Any) -> Any:
+    _reject_symlink(path.parent)
     _reject_symlink(path)
     if not path.is_file():
         return default
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            return json.loads(fh.read())
+    except FileNotFoundError:
+        return default
     except (OSError, ValueError) as exc:
         raise ScheduledTaskError("corrupt_state", f"failed to read {path.name}: {exc}") from exc
 
@@ -461,8 +471,8 @@ def reject_proposal(
     """Reject a proposal, suppress its fingerprint for `suppress_days` days, and rebuild digest."""
     if not isinstance(by, str) or not by.strip():
         raise ScheduledTaskError("usage", "by must be a non-empty actor name")
-    if suppress_days < 0:
-        raise ScheduledTaskError("usage", "suppress_days must be >= 0")
+    if isinstance(suppress_days, bool) or not isinstance(suppress_days, int) or suppress_days < 0:
+        raise ScheduledTaskError("usage", "suppress_days must be a non-negative integer")
     sr = Path(state_root)
     cur_now = _now_utc(now)
     ts = _iso(cur_now)
@@ -471,6 +481,11 @@ def reject_proposal(
         prop = proposals.get(proposal_id)
         if prop is None:
             raise ScheduledTaskError("not_found", f"unknown proposal {proposal_id!r}")
+        if prop.get("status") not in ("pending", "rejected"):
+            raise ScheduledTaskError(
+                "invalid_state",
+                f"cannot reject proposal {proposal_id!r} in status {prop.get('status')!r}",
+            )
         prop["status"] = "rejected"
         prop["decided_by"] = by.strip()
         prop["decided_at"] = ts
@@ -518,6 +533,11 @@ def approve_proposal(
         prop = proposals.get(proposal_id)
         if prop is None:
             raise ScheduledTaskError("not_found", f"unknown proposal {proposal_id!r}")
+        if prop.get("status") not in ("pending", "approved"):
+            raise ScheduledTaskError(
+                "invalid_state",
+                f"cannot approve proposal {proposal_id!r} in status {prop.get('status')!r}",
+            )
         prop["status"] = "approved"
         prop["decided_by"] = by.strip()
         prop["decided_at"] = ts
@@ -729,7 +749,7 @@ def run_maintenance_cycle(
                     continue
                 rec = _proposal_to_dict(prop, ts)
                 existing = proposals.get(rec["id"])
-                if existing and existing.get("status") in ("approved", "applied", "rejected"):
+                if existing and existing.get("status") in ("approved", "applied"):
                     continue
                 proposals[rec["id"]] = rec
                 added += 1

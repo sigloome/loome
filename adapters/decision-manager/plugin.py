@@ -33,6 +33,14 @@ def _extra(ctx: Any) -> dict[str, Any]:
     return dict(getattr(ctx, "extra", None) or {})
 
 
+def _plugin_cfg(ctx: Any) -> dict[str, Any]:
+    extra = _extra(ctx)
+    all_cfgs = extra.get("plugin_configs")
+    if isinstance(all_cfgs, dict) and isinstance(all_cfgs.get(PLUGIN_ID), dict):
+        return dict(all_cfgs[PLUGIN_ID])
+    return {}
+
+
 def _norm(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip().lower()
 
@@ -41,9 +49,10 @@ class DecisionManagerPlugin:
     plugin_id = PLUGIN_ID
 
     def schedule_spec(self, ctx: Any) -> ScheduleSpec:
+        pcfg = _plugin_cfg(ctx)
         return ScheduleSpec(
             task_id=f"{PLUGIN_ID}.daily",
-            interval_s=DEFAULT_INTERVAL_S,
+            interval_s=int(pcfg.get("interval_s") or DEFAULT_INTERVAL_S),
             stagger_offset_s=DEFAULT_STAGGER_S,
             requires_runner=True,
             description="Audit decision records for duplicate questions, missing labels or missing user_words",
@@ -51,8 +60,9 @@ class DecisionManagerPlugin:
 
     def scan(self, ctx: Any) -> list[ScanFinding]:
         extra = _extra(ctx)
+        pcfg = _plugin_cfg(ctx)
         decisions = list(extra.get("decisions") or ())
-        max_findings = int(extra.get("max_findings") or DEFAULT_MAX_FINDINGS)
+        max_findings = int(extra.get("max_findings") or pcfg.get("max_findings") or DEFAULT_MAX_FINDINGS)
         findings: list[ScanFinding] = []
         by_question: dict[str, list[str]] = {}
 

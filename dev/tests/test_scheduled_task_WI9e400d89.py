@@ -197,13 +197,53 @@ class SchedulerTests(unittest.TestCase):
         self.assertGreaterEqual(second["suppressed_filtered"], 1)
         self.assertEqual(second["digest"]["total_pending"], 0)
 
-        # After 30 days: pruned and eligible again.
+        # After 30 days: pruned and eligible again (re-enters pending & digest).
         day_31 = self.now + dt.timedelta(days=31)
         self.assertEqual(scheduled_task.prune_suppressed(self.sr, now=day_31), 1)
         third = scheduled_task.run_maintenance_cycle(
             self.sr, [("doc-gardening", p)], now=day_31, force=True
         )
         self.assertEqual(third["suppressed_filtered"], 0)
+        self.assertEqual(third["ran"][0]["proposals_added"], 1)
+        self.assertEqual(third["digest"]["total_pending"], 1)
+        self.assertEqual(len(third["digest"]["items"]), 1)
+
+    def test_state_transition_guards_readonly_tools_and_symlink_parent(self):
+        # DeferredTask strips non-read-only tools.
+        dt_task = scheduled_task.DeferredTask(
+            task_id="t", plugin_id="p", prompt="check",
+            tools=("Read", "Bash", "Write", "Edit", "Grep"),
+        )
+        req = dt_task.to_runner_request()
+        self.assertEqual(req.tools, ("Read", "Grep"))
+        self.assertEqual(req.allowed_tools, ("Read", "Grep"))
+        self.assertFalse(req.write_access)
+
+        # Rejecting with bool suppress_days raises usage error.
+        prop = scheduled_task.Proposal("fp-guard", "doc-gardening", "Guard test")
+        p = _StubPlugin("doc-gardening", proposals=[prop])
+        first = scheduled_task.run_maintenance_cycle(self.sr, [("doc-gardening", p)], now=self.now, force=True)
+        pid = first["digest"]["items"][0]["id"]
+        with self.assertRaises(scheduled_task.ScheduledTaskError) as cm:
+            scheduled_task.reject_proposal(self.sr, pid, by="owner", suppress_days=True)
+        self.assertEqual(cm.exception.code, "usage")
+
+        # Cannot reject an applied proposal or approve a rejected proposal.
+        scheduled_task.reject_proposal(self.sr, pid, by="owner", suppress_days=30, now=self.now)
+        with self.assertRaises(scheduled_task.ScheduledTaskError) as cm2:
+            scheduled_task.approve_proposal(self.sr, pid, by="owner", now=self.now)
+        self.assertEqual(cm2.exception.code, "invalid_state")
+
+        # Symlinked maintenance parent dir is refused by load_digest().
+        with tempfile.TemporaryDirectory(prefix="loome-maint-sym-") as td2:
+            sr2 = Path(td2) / "sr"
+            real_dir = Path(td2) / "real"
+            real_dir.mkdir(parents=True)
+            (real_dir / scheduled_task.DIGEST_FILE).write_text("{}", encoding="utf-8")
+            sr2.mkdir(parents=True)
+            (sr2 / "maintenance").symlink_to(real_dir)
+            with self.assertRaises(scheduled_task.ScheduledTaskError):
+                scheduled_task.load_digest(sr2)
 
     def test_admission_quota_and_busy_defer_runner_tasks(self):
         finding = scheduled_task.ScanFinding("fp-run", "doc-gardening", "Needs analysis", needs_agent=True)
@@ -338,24 +378,63 @@ class AspectPluginsScanTests(unittest.TestCase):
 
 
 class AutopilotMaintenancePhaseTests(unittest.TestCase):
-    def test_maintenance_phase_disabled_and_no_providers(self):
+    def test_maintenance_phase_disabled_callable_root_and_config_validation(self):
         with tempfile.TemporaryDirectory(prefix="loome-ap-maint-") as td:
-            sr = Path(td)
-            (sr / "workflow").mkdir(parents=True)
-            store = RunStore(default_db_path(sr))
-            now = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
-            out: dict = {}
-            disabled_cfg = {**autopilot_config.DEFAULTS, "maintenance": {"enabled": False}}
-            autopilot_mod._maintenance_phase(
-                sr, store, disabled_cfg, admission.Decision(True), None, now, out, Path(td)
-            )
-            self.assertEqual(out["maintenance"], {"enabled": False, "skipped": True, "reason": "disabled"})
+            root = Path(td)
+            home = root / "home"
+            codex_home = root / "codex"
+            sr = root / "state"
+            proj = root / "proj"
+            for d in (home, codex_home, sr / "workflow", proj):
+                d.mkdir(parents=True, exist_ok=True)
+            empty_adapters = root / "adapters"
+            empty_adapters.mkdir()
+            import os
+            env_patch = {
+                "HOME": str(home),
+                "CODEX_HOME": str(codex_home),
+                "LOOME_ADAPTERS_ROOT": str(empty_adapters),
+                "LOOME_PROJECT_CONFIG": str(root / "missing-project.json"),
+            }
+            old = {k: os.environ.get(k) for k in env_patch}
+            os.environ.update(env_patch)
+            try:
+                store = RunStore(default_db_path(sr))
+                now = dt.datetime(2026, 12, 24, 12, 0, 0, tzinfo=dt.timezone.utc)
+                out: dict = {}
+                disabled_cfg = {**autopilot_config.DEFAULTS, "maintenance": {"enabled": False}}
+                autopilot_mod._maintenance_phase(
+                    sr, store, disabled_cfg, admission.Decision(True), None, now, out, lambda: proj
+                )
+                self.assertEqual(out["maintenance"], {"enabled": False, "skipped": True, "reason": "disabled"})
 
-            out2: dict = {}
-            autopilot_mod._maintenance_phase(
-                sr, store, autopilot_config.DEFAULTS, admission.Decision(True), None, now, out2, Path(td)
-            )
-            self.assertTrue(out2["maintenance"]["enabled"])
+                out2: dict = {}
+                autopilot_mod._maintenance_phase(
+                    sr, store, autopilot_config.DEFAULTS, admission.Decision(True), None, now, out2, lambda: proj
+                )
+                self.assertTrue(out2["maintenance"]["enabled"])
+                self.assertEqual(out2["maintenance"]["providers"], 0)
+
+                # Invalid maintenance config sub-fields are rejected by autopilot_config.load().
+                cfg_path = autopilot_config.config_path(sr)
+                cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                for bad in (
+                    {"enabled": "false"},
+                    {"yield_when_busy": "no"},
+                    {"digest_cap": 0},
+                    {"max_per_tick": -1},
+                    {"suppress_days": True},
+                    {"interval_s": -5},
+                ):
+                    cfg_path.write_text(json.dumps({"maintenance": bad}), encoding="utf-8")
+                    with self.assertRaises(autopilot_config.AutopilotConfigError, msg=bad):
+                        autopilot_config.load(sr)
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
 
 
 if __name__ == "__main__":

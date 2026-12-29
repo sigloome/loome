@@ -110,6 +110,12 @@ DEFAULTS: dict[str, Any] = {
         "enabled": None,
         "enabled_hosts": [],
     },
+    # Unified weight budget override across BG (1), self_apply (1), batched_full_suite (2).
+    # None defaults to max(effective_bg_slot_limit, self_apply.max_parallel, 1).
+    "weight_budget": None,
+    # Lower OS scheduling priority for deferrable maintenance subprocesses where supported.
+    # Main-path background runs and self-apply keep their normal scheduling priority.
+    "maintenance_qos": True,
     # Soft per-tick time budget (seconds) for non-critical synchronous sync/maintenance phases.
     # None or 0 disables yielding.
     "tick_sync_budget_sec": 45,
@@ -416,6 +422,26 @@ def load(state_root: Path | str) -> dict[str, Any]:
             raise AutopilotConfigError(
                 f"autopilot config {path}: 'tick_sync_budget_sec' must be a finite non-negative number or null"
             )
+    if "maintenance" in data:
+        mt = data["maintenance"]
+        for bool_key in ("enabled", "yield_when_busy"):
+            if bool_key in mt and not isinstance(mt[bool_key], bool):
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'maintenance.{bool_key}' must be bool"
+                )
+        if "interval_s" in mt:
+            iv = mt["interval_s"]
+            if isinstance(iv, bool) or not isinstance(iv, (int, float)) or not math.isfinite(iv) or iv < 0:
+                raise AutopilotConfigError(
+                    f"autopilot config {path}: 'maintenance.interval_s' must be a finite non-negative number"
+                )
+        for int_key, min_val in (("digest_cap", 1), ("max_per_tick", 0), ("suppress_days", 0)):
+            if int_key in mt:
+                val = mt[int_key]
+                if isinstance(val, bool) or not isinstance(val, int) or val < min_val:
+                    raise AutopilotConfigError(
+                        f"autopilot config {path}: 'maintenance.{int_key}' must be an integer >= {min_val}"
+                    )
     return _merge(DEFAULTS, data)
 
 

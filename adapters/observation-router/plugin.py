@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,14 @@ def _extra(ctx: Any) -> dict[str, Any]:
     return dict(getattr(ctx, "extra", None) or {})
 
 
+def _plugin_cfg(ctx: Any) -> dict[str, Any]:
+    extra = _extra(ctx)
+    all_cfgs = extra.get("plugin_configs")
+    if isinstance(all_cfgs, dict) and isinstance(all_cfgs.get(PLUGIN_ID), dict):
+        return dict(all_cfgs[PLUGIN_ID])
+    return {}
+
+
 def _read_observations(ctx: Any) -> list[dict[str, Any]]:
     extra = _extra(ctx)
     if "observations" in extra:
@@ -42,18 +51,23 @@ def _read_observations(ctx: Any) -> list[dict[str, Any]]:
     if not sr:
         return []
     qpath = Path(sr) / "observations" / "queue.jsonl"
-    if qpath.is_symlink() or not qpath.is_file():
+    if qpath.parent.is_symlink() or qpath.is_symlink():
+        raise PermissionError(f"refusing symlinked observation path: {qpath}")
+    if not qpath.is_file():
         return []
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(qpath, flags)
     items: list[dict[str, Any]] = []
-    try:
-        for line in qpath.read_text(encoding="utf-8").splitlines():
+    with os.fdopen(fd, "r", encoding="utf-8") as fh:
+        for line in fh:
             if not line.strip():
                 continue
-            row = json.loads(line)
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
             if isinstance(row, dict):
                 items.append(row)
-    except (OSError, ValueError):
-        return []
     return items
 
 
@@ -61,9 +75,11 @@ class ObservationRouterPlugin:
     plugin_id = PLUGIN_ID
 
     def schedule_spec(self, ctx: Any) -> ScheduleSpec:
+        pcfg = _plugin_cfg(ctx)
+        interval_s = int(pcfg.get("interval_s") or DEFAULT_INTERVAL_S)
         return ScheduleSpec(
             task_id=f"{PLUGIN_ID}.twice_daily",
-            interval_s=DEFAULT_INTERVAL_S,
+            interval_s=interval_s,
             stagger_offset_s=DEFAULT_STAGGER_S,
             requires_runner=True,
             description="Deduplicate and route pending observations from staging queue",
@@ -71,7 +87,8 @@ class ObservationRouterPlugin:
 
     def scan(self, ctx: Any) -> list[ScanFinding]:
         extra = _extra(ctx)
-        max_findings = int(extra.get("max_findings") or DEFAULT_MAX_FINDINGS)
+        pcfg = _plugin_cfg(ctx)
+        max_findings = int(extra.get("max_findings") or pcfg.get("max_findings") or DEFAULT_MAX_FINDINGS)
         items = _read_observations(ctx)
         by_fp: dict[str, list[dict[str, Any]]] = {}
         pending: list[dict[str, Any]] = []

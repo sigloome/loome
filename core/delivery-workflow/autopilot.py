@@ -16851,7 +16851,7 @@ def _maintenance_phase(
     quota_cap: int | None,
     now: dt.datetime | None,
     out: dict[str, Any],
-    project_root: Path | None = None,
+    project_root: Path | str | Callable[[], Path | str | None] | None = None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -16859,22 +16859,54 @@ def _maintenance_phase(
     if mcfg.get("enabled", True) is False:
         out["maintenance"] = {"enabled": False, "skipped": True, "reason": "disabled"}
         return
-    plugin_roots, plugin_layers, _ = _plugin_roots_and_layers(sr)
+    resolved_root: Path | None = None
+    if callable(project_root):
+        try:
+            raw_root = project_root()
+            resolved_root = Path(raw_root) if raw_root else None
+        except Exception:  # noqa: BLE001 - optional when no project config exists
+            resolved_root = None
+    elif project_root:
+        resolved_root = Path(project_root)
+
+    plugin_roots, plugin_layers, layer_warnings = _plugin_roots_and_layers(sr)
     res = plugins.load(plugin_roots, plugin_layers)
+    load_warnings = list(layer_warnings or [])
+    for prob in (getattr(res, "problems", None) or ()):
+        load_warnings.append(str(prob))
+    if load_warnings:
+        out.setdefault("warnings", []).extend(load_warnings)
+
     providers = res.providers.get("scheduled_task") or []
     if not providers:
-        out["maintenance"] = {"enabled": True, "providers": 0, "ran": [], "skipped": []}
+        out["maintenance"] = {
+            "enabled": True,
+            "providers": 0,
+            "ran": [],
+            "skipped": [],
+            "warnings": load_warnings,
+        }
         return
+
+    plugin_configs = {
+        pid: dict(getattr(info, "config", None) or {})
+        for pid, info in (getattr(res, "plugins", None) or {}).items()
+    }
     ctx = SimpleNamespace(
         state_root=sr,
-        project_root=project_root,
+        project_root=resolved_root,
         config=cfg,
-        extra={"state_root": sr, "project_root": project_root},
+        extra={
+            "state_root": sr,
+            "project_root": resolved_root,
+            "plugin_configs": plugin_configs,
+            "maintenance": dict(mcfg),
+        },
     )
     admitted = bool(decision.admit) if decision is not None else False
     adm_reasons = list(decision.reasons) if decision is not None else ["admission_unavailable"]
     bg_running = store.count("background", "running") if store is not None else 0
-    out["maintenance"] = scheduled_task.run_maintenance_cycle(
+    summary = scheduled_task.run_maintenance_cycle(
         sr,
         providers,
         ctx=ctx,
@@ -16887,6 +16919,9 @@ def _maintenance_phase(
         digest_cap=int(mcfg.get("digest_cap", scheduled_task.DEFAULT_DIGEST_CAP)),
         max_per_tick=int(mcfg.get("max_per_tick", scheduled_task.DEFAULT_MAX_PER_TICK)),
     )
+    summary["enabled"] = True
+    summary["warnings"] = load_warnings
+    out["maintenance"] = summary
 
 
 def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | None = None) -> dict:
@@ -16925,7 +16960,6 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
     open_items = hitl.list_items(sr, status="open", include_notices=False)
     open_notices = [i for i in hitl.list_items(sr, status="open") if hitl.is_notice(i)]
     open_ops_recovery = hitl.list_ops_recovery(sr, status="open")
-    adapters_dir = Path(os.environ.get("LOOME_ADAPTERS_ROOT") or LOOME_ROOT / "adapters")
     plugin_roots, plugin_layers, warnings = _plugin_roots_and_layers(sr)
     if cfg.get("models"):
         warnings.append("`models` is set but background runs do not apply it yet")
