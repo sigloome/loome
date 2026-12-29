@@ -89,6 +89,9 @@ class VerificationSurfaceRuleTests(unittest.TestCase):
         self.assertIn("WI-00000001", rendered)
         self.assertIn("D-42c54d5c", rendered)
         self.assertIn("UI", rendered)
+        self.assertIn("`summary` and the final report", rendered)
+        self.assertIn("keeping `left: []`", rendered)
+        self.assertNotIn("missing UI verification under what is left", rendered)
 
     def test_skill_line_and_char_budgets(self) -> None:
         for skill_md in (REPO / "core" / "skills").glob("*/SKILL.md"):

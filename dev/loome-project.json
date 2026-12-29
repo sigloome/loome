@@ -122,6 +122,9 @@
           {"from": "core/delivery-workflow/decision_promote\\.py", "to": "dev/tests/test_delivery.py"},
           {"from": "core/delivery-workflow/(README\\.md|docs/.*)", "to": "dev/tests/test_skills.py"},
           {"from": "core/delivery-workflow/(README\\.md|docs/.*)", "to": "dev/tests/test_merge_check.py"},
+          {"from": "core/delivery-workflow/(autopilot\\.py|docs/(bug-workflow|stages|test-coverage-rubric)\\.md)", "to": "dev/tests/test_verification_surface.py"},
+          {"from": "core/skills/(reviewing-changes/(SKILL\\.md|references/(review-process|ui)\\.md)|following-development-process/references/(development-process|feedback-test-first)\\.md)", "to": "dev/tests/test_verification_surface.py"},
+          {"from": "dev/tests/test_verification_surface\\.py", "to": "dev/tests/test_verification_surface.py"},
 
           {"from": "core/decisions/.*", "to": "dev/tests/test_decisions_capture.py"},
           {"from": "core/decisions/.*", "to": "dev/tests/test_hooks.py"},
