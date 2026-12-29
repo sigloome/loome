@@ -10824,7 +10824,16 @@ def _finished(sr: Path, store: RunStore, items: _Items, out: dict,
                                     ap["phase"] = "self_apply_waiting"
                                     out["skipped"].append({
                                         "run_id": row["run_id"],
-                                        "reason": "deferred_budget" if _budget_blocks_sa and len(active_maint_list) < max_self_apply_parallel else "self_apply_busy",
+                                        "reason": (
+                                            "deferred_budget"
+                                            if (
+                                                _budget_blocks_sa
+                                                and row["run_id"] not in active_by_run_id
+                                                and target["branch"] not in active_branches
+                                                and len(active_maint_list) < max_self_apply_parallel
+                                            )
+                                            else "self_apply_busy"
+                                        ),
                                     })
                                     store.set_fields_if_custody_not(row["run_id"], "ready", ("releasing", "released"), start_args=sa)
                                     continue
@@ -12752,9 +12761,9 @@ def _evolve_phase(
         or (out.get("admission") or {}).get("level")
         or "ok"
     )
-    if adm_level in ("throttled", "paused"):
-        out["evolve"] = {"skipped": True, "reason": f"deferred_{adm_level}"}
-        _log(sr, "evolve_deferred", reason=f"deferred_{adm_level}")
+    if adm_level == "throttled":
+        out["evolve"] = {"skipped": True, "reason": "deferred_throttled"}
+        _log(sr, "evolve_deferred", reason="deferred_throttled")
         return
     section = cfg.get("evolve") if isinstance(cfg.get("evolve"), dict) else {}
     idle_only = bool(section.get("idle_only", True))
@@ -14657,12 +14666,13 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             )
             bg_running_now = store.count("background")
             tick_sa_active = _read_active_self_applies(sr, now=now, reader=reader)
+            tick_sa_live = sum(1 for m in tick_sa_active if m.get("alive") is not False)
             tick_fs_active = _read_active_batched_full_suites(sr, now=now)
             return _compute_budget(
                 cfg,
                 bg_limit=bg_limit_eff,
                 bg_running=bg_running_now,
-                self_apply_count=len(tick_sa_active),
+                self_apply_count=tick_sa_live,
                 full_suite_count=len(tick_fs_active),
             )
 
@@ -14681,7 +14691,16 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c.ready_items_once = (sizing_snap or {}).get("ready_items")
             c.max_background_slots = decision.max_background_slots
             if isinstance(tick_budget, dict):
-                c.weight_budget_bg_cap = int(tick_budget["bg"]) + int(tick_budget["available"])
+                sa_max = int(((cfg.get("self_apply") or {}).get("max_parallel") or 3))
+                if decision.level == "throttled":
+                    sa_max = min(sa_max, 1)
+                sa_waiting = sum(
+                    1 for r in _rows(store, "ready")
+                    if _ap(_sa(r)).get("phase") == "self_apply_waiting"
+                    and _ap(_sa(r)).get("custody") not in ("releasing", "released", "abandoned", "stopped")
+                )
+                sa_reserve = min(sa_waiting, max(0, sa_max - int(tick_budget["self_apply"]))) * WEIGHT_SELF_APPLY
+                c.weight_budget_bg_cap = int(tick_budget["bg"]) + max(0, int(tick_budget["available"]) - sa_reserve)
             _phase(out, sr, "pool_model_retries", _pool_model_retries, sr, store, cfg, sched_cfg, now, out)
             _phase(out, sr, "quota_resume", _quota_resume, c)
             _phase(out, sr, "queued", lambda: [_launch_row(c, r) for r in _rows(store, "queued")])
@@ -14689,7 +14708,10 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
                 _phase(out, sr, "new_work", _new_background, c)
             else:
                 _phase(out, sr, "new_work", _new_fair_work, c)
-            _refresh_out_budget(out, bg_running=store.count("background"))
+            _refresh_out_budget(
+                out,
+                bg_running=store.count("background") + int(c.reserved.get("background") or 0),
+            )
         elif intake_only:
             out["warnings"].append(f"{intake_only} not started: admission is closed")
             out["skipped"].append({"item": intake_only, "reason": "admission_closed"})
@@ -15575,12 +15597,13 @@ def status(state_root: Path | str, *, reader: Any = None, now: dt.datetime | Non
             continue
         warnings.append(prob)
     active_self_applies = _read_active_self_applies(sr, now=now, reader=reader)
+    live_self_apply_count = sum(1 for m in active_self_applies if m.get("alive") is not False)
     active_full_suites = _read_active_batched_full_suites(sr, now=now)
     budget = _compute_budget(
         cfg,
         bg_limit=sizing["background"]["effective"],
         bg_running=used["background"],
-        self_apply_count=len(active_self_applies),
+        self_apply_count=live_self_apply_count,
         full_suite_count=len(active_full_suites),
     )
     out = {

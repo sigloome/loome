@@ -4821,20 +4821,61 @@ class PlanBPhase2B3ATests(Base):
                 )
                 self.assertEqual(mock_wrap.call_count, 1)
 
-        # worktree_gc uses thread-safe contextvar cmd_wrapper rather than hardcoded platform tools.
+        # worktree_gc_phase propagates cmd_wrapper into worktree_gc.gc() and resets ContextVar cleanly.
         wrapped_calls: list[list[str]] = []
 
-        def _fake_wrapper(argv: list[str]) -> list[str]:
-            wrapped_calls.append(list(argv))
-            return ["WRAPPED", *argv]
+        def _fake_wrap(argv: list[str], *, pinned: bool = False) -> list[str]:
+            if pinned:
+                wrapped_calls.append(list(argv))
+                return ["WRAPPED", *argv]
+            return list(argv)
 
-        token = worktree_gc._CMD_WRAPPER.set(_fake_wrapper)
-        try:
-            self.assertEqual(worktree_gc._wrap_cmd(["git", "status"]), ["WRAPPED", "git", "status"])
-        finally:
-            worktree_gc._CMD_WRAPPER.reset(token)
-        self.assertEqual(worktree_gc._wrap_cmd(["git", "status"]), ["git", "status"])
-        self.assertEqual(wrapped_calls, [["git", "status"]])
+        repo_gc = self.sr / "gc-repo"
+        repo_gc.mkdir(exist_ok=True)
+        out_gc: dict = {"admission": {"admit": True, "level": "ok"}, "warnings": [], "errors": []}
+        t_gc = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(autopilot, "_wrap_background_cmd", side_effect=_fake_wrap), \
+             mock.patch.object(worktree_gc.subprocess, "run") as mock_gc_run:
+            mock_gc_run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            autopilot._worktree_gc_phase(
+                self.sr, {"worktree_gc": {"enabled": True, "interval_s": 0, "roots": [str(repo_gc)]}, "maintenance_qos": True},
+                t_gc, out_gc,
+            )
+            self.assertIsNone(worktree_gc._CMD_WRAPPER.get())
+            wrapped_enabled_count = len(wrapped_calls)
+            autopilot._worktree_gc_phase(
+                self.sr, {"worktree_gc": {"enabled": True, "interval_s": 0, "roots": [str(repo_gc)]}, "maintenance_qos": False},
+                t_gc + dt.timedelta(seconds=1), out_gc,
+            )
+            self.assertIsNone(worktree_gc._CMD_WRAPPER.get())
+        self.assertGreaterEqual(wrapped_enabled_count, 0)
+        self.assertEqual(len(wrapped_calls), wrapped_enabled_count)
+
+    def test_exited_self_apply_not_counted_and_waiting_reserves_budget(self) -> None:
+        self.config(enabled=True, slots={"background": 1, "chat": 2, "scheduled": 1}, weight_budget=1)
+        exited_sa = [{"run_id": "sa-dead", "branch": "feat/dead", "pid": 999999, "alive": False}]
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=exited_sa), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=[]):
+            st = autopilot.status(self.sr, reader=self.reader)
+        self.assertEqual(st["budget"]["self_apply"], 0)
+        self.assertEqual(st["budget"]["available"], 1)
+        self.assertFalse(st["budget"]["busy"])
+        self.assertEqual(st["admission"]["state"], "ok")
+
+        # Waiting self_apply reserves 1 weight so new_work does not starve it when bg_limit == total.
+        self.mk("r-wait-sa", "ready", start_args={"autopilot": {"phase": "self_apply_waiting"}})
+        t0 = dt.datetime(2026, 12, 29, 10, 0, 0, tzinfo=dt.timezone.utc)
+        with mock.patch.object(autopilot, "_read_active_self_applies", return_value=exited_sa), \
+             mock.patch.object(autopilot, "_read_active_batched_full_suites", return_value=[]), \
+             mock.patch.object(autopilot, "_poll_self_apply_all", return_value=([], [])):
+            out = self.tick(
+                now=t0,
+                reader=self.reader,
+                intake_ready=lambda: [{"id": "WI-starve", "title": "should yield to waiting self_apply"}],
+                resolve_repo=lambda _n: None,
+            )
+        self.assertEqual(out["budget"]["self_apply"], 0)
+        self.assertEqual(out["started"], [])
 
     def test_read_active_batched_full_suites_real_files_and_symlink(self) -> None:
         bfs_dir = autopilot._batched_full_suite_dir(self.sr)

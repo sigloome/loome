@@ -111,7 +111,7 @@ DEFAULTS: dict[str, Any] = {
         "enabled_hosts": [],
     },
     # Unified weight budget override across BG (1), self_apply (1), batched_full_suite (2).
-    # None defaults to max(effective_bg_slot_limit, 1).
+    # None defaults to max(effective_bg_slot_limit, self_apply.max_parallel, 1).
     "weight_budget": None,
     # Lower OS scheduling priority for deferrable maintenance subprocesses where supported.
     # Main-path background runs and self-apply keep their normal scheduling priority.
