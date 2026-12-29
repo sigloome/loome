@@ -82,6 +82,17 @@ DEFAULTS: dict[str, Any] = {
         "stale_days": 21,
         "artifact_strip_days": 7,
     },
+    "telemetry_triage": {
+        "enabled": True,
+        "interval_s": 3600,
+        "priority": "P3",
+        "stale_days": 30,
+        "disabled_hosts": [],
+        "auto_promote_repos": ["loome"],
+        "proposal_kinds": ["permission", "nudge", "decision_conflict"],
+        "min_cluster_items": 1,
+        "max_active_clusters": 1,
+    },
     "evolve": {
         "enabled": True,
         "interval_s": 86400,
