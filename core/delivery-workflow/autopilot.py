@@ -1449,9 +1449,9 @@ def _collect_h4_git_stats(
         insertions = 0
         deletions = 0
         commits_ahead: int | None = None
-        if isinstance(base_ref, str) and base_ref.strip():
+        if isinstance(base_ref, str) and base_ref.strip() and not base_ref.strip().startswith("-"):
             base_s = base_ref.strip()
-            numstat = _git(repo_p, "diff", "--numstat", f"{base_s}..{tip}", timeout=15)
+            numstat = _git(repo_p, "diff", "--numstat", f"{base_s}..{tip}", "--", timeout=15)
             if numstat is not None and numstat.returncode == 0:
                 for ln in numstat.stdout.splitlines():
                     parts = ln.split("\t")
@@ -1462,7 +1462,7 @@ def _collect_h4_git_stats(
                         insertions += int(parts[0])
                     if parts[1].isdigit():
                         deletions += int(parts[1])
-            ahead_res = _git(repo_p, "rev-list", "--count", f"{base_s}..{tip}", timeout=15)
+            ahead_res = _git(repo_p, "rev-list", "--count", f"{base_s}..{tip}", "--", timeout=15)
             if ahead_res is not None and ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit():
                 commits_ahead = int(ahead_res.stdout.strip())
         entry: dict[str, Any] = {

@@ -2172,11 +2172,13 @@ class WorkItems:
                             out[edge["dst"]] = fb_data
         return out
 
-    def _visible_projects(self) -> set[str | None] | None:
+    def _visible_projects(self) -> set[str] | None:
         """Projects visible to this queue: current project, shared `loome` harness, and any configured extras."""
         if not self.project:
             return None
-        allowed: set[str | None] = {None, self.project, "loome"}
+        if self.project == store_model.PERSONAL_SPACE:
+            return {self.project}
+        allowed: set[str] = {self.project, "loome"}
         if isinstance(self.delivery_cfg, dict):
             for key in ("projects", "harness_projects"):
                 extra = self.delivery_cfg.get(key)
@@ -2203,7 +2205,6 @@ class WorkItems:
                 if any(
                     store_model.matches_project(i, proj, allow_unscoped=(proj == self.project))
                     for proj in visible
-                    if proj is not None
                 )
             ]
         return items
@@ -2582,7 +2583,7 @@ class WorkItems:
                     target_map[tid] = target
         for existing in self.all():
             if (
-                existing.get("project") in (None, self.project)
+                (not self.project or store_model.matches_project(existing, self.project, allow_unscoped=True))
                 and existing.get("source") == norm_source
                 and existing.get("ref") == a.ref
             ):
@@ -2616,7 +2617,7 @@ class WorkItems:
                 raise
             found = [
                 i for i in self.all()
-                if i.get("project") in (None, self.project)
+                if (not self.project or store_model.matches_project(i, self.project, allow_unscoped=True))
                 and i.get("source") == norm_source
                 and i.get("ref") == a.ref
             ]
@@ -5067,7 +5068,11 @@ class WorkItems:
                 "warnings": warnings,
             }
 
-        existing_by_ref = {(i.get("source"), i.get("ref")): i for i in self.all()}
+        existing_by_ref = {
+            (i.get("source"), i.get("ref")): i
+            for i in self.all()
+            if not self.project or store_model.matches_project(i, self.project, allow_unscoped=True)
+        }
         source_summaries: list[dict] = []
         results_items: list[dict] = []
 

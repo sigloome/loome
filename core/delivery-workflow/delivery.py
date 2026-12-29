@@ -3514,7 +3514,7 @@ def _load_batch_context(sr: Path, db_arg: str | None, *, warnings: list[str] | N
     wi_by_ref: dict[str, dict] = {}
     try:
         db_client = data_mod.Data(db_arg, no_sync=True)
-        for rec in db_client.q(kind="work_item", limit=10000) or []:
+        for rec in db_client.q(kind="work_item", limit=0) or []:
             if not isinstance(rec, dict):
                 continue
             for key in (rec.get("id"), rec.get("alias"), rec.get("number"), rec.get("full_number")):
@@ -3554,11 +3554,17 @@ def _derive_hitl_scope(
 
     repos: list[str] = []
 
-    def _add_repo(val) -> None:
-        if isinstance(val, str) and val.strip():
-            name = Path(val.strip()).name if "/" in val.strip() else val.strip()
-            if name and name not in repos:
-                repos.append(name)
+    def _add_repo(val, *, is_path: bool = False) -> None:
+        if not isinstance(val, str) or not val.strip():
+            return
+        raw = val.strip()
+        if is_path:
+            name = Path(raw).name if "/" in raw else raw
+        else:
+            parsed_repo, _branch = work_items.store_model.parse_repo_ref(raw)
+            name = Path(parsed_repo).name if "/" in parsed_repo else parsed_repo
+        if name and name not in repos:
+            repos.append(name)
 
     for src in (wi_data.get("repos"), (run_ap.get("item") or {}).get("repos"), origin.get("repos")):
         if isinstance(src, list):
@@ -3567,7 +3573,10 @@ def _derive_hitl_scope(
     if isinstance(run_ap.get("repos"), list):
         for entry in run_ap["repos"]:
             if isinstance(entry, dict):
-                _add_repo(entry.get("name") or entry.get("repo"))
+                if entry.get("name"):
+                    _add_repo(entry.get("name"))
+                elif entry.get("repo"):
+                    _add_repo(entry.get("repo"), is_path=True)
     _add_repo(origin.get("repo"))
     target_repo = origin.get("target_repo")
     if isinstance(target_repo, str) and target_repo.strip():
@@ -3576,7 +3585,7 @@ def _derive_hitl_scope(
             if part_s and part_s.lower() != "unscoped":
                 _add_repo(part_s)
     if not repos and run_ap.get("repo"):
-        _add_repo(run_ap["repo"])
+        _add_repo(run_ap["repo"], is_path=True)
 
     aliases: set[str] = set()
     explicit_scope = item.get("scope")

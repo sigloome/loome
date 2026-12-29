@@ -1391,6 +1391,57 @@ class CrossProjectWorkItemsTests(BaseIsolatedTest):
         res_ws_dup = q_ws.add(_make_args("shared-ref-1", "Workspace item again", ["demo_service"]))
         self.assertEqual(res_ws_dup["id"], res_ws["id"])
 
+        # Personal space remains isolated from project="loome"
+        q_personal = work_items_mod.WorkItems(db, "personal", None)
+        personal_ids = {i["_id"] for i in q_personal.all()}
+        self.assertNotIn(res_loome["id"], personal_ids)
+
+        # WorkItems.collect() scopes existing_by_ref to current project (both dry-run and apply),
+        # so a collector returning a (source, ref) that exists on project="loome" creates a new
+        # item in `demo-workspace` instead of falsely deduping against `loome`.
+        loome_bot = q_loome.add(SimpleNamespace(
+            source="bot", ref="collect-shared-1", title="Loome bot item", summary="from loome",
+            bucket="work", type="improvement", kind="improvement", repo=["loome"],
+            priority="P2", requester="owner", assignee=None, link=[],
+            received_at=None, due=None, trigger=None, by="tester",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        fake_mod = SimpleNamespace(
+            collect=lambda _owner: [
+                {"source": "bot", "ref": "collect-shared-1", "title": "Workspace bot item", "summary": "from ws"},
+            ]
+        )
+        q_ws_collect = work_items_mod.WorkItems(db, "demo-workspace", {"owner": "owner"})
+        fake_collectors = ({"bot": {"source": "bot", "adapter": "fake", "collector": "collect"}}, [])
+        with (
+            mock.patch.object(work_items_mod, "discover_collectors", return_value=fake_collectors),
+            mock.patch.object(work_items_mod.callbacks_mod, "load_intake_collector", return_value=fake_mod),
+        ):
+            dry_res = q_ws_collect.collect(sources=["bot"], dry_run=True, by="collector")
+            self.assertEqual(dry_res["added"], 1, dry_res)
+            self.assertEqual(dry_res["deduped"], 0, dry_res)
+
+            app_res = q_ws_collect.collect(sources=["bot"], dry_run=False, by="collector")
+            self.assertEqual(app_res["added"], 1, app_res)
+            self.assertEqual(app_res["deduped"], 0, app_res)
+            new_ws_id = app_res["items"][0]["id"]
+            self.assertNotEqual(new_ws_id, loome_bot["id"])
+            ws_collected, _ = q_ws_collect.load(new_ws_id)
+            self.assertEqual(ws_collected.get("project"), "demo-workspace")
+
+            # Re-collecting in `demo-workspace` now dedupes against the workspace item (not loome)
+            dup_dry = q_ws_collect.collect(sources=["bot"], dry_run=True, by="collector")
+            self.assertEqual(dup_dry["deduped"], 1, dup_dry)
+            self.assertEqual(dup_dry["items"][0]["action"], "dedupe")
+
+            dup_app = q_ws_collect.collect(sources=["bot"], dry_run=False, by="collector")
+            self.assertEqual(dup_app["deduped"], 1, dup_app)
+            self.assertEqual(dup_app["items"][0]["id"], new_ws_id)
+            self.assertTrue(dup_app["items"][0]["duplicate_ref"])
+
 
 class HitlBatchRecommendCliTests(BaseIsolatedTest):
     """[D-ad2f1c9b] CLI `delivery.py hitl batch-recommend` dry-run, apply, safety guards, CAS, audit trail."""
@@ -2031,6 +2082,21 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
         tel_after, _ = q.load(tel_res["id"])
         self.assertEqual(tel_after["status"], "archived")
         self.assertIn("batch_recommend", hitl.get(self.sr, h_tel["id"])["answer_meta"])
+
+        # Verify logical `<repo>:<branch>` refs resolve repo name before path stripping
+        import delivery as delivery_mod
+
+        sc_loome, al_loome, _, _ = delivery_mod._derive_hitl_scope(
+            {"origin": {"repos": ["loome:main"]}}, {}, {},
+        )
+        self.assertEqual(sc_loome, "loome")
+        self.assertIn("loome", al_loome)
+
+        sc_biz, al_biz, _, _ = delivery_mod._derive_hitl_scope(
+            {"origin": {"repos": ["demo_service:feat/loome"]}}, {}, {},
+        )
+        self.assertEqual(sc_biz, "demo_service")
+        self.assertNotIn("loome", al_biz)
 
         for refused_id in (
             h_wi_blocked["id"], h_wi_inputs["id"], h_h4["id"], h_chat["id"], h_fe["id"],
