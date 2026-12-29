@@ -264,7 +264,7 @@ _OUTPUT_RULES = (
 )
 _EXIT_CODE_RE = re.compile(r"\bexit(?: code)?[ :]+(-?\d+)", re.I)
 _CREATED_AT_META_RE = re.compile(
-    r"(?:\bCreated At:\s*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s*)",
+    r"(?:\bCreated At:[ \t]*\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?[ \t]*)",
     re.I,
 )
 _AUTOPILOT_WORKTREE_MARKER = "/autopilot/worktrees/"
@@ -925,85 +925,6 @@ def group_events(events: list[dict], *, thresholds: dict | None = None,
         with _feedback_lock(state_root):
             _write_atomic(groups_path(state_root), json.dumps(result, indent=2, ensure_ascii=False) + "\n", mode=0o600)
     return result
-
-
-def gc_trigger_files(state_root: Path, *, max_age_days: int = 7, now: float | None = None) -> int:
-    """Remove stale, unlocked `trigger-<tag>.*` files left behind by ephemeral worktrees."""
-    fdir = feedback_dir(state_root)
-    if fdir.is_symlink() or not fdir.is_dir():
-        return 0
-    cutoff = (now if now is not None else dt.datetime.now(dt.timezone.utc).timestamp()) - (max_age_days * 86_400)
-    by_tag: dict[str, list[Path]] = {}
-    for path in fdir.iterdir():
-        if path.is_symlink() or not path.is_file():
-            continue
-        name = path.name
-        if not name.startswith("trigger-"):
-            continue
-        if name.endswith(".status.json"):
-            tag = name[len("trigger-"):-len(".status.json")]
-        elif name.endswith(".json"):
-            tag = name[len("trigger-"):-len(".json")]
-        elif name.endswith(".lock"):
-            tag = name[len("trigger-"):-len(".lock")]
-        else:
-            continue
-        if tag:
-            by_tag.setdefault(tag, []).append(path)
-
-    removed = 0
-    for tag, paths in by_tag.items():
-        lock_path = fdir / f"trigger-{tag}.lock"
-        fd = None
-        if lock_path.is_symlink():
-            continue
-        if lock_path.is_file():
-            try:
-                fd = os.open(str(lock_path), os.O_RDWR | getattr(os, "O_NOFOLLOW", 0))
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if os.fstat(fd).st_ino != lock_path.stat().st_ino:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                    os.close(fd)
-                    continue
-            except OSError:
-                if fd is not None:
-                    os.close(fd)
-                continue
-        try:
-            # Re-stat every file under the lock before deciding to delete.
-            mtimes = []
-            for p in paths:
-                if p.is_symlink():
-                    mtimes = []
-                    break
-                try:
-                    mtimes.append(p.stat().st_mtime)
-                except OSError:
-                    continue
-            if not mtimes or max(mtimes) >= cutoff:
-                continue
-            # Unlink non-lock files first, and unlink `.lock` last while holding the lock.
-            non_locks = [p for p in paths if p != lock_path]
-            for p in non_locks:
-                try:
-                    if not p.is_symlink():
-                        p.unlink(missing_ok=True)
-                        removed += 1
-                except OSError:
-                    pass
-            if lock_path in paths and not lock_path.is_symlink():
-                try:
-                    lock_path.unlink(missing_ok=True)
-                    removed += 1
-                except OSError:
-                    pass
-        finally:
-            if fd is not None:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                finally:
-                    os.close(fd)
-    return removed
 
 
 def _load_json_dict(path: Path) -> dict:

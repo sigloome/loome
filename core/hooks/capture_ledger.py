@@ -105,7 +105,7 @@ def handle(mode: str, payload: dict, *, install_root: Path = INSTALL_ROOT,
             return False
         event = "ask_user_question"
         questions, text = _extract_ask_text(payload)
-        if not text or ledger_mod.is_noise(text):
+        if not text or ledger_mod.is_machine_source(source) or ledger_mod.is_noise(text):
             return False
     else:
         return False

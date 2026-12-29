@@ -202,7 +202,7 @@ def is_machine_entry(entry: dict) -> bool:
         return True
     if is_autopilot_worktree(entry.get("cwd")):
         return True
-    if entry.get("event") == "user_prompt" and is_noise(entry.get("text")):
+    if entry.get("event") in ("user_prompt", "ask_user_question") and is_noise(entry.get("text")):
         return True
     return False
 
@@ -420,7 +420,7 @@ def read_entries(state_root: Path, *, max_age_days: int | None = RETENTION_DAYS,
             dt = parse_ts(item.get("ts"))
             if dt is not None and dt < cutoff:
                 continue
-        if not include_noise and item.get("event") == "user_prompt" and is_machine_entry(item):
+        if not include_noise and item.get("event") in ("user_prompt", "ask_user_question") and is_machine_entry(item):
             continue
         out.append(item)
     return out

@@ -210,6 +210,50 @@ class DecisionLedgerDenoisingTests(unittest.TestCase):
         self.assertEqual([e["id"] for e in ledger_mod.read_entries(self.sr, include_noise=False)], ["cap-real0001"])
         self.assertEqual(loome_decisions.main(["mark-noise", "--state-root", str(self.sr), "--dry-run"]), 0)
 
+    def test_ask_user_question_machine_source_and_worktree_are_filtered(self) -> None:
+        self.assertFalse(
+            capture_ledger.handle(
+                "ask",
+                {
+                    "cwd": str(self.proj),
+                    "session_id": "s-ask",
+                    "tool_name": "AskUserQuestion",
+                    "source": "autopilot",
+                    "tool_response": {"answers": {"Proceed?": "Yes"}},
+                },
+                state_root=self.sr,
+            )
+        )
+        self.assertTrue(
+            capture_ledger.handle(
+                "ask",
+                {
+                    "cwd": str(self.proj),
+                    "session_id": "s-ask",
+                    "tool_name": "AskUserQuestion",
+                    "source": "user",
+                    "tool_response": {"answers": {"Keep?": "Yes"}},
+                },
+                state_root=self.sr,
+            )
+        )
+        now = ledger_mod.iso_now()
+        ledger_mod.append_entry(self.sr, {
+            "id": "cap-askwt001", "event": "ask_user_question", "ts": now, "cwd": str(self.wt),
+            "repo": "proj-WI-1", "repo_kind": "project", "text": "Proceed?: Yes",
+        })
+        ledger_mod.append_entry(self.sr, {
+            "id": "cap-asksrc01", "event": "ask_user_question", "ts": now, "cwd": str(self.proj),
+            "repo": "proj", "repo_kind": "project", "source": "system", "text": "Continue?: Yes",
+        })
+        ledger_mod.append_entry(self.sr, {
+            "id": "cap-asknoi01", "event": "ask_user_question", "ts": now, "cwd": str(self.proj),
+            "repo": "proj", "repo_kind": "project", "text": "<task-notification>done</task-notification>",
+        })
+        kept = ledger_mod.read_entries(self.sr, include_noise=False)
+        self.assertEqual([e["event"] for e in kept], ["ask_user_question"])
+        self.assertEqual([e["text"] for e in kept], ["Keep?: Yes"])
+
 
 class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -286,18 +330,29 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         self.assertTrue((self.sr / "feedback" / f"trigger-{want_tag}.lock").is_file())
         self.assertTrue((self.sr / "feedback" / f"trigger-{want_tag}.json").is_file())
 
-    def test_gc_trigger_files_removes_stale_unlocked_only_and_skips_symlinks(self) -> None:
+    def test_prune_trigger_files_removes_stale_unlocked_only_and_skips_symlinks(self) -> None:
         fdir = self.sr / "feedback"
         fdir.mkdir(parents=True, mode=0o700)
-        now = time.time()
+        now_dt = dt.datetime.now(dt.timezone.utc)
+        now = now_dt.timestamp()
         old = now - 10 * 86_400
 
-        stale_files = [fdir / "trigger-stale01.lock", fdir / "trigger-stale01.json", fdir / "trigger-stale01.status.json"]
-        fresh_files = [fdir / "trigger-fresh01.lock", fdir / "trigger-fresh01.json"]
-        locked_files = [fdir / "trigger-lock001.lock", fdir / "trigger-lock001.json"]
+        stale_files = [
+            fdir / "trigger-0000000000000001.lock",
+            fdir / "trigger-0000000000000001.json",
+            fdir / "trigger-0000000000000001.status.json",
+        ]
+        fresh_files = [
+            fdir / "trigger-0000000000000002.lock",
+            fdir / "trigger-0000000000000002.json",
+        ]
+        locked_files = [
+            fdir / "trigger-0000000000000003.lock",
+            fdir / "trigger-0000000000000003.json",
+        ]
         sym_target = self.tmp / "target.json"
         sym_target.write_text("{}\n", encoding="utf-8")
-        sym_file = fdir / "trigger-sym0001.json"
+        sym_file = fdir / "trigger-0000000000000004.json"
         sym_file.symlink_to(sym_target)
 
         for p in stale_files + locked_files:
@@ -311,8 +366,8 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
-        removed = signals_mod.gc_trigger_files(self.sr, max_age_days=7, now=now)
-        self.assertEqual(removed, 3)
+        res = signals_mod.prune_trigger_files(self.sr, max_age_days=7, now_dt=now_dt)
+        self.assertEqual(res["removed_files"], 3)
         self.assertTrue(all(not p.exists() for p in stale_files))
         self.assertTrue(all(p.exists() for p in fresh_files))
         self.assertTrue(all(p.exists() for p in locked_files))
@@ -337,6 +392,16 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         self.assertEqual(a["detail"], b["detail"])
         self.assertEqual(a["fingerprint"], b["fingerprint"])
 
+        # Multi-line credential redaction must preserve line boundaries after `Created At: <ts>\n`.
+        multi = signals_mod.strip_ephemeral_tool_error_meta(
+            "Created At: 2026-12-25T01:02:03Z\nCookie: sid=supersecret\n  folded=moresecret\nnext line"
+        )
+        self.assertEqual(multi, "\nCookie: sid=supersecret\n  folded=moresecret\nnext line")
+        redacted = signals_mod.redact(multi, 200)
+        self.assertNotIn("supersecret", redacted)
+        self.assertNotIn("moresecret", redacted)
+        self.assertIn("next line", redacted)
+
     def test_reconcile_probe_exit1_dismissed_vs_active_checks_backlog_and_keep_gate(self) -> None:
         now = dt.datetime(2026, 12, 25, 6, 0, 0, tzinfo=dt.timezone.utc)
         old_ts = (now - dt.timedelta(hours=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -345,13 +410,16 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         # Historical decision without a check -> backlog only.
         self.db.add("decision", data={"title": "Legacy decision", "status": "decided", "project": "demo"})
 
-        # Non-error probe command (`grep`) exiting 1 -> filtered out.
+        # Non-error probe command (`grep`) exiting 1 on harness repo (`loome`) -> filtered from intake AND report_candidates.
+        grep_fp = signals_mod.fingerprint(
+            "tool_error", {"tool": "Bash", "error_class": "exit_1", "command_head": "grep foo"}
+        )
         for i, sess in enumerate(("s1", "s2", "s3")):
             signals_mod.append_event(self.sr, {
                 "at": old_ts if i == 0 else new_ts,
                 "host": "claude",
                 "session": sess,
-                "repo": "main-repo",
+                "repo": "loome",
                 "kind": "tool_error",
                 "features": {"tool": "Bash", "error_class": "tool_error", "command_head": "grep foo"},
                 "detail": "Bash: Exit code 1 no matches",
@@ -378,59 +446,67 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
             "status": "draft", "derived_from": [f"fp:{real_py_fp}"],
         })
 
-        # Retired check with `expected:` MUST suppress intake and report_candidates.
+        # Non-audit `tool_error` with a retired `expected:` check MUST suppress intake AND report_candidates.
         exp_fp = signals_mod.fingerprint(
-            "permission", {"tool": "Bash", "mech": "permission", "command_head": "ssh host"}
+            "tool_error", {"tool": "Read", "error_class": "no_such_file"}
         )
         for sess in ("s1", "s2", "s3"):
             signals_mod.append_event(self.sr, {
                 "at": new_ts,
                 "host": "claude",
                 "session": sess,
-                "repo": "main-repo",
-                "kind": "permission",
-                "features": {"tool": "Bash", "mech": "permission", "command_head": "ssh host"},
-                "detail": "permission requested for Bash (ssh host)",
+                "repo": "loome",
+                "kind": "tool_error",
+                "features": {"tool": "Read", "error_class": "tool_error"},
+                "detail": "Read: file does not exist",
             }, now_dt=now)
         self.db.add("check", data={
-            "kind": "rubric", "title": "Expected ssh gate", "statement": "passes when asked",
-            "status": "retired", "retired_reason": "expected: remote shell requires confirmation",
+            "kind": "rubric", "title": "Expected missing file", "statement": "passes when handled",
+            "status": "retired", "retired_reason": "expected: probe for optional file",
             "derived_from": [f"fp:{exp_fp}"],
         })
 
-        # Permission signal archived with reason_code="keep_gate".
-        perm_fp = signals_mod.fingerprint("permission", {"tool": "Bash", "mech": "permission", "command_head": "git push"})
+        # Non-audit `tool_error` archived with reason_code="keep_gate" MUST stay archived on recurrence.
+        keep_fp = signals_mod.fingerprint("tool_error", {"tool": "Edit", "error_class": "modified_since_read"})
         for sess in ("s1", "s2", "s3"):
             signals_mod.append_event(self.sr, {
                 "at": new_ts,
                 "host": "claude",
                 "session": sess,
-                "repo": "main-repo",
-                "kind": "permission",
-                "features": {"tool": "Bash", "mech": "permission", "command_head": "git push"},
-                "detail": "permission requested for Bash (git push)",
+                "repo": "loome",
+                "kind": "tool_error",
+                "features": {"tool": "Edit", "error_class": "tool_error"},
+                "detail": "Edit: <tool_use_error>File has been modified since read</tool_use_error>",
             }, now_dt=now)
 
         q = work_items_mod.WorkItems(self.db, "demo", None)
-        perm_item = q.add(SimpleNamespace(
-            source="telemetry", ref=f"fp:{perm_fp}", title="[permission] git push",
+        keep_item = q.add(SimpleNamespace(
+            source="telemetry", ref=f"fp:{keep_fp}", title="[tool_error] Edit: modified since read",
             summary="Signal group", requester="reconcile", assignee=None, type="bug",
-            bucket="telemetry", visibility="private", status="intake", repo=["main-repo"],
+            bucket="telemetry", visibility="private", status="intake", repo=["loome"],
             priority=None, link=[], received_at=old_ts, due=None, trigger=None,
             derived_from=[], depends_on=[], subject_version=None, by="reconcile",
         ))
-        q.archive(perm_item["id"], by="owner", reason="intentional human gate", reason_code="keep_gate",
+        q.archive(keep_item["id"], by="owner", reason="intentional human gate", reason_code="keep_gate",
                   now_dt=now - dt.timedelta(hours=3))
 
         re_add = q.add(SimpleNamespace(
-            source="telemetry", ref=f"fp:{perm_fp}", title="[permission] git push",
+            source="telemetry", ref=f"fp:{keep_fp}", title="[tool_error] Edit: modified since read",
             summary="recurred", requester="reconcile", assignee=None, type="bug",
-            bucket="telemetry", visibility="private", status="intake", repo=["main-repo"],
+            bucket="telemetry", visibility="private", status="intake", repo=["loome"],
             priority=None, link=[], received_at=new_ts, due=None, trigger=None,
             derived_from=[], depends_on=[], subject_version=None, by="reconcile",
         ))
         self.assertEqual(re_add["status"], "archived")
         self.assertFalse(re_add.get("reopened", False))
+
+        # Seed a stale trigger file to verify reconcile()'s trigger_files_pruned / triggers_gc_removed wiring.
+        fdir = self.sr / "feedback"
+        fdir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        stale_trig = fdir / "trigger-aaaaaaaaaaaaaaaa.json"
+        stale_trig.write_text("{}", encoding="utf-8")
+        old_mtime = now.timestamp() - 10 * 86_400
+        os.utime(stale_trig, (old_mtime, old_mtime))
 
         rec_path = feedback_mod.last_reconcile_path(self.sr)
         rec_path.parent.mkdir(parents=True, exist_ok=True)
@@ -463,7 +539,16 @@ class FeedbackAndTelemetryDenoisingTests(unittest.TestCase):
         # Only real python3 exit_1 was created (not grep, not keep_gate, not expected:).
         created_refs = {q.load(item["id"])[0]["ref"] for item in res["intake"]["created"]}
         self.assertEqual(created_refs, {f"fp:{real_py_fp}"})
-        self.assertEqual(q.load(perm_item["id"])[0]["status"], "archived")
+        self.assertEqual(q.load(keep_item["id"])[0]["status"], "archived")
+        # Harness report_candidates must exclude grep exit_1, expected:, and keep_gate fingerprints.
+        report_fps = {c["fingerprint"] for c in res["report_candidates"]}
+        self.assertNotIn(grep_fp, report_fps)
+        self.assertNotIn(exp_fp, report_fps)
+        self.assertNotIn(keep_fp, report_fps)
+        # Reconcile's trigger_files_pruned and triggers_gc_removed stay in sync.
+        self.assertFalse(stale_trig.exists())
+        self.assertEqual(res["trigger_files_pruned"]["removed_files"], 1)
+        self.assertEqual(res["triggers_gc_removed"], 1)
         act_map = {a["action"]: a for a in res["next_actions"]}
         self.assertNotIn("audit_permission_prompts", act_map)
         self.assertNotIn("derive_checks_from_signals", act_map)
