@@ -231,15 +231,20 @@ def _build_target_details(info: dict[str, Any]) -> list[dict[str, Any]]:
             branch_absent = bool(ri.get("branch_absent"))
             branch_sha = ri.get("branch_sha")
             base_ref = ri.get("base_ref")
+            target_refs = list(ri.get("target_refs") or [])
             if ri.get("is_merged") and ri.get("merge_reason"):
                 landing_status = str(ri["merge_reason"])
             elif branch_exists:
-                landing_status = "unmerged"
+                landing_status = "unmerged" if target_refs else "unknown"
             elif branch_absent:
                 landing_status = "branch_absent"
             else:
                 landing_status = "unknown"
-            ahead, behind = _ahead_behind(repo, base_ref, branch_sha) if branch_exists else (None, None)
+            ahead, behind = (
+                _ahead_behind(repo, target_refs[0], branch_sha)
+                if (branch_exists and target_refs)
+                else (None, None)
+            )
             targets.append({
                 "repo_name": ri.get("name"),
                 "repo": str(repo) if repo is not None else None,
@@ -247,7 +252,7 @@ def _build_target_details(info: dict[str, Any]) -> list[dict[str, Any]]:
                 "branch_exists": branch_exists,
                 "branch_sha": branch_sha,
                 "target_ref": base_ref,
-                "target_refs": list(ri.get("target_refs") or []),
+                "target_refs": target_refs,
                 "landing_status": landing_status,
                 "merged_into": ri.get("merged_into"),
                 "commits_ahead": ahead,
@@ -285,13 +290,17 @@ def _build_target_details(info: dict[str, Any]) -> list[dict[str, Any]]:
     if merge_reason in LANDED_STATUSES or merge_reason == "self_apply":
         landing_status = str(merge_reason)
     elif branch_exists:
-        landing_status = "unmerged"
+        landing_status = "unmerged" if target_refs else "unknown"
     elif info.get("branch_absent"):
         landing_status = "branch_absent"
     else:
         landing_status = "unknown"
 
-    ahead, behind = _ahead_behind(repo, base_ref, branch_sha) if branch_exists else (None, None)
+    ahead, behind = (
+        _ahead_behind(repo, target_refs[0], branch_sha)
+        if (branch_exists and target_refs)
+        else (None, None)
+    )
     targets.append({
         "repo_name": repo.name if repo is not None else None,
         "repo": str(repo) if repo is not None else None,
@@ -472,7 +481,12 @@ def _classify_run_record(
 
     primary = drift_codes[0]
     if primary == DRIFT_ALL_TARGETS_LANDED:
-        if archive_blocked_by_state or open_non_h4 or no_distinct_repo:
+        has_unconsumed_rework = bool(
+            not work_settled
+            and unconsumed_h4_entry is not None
+            and unconsumed_h4_entry.get("answer") == "rework"
+        )
+        if archive_blocked_by_state or open_non_h4 or no_distinct_repo or has_unconsumed_rework:
             tier = TIER_3_OWNER
             recommended_action = "owner_review_blocked_archive"
         else:

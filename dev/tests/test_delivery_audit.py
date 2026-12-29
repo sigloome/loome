@@ -821,6 +821,19 @@ class DeliveryAuditTests(unittest.TestCase):
         )
         self._add_h4("run-orph-clone-unmerged", close_reason="superseded", branch_head="0" * 40)
 
+        # 24. Repo without default/base ref where ap.base is a 40-char starting SHA -> landing_status unknown, commits_behind None (Tier 3).
+        base_sha_noref = self.git(repo_noref, "rev-parse", "autopilot/WI-unknown-behind")
+        self._add_run(
+            "run-noref-basesha",
+            branch="autopilot/WI-unknown-behind",
+            ap={"repo": str(repo_noref), "base": base_sha_noref},
+        )
+        self._add_h4("run-noref-basesha", answer="rework", branch_head=base_sha_noref, consumed=False)
+
+        # 25. ALL_TARGETS_LANDED with active work item and unconsumed H4 rework -> Tier 3 (must not drop rework).
+        self._add_run("run-landed-rework", branch="autopilot/WI-landed-blk", ap={"repo": str(repo)})
+        self._add_h4("run-landed-rework", answer="rework", consumed=False)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -870,6 +883,12 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-env-clone-unmerged"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-orph-clone-unmerged"]["primary_drift"], "HEAD_CHANGED_ORPHAN")
         self.assertEqual(by_run["run-orph-clone-unmerged"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-noref-basesha"]["targets"][0]["landing_status"], "unknown")
+        self.assertIsNone(by_run["run-noref-basesha"]["targets"][0]["commits_behind"])
+        self.assertEqual(by_run["run-noref-basesha"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-landed-rework"]["primary_drift"], "ALL_TARGETS_LANDED")
+        self.assertEqual(by_run["run-landed-rework"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-landed-rework"]["recommended_action"], "owner_review_blocked_archive")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")
