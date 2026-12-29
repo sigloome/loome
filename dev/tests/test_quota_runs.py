@@ -2425,6 +2425,43 @@ class SandboxIntegrationTest(Base):
         req_none = quota_runs._start_request({"cwd": str(self.work), "mcp_config": projected}, "chat", None)
         self.assertIsNone(req_none.mcp_config)
 
+    def test_execute_preserves_stderr_when_runner_returns_generic_error_and_summary_surfaces_it(self):
+        """WI-0f7878e7: runner exit_1 stderr must survive into error_message and run _summary."""
+        class _FakeRunner:
+            name = "fake"
+            scrub_env = ()
+
+            def build_argv(self, _req):
+                return [
+                    sys.executable, "-c",
+                    "import sys; sys.stderr.write('boom: backend handshake failed\\n'); sys.exit(1)",
+                ]
+
+            def parse_output(self, _stdout, exit_code=0):
+                return quota_runs.RunnerResult(
+                    text="", exit_code=exit_code, is_error=True, status="failed",
+                    error_message="agy produced no parseable JSON result",
+                )
+
+        req = quota_runs.RunnerRequest(prompt="hi", cwd=self.work, timeout=10)
+        res = quota_runs._execute(_FakeRunner(), req, lambda _pid: None)
+        self.assertTrue(res.is_error)
+        self.assertIn("agy produced no parseable JSON result", res.error_message)
+        self.assertIn("boom: backend handshake failed", res.error_message)
+
+        row = {
+            "run_id": "run-err-summary",
+            "kind": "background",
+            "status": "manual",
+            "error_code": "runner",
+            "error_detail": "exit_1",
+            "start_args": {
+                "last_result": {"text": "", "error": {"code": None, "message": "authentication failed or timed out"}},
+            },
+        }
+        summary = quota_runs._summary(row)
+        self.assertEqual(summary.get("error_message"), "authentication failed or timed out")
+
 
 if __name__ == "__main__":
     unittest.main()

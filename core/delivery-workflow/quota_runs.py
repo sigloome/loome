@@ -381,6 +381,12 @@ def _summary(row: dict) -> dict:
         if isinstance(last, dict):
             error = last.get("error") or {}
             summary["last_result"] = run_outcome.last_result(last.get("text"), error.get("code"), error.get("message"))
+    elif row.get("status") == "manual" or row.get("error_code") is not None:
+        last = sa.get("last_result") if isinstance(sa, dict) else None
+        if isinstance(last, dict):
+            err_msg = (last.get("error") or {}).get("message")
+            if isinstance(err_msg, str) and err_msg.strip():
+                summary["error_message"] = run_outcome.error_tail(err_msg)
     return summary
 
 
@@ -560,8 +566,12 @@ def _execute(runner, request: RunnerRequest, on_pid) -> RunnerResult:
             code = classify(err)
             if code:
                 res = dataclasses.replace(res, error_code=code)
-    if res.is_error and not res.error_message and (err or "").strip():
-        res = dataclasses.replace(res, error_message=run_outcome.error_tail(err))
+    if res.is_error and (err or "").strip():
+        tail = run_outcome.error_tail(err)
+        if not res.error_message:
+            res = dataclasses.replace(res, error_message=tail)
+        elif tail and not res.text and tail not in res.error_message and res.error_message not in tail:
+            res = dataclasses.replace(res, error_message=f"{res.error_message} | stderr: {tail}")
     return res
 
 

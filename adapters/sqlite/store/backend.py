@@ -211,6 +211,13 @@ def _connect(path: str, uri: bool = False) -> sqlite3.Connection:
 def _check(conn: sqlite3.Connection, path: str) -> None:
     try:
         row = conn.execute("SELECT value FROM meta WHERE key='schema'").fetchone()
+    except sqlite3.OperationalError as exc:
+        msg = str(exc).lower()
+        if "locked" in msg or "busy" in msg:
+            raise StoreError("busy", f"data store is busy: {path}: {exc}") from exc
+        if "no such table" in msg:
+            raise StoreError("storage", f"not a loome data store: {path}") from exc
+        raise StoreError("storage", f"data store error on {path}: {exc}") from exc
     except sqlite3.DatabaseError as exc:
         raise StoreError("storage", f"not a loome data store: {path}") from exc
     if not row or row[0] != str(SCHEMA):

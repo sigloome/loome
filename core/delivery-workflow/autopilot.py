@@ -7328,6 +7328,7 @@ def _nothing_to_do_notice(items: _Items, row: dict, outcome: dict, *, removed_wo
 
 
 _PREP_TRANSIENT_INTERNAL_CODES = failure_triage.TRANSIENT_INTERNAL_ERROR_CODES | frozenset({
+    "transient_network",
     "prep_record_failed",
     "missing_summary",
     "malformed_json",

@@ -1571,6 +1571,20 @@ class TestHitlNoiseCleanup(unittest.TestCase):
         for prep_code in ("prep_record_failed", "missing_summary", "malformed_json"):
             self.assertNotIn(prep_code, failure_triage.TRANSIENT_INTERNAL_ERROR_CODES)
             self.assertIn(prep_code, autopilot._PREP_TRANSIENT_INTERNAL_CODES)
+        # WI-0f7878e7: transient_network prep failures auto-retry via prep-transient-retries.json.
+        self.assertIn("transient_network", autopilot._PREP_TRANSIENT_INTERNAL_CODES)
+        item_tn = {"id": "wi-tn-test", "alias": "WI-tntest", "basis": "basis-tn-1"}
+        autopilot._write_private(
+            autopilot._prep_attempts_path(self.sr),
+            json.dumps({item_tn["id"]: {"basis": item_tn["basis"], "run_id": "run-tn-1"}}),
+        )
+        autopilot._record_prep_failure(
+            self.sr, {"run_id": "run-tn-1"}, item_tn, "transient_network", "stream lost",
+        )
+        attempts_after = autopilot._load_prep_attempts(self.sr)
+        self.assertNotIn(item_tn["id"], attempts_after)
+        retry_counts = json.loads(autopilot._prep_transient_retries_path(self.sr).read_text(encoding="utf-8"))
+        self.assertEqual(retry_counts.get(f"{item_tn['id']}:{item_tn['basis']}"), 1)
 
         # Run succeeding via _settle_self_apply_result auto-resolves matching open ops_recovery records.
         repo = _init_repo(self.root / "repo-ops-res")

@@ -1611,3 +1611,50 @@ class TestDecisionStages(DataStoreCase):
                            db=self.a, expect=1)
             self.assertEqual(err["error"]["code"], "invalid", bad_data)
 
+    def test_check_distinguishes_locked_db_from_non_store(self):
+        """WI-0f7878e7: SQLite lock/busy errors must not be misreported as 'not a loome data store'."""
+        import sqlite3
+
+        sys.path.insert(0, str(REPO / "adapters" / "sqlite" / "store"))
+        import backend  # noqa: E402
+
+        class _LockedConn:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("database is locked")
+
+        with self.assertRaises(backend.StoreError) as cm:
+            backend._check(_LockedConn(), str(self.a))
+        self.assertEqual(cm.exception.code, "busy")
+        self.assertNotIn("not a loome data store", str(cm.exception).lower())
+
+        class _OtherOpConn:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("disk I/O error")
+
+        with self.assertRaises(backend.StoreError) as cm2:
+            backend._check(_OtherOpConn(), str(self.a))
+        self.assertEqual(cm2.exception.code, "storage")
+        self.assertIn("disk i/o error", str(cm2.exception).lower())
+        self.assertNotIn("not a loome data store", str(cm2.exception).lower())
+
+        # Genuine missing `meta` table still reports `not a loome data store`.
+        class _NoMetaConn:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.OperationalError("no such table: meta")
+
+        with self.assertRaises(backend.StoreError) as cm3:
+            backend._check(_NoMetaConn(), str(self.a))
+        self.assertEqual(cm3.exception.code, "storage")
+        self.assertIn("not a loome data store", str(cm3.exception).lower())
+
+        # Non-operational DatabaseError (corrupt DB) also reports `not a loome data store`.
+        class _CorruptConn:
+            def execute(self, *_args, **_kwargs):
+                raise sqlite3.DatabaseError("file is not a database")
+
+        with self.assertRaises(backend.StoreError) as cm4:
+            backend._check(_CorruptConn(), str(self.a))
+        self.assertEqual(cm4.exception.code, "storage")
+        self.assertIn("not a loome data store", str(cm4.exception).lower())
+
+
