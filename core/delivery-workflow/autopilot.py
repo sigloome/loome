@@ -7214,7 +7214,7 @@ class _Ctx:
     def __init__(self, sr, store, cfg, items, ctx, launcher, intake_start, resolve_repo, intake_ready,
                  sched_cfg, now, out, intake_repro_pending=None, intake_only=None, project_root=None,
                  intake_prep_pending=None, repo_branches=None, available_repos=None, intake_repro=None,
-                 decision_db=None, repo_bootstrap=None, fetch_attachments=None):
+                 decision_db=None, repo_bootstrap=None):
         self.sr, self.store, self.cfg, self.items, self.hitl_ctx = sr, store, cfg, items, ctx
         self.launcher, self.intake_start, self.resolve_repo = launcher, intake_start, resolve_repo
         self.intake_ready, self.sched_cfg, self.now, self.out = intake_ready, sched_cfg, now, out
@@ -7227,7 +7227,6 @@ class _Ctx:
         self.available_repos = available_repos
         self.decision_db = decision_db
         self.repo_bootstrap = repo_bootstrap
-        self.fetch_attachments = fetch_attachments
         self.reserved = dict.fromkeys(autopilot_config.DEFAULTS["slots"], 0)
         self.readings: dict | None = None  # this tick's admission readings (auto slot sizing)
         self.quota_cap: int | None = None  # quota cap for background slots (auto slot sizing)
@@ -7601,7 +7600,7 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
         }
         if project_connectors:
             _project_workspace_connectors(c, prep)
-        if c.repo_bootstrap is not None:
+        if c.repo_bootstrap is not None and not ap.get("prep"):
             _apply_bootstrap(c, row, name, real_repo, path)
         return prep
 
@@ -7628,7 +7627,7 @@ def _prepare_workspace(c: _Ctx, row: dict, sa: dict, raw_repos: list[str], key: 
                 continue
             if not repro:
                 _ignore_result(clone_dir)
-            if c.repo_bootstrap is not None:
+            if c.repo_bootstrap is not None and not ap.get("prep"):
                 _apply_bootstrap(c, row, name, real_repo, clone_dir)
             entry = {
                 "name": name,
@@ -8083,24 +8082,6 @@ def _prepare_repro_row(c: _Ctx, row: dict, sa: dict) -> None:
             project_root=c.get_project_root(),
         )
     summary += _branch_prompt_block(entries)
-    if c.fetch_attachments is not None:
-        att_dir = ap_dir(c.sr) / "attachments" / row["run_id"]
-        try:
-            att_res = c.fetch_attachments(item, att_dir)
-        except Exception as exc:  # noqa: BLE001 - best-effort attachment fetch never blocks repro prep
-            att_res = {"files": [], "warnings": [f"attachment fetch failed: {type(exc).__name__}: {exc}"]}
-        if isinstance(att_res, dict):
-            for w in att_res.get("warnings") or []:
-                c.out["warnings"].append(f"{row['run_id']}: {w}")
-            att_files = att_res.get("files") or []
-            if att_files:
-                lines = [
-                    f"- {f.get('url_path') or Path(f['local_path']).name} -> {f['local_path']}"
-                    for f in att_files
-                    if isinstance(f, dict) and f.get("local_path")
-                ]
-                if lines:
-                    summary += "Attached issue files saved locally for inspection:\n" + "\n".join(lines) + "\n"
     sa["cwd"] = str(path)
     sa["prompt_file"] = _prompt_file(c.sr, row["run_id"], REPRO_PROMPT.format(
         ref=item.get("alias") or item["id"], title=item.get("title") or "", summary=summary, result=REPRO_RESULT))
@@ -15422,8 +15403,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
          intake_create_cleanups: Callable[..., Any] | None = None,
          intake_mark_stale_decision: Callable[..., Any] | None = None,
          intake_reconcile_merged: Callable[..., dict | None] | None = None,
-         repo_bootstrap: Callable[[str], dict | None] | None = None,
-         fetch_attachments: Callable[[dict, Path], dict | None] | None = None) -> dict:
+         repo_bootstrap: Callable[[str], dict | None] | None = None) -> dict:
     """Run one tick under an exclusive flock; a busy lock returns `{"busy": True}` (exit 0).
 
     `intake_only` (an item id or alias) starts new work for that item only, instead of picking the
@@ -15444,7 +15424,7 @@ def tick(state_root: Path | str, *, now: dt.datetime | None = None, reader: Any 
                      intake_telemetry_triage, batched_full_suite_runner,
                      intake_close_nothing_to_do, intake_create_cleanups,
                      intake_mark_stale_decision, intake_reconcile_merged,
-                     repo_bootstrap, fetch_attachments)
+                     repo_bootstrap)
     finally:
         os.close(fd)  # closing releases the flock
 
@@ -15919,7 +15899,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
           batched_full_suite_runner=None,
           intake_close_nothing_to_do=None, intake_create_cleanups=None,
           intake_mark_stale_decision=None, intake_reconcile_merged=None,
-          repo_bootstrap=None, fetch_attachments=None) -> dict:
+          repo_bootstrap=None) -> dict:
     out: dict[str, Any] = {
         "busy": False, "at": _iso(now), "wake_consumed": 0, "enabled": False,
         "interrupted": [], "held_resumes": [], "manual": [], "cleaned": [], "requeued": [], "reconciled": [], "auto_continued": [], "answered": [], "messages": [], "held_messages": [], "dropped_messages": [], "defaults_applied": [],
@@ -16054,7 +16034,7 @@ def _tick(sr, now, reader, ctx, launcher, intake_ready, intake_start, resolve_re
             c = _Ctx(sr, store, cfg, items, ctx, launcher or default_launcher(sr), intake_start, resolve_repo,
                      intake_ready, sched_cfg, now, out, intake_repro_pending, intake_only, project_root,
                      intake_prep_pending, repo_branches, available_repos, decision_db=ready_reconcile_db,
-                     repo_bootstrap=repo_bootstrap, fetch_attachments=fetch_attachments)
+                     repo_bootstrap=repo_bootstrap)
             launch_ctx = c
             c.readings = sizing_readings
             c.quota_cap = quota_cap

@@ -4,8 +4,8 @@ Reads `delivery.repositories.<repo>.worktree_bootstrap` from project config:
 - `symlinks`: list of relative paths inside the source checkout to symlink into the new worktree
   (for example `["node_modules"]`). Validated to prevent path traversal or `.git` tampering, and
   recorded in the worktree's `info/exclude` so `git status` stays clean.
-- `commands`: optional list of argv lists (or shell command strings) executed in the worktree
-  after symlinks are created, with a bounded timeout.
+- `commands`: optional list of argv lists executed in the worktree (with `shell=False` and
+  `stdin=subprocess.DEVNULL`) after symlinks are created, with a bounded timeout.
 - `env`: optional mapping of extra environment variables for bootstrap commands.
 - `timeout`: optional per-command timeout in seconds (default 120).
 
@@ -55,6 +55,8 @@ def _append_git_exclude(worktree: Path, rel_paths: list[str]) -> None:
     raw_excl = Path(proc.stdout.strip())
     excl_path = raw_excl if raw_excl.is_absolute() else (worktree / raw_excl)
     try:
+        if excl_path.is_symlink():
+            return
         excl_path.parent.mkdir(parents=True, exist_ok=True)
         existing = excl_path.read_text(encoding="utf-8") if excl_path.is_file() else ""
         lines = existing.splitlines()
@@ -148,24 +150,21 @@ def apply_repo_bootstrap(
         extra_env = bootstrap_cfg.get("env")
         if isinstance(extra_env, dict):
             for k, v in extra_env.items():
-                if isinstance(k, str) and k.strip() and isinstance(v, (str, int, float)):
+                if isinstance(k, str) and k.strip() and isinstance(v, (str, int, float)) and not isinstance(v, bool):
                     cmd_env[k.strip()] = str(v)
         for cmd in raw_commands:
             if isinstance(cmd, list) and cmd and all(isinstance(part, str) for part in cmd):
-                shell = False
                 label = " ".join(cmd)
-            elif isinstance(cmd, str) and cmd.strip():
-                shell = True
-                label = cmd.strip()
             else:
-                result["warnings"].append(f"worktree_bootstrap: ignored invalid command entry {cmd!r}")
+                result["warnings"].append(f"worktree_bootstrap: rejected non-argv command entry {cmd!r}")
                 continue
             try:
                 proc = subprocess.run(
-                    cmd if not shell else label,
+                    cmd,
                     cwd=str(wt_root),
                     env=cmd_env,
-                    shell=shell,
+                    shell=False,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     check=False,

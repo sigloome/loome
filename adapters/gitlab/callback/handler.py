@@ -32,9 +32,10 @@ def _normalize_home_paths(text: Any) -> str:
     s = str(text or "")
     if not s:
         return s
-    home = str(Path.home())
-    if home and home != "/":
-        s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
+    homes = sorted({str(Path.home()), str(Path.home().resolve())}, key=len, reverse=True)
+    for home in homes:
+        if home and home != "/":
+            s = re.sub(re.escape(home) + r"(?=[/'\"\s]|$)", "~", s)
     return _HOME_UNIX_RE.sub("~", s)
 
 
@@ -208,8 +209,9 @@ def render_comment(
         f"- **Work Item**: {item.get('label') or ''} — {item.get('title') or ''}".strip(),
         f"- **Summary**: {summary_text}",
     ]
+    norm_verification = [_normalize_home_paths(v) for v in verification]
     evidence = _normalize_home_paths(str(ctx.get("evidence") or "").strip())
-    if evidence and not any(evidence in str(v) for v in verification):
+    if evidence and not any(evidence in v for v in norm_verification):
         lines.append(f"- **Evidence**: {evidence}")
     if wi_info:
         lines.append(f"- **Work Item Ref**: {wi_info.get('label') or wi_info.get('id')} (phase: {wi_info.get('phase') or '-'})")
@@ -228,8 +230,8 @@ def render_comment(
         lines.extend(["", "#### References", *link_lines])
 
     lines.extend(["", "#### Verification"])
-    if verification:
-        lines.extend(f"- {_normalize_home_paths(v)}" for v in verification)
+    if norm_verification:
+        lines.extend(f"- {v}" for v in norm_verification)
     else:
         lines.append("- No automated verification log attached in callback context.")
 

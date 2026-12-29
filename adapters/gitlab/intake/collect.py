@@ -16,7 +16,7 @@ DEFAULT_MAX_PAGES = 10
 DEFAULT_TIMEOUT_S = 30
 MAX_SUMMARY_CHARS = 500
 MAX_NOTE_PAGES = 5
-RECONCILE_OPEN_STATUSES = frozenset({"intake", "ready", "in_progress"})
+RECONCILE_OPEN_STATUSES = frozenset({"intake", "ready"})
 DEFAULT_DONE_LABELS = ("已提测待回测", "已上线")
 
 _PRIORITY_LABELS: tuple[tuple[str, frozenset[str]], ...] = (
@@ -395,6 +395,9 @@ def _reconcile_open_items(
                 continue
             if not isinstance(payload, dict):
                 warnings.append(f"reconcile {ref_clean}: unexpected {type(payload).__name__} payload")
+                continue
+            if payload.get("state") not in ("opened", "closed"):
+                warnings.append(f"reconcile {ref_clean}: invalid issue state {payload.get('state')!r}")
                 continue
             raw_issue = payload
             fetched_by_ref[ref_clean] = raw_issue

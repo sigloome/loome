@@ -873,6 +873,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
                 "assignees": [{"username": "qa_bot"}],
             }), ""),
             "projects/group%2Fproj/issues/205": (1, "", "500 Internal Server Error"),
+            "projects/group%2Fproj/issues/207": (0, json.dumps({"message": "404 Not Found"}), ""),
         }
 
         def fake_runner(cmd, **kwargs):
@@ -885,22 +886,26 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         local_open = [
             {"id": "wi-201", "ref": "group/proj#201", "status": "intake"},
             {"id": "wi-202", "ref": "group/proj#202", "status": "ready"},
-            {"id": "wi-203", "ref": "group/proj#203", "status": "in_progress"},
+            {"id": "wi-203", "ref": "group/proj#203", "status": "ready"},
             {"id": "wi-204", "ref": "group/proj#204", "status": "intake"},
             {"id": "wi-205", "ref": "group/proj#205", "status": "intake"},
+            {"id": "wi-207", "ref": "group/proj#207", "status": "intake"},
+            {"id": "wi-208", "ref": "group/proj#208", "status": "in_progress"},
         ]
         res = collect_mod.collect("alice", open_items=local_open, runner=fake_runner)
 
         # Only active issue #201 stays in collected items (#202 and #206 carry terminal labels).
         self.assertEqual([i["ref"] for i in res["items"]], ["group/proj#201"])
         # Reconcile emits archive instructions for #202 (label), #203 (closed), #204 (reassigned).
-        # #201 stays open; #205 fails closed with warning and is NOT archived.
+        # #201 stays open; #205 (exit 1) and #207 (malformed dict without state) fail closed;
+        # #208 (in_progress) is excluded from silent archive reconciliation.
         rec_by_ref = {r["ref"]: r for r in res["reconcile"]}
         self.assertEqual(set(rec_by_ref), {"group/proj#202", "group/proj#203", "group/proj#204"})
         self.assertEqual(rec_by_ref["group/proj#202"]["reason_code"], "remote_label")
         self.assertEqual(rec_by_ref["group/proj#203"]["reason_code"], "remote_closed")
         self.assertEqual(rec_by_ref["group/proj#204"]["reason_code"], "remote_reassigned")
         self.assertIn("205", res.get("warning", ""))
+        self.assertIn("207", res.get("warning", ""))
 
     def test_delivery_collect_reconcile_archives_and_closes_hitl(self) -> None:
         """[WI-923767c3] delivery.py work-item collect reconciles dry-run/apply and closes linked open HITL cards."""
@@ -916,7 +921,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
         )["data"]
         item_id = added["id"]
 
-        # Open a linked HITL decision card for this work item.
+        # Open a linked HITL decision card using the real intake_push origin['ref'] schema.
         card = hitl_mod.open_item(
             self.state_root,
             hitl_type="triage_decision",
@@ -925,7 +930,7 @@ class GitLabIntakeAdapterTestCase(unittest.TestCase):
             admission_class="human_reply",
             work_item_id=item_id,
             questions=[{"question": "Confirm #262 priority?"}],
-            origin={"kind": "record", "record_kind": "work_item", "id": item_id},
+            origin={"kind": "record", "record_kind": "work_item", "ref": item_id},
         )
         self.assertEqual(card["status"], "open")
 

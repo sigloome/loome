@@ -5136,7 +5136,7 @@ class WorkItems:
                 }
                 for i in all_items
                 if i.get("source") == src_name
-                and i.get("status") in ("intake", "ready", "in_progress")
+                and i.get("status") in ("intake", "ready")
                 and isinstance(i.get("ref"), str)
                 and i["ref"].strip()
             ]
@@ -5283,7 +5283,7 @@ class WorkItems:
                 str(i["ref"]).strip(): i
                 for i in all_items
                 if i.get("source") == src_name
-                and i.get("status") in ("intake", "ready", "in_progress")
+                and i.get("status") in ("intake", "ready")
                 and isinstance(i.get("ref"), str)
                 and i["ref"].strip()
             }

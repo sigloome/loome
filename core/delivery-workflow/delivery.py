@@ -1911,7 +1911,13 @@ def _close_reconciled_hitl(
         origin = h.get("origin") or {}
         if origin.get("kind") != "record" or origin.get("record_kind") != "work_item":
             continue
-        rec_id = str(origin.get("record_id") or origin.get("id") or "").strip()
+        rec_id = str(
+            origin.get("ref")
+            or origin.get("record_id")
+            or origin.get("id")
+            or (h.get("binding") or {}).get("work_item_id")
+            or ""
+        ).strip()
         if rec_id not in reasons_by_key:
             continue
         reason = f"reconciled:{reasons_by_key[rec_id]}"
@@ -4465,7 +4471,6 @@ def autopilot_hooks(a) -> dict:
             out.append({"id": item["_id"], "alias": item.get("_alias"), "title": item.get("title"),
                         "type": "bug", "summary": item.get("summary"), "repos": repos,
                         "prep_state": work_items.prep_state(item),
-                        **({"source": item["source"]} if item.get("source") else {}),
                         **({"priority": eff_priority} if eff_priority else {}),
                         **({"due": item["due"]} if item.get("due") else {}),
                         **({"received_at": item["received_at"]} if item.get("received_at") else {}),
@@ -4812,24 +4817,6 @@ def autopilot_hooks(a) -> dict:
         bcfg = entry.get("worktree_bootstrap")
         return dict(bcfg) if isinstance(bcfg, dict) and bcfg else None
 
-    def fetch_attachments(item: dict, dest_dir: Path) -> dict | None:
-        src = item.get("source")
-        if not isinstance(src, str) or not src.strip():
-            return None
-        try:
-            att_path = callbacks_mod.resolve_intake_collector_path(src.strip(), "attachments.py")
-        except callbacks_mod.CallbackError:
-            return None
-        spec = importlib.util.spec_from_file_location(f"loome_adapter_intake_attachments_{src.strip()}", att_path)
-        if spec is None or spec.loader is None:
-            return None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        fn = getattr(mod, "fetch_attachments", None)
-        if not callable(fn):
-            return None
-        return fn(item, dest_dir)
-
     return {"intake_ready": ready, "intake_start": start, "resolve_repo": repo_path,
             "project_root": project_root, "available_repos": available_repos, "repo_branches": repo_branches,
             "intake_repro_pending": repro_pending, "intake_repro": record_repro,
@@ -4840,7 +4827,7 @@ def autopilot_hooks(a) -> dict:
             "intake_archive_stale": archive_stale_items, "intake_split": split_work_item,
             "intake_close_nothing_to_do": close_nothing_to_do, "intake_create_cleanups": create_cleanups,
             "intake_mark_stale_decision": mark_stale_decision, "intake_reconcile_merged": reconcile_merged,
-            "repo_bootstrap": repo_bootstrap, "fetch_attachments": fetch_attachments}
+            "repo_bootstrap": repo_bootstrap}
 
 
 def _retry_intake_item(a, sr: Path, run_id: str) -> dict | None:
