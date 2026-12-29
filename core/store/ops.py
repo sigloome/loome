@@ -130,8 +130,14 @@ def update(db, ref: str, changes: dict, expect_rev: int | None, replace: bool = 
         clean = validate(rec["kind"], merged, allow_legacy_decided_by=prior_actor)
         if rederive_stage and prior_stage is not None:
             # Preserve explicit stage when neither pre- nor post-edit normalized fields derive a stage.
-            if derive_stage(rec["kind"], cur["data"]) is None and derive_stage(rec["kind"], clean) is None:
-                clean["stage"] = prior_stage
+            # Guard pre-edit derivation so repairing a legacy record with conflicting fields succeeds.
+            if derive_stage(rec["kind"], clean) is None:
+                try:
+                    pre_stage = derive_stage(rec["kind"], cur["data"])
+                except ModelError:
+                    pre_stage = prior_stage
+                if pre_stage is None:
+                    clean["stage"] = prior_stage
         old_stage = cur["data"].get("stage")
         new_stage = clean.get("stage")
         if rec["kind"] == "decision" and old_stage is not None and new_stage != old_stage:

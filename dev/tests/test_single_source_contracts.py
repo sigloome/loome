@@ -507,6 +507,29 @@ class TestSingleSourceContracts(unittest.TestCase):
             ).stdout
             self.assertIn("feat/hold-gc", branch_list)
 
+    def test_legacy_stage_conflict_repair_and_safe_backfill(self):
+        """Repairing conflicting legacy repos+branch succeeds in ops.update."""
+        db = open_memory("dev-test")
+        try:
+            added = ops.add(
+                db, "work_item",
+                {"title": "Legacy item", "status": "intake", "repos": ["app:proto/edu-1"], "stage": "prototype"},
+            )
+            ref = added["record"]["id"]
+            # Simulate a legacy stored record whose branch conflicts with repos.
+            rec = db.get_record(ref)
+            cur = db.get_version(rec["head"])
+            legacy_data = {**cur["data"], "branch": "feat/x"}
+            v = model.make_version(ref, "work_item", [cur["hash"]], [cur["rev"]], legacy_data, db.device_id(), context=True)
+            db.put_version(v)
+            db.set_head(ref, "work_item", rec["alias"], v["hash"])
+            # Repairing branch to match repos succeeds instead of aborting on pre-edit conflict.
+            repaired = ops.update(db, ref, {"branch": "proto/edu-1"}, expect_rev=None)
+            self.assertEqual(repaired["record"]["data"]["stage"], "prototype")
+            self.assertEqual(repaired["record"]["data"]["branch"], "proto/edu-1")
+        finally:
+            db.close()
+
 
 if __name__ == "__main__":
     unittest.main()

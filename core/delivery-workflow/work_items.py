@@ -3494,14 +3494,17 @@ class WorkItems:
                         item["attachments"] = merged_atts
                         changed.append("attachments")
             if "branch" in changed or "repos" in changed:
-                # Evaluate both pre- and post-edit stages (no short-circuit) so invalid/conflicting edits raise WorkItemError.
+                # Validate post-edit stage first; guard pre-edit derivation so repairing a conflicting legacy record succeeds.
                 try:
-                    pre_stage = store_model.derive_stage("work_item", pre_item)
                     post_stage = store_model.derive_stage("work_item", item)
-                    if pre_stage is not None or post_stage is not None:
-                        item.pop("stage", None)
                 except store_model.ModelError as exc:
                     raise WorkItemError(str(exc), exc.code) from exc
+                try:
+                    pre_stage = store_model.derive_stage("work_item", pre_item)
+                except store_model.ModelError:
+                    pre_stage = "__conflict__"
+                if pre_stage is not None or post_stage is not None:
+                    item.pop("stage", None)
             if parent_val == "":
                 if item.pop("parent", None) is not None:
                     changed.append("parent")
@@ -3982,11 +3985,25 @@ class WorkItems:
                 raw_branch = branch if branch is not None else result.get("branch")
                 clean_branch = raw_branch.strip() if isinstance(raw_branch, str) else ""
                 if clean_repos and not item.get("repos"):
-                    item["repos"] = clean_repos
-                    backfilled["repos"] = clean_repos
+                    try:
+                        cand_stage = store_model.derive_stage("work_item", {**item, "repos": clean_repos})
+                    except store_model.ModelError:
+                        cand_stage = None
+                    else:
+                        item["repos"] = clean_repos
+                        backfilled["repos"] = clean_repos
+                        if cand_stage is not None:
+                            item.pop("stage", None)
                 if clean_branch and is_safe_branch_name(clean_branch) and not item.get("branch"):
-                    item["branch"] = clean_branch
-                    backfilled["branch"] = clean_branch
+                    try:
+                        cand_stage = store_model.derive_stage("work_item", {**item, "branch": clean_branch})
+                    except store_model.ModelError:
+                        cand_stage = None
+                    else:
+                        item["branch"] = clean_branch
+                        backfilled["branch"] = clean_branch
+                        if cand_stage is not None:
+                            item.pop("stage", None)
             attempt = {k: v for k, v in result.items() if v and k != "basis"}
             attempt.update(at=ts, by=by)
             if outcome == "reproduced":
@@ -4597,13 +4614,27 @@ class WorkItems:
             backfilled = False
             if data.get("repos") and not item.get("repos"):
                 dedup_repos = list(dict.fromkeys(data["repos"]))
-                item["repos"] = dedup_repos
-                hist_entry["repos"] = dedup_repos
-                backfilled = True
+                try:
+                    cand_stage = store_model.derive_stage("work_item", {**item, "repos": dedup_repos})
+                except store_model.ModelError:
+                    cand_stage = None
+                else:
+                    item["repos"] = dedup_repos
+                    hist_entry["repos"] = dedup_repos
+                    if cand_stage is not None:
+                        item.pop("stage", None)
+                    backfilled = True
             if data.get("branch") and not item.get("branch"):
-                item["branch"] = data["branch"]
-                hist_entry["branch"] = data["branch"]
-                backfilled = True
+                try:
+                    cand_stage = store_model.derive_stage("work_item", {**item, "branch": data["branch"]})
+                except store_model.ModelError:
+                    cand_stage = None
+                else:
+                    item["branch"] = data["branch"]
+                    hist_entry["branch"] = data["branch"]
+                    if cand_stage is not None:
+                        item.pop("stage", None)
+                    backfilled = True
             if backfilled:
                 item["updated_at"] = ts
             prep = {k: v for k, v in data.items() if v is not None}
