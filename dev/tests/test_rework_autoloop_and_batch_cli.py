@@ -418,6 +418,36 @@ class H4ReworkAutoloopTests(BaseIsolatedTest):
         self.assertEqual(gate_item["denials"][0]["kind"], "push")
         self.assertEqual(gate_item["denials"][0]["class"], "GATE")
 
+        # Must-Fix #1: fail_code='review_malformed' must beat review_info['review_status']='failed' -> ops_error
+        h4_ops = items_helper.h4(
+            row, str(repo), base_sha,
+            applied={"ok": False, "code": "review_malformed", "detail": "invalid json"},
+            outcome=run_outcome.clean({
+                "outcome": "done", "summary": "Added new_mod", "done": ["new_mod.py"], "left": [], "needs": [],
+            }),
+            human_review_required=True,
+            review_info={"review_status": "failed", "review_path": None},
+        )
+        self.assertEqual(h4_ops["review"]["status"], "ops_error")
+        self.assertEqual(h4_ops["review"]["code"], "review_malformed")
+        self.assertTrue(h4_ops["review"]["reason"])
+
+    def test_should_defer_wake_handles_done_rework_and_excludes_stopped_custody(self) -> None:
+        """[Must-Fix #4] `_should_defer_wake` defers `done` runs with pending H4 rework and ignores `stopped` custody."""
+        repo, _base, _tip, h4_done = self._seed_settled_h4_run(run_id="run-wake-done", wi_ref="WI-wake-done")
+        self.store.transition("run-wake-done", ["ready"], "done")
+        hitl.answer(self.sr, h4_done["id"], "rework", text="Fix done run", by="owner")
+        row_done = self.store.get_run("run-wake-done")
+        self.assertTrue(autopilot._should_defer_wake(self.sr, row_done))
+
+        _repo2, _base2, _tip2, h4_stop = self._seed_settled_h4_run(run_id="run-wake-stop", wi_ref="WI-wake-stop")
+        row_stop = self.store.get_run("run-wake-stop")
+        sa_stop = dict(row_stop["start_args"])
+        sa_stop["autopilot"]["custody"] = "stopped"
+        self.store.set_fields("run-wake-stop", start_args=sa_stop)
+        hitl.answer(self.sr, h4_stop["id"], "rework", text="Stopped run", by="owner")
+        self.assertFalse(autopilot._should_defer_wake(self.sr, self.store.get_run("run-wake-stop")))
+
 
 class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
     """[D-953158a0] Reconcile stale escalated_reason, main_not_synced, orphaned superseded H4; preserve hard gates."""
@@ -573,42 +603,80 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         self.assertEqual(heal1["action"], "ff_only")
         self.assertEqual(_git(repo1, "rev-parse", "main").stdout.strip(), up_sha)
 
-        # Case 2: diverged on disjoint files with clean checkout:
-        # First verify unauthorized non-loome repo refuses push
+        # Case 2: ahead or diverged main fails closed (never pushes unreviewed/untested commits directly to origin/main)
         repo2, bare2, _ = _init_repo_with_origin(self.tmp, name="loome-div")
+        (repo2 / "local_only.txt").write_text("local\n", encoding="utf-8")
+        _git(repo2, "add", "local_only.txt")
+        _git(repo2, "commit", "-q", "-m", "local commit")
+        local_head = _git(repo2, "rev-parse", "main").stdout.strip()
+        origin_before = _git(repo2, "rev-parse", "origin/main").stdout.strip()
+
+        heal_ahead = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr)
+        self.assertFalse(heal_ahead["ok"])
+        self.assertEqual(heal_ahead["code"], "main_ahead_requires_human")
+        _git(repo2, "fetch", "-q", "origin", "main")
+        self.assertEqual(_git(repo2, "rev-parse", "origin/main").stdout.strip(), origin_before)
+
         peer2 = self.tmp / "peer2"
         subprocess.run(["git", "clone", "-q", str(bare2), str(peer2)], check=True)
         (peer2 / "remote_only.txt").write_text("remote\n", encoding="utf-8")
         _git(peer2, "add", "remote_only.txt")
         _git(peer2, "commit", "-q", "-m", "remote commit")
         _git(peer2, "push", "-q", "origin", "main")
+        remote_head = _git(peer2, "rev-parse", "HEAD").stdout.strip()
 
-        (repo2 / "local_only.txt").write_text("local\n", encoding="utf-8")
-        _git(repo2, "add", "local_only.txt")
-        _git(repo2, "commit", "-q", "-m", "local commit")
-
-        heal_unauth = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr)
-        self.assertFalse(heal_unauth["ok"])
-        self.assertEqual(heal_unauth["code"], "push_not_authorized")
-
-        # When push is authorized (loome checkout or allow_push=True), clean rebase + push succeeds
-        heal2 = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr, allow_push=True)
-        self.assertTrue(heal2["ok"], heal2)
-        self.assertEqual(heal2["action"], "rebased_and_pushed")
+        heal_div = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr)
+        self.assertFalse(heal_div["ok"])
+        self.assertEqual(heal_div["code"], "main_diverged_requires_human")
+        self.assertEqual(_git(repo2, "rev-parse", "main").stdout.strip(), local_head)
         _git(repo2, "fetch", "-q", "origin", "main")
-        self.assertEqual(
-            _git(repo2, "rev-parse", "main").stdout.strip(),
-            _git(repo2, "rev-parse", "origin/main").stdout.strip(),
-        )
-        self.assertTrue((repo2 / "remote_only.txt").is_file())
-        self.assertTrue((repo2 / "local_only.txt").is_file())
+        self.assertEqual(_git(repo2, "rev-parse", "origin/main").stdout.strip(), remote_head)
 
         # Case 3: dirty checkout -> refuses safely without modifying files
         (repo2 / "untracked.txt").write_text("dirty\n", encoding="utf-8")
-        heal3 = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr, allow_push=True)
+        heal3 = autopilot._auto_heal_main_not_synced(repo2, sr=self.sr)
         self.assertFalse(heal3["ok"])
         self.assertEqual(heal3["code"], "main_dirty")
         self.assertTrue((repo2 / "untracked.txt").is_file())
+
+        # Case 4: _settle_self_apply_result preserves main_sync_failed:<code when heal fails (Must-Fix #2)
+        branch_dirty = "autopilot/WI-mns-dirty"
+        tip_dirty = _create_feature_branch(repo2, branch_dirty, filename="dirty_feat.txt")
+        self.store.create_run(
+            "run-mns-dirty",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-mns-dirty",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "gone-mns-dirty"),
+            branch=branch_dirty,
+            start_args={
+                "autopilot": {
+                    "item": {"id": "WI-mns-dirty", "alias": "WI-mns-dirty", "title": "Dirty main", "repos": ["loome"]},
+                    "repo": str(repo2),
+                    "base": local_head,
+                    "base_branch": "main",
+                    "branch": branch_dirty,
+                    "outcome": run_outcome.clean({"outcome": "done", "summary": "done", "done": ["x"], "left": [], "needs": []}),
+                    "brought_back_shas": {str(repo2): tip_dirty},
+                },
+            },
+        )
+        dirty_row = self.store.get_run("run-mns-dirty")
+        dirty_sa = autopilot._sa(dirty_row)
+        dirty_ap = autopilot._ap(dirty_sa)
+        target_dirty = {"name": "loome", "repo": str(repo2), "branch": branch_dirty, "base": local_head}
+        out_dirty: dict = {"items_opened": [], "warnings": [], "closed_questions": [], "requeued": []}
+        handled = autopilot._settle_self_apply_result(
+            self.sr, self.store, autopilot._Items(self.sr, {}, NOW),
+            dirty_row, dirty_sa, dirty_ap,
+            {"enabled": True, "auto_continue": {"enabled": True, "max_attempts": 3}},
+            out_dirty, NOW, None,
+            target_dirty, [target_dirty],
+            {"ok": False, "code": "main_not_synced", "detail": "differ"},
+            None, [], False,
+        )
+        self.assertFalse(handled)
+        self.assertEqual(dirty_ap["auto_accept"]["escalated_reason"], "main_sync_failed:main_dirty")
 
         # End-to-end reconciler on historical main_not_synced H4
         branch = "autopilot/WI-0b10dd13"
@@ -900,6 +968,58 @@ class HistoricalExceptionAndOrphanReconcilerTests(BaseIsolatedTest):
         # Must stay open (loop prevented for unchanged branch head!)
         self.assertEqual(hitl.get(self.sr, h_lg2["id"])["status"], "open", out2)
         self.assertFalse(any(r.get("run_id") == "run-lg-1" for r in out2["requeued"]), out2)
+
+    def test_reconciler_respects_auto_continue_disabled_for_rebase_conflict(self) -> None:
+        """[Must-Fix #5] When auto_continue.enabled is False, reconciler does not close H4 or spawn rebase agent."""
+        (self.sr / "config" / "autopilot.json").write_text(
+            json.dumps({"enabled": True, "auto_continue": {"enabled": False, "max_attempts": 3}}),
+            encoding="utf-8",
+        )
+        repo, _bare, base_sha = _init_repo_with_origin(self.tmp, name="loome-ac-off")
+        branch = "autopilot/WI-ac-off"
+        tip_sha = _create_feature_branch(repo, branch)
+        self.store.create_run(
+            "run-ac-off",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-ac-off",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "gone-ac-off"),
+            branch=branch,
+            start_args={
+                "autopilot": {
+                    "item": {"id": "WI-ac-off", "alias": "WI-ac-off", "title": "AC off", "repos": ["loome"]},
+                    "repo": str(repo),
+                    "base": base_sha,
+                    "base_branch": "main",
+                    "branch": branch,
+                    "processed": "ready",
+                    "cleaned": True,
+                    "brought_back_shas": {str(repo): tip_sha},
+                    "auto_accept": {"last_code": "rebase_conflict", "escalated_reason": "non_retryable:rebase_conflict"},
+                },
+            },
+        )
+        h4 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Branch ready for WI-ac-off",
+            body="It was not applied automatically: rebase_conflict",
+            choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-ac-off", "failure_code": "rebase_conflict"},
+            gate="H4",
+            human_review_required=True,
+            work_item_id="WI-ac-off",
+            run_id="run-ac-off",
+            now=NOW - dt.timedelta(days=2),
+        )
+        out = autopilot.tick(
+            self.sr, now=NOW, reader=self.reader, sched_cfg=SCHED,
+            hitl_ctx={"outlets": []}, launcher=lambda _a, _r: 0,
+            resolve_repo=lambda name: repo if name == "loome" else None,
+        )
+        self.assertEqual(hitl.get(self.sr, h4["id"])["status"], "open", out)
+        self.assertEqual(self.store.get_run("run-ac-off")["status"], "ready")
+        self.assertFalse(any(r.get("run_id") == "run-ac-off" for r in out["requeued"]))
 
 
 class CrossProjectWorkItemsTests(BaseIsolatedTest):
@@ -1359,6 +1479,190 @@ class HitlBatchRecommendCliTests(BaseIsolatedTest):
                     "hitl", "batch-recommend", "--scope", "loome", "--apply", "--by", "owner",
                 ])
         self.assertEqual(exit_code, delivery_mod.EXIT_CONFLICT)
+
+    def test_batch_recommend_record_handlers_and_fail_closed_guards(self) -> None:
+        """[Must-Fix #6 & #7] Cover work_item (eligible + blocked), telemetry_cluster, H4, chat_thread,
+        failure_escalation, unknown record, and deferred_tool fail-closed guards."""
+        db = data_mod.Data(self.db_path, no_sync=True)
+        q = work_items_mod.WorkItems(db, "loome", None)
+
+        # 1. Eligible work_item record with fresh prep
+        wi_ok_res = q.add(SimpleNamespace(
+            source="manual", ref="br-wi-ok", title="Improve loome CLI help", summary="Make help concise",
+            bucket="work", type="improvement", kind="improvement", repo=["loome"],
+            priority=None, requester="owner", assignee=None, link=[],
+            received_at=None, due=None, trigger=None, by="tester",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        wi_ok_id = wi_ok_res["id"]
+        prep_file = self.tmp / "prep-ok.json"
+        prep_file.write_text(json.dumps({
+            "type": "feature",
+            "summary": "Concise help text improvement",
+            "confidence": "high",
+            "digest": {"priority": "P2", "decision": "accept", "reason": "Clear improvement"},
+        }), encoding="utf-8")
+        q.prep_record(SimpleNamespace(id=wi_ok_id, data=f"@{prep_file}", by="prep-bot"))
+        wi_ok_loaded, _ = q.load(wi_ok_id)
+        h_wi_ok = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Improve loome CLI help",
+            body="Suggested: accept P2",
+            choices=["accept", "defer", "decline"],
+            recommended="accept",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "basis": wi_ok_loaded["prep"]["basis"],
+                "prep_hash": work_items_mod.prep_hash(wi_ok_loaded["prep"]),
+                "blocked": {},
+            },
+            work_item_id=wi_ok_id,
+            now=NOW,
+        )
+
+        # 2. Blocked work_item record (e.g. needs_repro) -> MUST BE SKIPPED
+        h_wi_blocked = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Triage: Bug missing repro",
+            body="Suggested: accept",
+            choices=["accept", "defer"],
+            recommended="accept",
+            origin={
+                "kind": "record",
+                "record_kind": "work_item",
+                "ref": wi_ok_id,
+                "blocked": {"accept": "needs_repro"},
+                "repos": ["loome"],
+            },
+            now=NOW,
+        )
+
+        # 3. Eligible telemetry_cluster record -> applied with batch_recommend audit meta
+        tel_res = q.add(SimpleNamespace(
+            source="telemetry", ref="tel-br-1", title="[tool_error] test noise", summary="Noise event",
+            bucket="telemetry", type="bug", kind="bug", repo=["loome"],
+            priority=None, requester="telemetry", assignee=None, link=[],
+            received_at=None, due=None, trigger=None, by="telemetry",
+            status="intake", visibility="private", parent=None,
+            channel_origin=None, callback=[], input_id=None,
+            subject_version=None, derived_from=[], depends_on=[],
+            blocks_release=[], warns_release=[], pre_release=[], pre_release_mode=None,
+        ))
+        h_tel = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Telemetry cluster: dismiss noise",
+            body="Cluster proposal",
+            choices=["accept", "decline"],
+            recommended="decline",
+            origin={
+                "kind": "record",
+                "record_kind": "telemetry_cluster",
+                "ref": "cluster-br-1",
+                "cluster_key": "cluster-br-1",
+                "repo": "loome",
+                "member_ids": [tel_res["id"]],
+                "count": 1,
+            },
+            now=NOW,
+        )
+
+        # 4. H4 acceptance_release -> MUST BE SKIPPED (acceptance_requires_human)
+        h_h4 = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Branch ready for WI-h4",
+            body="Accept branch",
+            choices=["accept", "rework"],
+            recommended="accept",
+            origin={"kind": "run", "mode": "question", "run_id": "r-h4", "repos": ["loome"]},
+            gate="H4",
+            now=NOW,
+        )
+
+        # 5. chat_thread outbound reply -> MUST BE SKIPPED (external_outbound_reply)
+        h_chat = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Reply to external thread",
+            body="Outbound reply",
+            choices=["send", "cancel"],
+            recommended="send",
+            origin={"kind": "chat_thread", "outlet": "dingtalk", "repos": ["loome"]},
+            now=NOW,
+        )
+
+        # 6. failure_escalation -> MUST BE SKIPPED (failure_escalation)
+        h_fe = hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title="Escalated failure",
+            body="Diagnostician escalated",
+            choices=["retry", "dismiss"],
+            recommended="retry",
+            origin={"kind": "record", "record_kind": "failure_triage", "ref": "ft-1", "purpose": "failure_escalation", "repos": ["loome"]},
+            now=NOW,
+        )
+
+        # 7. Unknown record_kind -> MUST FAIL CLOSED (unsupported_record_kind)
+        h_unknown_rec = hitl.open_item(
+            self.sr,
+            hitl_type="triage_decision",
+            title="Unknown record proposal",
+            body="Unknown handler",
+            choices=["approve", "reject"],
+            recommended="approve",
+            origin={"kind": "record", "record_kind": "custom_unknown", "ref": "x-1", "repos": ["loome"]},
+            now=NOW,
+        )
+
+        # 8. deferred_tool run wait -> MUST FAIL CLOSED (unsupported_run_item)
+        h_deferred = hitl.open_item(
+            self.sr,
+            hitl_type="permission_admin",
+            title="Deferred tool wait",
+            body="Approve tool call",
+            choices=["allow", "deny"],
+            recommended="allow",
+            origin={"kind": "run", "mode": "deferred_tool", "run_id": "r-def-1", "repos": ["loome"]},
+            now=NOW,
+        )
+
+        rc_dry, dry = self._run_cli("hitl", "batch-recommend", "--scope", "loome")
+        self.assertEqual(rc_dry, 0, dry)
+        ddata = dry["data"]
+        self.assertEqual({c["id"] for c in ddata["candidates"]}, {h_wi_ok["id"], h_tel["id"]})
+        self.assertIn("python3 -B ~/.loome/core/delivery-workflow/delivery.py hitl batch-recommend", ddata["next_command"])
+        skipped = {s["id"]: s["reason"] for s in ddata["skipped"]}
+        self.assertEqual(skipped[h_wi_blocked["id"]], "decision_blocked:needs_repro")
+        self.assertEqual(skipped[h_h4["id"]], "acceptance_requires_human")
+        self.assertEqual(skipped[h_chat["id"]], "external_outbound_reply")
+        self.assertEqual(skipped[h_fe["id"]], "failure_escalation")
+        self.assertEqual(skipped[h_unknown_rec["id"]], "unsupported_record_kind")
+        self.assertEqual(skipped[h_deferred["id"]], "unsupported_run_item")
+
+        # Apply and verify both work_item and telemetry_cluster handlers executed + persisted batch_recommend meta
+        rc_app, app = self._run_cli("hitl", "batch-recommend", "--scope", "loome", "--apply", "--by", "owner")
+        self.assertEqual(rc_app, 0, app)
+        self.assertEqual({a["id"] for a in app["data"]["applied"]}, {h_wi_ok["id"], h_tel["id"]})
+
+        wi_after, _ = q.load(wi_ok_id)
+        self.assertEqual(wi_after["status"], "ready")
+        self.assertIn("batch_recommend", hitl.get(self.sr, h_wi_ok["id"])["answer_meta"])
+
+        tel_after, _ = q.load(tel_res["id"])
+        self.assertEqual(tel_after["status"], "archived")
+        self.assertIn("batch_recommend", hitl.get(self.sr, h_tel["id"])["answer_meta"])
+
+        for refused_id in (h_wi_blocked["id"], h_h4["id"], h_chat["id"], h_fe["id"], h_unknown_rec["id"], h_deferred["id"]):
+            self.assertEqual(hitl.get(self.sr, refused_id)["status"], "open", refused_id)
 
 
 if __name__ == "__main__":

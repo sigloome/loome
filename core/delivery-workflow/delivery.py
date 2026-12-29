@@ -3750,7 +3750,16 @@ def _evaluate_batch_recommend_item(sr: Path, item: dict) -> tuple[bool, str | No
             "answers": structured_answers,
         }
 
-    return True, None, {"kind": "generic", "choice": rec_choice, "answers": []}
+    # Fail closed for any remaining unhandled item kinds at this write boundary.
+    if needs or questions:
+        return False, "unhandled_questions", None
+    if origin.get("kind") == hitl_items.ORIGIN_RECORD:
+        return False, "unsupported_record_kind", None
+    if origin.get("kind") == hitl_items.ORIGIN_RUN:
+        return False, "unsupported_run_item", None
+    if origin.get("kind") in hitl_items.EMPTY_ORIGIN_KINDS and choices == ["noted"] and rec_choice == "noted":
+        return True, None, {"kind": "generic", "choice": rec_choice, "answers": []}
+    return False, "unsupported_item_type", None
 
 
 def _run_hitl_batch_recommend(a, sr: Path, ctx: dict, *, warnings: list[str] | None = None) -> dict:
@@ -3811,7 +3820,7 @@ def _run_hitl_batch_recommend(a, sr: Path, ctx: dict, *, warnings: list[str] | N
         return {k: v for k, v in c.items() if k != "_plan"}
 
     scope_flag = f" --scope {shlex.quote(scope_filter)}" if scope_filter else ""
-    next_cmd = f"delivery.py hitl batch-recommend{scope_flag} --apply --by <user>"
+    next_cmd = f"python3 -B ~/.loome/core/delivery-workflow/delivery.py hitl batch-recommend{scope_flag} --apply --by <user>"
     if not apply_mode:
         return {
             "dry_run": True,

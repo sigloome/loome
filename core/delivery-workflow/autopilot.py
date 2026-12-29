@@ -3439,7 +3439,10 @@ def _take_answer(sr: Path, row: dict) -> dict | None:
 
 
 def _is_h4_hitl_item(item: dict) -> bool:
-    """True for H4 acceptance items (including legacy ones without explicit `gate='H4'`)."""
+    """True for H4 acceptance items (including legacy ones without explicit `gate='H4'`).
+
+    Intentionally includes hard-gate H4 items (unlike `acceptance.is_h4_item`) so reconcilers
+    can inspect and exclude protected runs via `_is_protected_h4`."""
     gate = item.get("gate")
     if gate == "H4":
         return True
@@ -5441,17 +5444,14 @@ def _auto_heal_main_not_synced(
     *,
     sr: Path | None = None,
     repo_name: str | None = None,
-    allow_push: bool | None = None,
 ) -> dict[str, Any]:
-    """Safely reconcile local `main` with `origin/main` when the checkout is on `main` and clean.
+    """Safely fast-forward local `main` to `origin/main` when the checkout is on `main` and clean.
 
-    - Behind `origin/main`: `git merge --ff-only FETCH_HEAD`.
-    - Ahead of `origin/main` (only when push is authorized: loome checkout or auto_accept enabled):
-      `git push origin main:refs/heads/main`.
-    - Diverged cleanly (only when push is authorized): rebase in a temporary detached worktree,
-      verify `HEAD == "main"` + clean checkout + unchanged `main` under `self-apply.lock`,
-      save a backup ref (fail-closed), push, re-verify clean `HEAD == "main"`, then reset `main`.
-    Never touches dirty checkouts or non-`main` HEADs; never force-pushes.
+    - Equal to `origin/main`: `already_synced`.
+    - Strictly behind `origin/main`: `git merge --ff-only FETCH_HEAD` under `self-apply.lock`.
+    - Ahead of or diverged from `origin/main`: fails closed without pushing unreviewed or untested
+      commits directly to `origin/main` (preserving AGENTS.md pre-merge check & review gates).
+    Never touches dirty checkouts or non-`main` HEADs; never pushes or force-resets.
     """
     import self_apply as self_apply_mod
 
@@ -5459,26 +5459,15 @@ def _auto_heal_main_not_synced(
     if not repo_path.is_dir():
         return {"ok": False, "code": "repo_missing", "detail": f"missing repo {repo_path}"}
 
-    if allow_push is not None:
-        can_push = bool(allow_push)
-    else:
-        can_push = bool(
-            self_apply_mod.is_loome_checkout(repo_path)
-            or _auto_accept_policy({"repo": str(repo_path), "name": repo_name}).get("enabled")
-        )
     lock_path = (Path(sr) / "autopilot" / "self-apply.lock") if sr is not None else None
 
-    def _verify_clean_main(expected_sha: str | None = None) -> dict[str, Any] | None:
+    def _verify_clean_main() -> dict[str, Any] | None:
         head = _git(repo_path, "symbolic-ref", "--short", "-q", "HEAD")
         if head is None or head.returncode != 0 or head.stdout.strip() != "main":
             return {"ok": False, "code": "main_not_checked_out", "detail": "checkout is not on main"}
         status = _git(repo_path, "status", "--porcelain")
         if status is None or status.returncode != 0 or status.stdout.strip():
             return {"ok": False, "code": "main_dirty", "detail": "checkout has uncommitted or untracked files"}
-        if expected_sha is not None:
-            cur = _git(repo_path, "rev-parse", "refs/heads/main")
-            if cur is None or cur.returncode != 0 or cur.stdout.strip() != expected_sha:
-                return {"ok": False, "code": "main_moved", "detail": "local main changed while reconciling"}
         return None
 
     with self_apply_mod._optional_lock(lock_path):
@@ -5503,60 +5492,20 @@ def _auto_heal_main_not_synced(
             if ff is None or ff.returncode != 0:
                 return {"ok": False, "code": "main_not_synced", "detail": "ff-only sync failed"}
             return {"ok": True, "action": "ff_only", "sha": origin_sha}
-        if not can_push:
-            return {
-                "ok": False,
-                "code": "push_not_authorized",
-                "detail": "auto-heal push requires loome checkout or auto_accept enabled",
-            }
         ahead = _git(repo_path, "merge-base", "--is-ancestor", origin_sha, main_sha)
         if ahead is not None and ahead.returncode == 0:
-            pushed = _git(repo_path, "push", "origin", f"{main_sha}:refs/heads/main", timeout=120)
-            if pushed is None or pushed.returncode != 0:
-                detail = (pushed.stderr or pushed.stdout or "push failed").strip()[:200] if pushed else "push failed"
-                return {"ok": False, "code": "push_failed", "detail": detail}
-            return {"ok": True, "action": "pushed_ahead", "sha": main_sha}
-
-    # Diverged: rebase in a temporary detached worktree, then serialize backup-ref + push + reset under lock.
-    tmp = Path(tempfile.mkdtemp(prefix="loome-main-sync-"))
-    wt = tmp / "wt"
-    try:
-        added = _git(repo_path, "worktree", "add", "--detach", str(wt), main_sha, timeout=120)
-        if added is None or added.returncode != 0:
-            return {"ok": False, "code": "worktree_failed", "detail": "cannot create temporary rebase worktree"}
-        rebased = _git(wt, "rebase", origin_sha, timeout=180)
-        if rebased is None or rebased.returncode != 0:
-            _git(wt, "rebase", "--abort")
-            return {"ok": False, "code": "rebase_conflict", "detail": "main diverged from origin/main with conflicts"}
-        new_res = _git(wt, "rev-parse", "HEAD")
-        if new_res is None or new_res.returncode != 0 or not new_res.stdout.strip():
-            return {"ok": False, "code": "main_not_synced", "detail": "cannot resolve rebased main HEAD"}
-        new_sha = new_res.stdout.strip()
-        with self_apply_mod._optional_lock(lock_path):
-            problem = _verify_clean_main(expected_sha=main_sha)
-            if problem is not None:
-                return problem
-            ts = _utcnow().strftime("%Y%m%dT%H%M%SZ")
-            saved_ref = f"{SAVED_PREFIX}main-sync-{ts}-{main_sha[:8]}"
-            ref_res = _git(repo_path, "update-ref", saved_ref, main_sha)
-            if ref_res is None or ref_res.returncode != 0:
-                return {"ok": False, "code": "backup_ref_failed", "detail": "failed to save pre-rebase main backup ref"}
-            pushed = _git(repo_path, "push", "origin", f"{new_sha}:refs/heads/main", timeout=120)
-            if pushed is None or pushed.returncode != 0:
-                detail = (pushed.stderr or pushed.stdout or "push failed").strip()[:200] if pushed else "push failed"
-                return {"ok": False, "code": "push_failed", "detail": detail}
-            # Re-verify HEAD == "main", clean status, and unchanged main_sha right before reset --hard.
-            problem = _verify_clean_main(expected_sha=main_sha)
-            if problem is not None:
-                return problem
-            reset = _git(repo_path, "reset", "--hard", new_sha)
-            if reset is None or reset.returncode != 0:
-                return {"ok": False, "code": "main_not_synced", "detail": "failed to update local main after push"}
-            return {"ok": True, "action": "rebased_and_pushed", "sha": new_sha, "previous_sha": main_sha, "saved_ref": saved_ref}
-    finally:
-        if wt.exists():
-            _git(repo_path, "worktree", "remove", "--force", str(wt))
-        shutil.rmtree(tmp, ignore_errors=True)
+            return {
+                "ok": False,
+                "code": "main_ahead_requires_human",
+                "detail": "local main is ahead of origin/main; verify and push manually rather than auto-pushing unreviewed commits",
+                "main_sha": main_sha,
+            }
+        return {
+            "ok": False,
+            "code": "main_diverged_requires_human",
+            "detail": "local main diverged from origin/main; reconcile and verify before pushing",
+            "main_sha": main_sha,
+        }
 
 
 def _reconcile_historical_stalls(
@@ -5731,6 +5680,7 @@ def _reconcile_historical_stalls(
         out["requeued"].append({"run_id": row["run_id"], "reason": f"reconcile:{attempt_key}"})
         return True
 
+    auto_continue_enabled, _auto_continue_max = _auto_continue_settings(cfg)
     # Pass 1: Re-evaluate open non-protected H4 items with stale escalated_reason or missing worktree.
     for item in all_open_h4:
         if item["id"] in opened_this_tick or _is_protected_h4(item):
@@ -5764,12 +5714,18 @@ def _reconcile_historical_stalls(
         if (ap.get("reconciler_attempts") or {}).get(rec_code) == cur_head:
             continue
         if rec_code == "rebase_conflict":
+            if not auto_continue_enabled:
+                continue
             _requeue_rebase_conflict(
                 row, sa, ap, targets,
                 attempt_key=rec_code, cur_head=cur_head,
                 detail=str(item.get("body") or ""), h4_to_close=item,
             )
         elif rec_code == "main_not_synced":
+            main_shas = ",".join(_branch_head_sha(t.get("repo"), "main") or "" for t in targets)
+            fail_marker = f"{cur_head}|{main_shas}"
+            if (ap.get("reconciler_attempts") or {}).get("main_not_synced_failed") == fail_marker:
+                continue
             healed_all = True
             for t in targets:
                 res = _auto_heal_main_not_synced(t["repo"], sr=sr, repo_name=t.get("name"))
@@ -5778,6 +5734,13 @@ def _reconcile_historical_stalls(
                     out["warnings"].append(
                         f"{rid}: main_not_synced auto-heal skipped ({res.get('code')}: {res.get('detail')})"
                     )
+                    if res.get("code") in ("main_ahead_requires_human", "main_diverged_requires_human"):
+                        next_sa_fail = copy.deepcopy(sa)
+                        next_ap_fail = _ap(next_sa_fail)
+                        attempts = dict(next_ap_fail.get("reconciler_attempts") or {})
+                        attempts["main_not_synced_failed"] = fail_marker
+                        next_ap_fail["reconciler_attempts"] = attempts
+                        store.set_fields_if_custody_not(rid, row["status"], excluded_custody, start_args=next_sa_fail)
                     break
             if healed_all:
                 _requeue_ready_eval(
@@ -5884,6 +5847,8 @@ def _reconcile_historical_stalls(
             continue
         rec_code = _h4_failure_code(sup_item)
         if rec_code == "rebase_conflict":
+            if not auto_continue_enabled:
+                continue
             _requeue_rebase_conflict(
                 row, sa, ap, targets,
                 attempt_key="superseded_orphan", cur_head=cur_head,
@@ -11314,7 +11279,7 @@ def _settle_self_apply_result(
                     row["run_id"], "ready", ("abandoned", "releasing", "released", "stopped"), start_args=sa,
                 )
                 return True
-        if action == "continue_run":
+        elif action == "continue_run":
             aa_code = str(failure_res.get("code") or "failed")
             rebase_prep_error: str | None = None
             if aa_code == "rebase_conflict":
@@ -15552,7 +15517,11 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
     sa = _sa(row)
     ap = _ap(sa)
     custody = ap.get("custody")
-    if row["status"] in ("queued", "done", "failed") or custody in ("abandoned", "releasing", "released"):
+    if custody in ("abandoned", "releasing", "released"):
+        return False
+    if row["status"] == "done":
+        return custody != "stopped" and _has_pending_h4_rework(sr, row)
+    if row["status"] in ("queued", "failed"):
         return False
     if row["status"] == "running":
         return True
@@ -15572,7 +15541,7 @@ def _should_defer_wake(sr: Path, row: dict | None) -> bool:
         or _latest_h6_unconsumed(sr, row, RESOLVE_AND_MERGE) is not None
     ):
         return True
-    if row["status"] in ("ready", "done") and _has_pending_h4_rework(sr, row):
+    if row["status"] == "ready" and custody != "stopped" and _has_pending_h4_rework(sr, row):
         return True
     return False
 
