@@ -72,12 +72,16 @@
     window.WBData = {
       changed(broadcast = true) {
         if (broadcast) {
-          try { channel?.postMessage('changed'); } catch (e) { /* opaque origin */ }
+          let relayed = false;
           try {
             if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
               window.parent.postMessage({ type: 'wb-graph-changed' }, parentOrigin);
+              relayed = true;
             }
           } catch (e) { /* ignore */ }
+          if (!relayed) {
+            try { channel?.postMessage('changed'); } catch (e) { /* opaque origin */ }
+          }
         }
         return Promise.resolve(latest || true);
       },

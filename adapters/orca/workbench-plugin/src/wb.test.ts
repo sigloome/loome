@@ -2448,6 +2448,19 @@ test('WI-5b8b1c2d: attachAgentsToWorkItems excludes synthetic h: triage entries,
   ])
   assert.equal((wiMixed[0] as unknown as { primaryAgent: { key: string } }).primaryAgent.key, 'run:r-running')
   assert.equal(effState(wiMixed[0]), 'running')
+
+  // 9b. standaloneMatches respects ui.f.project
+  const soloProjA = { key: 'run:r-pa', state: 'needs', host: 'C', work_item: { id: 'wi-pa', project: 'projA' }, search: '' }
+  const soloProjB = { key: 'run:r-pb', state: 'needs', host: 'C', work_item: { id: 'wi-pb', project: 'projB' }, search: '' }
+  const soloNoProj = { key: 's:np', state: 'running', host: 'C', search: '' }
+  ;(ctx.ui as { mode: string; f: { project: string } }).mode = 'active'
+  ;(ctx.ui as { mode: string; f: { project: string } }).f.project = 'projA'
+  assert.equal(standaloneMatches(soloProjA), true)
+  assert.equal(standaloneMatches(soloProjB), false)
+  assert.equal(standaloneMatches(soloNoProj), false)
+  ;(ctx.ui as { mode: string; f: { project: string } }).f.project = 'all'
+  assert.equal(standaloneMatches(soloProjB), true)
+  assert.equal(standaloneMatches(soloNoProj), true)
 })
 
 test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObserver, polling, and g-key navigation', async () => {
@@ -2524,7 +2537,7 @@ test('WI-5b8b1c2d: nav.js ?embed=1 skips BroadcastChannel onmessage, ResizeObser
   assert.equal(fetchCalls, 0)
   const changedRes = await wbData.changed(true)
   assert.ok(changedRes, 'isEmbed WBData.changed() must resolve truthy so WBQuestions does not show a false refresh error')
-  assert.deepEqual(posted, ['changed'])
+  assert.deepEqual(posted, [], 'must not double-broadcast when parent postMessage relayed wb-graph-changed')
   assert.equal(parentPosted.length, 1)
   assert.deepEqual(JSON.parse(JSON.stringify(parentPosted[0].msg)), { type: 'wb-graph-changed' })
   assert.equal(parentPosted[0].origin, 'http://127.0.0.1:4176')
@@ -2573,18 +2586,60 @@ test('WI-5b8b1c2d: work-items.html card layout CSS, WBOutline #cards wiring, QHO
   // README reflects 3-tab navigation
   assert.ok(readme.includes('3-tab navigation'))
 
-  // Behavioral test for buildWorkItemActionsOpts suppressing work_item_start on active runs
+  // Sociable test for buildWorkItemActionsOpts + real WBActions.buttons across running/ready/done/failed/queued runs
   const actStart = wiHtml.indexOf('function buildWorkItemActionsOpts(')
   const actEnd = wiHtml.indexOf('function renderWorkItemDetail(', actStart)
   assert.ok(actStart > 0 && actEnd > actStart)
-  const actCtx: Record<string, unknown> = {}
+  const actionsJs = await readFile(path.join('src', 'wb', 'actions.js'), 'utf8')
+  const makeNode = (tag: string) => {
+    const n: Record<string, unknown> = {
+      tagName: tag.toUpperCase(),
+      className: '',
+      textContent: '',
+      children: [] as Array<Record<string, unknown>>,
+      style: {},
+      classList: { add() {}, contains() { return false } },
+      append(...kids: Array<Record<string, unknown>>) { (this.children as Array<Record<string, unknown>>).push(...kids) },
+      replaceChildren(...kids: Array<Record<string, unknown>>) { this.children = [...kids] },
+      setAttribute() {},
+      addEventListener() {},
+      querySelectorAll(sel: string) {
+        const out: Array<Record<string, unknown>> = []
+        const walk = (x: Record<string, unknown>) => {
+          if (sel === 'button' && x.tagName === 'BUTTON') out.push(x)
+          for (const c of (x.children as Array<Record<string, unknown>>) || []) if (c && typeof c === 'object') walk(c)
+        }
+        walk(n)
+        return out
+      }
+    }
+    return n
+  }
+  const actWin: Record<string, unknown> = {}
+  const actCtx: Record<string, unknown> = {
+    window: actWin,
+    document: { activeElement: null, createElement: makeNode, createTextNode: (t: string) => ({ textContent: t }) },
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+    AbortController, setTimeout, clearTimeout, URLSearchParams, Map, Set, Array, Object, String, JSON
+  }
+  vm.runInNewContext(actionsJs, actCtx)
   vm.runInNewContext(wiHtml.slice(actStart, actEnd), actCtx)
-  const buildOpts = actCtx.buildWorkItemActionsOpts as (wi: Record<string, unknown>) => { run?: { run_id: string; status: string }; work_item: Record<string, unknown> }
-  const wiRunning = { id: 'WI-RUN', status: 'in_progress', agents: [{ run: { run_id: 'r-1', status: 'running' } }] }
-  const optsRunning = buildOpts(wiRunning)
-  assert.equal(optsRunning.run?.run_id, 'r-1', 'must pass blocking running run so WBActions suppresses 开工')
-  const wiQueued = { id: 'WI-Q', status: 'ready', agents: [{ run: { run_id: 'r-q', status: 'queued' } }] }
-  assert.equal(buildOpts(wiQueued).run, undefined, 'queued run must not block work_item_start')
+  const buildOpts = actCtx.buildWorkItemActionsOpts as (wi: Record<string, unknown>) => { run?: { run_id?: string; status: string }; work_item: Record<string, unknown> }
+  const wbButtons = (actWin.WBActions as { buttons: (t: null, o: unknown) => { querySelectorAll: (s: string) => Array<{ textContent: string }> } }).buttons
+  const btnTexts = (wi: Record<string, unknown>) => wbButtons(null, buildOpts(wi)).querySelectorAll('button').map((b) => b.textContent)
+
+  for (const st of ['running', 'ready']) {
+    const wiAct = { id: 'WI-ACT', alias: 'WI-ACT', status: 'in_progress', agents: [{ run: { run_id: 'r-1', status: st } }] }
+    const opts = buildOpts(wiAct)
+    assert.equal(opts.run?.run_id, undefined, `must omit run_id for ${st} run to avoid duplicate run buttons`)
+    assert.equal(opts.run?.status, st)
+    assert.deepEqual(btnTexts(wiAct), ['查看工作项'], `must suppress 开工 and duplicate run buttons for ${st} run`)
+  }
+  for (const st of ['done', 'failed', 'queued']) {
+    const wiStartable = { id: 'WI-OK', alias: 'WI-OK', status: 'ready', agents: [{ run: { run_id: 'r-2', status: st } }] }
+    assert.equal(buildOpts(wiStartable).run, undefined, `${st} run must not block work_item_start`)
+    assert.ok(btnTexts(wiStartable).includes('开工'), `${st} run must keep 开工 available on ready work item`)
+  }
 
   // Behavioral test for mountAskPanel updating filter when a new question ID arrives
   const start = wiHtml.indexOf('function mountAskPanel(')

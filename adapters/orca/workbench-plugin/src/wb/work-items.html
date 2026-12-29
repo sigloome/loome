@@ -1004,6 +1004,7 @@ function standaloneMatches(a) {
   if (ui.mode === 'triage' || ui.mode === 'future') return false;
   if (ui.mode === 'active' && !['needs', 'running', 'ready', 'queued', 'failed'].includes(a.state)) return false;
   if (ui.mode === 'all' && !ui.f.done && a.state === 'done') return false;
+  if (ui.f.project !== 'all' && ((a.work_item && a.work_item.project) || '') !== ui.f.project) return false;
   if (ui.f.hosts.length && !ui.f.hosts.includes(a.host)) return false;
   if (ui.f.repo !== 'all' && (a.repo || '—') !== ui.f.repo) return false;
   const q = ui.f.q.trim().toLowerCase();
@@ -1175,7 +1176,7 @@ function renderCardTile(it) {
   const st = isWi ? wiEffectiveState(it.data) : it.data.state;
   const host = a ? a.host : 'L';
   const ref = isWi ? (it.data.number || it.data.alias || it.data.id) : (it.data.ref || null);
-  const title = isWi ? (it.data.title || ref) : it.data.name;
+  const title = isWi ? (it.data.title || '（无标题）') : it.data.name;
   const ac = a && a.act;
   const r = a && a.run;
   const ask = isWi ? (it.data.askHitl || []) : (it.data.ask || []);
@@ -1296,11 +1297,8 @@ OL.onPick(key => {
   const scroller = activeScrollEl();
   if (!scroller) return;
   const find = () => scroller.querySelector(`[data-gk="${CSS.escape(key)}"]`);
-  let el = find(), changed = false;
-  const par = el && el.dataset.parent;
-  if (par && ui.collapsed[par]) { ui.collapsed[par] = false; changed = true; }
-  if (ui.collapsed[key]) { ui.collapsed[key] = false; changed = true; }
-  if (changed) { save(); renderContent(); el = find(); }
+  let el = find();
+  if (ui.collapsed[key]) { ui.collapsed[key] = false; save(); renderContent(); el = find(); }
   if (!el) return;
   scroller.scrollTo({ top: scroller.scrollTop + el.getBoundingClientRect().top - scroller.getBoundingClientRect().top, behavior: 'smooth' });
 });
@@ -1312,7 +1310,7 @@ function spy() {
     const top = scroller.getBoundingClientRect().top + 36;
     let cur = null;
     for (const el of scroller.querySelectorAll('[data-gk]')) { if (el.getBoundingClientRect().top <= top) cur = el; else break; }
-    if (cur) OL.current(cur.dataset.parent || cur.dataset.gk);
+    if (cur) OL.current(cur.dataset.gk);
   });
 }
 document.getElementById('list').addEventListener('scroll', spy, { passive: true });
@@ -1421,8 +1419,9 @@ function renderAgentExecCards(w, a) {
   if (actBtns) w.append(actBtns);
 }
 function buildWorkItemActionsOpts(wi) {
-  const blockingAgent = (wi.agents || []).find(a => a && a.run && !['queued', 'waiting', 'interrupted'].includes(a.run.status));
-  return blockingAgent ? { run: blockingAgent.run, work_item: wi } : { work_item: wi };
+  const activeAgent = (wi.agents || []).find(a => a && a.run && ['running', 'ready'].includes(a.run.status));
+  // Omit run_id so 工作项操作 suppresses 开工 without duplicating the per-agent run buttons.
+  return activeAgent ? { run: { status: activeAgent.run.status }, work_item: wi } : { work_item: wi };
 }
 function renderWorkItemDetail(box, wi) {
   const prevKey = box.dataset.key, scroll = box.scrollTop;
