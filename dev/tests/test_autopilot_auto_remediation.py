@@ -1258,5 +1258,439 @@ class AutopilotAutoRemediationTests(unittest.TestCase):
                 self.assertEqual(autopilot._bring_back(row, ap), "branch_exists")
 
 
+class H6BranchExistsAndStrandedRecoveryTests(unittest.TestCase):
+    """Regression tests for H6 `branch_exists` resolve-and-merge and stranded `ready`+`settled` recovery."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.sr = self.tmp / "state"
+        self.sr.mkdir()
+        self.codex_home = self.tmp / "codex_home"
+        self.codex_home.mkdir()
+        self._env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "LOOME_STATE_ROOT": str(self.sr),
+                "CODEX_HOME": str(self.codex_home),
+            },
+            clear=False,
+        )
+        self._env_patch.start()
+
+    def tearDown(self) -> None:
+        self._env_patch.stop()
+        self._tmp.cleanup()
+
+    def _setup_diverged_branch(self, branch: str = "feat/conflict") -> tuple[Path, Path, str, str, str]:
+        repo = self.tmp / "repo"
+        base_sha = _init_repo(repo)
+        clone = self.sr / "autopilot" / "worktrees" / "run-h6"
+        clone.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["git", "clone", "-q", "--local", "--no-hardlinks", str(repo), str(clone)],
+            check=True,
+        )
+        _git(clone, "remote", "remove", "origin")
+        _git(clone, "checkout", "-b", branch, base_sha)
+        (clone / "clone_work.txt").write_text("from clone\n", encoding="utf-8")
+        _git(clone, "add", "clone_work.txt")
+        _git(clone, "commit", "-m", "clone commit")
+        clone_sha = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        _git(repo, "checkout", "-b", branch, base_sha)
+        (repo / "repo_work.txt").write_text("from repo\n", encoding="utf-8")
+        _git(repo, "add", "repo_work.txt")
+        _git(repo, "commit", "-m", "repo commit")
+        have_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+        return repo, clone, base_sha, clone_sha, have_sha
+
+    def _create_manual_branch_exists_run(
+        self, repo: Path, clone: Path, branch: str, base_sha: str, run_id: str = "run-h6-1",
+    ) -> tuple[RunStore, dict, dict]:
+        store = RunStore(quota_runs.db_path(self.sr))
+        sa = {
+            "cwd": str(clone),
+            "autopilot": {
+                "repo": str(repo),
+                "base": base_sha,
+                "base_branch": "main",
+                "item": {"id": "WI-h6", "title": "H6 test", "repos": ["loome"]},
+                "repos": [{"name": "loome", "repo": str(repo), "clone": str(clone), "branch": branch, "base": base_sha}],
+            },
+        }
+        store.create_run(
+            run_id,
+            kind="background",
+            status="manual",
+            work_item_ref="WI-h6",
+            worktree=str(clone),
+            branch=branch,
+            start_args=sa,
+            session_id="sess-h6-1",
+            error_code="branch_exists",
+            error_detail="branch_exists",
+        )
+        items = autopilot._Items(self.sr, {}, NOW)
+        row = store.get_run(run_id)
+        h6_item = items.h6(row, "branch_exists")
+        sa_cur = autopilot._sa(row)
+        ap_cur = autopilot._ap(sa_cur)
+        ap_cur["items"] = [h6_item["id"]]
+        store.set_fields(run_id, start_args=sa_cur)
+        return store, store.get_run(run_id), h6_item
+
+    def test_h6_branch_exists_offers_resolve_and_merge_as_recommended(self) -> None:
+        repo, clone, base_sha, _clone_sha, _have_sha = self._setup_diverged_branch()
+        _store, _row, h6_item = self._create_manual_branch_exists_run(repo, clone, "feat/conflict", base_sha)
+
+        self.assertEqual(h6_item["recommended"], autopilot.RESOLVE_AND_MERGE)
+        self.assertEqual(h6_item["choices"][0], autopilot.RESOLVE_AND_MERGE)
+        self.assertIn(autopilot.KEEP_FOLDER, h6_item["choices"])
+        self.assertIn(autopilot.SAVE_AND_REMOVE, h6_item["choices"])
+        self.assertIn("refs/loome/existing-branch", h6_item["body"])
+
+    def test_h6_resolve_and_merge_fetches_ref_and_authorizes_bring_back(self) -> None:
+        from core.handoff import hitl
+
+        repo, clone, base_sha, _clone_sha, have_sha = self._setup_diverged_branch()
+        store, row, h6_item = self._create_manual_branch_exists_run(repo, clone, "feat/conflict", base_sha)
+
+        hitl.answer(self.sr, h6_item["id"], choice=autopilot.RESOLVE_AND_MERGE, by="owner")
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"manual": [], "answered": [], "warnings": []}
+        autopilot._answered_questions(self.sr, store, items, out)
+
+        after = store.get_run(row["run_id"])
+        self.assertEqual(after["status"], "queued")
+        ap = autopilot._ap(autopilot._sa(after))
+        self.assertTrue(ap.get("allow_rebase_update"))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], have_sha)
+        self.assertEqual(ap["resume"]["reason"], "resolve_branch_exists")
+        prompt_text = Path(ap["resume"]["prompt_file"]).read_text(encoding="utf-8")
+        self.assertIn("refs/loome/existing-branch", prompt_text)
+
+        # Verify ref was fetched into remoteless clone without creating any refs/remotes/*
+        fetched_sha = _git(clone, "rev-parse", "refs/loome/existing-branch").stdout.strip()
+        self.assertEqual(fetched_sha, have_sha)
+        remotes = _git(clone, "for-each-ref", "refs/remotes").stdout.strip()
+        self.assertEqual(remotes, "")
+
+        # Simulate agent reconciling and committing a superset commit.
+        (clone / "reconciled.txt").write_text("superset\n", encoding="utf-8")
+        _git(clone, "add", "reconciled.txt")
+        _git(clone, "commit", "-m", "reconciled")
+        new_head = _git(clone, "rev-parse", "HEAD").stdout.strip()
+
+        self.assertIsNone(autopilot._bring_back(after, ap))
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/conflict").stdout.strip(), new_head)
+        backup_ref = f"{autopilot.SAVED_PREFIX}rebase-{autopilot._slug(row['run_id'])}-{have_sha[:8]}"
+        self.assertEqual(_git(repo, "rev-parse", backup_ref).stdout.strip(), have_sha)
+        self.assertNotIn("allow_rebase_update", ap)
+        # Existing-branch helper ref should be cleaned up inside the clone.
+        chk = subprocess.run(
+            ["git", "-C", str(clone), "rev-parse", "--verify", "-q", "refs/loome/existing-branch"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(chk.returncode, 0)
+
+    def test_h6_resolve_and_merge_fails_closed_if_branch_moved(self) -> None:
+        from core.handoff import hitl
+
+        repo, clone, base_sha, _clone_sha, have_sha = self._setup_diverged_branch()
+        store, row, h6_item = self._create_manual_branch_exists_run(repo, clone, "feat/conflict", base_sha)
+
+        hitl.answer(self.sr, h6_item["id"], choice=autopilot.RESOLVE_AND_MERGE, by="owner")
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"manual": [], "answered": [], "warnings": []}
+        autopilot._answered_questions(self.sr, store, items, out)
+
+        # Someone else moves refs/heads/feat/conflict in the real repo.
+        _git(repo, "checkout", "feat/conflict")
+        (repo / "external.txt").write_text("moved externally\n", encoding="utf-8")
+        _git(repo, "add", "external.txt")
+        _git(repo, "commit", "-m", "external move")
+        moved_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+        self.assertNotEqual(moved_sha, have_sha)
+
+        after = store.get_run(row["run_id"])
+        ap = autopilot._ap(autopilot._sa(after))
+        self.assertEqual(autopilot._bring_back(after, ap), "branch_exists")
+        self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/conflict").stdout.strip(), moved_sha)
+
+    def _setup_stranded_run(
+        self, branch: str = "feat/stranded", run_id: str = "run-stranded-1", wi_status: str = "in_progress",
+    ) -> tuple[RunStore, Path, str, str, object]:
+        repo = self.tmp / "repo_s"
+        base_sha = _init_repo(repo)
+        _git(repo, "checkout", "-b", branch, base_sha)
+        (repo / "stranded.txt").write_text("work\n", encoding="utf-8")
+        _git(repo, "add", "stranded.txt")
+        _git(repo, "commit", "-m", "stranded commit")
+        branch_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+        _git(repo, "checkout", "main")
+
+        # Removed worktree path (does not exist on disk).
+        gone_wt = self.sr / "autopilot" / "worktrees" / run_id
+        orig_prompt = self.sr / "autopilot" / "prompts" / f"{run_id}.txt"
+        orig_prompt.parent.mkdir(parents=True, exist_ok=True)
+        orig_prompt.write_text("Original task prompt for stranded recovery\n", encoding="utf-8")
+        store = RunStore(quota_runs.db_path(self.sr))
+        sa = {
+            "cwd": str(gone_wt),
+            "prompt_file": str(orig_prompt),
+            "directory_id": [1, 2],
+            "autopilot": {
+                "repo": str(repo),
+                "base": base_sha,
+                "base_branch": "main",
+                "processed": "ready",
+                "phase": "settled",
+                "cleaned": True,
+                "orig_prompt_file": str(orig_prompt),
+                "item": {"id": "WI-stranded", "title": "Stranded item", "repos": ["loome"]},
+                "brought_back_entries": [
+                    {"name": "loome", "repo": str(repo), "branch": branch, "base": base_sha, "base_branch": "main"},
+                ],
+                "repos": [{"name": "loome", "repo": str(repo), "clone": str(gone_wt), "branch": branch, "base": base_sha}],
+            },
+        }
+        store.create_run(
+            run_id,
+            kind="background",
+            status="ready",
+            work_item_ref="WI-stranded",
+            worktree=str(gone_wt),
+            branch=branch,
+            start_args=sa,
+            session_id="sess-stranded-1",
+        )
+        db = lambda ref: {"work_item_ref": ref, "work_item_status": wi_status} if ref == "WI-stranded" else None
+        return store, repo, base_sha, branch_sha, db
+
+    def test_stranded_ready_settled_recovery_applies_branch(self) -> None:
+        store, repo, _base_sha, _branch_sha, db = self._setup_stranded_run()
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+        calls: list[tuple[str, str]] = []
+
+        def fake_self_apply(r: str, b: str) -> dict:
+            calls.append((r, b))
+            return {"ok": True, "sha": "deadbeef1234", "review": "reviews/r1.md"}
+
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+
+        self.assertEqual(calls, [(str(repo), "feat/stranded")])
+        after = store.get_run("run-stranded-1")
+        ap = autopilot._ap(autopilot._sa(after))
+        self.assertEqual(ap.get("applied"), "deadbeef1234")
+        self.assertEqual(ap.get("stranded_recovery_attempts"), 1)
+        self.assertEqual(len(out["applied"]), 1)
+
+    def test_stranded_ready_settled_recovery_recreates_worktree_on_review_must_fix(self) -> None:
+        store, repo, _base_sha, branch_sha, db = self._setup_stranded_run()
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+
+        def fake_self_apply(_r: str, _b: str) -> dict:
+            return {"ok": False, "code": "review_must_fix", "detail": "Fix bug X"}
+
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+
+        after = store.get_run("run-stranded-1")
+        self.assertEqual(after["status"], "queued")
+        wt = Path(after["worktree"])
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(_git(wt, "rev-parse", "HEAD").stdout.strip(), branch_sha)
+        self.assertEqual(_git(wt, "for-each-ref", "refs/remotes").stdout.strip(), "")
+        self.assertIsNone(autopilot._head_code(after))
+        sa_after = autopilot._sa(after)
+        self.assertEqual(sa_after["directory_id"], autopilot._directory_id(wt))
+        ap = autopilot._ap(sa_after)
+        self.assertEqual(ap["brought_back_shas"][str(repo)], branch_sha)
+        self.assertEqual(ap["resume"]["reason"], "restart")
+        self.assertTrue(ap["resume"].get("auto_continue"))
+        self.assertEqual(ap["stranded_recovery_attempts"], 1)
+
+    def test_stranded_ready_settled_recovery_recreates_worktree_and_rebase_base_on_rebase_conflict(self) -> None:
+        store, repo, _base_sha, branch_sha, db = self._setup_stranded_run()
+        # Advance main so rebase-base differs from branch base.
+        (repo / "main_new.txt").write_text("main\n", encoding="utf-8")
+        _git(repo, "add", "main_new.txt")
+        _git(repo, "commit", "-m", "advance main")
+        main_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+
+        def fake_self_apply(_r: str, _b: str) -> dict:
+            return {"ok": False, "code": "rebase_conflict", "detail": "conflict", "base_sha": main_sha}
+
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+
+        after = store.get_run("run-stranded-1")
+        self.assertEqual(after["status"], "queued")
+        wt = Path(after["worktree"])
+        self.assertTrue(wt.is_dir())
+        self.assertEqual(_git(wt, "rev-parse", "refs/loome/rebase-base").stdout.strip(), main_sha)
+        self.assertIsNone(autopilot._head_code(after))
+        ap = autopilot._ap(autopilot._sa(after))
+        self.assertEqual(ap["brought_back_shas"][str(repo)], branch_sha)
+        self.assertTrue(ap.get("allow_rebase_update"))
+        self.assertEqual(ap["last_continue_reason"], "rebase_conflict")
+        self.assertEqual(ap["resume"]["reason"], "restart")
+        self.assertTrue(ap["resume"].get("auto_continue"))
+
+    def test_stranded_ready_settled_recovery_skips_open_hitl_and_exhausted_budget(self) -> None:
+        from core.handoff import hitl
+
+        store, _repo, _base_sha, _branch_sha, db = self._setup_stranded_run()
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+        calls: list[tuple[str, str]] = []
+
+        def fake_self_apply(r: str, b: str) -> dict:
+            calls.append((r, b))
+            return {"ok": False, "code": "check_failed", "detail": "boom"}
+
+        # 1. Open HITL for run -> must skip.
+        opened_hitl = hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="Wait", body="open",
+            choices=["ok"], recommended="ok", urgency="normal",
+            origin={"kind": "run", "mode": "question", "run_id": "run-stranded-1"},
+            gate="H6", now=NOW,
+        )
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+        self.assertEqual(calls, [])
+
+        # 2. Close HITL, exhaust retry budget -> opens H4 and does not retry again.
+        hitl.close_item(self.sr, opened_hitl["id"], reason="done", by="owner", now=NOW)
+        row = store.get_run("run-stranded-1")
+        sa = autopilot._sa(row)
+        ap = autopilot._ap(sa)
+        ap["stranded_recovery_attempts"] = autopilot.STRANDED_RECOVERY_MAX_ATTEMPTS
+        ap["stranded_recovery_last_at"] = autopilot._iso(NOW - dt.timedelta(seconds=autopilot.STRANDED_RECOVERY_COOLDOWN_S + 10))
+        store.set_fields("run-stranded-1", start_args=sa)
+
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+        self.assertEqual(calls, [])
+        after = store.get_run("run-stranded-1")
+        ap_after = autopilot._ap(autopilot._sa(after))
+        self.assertEqual(ap_after.get("stranded_recovery_stopped"), "max_attempts")
+        self.assertEqual(len(items.opened), 1)
+        self.assertEqual(items.opened[0]["gate"], "H4")
+
+        # 3. Subsequent tick after stranded_recovery_stopped -> no-op.
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW + dt.timedelta(hours=1),
+                self_apply=fake_self_apply, ready_reconcile_db=db,
+            )
+        self.assertEqual(len(items.opened), 1)
+
+    def test_h6_resolve_and_merge_does_not_arm_allow_rebase_without_session_or_prompt(self) -> None:
+        from core.handoff import hitl
+
+        repo, clone, base_sha, _clone_sha, _have_sha = self._setup_diverged_branch()
+        store, row, h6_item = self._create_manual_branch_exists_run(repo, clone, "feat/conflict", base_sha)
+        store.set_fields(row["run_id"], session_id=None)
+
+        hitl.answer(self.sr, h6_item["id"], choice=autopilot.RESOLVE_AND_MERGE, by="owner")
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"manual": [], "answered": [], "warnings": []}
+        autopilot._answered_questions(self.sr, store, items, out)
+
+        after = store.get_run(row["run_id"])
+        self.assertEqual(after["status"], "manual")
+        ap = autopilot._ap(autopilot._sa(after))
+        self.assertFalse(ap.get("allow_rebase_update"))
+        self.assertNotIn("brought_back_shas", ap)
+        self.assertTrue(ap.get("hold_messages"))
+
+    def test_stranded_ready_settled_recovery_skips_superseded_sibling(self) -> None:
+        store, _repo, _base_sha, _branch_sha, db = self._setup_stranded_run()
+        # Add a newer queued sibling run for the same work item.
+        store.create_run(
+            "run-stranded-2",
+            kind="background",
+            status="queued",
+            work_item_ref="WI-stranded",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "run-stranded-2"),
+            branch="feat/stranded-v2",
+            start_args={"autopilot": {}},
+        )
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+        calls: list[tuple[str, str]] = []
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=lambda r, b: calls.append((r, b)) or {"ok": True, "sha": "abc"},
+                ready_reconcile_db=db,
+            )
+        self.assertEqual(calls, [])
+
+    def test_stranded_ready_settled_recovery_skips_ready_sibling_with_open_h4(self) -> None:
+        from core.handoff import hitl
+
+        store, _repo, _base_sha, _branch_sha, db = self._setup_stranded_run()
+        store.create_run(
+            "run-stranded-older",
+            kind="background",
+            status="ready",
+            work_item_ref="WI-stranded",
+            worktree=str(self.sr / "autopilot" / "worktrees" / "run-stranded-older"),
+            branch="feat/stranded-old",
+            start_args={"autopilot": {"processed": "ready", "phase": "settled"}},
+        )
+        hitl.open_item(
+            self.sr, hitl_type="permission_admin", title="H4 open", body="open",
+            choices=["accept"], recommended="accept", urgency="normal",
+            origin={"kind": "run", "mode": "question", "run_id": "run-stranded-older"},
+            gate="H4", now=NOW,
+        )
+        aa_policy = {**delivery_config.AUTO_ACCEPT_DEFAULTS, "enabled": True, "max_retries": 3}
+        calls: list[tuple[str, str]] = []
+        items = autopilot._Items(self.sr, {}, NOW)
+        out = {"applied": [], "warnings": [], "auto_continued": [], "items_opened": []}
+        with mock.patch.object(autopilot, "_auto_accept_policy", return_value=aa_policy):
+            autopilot._recover_stranded_ready_runs(
+                self.sr, store, items, {}, out, NOW,
+                self_apply=lambda r, b: calls.append((r, b)) or {"ok": True, "sha": "abc"},
+                ready_reconcile_db=db,
+            )
+        self.assertEqual(calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
