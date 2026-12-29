@@ -291,16 +291,6 @@ def branch_stage(branch: str) -> str:
     return "dev"
 
 
-def parse_repo_ref(entry: str) -> tuple[str, str | None]:
-    """Parse `<repo>` or `<repo>:<branch>` into `(repo, branch_or_none)`."""
-    if not isinstance(entry, str):
-        return "", None
-    repo, sep, branch = entry.partition(":")
-    if not sep:
-        return repo.strip(), None
-    return repo.strip(), (branch.strip() or None)
-
-
 def parse_scope(entry: str) -> tuple[str, str | None, str]:
     """Parse `<repo>:<glob>` or `<repo>@<branch>:<glob>` into `(repo, branch_or_none, glob)`."""
     if not isinstance(entry, str):
