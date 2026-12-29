@@ -44,7 +44,7 @@ SAVED_READY_PREFIX = "refs/loome/saved/ready/"
 SETTLED_WORK_STATUSES = frozenset({"cancelled", "declined", "duplicate", "done", "released", "archived"})
 ACTIVE_WORK_STATUSES = frozenset({"ready", "in_progress", "verifying"})
 OPEN_RUN_STATUSES = ("queued", "running", "waiting", "interrupted", "manual", "ready")
-SKIP_SYNC_ARCHIVE_REASONS = frozenset({"cancelled", "ghost"})
+SKIP_SYNC_ARCHIVE_REASONS = frozenset({"cancelled", "ghost", "accepted"})
 PROTECTED_BRANCHES = frozenset({"main", "master", "develop", "dev", "HEAD"})
 DEFAULT_INTERVAL_S = 3600
 MAX_RUNS = 100000
@@ -289,8 +289,8 @@ def target_refs_for_repo(
     Explicit `base_branch` (or non-SHA `base`) refs are checked first (remote before local) so
     runs targeting feature/integration branches are evaluated against that branch before falling
     back to the repository's default branch refs. Local refs that are equal to or strictly behind
-    their matching `origin/<name>` ref are omitted so stale local branches cannot mask a revert
-    on the remote target.
+    their matching `origin/<name>` ref are omitted in a second pass (order-independent) so stale
+    local branches cannot mask a revert on the remote target.
     """
     candidates: list[str] = []
     if isinstance(base_branch, str):
@@ -298,22 +298,25 @@ def target_refs_for_repo(
     if isinstance(base, str):
         candidates.extend(_expand_target_ref_candidates(base))
     candidates.extend(_default_refs(repo))
-    refs: list[str] = []
+    existing: list[str] = []
     seen: set[str] = set()
     for cand in candidates:
         if cand in seen:
             continue
         seen.add(cand)
-        if _ref_commit(repo, cand) is None:
-            continue
-        if cand.startswith("refs/heads/"):
-            short = cand[len("refs/heads/"):]
+        if _ref_commit(repo, cand) is not None:
+            existing.append(cand)
+    existing_set = set(existing)
+    refs: list[str] = []
+    for ref in existing:
+        if ref.startswith("refs/heads/"):
+            short = ref[len("refs/heads/"):]
             remote = f"refs/remotes/origin/{short}"
-            if remote in refs:
-                anc = _git(repo, "merge-base", "--is-ancestor", cand, remote)
+            if remote in existing_set:
+                anc = _git(repo, "merge-base", "--is-ancestor", ref, remote)
                 if anc is not None and anc.returncode == 0:
                     continue
-        refs.append(cand)
+        refs.append(ref)
     return refs
 
 
@@ -397,27 +400,70 @@ def _check_merged(repo: Path, branch_sha: str, target_refs: list[str]) -> tuple[
 check_merged = _check_merged
 
 
-def _current_branch_head_binding(targets: list[dict[str, Any]]) -> str | None:
-    """Compute the same branch-head binding used by autopilot H4 items across 1+ repos."""
-    present = [t for t in targets if t.get("branch_exists") and t.get("branch_sha")]
-    if not present:
+def branch_head_binding(targets: list[dict[str, Any]], *, resolve_paths: bool = False) -> str | None:
+    """Deterministic branch-head binding across one or more target repos.
+
+    Single-repo runs keep the plain 40-char commit SHA; multi-repo runs use a deterministic
+    digest over sorted `(repo, branch, sha)` tuples so repo ordering never causes false mismatches.
+    Callers with pre-resolved `sha` values may pass them directly; otherwise the SHA is read via git.
+    """
+    if not targets:
         return None
-    if len(present) == 1:
-        return str(present[0]["branch_sha"])
+
+    def _repo_key(raw: Any) -> str:
+        s = str(raw or "")
+        if resolve_paths and s:
+            try:
+                return str(Path(s).expanduser().resolve())
+            except OSError:
+                return s
+        return s
+
+    def _sha_for(t: dict[str, Any]) -> str | None:
+        if t.get("sha"):
+            return str(t["sha"])
+        repo, branch = t.get("repo"), t.get("branch")
+        if not (repo and branch):
+            return None
+        return _ref_commit(Path(repo), f"refs/heads/{branch}")
+
+    if len(targets) == 1:
+        return _sha_for(targets[0])
+
     ordered = sorted(
-        present,
-        key=lambda t: (str(t.get("repo") or ""), str(t.get("branch") or "")),
+        targets,
+        key=lambda t: (_repo_key(t.get("repo")), str(t.get("branch") or "")),
     )
-    parts = [f"{t.get('repo')}|{t.get('branch')}|{t.get('branch_sha')}" for t in ordered]
+    parts: list[str] = []
+    for t in ordered:
+        sha = _sha_for(t)
+        if not sha:
+            return None
+        parts.append(f"{_repo_key(t.get('repo'))}|{t.get('branch')}|{sha}")
     digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
     return f"multi:{digest}"
+
+
+def _valid_branch_heads_for_multi(repo_infos: list[dict[str, Any]]) -> set[str]:
+    """Return valid `branch_head` bindings for multi-repo runs (both resolved and raw repo paths)."""
+    present = [ri for ri in repo_infos if ri.get("branch_exists") and ri.get("branch_sha")]
+    if not present:
+        return set()
+    heads: set[str] = set()
+    resolved_targets = [{"repo": ri["repo"], "branch": ri["branch"], "sha": ri["branch_sha"]} for ri in present]
+    raw_targets = [{"repo": ri.get("raw_repo") or ri["repo"], "branch": ri["branch"], "sha": ri["branch_sha"]} for ri in present]
+    for targets in (resolved_targets, raw_targets):
+        b = branch_head_binding(targets, resolve_paths=False)
+        if b:
+            heads.add(b)
+    return heads
 
 
 def _has_accepted_h4(
     run_hitl: list[dict],
     open_hitl: list[dict],
     *,
-    current_branch_head: str | None = None,
+    valid_branch_heads: set[str] | None = None,
 ) -> bool:
     """True when no HITL item is open and the latest H4 item was answered `accept` for current HEAD."""
     if open_hitl:
@@ -425,19 +471,19 @@ def _has_accepted_h4(
     h4_items = [i for i in run_hitl if i.get("gate") == "H4"]
     if not h4_items:
         return False
-    latest = max(
-        h4_items,
-        key=lambda i: (
-            str(i.get("created_at") or ""),
-            str(i.get("closed_at") or i.get("updated_at") or ""),
-            str(i.get("id") or ""),
+    _idx, latest = max(
+        enumerate(h4_items),
+        key=lambda pair: (
+            str(pair[1].get("created_at") or ""),
+            str(pair[1].get("updated_at") or ""),
+            pair[0],
         ),
     )
     if latest.get("status") != "closed" or latest.get("answer") != "accept":
         return False
     bound_head = (latest.get("binding") or {}).get("branch_head")
     if bound_head:
-        if not current_branch_head or str(bound_head) != str(current_branch_head):
+        if not valid_branch_heads or str(bound_head) not in valid_branch_heads:
             return False
     return True
 
@@ -817,6 +863,7 @@ def _inspect_repo_entry(
     return {
         "name": name or (repo.name if repo is not None else None),
         "repo": repo,
+        "raw_repo": entry.get("repo") if isinstance(entry.get("repo"), str) and entry.get("repo") else (str(repo) if repo is not None else None),
         "clone_path": clone_path,
         "clone_exists": clone_exists,
         "clone_standalone": clone_standalone,
@@ -884,7 +931,7 @@ def _inspect_run(
         h4_accepted = _has_accepted_h4(
             run_hitl,
             open_hitl,
-            current_branch_head=_current_branch_head_binding(repo_infos),
+            valid_branch_heads=_valid_branch_heads_for_multi(repo_infos),
         )
         all_existing_merged = (
             all_branches_known
@@ -1029,7 +1076,11 @@ def _inspect_run(
             is_merged, merge_reason, merged_into = _check_merged(repo, branch_sha, target_refs)
 
     is_self_applied = bool(ap.get("applied"))
-    h4_accepted = _has_accepted_h4(run_hitl, open_hitl, current_branch_head=branch_sha if branch_exists else None)
+    h4_accepted = _has_accepted_h4(
+        run_hitl,
+        open_hitl,
+        valid_branch_heads={branch_sha} if (branch_exists and branch_sha) else None,
+    )
     if pending_msgs is None or pending_msgs > 0 or ap.get("self_apply_pending"):
         classification = "undecided"
     elif is_self_applied and branch_absent and not wt_exists:

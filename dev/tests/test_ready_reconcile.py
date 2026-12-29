@@ -1443,6 +1443,126 @@ class ReadyReconcileTests(unittest.TestCase):
         self.assertEqual(self._store().get_run("run-stale-bind")["status"], "ready")
         self.assertEqual(self._store().get_run("run-pend-acc")["status"], "ready")
 
+    def test_wi4797e524_accepted_does_not_auto_close_work_item_and_multi_binding_and_ties(self):
+        """[WI-4797e524] Unmerged accepted run does not close work_item as run_merged; ties break by append order; symlink multi binding matches."""
+        # 1. Unmerged H4-accepted run archives with backup but does NOT close its active work_item as run_merged.
+        wi = self.db.add("work_item", {"title": "Accepted unmerged", "status": "in_progress", "project": "demo"}, key="WI-acc-unm")["record"]
+        wt_unm = self._add_worktree("autopilot/wi4797-acc-unm")
+        unm_sha = self._commit(wt_unm, "unm.txt", "u\n", "unmerged")
+        self._add_ready_run("run-acc-unm", branch="autopilot/wi4797-acc-unm", worktree=str(wt_unm), work_item_ref=wi["id"])
+        h_unm = hitl.open_item(
+            self.sr,
+            hitl_type="acceptance_release",
+            title="Accept unmerged",
+            choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-acc-unm"},
+            branch_head=unm_sha,
+            gate="H4",
+        )
+        hitl.answer(self.sr, h_unm["id"], choice="accept", by="owner")
+
+        # 2. Same-second tie-breaking: older accept + newer rework -> MUST NOT archive.
+        same_ts = dt.datetime(2026, 12, 29, 3, 0, 0, tzinfo=dt.timezone.utc)
+        wt_tie = self._add_worktree("autopilot/wi4797-tie")
+        tie_sha = self._commit(wt_tie, "tie.txt", "t\n", "tie")
+        self._add_ready_run("run-tie", branch="autopilot/wi4797-tie", worktree=str(wt_tie))
+        h1 = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Old accept", choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-tie"}, branch_head=tie_sha, gate="H4", now=same_ts,
+        )
+        hitl.answer(self.sr, h1["id"], choice="accept", by="owner")
+        h2 = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="New rework", choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-tie"}, branch_head=tie_sha, gate="H4", now=same_ts,
+        )
+        hitl.answer(self.sr, h2["id"], choice="rework", by="owner")
+
+        # 3. Same-second tie-breaking: older rework + newer accept -> archives safely.
+        wt_tie_ok = self._add_worktree("autopilot/wi4797-tie-ok")
+        tie_ok_sha = self._commit(wt_tie_ok, "tie_ok.txt", "ok\n", "tie ok")
+        self._add_ready_run("run-tie-ok", branch="autopilot/wi4797-tie-ok", worktree=str(wt_tie_ok))
+        hr1 = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Old rework", choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-tie-ok"}, branch_head=tie_ok_sha, gate="H4", now=same_ts,
+        )
+        hitl.answer(self.sr, hr1["id"], choice="rework", by="owner")
+        hr2 = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="New accept", choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-tie-ok"}, branch_head=tie_ok_sha, gate="H4", now=same_ts,
+        )
+        hitl.answer(self.sr, hr2["id"], choice="accept", by="owner")
+
+        # 4. Multi-repo H4 accept with symlinked repo path matches raw-path binding from autopilot._branch_heads_binding.
+        repo2, _ = self._make_repo("sym_svc")
+        sym_repo1 = self.tmp / "app-symlink"
+        sym_repo1.symlink_to(self.repo)
+        br_sym = "autopilot/wi4797-sym"
+        self.git(self.repo, "checkout", "-q", "-b", br_sym)
+        self._commit(self.repo, "sym1.txt", "1\n", "s1")
+        self.git(self.repo, "checkout", "-q", "main")
+        self.git(repo2, "checkout", "-q", "-b", br_sym)
+        self._commit(repo2, "sym2.txt", "2\n", "s2")
+        self.git(repo2, "checkout", "-q", "main")
+        multi_targets = [
+            {"repo": str(sym_repo1), "branch": br_sym},
+            {"repo": str(repo2), "branch": br_sym},
+        ]
+        bound_multi = autopilot._branch_heads_binding(multi_targets)
+        self.assertTrue(bound_multi and bound_multi.startswith("multi:"))
+        self._store().create_run(
+            run_id="run-sym-multi",
+            kind="background",
+            status="ready",
+            branch=br_sym,
+            worktree=None,
+            start_args={"autopilot": {"repos": [
+                {"name": "app", "repo": str(sym_repo1), "branch": br_sym},
+                {"name": "sym_svc", "repo": str(repo2), "branch": br_sym},
+            ]}},
+        )
+        h_sym = hitl.open_item(
+            self.sr, hitl_type="acceptance_release", title="Accept symlink multi", choices=["accept", "rework"],
+            origin={"kind": "run", "mode": "question", "run_id": "run-sym-multi"}, branch_head=bound_multi, gate="H4",
+        )
+        hitl.answer(self.sr, h_sym["id"], choice="accept", by="owner")
+
+        # 5. Order-independent stale-local filter in target_refs_for_repo and merge-tree timeout fallback.
+        fb = self._create_feature_branch(self.repo, "feature/order-test")
+        self.git(self.repo, "checkout", "-q", "-b", "ap/order-cp", fb)
+        cp_sha = self._commit(self.repo, "ocp.txt", "o\n", "ocp")
+        self.git(self.repo, "checkout", "-q", "feature/order-test")
+        self._commit(self.repo, "oup.txt", "u\n", "oup")
+        self.git(self.repo, "cherry-pick", cp_sha)
+        self.git(self.repo, "push", "-q", "origin", "feature/order-test")
+        # Move remote ahead so local refs/heads/feature/order-test is strictly behind even when passed first as full ref.
+        self.git(self.repo, "checkout", "-q", "--detach", "origin/feature/order-test")
+        self._commit(self.repo, "oremote.txt", "r\n", "oremote")
+        self.git(self.repo, "push", "-q", "origin", "HEAD:refs/heads/feature/order-test")
+        self.git(self.repo, "checkout", "-q", "main")
+        ordered_refs = ready_reconcile.target_refs_for_repo(self.repo, base="refs/heads/feature/order-test", base_branch="feature/order-test")
+        self.assertIn("refs/remotes/origin/feature/order-test", ordered_refs)
+        self.assertNotIn("refs/heads/feature/order-test", ordered_refs)
+        real_git = ready_reconcile._git
+        with mock.patch.object(
+            ready_reconcile, "_git",
+            side_effect=lambda cwd, *a, **kw: None if (a and a[0] == "merge-tree") else real_git(cwd, *a, **kw),
+        ):
+            self.assertEqual(
+                ready_reconcile.check_merged(self.repo, cp_sha, ordered_refs),
+                (True, "patch_equivalent", "refs/remotes/origin/feature/order-test"),
+            )
+
+        res = ready_reconcile.reconcile(self.sr, db=self.db, apply=True)
+        self.assertEqual(res["counts"]["accepted"], 3)
+        self.assertEqual(res["counts"]["archived"], 3)
+        self.assertEqual(res["counts"]["undecided"], 1)
+        self.assertEqual(self._store().get_run("run-acc-unm")["status"], "done")
+        self.assertEqual(self._store().get_run("run-tie")["status"], "ready")
+        self.assertEqual(self._store().get_run("run-tie-ok")["status"], "done")
+        self.assertEqual(self._store().get_run("run-sym-multi")["status"], "done")
+        # Unmerged accepted run MUST NOT close its linked work_item as run_merged.
+        self.assertEqual(self.db.get(wi["id"])["data"]["status"], "in_progress")
+
 
 if __name__ == "__main__":
     unittest.main()

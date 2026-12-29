@@ -2765,40 +2765,6 @@ def _branch_head_sha(repo: str | Path | None, branch: str | None) -> str | None:
     return None
 
 
-_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$")
-
-
-def _resolve_target_base_ref(repo_path: Path, base: str | None = None, base_branch: str | None = None) -> str | None:
-    """Resolve the current target branch ref in `repo_path` for merge detection.
-
-    When `base` is a 40-char commit SHA (as stored in `ap['base']` on real autopilot runs),
-    checking ancestry against that frozen SHA would never detect a later merge into `main`;
-    instead resolve `base_branch` or the repo's default branch (`main`/`master`/`origin/HEAD`).
-    """
-    candidates: list[str] = []
-    if base_branch and not _HEX_SHA_RE.fullmatch(base_branch):
-        candidates.extend([f"refs/heads/{base_branch}", f"refs/remotes/origin/{base_branch}"])
-    if base and not _HEX_SHA_RE.fullmatch(base):
-        if base.startswith("refs/"):
-            candidates.append(base)
-        else:
-            candidates.extend([f"refs/heads/{base}", f"refs/remotes/origin/{base}"])
-    candidates.extend(["refs/heads/main", "refs/heads/master"])
-    sym = _git(repo_path, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", timeout=15)
-    if sym is not None and sym.returncode == 0 and sym.stdout.strip():
-        candidates.append(sym.stdout.strip())
-    candidates.extend(["refs/remotes/origin/main", "refs/remotes/origin/master"])
-    seen: set[str] = set()
-    for ref in candidates:
-        if ref in seen:
-            continue
-        seen.add(ref)
-        proc = _git(repo_path, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}", timeout=15)
-        if proc is not None and proc.returncode == 0 and proc.stdout.strip():
-            return ref
-    return None
-
-
 def _is_branch_merged_into_base(
     repo: str | Path | None,
     branch: str | None,
@@ -2946,25 +2912,10 @@ def _all_branches_merged_into_base(targets: list[dict]) -> bool:
 def _branch_heads_binding(targets: list[dict]) -> str | None:
     """Deterministic branch-head binding across one or more changed repos.
 
-    Single-repo runs keep the plain 40-char commit SHA; multi-repo runs use a deterministic
-    digest over sorted `(repo, branch, sha)` tuples so repo ordering never causes false mismatches.
+    Delegates to `ready_reconcile.branch_head_binding` so H4 creation and reconciliation share
+    one exact digest format.
     """
-    if not targets:
-        return None
-    if len(targets) == 1:
-        return _branch_head_sha(targets[0].get("repo"), targets[0].get("branch"))
-    ordered = sorted(
-        targets,
-        key=lambda t: (str(t.get("repo") or ""), str(t.get("branch") or "")),
-    )
-    parts: list[str] = []
-    for t in ordered:
-        sha = _branch_head_sha(t.get("repo"), t.get("branch"))
-        if not sha:
-            return None
-        parts.append(f"{t.get('repo')}|{t.get('branch')}|{sha}")
-    digest = hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()[:16]
-    return f"multi:{digest}"
+    return ready_reconcile.branch_head_binding(targets, resolve_paths=False)
 
 
 def _brought_back_changed_entries(row: dict, ap: dict) -> list[dict]:
