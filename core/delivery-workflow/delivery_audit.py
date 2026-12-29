@@ -493,22 +493,28 @@ def _classify_run_record(
             recommended_action = "backup_and_archive"
     elif primary == DRIFT_H4_ACCEPTED_UNCONSUMED:
         head_matches = bool(unconsumed_h4_entry and unconsumed_h4_entry.get("head_matches"))
+        accepted_blocked = bool(
+            not all_repos_resolved
+            or unknown_targets
+            or has_clone_unmerged
+            or archive_blocked_by_state
+            or open_hitl
+        )
         if (
             not present_targets
             and not info.get("wt_exists")
             and head_matches
             and env_code is None
-            and all_repos_resolved
-            and not unknown_targets
-            and not has_clone_unmerged
-            and not archive_blocked_by_state
-            and not open_hitl
+            and not accepted_blocked
         ):
             tier = TIER_1_ARCHIVE
             recommended_action = "archive_accepted"
         elif not head_matches:
             tier = TIER_3_OWNER
             recommended_action = "owner_decide_head_moved_accepted"
+        elif accepted_blocked:
+            tier = TIER_3_OWNER
+            recommended_action = "owner_review_blocked_archive"
         elif max_behind is not None and max_behind <= stale_behind:
             tier = TIER_2_ADVANCE
             recommended_action = "apply_or_integrate_accepted"
@@ -530,12 +536,23 @@ def _classify_run_record(
             tier = TIER_3_OWNER
             recommended_action = "owner_decide_stale_orphan"
     elif primary == DRIFT_H4_REWORK_UNCONSUMED:
-        if max_behind is not None and max_behind > stale_behind:
-            tier = TIER_3_OWNER
-            recommended_action = "owner_decide_redo_or_abandon"
-        else:
+        rework_head_matches = bool(unconsumed_h4_entry and unconsumed_h4_entry.get("head_matches"))
+        can_auto_rework = bool(
+            present_targets
+            and rework_head_matches
+            and all_repos_resolved
+            and not unknown_targets
+            and not archive_blocked_by_state
+            and not open_hitl
+            and max_behind is not None
+            and max_behind <= stale_behind
+        )
+        if can_auto_rework:
             tier = TIER_2_ADVANCE
             recommended_action = "rematerialize_and_rework"
+        else:
+            tier = TIER_3_OWNER
+            recommended_action = "owner_decide_redo_or_abandon"
     elif primary == DRIFT_PARTIAL_TARGETS_LANDED:
         tier = TIER_3_OWNER
         recommended_action = "settle_landed_repos_review_remaining"

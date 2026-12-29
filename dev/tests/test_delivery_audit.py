@@ -729,6 +729,16 @@ class DeliveryAuditTests(unittest.TestCase):
         self._add_run("run-acc-env-absent", status="manual", branch="autopilot/WI-acc-env-gone", error_code="fetch_failed", ap={"repo": str(repo)})
         self._add_h4("run-acc-env-absent", answer="accept", consumed=False)
 
+        # 18. Fresh accepted H4 blocked by self_apply_pending or open HITL -> Tier 3 (not Tier 2).
+        self._add_run("run-acc-fresh-sap", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo), "self_apply_pending": True})
+        self._add_h4("run-acc-fresh-sap", answer="accept", branch_head=sha_frw, consumed=False)
+
+        # 19. Unconsumed rework H4 with absent branch or moved HEAD -> Tier 3 (not Tier 2).
+        self._add_run("run-rw-absent", branch="autopilot/WI-rw-gone", ap={"repo": str(repo)})
+        self._add_h4("run-rw-absent", answer="rework", consumed=False)
+        self._add_run("run-rw-moved", branch="autopilot/WI-fresh-rw", ap={"repo": str(repo)})
+        self._add_h4("run-rw-moved", answer="rework", branch_head="0" * 40, consumed=False)
+
         report = delivery_audit.audit(self.sr, db=self.db, roots=[ext_root], limit=None, stale_behind=3, home=self.home)
         by_run = {r["run_id"]: r for r in report["runs"]}
 
@@ -757,6 +767,13 @@ class DeliveryAuditTests(unittest.TestCase):
         self.assertEqual(by_run["run-acc-absent-clean"]["recommended_action"], "archive_accepted")
         self.assertEqual(by_run["run-acc-env-absent"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-env-absent"]["tier"], "auto_archive_safe")
+        self.assertEqual(by_run["run-acc-fresh-sap"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
+        self.assertEqual(by_run["run-acc-fresh-sap"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-acc-fresh-sap"]["recommended_action"], "owner_review_blocked_archive")
+        self.assertEqual(by_run["run-rw-absent"]["primary_drift"], "H4_REWORK_UNCONSUMED")
+        self.assertEqual(by_run["run-rw-absent"]["tier"], "owner_batch_decision")
+        self.assertEqual(by_run["run-rw-moved"]["primary_drift"], "H4_REWORK_UNCONSUMED")
+        self.assertEqual(by_run["run-rw-moved"]["tier"], "owner_batch_decision")
         self.assertEqual(by_run["run-acc-open-h4"]["primary_drift"], "H4_ACCEPTED_UNCONSUMED")
         self.assertNotEqual(by_run["run-acc-open-h4"]["tier"], "auto_archive_safe")
         self.assertEqual(by_run["run-ghost-sap"]["primary_drift"], "UNDECIDED")
